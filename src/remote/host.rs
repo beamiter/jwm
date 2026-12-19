@@ -57,7 +57,7 @@ use super::x11_capture::{
     ScalingPolicy, X11Capture, X11CaptureMetrics, validate_capture_area,
 };
 use super::x11_input::{InputArea, InputError, InputInjector};
-use super::x11_keymap::{KeymapMatch, KeymapTable};
+use super::x11_keymap::KeymapTable;
 use super::{host_capture::HostCapture, window_capture::WindowCapture};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -4029,14 +4029,12 @@ fn serve_authenticated_with_video_policy(
         match InputInjector::connect(options.display.as_deref()) {
             Ok(injector) => {
                 match injector.keymap() {
-                    Ok(host_keymap) => match hello.keymap.compare(&host_keymap) {
-                        KeymapMatch::Compatible => {
+                    Ok(host_keymap) => match hello.keymap.negotiate_host(&host_keymap) {
+                        Ok(shared) => {
                             keyboard_enabled = true;
-                            // Mid-session checks compare the host's map
-                            // against the viewer's, as negotiated.
-                            verified_keymap = Some(hello.keymap.clone());
+                            verified_keymap = Some(shared);
                         }
-                        mismatch => eprintln!(
+                        Err(mismatch) => eprintln!(
                             "jwm-remote: peer X11 keymap differs ({mismatch}); keyboard disabled, \
                              pointer remains enabled"
                         ),
@@ -8063,35 +8061,35 @@ fn read_input_record(
 
 fn verify_injector_keymap(
     injector: &mut InputInjector,
-    viewer_keymap: Option<&KeymapTable>,
+    verified_keymap: Option<&KeymapTable>,
 ) -> RemoteResult<()> {
     let changed = injector
         .take_keymap_change()
         .map_err(LocalRuntimeFailure::input)?;
-    verify_current_keymap(changed, viewer_keymap, || injector.keymap())
+    verify_current_keymap(changed, verified_keymap, || injector.keymap())
 }
 
 fn verify_current_keymap(
     changed: bool,
-    viewer_keymap: Option<&KeymapTable>,
+    verified_keymap: Option<&KeymapTable>,
     current_keymap: impl FnOnce() -> RemoteResult<KeymapTable>,
 ) -> RemoteResult<()> {
     if !changed {
         return Ok(());
     }
-    let viewer_keymap =
-        viewer_keymap.ok_or_else(|| invalid_data("keyboard input has no verified keymap"))?;
-    // Re-run the negotiation comparison: a spare keycode bound since then by
-    // a typing tool on this desktop keeps the session, a remapped key ends it.
-    match viewer_keymap.compare(&current_keymap().map_err(LocalRuntimeFailure::keymap)?) {
-        KeymapMatch::Compatible => Ok(()),
-        mismatch => Err(Box::new(LocalRuntimeFailure {
+    let verified =
+        verified_keymap.ok_or_else(|| invalid_data("keyboard input has no verified keymap"))?;
+    let current = current_keymap().map_err(LocalRuntimeFailure::keymap)?;
+    if let Some(mismatch) = current.local_change(verified) {
+        Err(Box::new(LocalRuntimeFailure {
             close: RuntimeClose::KeymapChanged,
             source: invalid_data(format!(
                 "host X11 keymap changed ({mismatch}); reconnect to re-verify keyboard input"
             ))
             .into(),
-        })),
+        }))
+    } else {
+        Ok(())
     }
 }
 
@@ -11164,6 +11162,7 @@ mod tests {
 
     #[test]
     fn runtime_keymap_tags_require_a_local_read_failure_or_confirmed_mismatch() {
+        use super::super::x11_keymap::KeymapMatch;
         let bytes = test_keymap_bytes();
         let viewer = KeymapTable::decode(&bytes).unwrap();
         verify_current_keymap(false, None, || panic!("no read without notification")).unwrap();

@@ -551,6 +551,9 @@ impl Viewer {
         }
         let action = menu.event(event, self.window, self.held_buttons.drag_held());
         if matches!(action, Action::Release | Action::Select(_) | Action::Cycle) {
+            if let Event::KeyPress(key) = event {
+                self.local_shortcuts.held.insert(key.detail);
+            }
             self.seamless_suspended = true;
             self.release_for_close(result)?;
             if action != Action::Release {

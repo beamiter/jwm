@@ -105,6 +105,25 @@ def run(binary, work, screenshots, jwm):
             wait_for('display menu', lambda: any(c.get_attributes().map_state == X.IsViewable
                      and c.get_geometry().height > 100 for c in surface.query_tree().children), host, client)
 
+        def held(code):
+            return bool(origin.query_keymap()[code // 8] & (1 << (code % 8)))
+
+        def cycle_once(chord, code, state, label):
+            send('keydown', chord)
+            expect(label)
+            # Reproduce core X11 autorepeat after the new source is ready,
+            # independently of the server's repeat delay.
+            for kind, mask in [(protocol.event.KeyRelease, X.KeyReleaseMask),
+                               (protocol.event.KeyPress, X.KeyPressMask)]:
+                surface.send_event(kind(time=123, root=screen.screen().root, window=surface,
+                                        child=X.NONE, root_x=320, root_y=250, event_x=320,
+                                        event_y=250, state=state, same_screen=1, detail=code),
+                                   event_mask=mask)
+            screen.sync()
+            send('keyup', chord)
+            time.sleep(.25)
+            assert f' | source {label}' in send('getwindowname', win), 'shortcut repeated'
+
         client, win, surface = connect('controller', 1, '--grab-input')
         expect('LEFT')
         wait_for('control tab', lambda: surface.query_tree().children, host, client)
@@ -112,7 +131,11 @@ def run(binary, work, screenshots, jwm):
         wait_for('remote click', lambda: origin.pending_events(), host, client)
         while origin.pending_events():
             origin.next_event()
+        send('keydown', 'Shift_L', 'keydown', 'a')
+        wait_for('held Shift+A', lambda: held(50) and held(38), host, client)
         menu()
+        wait_for('released Shift+A', lambda: not held(50) and not held(38), host, client)
+        send('keyup', 'a', 'keyup', 'Shift_L')
         snapshot(win, 'Displays')
         send('mousemove', '--window', win, '300', '96', 'mousedown', '1',
              'mousemove', '--window', win, '300', '58', 'mouseup', '1')
@@ -120,12 +143,20 @@ def run(binary, work, screenshots, jwm):
         send('mousemove', '--window', win, '300', '96', 'click', '1')
         expect('RIGHT')
         origin.sync()
-        assert not origin.pending_events(), 'menu click sent to remote desktop'
-        send('key', 'super+shift+r')
-        expect('Whole desktop')
+        while origin.pending_events():
+            assert origin.next_event().type != X.ButtonPress, 'menu click sent to remote desktop'
+        send('mousemove', '--window', win, '320', '250', 'click', '1', 'keydown', 'Control_L')
+        wait_for('keyboard on second display', lambda: held(37), host, client)
+        send('keyup', 'Control_L')
+        wait_for('released Control', lambda: not held(37), host, client)
+        cycle_once('super+shift+r', 27, X.Mod4Mask | X.ShiftMask, 'Whole desktop')
         snapshot(win, 'Combined')
-        send('key', 'ctrl+super+shift+F12')
-        expect('LEFT')
+        cycle_once('ctrl+super+shift+F12', 96, X.ControlMask | X.Mod4Mask | X.ShiftMask, 'LEFT')
+        # Releasing the shortcuts must make both keys usable normally again.
+        send('mousemove', '--window', win, '320', '250', 'click', '1', 'keydown', 'r', 'keydown', 'F12')
+        wait_for('plain r and F12', lambda: held(27) and held(96), host, client)
+        send('keyup', 'F12', 'keyup', 'r')
+        wait_for('released r and F12', lambda: not held(27) and not held(96), host, client)
         menu()
         send('key', 'Down', 'Return')
         expect('RIGHT')

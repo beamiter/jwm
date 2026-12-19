@@ -78,21 +78,69 @@ use std::time::{Duration, Instant};
 
 use super::messages::{ApplicationProfile, ViewerFrameFeedback};
 
+// A manual connection may span several transport attempts. Keep its peer and
+// PC convention across retries, even after recording the first presentation.
+struct OutboundHistory {
+    target: String,
+    alternate_pc: Option<bool>,
+    recorded: bool,
+}
+
+impl OutboundHistory {
+    fn alternate_offer(&mut self, local: &KeymapTable) -> Option<KeymapTable> {
+        let offer = local.alternate_pc_offer()?;
+        let alternate = *self
+            .alternate_pc
+            .get_or_insert_with(|| super::peer_history::use_alternate_pc_map(&self.target));
+        alternate.then_some(offer)
+    }
+
+    fn presented(&mut self, pointer: bool, keyboard: bool) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+        if let Err(error) = super::peer_history::record_outbound(&self.target) {
+            eprintln!("jwm-remote: could not record recent connection: {error}");
+        }
+        // A failed startup or an automatic retry must not flip the hint for
+        // the next manual connection. View-only sessions never select a map.
+        if pointer
+            && !keyboard
+            && let Some(alternate) = self.alternate_pc
+        {
+            match super::peer_history::remember_alternate_pc_map(&self.target, !alternate) {
+                Ok(()) if !alternate => eprintln!(
+                    "jwm-remote: reconnect to check the other XKB PC virtual modifier convention"
+                ),
+                Ok(()) => {}
+                Err(error) => {
+                    eprintln!("jwm-remote: could not save X11 keyboard preference: {error}")
+                }
+            }
+        }
+    }
+}
+
 thread_local! {
-    static OUTBOUND_HISTORY_TARGET: std::cell::RefCell<Option<String>> = const {
+    static OUTBOUND_HISTORY: std::cell::RefCell<Option<OutboundHistory>> = const {
         std::cell::RefCell::new(None)
     };
 }
 
 /// Track the original CLI destination, including when the viewer opens an SSH tunnel.
 pub fn with_outbound_history<T>(target: String, session: impl FnOnce() -> T) -> T {
-    struct Restore(Option<String>);
+    struct Restore(Option<OutboundHistory>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            OUTBOUND_HISTORY_TARGET.set(self.0.take());
+            OUTBOUND_HISTORY.set(self.0.take());
         }
     }
-    let _restore = Restore(OUTBOUND_HISTORY_TARGET.replace(Some(target)));
+    let _restore = Restore(OUTBOUND_HISTORY.replace(Some(OutboundHistory {
+        target,
+        alternate_pc: None,
+        recorded: false,
+    })));
     session()
 }
 
@@ -1230,13 +1278,8 @@ fn run_client_session(
     // Older hosts have no way to report which modifier map they use. Only
     // try the equivalent PC convention on a subsequent explicit connection.
     // The local guard below always uses the real, unmodified viewer map.
-    let pc_peer = OUTBOUND_HISTORY_TARGET
-        .with_borrow(Clone::clone)
-        .and_then(|target| keymap.alternate_pc_offer().map(|offer| (target, offer)));
-    let alternate = pc_peer
-        .as_ref()
-        .filter(|(target, _)| super::peer_history::use_alternate_pc_map(target))
-        .map(|(_, offer)| offer);
+    let alternate =
+        OUTBOUND_HISTORY.with_borrow_mut(|history| history.as_mut()?.alternate_offer(&keymap));
     let (mut initial_viewport, request_cursor_plane) = match options.viewer_backend {
         ViewerBackend::X11 => (
             match options.x11_parent_window {
@@ -1328,7 +1371,7 @@ fn run_client_session(
                 options.clipboard_file_limit,
                 options.clipboard_mode,
                 options.clipboard_direction,
-                alternate.unwrap_or(&keymap),
+                alternate.as_ref().unwrap_or(&keymap),
                 viewport_policy.initial(initial_viewport),
                 request_cursor_plane,
                 options.frame_limits,
@@ -1363,17 +1406,6 @@ fn run_client_session(
             "jwm-remote: X11 keymaps differ; pointer works but keyboard is disabled \
              (the host terminal names the keys that differ)"
         );
-        if let Some((target, _)) = &pc_peer {
-            match super::peer_history::remember_alternate_pc_map(target, alternate.is_none()) {
-                Ok(()) if alternate.is_none() => eprintln!(
-                    "jwm-remote: reconnect to check the other XKB PC virtual modifier convention"
-                ),
-                Ok(()) => {}
-                Err(error) => {
-                    eprintln!("jwm-remote: could not save X11 keyboard preference: {error}")
-                }
-            }
-        }
     }
 
     // Its own X connection and thread, so a slow selection owner on either
@@ -2786,10 +2818,15 @@ fn viewer_loop(
         .unwrap()
         .as_ref()
         .is_some_and(|catalog| catalog.entries.len() > 1);
-    // Only ordinary desktop connections use local preferences. A managed
-    // session, a toggle launcher and an SSH command own their initial selection.
+    // Only ordinary desktop connections use local display preferences.
+    // A transport retry still starts at the host's default source.
     let display_peer = (toggle.is_none() && matches!(viewer, Viewer::X11(_)))
-        .then(|| OUTBOUND_HISTORY_TARGET.with_borrow(Clone::clone))
+        .then(|| {
+            OUTBOUND_HISTORY.with_borrow(|history| {
+                let history = history.as_ref()?;
+                (!history.recorded).then(|| history.target.clone())
+            })
+        })
         .flatten()
         .filter(|target| target.starts_with("relay:") || target.starts_with("lan:"));
     let mut restore_display = display_peer
@@ -3844,10 +3881,12 @@ fn viewer_loop(
                 viewer.wayland_pointer_presented(sequence);
             }
             acknowledge_presentation(writer, sequence, pending_presentations, &state.telemetry)?;
-            if let Some(target) = OUTBOUND_HISTORY_TARGET.take()
-                && let Err(error) = super::peer_history::record_outbound(&target)
-            {
-                eprintln!("jwm-remote: could not record recent connection: {error}");
+            if !source_ready {
+                OUTBOUND_HISTORY.with_borrow_mut(|history| {
+                    if let Some(history) = history {
+                        history.presented(pointer_enabled, keyboard_enabled);
+                    }
+                });
             }
             // A repair is real display progress and returns video credit, but
             // cannot create, renew, or revive any native-input authority.

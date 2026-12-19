@@ -765,7 +765,7 @@ pub struct Viewer {
     display_menu: Option<Box<display_menu::Menu>>,
     display_choice: Option<super::source_session::SourceId>,
     clipboard_narrowing_enabled: bool,
-    clipboard_shortcut: ViewerKeyboardState,
+    local_shortcuts: ViewerKeyboardState,
     switching_label: Option<String>,
     source_label: Option<String>,
     presented_geometry: Option<u64>,
@@ -1386,7 +1386,7 @@ impl Viewer {
             display_menu: None,
             display_choice: None,
             clipboard_narrowing_enabled: false,
-            clipboard_shortcut: ViewerKeyboardState::default(),
+            local_shortcuts: ViewerKeyboardState::default(),
             switching_label: None,
             source_label: None,
             presented_geometry: None,
@@ -1478,7 +1478,7 @@ impl Viewer {
         self.cleanup_failed |= released.is_err();
         self.keyboard = ViewerKeyboardState::default();
         self.held_buttons.clear();
-        self.clipboard_shortcut = ViewerKeyboardState::default();
+        self.local_shortcuts = ViewerKeyboardState::default();
         released
     }
 
@@ -1895,7 +1895,7 @@ impl Viewer {
                 continue;
             }
             if let Event::KeyPress(key) = &event
-                && (self.clipboard_shortcut.consume_repeat(key.detail, key.time)
+                && (self.local_shortcuts.consume_repeat(key.detail, key.time)
                     || self.keyboard.consume_repeat(key.detail, key.time))
             {
                 // Core X11 autorepeat is a synthetic release/press pair with
@@ -1905,7 +1905,25 @@ impl Viewer {
             }
             self.keyboard
                 .flush_release(&mut result, self.forward_keyboard);
-            self.clipboard_shortcut.flush_release(&mut result, false);
+            self.local_shortcuts.flush_release(&mut result, false);
+            // A display switch clears forwarded keys and releases the grab.
+            // Keep the initiating key local until a genuine release, even if
+            // its modifiers change or the next source has already appeared.
+            match &event {
+                Event::KeyPress(e)
+                    if e.event == self.window && self.local_shortcuts.held.contains(&e.detail) =>
+                {
+                    continue;
+                }
+                Event::KeyRelease(e)
+                    if e.event == self.window && self.local_shortcuts.held.contains(&e.detail) =>
+                {
+                    self.local_shortcuts
+                        .defer_release(e.detail, e.time, Instant::now());
+                    continue;
+                }
+                _ => {}
+            }
             if self.display_menu_event(&event, &mut result)? {
                 continue;
             }
@@ -1976,7 +1994,7 @@ impl Viewer {
                 Event::UnmapNotify(event) if event.window == self.window => {
                     #[cfg(test)]
                     eprintln!("viewer input revoke: UnmapNotify {event:?}");
-                    self.clipboard_shortcut = ViewerKeyboardState::default();
+                    self.local_shortcuts = ViewerKeyboardState::default();
                     self.seamless_suspended = true;
                     self.release_local_grab()?;
                     self.release_all_input(&mut result);
@@ -1998,7 +2016,7 @@ impl Viewer {
                             focus.revert_to
                         );
                     }
-                    self.clipboard_shortcut = ViewerKeyboardState::default();
+                    self.local_shortcuts = ViewerKeyboardState::default();
                     self.seamless_suspended = true;
                     self.release_local_grab()?;
                     self.release_all_input(&mut result);
@@ -2143,40 +2161,27 @@ impl Viewer {
                 }
                 Event::KeyPress(event)
                     if event.event == self.window
-                        && (self.clipboard_shortcut.held.contains(&event.detail)
-                            || (self.clipboard_narrowing_enabled
-                                && self.is_escape(event.detail)
-                                && clipboard_narrow_modifiers_match(event.state))) =>
+                        && self.clipboard_narrowing_enabled
+                        && self.is_escape(event.detail)
+                        && clipboard_narrow_modifiers_match(event.state) =>
                 {
                     // Independent of forwarding permission and source geometry:
                     // view-only viewers can restrict clipboard sharing too.
-                    if self.clipboard_shortcut.press(event.detail, true, false)
-                        == KeyPressAction::ReleaseGrab
-                    {
-                        // Intent during teardown must not be lost and later
-                        // reconnect using the original, broader clipboard grant.
-                        self.user_restricted_clipboard = true;
-                        self.release_all_input(&mut result);
-                        result.push(ViewerEvent::NarrowClipboard);
-                    }
-                }
-                Event::KeyRelease(event)
-                    if event.event == self.window
-                        && self.clipboard_shortcut.held.contains(&event.detail) =>
-                {
-                    // Keep consuming the edge after off/pending disables the
-                    // shortcut, and distinguish a real release from autorepeat.
-                    self.clipboard_shortcut
-                        .defer_release(event.detail, event.time, Instant::now());
+                    self.local_shortcuts.held.insert(event.detail);
+                    self.user_restricted_clipboard = true;
+                    self.release_all_input(&mut result);
+                    result.push(ViewerEvent::NarrowClipboard);
                 }
                 Event::KeyPress(event)
                     if (self.is_toggle_press(&event, KeyButMask::MOD4 | KeyButMask::SHIFT)
                         && !self.keyboard.held.contains(&event.detail))
                         || (event.event == self.window
                             && self.source_cycle_enabled
+                            && !self.keyboard.held.contains(&event.detail)
                             && self.is_escape(event.detail)
                             && source_cycle_modifiers_match(event.state)) =>
                 {
+                    self.local_shortcuts.held.insert(event.detail);
                     if self.source_cycle_enabled && !self.source_switching {
                         self.release_local_grab()?;
                         self.release_all_input(&mut result);
@@ -2287,11 +2292,11 @@ impl Viewer {
 
         if !budget.exhausted()
             && self
-                .clipboard_shortcut
+                .local_shortcuts
                 .pending_release
                 .is_some_and(|release| release.queued_at.elapsed() >= KEY_RELEASE_DEFER)
         {
-            self.clipboard_shortcut.flush_release(&mut result, false);
+            self.local_shortcuts.flush_release(&mut result, false);
         }
 
         if !budget.exhausted() && !self.closed && self.click_edge_due() {
@@ -2363,7 +2368,7 @@ impl Viewer {
             return Ok(true);
         }
         Ok(self.click_edge_due()
-            || [&self.keyboard, &self.clipboard_shortcut]
+            || [&self.keyboard, &self.local_shortcuts]
                 .into_iter()
                 .any(|keyboard| {
                     keyboard
@@ -2387,7 +2392,7 @@ impl Viewer {
             .pending_release
             .and_then(|release| release.queued_at.checked_add(KEY_RELEASE_DEFER));
         let shortcut = self
-            .clipboard_shortcut
+            .local_shortcuts
             .pending_release
             .and_then(|release| release.queued_at.checked_add(KEY_RELEASE_DEFER));
         let presentation = self.presentations.front().map(|pending| pending.deadline);

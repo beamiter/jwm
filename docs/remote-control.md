@@ -1218,9 +1218,9 @@ fails closed by disabling keyboard injection while leaving pointer control on.
 The viewer sends a 3-byte digest of every keycode's base symbols — the first
 two levels of the first two groups — and the host compares it key by key with
 its own map. A keycode bound on both machines must produce the same symbols.
-A keycode bound on only one side is ignored: the viewer's keyboard cannot
-produce it, or the host has nothing on it, so it cannot type a wrong
-character. At least 32 keycodes must be bound on both sides.
+The host records the keycodes bound on both machines when the session
+starts. It accepts input only for those keys. At least 32 shared keys
+must remain after excluding synthetic PC modifiers.
 
 Physical modifier assignments must match exactly. Two stock PC maps, as
 shipped in xkeyboard-config 2.35 and 2.41, differ in how XKB represents
@@ -1234,8 +1234,11 @@ connection is pointer-only, close the viewer and connect again. For a known
 PC map the viewer tries the other convention on that next connection, with
 both synthetic keys omitted. It remembers the choice per destination in
 `$XDG_STATE_HOME/jwm/remote-peers/x11-pc-compat.json` and clears it if that
-check also fails. This does not reconnect automatically, change the desktop
-layout or edit the saved profile.
+check also fails. The viewer updates this preference only after displaying
+the first frame. An eligible transport retry keeps the original choice
+and checks the current keymaps again. An upgraded host accepts a saved
+alternate offer even if both machines now use the same stock PC map.
+The desktop layout and saved profile stay unchanged.
 
 The earlier whole-map digest failed on real desktops with identical layouts.
 Tools that type text through XTEST bind spare keycodes to the characters they
@@ -1252,8 +1255,9 @@ When keys do differ, the host terminal names them:
 jwm-remote: peer X11 keymap differs (2 keys differ (keycodes 29, 52)); keyboard disabled, pointer remains enabled
 ```
 
-A keymap change during a session is checked the same way: binding a spare
-keycode keeps the session, remapping a real key ends it.
+Binding a spare keycode during a session keeps the connection open. The
+new binding cannot be used remotely until the next handshake. Removing or
+remapping a shared key, or changing modifier assignments, ends the session.
 
 ## First LAN connection
 
@@ -1775,7 +1779,8 @@ to restrict access. No change to a relay server is needed.
 
 In a standalone X11 viewer, move to the **top center** edge and click
 **Displays**. Choose a row or use ↑ and ↓ followed by Enter. Esc dismisses
-the menu. **Super+Shift+R** cycles views in the focused window. Switching
+the menu. **Super+Shift+R** cycles views in the focused window. Holding
+this shortcut or **Ctrl+Super+Shift+F12** switches only once. Switching
 releases held input and waits for the selected image. Click the image to
 resume control. On a relay sharing only one view, the shortcut shows a hint.
 A host that already offers several sources works with the new menu even

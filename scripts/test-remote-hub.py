@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from Xlib import X, display as xdisplay, protocol
+from Xlib.ext import xtest
 
 helpers = runpy.run_path(str(Path(__file__).with_name('test-remote-relay.py')))
 launch, stop, wait_for = (helpers[key] for key in ('launch', 'stop', 'wait_for'))
@@ -47,6 +48,11 @@ def run(binary, work, screenshots, jwm):
         stack.callback(desktop.close)
         pc_modifiers(desktop, level_five=False)
         pc_modifiers(screen, level_five=True)
+        # A spare key is bound only on the viewer at connection time.
+        desktop.change_keyboard_mapping(210, [(0, 0)])
+        screen.change_keyboard_mapping(210, [(ord('x'), ord('X'))])
+        desktop.sync()
+        screen.sync()
 
         def cmd(*args):
             return subprocess.run(args, env=env, capture_output=True, check=True,
@@ -271,11 +277,26 @@ def run(binary, work, screenshots, jwm):
         wait_for('remote Shift+A', lambda: held(50) and held(38), picker, host)
         send('keyup', 'a', 'keyup', 'Shift_L')
         wait_for('remote key releases', lambda: not held(38) and not held(50), picker, host)
+        # A typing tool can bind the spare on the host. It must neither
+        # interrupt control nor turn the spare into a remotely usable key.
+        desktop.change_keyboard_mapping(210, [(0xff1b, 0)])
+        desktop.sync()
+        xtest.fake_input(screen, X.KeyPress, 210)
+        screen.sync()
+        send('keydown', 'Shift_L')
+        wait_for('control after spare binding', lambda: held(50), picker, host)
+        assert not held(210)
+        xtest.fake_input(screen, X.KeyRelease, 210)
+        screen.sync()
+        send('keyup', 'Shift_L')
+        wait_for('final release', lambda: not held(50), picker, host)
         close_viewer()
         # A real remap must fail with either modifier convention. Only the
         # next explicit connection tries the alternate, then clears the hint.
         hints = work / 'state/jwm/remote-peers/x11-pc-compat.json'
         assert not hints.exists()
+        desktop.change_keyboard_mapping(210, [(0, 0)])
+        original_y = desktop.get_keyboard_mapping(29, 1)
         desktop.change_keyboard_mapping(29, desktop.get_keyboard_mapping(52, 1))
         desktop.sync()
         for registration, name, targets in [(3, 'remap', [f'relay:Desk@{endpoint}']),
@@ -285,8 +306,24 @@ def run(binary, work, screenshots, jwm):
             dialog()
             send('key', 'Return')
             wait_for('keyboard disabled', lambda: 'connected; pointer only;' in log(name), picker, host)
-            assert [p['target'] for p in json.loads(hints.read_text())['peers']] == targets
+            wait_for('hint after first frame', lambda: hints.exists() and
+                     [p['target'] for p in json.loads(hints.read_text())['peers']] == targets,
+                     picker, host)
+            if targets:
+                cached = hints.read_bytes()
             close_viewer()
+        # An upgraded host with the same PC convention as the viewer should
+        # accept the old alternate offer without a pointer-only session.
+        desktop.change_keyboard_mapping(29, original_y)
+        pc_modifiers(desktop, level_five=True)
+        hints.write_bytes(cached)
+        wait_for('upgraded host', lambda: log('host').count('registered at relay') >= 5, host)
+        picker = start('upgraded', 'pick')
+        dialog()
+        send('key', 'Return')
+        wait_for('cached keyboard', lambda: 'connected; keyboard + pointer;' in log('upgraded'),
+                 picker, host)
+        close_viewer()
         assert cmd(binary, 'profile', 'show', 'studio') == original
         # A misleading profile name and a shared TCP endpoint must not turn
         # a direct route into a relay route. Only open Options, never connect.

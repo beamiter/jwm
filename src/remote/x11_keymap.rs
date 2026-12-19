@@ -11,11 +11,9 @@
 //! effect. Two desktops with the same layout then disagreed, and keyboard
 //! control silently dropped to pointer-only.
 //!
-//! What matters is narrower: a keycode bound on both sides must mean the same
-//! thing on both. A keycode unbound on either side cannot type a wrong
-//! character -- the viewer's keyboard does not produce it, or the host ignores
-//! it. So each side describes every keycode separately, and only keycodes both
-//! have bound are compared. Physical modifier assignments must agree, too.
+//! Only keys bound on both sides at negotiation can be injected. New bindings
+//! on spare keys do not enlarge this set. Losing a shared key or changing its
+//! meaning ends the session. Physical modifier assignments must agree, too.
 //! Two stock XKB PC maps differ only in their synthetic modifier keys.
 
 use super::RemoteResult;
@@ -251,52 +249,86 @@ impl KeymapTable {
             && !(PC_VIRTUAL_KEYS.contains(&code) && self.other_pc_modifiers().is_some())
     }
 
+    // A cached offer for an older host has no virtual symbols. After a host
+    // upgrade, recognize it against the other complete stock PC map as well.
+    // A truncated table or one missing just one slot is not such an offer.
+    fn omits_pc_virtuals(&self) -> bool {
+        PC_VIRTUAL_KEYS.into_iter().all(|code| {
+            code.checked_sub(self.min_keycode)
+                .and_then(|i| self.keys.get(usize::from(i)))
+                == Some(&UNBOUND)
+        })
+    }
+
     /// Whether keycodes from one map mean the same on the other.
     #[must_use]
     pub fn compare(&self, other: &Self) -> KeymapMatch {
-        let different_modifiers = self.modifiers != other.modifiers;
-        if different_modifiers
-            && !(self.other_pc_modifiers() == Some(other.modifiers)
-                && other.other_pc_modifiers() == Some(self.modifiers))
-        {
-            return KeymapMatch::ModifiersDiffer;
+        match self.negotiate_host(other) {
+            Ok(_) => KeymapMatch::Compatible,
+            Err(reason) => reason,
         }
+    }
+
+    /// Freeze the shared keycodes in the host's own modifier convention.
+    /// Filtering and subsequent local checks both use this exact snapshot.
+    pub(super) fn negotiate_host(&self, host: &Self) -> Result<Self, KeymapMatch> {
+        let viewer_pc = self.other_pc_modifiers();
+        let host_pc = host.other_pc_modifiers();
+        let different_modifiers = self.modifiers != host.modifiers;
+        if different_modifiers
+            && (host_pc != Some(self.modifiers)
+                || (viewer_pc != Some(host.modifiers) && !self.omits_pc_virtuals()))
+        {
+            return Err(KeymapMatch::ModifiersDiffer);
+        }
+        let pc_map = viewer_pc.is_some() || host_pc.is_some();
+        let mut verified = host.clone();
         let mut shared = 0;
         let mut differing = Vec::new();
-        for keycode in MIN_X11_KEYCODE..=u8::MAX {
-            if different_modifiers && PC_VIRTUAL_KEYS.contains(&keycode) {
+        for (keycode, key) in (host.min_keycode..=u8::MAX).zip(&mut verified.keys) {
+            if *key == UNBOUND {
                 continue;
             }
-            let (Some(mine), Some(theirs)) = (self.key(keycode), other.key(keycode)) else {
-                continue;
-            };
-            if mine == theirs {
-                shared += 1;
-            } else {
-                differing.push(keycode);
+            let virtual_key = pc_map && PC_VIRTUAL_KEYS.contains(&keycode);
+            match self.key(keycode) {
+                None => *key = UNBOUND,
+                Some(mine) if mine != *key && !(virtual_key && different_modifiers) => {
+                    differing.push(keycode);
+                }
+                Some(_) if virtual_key => *key = UNBOUND,
+                Some(_) => shared += 1,
             }
         }
         if !differing.is_empty() {
-            KeymapMatch::KeysDiffer(differing)
+            Err(KeymapMatch::KeysDiffer(differing))
         } else if shared < MIN_SHARED_KEYCODES {
-            KeymapMatch::TooFewShared(shared)
+            Err(KeymapMatch::TooFewShared(shared))
         } else {
-            KeymapMatch::Compatible
+            Ok(verified)
         }
     }
 
     /// Whether every keycode bound in `negotiated` still means the same here.
     ///
-    /// For the viewer's own map during a session: the host verified those
-    /// keycodes. A spare keycode bound since then is not one the keyboard
-    /// produces, so it does not end the session.
+    /// Check local changes against a local snapshot, never re-negotiate
+    /// against a peer while keys might be held.
     #[must_use]
     pub fn still_covers(&self, negotiated: &Self) -> bool {
-        self.modifiers == negotiated.modifiers
-            && (MIN_X11_KEYCODE..=u8::MAX).all(|keycode| match negotiated.key(keycode) {
-                Some(digest) => self.key(keycode) == Some(digest),
-                None => true,
+        self.local_change(negotiated).is_none()
+    }
+
+    pub(super) fn local_change(&self, negotiated: &Self) -> Option<KeymapMatch> {
+        if self.modifiers != negotiated.modifiers {
+            return Some(KeymapMatch::ModifiersDiffer);
+        }
+        let changed: Vec<_> = (MIN_X11_KEYCODE..=u8::MAX)
+            .filter(|&code| {
+                negotiated
+                    .key(code)
+                    .is_some_and(|key| self.key(code) != Some(key))
             })
+            .collect();
+        (!changed.is_empty()).then_some(KeymapMatch::KeysDiffer(changed))
     }
 
     /// Digest of a bound keycode; `None` when unbound or outside the table.
@@ -557,6 +589,76 @@ mod tests {
             assert!(custom.forwards_key(code as u8));
         }
         assert!(KeymapTable::empty().alternate_pc_offer().is_none());
+    }
+
+    #[test]
+    fn cached_pc_offer_survives_host_upgrade_without_admitting_partial_aliases() {
+        for level_five in [false, true] {
+            let local = pc_table(level_five);
+            let offer = local.alternate_pc_offer().unwrap();
+            for host in [&local, &pc_table(!level_five)] {
+                let approved = offer.negotiate_host(host).unwrap();
+                assert!(host.still_covers(&approved));
+                assert!(approved.forwards_key(38));
+                assert!(!approved.forwards_key(203));
+                assert!(!approved.forwards_key(204));
+            }
+            let mut partial = offer.clone();
+            partial.keys[204 - 8] = key_digest(&[NO_SYMBOL, KEY_Alt_L]);
+            assert_eq!(partial.compare(&local), KeymapMatch::ModifiersDiffer);
+            partial.keys.truncate(203 - 8);
+            assert_eq!(partial.compare(&local), KeymapMatch::ModifiersDiffer);
+            let mut custom = local.clone();
+            custom.keys[203 - 8] = key_digest(&[SHIFT_L]);
+            assert_eq!(offer.compare(&custom), KeymapMatch::ModifiersDiffer);
+            custom.keys.swap(29 - 8, 52 - 8);
+            custom.keys[203 - 8] = local.keys[203 - 8];
+            assert_eq!(
+                offer.compare(&custom),
+                KeymapMatch::KeysDiffer(vec![29, 52])
+            );
+        }
+    }
+
+    #[test]
+    fn only_initially_shared_keys_can_be_injected_and_none_can_disappear() {
+        let mut viewer = pc_table(true);
+        let mut host = pc_table(false);
+        viewer.keys[210 - 8] = key_digest(&[0x1005236]);
+        host.keys[222 - 8] = key_digest(&[0x100eeee]);
+        let approved = viewer.negotiate_host(&host).unwrap();
+        assert!(host.still_covers(&approved));
+        host.keys[210 - 8] = key_digest(&[ESCAPE]);
+        host.keys[222 - 8] = UNBOUND;
+        assert!(host.still_covers(&approved));
+        for code in [203, 204, 210, 222] {
+            assert!(!approved.forwards_key(code));
+        }
+        assert!(approved.forwards_key(38));
+        host.keys[38 - 8] = UNBOUND;
+        assert_eq!(
+            host.local_change(&approved),
+            Some(KeymapMatch::KeysDiffer(vec![38]))
+        );
+    }
+
+    #[test]
+    fn synthetic_pc_keys_do_not_count_towards_minimum_overlap() {
+        let mut sparse = pc_table(true);
+        sparse.keys[MIN_SHARED_KEYCODES..203 - 8].fill(UNBOUND);
+        assert_eq!(sparse.compare(&sparse), KeymapMatch::TooFewShared(31));
+    }
+
+    #[test]
+    fn a_missing_virtual_slot_cannot_make_the_other_one_forwardable() {
+        let stock = pc_table(true);
+        let mut partial = stock.clone();
+        partial.keys[203 - 8] = UNBOUND;
+        for (viewer, host) in [(&stock, &partial), (&partial, &stock)] {
+            assert!(!viewer.negotiate_host(host).unwrap().forwards_key(204));
+        }
+        partial.keys[204 - 8] = key_digest(&[SHIFT_L]);
+        assert_eq!(stock.compare(&partial), KeymapMatch::KeysDiffer(vec![204]));
     }
 
     #[test]
