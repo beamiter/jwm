@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Test default master split via actual X11 shortcuts on owned synthetic windows."""
+import json, os, subprocess, sys, tempfile, time, re
+from contextlib import ExitStack
+from pathlib import Path
+from PIL import ImageGrab
+
+BINARY, EVIDENCE = (Path(v).resolve(strict=True) for v in sys.argv[1:])
+
+def wait(label, sample, limit=8.0):
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        try:
+            flag = sample()
+            if flag:
+                return flag
+        except subprocess.CalledProcessError:
+            pass
+        time.sleep(.035)
+    raise RuntimeError(label)
+
+def stop(child):
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(3)
+
+with tempfile.TemporaryDirectory(prefix='jwm-master-split-') as name, ExitStack() as stack:
+    root = Path(name)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('JWM_') and
+           k not in ('WAYLAND_DISPLAY','WAYLAND_SOCKET','XDG_CURRENT_DESKTOP')}
+    env.update(HOME=name, XDG_RUNTIME_DIR=name, XDG_CONFIG_HOME=str(root/'config'),
+               XDG_DATA_HOME=str(root/'data'), XDG_CACHE_HOME=str(root/'cache'),
+               XDG_STATE_HOME=str(root/'state'))
+    def cmd(*args):
+        return subprocess.check_output(args, env=env, text=True, timeout=4).strip()
+    def xd(*args):
+        return cmd('xdotool', *args)
+    def create(label, *args):
+        log = stack.enter_context((EVIDENCE/(label+'.log')).open('wb'))
+        child = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=log, stderr=subprocess.STDOUT)
+        stack.callback(stop,child)
+        return child
+    def win(title):
+        return xd('search','--onlyvisible','--name','^'+title+'$')
+    def geometry(window):
+        info = dict(line.split('=',1) for line in xd('getwindowgeometry','--shell',window).splitlines()
+                    if '=' in line)
+        return [int(info[v]) for v in ('X','Y','WIDTH','HEIGHT')]
+    def focus(window):
+        x,y,w,h = geometry(window)
+        xd('mousemove','--window',window,str(w//2),str(h//2),'click','1')
+        wait('native focus did not reach requested client',lambda: xd('getwindowfocus','-f')==window)
+    def shot(name):
+        time.sleep(.08)
+        ImageGrab.grab(xdisplay=env['DISPLAY']).convert('RGB').save(EVIDENCE/(name+'.png'))
+
+    cmd(BINARY, '--gen-config')
+    wm = create('jwm', BINARY, '--backend', 'x11rb')
+    wait('window manager did not take the private display',
+         lambda: wm.poll() is None and bool(re.search(r'0x[1-9a-f][0-9a-f]*',
+                                          cmd('xprop','-root','_NET_SUPPORTING_WM_CHECK'))))
+    first = create('client-a','xterm','-T','JWM Split A','-e','sleep','45')
+    wa = wait('first tile missing',lambda:win('JWM Split A'))
+    single_wide = wait('first tile should fill the workspace',
+                       lambda: (g if (g:=geometry(wa))[2]>1000 else None))
+    second = create('client-b','xterm','-T','JWM Split B','-e','sleep','45')
+    wb = wait('second tile missing',lambda:win('JWM Split B'))
+    def tiled():
+        ordered = sorted([(window,geometry(window)) for window in (wa,wb)],key=lambda row:row[1][0])
+        left,right = ordered[0][1],ordered[1][1]
+        return ordered if 220 < left[2] < 1000 and 220 < right[2] < 1000 and right[0]-left[0]>200 else None
+    initial = wait('two side-by-side tiles were not laid out',tiled)
+    master, sub = initial[0][0], initial[1][0]
+    focus(sub)
+    initial = tiled()
+    assert initial is not None and initial[0][0] == master
+    shot('01-stack-focused')
+    xd('key','--clearmodifiers','alt+h')
+    def narrowed():
+        g = tiled()
+        if g and 20 <= initial[0][1][2] - g[0][1][2] <= 40 and 20 <= g[1][1][2] - initial[1][1][2] <= 40:
+            return g
+    after_h = wait('Alt+H did not reduce the master while stack had focus',narrowed)
+    assert xd('getwindowfocus','-f') == sub
+    shot('02-master-narrower-stack-still-focused')
+    xd('key','--clearmodifiers','alt+l')
+    def restored():
+        g = tiled()
+        return g if g and all(abs(x-y)<=1 for old,new in zip(initial,g) for x,y in zip(old[1],new[1])) else None
+    after_l = wait('Alt+L did not restore the tiled split',restored)
+    assert xd('getwindowfocus','-f') == sub
+    shot('03-split-restored')
+    solo, remaining = (first,wb) if sub==wa else (second,wa)
+    stop(solo)
+    one = wait('remaining tile did not take full width',
+               lambda: (g if (g:=geometry(remaining))[2] >= single_wide[2]-1 else None))
+    focus(remaining)
+    xd('key','--clearmodifiers','alt+h')
+    time.sleep(.18)
+    still_full = geometry(remaining)
+    assert abs(still_full[2]-one[2])<=1
+    shot('04-singleton')
+    print(json.dumps(dict(native='X11 Xvfb',normal_generated_config=True,initial=initial,
+                          stack_focus=sub,after_h=after_h,after_l=after_l,
+                          singleton_initial=one,singleton_after_alt_h=still_full)),flush=True)
