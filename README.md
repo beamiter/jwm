@@ -497,9 +497,11 @@ The relay needs a [phone port](docs/remote-control.md#phone-relay). On a
 multi-monitor desktop, choose one screen or the whole desktop. Select
 **View only** (default) or **Allow control** for this session.
 
-Scan the QR code with the phone browser. Verify the HTTPS certificate
-before entering the eight-digit PIN. Stop sharing from the desktop or tap
-**断开** on the phone.
+Scan the QR code and verify the HTTPS certificate. **Internet relay**
+pairs this browser automatically. Bookmark the resulting page to reconnect
+to the same computer. Use **One-time relay** or **Trusted Wi-Fi** for an
+eight-digit PIN session. Tap **断开** to disconnect. Stop sharing on the
+computer, or use **Forget paired phone** to revoke access.
 
 Pinch to zoom from 1× to 5×. In control mode, use two fingers to pan
 while zoomed in. Tap the percentage to return to 1× and scroll with
@@ -516,7 +518,7 @@ jwm-remote phone --allow-lan --allow-input
 For a configured relay, supply your own phone ID, address and relay key path.
 
 ```bash
-jwm-remote phone --relay home@relay.example.org:48221 --relay-key-file relay.key --allow-input
+jwm-remote phone --relay home@relay.example.org:48221 --relay-key-file relay.key --remember --allow-input
 ```
 
 Add `--gui` to either command for a pairing window. Omit `--allow-input`

@@ -79,7 +79,8 @@ use the same capture and XTEST paths. The browser page is embedded in
 2. Choose **Trusted Wi-Fi** if both devices are on the same private network.
    If **Computer address** appears, select the IPv4 address reachable from
    the phone. For mobile data, choose **Internet relay** after
-   [setting up the server](#phone-relay). Enter the phone ID and server
+   [setting up the server](#phone-relay) to remember one browser. Choose
+   **One-time relay** for PIN-only access. Enter the phone ID and server
    (for example, `home@relay.example.org:48221`), the absolute path to the
    local relay key, and the DNS name or IPv4 address the phone will use.
    A bare ID uses the default relay in `relay.toml`. Check that the ID
@@ -139,18 +140,21 @@ connects outbound. It opens no local listener and never falls back to LAN.
 
    ```bash
    jwm-remote phone --relay home@relay.example.org:48221 \
-     --relay-key-file relay.key --allow-input
+     --relay-key-file relay.key --remember --allow-input
    ```
 
 The desktop learns the browser port during authenticated registration.
-The example displays `https://relay.example.org:8443/`. If the phone needs
+The bookmark is `https://relay.example.org:8443/connect`. If the phone needs
 a different DNS name or IPv4 address for that relay, add
 `--public-host phone.example.org` to the **desktop** command. Supply just
 the hostname or address, without a scheme, port or path.
 
-The relay provides one optional phone port for one sharing session at a
-time. Its ID is independent of desktop viewer IDs. The browser port opens
-when the desktop registers and closes when the session ends. The relay
+To share several computers at once, repeat both flags in matching order.
+For example, append `--phone-id office --phone-listen 0.0.0.0:8444` to the
+relay command and allow TCP 8444 from the phone. Start the second host with
+`--relay office@relay.example.org:48221`. Each ID needs a dedicated, stable
+browser port. Phone IDs are independent of desktop viewer IDs. Each port
+opens when its desktop registers and closes when that desktop stops sharing. The relay
 passes TLS traffic through to the desktop. Keep the certificate and private key on
 the desktop and use a direct TCP port without HTTP proxying or TLS
 termination. A relay can observe connection metadata and interrupt traffic.
@@ -164,19 +168,22 @@ to incoming connections.
 
 [Desktop pairing window](images/remote-phone-hub.png) (expired test session)
 
-1. Scan the QR code in the pairing window or terminal, or enter the displayed
-   HTTPS URL. Only the address is encoded. Keep the PIN and any terminal logs
-   private.
-2. Verify the server before entering the PIN. For a temporary self-signed
-   certificate, compare its entire SHA-256 fingerprint in the browser's
-   certificate details with the one on the desktop. Stop if verification
-   is unavailable or the values differ. Alternatively, add
-   `--cert chain.pem --tls-key key.pem` to the desktop command. Use a
-   phone-trusted certificate covering the DNS name or IP in the displayed
-   URL and an owner-only PEM key.
-3. Enter the eight-digit PIN within two minutes. Five incorrect guesses
-   end the invitation. One successful pairing consumes it. The page keeps
-   its session token in memory and sends it over TLS 1.3 on each request.
+1. For **Internet relay** or `phone --relay ... --remember`, scan the QR
+   with your phone camera and open it in your regular browser. Keep the
+   QR private. Its single-use invitation expires in two minutes. For
+   **Trusted Wi-Fi**, **One-time relay** or the CLI without `--remember`,
+   the QR contains only the address.
+2. Before accepting a self-signed certificate, compare the full SHA-256
+   fingerprint in the browser with the one on the desktop. Stop if the
+   browser cannot show it or the values differ. Alternatively use
+   `--cert chain.pem --tls-key key.pem` on the desktop with a trusted
+   certificate for the browser hostname and an owner-only key.
+3. The remembered QR connects automatically. Bookmark the resulting
+   `/connect` page after the browser removes the invitation fragment.
+   Opening the bookmark in the same browser reconnects to that machine.
+   For a one-time session, open the displayed address manually and enter
+   the eight-digit PIN within two minutes. Five incorrect PINs end the
+   invitation. A PIN never adds a remembered phone.
 4. Tap to click, hold to right-click, drag to move a selection or window,
    and swipe with two fingers to scroll at the original scale. Pinch to
    zoom from 1× to 5× around the midpoint of your fingers, or tap the
@@ -185,9 +192,23 @@ to incoming connections.
    supports printable ASCII available in the host's first keyboard group
    and navigation keys. Keyboard events reach the focused X11 window even
    on another monitor. The monitor bounds apply to the image and pointer.
-5. To end the session, tap **断开** on the phone, click **Stop sharing** on
-   the desktop or press **Ctrl+C** in the terminal. Reloading the page
-   discards the token. Start a new session to pair again.
+5. Tap **断开** to disconnect. With a remembered phone the desktop
+   returns to standby and the phone can reconnect. Click **Stop sharing**
+   or press **Ctrl+C** on the desktop to stop accepting connections.
+   Restart sharing with the same settings to use the bookmark again.
+
+The browser stores a non-exportable signing key in IndexedDB. The desktop
+stores its TLS identity and the authorized browser public key under
+`$XDG_CONFIG_HOME/jwm/remote/phones/`. Each new connection signs a fresh
+challenge and receives a memory-only token. Reloading replaces the old
+session and releases held input. The default certificate lasts one year
+in remembered mode. Changing the certificate, route, public origin or
+monitor, or upgrading a view-only phone to control, requires a new scan.
+
+To replace a lost phone or reset pairing after clearing browser storage,
+use **Share with phone… → Forget paired phone** or run
+`jwm-remote phone --relay home@relay.example.org --forget` on the desktop.
+Revocation also stops the associated active share.
 
 For small targets, open **会话详情** (session details) and turn on
 **精细触控板** in control mode. Slide one finger anywhere on the picture
@@ -210,9 +231,9 @@ of 110 ms. A new image or acknowledged input restores active polling.
 the full image again.
 
 During a brief interruption the page retries automatically. Tap **立即重试**
-to retry sooner. Input stays paused until a fresh image arrives. Sharing
-ends after 90 seconds without authenticated requests or 30 minutes after
-pairing. A four-second input timeout releases a held drag even while frames
+to retry sooner. Input stays paused until a fresh image arrives. Sessions
+end after 90 seconds without authenticated requests or 30 minutes after
+connection. Remembered shares return to standby. A four-second input timeout releases a held drag even while frames
 are still being requested.
 
 The browser receives JPEG snapshots up to 1280 × 960. There is no clipboard sync,
@@ -224,7 +245,10 @@ JWM. The host does not require JWM IPC on a standalone X server.
 
 To check pairing, permissions, changed frames and XTEST events on isolated
 Xvfb displays, run `python3 -B scripts/test-remote-phone.py target/debug/jwm-remote`
-with Xvfb, x11-utils, xmessage and xdotool available.
+with Xvfb, x11-utils, xmessage and xdotool available. Run
+`python3 -B scripts/test-remote-phone-pairing.py target/debug/jwm-remote`
+with ImageMagick, Python Playwright, Chromium, Pillow and zxing-cpp to scan
+two actual desktop QR codes and check browser restart and revocation.
 
 Run `python3 -B scripts/test-remote-phone-hub.py target/debug/jwm-remote`
 to exercise the graphical setup and shutdown on a private X11 display.
@@ -913,8 +937,8 @@ transport loss, automatic reconnect, and cancellation during backoff.
 
 ## Security boundary
 
-The [phone browser](#phone-browser) uses TLS 1.3 to the desktop and a
-single-use PIN, both on the LAN and over the [phone relay](#phone-relay).
+The [phone browser](#phone-browser) uses TLS 1.3 to the desktop with a
+single-use PIN or [remembered relay pairing](#pair-the-phone).
 The following desktop protocol applies to connections between JWM peers.
 
 Desktop sharing requires an explicit `jwm-remote host`. The host listens

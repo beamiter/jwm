@@ -1,5 +1,6 @@
-//! One foreground browser session. A phone cannot enable control, choose a
-//! different display, provision another viewer, or persist an invitation.
+//! Foreground phone sharing. A relay host can opt into a single remembered
+//! browser. Only the local user chooses the display and input permissions.
+mod device;
 mod http;
 mod lock;
 mod session;
@@ -20,7 +21,7 @@ use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use transport::Incoming;
@@ -35,7 +36,7 @@ pub(super) fn can_return_to_hub() -> bool {
 
 #[derive(Debug, Args, Default)]
 #[command(
-    after_help = "On a trusted Wi-Fi network: jwm-remote phone --allow-lan --allow-input\nVia a phone-enabled relay: jwm-remote phone --relay home@relay.example.org --relay-key-file relay.key --allow-input\nScan the address, verify the certificate and enter the PIN shown here. Ctrl+C stops sharing.\nA monitor limits the picture and pointer. Keyboard input goes to the focused X11 window."
+    after_help = "On a trusted Wi-Fi network: jwm-remote phone --allow-lan --allow-input\nVia a phone-enabled relay: jwm-remote phone --relay home@relay.example.org --relay-key-file relay.key --remember --allow-input\nVerify the certificate. Scan to pair in remembered mode, or enter the PIN for one session. Ctrl+C stops sharing.\nA monitor limits the picture and pointer. Keyboard input goes to the focused X11 window."
 )]
 pub(super) struct PhoneArgs {
     /// Show the QR, PIN and Stop button in an X11 window instead of the terminal.
@@ -49,6 +50,13 @@ pub(super) struct PhoneArgs {
     allow_lan: bool,
     #[command(flatten)]
     relay: RelayArgs,
+    /// Pair one browser by QR and keep accepting it until stopped or locked.
+    /// Run again with the same route and scope to reuse the pairing.
+    #[arg(long, requires = "relay", conflicts_with = "forget")]
+    remember: bool,
+    /// Revoke this route's saved phone without contacting the relay.
+    #[arg(long, requires = "relay", conflicts_with_all = ["gui", "allow_input", "monitor", "cert", "public_host"])]
+    forget: bool,
     /// Public DNS name or IPv4 for the phone's HTTPS URL and certificate.
     /// Defaults to the relay host. The server supplies the port.
     #[arg(long, requires = "relay", value_name = "HOST", value_parser = public_host)]
@@ -144,7 +152,11 @@ fn authority(host: &str, port: u16) -> String {
     }
 }
 
-fn server_config(args: &PhoneArgs, host: &str) -> RemoteResult<(Arc<ServerConfig>, String)> {
+fn server_config(
+    args: &PhoneArgs,
+    host: &str,
+    dir: Option<&Path>,
+) -> RemoteResult<(Arc<ServerConfig>, String)> {
     let (chain, key) = match (&args.cert, &args.tls_key) {
         (Some(cert), Some(key)) => {
             let key = std::fs::File::open(key)?;
@@ -156,18 +168,33 @@ fn server_config(args: &PhoneArgs, host: &str) -> RemoteResult<(Arc<ServerConfig
             (chain, PrivateKeyDer::from_pem_reader(key)?)
         }
         (None, None) => {
-            let signing_key = rcgen::KeyPair::generate()?;
-            let now = SystemTime::now();
-            let mut params = rcgen::CertificateParams::new(vec![host.to_owned()])?;
-            params
-                .distinguished_name
-                .push(rcgen::DnType::CommonName, "JWM Remote");
-            params.not_before = (now - Duration::from_secs(300)).into();
-            params.not_after = (now + Duration::from_secs(3600)).into();
-            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-            let cert = params.self_signed(&signing_key)?;
-            let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-            (vec![cert.der().clone()], key.into())
+            let create = || -> RemoteResult<device::Identity> {
+                let signing_key = rcgen::KeyPair::generate()?;
+                let now = SystemTime::now();
+                let mut params = rcgen::CertificateParams::new(vec![host.to_owned()])?;
+                params
+                    .distinguished_name
+                    .push(rcgen::DnType::CommonName, "JWM Remote");
+                params.not_before = (now - Duration::from_secs(300)).into();
+                let lifetime = if dir.is_some() { 365 * 86400 } else { 3600 };
+                let expires = now + Duration::from_secs(lifetime);
+                params.not_after = expires.into();
+                params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+                let cert = params.self_signed(&signing_key)?;
+                Ok(device::Identity {
+                    certificate: cert.der().to_vec(),
+                    key: signing_key.serialize_der().into(),
+                    expires,
+                })
+            };
+            let identity = match dir {
+                Some(dir) => device::identity(dir, host, create)?,
+                None => create()?,
+            };
+            (
+                vec![CertificateDer::from(identity.certificate)],
+                PrivatePkcs8KeyDer::from(identity.key.to_vec()).into(),
+            )
         }
         _ => return Err("--cert and --tls-key must be supplied together".into()),
     };
@@ -185,6 +212,17 @@ fn server_config(args: &PhoneArgs, host: &str) -> RemoteResult<(Arc<ServerConfig
 }
 
 pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
+    if args.forget {
+        let Endpoint::Relay { target, .. } = args.relay.endpoint(None)? else {
+            return Err("select a phone relay to forget".into());
+        };
+        if device::forget(&target)? {
+            eprintln!("Phone pairing revoked.");
+        } else {
+            eprintln!("No saved phone for this relay ID.");
+        }
+        return Ok(());
+    }
     if std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind.eq_ignore_ascii_case("wayland"))
         || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
     {
@@ -192,6 +230,7 @@ pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
     }
     let mut guard = lock::LockGuard::detect()?;
     let desktop = PhoneDesktop::connect(None, args.monitor.as_deref(), args.allow_input)?;
+    let mut device = None;
     let (incoming, config, fingerprint, authority, loopback) = if args.relay.relay.is_some() {
         let Endpoint::Relay { target, key_file } = args.relay.endpoint(None)? else {
             return Err("missing phone relay target".into());
@@ -206,9 +245,23 @@ pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
                     .0,
             )?,
         };
-        let (config, fingerprint) = server_config(&args, &host)?;
-        let relay = PhoneRelay::connect(target, &key_file)?;
+        let dir = args
+            .remember
+            .then(|| device::directory(&target))
+            .transpose()?;
+        let (config, fingerprint) = server_config(&args, &host, dir.as_deref())?;
+        let relay = PhoneRelay::connect(target.clone(), &key_file)?;
         let authority = authority(&host, relay.port());
+        if let Some(dir) = dir {
+            device = Some(device::Device::load(
+                &dir,
+                &target,
+                &authority,
+                &fingerprint,
+                args.monitor.clone(),
+                args.allow_input,
+            )?);
+        }
         (
             Incoming::Relay(Box::new(relay)),
             config,
@@ -219,7 +272,7 @@ pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
     } else {
         let addr = address(&args)?;
         let host = addr.ip().to_string();
-        let (config, fingerprint) = server_config(&args, &host)?;
+        let (config, fingerprint) = server_config(&args, &host, None)?;
         let listener = TcpListener::bind(addr)?;
         let port = listener.local_addr()?.port();
         (
@@ -233,24 +286,44 @@ pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
     // Capture setup or relay registration may have taken several round trips.
     // Verify again before revealing the invitation or changing keyboard focus.
     guard.check()?;
-    let url = format!("https://{authority}/");
+    let url = if args.remember {
+        format!("https://{authority}/connect")
+    } else {
+        format!("https://{authority}/")
+    };
+    // The secret exists only in the QR fragment. Never print it in the URL,
+    // persist it, or put it in a window property.
+    let qr = zeroize::Zeroizing::new(match device.as_ref().and_then(device::Device::ticket) {
+        Some(ticket) => format!("{url}#pair={ticket}"),
+        None => url.clone(),
+    });
+    let standby = device.as_ref().is_some_and(device::Device::trusted);
     let pin = format!("{:08}", rand::random_range(0..100_000_000u32));
     let relayed = matches!(incoming, Incoming::Relay(_));
     let window = if args.gui {
         // No PIN, QR or certificate material in the Hub's inherited logs.
         Some(PhoneWindow::new(
-            &url,
+            &qr,
             &pin,
             &fingerprint,
             args.allow_input,
-            relayed,
+            args.relay.relay.as_ref().map(|route| route.id()),
             loopback,
         )?)
     } else {
-        announce(&args, loopback, &url, &fingerprint, &pin)?;
+        announce(&args, loopback, &qr, &fingerprint, &pin, standby)?;
         None
     };
-    let session = session::Session::new(pin, args.allow_input, desktop, guard, window, relayed);
+    drop(qr);
+    let session = session::Session::new(
+        pin,
+        args.allow_input,
+        desktop,
+        guard,
+        window,
+        relayed,
+        device,
+    );
     transport::serve(incoming, config, &authority, session)
 }
 
@@ -260,6 +333,7 @@ fn announce(
     url: &str,
     fingerprint: &str,
     pin: &str,
+    standby: bool,
 ) -> RemoteResult<()> {
     eprintln!(
         "JWM Remote • {} • Ctrl+C to stop",
@@ -269,20 +343,32 @@ fn announce(
             "view only"
         }
     );
+    if let Some(route) = &args.relay.relay {
+        eprintln!("Phone relay ID: {}", route.id());
+    }
     if loopback {
         eprintln!("Local only. To connect from Wi-Fi, restart with --allow-lan.");
-    } else if io::stderr().is_terminal() {
-        // Only the public address appears in the QR. Keep the PIN separate.
+    } else if !standby && io::stderr().is_terminal() {
         let qr = QrCode::new(url.as_bytes())?.render::<Dense1x2>().build();
         for line in qr.lines() {
             eprintln!("\x1b[30;107m{line}\x1b[0m");
         }
     }
-    eprintln!("{url}");
-    if args.cert.is_none() {
+    let address = url.split('#').next().unwrap();
+    eprintln!("{address}");
+    if args.remember {
+        eprintln!("Remembered phone mode. Verify the certificate and bookmark this address.");
+    } else if args.cert.is_none() {
         eprintln!("Temporary certificate. Verify its fingerprint on the phone before pairing.");
     }
     eprintln!("Certificate SHA-256: {fingerprint}");
+    if standby {
+        eprintln!("Ready for the paired phone. Ctrl+C stops sharing.");
+        return Ok(());
+    }
+    if args.remember {
+        eprintln!("Scan once to remember this browser. PIN access lasts one session only.");
+    }
     eprintln!("One phone • pair within 2 minutes • 5 attempts • session up to 30 minutes");
     eprintln!("PIN: {pin}");
     Ok(())
@@ -344,6 +430,10 @@ mod tests {
             "phone --relay lab@relay.example.org --allow-lan",
             "phone --public-host mobile.example.org",
             "phone --relay-key-file test.key",
+            "phone --remember",
+            "phone --forget",
+            "phone --relay lab@relay.example.org --remember --forget",
+            "phone --relay lab@relay.example.org --forget --allow-input",
             "relay --relay-key-file test.key --phone-id lab",
             "relay --relay-key-file test.key --phone-listen 127.0.0.1:0",
         ] {

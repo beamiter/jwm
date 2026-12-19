@@ -274,7 +274,7 @@ fn exchange(
         let mut frame_id = None;
         let (status, mime, body): (u16, &str, &[u8]) = if request.method == "GET" {
             match request.path.as_str() {
-                "/" => (
+                "/" | "/connect" => (
                     200,
                     "text/html; charset=utf-8",
                     include_bytes!("index.html"),

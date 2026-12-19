@@ -15,7 +15,7 @@ use jwm::remote::key::{KeySource, generate_key_file};
 use jwm::remote::messages::{FrameCodec, FrameLimits};
 use jwm::remote::profiles::{Connection, Profile, Store, Viewer};
 use jwm::remote::quality::StreamQuality;
-use jwm::remote::relay::{Endpoint, run_relay, run_relay_with_phone};
+use jwm::remote::relay::{Endpoint, run_relay, run_relay_with_phones};
 use jwm::remote::relay_setup::{
     RelayRoute, Role, current_remote_dir, default_desktop_key, relay_key_path,
 };
@@ -253,10 +253,10 @@ enum Command {
         relay_key_file: PathBuf,
         /// Dedicated HTTPS address for a registered phone host, e.g. 0.0.0.0:8443.
         #[arg(long, requires = "phone_id", value_name = "IP:PORT")]
-        phone_listen: Option<std::net::SocketAddr>,
-        /// Permit one phone host with this routing ID. Requires --phone-listen.
+        phone_listen: Vec<std::net::SocketAddr>,
+        /// Machine ID for the corresponding --phone-listen. Repeat both flags in the same order.
         #[arg(long, requires = "phone_listen", value_name = "ID")]
-        phone_id: Option<String>,
+        phone_id: Vec<String>,
     },
     /// Start a viewer controlled by versioned JSON lines on standard input and output.
     Session(managed_session::SessionArgs),
@@ -1649,11 +1649,16 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             relay_key_file,
             phone_listen,
             phone_id,
-        } => match (phone_listen, phone_id) {
-            (None, None) => run_relay(&listen, &relay_key_file),
-            (Some(addr), Some(id)) => run_relay_with_phone(&listen, &relay_key_file, addr, &id),
-            _ => Err("use --phone-listen and --phone-id together".into()),
-        },
+        } => {
+            if phone_listen.len() != phone_id.len() {
+                return Err("provide one --phone-listen per --phone-id".into());
+            }
+            if phone_listen.is_empty() {
+                return run_relay(&listen, &relay_key_file);
+            }
+            let routes = phone_listen.into_iter().zip(phone_id).collect::<Vec<_>>();
+            run_relay_with_phones(&listen, &relay_key_file, &routes)
+        }
         Command::Pick(args) => picker::run_picker(args),
         Command::Session(args) => managed_session::run(args),
         Command::ClipboardStaging { action } => {

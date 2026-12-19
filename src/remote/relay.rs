@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 mod phone_host;
 mod server;
 pub use phone_host::PhoneRelay;
-pub use server::{run_relay, run_relay_with_phone};
+pub use server::{run_relay, run_relay_with_phone, run_relay_with_phones};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 // After pairing, the desktop handshake through HelloAck takes about 3.5

@@ -2519,6 +2519,7 @@ dependencies = [
  "rand 0.10.3",
  "rayon",
  "rcgen",
+ "ring",
  "roxmltree",
  "rustls",
  "serde",

@@ -113,7 +113,7 @@ backend-x11rb = ["x11-backends", "dep:x11rb"]
 remote-x11 = [
     "dep:rayon", "dep:x11rb", "x11rb/image", "dep:sha2", "dep:chacha20poly1305",
     "dep:argon2", "dep:snow", "dep:zeroize", "xbar_core/x11-connection",
-    "nix/net", "dep:httparse", "dep:rustls", "dep:rcgen", "dep:qrcode", "dep:subtle",
+    "nix/net", "dep:httparse", "dep:rustls", "dep:rcgen", "dep:ring", "dep:qrcode", "dep:subtle",
 ]
 # Opt-in NVENC encoding and hardware decoding linked to the system FFmpeg.
 remote-h264 = ["remote-x11", "dep:ffmpeg-next", "dep:libloading", "dep:gbm"]
@@ -239,6 +239,7 @@ rayon = { version = "1.12", optional = true }
 # Browser-based local phone sessions use HTTPS and an ephemeral certificate.
 httparse = { version = "1.10", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"], optional = true }
+ring = { version = "0.17", optional = true }
 rcgen = { version = "0.14", default-features = false, features = ["ring"], optional = true }
 qrcode = { version = "0.15", default-features = false, features = ["std"], optional = true }
 subtle = { version = "2.6", optional = true }

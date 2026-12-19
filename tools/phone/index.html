@@ -117,6 +117,7 @@
       <div id="stage">
         <img id="screen" alt="远程电脑桌面" draggable="false">
         <span id="aim" aria-hidden="true" hidden></span>
+        <div id="bookmark-hint" hidden role="status">已记住此电脑，收藏本页即可重连</div>
         <div id="recovery" hidden>
           <p id="recovery-message"></p>
           <button type="button" id="retry">
@@ -201,6 +202,7 @@
             <div><dt>画面请求耗时</dt><dd id="frame-time">—</dd></div>
             <div><dt>累计图像数据</dt><dd id="frame-bytes">0 B</dd></div>
           </dl>
+          <p id="device-hint" hidden></p>
           <p id="idle-hint"></p>
         </div>
         <div>

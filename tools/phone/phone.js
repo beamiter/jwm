@@ -1,4 +1,4 @@
-/* Single-use browser controller. Credentials never leave this closure or enter a URL. */
+/* Browser controller. Only the single-use enrollment QR uses a URL fragment. */
 (() => {
   "use strict";
   const byId = id => document.getElementById(id);
@@ -75,6 +75,8 @@
     if (!owner) return;
     session = null;
     clearTimeout(owner.timer);
+    clearTimeout(owner.bookmarkTimer);
+    byId("bookmark-hint").hidden = true;
     clearTimeout(owner.noticeTimer);
     clearTimeout(owner.clock);
     info.close();
@@ -87,6 +89,10 @@
     screen.removeAttribute("src");
     if (owner.url) URL.revokeObjectURL(owner.url);
     finished(message);
+    if (owner.remembered) {
+      savedPage(disconnect ? "已断开，配对已保留。" : "会话已结束，可重新连接。", owner.remembered);
+      recovery.hidden = true;
+    }
     if (disconnect) post("/disconnect", owner).catch(() => {});
   }
 
@@ -138,6 +144,140 @@
     for (const button of document.querySelectorAll("#controls button")) button.disabled = !value;
   }
 
+  // Only remembered relay pages touch browser storage. Save a non-exportable
+  // signing key, never the invitation, a PIN, the relay key or a session token.
+  async function phoneKey(machine, enroll) {
+    const db = await new Promise((resolve, reject) => {
+      const open = indexedDB.open("jwm-phone-v1", 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("machines");
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = open.onblocked = () => reject(new Error());
+    });
+    function useStore(value) {
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction("machines", value ? "readwrite" : "readonly");
+        const store = tx.objectStore("machines");
+        const request = value ? store.put(value, machine) : store.get(machine);
+        tx.oncomplete = () => resolve(request.result);
+        tx.onabort = () => reject(new Error());
+      });
+    }
+    try {
+      const saved = await useStore();
+      if (saved || !enroll) return saved;
+      const keys = await crypto.subtle.generateKey(
+        { name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+      const raw = await crypto.subtle.exportKey("raw", keys.publicKey);
+      // Commit before consuming the single-use QR. Verify the browser can
+      // actually load the key back from its database.
+      await useStore({ key: keys.privateKey, public_key: Array.from(new Uint8Array(raw)) });
+      return await useStore();
+    } finally {
+      db.close();
+    }
+  }
+
+  function pinVisible(show) {
+    byId("pin").hidden = !show;
+    document.querySelector('label[for="pin"]').hidden = !show;
+    byId("pin").disabled = !show;
+  }
+
+  function savedPage(message, name) {
+    pinVisible(false);
+    byId("pair-title").textContent = name || "连接到电脑";
+    byId("pair-error").textContent = message;
+    byId("connect").textContent = "重新连接";
+    byId("connect").disabled = false;
+    document.querySelector(".privacy").textContent = "请保持电脑上的手机共享开启，用同一浏览器打开此书签。";
+  }
+
+  async function connectDevice(invitation) {
+    const form = byId("pair-form");
+    const button = byId("connect");
+    const error = byId("pair-error");
+    if (session || button.disabled) return;
+    button.disabled = true;
+    form.setAttribute("aria-busy", "true");
+    pinVisible(false);
+    error.textContent = invitation ? "正在配对这台电脑…" : "正在检查已保存的配对…";
+    let enrolled = false;
+    try {
+      const { code, data } = await post("/challenge");
+      if (code !== 200 || !/^[a-f0-9]{64}$/.test(data?.machine) ||
+          !/^jwm-phone-v1:[a-f0-9]{64}:[a-f0-9]{64}$/.test(data.challenge) ||
+          !data.challenge.startsWith("jwm-phone-v1:" + data.machine + ":")) {
+        savedPage("此入口未启用持久配对，请检查电脑端的共享方式。");
+        return;
+      }
+      enrolled = data.enrolled;
+      if (!enrolled && !invitation) {
+        pinVisible(true);
+        button.textContent = "临时连接";
+        error.textContent = "";
+        document.querySelector(".privacy").textContent = "扫描电脑上的二维码可记住此设备。输入配对码仅连接一次。";
+        return;
+      }
+      let device;
+      try {
+        device = await phoneKey(data.machine, !enrolled);
+      } catch {
+        if (enrolled) {
+          savedPage("浏览器无法读取配对，请允许网站存储并退出无痕模式。");
+        } else {
+          pinVisible(true);
+          button.textContent = "临时连接";
+          error.textContent = "浏览器无法保存配对。可用配对码临时连接，或换用支持网站存储的浏览器扫码。";
+        }
+        return;
+      }
+      if (!device) {
+        savedPage("此电脑已与其他浏览器配对。请使用原浏览器，或先在电脑端移除配对。");
+        return;
+      }
+      const signature = await crypto.subtle.sign(
+        { name: "ECDSA", hash: "SHA-256" }, device.key, new TextEncoder().encode(data.challenge));
+      const proof = {
+        challenge: data.challenge, public_key: device.public_key,
+        signature: Array.from(new Uint8Array(signature)),
+      };
+      if (!enrolled) proof.invitation = invitation;
+      const result = await post("/pair", null, proof);
+      if (result.code !== 200 || !result.data?.token || !result.data.remembered) {
+        savedPage(enrolled ? "配对验证失败，请在电脑上检查已保存的手机。" : "二维码已失效，请扫描电脑上的新二维码。");
+        return;
+      }
+      connected(result.data);
+    } catch {
+      savedPage("暂时无法连接，请检查网络和电脑端共享状态。");
+    } finally {
+      button.disabled = false;
+      form.removeAttribute("aria-busy");
+    }
+  }
+
+  function connected(data) {
+    if (data.remembered) {
+      document.title = data.remembered + " · JWM Remote";
+      byId("device-hint").hidden = false;
+      byId("device-hint").textContent = "已配对 " + data.remembered + "。收藏此页，下次直接打开即可连接。";
+    }
+    session = {
+      remembered: data.remembered, token: data.token, queue: [], failures: 0, generation: 0,
+      imageBytes: 0, unchanged: 0,
+      until: Date.now() + data.session_seconds * 1000,
+    };
+    byId("route").textContent = data.relayed ? "公网中继" : "直连";
+    byId("idle-hint").textContent = `${data.idle_seconds} 秒未收到手机请求将自动断开。`;
+    saveData.checked = false;
+    permissions(data.allow_input === true);
+    ready(false);
+    byId("pair").hidden = true;
+    byId("remote").hidden = false;
+    state("connecting", "正在连接");
+    poll(session);
+  }
+
   document.body.dataset.state = "pairing";
   byId("pair-form").addEventListener("submit", async event => {
     event.preventDefault();
@@ -145,6 +285,7 @@
     const pin = byId("pin");
     const error = byId("pair-error");
     if (session || button.disabled) return;
+    if (pin.hidden) return connectDevice();
     if (!/^[0-9]{8}$/.test(pin.value)) {
       error.textContent = "请输入电脑上显示的 8 位配对码";
       return;
@@ -165,20 +306,7 @@
         button.disabled = false;
         return;
       }
-      session = {
-        token: data.token, queue: [], failures: 0, generation: 0,
-        imageBytes: 0, unchanged: 0,
-        until: Date.now() + data.session_seconds * 1000,
-      };
-      byId("route").textContent = data.relayed ? "公网中继" : "直连";
-      byId("idle-hint").textContent = `${data.idle_seconds} 秒未收到手机请求将自动断开。`;
-      saveData.checked = false;
-      permissions(data.allow_input === true);
-      ready(false);
-      byId("pair").hidden = true;
-      byId("remote").hidden = false;
-      state("connecting", "正在连接");
-      poll(session);
+      connected(data);
     } catch {
       button.disabled = false;
       error.textContent = "连接失败，请检查网络和电脑端服务";
@@ -259,6 +387,10 @@
         ready(true);
         recovery.hidden = true;
         state("connected", "已连接");
+        if (owner.remembered && !owner.bookmarkTimer) {
+          byId("bookmark-hint").hidden = false;
+          owner.bookmarkTimer = setTimeout(() => { byId("bookmark-hint").hidden = true; }, 3500);
+        }
       } else if (!owner.ready && !recovery.hidden) {
         byId("recovery-message").textContent = "网络已恢复，正在等待最新画面";
       }
@@ -649,4 +781,14 @@
   const disconnect = () => end("已断开，请在电脑上开启新会话", true);
   byId("disconnect").addEventListener("click", disconnect);
   window.addEventListener("pagehide", disconnect);
+
+  if (location.pathname === "/connect") {
+    // A scanner may open the invitation in an already open bookmark tab.
+    window.addEventListener("hashchange", () => {
+      if (location.hash.startsWith("#pair=")) location.reload();
+    });
+    const match = /^#pair=([a-f0-9]{64})$/.exec(location.hash);
+    if (location.hash) history.replaceState(null, "", location.pathname);
+    connectDevice(match?.[1]);
+  }
 })();

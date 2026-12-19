@@ -39,8 +39,14 @@ impl PhoneRelay {
 
     /// Wait for a single browser. Control never reads ahead into TLS bytes.
     pub fn accept(&self, shutdown: &AtomicBool) -> RemoteResult<Option<TcpStream>> {
-        let first = self.first.lock().unwrap().take();
-        let slot = match first {
+        // Multiple machines behind one NAT share the relay's pending
+        // handshake limit. Register one slot at a time per machine, then
+        // let all registered slots wait for browsers concurrently.
+        let mut first = self.first.lock().unwrap();
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let slot = match first.take() {
             Some(first) => first,
             None => {
                 let (slot, port) = register(&self.target, &self.key, &self.registration)?;
@@ -50,6 +56,7 @@ impl PhoneRelay {
                 slot
             }
         };
+        drop(first);
         slot.wait_for_pairing(shutdown)
     }
 }

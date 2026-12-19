@@ -15,11 +15,14 @@ use std::path::PathBuf;
 pub(crate) fn share_dialog() -> RemoteResult<()> {
     let choices = [
         "Trusted Wi-Fi  |  Connect a phone on this private network".to_owned(),
-        "Internet relay  |  Use your own phone-enabled relay from another network".to_owned(),
+        "Internet relay  |  Scan once and remember this phone until revoked".to_owned(),
+        "One-time relay  |  Pair by PIN for one session only".to_owned(),
+        "Forget paired phone  |  Revoke a saved relay pairing".to_owned(),
     ];
     let selected = match picker_ui::choose("Phone connection", &choices)? {
         Some(0) => wifi_dialog()?,
-        Some(1) => relay_dialog()?,
+        Some(index @ (1 | 2)) => relay_dialog(index == 1)?,
+        Some(3) => return forget_dialog(),
         _ => None,
     };
     let Some(mut args) = selected else {
@@ -129,7 +132,7 @@ fn key_file(value: &str) -> RemoteResult<PathBuf> {
     Ok(path)
 }
 
-fn relay_dialog() -> RemoteResult<Option<PhoneArgs>> {
+fn select_target() -> RemoteResult<Option<RelayTarget>> {
     let dir = current_remote_dir()?;
     // A broken desktop relay configuration must not prevent entering a full
     // phone route or spill the config parser's input into the dialog.
@@ -137,15 +140,37 @@ fn relay_dialog() -> RemoteResult<Option<PhoneArgs>> {
     let initial = config
         .as_ref()
         .and_then(|c| c.id.as_ref().map(|id| format!("{id}@{}", c.address)));
-    let Some(target) = prompt(
+    prompt(
         "Phone relay ID or ID@HOST[:PORT]",
         initial.as_deref().unwrap_or_default(),
         |text| target_for(text, config.as_ref()),
-    )?
-    else {
+    )
+}
+
+fn forget_dialog() -> RemoteResult<()> {
+    let Some(target) = select_target()? else {
+        return Ok(());
+    };
+    if picker_ui::confirm_action(
+        "Forget paired phone",
+        &format!("Revoke phone access for {}?", target.as_str()),
+        "Forget",
+    )? {
+        let message = if super::device::forget(&target)? {
+            "Phone access revoked. Scan a new QR to pair again."
+        } else {
+            "No phone has been saved for this relay ID."
+        };
+        picker_ui::notice("Phone pairing", message)?;
+    }
+    Ok(())
+}
+
+fn relay_dialog(remember: bool) -> RemoteResult<Option<PhoneArgs>> {
+    let Some(target) = select_target()? else {
         return Ok(None);
     };
-    let key = relay_key_path(&dir);
+    let key = relay_key_path(&current_remote_dir()?);
     let Some(path) = prompt("Relay key file", key.to_str().unwrap_or_default(), key_file)? else {
         return Ok(None);
     };
@@ -162,7 +187,10 @@ fn relay_dialog() -> RemoteResult<Option<PhoneArgs>> {
     else {
         return Ok(None);
     };
-    Ok(Some(relay_args(target, path, host)))
+    Ok(Some(PhoneArgs {
+        remember,
+        ..relay_args(target, path, host)
+    }))
 }
 
 fn relay_args(target: RelayTarget, key: PathBuf, host: String) -> PhoneArgs {

@@ -1,6 +1,11 @@
 //! Own the X11 connections on one thread. A stalled TLS client must never
 //! prevent an automatic button release or extend the lifetime of a grant.
-use super::{PhoneWindow, http::Request, lock::LockGuard};
+use super::{
+    PhoneWindow,
+    device::{Device, Proof},
+    http::Request,
+    lock::LockGuard,
+};
 use jwm::remote::{
     RemoteResult,
     key::generate_session_key,
@@ -36,8 +41,8 @@ impl FrameCache {
         let changed = if let Some(image) = jpeg
             && self.jpeg.as_deref() != Some(&image)
         {
-            // The session is capped at 30 minutes and capture at ~13 Hz.
-            self.id += 1;
+            // A remembered host may serve many sessions. Zero requests a full image.
+            self.id = self.id.wrapping_add(1).max(1);
             self.jpeg = Some(Arc::new(image));
             true
         } else {
@@ -64,12 +69,15 @@ impl FrameCache {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pair {
-    pin: String,
+#[serde(untagged, deny_unknown_fields)]
+enum Pair {
+    Pin { pin: String },
+    Device(Proof),
 }
 
 enum Grant {
+    // No browser can access the desktop until it proves possession again.
+    Standby,
     Waiting {
         pin: Zeroizing<String>,
         attempts: u8,
@@ -96,6 +104,7 @@ impl Grant {
         match self {
             Self::Waiting { until, .. } => now >= *until,
             Self::Paired { last, until, .. } => now >= *until || now.duration_since(*last) >= IDLE,
+            Self::Standby => false,
             Self::Closed => true,
         }
     }
@@ -108,6 +117,7 @@ impl Grant {
                 until, attempts, ..
             } => (false, *until, *attempts),
             Self::Paired { until, .. } => (true, *until, 0),
+            Self::Standby => return (true, 0, 0),
             Self::Closed => return (false, 0, 0),
         };
         let left = deadline.saturating_duration_since(now);
@@ -133,6 +143,10 @@ impl Grant {
             }
             return Err(401);
         }
+        Ok(self.issue(now))
+    }
+
+    fn issue(&mut self, now: Instant) -> &str {
         *self = Self::Paired {
             token: Zeroizing::new(generate_session_key().1),
             last: now,
@@ -141,7 +155,7 @@ impl Grant {
         let Self::Paired { token, .. } = self else {
             unreachable!()
         };
-        Ok(token)
+        token
     }
 
     fn authorize(&mut self, supplied: Option<&str>, now: Instant) -> bool {
@@ -160,6 +174,8 @@ impl Grant {
 
 pub(super) struct Session {
     grant: Grant,
+    device: Option<Device>,
+    checked_device: Instant,
     allow_input: bool,
     relayed: bool,
     window: Option<PhoneWindow>,
@@ -179,10 +195,18 @@ impl Session {
         guard: LockGuard,
         window: Option<PhoneWindow>,
         relayed: bool,
+        device: Option<Device>,
     ) -> Self {
         let now = Instant::now();
+        let grant = if device.as_ref().is_some_and(Device::trusted) {
+            Grant::Standby
+        } else {
+            Grant::new(pin, now)
+        };
         Self {
-            grant: Grant::new(pin, now),
+            grant,
+            device,
+            checked_device: now,
             allow_input,
             window,
             relayed,
@@ -195,10 +219,37 @@ impl Session {
         }
     }
 
+    fn disconnect(&mut self) -> RemoteResult<()> {
+        self.desktop.release()?;
+        self.last_input = None;
+        self.grant = if self.device.as_ref().is_some_and(Device::trusted) {
+            Grant::Standby
+        } else {
+            Grant::Closed
+        };
+        Ok(())
+    }
+
     pub(super) fn active(&mut self) -> RemoteResult<bool> {
         let now = Instant::now();
         if self.grant.expired(now) {
-            return Ok(false);
+            if !matches!(self.grant, Grant::Paired { .. }) {
+                return Ok(false);
+            }
+            self.disconnect()?;
+            if matches!(self.grant, Grant::Closed) {
+                return Ok(false);
+            }
+        }
+        // A separate local --forget also stops a currently connected phone.
+        if now.duration_since(self.checked_device) >= Duration::from_secs(1)
+            && let Some(device) = &self.device
+            && device.trusted()
+        {
+            if !device.still_trusted()? {
+                return Ok(false);
+            }
+            self.checked_device = now;
         }
         if self
             .last_input
@@ -227,17 +278,44 @@ impl Session {
 
     pub(super) fn handle(&mut self, request: Request) -> RemoteResult<Reply> {
         let now = Instant::now();
+        if request.path == "/challenge" {
+            let Some(device) = &mut self.device else {
+                return Ok(Reply::Status(404));
+            };
+            return Ok(Reply::Json(serde_json::to_vec(&device.challenge(now))?));
+        }
         if request.path == "/pair" {
             let Ok(attempt) = serde_json::from_slice::<Pair>(&request.body) else {
                 return Ok(Reply::Status(400));
             };
-            let token = match self.grant.pair(&attempt.pin, now) {
-                Ok(token) => token,
-                Err(code) => return Ok(Reply::Status(code)),
+            self.check_lock()?;
+            let token = match attempt {
+                Pair::Pin { pin } => match self.grant.pair(&pin, now) {
+                    Ok(token) => {
+                        // Entering a PIN never enrolls a long-lived browser.
+                        self.device = None;
+                        token
+                    }
+                    Err(code) => return Ok(Reply::Status(code)),
+                },
+                Pair::Device(proof) => {
+                    let Some(device) = &mut self.device else {
+                        return Ok(Reply::Status(401));
+                    };
+                    if self.grant.expired(now) || !device.verify(proof, now)? {
+                        return Ok(Reply::Status(401));
+                    }
+                    // Refresh or reopen takes over from the previous page.
+                    // Release its input and invalidate its token immediately.
+                    self.desktop.release()?;
+                    self.last_input = None;
+                    self.grant.issue(now)
+                }
             };
             let info = serde_json::json!({
                 "token": token, "allow_input": self.allow_input, "relayed": self.relayed,
                 "session_seconds": SESSION_LIMIT.as_secs(), "idle_seconds": IDLE.as_secs(),
+                "remembered": self.device.as_ref().map(|d| d.name.as_str()),
             });
             // A lock could have appeared since the last periodic check.
             // Do not hand out the bearer or restore focus over a lock screen.
@@ -256,8 +334,7 @@ impl Session {
         }
         match request.path.as_str() {
             "/disconnect" => {
-                self.grant = Grant::Closed;
-                self.desktop.release()?;
+                self.disconnect()?;
                 Ok(Reply::Status(204))
             }
             "/frame" => self.frame(now, request.frame_id),

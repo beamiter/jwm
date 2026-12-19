@@ -10,6 +10,7 @@ pub struct PhoneWindow {
     invitation: Option<Invitation>,
     previous_focus: u32,
     network: &'static str,
+    machine: Option<String>,
     permission: &'static str,
     pressed: bool,
     last: Option<(u64, u8)>,
@@ -17,6 +18,7 @@ pub struct PhoneWindow {
 
 struct Invitation {
     qr: Option<QrCode>,
+    remember: bool,
     pin: Zeroizing<String>,
     address: Lines,
     digest: Lines,
@@ -105,11 +107,15 @@ impl Invitation {
             (right, 74)
         };
         let qr = (!local).then(|| QrCode::new(url.as_bytes())).transpose()?;
+        let (url, remember) = url
+            .split_once('#')
+            .map_or((url, false), |(base, _)| (base, true));
         if qr.as_ref().is_some_and(|code| code.width() + 8 > side) {
             return Err(invalid("Use a larger display to show the phone QR code").into());
         }
         Ok(Self {
             qr,
+            remember,
             pin: Zeroizing::new(format!("{} {}", &pin[..4], &pin[4..])),
             address: Lines::fit(url, &d.font, width, height, false)?,
             digest: Lines::fit(
@@ -184,7 +190,18 @@ impl Invitation {
         let sha = &self.digest;
         if self.compact {
             let offset = self.side.saturating_sub(128) / 2;
-            canvas.text(x, 41 + offset, "Pairing code", 13., p.muted_ink, right);
+            canvas.text(
+                x,
+                41 + offset,
+                if self.remember {
+                    "One-time PIN"
+                } else {
+                    "Pairing code"
+                },
+                13.,
+                p.muted_ink,
+                right,
+            );
             canvas.text(x, 57 + offset, &self.pin, 28., p.ink, right);
             canvas.text(x, 89 + offset, "Verify SHA-256", 13., p.muted_ink, right);
             canvas.text(x, 105 + offset, &sha.text, sha.size, p.ink, right);
@@ -198,7 +215,9 @@ impl Invitation {
             );
         } else {
             let address_y = if url.text.lines().count() <= 2 {
-                let instruction = if self.qr.is_some() {
+                let instruction = if self.remember {
+                    "Scan once to remember this phone"
+                } else if self.qr.is_some() {
                     "Scan or open this address"
                 } else {
                     "Open on this computer only"
@@ -221,7 +240,11 @@ impl Invitation {
             canvas.text(
                 x,
                 y + 164,
-                "Enter the pairing code",
+                if self.remember {
+                    "Or use a one-time PIN"
+                } else {
+                    "Enter the pairing code"
+                },
                 18.,
                 p.muted_ink,
                 right,
@@ -244,9 +267,10 @@ impl PhoneWindow {
         pin: &str,
         fingerprint: &str,
         allow_input: bool,
-        relayed: bool,
+        relay_id: Option<&str>,
         loopback: bool,
     ) -> RemoteResult<Self> {
+        let relayed = relay_id.is_some();
         let dialog = Dialog::new("Share with phone", Mode::Phone)?;
         let invitation = Invitation::new(&dialog, url, pin, fingerprint, loopback && !relayed)?;
         let previous_focus = dialog.conn.get_input_focus()?.reply()?.focus;
@@ -258,6 +282,7 @@ impl PhoneWindow {
             dialog,
             invitation: Some(invitation),
             previous_focus,
+            machine: relay_id.map(str::to_owned),
             network: if relayed {
                 "Relay"
             } else if loopback {
@@ -384,13 +409,28 @@ impl PhoneWindow {
             };
             let (_, label_width, _) = render_ui_text_to_rgba(&mode, &d.font, detail, [255; 4]);
             let left = w.saturating_sub(pad + label_width as usize).max(pad * 2);
-            canvas.text(pad, top, d.title, size, p.ink, left - pad * 2);
+            let title = self
+                .machine
+                .as_ref()
+                .map(|name| format!("{} · {name}", d.title));
+            canvas.text(
+                pad,
+                top,
+                title.as_deref().unwrap_or(d.title),
+                size,
+                p.ink,
+                left - pad * 2,
+            );
             canvas.text(left, top + 2, &mode, detail, p.muted_ink, w - left - pad);
             invitation.draw(&mut canvas, d);
             let unit = if attempts == 1 { "attempt" } else { "attempts" };
             let mut status = format!("{}:{:02} left · {attempts} {unit}", time / 60, time % 60);
             if !compact {
-                status.push_str("   ·   Esc to stop");
+                status.push_str(if invitation.remember {
+                    "   ·   Keep QR private"
+                } else {
+                    "   ·   Esc to stop"
+                });
                 canvas.rect(
                     pad,
                     h - 66,
@@ -408,7 +448,9 @@ impl PhoneWindow {
                 w - pad - 145,
             );
         } else {
-            let (title, status) = if w < 360 {
+            let (title, status) = if time == 0 {
+                ("Waiting for phone", mode)
+            } else if w < 360 {
                 (
                     "Phone connected",
                     format!("{} · {time} min", self.permission),

@@ -63,8 +63,28 @@ impl Port {
     }
 }
 
+pub(super) fn ports(routes: &[(SocketAddr, String)]) -> RemoteResult<Vec<Port>> {
+    let mut ports = Vec::new();
+    for (index, (address, id)) in routes.iter().enumerate() {
+        if routes[..index].iter().any(|(other, name)| {
+            name == id
+                || (address.port() != 0
+                    && address.port() == other.port()
+                    && (address.ip() == other.ip()
+                        || address.ip().is_unspecified()
+                        || other.ip().is_unspecified()))
+        }) {
+            return Err(
+                "each --phone-id needs a unique ID and a dedicated --phone-listen address".into(),
+            );
+        }
+        ports.push(Port::new(*address, id)?);
+    }
+    Ok(ports)
+}
+
 pub(super) fn register(
-    port: Option<&Port>,
+    ports: &[Port],
     mut host: Control,
     body: &[u8],
     shutdown: &AtomicBool,
@@ -76,7 +96,7 @@ pub(super) fn register(
     if !valid_id(id) {
         return Err(invalid_response().into());
     }
-    let Some(port) = port.filter(|p| p.id == id) else {
+    let Some(port) = ports.iter().find(|p| p.id == id) else {
         return host.send(MessageKind::HelloAck, OFFLINE);
     };
     let session = match port.claim(*tag) {
@@ -127,6 +147,15 @@ pub(super) fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_machines_must_have_distinct_ids_and_listeners() {
+        let home = ("0.0.0.0:8443".parse().unwrap(), "home".to_string());
+        let office = ("0.0.0.0:8444".parse().unwrap(), "office".to_string());
+        assert!(ports(&[home.clone(), office.clone()]).is_ok());
+        assert!(ports(&[home.clone(), (office.0, home.1.clone())]).is_err());
+        assert!(ports(&[home, ("127.0.0.1:8443".parse().unwrap(), office.1)]).is_err());
+    }
 
     const KEY: [u8; 32] = [31; 32];
 
@@ -184,7 +213,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let shutdown = AtomicBool::new(false);
         thread::scope(|scope| {
-            scope.spawn(|| serve_with_phone(listener, &KEY, &shutdown, Some(&port)).unwrap());
+            scope.spawn(|| {
+                serve_with_phone(listener, &KEY, &shutdown, std::slice::from_ref(&port)).unwrap()
+            });
             let _stop = Stop(&shutdown);
             hello(addr, PHONE, [1; 16], "other")
                 .expect_status(OFFLINE)

@@ -118,7 +118,7 @@ button:enabled:active { transform: scale(.97); }
 }
 
 .devices { width: min(100%, 40vh); color: var(--accent); }
-#pair-form { width: 100%; text-align: center; }
+#pair-form { width: 100%; min-width: 0; overflow-wrap: anywhere; text-align: center; }
 h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
 #pair-form label { display: block; margin: .65rem 0 1.5rem; font-size: .95rem; color: var(--dim); }
 #pin {
@@ -203,6 +203,21 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
 #disconnect { background: transparent; color: var(--danger); border: 0; }
 #disconnect .icon { width: 1.15rem; }
 
+#bookmark-hint {
+  position: absolute;
+  bottom: .75rem;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: .5rem .85rem;
+  width: max-content;
+  max-width: 95%;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  font-size: .85rem;
+  pointer-events: none;
+}
 #stage { position: relative; background: #081117; overflow: hidden; }
 #screen {
   position: absolute;
@@ -296,6 +311,7 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
 #session-info dt { color: var(--dim); font-size: .8rem; }
 #session-info dd { margin: .125rem 0 0; font-size: .95rem; font-weight: 650; }
 #session-info p, #session-info small { color: var(--dim); font-size: .85rem; line-height: 1.65; }
+#session-info #device-hint { color: var(--accent); overflow-wrap: anywhere; margin-bottom: .5rem; }
 #session-info label {
   cursor: pointer;
   padding-block: .875rem;

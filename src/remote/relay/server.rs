@@ -57,7 +57,7 @@ impl Drop for Registration<'_> {
 }
 
 pub fn run_relay(listen: &str, key_file: &Path) -> RemoteResult<()> {
-    run(listen, key_file, None)
+    run(listen, key_file, &[])
 }
 
 /// Also accept browser TLS on a dedicated port while the configured phone
@@ -68,11 +68,20 @@ pub fn run_relay_with_phone(
     phone_listen: SocketAddr,
     phone_id: &str,
 ) -> RemoteResult<()> {
-    let port = phone::Port::new(phone_listen, phone_id)?;
-    run(listen, key_file, Some(&port))
+    run_relay_with_phones(listen, key_file, &[(phone_listen, phone_id.to_owned())])
 }
 
-fn run(listen: &str, key_file: &Path, phone: Option<&phone::Port>) -> RemoteResult<()> {
+/// Each machine has an explicit, stable HTTPS origin. Forward TLS untouched.
+pub fn run_relay_with_phones(
+    listen: &str,
+    key_file: &Path,
+    routes: &[(SocketAddr, String)],
+) -> RemoteResult<()> {
+    let ports = phone::ports(routes)?;
+    run(listen, key_file, &ports)
+}
+
+fn run(listen: &str, key_file: &Path, phone: &[phone::Port]) -> RemoteResult<()> {
     let key = load_relay_key(key_file)?;
     let listener = bind_listener(listen).map_err(|error| {
         io::Error::new(error.kind(), format!("cannot bind relay {listen}: {error}"))
@@ -81,21 +90,22 @@ fn run(listen: &str, key_file: &Path, phone: Option<&phone::Port>) -> RemoteResu
     signal_hook::flag::register(SIGINT, Arc::clone(&shutdown))?;
     signal_hook::flag::register(SIGTERM, Arc::clone(&shutdown))?;
     eprintln!("jwm-remote: relay listening on {}", listener.local_addr()?);
-    match phone {
-        None => serve(listener, &key, &shutdown),
-        Some(port) => serve_with_phone(listener, &key, &shutdown, Some(port)),
+    if phone.is_empty() {
+        serve(listener, &key, &shutdown)
+    } else {
+        serve_with_phone(listener, &key, &shutdown, phone)
     }
 }
 
 pub(super) fn serve(listener: TcpListener, key: &[u8], shutdown: &AtomicBool) -> RemoteResult<()> {
-    serve_with_phone(listener, key, shutdown, None)
+    serve_with_phone(listener, key, shutdown, &[])
 }
 
 fn serve_with_phone(
     listener: TcpListener,
     key: &[u8],
     shutdown: &AtomicBool,
-    phone: Option<&phone::Port>,
+    phone: &[phone::Port],
 ) -> RemoteResult<()> {
     listener.set_nonblocking(true)?;
     let rooms = Rooms::default();
@@ -155,14 +165,14 @@ fn handle(
     key: &[u8],
     rooms: &Rooms,
     shutdown: &AtomicBool,
-    phone: Option<&phone::Port>,
+    phone: &[phone::Port],
 ) -> RemoteResult<()> {
     let mut stream = connection.socket.try_clone()?;
     configure(&stream)?;
     let deadline = TcpStreamDeadline::arm(&stream, SETUP_TIMEOUT)?;
     let keys = relay_server_handshake(&mut stream, key)?;
     let mut peer = Control::new(stream, keys.into_server())?;
-    if phone.is_some() {
+    if !phone.is_empty() {
         // A role byte, 16-byte session tag and 48-byte ID can reach the
         // second padding bucket. Only the first message needs this bound.
         peer.reader.set_max_payload_len(256);

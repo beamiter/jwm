@@ -125,16 +125,23 @@ ExecStart=
 ExecStart=/usr/local/libexec/jwm-remote-relay relay --listen 0.0.0.0:48221 --relay-key-file /etc/jwm-relay/relay.key --phone-listen 0.0.0.0:8443 --phone-id home
 ```
 
-重启会断开现有连接。选择合适的时间运行 `sudo systemctl restart jwm-remote-relay`。在云安全组和主机防火墙中为手机放行入站 TCP 8443，电脑仍使用 TCP 48221。每个中继进程有一个手机入口，与桌面连接标识分开管理。请勿在 8443 端口上配置 HTTP 代理或终止 TLS。
+重启会断开现有连接。选择合适的时间运行 `sudo systemctl restart jwm-remote-relay`。在云安全组和主机防火墙中为手机放行入站 TCP 8443，电脑仍使用 TCP 48221。每个手机入口绑定一台机器和一个固定 HTTPS 端口，与桌面连接标识分开管理。请勿在 8443 端口上配置 HTTP 代理或终止 TLS。
 
-在被控电脑的 X11 会话中运行
+**多机配置**。同一台服务器可以同时接入多台电脑。用下面这行替换上面的第二条 `ExecStart`，并额外为手机放行 TCP 8444。按出现的顺序一一匹配 ID 和监听地址。每台电脑打开对应机器的共享后，手机扫描各自的二维码。已有单入口服务可以继续使用原配置。
+
+```ini
+ExecStart=/usr/local/libexec/jwm-remote-relay relay --listen 0.0.0.0:48221 --relay-key-file /etc/jwm-relay/relay.key --phone-listen 0.0.0.0:8443 --phone-id home --phone-listen 0.0.0.0:8444 --phone-id gz-office
+```
+
+在被控电脑的 X11 会话中打开 **Remote Control → Share with phone… → Internet relay**，选择机器 ID 和权限。也可以运行以下命令。第二台电脑把 `home` 换为 `gz-office`。
+
 
 ```bash
 jwm-remote phone --relay home@203.0.113.10:48221 \
-  --relay-key-file "$HOME/.config/jwm/remote/relay.key" --allow-input
+  --relay-key-file "$HOME/.config/jwm/remote/relay.key" --remember --allow-input
 ```
 
-只读时省略 `--allow-input`。保持电脑共享运行，用手机打开终端显示的 HTTPS 地址，按[手机配对指南](remote-phone.zh-CN.md#开始配对)核验证书并输入 8 位配对码。证书和私钥留在电脑上。手机无需密钥文件。若要关闭手机入口，移除上述覆盖配置，重启服务并收回 8443 的入站规则。
+只读时省略 `--allow-input`。保持电脑共享运行，按[手机配对指南](remote-phone.zh-CN.md#开始配对)扫码、核验证书并收藏连接后的页面。下次用同一浏览器打开书签即可。去掉 `--remember` 可继续使用一次性 PIN。证书和私钥留在电脑上。手机无需密钥文件。若要关闭手机入口，移除上述覆盖配置，重启服务并收回所有手机端口的入站规则。
 
 ## 3. 在两台电脑上连接
 

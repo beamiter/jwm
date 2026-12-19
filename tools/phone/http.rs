@@ -41,8 +41,8 @@ pub(super) fn read_request(stream: &mut impl BufRead, authority: &str) -> Result
     let method = request.method.ok_or(400u16)?;
     let path = request.path.ok_or(400u16)?;
     let expected = match path {
-        "/" | "/phone.js" | "/phone.css" => "GET",
-        "/pair" | "/frame" | "/input" | "/disconnect" => "POST",
+        "/" | "/connect" | "/phone.js" | "/phone.css" => "GET",
+        "/challenge" | "/pair" | "/frame" | "/input" | "/disconnect" => "POST",
         _ => return Err(404),
     };
     if method != expected {
