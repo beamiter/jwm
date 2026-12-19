@@ -106,6 +106,28 @@ result, then `Left` and `Right` to choose an action. `Enter` invokes that
 action. **If the selected notification has no actions, `Enter` dismisses
 it.** With no matches, `Enter` and `Delete` do nothing.
 
+Combine fields with ordinary words to narrow the search. For example,
+`app:mail title:backup has:actions` finds actionable mail notifications
+whose titles mention a backup. Every condition must match.
+
+| Filter | What it matches |
+| --- | --- |
+| `app:mail`, `应用：mail`, `发送者：mail` | Sending application's name |
+| `title:backup`, `标题：备份` | Title |
+| `body:failed`, `正文：失败` | Message body, including text beyond the preview |
+| `is:critical`, `状态：紧急` | Critical urgency |
+| `is:muted`, `状态：免打扰` | Toast suppressed by Do Not Disturb |
+| `has:actions`, `有：操作` | At least one action button |
+| `text:app:mail`, `文本：app:mail` | Literal `app:mail` anywhere in the sender, title or body |
+
+Both `:` and `：` work. A field takes one word. Repeat a field to match
+multiple words in it. URLs and other unrecognized prefixes remain ordinary
+text. Empty fields and unsupported values for `is` or `has` yield no results.
+
+If a sender withdraws or updates the selected notification and it drops
+out of the results, the highlight clears. Select another result with
+`Up` or `Down`, or edit the search, before using `Enter` or `Delete`.
+
 While searching, letters, digits and spaces enter text. In particular,
 `1`–`6` enter digits even when action buttons are numbered. `Backspace` edits
 the filter, `Ctrl+W` or `Ctrl+Backspace` removes the last word, and

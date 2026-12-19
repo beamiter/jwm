@@ -2337,11 +2337,14 @@ impl SystemUiState {
         };
         let query = search.unwrap_or_default();
         let normalized = query.to_lowercase();
-        let words: Vec<_> = normalized.split_whitespace().collect();
+        let terms: Vec<_> = normalized
+            .split_whitespace()
+            .map(super::notifications::SearchTerm::parse)
+            .collect();
         let mut row_icons: Vec<Option<String>> = Vec::new();
         let rows = center
             .recent()
-            .filter(|record| super::notifications::matches_search(record, &words))
+            .filter(|record| super::notifications::matches_search(record, &terms))
             .map(|record| {
                 row_icons.push(notification_row_icon(&record.app));
                 ListRow {
@@ -2413,7 +2416,7 @@ impl SystemUiState {
             NotificationEdit::Search => return,
         }
         self.resume_keyboard_viewport();
-        self.refresh_notification_center(center, super::notifications::now_unix_ms());
+        self.rebuild_notification_rows(center, super::notifications::now_unix_ms(), false);
     }
 
     pub fn refresh_notification_center(
@@ -2421,12 +2424,31 @@ impl SystemUiState {
         center: &crate::jwm::features::NotificationCenter,
         now_unix_ms: u64,
     ) {
+        self.rebuild_notification_rows(center, now_unix_ms, true);
+    }
+
+    fn rebuild_notification_rows(
+        &mut self,
+        center: &crate::jwm::features::NotificationCenter,
+        now_unix_ms: u64,
+        refreshing: bool,
+    ) {
         if !self.is_notification_center() {
             return;
         }
         let viewport = self.list_viewport_anchor();
         let mut next =
             Self::notification_rows(center, now_unix_ms, self.search_query().map(str::to_owned));
+        // A replacement can move the selected message out of a search.
+        // Keep Enter and Delete inactive through later arrivals until the
+        // user picks another result or edits the filter.
+        if refreshing
+            && let Some((ListKind::NotificationSearch, rows, old)) = self.list_panel()
+            && (!rows.is_empty() || old != 0)
+            && let Self::ListPanel { rows, selected, .. } = &mut next
+        {
+            *selected = rows.len().max(1);
+        }
         if let Some(ListRow {
             data:
                 RowData::Notification {
@@ -2594,6 +2616,7 @@ impl SystemUiState {
         ) else {
             return;
         };
+        let inactive = *selected >= rows.len();
         rows.remove(index);
         // The icons ride beside the rows; dropping one without the other
         // would misalign every row below it.
@@ -2605,7 +2628,11 @@ impl SystemUiState {
         if index < *selected {
             *selected -= 1;
         }
-        *selected = (*selected).min(rows.len().saturating_sub(1));
+        *selected = if inactive {
+            rows.len().max(1)
+        } else {
+            (*selected).min(rows.len().saturating_sub(1))
+        };
         self.restore_list_viewport_anchor(viewport);
     }
 
@@ -2642,12 +2669,13 @@ impl SystemUiState {
         };
         use crate::jwm::features::ClipboardEntry;
 
-        let needle = crate::jwm::features::clipboard::normalize_query(query);
+        let filter = crate::jwm::features::clipboard::ClipboardQuery::parse(query);
         let mut rows = Vec::new();
         let mut row_icons = Vec::new();
-        for (index, id, pinned, entry) in history.picker_entries().filter(|(_, _, _, entry)| {
-            crate::jwm::features::clipboard::matches_normalized_query(entry, &needle)
-        }) {
+        for (index, id, pinned, entry) in history
+            .picker_entries()
+            .filter(|(_, _, pinned, entry)| filter.matches(entry, *pinned))
+        {
             let icon = match entry {
                 ClipboardEntry::Png { bytes, .. } if !bytes.is_empty() => {
                     let key = memory_icon_key(bytes);
@@ -2668,7 +2696,11 @@ impl SystemUiState {
 
     /// Rebuild the open clipboard picker's rows and icons from `history`,
     /// keeping the selected copy across new arrivals, pinning and recopying.
-    fn rebuild_clipboard_rows(&mut self, history: &crate::jwm::features::ClipboardHistory) {
+    fn rebuild_clipboard_rows(
+        &mut self,
+        history: &crate::jwm::features::ClipboardHistory,
+        refreshing: bool,
+    ) {
         let viewport = self.list_viewport_anchor();
         let Self::ListPanel {
             kind,
@@ -2687,12 +2719,16 @@ impl SystemUiState {
             return;
         }
         let previous = rows.get(*selected).map(|row| row.key.clone());
+        // A pin change can remove the highlighted row from a filtered list.
+        // Never redirect Enter, Delete or Ctrl+P to its former neighbour.
+        // Keep the inactive state across an empty list and later arrivals.
+        let keep_target = refreshing && (previous.is_some() || *selected != 0);
         let (next_rows, next_icons) = Self::clipboard_rows(history, query);
         *rows = next_rows;
         *row_icons = next_icons;
         *selected = previous
             .and_then(|key| rows.iter().position(|row| row.key == key))
-            .unwrap_or(0);
+            .unwrap_or(if keep_target { rows.len().max(1) } else { 0 });
         message.clear();
         // A changed history must not be deleted using a confirmation shown
         // for an older set of entries, even if its count happened to match.
@@ -2826,7 +2862,7 @@ impl SystemUiState {
             }
         }
         self.resume_keyboard_viewport();
-        self.rebuild_clipboard_rows(history);
+        self.rebuild_clipboard_rows(history, false);
     }
 
     /// Backspace one character off the clipboard filter. A no-op on an empty
@@ -2842,7 +2878,7 @@ impl SystemUiState {
             query.pop();
         }
         self.resume_keyboard_viewport();
-        self.rebuild_clipboard_rows(history);
+        self.rebuild_clipboard_rows(history, false);
     }
 
     /// Empty search fields still consume editing shortcuts. Confirmation
@@ -2882,11 +2918,11 @@ impl SystemUiState {
             Self::ListPanel {
                 kind: ListKind::Clipboard,
                 ..
-            } => "Search clipboard history",
+            } => "Search clipboard history · is:pinned  type:image",
             Self::ListPanel {
                 kind: ListKind::NotificationSearch,
                 ..
-            } => "Search sender, title or message",
+            } => "Search notifications · app:  title:  body:  is:critical",
             Self::ListPanel {
                 kind: ListKind::Wallpaper,
                 ..
@@ -2923,7 +2959,7 @@ impl SystemUiState {
         }
         if self.is_clipboard_picker() {
             self.resume_keyboard_viewport();
-            self.rebuild_clipboard_rows(history);
+            self.rebuild_clipboard_rows(history, false);
         } else {
             self.refresh_matches();
         }
@@ -2968,7 +3004,7 @@ impl SystemUiState {
             query.clear();
         }
         self.resume_keyboard_viewport();
-        self.rebuild_clipboard_rows(history);
+        self.rebuild_clipboard_rows(history, false);
     }
 
     /// Rebuild the open clipboard picker after the history changed,
@@ -2979,7 +3015,7 @@ impl SystemUiState {
         if !self.is_clipboard_picker() {
             return;
         }
-        self.rebuild_clipboard_rows(history);
+        self.rebuild_clipboard_rows(history, true);
     }
 
     /// Replace the clipboard picker's status line.
@@ -5010,7 +5046,11 @@ impl SystemUiState {
                 *selected = 0;
                 return;
             }
-            *selected = (*selected as isize + delta).rem_euclid(rows.len() as isize) as usize;
+            *selected = if *selected >= rows.len() {
+                if delta < 0 { rows.len() - 1 } else { 0 }
+            } else {
+                (*selected as isize + delta).rem_euclid(rows.len() as isize) as usize
+            };
         } else if let Self::SessionMenu {
             entries,
             selected,
@@ -6290,7 +6330,7 @@ impl SystemUiState {
                     prompt.is_none() && rows.iter().any(|row| row.data.forget_armed());
                 OverlayParts {
                     title: if matches!(kind, ListKind::NotificationSearch | ListKind::Wallpaper | ListKind::Music | ListKind::Video) {
-                        let position = if rows.is_empty() { 0 } else { selected + 1 };
+                        let position = if *selected < rows.len() { selected + 1 } else { 0 };
                         format!("{}  ·  {position}/{}", kind.title(), rows.len())
                     } else {
                         kind.title().to_string()
@@ -6326,6 +6366,7 @@ impl SystemUiState {
                     } else if kind.notifications() && prompt.is_none() {
                         let searching = *kind == ListKind::NotificationSearch;
                         match rows.get(*selected).map(|row| &row.data) {
+                            None if searching && !rows.is_empty() => "Up/Down select a result   Esc end search   Ctrl+U clear filter",
                             None if searching => "Esc end search   Ctrl+U clear filter",
                             None => "Esc  close",
                             Some(RowData::Notification { actions, .. }) if actions.is_empty() => {
@@ -9162,6 +9203,41 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_unpin_under_a_filter_does_not_select_another_copy() {
+        let mut history = clipboard_history(&["first", "second", "third"]);
+        for index in 0..3 {
+            history.toggle_pin(index).unwrap();
+        }
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        for ch in "is:pinned type:text".chars() {
+            panel.push_clipboard_query(ch, &history);
+        }
+        assert_eq!(panel.selected_clipboard(), Some(0));
+        history.toggle_pin(0).unwrap();
+        panel.refresh_clipboard(&history);
+        assert_eq!(panel.overlay_parts().items.len(), 2);
+        assert_eq!(panel.overlay_parts().selected, None);
+        assert_eq!(panel.selected_clipboard(), None);
+        history.record("fourth", 5);
+        panel.refresh_clipboard(&history);
+        assert_eq!(panel.selected_clipboard(), None);
+        panel.move_selection(-1);
+        assert_eq!(panel.selected_clipboard(), Some(3));
+        history.toggle_pin(3).unwrap();
+        panel.refresh_clipboard(&history);
+        assert_eq!(panel.selected_clipboard(), None);
+        panel.move_selection(1);
+        assert_eq!(panel.selected_clipboard(), Some(2));
+        history.toggle_pin(2).unwrap();
+        panel.refresh_clipboard(&history);
+        history.toggle_pin(0).unwrap();
+        panel.refresh_clipboard(&history);
+        assert_eq!(panel.selected_clipboard(), None);
+        panel.clear_clipboard_query(&history);
+        assert_eq!(panel.selected_clipboard(), Some(0));
+    }
+
+    #[test]
     fn clipboard_panel_applies_one_unicode_query_to_the_whole_history() {
         let history = clipboard_history(&["RÉSUMÉ.md", "meeting notes", "résumé final.pdf"]);
         let mut panel = SystemUiState::clipboard_picker(&history);
@@ -10026,6 +10102,100 @@ mod tests {
             panel.overlay_parts().hint,
             "Esc end search   Ctrl+U clear filter"
         );
+    }
+
+    #[test]
+    fn notification_fields_distinguish_metadata_and_literal_colons() {
+        use crate::jwm::features::notifications::{
+            NotificationCenter, NotificationRequest, parse_action_args,
+        };
+
+        let mut center = NotificationCenter::new();
+        let build = center.push(
+            &NotificationRequest {
+                app: "Build System".into(),
+                summary: "Test failed".into(),
+                body: "构建 app:editor https://example.org".into(),
+                actions: parse_action_args(&serde_json::json!({"actions": ["opaque", "Retry"]})),
+                urgency: 2,
+                ..Default::default()
+            },
+            1_000,
+            false,
+        );
+        let editor = center.push(
+            &NotificationRequest {
+                app: "Editor".into(),
+                summary: "构建".into(),
+                body: "Build system test failed".into(),
+                ..Default::default()
+            },
+            2_000,
+            true,
+        );
+        let result = |query: &str| {
+            SystemUiState::notification_rows(&center, 3_000, Some(query.into()))
+                .selected_notification_cursor()
+                .map(|(id, _)| id)
+        };
+        assert_eq!(result("构建 build TEST"), Some(editor));
+        assert_eq!(result("aPP:Build title:TEST body:构建 system"), Some(build));
+        assert_eq!(
+            result("应用：Build 标题：failed 正文：构建 有：操作 状态：紧急"),
+            Some(build)
+        );
+        assert_eq!(result("is:critical has:actions"), Some(build));
+        assert_eq!(result("is:muted"), Some(editor));
+        assert_eq!(result("状态：免打扰 发送者:editor"), Some(editor));
+        assert_eq!(result("https://example.org text:app:editor"), Some(build));
+        for query in [
+            "app:",
+            "body:",
+            "title:",
+            "is:unknown",
+            "has:",
+            "opaque",
+            "app:build body:failed",
+        ] {
+            assert_eq!(result(query), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn notification_filter_never_arms_a_neighbor_after_live_replacement() {
+        use crate::jwm::features::notifications::{
+            NotificationCenter, NotificationRequest, parse_action_args,
+        };
+
+        let mut center = NotificationCenter::new();
+        let mut item = NotificationRequest {
+            summary: "Ready".into(),
+            actions: parse_action_args(&serde_json::json!({"actions": ["restart", "Restart"]})),
+            ..Default::default()
+        };
+        let other = center.push(&item, 1_000, false);
+        let id = center.push(&item, 2_000, false);
+        let mut panel =
+            SystemUiState::notification_rows(&center, 2_000, Some("title:ready".into()));
+        assert_eq!(panel.selected_notification_cursor(), Some((id, 0)));
+        item.summary = "Done".into();
+        item.replaces_id = id;
+        center.push(&item, 3_000, false);
+        panel.refresh_notification_center(&center, 3_000);
+        let overlay = panel.overlay_parts();
+        assert_eq!(overlay.selected, None);
+        assert!(overlay.title.contains("0/1"));
+        assert_eq!(panel.notification_action_at(0), None);
+        assert_eq!(panel.selected_notification(), None);
+        center.close(other);
+        panel.refresh_notification_center(&center, 4_000);
+        item.replaces_id = 0;
+        item.summary = "Ready".into();
+        let newest = center.push(&item, 5_000, false);
+        panel.refresh_notification_center(&center, 5_000);
+        assert_eq!(panel.selected_notification(), None);
+        panel.move_selection(1);
+        assert_eq!(panel.selected_notification_cursor(), Some((newest, 0)));
     }
 
     #[test]

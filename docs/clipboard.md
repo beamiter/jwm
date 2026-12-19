@@ -6,7 +6,7 @@ recent copies. Choose an entry to put it back on the clipboard.
 | Key | Action |
 | --- | --- |
 | `Up` / `Down` | move the selection |
-| type (including `c`, `d`, and spaces) | filter the list — case-insensitive substring on text, or tokens like `png` / dimensions for images |
+| type (including `c`, `d`, and spaces) | [filter the list](#find-a-copy) by phrase, pin state, content type or image dimensions |
 | `BackSpace` | delete one character from the filter |
 | `Ctrl+BackSpace` or `Ctrl+W` | delete the last word and trailing spaces |
 | `Ctrl+U` | clear the filter and show the full history |
@@ -34,6 +34,27 @@ copies will be removed and how many pins will remain. Both counts include
 copies outside your current search. If everything is pinned or nothing is
 pinned, the shortcut leaves history alone. After confirmation the picker
 keeps your filter and the system clipboard stays unchanged.
+
+## Find a copy
+
+Type `is:pinned type:text project notes` to find pinned text containing
+“project notes”. Try `type:image 1920x1080` for screenshots of that size.
+Combine any of these fields with a phrase. Every field must match.
+
+| Filter | Chinese equivalent | Matches |
+| --- | --- | --- |
+| `is:pinned` | `状态：置顶` | Pinned copies |
+| `is:unpinned` | `状态：未置顶` | Copies without a pin |
+| `type:image` | `类型：图片` | PNG images |
+| `type:text` | `类型：文本` | Text, including text that mentions an image |
+
+Fields are separate words. Both colon styles work. Other words remain
+one case-insensitive phrase in the order you typed them. To find the
+words `is:pinned` themselves, use `literal:is:pinned` or `原文：is:pinned`.
+
+If a pin change or removal takes the highlighted copy out of the results,
+choose another row with the arrows or edit the query. Until then, Enter,
+Delete and Ctrl+P leave the remaining copies alone.
 
 ## Pointer
 

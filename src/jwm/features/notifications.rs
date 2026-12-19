@@ -698,21 +698,56 @@ pub fn urgency_icon(urgency: u8) -> &'static str {
     }
 }
 
-/// Match whitespace-separated terms across user-visible fields, in any order.
-/// Ignore changing age labels and opaque action identifiers. The history caps
-/// both the number of records and the length of each field.
-pub(super) fn matches_search(record: &NotificationRecord, words: &[&str]) -> bool {
-    if words.is_empty() {
-        return true;
+/// Terms borrow their values from the normalized query for the whole list.
+pub(super) enum SearchTerm<'a> {
+    App(&'a str),
+    Title(&'a str),
+    Body(&'a str),
+    Text(&'a str),
+    Critical,
+    Muted,
+    Actions,
+    Invalid,
+}
+
+impl<'a> SearchTerm<'a> {
+    pub(super) fn parse(word: &'a str) -> Self {
+        match word.split_once([':', '：']) {
+            Some(("app" | "应用" | "发送者", value)) => Self::App(value),
+            Some(("title" | "标题", value)) => Self::Title(value),
+            Some(("body" | "正文", value)) => Self::Body(value),
+            Some(("text" | "文本", value)) => Self::Text(value),
+            Some(("is" | "状态", "critical" | "紧急")) => Self::Critical,
+            Some(("is" | "状态", "muted" | "免打扰")) => Self::Muted,
+            Some(("has" | "有", "actions" | "操作")) => Self::Actions,
+            Some(("is" | "状态" | "has" | "有", _)) => Self::Invalid,
+            _ => Self::Text(word),
+        }
     }
-    let fields = [
-        record.app.to_lowercase(),
-        record.summary.to_lowercase(),
-        record.body.to_lowercase(),
-    ];
-    words
-        .iter()
-        .all(|word| fields.iter().any(|field| field.contains(word)))
+}
+
+/// Ignore changing age labels and opaque action identifiers. Fold a field at
+/// most once per record, and skip all text work on metadata-only queries.
+pub(super) fn matches_search(record: &NotificationRecord, terms: &[SearchTerm<'_>]) -> bool {
+    use SearchTerm::*;
+    let app = std::cell::OnceCell::new();
+    let title = std::cell::OnceCell::new();
+    let body = std::cell::OnceCell::new();
+    let app = || app.get_or_init(|| record.app.to_lowercase());
+    let title = || title.get_or_init(|| record.summary.to_lowercase());
+    let body = || body.get_or_init(|| record.body.to_lowercase());
+    terms.iter().all(|term| match *term {
+        App(s) => !s.is_empty() && app().contains(s),
+        Title(s) => !s.is_empty() && title().contains(s),
+        Body(s) => !s.is_empty() && body().contains(s),
+        Text(s) => {
+            !s.is_empty() && (app().contains(s) || title().contains(s) || body().contains(s))
+        }
+        Critical => record.urgency == 2,
+        Muted => record.suppressed,
+        Actions => !record.actions.is_empty(),
+        Invalid => false,
+    })
 }
 
 /// One notification-center row: icon, app/summary, body preview, and age.
@@ -1362,7 +1397,11 @@ impl crate::jwm::Jwm {
             "notification/closed",
             serde_json::json!({ "id": id, "reason": reason.code() }),
         );
-        self.features.system_ui.remove_notification(id);
+        if reason != CloseReason::Dismissed && self.features.system_ui.searching_notifications() {
+            self.refresh_open_notification_center();
+        } else {
+            self.features.system_ui.remove_notification(id);
+        }
         self.refresh_open_control_center();
         self.repaint_open_notification_center();
         true

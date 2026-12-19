@@ -83,13 +83,22 @@ mv "$HOME/args.tmp" "$HOME/args"
     def panel():
         return FIXTURE.query(ipc, "get_system_ui")["kind"]
 
-    wait(ipc.is_socket, "IPC socket")
-    assert FIXTURE.query(ipc, "get_version")["backend"] == backend
+    # The socket may exist before the listener is ready. The first software
+    # render can also outlast one IPC read. Only repeat read-only probes.
+    def ready(query, field, expected):
+        if not ipc.is_socket():
+            return False
+        try:
+            return FIXTURE.query(ipc, query)[field] == expected
+        except (ConnectionRefusedError, TimeoutError):
+            return False
+
+    wait(lambda: ready("get_version", "backend", backend), "IPC backend")
     original = "Project\n    notes\t123"
     for text in (original, "Other text"):
         FIXTURE.command(ipc, "clipboard_record", {"text": text})
     key("ctrl+alt+v")
-    wait(lambda: panel() == "clipboard_picker", "clipboard")
+    wait(lambda: ready("get_system_ui", "kind", "clipboard_picker"), "clipboard")
     type_text("project notes")
     key("ctrl+p")
 
@@ -104,10 +113,35 @@ mv "$HOME/args.tmp" "$HOME/args"
     wait(lambda: len(copies()) == 3 and copies()[2]["pinned"], "new matching copy")
     key("Return")
     wait(lambda: not panel(), "clipboard selection")
-    assert run("xclip", "-selection", "clipboard", "-out") == original.encode()
+
+    def selection_owned():
+        # The panel closes when the offer is queued. The clipboard worker
+        # still needs to claim the X selection before xclip can read it.
+        result = subprocess.run(["xclip", "-selection", "clipboard", "-out"],
+                                env=env, capture_output=True, timeout=5)
+        if result.returncode:
+            return False
+        assert result.stdout == original.encode()
+        return True
+
+    wait(selection_owned, "clipboard ownership")
     wait(lambda: copies()[0]["pinned"], "pin survived copy")
     key("ctrl+alt+v")
     wait(lambda: panel() == "clipboard_picker", "reopened clipboard")
+    # Restrict by state and kind, then remove the highlighted row from
+    # the filter. Neither action key may target the remaining visible row.
+    type_text("is:unpinned type:text")
+    key("ctrl+p")
+    wait(lambda: copies()[1]["pinned"], "pin first unpinned text")
+    key("Delete")
+    key("Return")
+    assert panel() == "clipboard_picker" and len(copies()) == 3
+    key("ctrl+u")
+    type_text("type:text is:pinned another window")
+    key("ctrl+p")
+    wait(lambda: not copies()[1]["pinned"], "unpin filtered copy")
+    assert copies()[0]["pinned"]
+    key("ctrl+u")
     # A filtered cleanup must still drop *all* unpinned entries, keeping
     # the hidden pin, the current clipboard and the open panel intact.
     type_text("other text")
@@ -145,12 +179,35 @@ mv "$HOME/args.tmp" "$HOME/args"
             type_text("cd 1 build update")
             wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
                  "match sender, body and title")
+            key("ctrl+u")
+            type_text("app:build title:update body:cd 1")
+            wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
+                 "match explicit notification fields")
+            # A replacement leaves the search. The other result must not
+            # inherit Delete or Enter, even when it is now the only row.
+            other = FIXTURE.command(ipc, "notify", {
+                "app": "Build", "title": "Update", "body": "CD 1"
+            })["data"]["id"]
+            FIXTURE.command(ipc, "notify", {
+                "app": "Build", "title": "Wait", "body": "CD 1", "replaces_id": notice,
+                "actions": ["later", "Later", "restart", "Restart"]
+            })
+            wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] is None,
+                 "neutral selection after replacement")
+            key("Delete")
+            key("Return")
+            key("ctrl+u")
+            type_text("app:build has:actions")
+            wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == notice,
+                 "choose a notification with actions")
+            assert any(row["id"] == other
+                       for row in FIXTURE.query(ipc, "get_notifications")["notifications"])
             FIXTURE.command(ipc, "notify", {
                 "app": "Build", "title": "Updated", "body": "CD 1", "replaces_id": notice,
                 "actions": ["restart", "Restart", "later", "Remind tomorrow"]
             })
             key("Return")
-            for _ in range(8):
+            for _ in range(12):
                 event = json.loads(events.readline())
                 if event["event"] == "notification/action":
                     assert event["payload"] == {"id": notice, "action": "later"}, event

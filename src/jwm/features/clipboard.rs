@@ -423,13 +423,72 @@ pub(super) fn picker_row_with_pin(entry: &ClipboardEntry, index: usize, pinned: 
     }
 }
 
-/// The picker's type-to-filter. Text matches a case-insensitive substring of
+/// Plain content matching. Text matches a case-insensitive substring of
 /// the full payload; PNG matches a synthetic haystack (`png`, `image`, and
 /// dimension tokens). An empty query matches everything.
 #[must_use]
 pub fn matches_query(entry: &ClipboardEntry, query: &str) -> bool {
     let needle = normalize_query(query);
     matches_normalized_query(entry, &needle)
+}
+
+enum ClipboardField {
+    Pinned(bool),
+    Image(bool),
+}
+
+/// Parse once per edit. A metadata mismatch skips both the full-text scan
+/// and any thumbnail work. Unknown fields remain part of the original phrase.
+pub(super) struct ClipboardQuery {
+    fields: Vec<ClipboardField>,
+    phrase: String,
+}
+
+impl ClipboardQuery {
+    pub(super) fn parse(query: &str) -> Self {
+        let phrase = normalize_query(query);
+        let mut fields = Vec::new();
+        if let Some(("literal" | "原文", value)) = phrase.split_once([':', '：']) {
+            return Self {
+                fields,
+                phrase: value.to_owned(),
+            };
+        }
+        if !phrase.contains([':', '：']) {
+            return Self { fields, phrase };
+        }
+        // Splitting the normalized string on a single space also keeps
+        // leading and trailing separators on the user's search phrase.
+        let mut words = Vec::new();
+        for word in phrase.split(' ') {
+            match word.split_once([':', '：']) {
+                Some(("is" | "状态", "pinned" | "置顶")) => {
+                    fields.push(ClipboardField::Pinned(true))
+                }
+                Some(("is" | "状态", "unpinned" | "未置顶")) => {
+                    fields.push(ClipboardField::Pinned(false))
+                }
+                Some(("type" | "类型", "image" | "图片")) => {
+                    fields.push(ClipboardField::Image(true))
+                }
+                Some(("type" | "类型", "text" | "文本")) => {
+                    fields.push(ClipboardField::Image(false))
+                }
+                _ => words.push(word),
+            }
+        }
+        Self {
+            fields,
+            phrase: words.join(" "),
+        }
+    }
+
+    pub(super) fn matches(&self, entry: &ClipboardEntry, pinned: bool) -> bool {
+        self.fields.iter().all(|field| match field {
+            ClipboardField::Pinned(value) => *value == pinned,
+            ClipboardField::Image(value) => *value == matches!(entry, ClipboardEntry::Png { .. }),
+        }) && matches_normalized_query(entry, &self.phrase)
+    }
 }
 
 /// Normalize a picker query once before walking the bounded history. The
@@ -1193,6 +1252,62 @@ mod tests {
         assert!(!matches_query(&text_entry("wording"), "word "));
         assert!(!matches_query(&text_entry("one"), " "));
         assert!(!matches_query(&text_entry("ascii"), "非"));
+    }
+
+    #[test]
+    fn clipboard_fields_intersect_with_phrase_and_png_metadata() {
+        let mut history = ClipboardHistory::new();
+        history.record_png(&sample_png(800, 600, 2048 - 33), 0);
+        let image = history.get(0).unwrap();
+        let text = text_entry("Project\n\tnotes png 800x600");
+        for query in ["is:pinned type:image 800x600", "2.0k 类型：图片 状态：置顶"] {
+            let filter = ClipboardQuery::parse(query);
+            assert!(filter.matches(image, true), "{query}");
+            assert!(!filter.matches(image, false));
+            assert!(!filter.matches(&text, true));
+        }
+        for query in [
+            "type:text PROJECT NOTES IS:UNPINNED",
+            "状态:未置顶 类型：文本 project notes",
+        ] {
+            let filter = ClipboardQuery::parse(query);
+            assert!(filter.matches(&text, false));
+            assert!(!filter.matches(&text, true));
+            assert!(!filter.matches(image, false));
+        }
+        for query in ["type:image type:text", "is:pinned is:unpinned"] {
+            let filter = ClipboardQuery::parse(query);
+            assert!(!filter.matches(&text, false));
+            assert!(!filter.matches(image, true));
+        }
+    }
+
+    #[test]
+    fn clipboard_filters_leave_unknown_fields_and_escaped_queries_literal() {
+        let text = text_entry("is:pinned type:image is:unknown https://host wordiness");
+        for query in [
+            "literal:is:pinned type:image",
+            "原文：type:image",
+            "is:unknown",
+            "https://host",
+            "is:pin",
+        ] {
+            assert!(
+                ClipboardQuery::parse(query).matches(&text, false),
+                "{query}"
+            );
+        }
+        for query in [
+            "is:pinned",
+            "type:image",
+            "type:text word ",
+            " https://host word ",
+        ] {
+            assert!(
+                !ClipboardQuery::parse(query).matches(&text, false),
+                "{query}"
+            );
+        }
     }
 
     #[test]

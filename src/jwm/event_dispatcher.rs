@@ -1905,18 +1905,23 @@ impl Jwm {
             let (x, y) = self.last_mouse_root;
             let hit = backend.compositor_system_ui_hit_test(x, y);
             use crate::backend::api::SystemUiHitTarget;
-            // A live update can move a different window or even an app into
-            // the painted row before the next frame. Publish the new list
-            // and require a fresh click before activating anything from it.
-            if self.system_ui_dirty
-                && self.features.system_ui.is_launcher()
-                && (matches!((detail, hit), (1 | 2, SystemUiHitTarget::Item(..)))
-                    || (detail == 1
-                        && hit == SystemUiHitTarget::Preview
-                        && self.features.system_ui.is_restore_preview()))
-            {
-                self.sync_system_ui(backend);
-                return PointerPressDisposition::Consumed;
+            // An asynchronous refresh may put a different action under
+            // the pointer before the new rows are painted. Require a new
+            // click for those targets while still allowing dismissal.
+            if self.system_ui_dirty {
+                let ui = &self.features.system_ui;
+                let stale_target = match (detail, hit) {
+                    (1 | 2, SystemUiHitTarget::Item(..)) => {
+                        ui.is_launcher() || ui.is_clipboard_picker() || ui.is_notification_center()
+                    }
+                    (3, SystemUiHitTarget::Item(..)) => ui.is_clipboard_picker(),
+                    (1, SystemUiHitTarget::Preview) => ui.is_restore_preview(),
+                    _ => false,
+                };
+                if stale_target {
+                    self.sync_system_ui(backend);
+                    return PointerPressDisposition::Consumed;
+                }
             }
             if self.features.system_ui.set_preview_focus(None) {
                 self.sync_system_ui(backend);
@@ -4550,6 +4555,69 @@ mod tests {
                 .iter()
                 .all(|row| !row.contains("first") && !row.contains("second"))
         );
+    }
+
+    #[test]
+    fn arriving_copies_do_not_redirect_clicks_to_unpainted_rows() {
+        use crate::jwm::features::SystemUiState;
+
+        for button in 1..=3 {
+            let mut jwm = empty_jwm();
+            let mut backend = RenderSpyBackend::new();
+            jwm.features.clipboard.record("first", 1);
+            jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+            jwm.sync_system_ui(&mut backend);
+            jwm.features.clipboard.record("second", 2);
+            jwm.on_clipboard_history_changed();
+            let before = jwm.clipboard_json();
+            backend.system_ui_hit = SystemUiHitTarget::Item(0, 0.0);
+            <Jwm as WMController>::on_button_press(
+                &mut jwm,
+                &mut backend,
+                HitTarget::Background { output: None },
+                0,
+                button,
+                0,
+            );
+            assert!(!jwm.system_ui_dirty);
+            assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(1));
+            assert_eq!(jwm.clipboard_json(), before);
+            let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+            assert!(overlay.items[0].contains("second"));
+        }
+    }
+
+    #[test]
+    fn arriving_notifications_must_be_painted_before_dismissal() {
+        use crate::jwm::features::notifications::NotificationRequest;
+
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        let old = notification_center_with_chips(&mut jwm);
+        jwm.sync_system_ui(&mut backend);
+        let new = jwm.post_notification(
+            &mut backend,
+            &NotificationRequest {
+                summary: "New message".into(),
+                ..Default::default()
+            },
+            0,
+        );
+        assert!(jwm.system_ui_dirty);
+        backend.system_ui_hit = SystemUiHitTarget::Item(0, 0.0);
+        for count in [2, 1] {
+            <Jwm as WMController>::on_button_press(
+                &mut jwm,
+                &mut backend,
+                HitTarget::Background { output: None },
+                0,
+                2,
+                0,
+            );
+            assert_eq!(jwm.features.notifications.len(), count);
+            assert!(jwm.features.notifications.get(old).is_some());
+            assert_eq!(jwm.features.notifications.get(new).is_some(), count == 2);
+        }
     }
 
     #[test]
