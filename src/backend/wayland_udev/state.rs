@@ -496,6 +496,10 @@ pub struct JwmWaylandState {
 
     /// The X11 WM instance (set after XWayland becomes ready).
     pub x11_wm: Option<X11Wm>,
+    // The WM can request focus before XWayland has associated its root buffer.
+    // Record the predecessor seat target instead of letting a future commit
+    // take keyboard focus unconditionally.
+    pub(crate) pending_x11_keyboard_focus: Option<(WindowId, Option<ObjectId>)>,
 
     /// Map from X11Surface window_id -> our WindowId.
     pub x11_surface_to_window: HashMap<u32, WindowId>,
@@ -1320,6 +1324,13 @@ impl JwmWaylandState {
     }
 
     fn forget_surface_commit_epoch(&mut self, win: WindowId) {
+        if self
+            .pending_x11_keyboard_focus
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == win)
+        {
+            self.pending_x11_keyboard_focus = None;
+        }
         self.surface_commit_epochs.remove(&win);
     }
 
@@ -1654,6 +1665,7 @@ impl SessionLockHandler for JwmWaylandState {
         self.active_session_lock = None;
         self.lock_surfaces.clear();
         self.session_locked = true;
+        self.pending_x11_keyboard_focus = None;
         crate::backend::wayland_udev::image_copy_capture::stop_all_toplevel_capture_sessions(self);
         self.session_lock_epoch = self.session_lock_epoch.wrapping_add(1);
         self.revoke_unlocked_input();
@@ -1835,6 +1847,46 @@ impl JwmWaylandState {
                 .all(|delivery| !delivery.has_held())
             && self.im_popups.iter().all(|popup| !popup.alive())
     }
+    pub(crate) fn focus_managed_x11_window(
+        &mut self,
+        win: WindowId,
+        surface: WlSurface,
+        serial: Serial,
+    ) {
+        if self.session_locked
+            || !self.manager_allows_surface_map(win)
+            || !self.mapped_windows.contains(&win)
+        {
+            return;
+        }
+        let Some(client) = self
+            .x11_surfaces
+            .get(&win)
+            .filter(|x11| {
+                !x11.is_override_redirect()
+                    && !matches!(
+                        x11.input_model(),
+                        smithay::xwayland::xwm::WmInputModel::None
+                    )
+            })
+            .cloned()
+        else {
+            return;
+        };
+        self.set_keyboard_focus(Some(surface.clone()), serial);
+        // Popup/input-method grabs can decline a requested focus change. Do
+        // not update the X server independently of the accepted seat focus.
+        let accepted = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .as_ref()
+            == Some(&surface);
+        if accepted {
+            let _ = client.focus_x11_client();
+        }
+    }
+
     pub(crate) fn set_keyboard_focus(&mut self, focus: Option<WlSurface>, serial: Serial) {
         if self
             .seat
@@ -3387,6 +3439,13 @@ impl JwmWaylandState {
     }
 
     pub fn set_active_toplevel(&mut self, win: Option<WindowId>) {
+        if self
+            .pending_x11_keyboard_focus
+            .as_ref()
+            .is_some_and(|(pending, _)| Some(*pending) != win)
+        {
+            self.pending_x11_keyboard_focus = None;
+        }
         if self.active_toplevel == win {
             return;
         }
@@ -3838,6 +3897,7 @@ impl JwmWaylandState {
 
                 xwayland_shell_state,
                 x11_wm: None,
+                pending_x11_keyboard_focus: None,
                 x11_surface_to_window: HashMap::new(),
                 x11_surfaces: HashMap::new(),
                 pending_x11_wl_surfaces: HashMap::new(),
@@ -5064,6 +5124,39 @@ impl CompositorHandler for JwmWaylandState {
         if let Some(win) = win {
             match buf_state {
                 BufferState::NewBuffer => {
+                    if self
+                        .pending_x11_keyboard_focus
+                        .as_ref()
+                        .is_some_and(|(pending, _)| *pending == win)
+                        && self.surface_for_window(win).as_ref() == Some(surface)
+                    {
+                        let (_, predecessor) = self
+                            .pending_x11_keyboard_focus
+                            .take()
+                            .expect("checked focus intent");
+                        let seat_allows = self.seat.get_keyboard().is_some_and(|keyboard| {
+                            match keyboard.current_focus() {
+                                None => true,
+                                Some(current) => predecessor.as_ref() == Some(&current.id()),
+                            }
+                        });
+                        if self.active_toplevel == Some(win)
+                            && !self.session_locked
+                            && self.manager_allows_surface_map(win)
+                            && self.mapped_windows.contains(&win)
+                            && seat_allows
+                            && self
+                                .x11_surfaces
+                                .get(&win)
+                                .is_some_and(|x11| !x11.is_override_redirect())
+                        {
+                            self.focus_managed_x11_window(
+                                win,
+                                surface.clone(),
+                                smithay::utils::SERIAL_COUNTER.next_serial(),
+                            );
+                        }
+                    }
                     if self.manager_allows_surface_map(win) && !self.mapped_windows.contains(&win) {
                         self.invalidate_presentation_generation();
                         self.mapped_windows.insert(win);
