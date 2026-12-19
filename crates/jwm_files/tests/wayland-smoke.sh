@@ -69,10 +69,16 @@ export XDG_RUNTIME_DIR="$fixture/run" XDG_CONFIG_HOME="$fixture/config" XDG_DATA
 export WAYLAND_DISPLAY=jwm-files-test GDK_BACKEND=wayland GSK_RENDERER=cairo GTK_A11Y=test
 export JWM_FILE_SMOKE_FIXTURE="$fixture/files"
 unset DISPLAY WAYLAND_SOCKET
-# The desktop shell (also used by the fresh benchmark) must stay up across
-# the separate clients. Ubuntu's Weston 13 kiosk shell crashed after the
-# first client's successful multi-window run, before the next could connect.
-"${weston_command[@]}" --renderer=pixman --no-config \
+# Keep the same desktop shell and input seat across the independent clients.
+# Weston 13's default close fade retains extra views after the GTK process
+# exits. The multi-window tests close several toplevels together. Retire
+# their views synchronously without changing the benchmark or AT-SPI setup.
+weston_config=(--no-config)
+if [[ "$benchmark" == false && "$atspi" == false ]]; then
+  printf '[shell]\nclose-animation=none\n' >"$fixture/weston.ini"
+  weston_config=(--config="$fixture/weston.ini")
+fi
+"${weston_command[@]}" --renderer=pixman "${weston_config[@]}" \
   --socket="$WAYLAND_DISPLAY" --width=1280 --height=800 --idle-time=0 \
   --log="$weston_log" &
 weston_pid=$!
