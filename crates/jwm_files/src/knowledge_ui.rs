@@ -209,6 +209,8 @@ impl View {
         browser: &Shared,
         files: FileWidgets<'_>,
     ) -> Rc<Self> {
+        let started = std::time::Instant::now();
+        let mut marks = [std::time::Duration::ZERO; 10];
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         panel.set_widget_name("jwm-files-knowledge");
         panel.add_css_class("jwm-knowledge");
@@ -281,6 +283,7 @@ impl View {
         toolbar.append(&view_menu);
         panel.append(&toolbar);
 
+        marks[0] = started.elapsed();
         let navigation = gtk::Box::new(gtk::Orientation::Vertical, 10);
         navigation.add_css_class("jwm-knowledge-nav");
 
@@ -415,6 +418,7 @@ impl View {
         draft_card.append(&draft_revealer);
         navigation.append(&draft_card);
 
+        marks[1] = started.elapsed();
         let documents = gtk::ListBox::new();
         documents.set_widget_name("jwm-knowledge-documents");
         documents.add_css_class("jwm-knowledge-list");
@@ -467,6 +471,7 @@ impl View {
         views_card.append(&remote_sources);
         navigation.append(&views_card);
 
+        marks[2] = started.elapsed();
         let reader = gtk::TextView::builder()
             .editable(false)
             .monospace(true)
@@ -503,6 +508,7 @@ impl View {
         reader_actions_group.append(&metadata);
         reader_toolbar.append(&reader_actions_group);
         reader_column.append(&reader_toolbar);
+        marks[3] = started.elapsed();
         let editors = notes::Editors::new(&reader_column);
         let reader_stack = gtk::Stack::builder()
             .hhomogeneous(false)
@@ -510,6 +516,7 @@ impl View {
             .vexpand(true)
             .build();
         let text_reader = text_reader::Pane::new(&reader_stack, &reader);
+        marks[4] = started.elapsed();
         let pdf = pdf::Pane::new(&reader_stack);
         let image = image::Pane::new(&reader_stack);
         let media = media::Pane::new(&reader_stack);
@@ -560,6 +567,7 @@ impl View {
         reader_column.append(&excerpts_revealer);
         backlinks.mount(&reader_column);
 
+        marks[5] = started.elapsed();
         let source_pages = gtk::Stack::builder()
             .hhomogeneous(false)
             .vhomogeneous(false)
@@ -571,6 +579,7 @@ impl View {
             source_browser.mount_reader(&reader_column),
             &source_pages,
         );
+        marks[6] = started.elapsed();
         let unified_sources = unified_sources::Pane::new(window, locations, &source_pages);
         panel.append(layout.widget());
         let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
@@ -578,6 +587,7 @@ impl View {
         status.add_css_class("jwm-knowledge-status-bar");
         panel.append(&status);
         modes.add_named(&panel, Some("knowledge"));
+        marks[7] = started.elapsed();
         let view = Rc::new(Self {
             browser: Rc::downgrade(browser),
             modes: modes.downgrade(),
@@ -645,6 +655,7 @@ impl View {
             saved_excerpts: RefCell::default(),
             folder_chooser: RefCell::default(),
         });
+        marks[8] = started.elapsed();
         view.connect(window, &panel, files.selection);
         view.draft.connect(&view);
         view.search.connect(&view);
@@ -669,6 +680,18 @@ impl View {
         metadata::connect(&view);
         view.backlinks.connect(&view);
         view.excerpt_clipboard.connect(&view);
+        marks[9] = started.elapsed();
+        if std::env::var_os("JWM_FILES_KNOWLEDGE_COST_TRACE").is_some() {
+            let names = ["toolbar","navigation","search_and_views","text_reader_chrome","editor_and_text_view","media_and_excerpts","layout","unified_sources_and_stack","assemble_view","connect_callbacks"];
+            let mut previous = std::time::Duration::ZERO;
+            let mut fields = String::new();
+            for (name, mark) in names.into_iter().zip(marks) {
+                use std::fmt::Write as _;
+                let _ = write!(&mut fields, " {name}_ms={:.3}", (mark - previous).as_secs_f64() * 1000.0);
+                previous = mark;
+            }
+            eprintln!("files-knowledge-stages{fields}");
+        }
         view
     }
 
