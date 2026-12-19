@@ -1,0 +1,58 @@
+name: Verify full desktop hub after stable presented geometry
+on:
+  push:
+    branches: [diag/remote-reconnect-keys-dec19]
+    paths: ['scripts/diag-remote-reconnect-keys.py','.github/workflows/diag-remote-reconnect-keys.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install compiler and private X11 dependencies
+        timeout-minutes: 10
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev xvfb xauth \
+            libudev-dev libinput-dev libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev libxcursor-dev \
+            libxfixes-dev libxi-dev libxrandr-dev libxrender-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev xcompmgr dbus-x11 x11-utils x11-xserver-utils xdotool python3-xlib
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Verify ordinary allowed keyboard press and releases on owned X11 sessions
+        run: |
+          set -euo pipefail
+          git log -1 --format='Diagnostic %H; parents %P; tree %T'
+          test "$(git rev-parse HEAD^1)" = "159e093ba864b77ca51989536885017b8616cee3"
+          test "$(git diff --name-only HEAD^1 HEAD)" = "$(printf '%s\n' '.github/workflows/diag-remote-reconnect-keys.yml' 'scripts/diag-remote-reconnect-keys.py')"
+          /usr/bin/python3 -m py_compile 'scripts/diag-remote-reconnect-keys.py'
+          # Instrument only this ephemeral checkout, not the product tree.
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+          path = Path('src/remote/x11_viewer.rs')
+          source = path.read_text()
+          signature = '    fn release_local_grab(&mut self) -> RemoteResult<()> {'
+          assert source.count(signature) == 1
+          body = '''    #[track_caller]
+              fn release_local_grab(&mut self) -> RemoteResult<()> {
+                  if self.grabbed {
+                      let from = std::panic::Location::caller();
+                      eprintln!("diag-live-release caller_line={}", from.line());
+                  }'''
+          source = source.replace(signature, body)
+          present = '    pub(crate) fn source_presented(&mut self, geometry_epoch: u64) {'
+          assert source.count(present) == 1
+          display = '''    pub(crate) fn source_presented(&mut self, geometry_epoch: u64) {
+                  if self.presented_geometry != Some(geometry_epoch) {
+                      eprintln!("diag-presented-geometry epoch={geometry_epoch}");
+                  }'''
+          path.write_text(source.replace(present, display))
+          PY
+          cargo build --locked --no-default-features --features remote-x11,backend-x11rb --bin jwm --bin jwm-remote
+          /usr/bin/python3 -B 'scripts/diag-remote-reconnect-keys.py' target/debug/jwm-remote --jwm target/debug/jwm
