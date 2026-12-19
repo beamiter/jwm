@@ -3,7 +3,8 @@
 Use [SSH](#quickest-over-ssh) when you can log in to the desktop, a
 [private Internet relay](#internet-relay) when both desktops can only
 connect outbound, or a [direct LAN connection](#first-lan-connection)
-when the viewer can reach the host.
+when the viewer can reach the host. For a phone on the same trusted network,
+see [Phone browser](#phone-browser) · [手机遥控指南](remote-phone.zh-CN.md).
 
 ## Third-party remote desktop shortcuts
 
@@ -63,6 +64,57 @@ place the helper in `/usr/local/bin`):
 ```bash
 export PATH="/usr/local/lib/jwm/current/bin:$PATH"
 ```
+
+## Phone browser
+
+Run one foreground session on the JWM X11 desktop. Both X11RB and XCB
+use the same capture and XTEST paths. The browser page is embedded in
+`jwm-remote` with the `remote-x11` feature and needs no external assets.
+
+```bash
+jwm-remote phone --allow-lan                       # view only
+jwm-remote phone --allow-lan --allow-input         # touch and keyboard
+# Choose one local address and one active RandR monitor explicitly
+jwm-remote phone --allow-lan --allow-input --listen 192.168.1.50:48222 --monitor DP-0
+```
+
+Use a trusted private network. The listener defaults to loopback. With
+`--allow-lan` it selects a single private IPv4 address, or lists the choices
+when several are available. Wildcard and public binds are rejected. Keep
+the port off the public Internet. The desktop relay does not serve browsers.
+
+1. Scan the terminal QR code or enter the printed HTTPS URL. Only the
+   address is encoded. Protect the separate PIN and any terminal logs.
+2. Verify the server before entering the PIN. For a temporary self-signed
+   certificate, compare its SHA-256 fingerprint in the browser's certificate
+   details with the one in the terminal. Stop if verification is unavailable
+   or the values differ. Alternatively, use `--cert chain.pem --tls-key key.pem`
+   with a phone-trusted certificate covering the listening IP and an
+   owner-only PEM key.
+3. Enter the eight-digit PIN within two minutes. Five incorrect guesses
+   end the invitation. One successful pairing consumes it. The page keeps
+   its session token in memory and sends it over TLS 1.3 on each request.
+4. Tap to click, hold to right-click, drag to move a selection or window,
+   and scroll with two fingers. Use the magnifier to zoom, then pan with
+   two fingers in control mode or one in view-only mode. The keyboard
+   supports printable ASCII available in the host's first keyboard group
+   and navigation keys. Keyboard events reach the focused X11 window even
+   on another monitor. The monitor bounds apply to the image and pointer.
+5. Tap **断开** or press **Ctrl+C** on the host. Restart the command to
+   pair again after a reload. The server expires after 90 seconds without
+   authenticated requests or 30 minutes after pairing. A four-second input
+   timeout releases a held drag even while frames are still being requested.
+
+The browser receives JPEG snapshots up to 1280 × 960. There is no clipboard,
+file transfer, audio, or Wayland desktop access in this mode. Detection of
+the built-in JWM lock screen or monitor unlock prompt stops the session.
+Losing a previously observed JWM IPC connection also ends sharing. Stop
+manually before using a third-party X11 locker, which may be invisible to
+JWM. The host does not require JWM IPC on a standalone X server.
+
+To check pairing, permissions, changed frames and XTEST events on isolated
+Xvfb displays, run `python3 -B scripts/test-remote-phone.py target/debug/jwm-remote`
+with Xvfb, x11-utils, xmessage and xdotool available.
 
 ## Internet relay
 
@@ -726,12 +778,16 @@ transport loss, automatic reconnect, and cancellation during backoff.
 
 ## Security boundary
 
-Remote control is disabled until `jwm-remote host` is started. The host listens
+The [phone browser](#phone-browser) uses a separate opt-in TLS listener
+and a single-use PIN. The following desktop protocol applies to connections
+between JWM peers.
+
+Desktop sharing requires an explicit `jwm-remote host`. The host listens
 only on `127.0.0.1` by default. A non-loopback desktop listener requires the explicit
 `--allow-lan` flag. [Relay mode](#internet-relay) opens an outbound connection
 instead. X11 input requires the separate `--allow-input` flag in either mode.
 
-Every session uses a 256-bit pre-shared key, a fresh ephemeral
+Every desktop peer session uses a 256-bit pre-shared key, a fresh ephemeral
 `Noise_NNpsk2_25519_ChaChaPoly_SHA256` handshake, independent traffic keys,
 strictly increasing record sequence numbers, and ChaCha20-Poly1305 on every
 frame/input message. Shared key possession authenticates a peer, not a distinct

@@ -5,6 +5,12 @@ monorepo use independent Semantic Versions.
 
 ## [Unreleased]
 
+### Phone remote control
+
+- Share an X11 desktop or a single monitor with one phone browser on the
+  same trusted network. Pair with a short-lived PIN over HTTPS. Viewing is
+  the default, with touch gestures and keyboard input available on request.
+
 ### Desktop clock
 
 - Show the clock on every monitor. Each view follows its output and shares

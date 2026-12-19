@@ -57,6 +57,8 @@ not a new tiling paradigm and not a feature-count race.
 - Authenticated JWM-to-JWM remote viewing and XTEST control over SSH, a
   trusted LAN or a [self-hosted Internet relay](docs/remote-control.md#internet-relay)
   through `jwm-remote` (x11rb and xcb sessions).
+- [Phone browser remote](docs/remote-control.md#phone-browser) for a trusted
+  Wi-Fi network, with a one-time PIN and optional touch and keyboard control.
 - Read-only startup health checks, semantic configuration diagnostics, and
   privacy-aware support bundles.
 
@@ -485,6 +487,19 @@ and IPC error details; it excludes HOME, PATH, D-Bus addresses, process command
 lines, window titles, and arbitrary environment variables. Review
 [support bundles](docs/support-bundles.md) before attaching a
 report to a public issue.
+
+## Control JWM from a phone
+
+On the X11 desktop, run the following on a trusted LAN.
+
+```bash
+jwm-remote phone --allow-lan --allow-input
+```
+
+Scan the terminal QR code with a phone, verify the HTTPS certificate and
+enter the eight-digit PIN. Omit `--allow-input` for viewing only. Press
+**Ctrl+C** to stop. [Pairing and gestures](docs/remote-control.md#phone-browser)
+· [手机遥控指南](docs/remote-phone.zh-CN.md)
 
 ## Remote control between JWM X11 sessions
 
