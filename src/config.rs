@@ -4142,6 +4142,17 @@ impl Config {
     }
 
     pub fn get_keys(&self) -> Vec<WMKey> {
+        let mut keys = self.configured_keys();
+        self.append_fallback_keys(&mut keys);
+        keys.extend(self.tag_bindings());
+        keys
+    }
+
+    fn tag_bindings(&self) -> impl Iterator<Item = WMKey> + '_ {
+        (0..self.tags_length()).flat_map(|i| self.generate_tag_keys(i))
+    }
+
+    fn configured_keys(&self) -> Vec<WMKey> {
         let mut keys = Vec::new();
 
         let chord_is_occupied = |modifiers: Mods, key: &str| {
@@ -4197,7 +4208,10 @@ impl Config {
                 keys.push(key);
             }
         }
+        keys
+    }
 
+    fn append_fallback_keys(&self, keys: &mut Vec<WMKey>) {
         // Existing config files contain a full snapshot of the key list, so
         // newly introduced defaults are not picked up automatically. Add the
         // recorder binding only when the user has neither configured the
@@ -4374,10 +4388,6 @@ impl Config {
                 keys.push(binding);
             }
         }
-        for i in 0..self.tags_length() {
-            keys.extend(self.generate_tag_keys(i));
-        }
-        keys
     }
 
     pub fn get_rules(&self) -> Vec<WMRule> {
@@ -6655,8 +6665,9 @@ fn parse_config_snapshot(bytes: &[u8]) -> Result<toml::Value, ConfigError> {
 }
 
 /// Carry user-added shortcuts through a template replacement. Reserve both the
-/// old defaults (so retired bindings stay retired) and the new runtime keys,
-/// including generated tag shortcuts. The installed baseline must stay pristine.
+/// old defaults (so retired bindings stay retired) and the new template's
+/// explicit and generated shortcuts. Runtime fallbacks yield to user bindings
+/// and must be resolved only after the user's shortcuts have been restored.
 fn template_with_added_shortcuts(
     template: &str,
     previous: &toml::Value,
@@ -6677,8 +6688,9 @@ fn template_with_added_shortcuts(
     };
     let identity = |mask: Mods, sym| ((mask & !(Mods::CAPS | Mods::NUMLOCK)).bits(), sym);
     let mut occupied: std::collections::HashSet<_> = next
-        .get_keys()
+        .configured_keys()
         .into_iter()
+        .chain(next.tag_bindings())
         .map(|key| identity(key.mask, key.key_sym))
         .collect();
     if let Some(chord) = next.compile_chord() {
@@ -10465,6 +10477,7 @@ argument = ["duplicate"]
         let keys = updated.key_configs();
         let default_count = Config::default().key_configs().len();
         assert_eq!(keys.len(), default_count + 2);
+        assert!(updated.remote_control_fallback_keys().is_empty());
         assert!(
             matches!(&keys[default_count].argument, ArgumentConfig::StringVec(argv)
             if argv == &["jwm-remote", "connect", "--toggle"])
