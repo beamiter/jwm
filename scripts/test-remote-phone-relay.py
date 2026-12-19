@@ -20,6 +20,7 @@ import socket
 import ssl
 import subprocess
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 phone = runpy.run_path(str(HERE / 'test-remote-phone.py'))
@@ -161,8 +162,10 @@ def run(binary, work, netns):
                             'relay did not present the desktop certificate')
                     yield conn
 
-            def request(path, status, data=None, *, token=None, source=origin, reuse=None):
+            def request(path, status, data=None, *, token=None, source=origin, reuse=None, frame_id=None):
                 headers = {'Origin': source, 'Content-Type': 'application/json'}
+                if frame_id is not None:
+                    headers['X-JWM-Frame'] = str(frame_id)
                 if token:
                     headers['Authorization'] = f'Bearer {token}'
                 body = json.dumps(data).encode() if data is not None else None
@@ -170,6 +173,8 @@ def run(binary, work, netns):
                     conn.request('GET' if path == '/' else 'POST', path, body, headers)
                     with conn.getresponse() as response:
                         require(response.status == status, f'{path}: expected {status}, got {response.status}')
+                        if path == '/frame' and status == 200:
+                            require(response.getheader('X-JWM-Frame') == '1', 'unexpected static image revision')
                         return response.read()
 
             require(b'/phone.js' in request('/', 200), 'phone page missing')
@@ -181,9 +186,18 @@ def run(binary, work, netns):
                 grant = json.loads(request('/pair', 200, {'pin': pin}, reuse=conn))
                 token = grant['token']
                 require(token and grant['allow_input'] is control, 'unexpected input grant')
-                image = request('/frame', 200, token=token, reuse=conn)
+                require(grant['relayed'] is True and grant['session_seconds'] == 1800
+                        and grant['idle_seconds'] == 90, 'incorrect relay connection details')
+                image = request('/frame', 200, token=token, reuse=conn, frame_id=0)
                 require(image.startswith(b'\xff\xd8\xff') and image.endswith(b'\xff\xd9'), 'missing desktop JPEG')
-                request('/frame', 401, reuse=conn)
+                # Poll beyond the capture interval. Confirmed pixels are free,
+                # but requesting recovery must not wait for a desktop change.
+                time.sleep(.11)
+                request('/frame', 204, token=token, reuse=conn, frame_id=1)
+                time.sleep(.11)
+                recovered = request('/frame', 200, token=token, reuse=conn, frame_id=0)
+                require(image == recovered, 'unchanged JPEG unavailable after a lost response')
+                request('/frame', 401, reuse=conn, frame_id=1)
                 if mode == 'outage':
                     # Kill the private relay while a paired browser is connected.
                     # The desktop must revoke this grant, even if the browser

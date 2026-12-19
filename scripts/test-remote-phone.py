@@ -108,6 +108,8 @@ def run(binary, work, control):
         session = json.loads(request('/pair', 200, {'pin': pin}))
         token = session['token']
         require(isinstance(token, str) and token and session['allow_input'] is control, 'wrong session grant')
+        require(session['relayed'] is False and session['session_seconds'] == 1800
+                and session['idle_seconds'] == 90, 'incorrect direct connection details')
         request('/pair', 409, {'pin': pin})
         request('/frame', 401, token=token + 'x')
         request('/disconnect', 401)
