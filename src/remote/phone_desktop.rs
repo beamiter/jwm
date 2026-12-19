@@ -7,8 +7,8 @@ use super::RemoteResult;
 use super::frame::BoundedPayloadWriter;
 use super::protocol::MAX_PAYLOAD_LEN;
 use super::x11_capture::{
-    CaptureArea, CaptureOutcome, CaptureRegion, CaptureSource, ScalingPolicy, X11Capture,
-    open_display, resolve_capture_area,
+    CaptureArea, CaptureImageRecycler, CaptureOutcome, CaptureRegion, CaptureSource, CapturedFrame,
+    ScalingPolicy, X11Capture, open_display, resolve_capture_area,
 };
 use super::x11_input::{InputArea, InputEvent, InputInjector};
 use image::codecs::jpeg::JpegEncoder;
@@ -20,6 +20,7 @@ use xkbcommon::xkb::keysyms;
 
 const MAX_WIDTH: u16 = 1280;
 const MAX_HEIGHT: u16 = 960;
+const MAX_BASELINE_BYTES: usize = MAX_WIDTH as usize * MAX_HEIGHT as usize * 3;
 
 /// A single gesture or keystroke. Only a drag can span requests.
 #[derive(Debug, Deserialize)]
@@ -41,6 +42,7 @@ pub struct PhoneDesktop {
     capture: X11Capture,
     control: Option<Control>,
     source: Option<(u16, u16)>,
+    previous: Option<CapturedFrame>,
 }
 
 struct Control {
@@ -81,11 +83,12 @@ impl PhoneDesktop {
             capture,
             control,
             source: None,
+            previous: None,
         })
     }
 
-    /// Return a standalone JPEG, or no body when the damage tracker has
-    /// nothing new to send. End the session on a capture error.
+    /// Return a standalone JPEG, or no body when the previous image is
+    /// still current. End the session on a capture error.
     pub fn frame(&mut self) -> RemoteResult<Option<Vec<u8>>> {
         let CaptureOutcome::Frame(frame) = self.capture.frame()? else {
             return Ok(None);
@@ -97,12 +100,9 @@ impl PhoneDesktop {
             self.release()?;
             return Err("desktop size changed, restart phone sharing".into());
         }
-        let mut jpeg = Vec::new();
-        JpegEncoder::new_with_quality(BoundedPayloadWriter::new(&mut jpeg, MAX_PAYLOAD_LEN), 75)
-            .encode_image(&frame.image)?;
-        self.capture.image_recycler().recycle_image(frame.image);
+        let jpeg = encode_changed_frame(&mut self.previous, frame, &self.capture.image_recycler())?;
         self.source = Some(size);
-        Ok(Some(jpeg))
+        Ok(jpeg)
     }
 
     pub fn input(&mut self, input: PhoneInput) -> RemoteResult<()> {
@@ -131,6 +131,38 @@ impl PhoneDesktop {
         }
         Ok(())
     }
+}
+
+// A forced XDamage refresh or a display without damage tracking can yield
+// the same pixels again. Compare the final, cursor-composited RGB image
+// before JPEG compression. The session still handles delivery and retries.
+fn encode_changed_frame(
+    previous: &mut Option<CapturedFrame>,
+    frame: CapturedFrame,
+    recycler: &CaptureImageRecycler,
+) -> RemoteResult<Option<Vec<u8>>> {
+    if previous
+        .as_ref()
+        .is_some_and(|old| old.geometry_epoch == frame.geometry_epoch && old.image == frame.image)
+    {
+        recycler.recycle_image(frame.image);
+        return Ok(None);
+    }
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(BoundedPayloadWriter::new(&mut jpeg, MAX_PAYLOAD_LEN), 75)
+        .encode_image(&frame.image)?;
+    // Move the new baseline into place, returning the previous allocation
+    // to capture. A scaled image may still own a full-size staging buffer.
+    // In that case forget the old baseline too, so A → B → A sends both changes.
+    if let Some(old) = previous.take() {
+        recycler.recycle_image(old.image);
+    }
+    if frame.image.as_raw().capacity() <= MAX_BASELINE_BYTES {
+        *previous = Some(frame);
+    } else {
+        recycler.recycle_image(frame.image);
+    }
+    Ok(Some(jpeg))
 }
 
 impl Control {
@@ -274,6 +306,85 @@ fn key_events(sym: u32, min: u8, width: u8, symbols: &[u32]) -> Option<Vec<Input
 mod tests {
     use super::*;
     use InputEvent::{Button, Key, Pointer, ReleaseAll};
+
+    fn captured(image: image::RgbImage) -> CapturedFrame {
+        CapturedFrame {
+            geometry_epoch: 1,
+            source_width: 1920,
+            source_height: 1080,
+            image,
+        }
+    }
+
+    #[test]
+    fn static_phone_readbacks_reuse_both_allocations_and_skip_jpeg() {
+        let mut previous = None;
+        let mut recycler = CaptureImageRecycler::default();
+        let image = image::RgbImage::new(32, 16);
+        let baseline = image.as_raw().as_ptr();
+        let jpeg = encode_changed_frame(&mut previous, captured(image), &recycler)
+            .unwrap()
+            .unwrap();
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+        assert_eq!(previous.as_ref().unwrap().image.as_raw().as_ptr(), baseline);
+        let mut next = recycler.take(32, 16).unwrap();
+        let spare = next.as_ptr();
+        for _ in 0..100 {
+            let frame = captured(image::RgbImage::from_raw(32, 16, next).unwrap());
+            assert!(
+                encode_changed_frame(&mut previous, frame, &recycler)
+                    .unwrap()
+                    .is_none()
+            );
+            next = recycler.take(32, 16).unwrap();
+            assert_eq!(next.as_ptr(), spare);
+        }
+        // Even a one-channel change at the far edge must reach the encoder.
+        *next.last_mut().unwrap() = 255;
+        let frame = captured(image::RgbImage::from_raw(32, 16, next).unwrap());
+        assert!(
+            encode_changed_frame(&mut previous, frame, &recycler)
+                .unwrap()
+                .is_some()
+        );
+        let retired = recycler.take(32, 16).unwrap();
+        assert_eq!(retired.as_ptr(), baseline);
+        assert_eq!(previous.as_ref().unwrap().image.as_raw().as_ptr(), spare);
+    }
+
+    #[test]
+    fn phone_baseline_cannot_hide_geometry_changes_or_outlive_a_skipped_allocation() {
+        let mut previous = None;
+        let recycler = CaptureImageRecycler::default();
+        let mut encoded = |frame| {
+            encode_changed_frame(&mut previous, frame, &recycler)
+                .unwrap()
+                .is_some()
+        };
+        assert!(encoded(captured(image::RgbImage::new(8, 4))));
+        assert!(encoded(captured(image::RgbImage::new(4, 8))));
+        let resized = |image| CapturedFrame {
+            geometry_epoch: 2,
+            ..captured(image)
+        };
+        assert!(encoded(resized(image::RgbImage::new(4, 8))));
+        assert!(!encoded(resized(image::RgbImage::new(4, 8))));
+        let mut bytes = Vec::with_capacity(MAX_BASELINE_BYTES + 1);
+        bytes.resize(4 * 8 * 3, 255);
+        assert!(encoded(resized(
+            image::RgbImage::from_raw(4, 8, bytes).unwrap()
+        )));
+        assert!(previous.is_none());
+        assert!(
+            encode_changed_frame(
+                &mut previous,
+                resized(image::RgbImage::new(4, 8)),
+                &recycler
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
 
     #[test]
     fn phone_requests_reject_extra_fields_and_untyped_input() {

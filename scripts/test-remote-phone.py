@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the phone HTTPS API and XTEST on owned Xvfb displays.
 
-Requires Xvfb, xdotool and x11-utils (xev, xmessage). Pass the path to
+Requires Xvfb, xdotool and x11-utils (xdpyinfo, xev, xmessage). Pass the path to
 a built jwm-remote. No ambient desktop, phone, browser or CA is needed.
 """
 import argparse
@@ -16,6 +16,7 @@ import runpy
 import ssl
 import subprocess
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 launch = runpy.run_path(str(HERE / 'test-remote-viewer-e2e.py'))['launch']
@@ -29,11 +30,15 @@ def run(binary, work, control):
                         'DBUS_SESSION_BUS_ADDRESS', 'SESSION_MANAGER')
            and not k.startswith('JWM_REMOTE_')}
     with ExitStack() as cleanup:
-        server, display = launch()
+        # Force fresh readbacks of unchanged pixels in the view-only case.
+        server, display = launch(disable_damage=not control)
         cleanup.callback(stop, server)
         env.update(DISPLAY=display, LC_ALL='C', HOME=str(work), XDG_RUNTIME_DIR=str(work),
                    XDG_CONFIG_HOME=str(work / 'config'), XDG_STATE_HOME=str(work / 'state'),
                    XDG_CACHE_HOME=str(work / 'cache'), XDG_SESSION_TYPE='x11')
+        if not control:
+            extensions = subprocess.check_output(['xdpyinfo', '-queryExtensions'], env=env, timeout=5)
+            require(b'DAMAGE' not in extensions, 'Xvfb did not disable DAMAGE')
 
         def start(*args, stdout=subprocess.DEVNULL, stderr=None):
             proc = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
@@ -72,8 +77,10 @@ def run(binary, work, control):
         tls.check_hostname = False
         tls.verify_mode = ssl.CERT_NONE
 
-        def request(path, expected, data=None, *, token=None, source=origin, method='POST'):
+        def request(path, expected, data=None, *, token=None, source=origin, method='POST', frame_id=None):
             headers = {'Origin': source, 'Content-Type': 'application/json'}
+            if frame_id is not None:
+                headers['X-JWM-Frame'] = str(frame_id)
             if token is not None:
                 headers['Authorization'] = f'Bearer {token}'
             body = json.dumps(data).encode() if data is not None else None
@@ -94,6 +101,7 @@ def run(binary, work, control):
                         require(reply.headers.get_content_type() == 'image/jpeg'
                                 and payload.startswith(b'\xff\xd8\xff') and payload.endswith(b'\xff\xd9'),
                                 'missing JPEG desktop frame')
+                        return payload, reply.getheader('X-JWM-Frame')
                     return payload
 
         for path in ('/', '/phone.js', '/phone.css'):
@@ -114,10 +122,11 @@ def run(binary, work, control):
         request('/frame', 401, token=token + 'x')
         request('/disconnect', 401)
 
-        def frame():
-            return request('/frame', (200, 204), token=token)
+        def frame(confirmed=None):
+            return request('/frame', (200, 204), token=token, frame_id=confirmed)
 
-        initial = wait_for('first JPEG', frame, host, server)
+        initial, revision = wait_for('first JPEG', frame, host, server)
+        require(revision == '1', 'missing initial JPEG revision')
         request('/input', 403, tap, token=token, source='https://example.invalid')
         if not control:
             request('/input', 403, tap, token=token)
@@ -125,10 +134,17 @@ def run(binary, work, control):
                 'a rejected request moved or clicked the pointer')
 
         if not control:
+            # Poll beyond the capture rate limit. A confirmed image costs no
+            # body, but a browser that lost its image can recover immediately.
+            time.sleep(.11)
+            request('/frame', 204, token=token, frame_id=revision)
+            time.sleep(.11)
+            require(frame(0) == (initial, revision), 'lost static JPEG was not restored')
             # The cursor stays still. Mapping a window in the private desktop
             # must produce a different image even without a remote input.
             window = start('xmessage', '-bg', 'orange', '-geometry', '300x120+20+20', 'JWM phone test')
-            wait_for('changed desktop JPEG', lambda: (jpeg := frame()) and jpeg != initial, window, host, server)
+            changed, next_revision = wait_for('changed desktop JPEG', lambda: frame(revision), window, host, server)
+            require(changed != initial and next_revision == '2', 'new desktop did not advance the JPEG revision')
         else:
             def send(action, **fields):
                 request('/input', 204, {'type': action, **fields}, token=token)
