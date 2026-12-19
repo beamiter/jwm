@@ -42,6 +42,8 @@ mod askpass;
 mod backup;
 #[path = "jwm_remote_session.rs"]
 mod managed_session;
+#[path = "phone/mod.rs"]
+mod phone;
 #[path = "jwm_remote_picker.rs"]
 mod picker;
 #[path = "jwm_remote_picker_ui.rs"]
@@ -234,6 +236,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Share this X11 desktop with one phone browser over HTTPS.
+    Phone(phone::PhoneArgs),
     /// Run a headless, authenticated rendezvous for two outbound connections.
     ///
     /// Give this server only the relay access key. Keep the separate desktop
@@ -934,6 +938,7 @@ fn main() -> std::process::ExitCode {
 
 fn diagnostic_command(command: &Command) -> &'static str {
     match command {
+        Command::Phone(_) => "phone",
         Command::Relay { .. } => "relay",
         Command::Host { .. } => "host",
         Command::Connect { .. } => "connect",
@@ -1630,6 +1635,7 @@ fn run(command: Command) -> RemoteResult<()> {
 
 fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult<()> {
     match command {
+        Command::Phone(args) => phone::run(args),
         Command::Relay {
             listen,
             relay_key_file,

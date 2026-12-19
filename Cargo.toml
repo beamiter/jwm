@@ -110,7 +110,11 @@ backend-x11rb = ["x11-backends", "dep:x11rb"]
 # JWM-to-JWM remote viewing/control for X11 sessions.  The helper opens an
 # independent x11rb connection, so it works while JWM itself uses either the
 # x11rb or xcb backend.
-remote-x11 = ["dep:rayon", "dep:x11rb", "x11rb/image", "dep:sha2", "dep:chacha20poly1305", "dep:argon2", "dep:snow", "dep:zeroize", "xbar_core/x11-connection"]
+remote-x11 = [
+    "dep:rayon", "dep:x11rb", "x11rb/image", "dep:sha2", "dep:chacha20poly1305",
+    "dep:argon2", "dep:snow", "dep:zeroize", "xbar_core/x11-connection",
+    "nix/net", "dep:httparse", "dep:rustls", "dep:rcgen", "dep:qrcode", "dep:subtle",
+]
 # Opt-in NVENC encoding and hardware decoding linked to the system FFmpeg.
 remote-h264 = ["remote-x11", "dep:ffmpeg-next", "dep:libloading", "dep:gbm"]
 # Alternate JPEG encoder for controlled performance comparisons.
@@ -232,6 +236,12 @@ tempfile = "3"
 ffmpeg-next = { version = "8.1.0", default-features = false, features = ["format", "software-scaling"], optional = true }
 jpeg-encoder = { version = "0.7.1", features = ["simd"], optional = true }
 rayon = { version = "1.12", optional = true }
+# Browser-based local phone sessions use HTTPS and an ephemeral certificate.
+httparse = { version = "1.10", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"], optional = true }
+rcgen = { version = "0.14", default-features = false, features = ["ring"], optional = true }
+qrcode = { version = "0.15", default-features = false, features = ["std"], optional = true }
+subtle = { version = "2.6", optional = true }
 xcursor = "0.3.10"
 tracing = "0.1.44"
 drm-ffi = { version = "0.9.1", optional = true }

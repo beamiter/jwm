@@ -5181,7 +5181,7 @@ pub enum CaptureArea {
 /// Monitors are looked up by name on every call rather than remembered as a
 /// rectangle, so unplugging or rearranging displays moves the shared area with
 /// them instead of leaving it pointing at whatever is now in those pixels.
-fn resolve_capture_area(
+pub(super) fn resolve_capture_area(
     conn: &RustConnection,
     root: Window,
     area: &CaptureArea,

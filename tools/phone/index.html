@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>JWM Remote · 手机遥控</title>
+  <link rel="stylesheet" href="/phone.css">
+  <script defer src="/phone.js"></script>
+</head>
+<body data-state="pairing">
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="mark" viewBox="0 0 32 32">
+      <path fill="currentColor" d="M3 4h14v24H3zM20 4h9v10h-9zm0 13h9v11h-9z"/>
+      <path d="M12 10v8a3 3 0 0 1-6 0" stroke="var(--on-accent)" stroke-width="2.4" fill="none"/>
+    </symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+  </svg>
+  <main>
+    <section id="pair" aria-labelledby="pair-title">
+      <header class="masthead">
+        <div class="brand">
+          <svg aria-hidden="true" viewBox="0 0 32 32"><use href="#mark"/></svg>
+          JWM Remote
+        </div>
+        <div class="transport">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+            <path d="M12 3 4 6v6c0 4 4 8 8 9 4-1 8-5 8-9V6zM8.5 12l2.5 2.5 4.5-5"/>
+          </svg>
+          HTTPS
+        </div>
+      </header>
+      <div class="pair-layout">
+        <svg class="devices" viewBox="0 0 340 210" role="img" aria-label="手机与电脑显示同一桌面">
+          <defs>
+            <linearGradient id="sky" x1="0" y1="0" x2="0.2" y2="1">
+              <stop stop-color="#6bc7dd"/>
+              <stop offset="1" stop-color="#ecf5cc"/>
+            </linearGradient>
+            <linearGradient id="hill">
+              <stop stop-color="#15af99"/>
+              <stop offset="1" stop-color="#078179"/>
+            </linearGradient>
+            <symbol id="wallpaper" viewBox="0 0 192 112" preserveAspectRatio="xMidYMid slice">
+              <path fill="url(#sky)" d="M0 0h192v112H0z"/>
+              <circle fill="#ffedaa" cx="105" cy="48" r="21"/>
+              <path fill="#6aadb1" d="M0 81Q32 27 74 54T145 52T192 43V112H0z"/>
+              <path fill="url(#hill)" d="M0 72Q38 87 94 68T192 61V112H0z"/>
+              <path fill="#104d64" d="M0 69Q24 60 90 85T192 80V112H0z"/>
+              <path fill="#15364e" d="M0 98Q52 114 131 86T192 69V112H0z"/>
+            </symbol>
+          </defs>
+          <ellipse cx="171" cy="182" rx="139" ry="8" fill="currentColor" opacity=".09"/>
+          <g stroke="currentColor" stroke-linecap="round" fill="none">
+            <path d="M38 64C7 92 8 140 54 149M179 17C215-3 297 13 304 81" stroke-width="2" stroke-dasharray="2 7"/>
+            <path d="M29 37h14m-7-7v14m269 75h14m-7-7v14M193 9h8m-4-4v8" stroke-width="2.5"/>
+          </g>
+          <path fill="#90a9b3" d="M131 143h42l5 34h-52z"/>
+          <rect x="103" y="174" width="98" height="7" rx="3.5" fill="#53717e"/>
+          <rect x="48" y="26" width="208" height="127" rx="12" fill="#16374c"/>
+          <use href="#wallpaper" x="56" y="34" width="192" height="112"/>
+          <g fill="#15364e">
+            <rect x="220" y="65" width="64" height="120" rx="13" stroke="#d7f3ef" stroke-width="2.5"/>
+            <use href="#wallpaper" x="226" y="71" width="52" height="108"/>
+            <rect x="241" y="71" width="22" height="6" rx="3"/>
+          </g>
+          <path stroke="white" stroke-width="2" stroke-linecap="round" d="M243 174h18"/>
+          <path d="m176 97 8 28 6-9 11 11 5-5-11-11 9-6z" fill="#f8ffff" stroke="#17374c" stroke-width="2" stroke-linejoin="round"/>
+          <g fill="none" stroke="white" stroke-width="2">
+            <circle cx="244" cy="125" r="5"/><circle cx="244" cy="125" r="11" opacity=".6"/>
+          </g>
+        </svg>
+        <form id="pair-form" novalidate>
+          <h1 id="pair-title">连接到电脑</h1>
+          <label for="pin">输入电脑终端上显示的 8 位配对码</label>
+          <input id="pin" type="text" inputmode="numeric" autocomplete="one-time-code"
+                 autocorrect="off" spellcheck="false" enterkeyhint="go"
+                 pattern="[0-9]{8}" maxlength="8" placeholder="••••••••"
+                 required aria-describedby="pair-error">
+          <p id="pair-error" role="alert"></p>
+          <noscript>请在浏览器中启用 JavaScript 后重新打开页面。</noscript>
+          <button id="connect" type="submit">
+            连接桌面
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#arrow"/></svg>
+          </button>
+          <p class="privacy">请在可信网络中连接，并妥善保管配对码。</p>
+        </form>
+      </div>
+    </section>
+
+    <section id="remote" aria-label="远程桌面" hidden>
+      <header class="toolbar">
+        <svg class="logo" aria-label="JWM Remote" role="img" viewBox="0 0 32 32"><use href="#mark"/></svg>
+        <span id="status" role="status">正在连接</span>
+        <span id="mode"></span>
+        <button id="zoom" type="button" aria-pressed="false" aria-label="放大画面" title="放大画面" disabled>
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+            <circle cx="10" cy="10" r="7"/>
+            <path d="m15 15 6 6M7 10h6"/>
+            <path class="plus" d="M10 7v6"/>
+          </svg>
+        </button>
+        <button id="disconnect" type="button">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+            <path d="M12 3v9m-6-6a9 9 0 1 0 12 0"/>
+          </svg>
+          断开
+        </button>
+      </header>
+      <div id="stage">
+        <img id="screen" alt="远程电脑桌面" draggable="false">
+      </div>
+      <p class="view-hint">
+        <span class="fit-hint">旋转手机可横屏查看，双指捏合可缩放。</span>
+        <span class="zoom-hint">单指拖动可平移，轻点放大镜还原画面。</span>
+      </p>
+      <div id="controls" hidden>
+        <p class="gestures">轻点左键 · 长按右键 · 单指拖动 · <span class="fit-hint">双指滚动</span><span class="zoom-hint">双指平移</span></p>
+        <div class="keys" role="group" aria-label="远程快捷键">
+          <button type="button" data-key="Escape">Esc</button>
+          <button type="button" data-key="Tab">Tab</button>
+          <button type="button" data-key="Backspace" aria-label="退格">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+              <path d="M8 5h13v14H8l-6-7zM12 9l6 6m-6 0 6-6"/>
+            </svg>
+          </button>
+          <button type="button" data-key="Enter" aria-label="回车">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+              <path d="M20 5v9H4m5-5-5 5 5 5"/>
+            </svg>
+          </button>
+          <button id="keyboard" type="button" aria-label="英文键盘" aria-pressed="false">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+              <rect x="2" y="5" width="20" height="14" rx="2"/>
+              <path d="M6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M9 15h6"/>
+            </svg>
+          </button>
+          <button type="button" data-key="ArrowLeft" aria-label="向左">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#arrow"/></svg>
+          </button>
+          <button type="button" data-key="ArrowUp" aria-label="向上">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#arrow"/></svg>
+          </button>
+          <button type="button" data-key="ArrowDown" aria-label="向下">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#arrow"/></svg>
+          </button>
+          <button type="button" data-key="ArrowRight" aria-label="向右">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#arrow"/></svg>
+          </button>
+          <button type="button" data-key="Space">空格</button>
+        </div>
+        <input id="typing" type="text" aria-label="向电脑输入英文、数字和符号" tabindex="-1"
+               autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+      </div>
+    </section>
+  </main>
+</body>
+</html>

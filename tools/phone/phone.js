@@ -1,0 +1,413 @@
+/* Single-use browser controller. Credentials never leave this closure or enter a URL. */
+(() => {
+  "use strict";
+  const byId = id => document.getElementById(id);
+  const screen = byId("screen");
+  const stage = byId("stage");
+  const zoom = byId("zoom");
+  const typing = byId("typing");
+  const keyboard = byId("keyboard");
+  const status = byId("status");
+  let session = null;
+
+  async function post(path, owner, data) {
+    const headers = { "Content-Type": "application/json" };
+    if (owner) headers.Authorization = "Bearer " + owner.token;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const response = await fetch(path, {
+        method: "POST", headers, body: data && JSON.stringify(data),
+        mode: "same-origin", credentials: "omit", redirect: "error",
+        cache: "no-store", referrerPolicy: "same-origin", signal: controller.signal,
+        keepalive: path === "/disconnect" || data?.type === "release",
+      });
+      if (response.status !== 200) return { code: response.status };
+      return { code: 200, data: path === "/frame" ? await response.blob() : await response.json() };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function state(name, message) {
+    document.body.dataset.state = name;
+    status.textContent = message;
+  }
+
+  function notice(message) {
+    const owner = session;
+    clearTimeout(owner.noticeTimer);
+    status.textContent = message;
+    owner.noticeTimer = setTimeout(() => {
+      if (session === owner && owner.ready) status.textContent = "已连接";
+    }, 2200);
+  }
+
+  function finished(message) {
+    byId("remote").hidden = true;
+    byId("pair").hidden = false;
+    byId("pair-error").textContent = message;
+    byId("pin").disabled = true;
+    byId("connect").disabled = true;
+    byId("connect").textContent = "连接已结束";
+    state("ended", "已断开");
+  }
+
+  function end(message, disconnect = false) {
+    const owner = session;
+    if (!owner) return;
+    session = null;
+    clearTimeout(owner.timer);
+    clearTimeout(owner.noticeTimer);
+    resetGesture();
+    setZoom(false);
+    zoom.disabled = true;
+    owner.queue.length = 0;
+    typing.blur();
+    screen.removeAttribute("src");
+    if (owner.url) URL.revokeObjectURL(owner.url);
+    finished(message);
+    if (disconnect) post("/disconnect", owner).catch(() => {});
+  }
+
+  function permissions(allowed) {
+    session.control = allowed;
+    document.body.dataset.mode = allowed ? "control" : "view";
+    byId("mode").textContent = allowed ? "可控制" : "仅查看";
+    byId("controls").hidden = !allowed;
+    if (!allowed) typing.blur();
+  }
+
+  document.body.dataset.state = "pairing";
+  byId("pair-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const button = byId("connect");
+    const pin = byId("pin");
+    const error = byId("pair-error");
+    if (session || button.disabled) return;
+    if (!/^[0-9]{8}$/.test(pin.value)) {
+      error.textContent = "请输入电脑上显示的 8 位配对码";
+      return;
+    }
+    button.disabled = true;
+    byId("pair-form").setAttribute("aria-busy", "true");
+    error.textContent = "正在配对…";
+    pin.blur();
+    const request = post("/pair", null, { pin: pin.value });
+    pin.value = "";
+    try {
+      const { code, data } = await request;
+      if (code === 429 || code === 409) {
+        return finished(code === 429 ? "尝试次数过多，请在电脑上重新开启连接" : "已有设备连接，请在电脑上开启新会话");
+      }
+      if (code !== 200 || !data?.token) {
+        error.textContent = code === 401 ? "配对码不正确或已过期，请核对电脑上的配对码" : "无法配对，请检查电脑端服务";
+        button.disabled = false;
+        return;
+      }
+      session = { token: data.token, queue: [], failures: 0 };
+      permissions(data.allow_input === true);
+      byId("pair").hidden = true;
+      byId("remote").hidden = false;
+      state("connecting", "正在连接");
+      poll(session);
+    } catch {
+      button.disabled = false;
+      error.textContent = "连接失败，请检查网络和电脑端服务";
+    } finally {
+      byId("pair-form").removeAttribute("aria-busy");
+    }
+  });
+
+  async function display(owner, blob) {
+    const image = new Image();
+    const url = URL.createObjectURL(blob);
+    try {
+      image.src = url;
+      await image.decode();
+      if (session !== owner) return;
+      const resized = owner.width !== image.width || owner.height !== image.height;
+      if (owner.url && resized) interrupt();
+      screen.src = url;
+      if (owner.url) URL.revokeObjectURL(owner.url);
+      owner.url = url;
+      owner.width = image.width;
+      owner.height = image.height;
+      if (resized && zoomed) panBy(0, 0);
+    } finally {
+      if (owner.url !== url) URL.revokeObjectURL(url);
+    }
+  }
+
+  // Only one frame request or decode at a time. Never replay input on reconnect.
+  async function poll(owner) {
+    if (owner.polling || document.hidden || session !== owner) return;
+    owner.polling = true;
+    let delay = 110;
+    try {
+      const { code, data } = await post("/frame", owner);
+      if (session !== owner) return;
+      if (code === 401) return end("连接已过期，请在电脑上重新开启连接");
+      if (code === 200) await display(owner, data);
+      else if (code !== 204) throw new Error();
+      if (session !== owner || document.hidden) return;
+      owner.failures = 0;
+      if (!owner.ready && owner.url) {
+        owner.ready = true;
+        zoom.disabled = false;
+        state("connected", "已连接");
+      }
+    } catch {
+      if (session !== owner) return;
+      pause();
+      if (++owner.failures >= 12) return end("连接已中断，请检查电脑端服务", true);
+      state("retrying", "正在重连");
+      delay = Math.min(3000, 400 * owner.failures);
+    } finally {
+      owner.polling = false;
+      if (session === owner && !document.hidden) owner.timer = setTimeout(() => poll(owner), delay);
+    }
+  }
+
+  const canControl = () => session?.ready && session.control && !document.hidden;
+
+  // Preserve edge ordering even on a slow connection. Only adjacent motion can merge.
+  function send(action) {
+    if (!canControl()) return;
+    const queue = session.queue;
+    if (action.type === "move" && queue.at(-1)?.type === "move") queue.pop();
+    if (queue.length >= 48) {
+      interrupt();
+      notice("输入过快，请稍后再试");
+      return;
+    }
+    queue.push(action);
+    drain(session);
+  }
+
+  async function drain(owner) {
+    if (owner.sending) return;
+    owner.sending = true;
+    while (session === owner && owner.queue.length) {
+      const action = owner.queue.shift();
+      if (action.type === "down") owner.held = true;
+      const { code } = await post("/input", owner, action).catch(() => ({ code: 0 }));
+      if (session !== owner) return;
+      if (code === 401) return end("连接已过期，请在电脑上重新开启连接");
+      if (action.type === "release" || (code === 204 && action.type === "up")) owner.held = false;
+      if (code !== 204) {
+        interrupt();
+        if (code === 403) permissions(false);
+        notice(code === 403 ? "仅查看" : code === 422 ? "暂不支持此操作" : "输入未送达");
+      }
+    }
+    owner.sending = false;
+  }
+
+  const fingers = new Map();
+  let gesture;
+  function resetGesture() {
+    clearTimeout(gesture?.hold);
+    fingers.clear();
+    gesture = null;
+  }
+
+  function interrupt() {
+    resetGesture();
+    if (!session) return;
+    session.queue.length = 0;
+    if (session.held) {
+      session.queue.push({ type: "release" });
+      drain(session);
+    }
+  }
+
+  function pause() {
+    session.ready = false;
+    interrupt();
+    typing.blur();
+  }
+
+  // Clamp against the visible JPEG, not the letterbox. Transforming the
+  // gesture surface itself keeps the same hit test at either magnification.
+  let zoomed = false;
+  let panX = 0, panY = 0;
+  function panBy(dx, dy) {
+    const factor = 2.5;
+    const { width, height } = stage.getBoundingClientRect();
+    const scale = factor * Math.min(width / session.width, height / session.height);
+    const maxX = Math.max(0, (session.width * scale - width) / 2);
+    const maxY = Math.max(0, (session.height * scale - height) / 2);
+    panX = Math.max(-maxX, Math.min(maxX, panX + dx));
+    panY = Math.max(-maxY, Math.min(maxY, panY + dy));
+    screen.style.transform = `translate(${panX}px, ${panY}px) scale(${factor})`;
+  }
+
+  function setZoom(enabled) {
+    zoomed = enabled;
+    panX = panY = 0;
+    document.body.toggleAttribute("data-zoomed", enabled);
+    zoom.setAttribute("aria-pressed", String(enabled));
+    zoom.title = enabled ? "还原画面" : "放大画面";
+    if (enabled) panBy(0, 0);
+    else screen.style.transform = "";
+  }
+
+  zoom.addEventListener("click", () => {
+    if (!session?.url) return;
+    if (gesture) interrupt();
+    setZoom(!zoomed);
+    if (zoomed) notice(session.control ? "双指平移" : "单指平移");
+    else if (session.ready) status.textContent = "已连接";
+  });
+
+  // Map the actual contained JPEG, excluding the letterbox around it.
+  function point(event, clamp = false) {
+    const rect = screen.getBoundingClientRect();
+    const scale = Math.min(rect.width / session.width, rect.height / session.height);
+    if (!scale) return null;
+    const x = (event.clientX - rect.left - rect.width / 2) / (session.width * scale) + 0.5;
+    const y = (event.clientY - rect.top - rect.height / 2) / (session.height * scale) + 0.5;
+    if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
+    return { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) };
+  }
+
+  function center() {
+    const [a, b = a] = fingers.values();
+    return { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 };
+  }
+
+  screen.addEventListener("contextmenu", event => event.preventDefault());
+  screen.addEventListener("pointerdown", event => {
+    if (!session?.ready || document.hidden || event.button !== 0) return;
+    if (!session.control && !zoomed) return;
+    const start = point(event);
+    if (!start && !zoomed) return;
+    event.preventDefault();
+    screen.setPointerCapture(event.pointerId);
+    fingers.set(event.pointerId, event);
+    if (fingers.size === 1) {
+      if (!session.control || !start) {
+        gesture = { mode: session.control ? "wait" : "pan", ...center() };
+        return;
+      }
+      gesture = { start, first: event, mode: "tap" };
+      gesture.hold = setTimeout(() => {
+        gesture.mode = "done";
+        send({ type: "right", ...start });
+      }, 550);
+    } else {
+      clearTimeout(gesture.hold);
+      if (gesture.mode === "drag") send({ type: "release" });
+      if (fingers.size !== 2) return interrupt();
+      gesture = { mode: zoomed ? "pan" : "scroll", ...center(), start };
+    }
+  });
+
+  screen.addEventListener("pointermove", event => {
+    if (!fingers.has(event.pointerId)) return;
+    fingers.set(event.pointerId, event);
+    if (gesture.mode === "pan") {
+      const { x, y } = center();
+      panBy(x - gesture.x, y - gesture.y);
+      gesture = { mode: "pan", x, y };
+      return;
+    }
+    if (gesture.mode === "scroll") {
+      const dy = Math.max(-5, Math.min(5, Math.trunc((gesture.y - center().y) / 28)));
+      if (dy) {
+        gesture.y -= dy * 28;
+        send({ type: "scroll", dy, ...gesture.start });
+      }
+      return;
+    }
+    if (gesture.mode === "tap") {
+      const { clientX, clientY } = gesture.first;
+      if (Math.hypot(clientX - event.clientX, clientY - event.clientY) < 8) return;
+      clearTimeout(gesture.hold);
+      gesture.mode = "drag";
+      send({ type: "down", ...gesture.start });
+    }
+    if (gesture?.mode === "drag") send({ type: "move", ...point(event, true) });
+  });
+
+  screen.addEventListener("pointerup", event => {
+    if (!fingers.has(event.pointerId)) return;
+    const action = gesture.mode;
+    const start = gesture.start;
+    resetGesture();
+    if (action === "tap" && point(event)) send({ type: "tap", ...start });
+    if (action === "drag") send({ type: "up", ...point(event, true) });
+  });
+
+  for (const name of ["pointercancel", "lostpointercapture"]) {
+    screen.addEventListener(name, event => {
+      if (fingers.has(event.pointerId)) interrupt();
+    });
+  }
+
+  const key = value => send({ type: "key", key: value });
+  for (const button of document.querySelectorAll("[data-key]")) {
+    button.addEventListener("click", () => key(button.dataset.key));
+  }
+  keyboard.addEventListener("pointerdown", event => event.preventDefault());
+  keyboard.addEventListener("click", () => {
+    if (!canControl()) return;
+    if (document.activeElement === typing) typing.blur();
+    else typing.focus({ preventScroll: true });
+  });
+
+  // A sentinel lets soft keyboards delete backwards even after we consume a key.
+  const sentinel = "\u200b";
+  typing.addEventListener("focus", () => {
+    typing.value = sentinel;
+    keyboard.setAttribute("aria-pressed", "true");
+  });
+  typing.addEventListener("blur", () => {
+    typing.value = "";
+    keyboard.setAttribute("aria-pressed", "false");
+  });
+  typing.addEventListener("keydown", event => {
+    if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (["Enter", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) {
+      event.preventDefault();
+      key(event.key);
+    }
+  });
+  function consumeText(event) {
+    if (!canControl()) {
+      typing.value = "";
+      return;
+    }
+    if (event.isComposing) return;
+    const text = typing.value.replace(/^\u200b/, "");
+    typing.value = sentinel;
+    if (event.inputType?.startsWith("delete")) return key("Backspace");
+    if (!/^[ -~]*$/.test(text)) return notice("仅支持英文键盘字符");
+    if (text.length > 32) return notice("每次最多 32 个字符");
+    for (const character of text) key(character === " " ? "Space" : character);
+  }
+  typing.addEventListener("input", consumeText);
+  typing.addEventListener("compositionend", consumeText);
+
+  window.addEventListener("blur", interrupt);
+  window.addEventListener("resize", () => { if (gesture) interrupt(); });
+  new ResizeObserver(() => {
+    if (!zoomed) return;
+    if (gesture) interrupt();
+    panBy(0, 0);
+  }).observe(stage);
+  document.addEventListener("visibilitychange", () => {
+    if (!session) return;
+    clearTimeout(session.timer);
+    if (document.hidden) {
+      pause();
+    } else {
+      state("connecting", "正在连接");
+      poll(session);
+    }
+  });
+  const disconnect = () => end("已断开，请在电脑上开启新会话", true);
+  byId("disconnect").addEventListener("click", disconnect);
+  window.addEventListener("pagehide", disconnect);
+})();

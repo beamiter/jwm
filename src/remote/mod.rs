@@ -62,6 +62,7 @@ pub mod messages;
 mod pacing;
 pub mod peer_history;
 pub mod peer_probe;
+pub mod phone_desktop;
 mod pointer_repair_phase;
 mod pointer_repair_wire;
 pub mod profiles;
