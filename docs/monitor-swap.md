@@ -24,9 +24,12 @@ Both sides transfer together:
 Monitor numbers, output identities, positions, modes, scaling, and physical
 bar/dock/desktop surfaces stay on their outputs. Floating positions and restore
 rectangles translate relative to the destination work area and clamp to fit a
-smaller output. Fullscreen windows fill their new output; maximized windows
-refit its work area. In particular, normal windows in a FLOAT layout move even
-when their individual floating flag is off. Unassigned parked scratchpads stay
+smaller output. Fullscreen windows fill their new output and return to a
+position that fits their restored borders. Maximized windows refit the work
+area. A minimized tile carries its saved floating position, so you can
+restore it and switch to floating on the new monitor. Normal windows in a
+FLOAT layout move even when their individual floating flag is off.
+Unassigned parked scratchpads stay
 unassigned; monitor-owned scratchpads travel with their workspace.
 
 The usual layout persistence and restart snapshots see the exchanged state.

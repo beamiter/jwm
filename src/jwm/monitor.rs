@@ -230,6 +230,18 @@ enum VisibleMigration {
     Live,
 }
 
+// Fullscreen suppresses the live border until setfullscreen restores it.
+// Size every return slot for the decorations it will actually have on exit.
+fn restore_border_width(client: &WMClient) -> i32 {
+    if !client.state.is_fullscreen {
+        client.geometry.border_w
+    } else if client.state.no_decorations {
+        0
+    } else {
+        client.geometry.old_border_w
+    }
+}
+
 fn translate_floating_restore(client: &mut WMClient, source_work: Option<Rect>, target_work: Rect) {
     let floating = Rect::new(
         client.geometry.floating_x,
@@ -242,7 +254,7 @@ fn translate_floating_restore(client: &mut WMClient, source_work: Option<Rect>, 
             floating,
             source_work,
             target_work,
-            client.geometry.border_w,
+            restore_border_width(client),
         );
         client.geometry.floating_x = floating.x;
         client.geometry.floating_y = floating.y;
@@ -283,7 +295,7 @@ fn migrate_visible_geometry(
         client.geometry.w,
         client.geometry.h,
     );
-    let border_width = client.geometry.border_w;
+    let border_width = restore_border_width(client);
     let translate =
         |rect: Rect| translate_and_clamp_restore_rect(rect, source_work, target_work, border_width);
 
@@ -413,7 +425,7 @@ fn migrate_hidden_restore_geometry(
         return false;
     }
 
-    let border_width = client.geometry.border_w;
+    let border_width = restore_border_width(client);
     let fallback_area = source_work.unwrap_or(target_work);
     let previous_visible = client
         .geometry
@@ -462,58 +474,29 @@ fn migrate_hidden_restore_geometry(
         client.geometry.old_y = old.y;
         client.geometry.old_w = old.w;
         client.geometry.old_h = old.h;
-
-        let floating = Rect::new(
-            client.geometry.floating_x,
-            client.geometry.floating_y,
-            client.geometry.floating_w,
-            client.geometry.floating_h,
-        );
-        if let Some(floating) = valid_rect(floating) {
-            let floating =
-                translate_and_clamp_restore_rect(floating, source_work, target_work, border_width);
-            client.geometry.floating_x = floating.x;
-            client.geometry.floating_y = floating.y;
-            client.geometry.floating_w = floating.w;
-            client.geometry.floating_h = floating.h;
-        }
-    } else if client.state.is_floating || client.state.is_pip {
-        // A minimized floating client has one user-visible position. Keeping
-        // the floating slot identical prevents toggle-float after restore
-        // from resurrecting coordinates from the source output. A maximized
-        // one keeps the pre-maximize rect there instead (M4), and a window
-        // maximize promoted out of the tiling keeps its own pre-promotion
-        // floating rect, translated like the visible path does. So does a
-        // PiP window: its floating slot is the pre-PiP rect it returns to,
-        // not the corner rect it is minimized from.
-        let own_slot = || {
-            valid_rect(Rect::new(
-                client.geometry.floating_x,
-                client.geometry.floating_y,
-                client.geometry.floating_w,
-                client.geometry.floating_h,
-            ))
-            .map(|rect| {
-                translate_and_clamp_restore_rect(rect, source_work, target_work, border_width)
-            })
-        };
-        let floating = match realized_restore {
-            Some(restore) if !client.state.maximize_restore_tiled => Some(restore),
-            Some(_) => own_slot(),
-            None if client.state.is_pip => own_slot(),
-            None => Some(visible),
-        };
-        if let Some(floating) = floating {
-            client.geometry.floating_x = floating.x;
-            client.geometry.floating_y = floating.y;
-            client.geometry.floating_w = floating.w;
-            client.geometry.floating_h = floating.h;
-        }
     }
 
+    // Tiled windows may still have a saved floating position. Carry it
+    // independently of the tile, just as for a fullscreen, PiP or promoted
+    // window. A normal float remembers its visible or pre-maximize rect.
+    if !client.state.is_floating
+        || client.state.is_fullscreen
+        || client.state.is_pip
+        || (realized_restore.is_some() && client.state.maximize_restore_tiled)
+    {
+        translate_floating_restore(client, source_work, target_work);
+    } else {
+        let floating = realized_restore.unwrap_or(visible);
+        client.geometry.floating_x = floating.x;
+        client.geometry.floating_y = floating.y;
+        client.geometry.floating_w = floating.w;
+        client.geometry.floating_h = floating.h;
+    }
+
+    // Parking still uses the current border, which is zero in fullscreen.
     let total_width = visible
         .w
-        .saturating_add(border_width.max(0).saturating_mul(2));
+        .saturating_add(client.geometry.border_w.max(0).saturating_mul(2));
     let hidden_x = hidden_x_left_of_desktop(desktop_left, total_width);
     client.geometry.hidden_restore_rect = Some(visible);
     client.geometry.hidden_x = Some(hidden_x);
@@ -2835,6 +2818,40 @@ mod tests {
     }
 
     #[test]
+    fn a_minimized_tile_keeps_its_independent_float_across_monitor_moves() {
+        let mut client = WMClient::new(WindowId::from_raw(0x3a2));
+        client.state.is_hidden = true;
+        client.geometry.border_w = 2;
+        client.geometry.hidden_restore_rect = Some(MAXIMIZE_SOURCE_WORK);
+        let saved = Rect::new(160, 112, 600, 400);
+        set_floating(&mut client, saved);
+
+        assert!(migrate_hidden_restore_geometry(
+            &mut client,
+            Some(MAXIMIZE_SOURCE_WORK),
+            MAXIMIZE_TARGET_MONITOR,
+            MAXIMIZE_TARGET_WORK,
+            0,
+        ));
+        assert_eq!(floating_of(&client), Rect::new(2080, 110, 600, 400));
+        assert_eq!(
+            client.geometry.hidden_restore_rect,
+            Some(Rect::new(1920, 30, 1276, 686))
+        );
+        assert!(!client.state.is_floating);
+        assert!(client.geometry.x + client.total_width() <= 0);
+
+        assert!(migrate_hidden_restore_geometry(
+            &mut client,
+            Some(MAXIMIZE_TARGET_WORK),
+            Rect::new(0, 0, 1920, 1080),
+            MAXIMIZE_SOURCE_WORK,
+            0,
+        ));
+        assert_eq!(floating_of(&client), saved);
+    }
+
+    #[test]
     fn hidden_maximized_migration_restages_the_target_and_keeps_the_restore() {
         let restore = Rect::new(200, 132, 600, 400);
         let mut client = maximized_floating_client(restore, 2);
@@ -2971,7 +2988,9 @@ mod tests {
 
     #[test]
     fn fullscreen_migration_also_translates_the_maximize_restore_rect() {
-        let restore = Rect::new(200, 132, 600, 400);
+        // The old maximized rectangle must shrink and the pre-maximize
+        // rectangle must move inwards by the full pair of returning borders.
+        let restore = Rect::new(920, 490, 800, 530);
         let mut client = maximized_floating_client(restore, 2);
         let maximized = live_of(&client);
         client.state.is_fullscreen = true;
@@ -2983,6 +3002,9 @@ mod tests {
         client.geometry.old_w = maximized.w;
         client.geometry.old_h = maximized.h;
         set_live(&mut client, Rect::new(0, 0, 1920, 1080));
+        let mut minimized = client.clone();
+        minimized.state.is_hidden = true;
+        minimized.geometry.hidden_restore_rect = Some(live_of(&minimized));
 
         let outcome = migrate_visible_geometry(
             &mut client,
@@ -2994,19 +3016,28 @@ mod tests {
 
         assert_eq!(outcome, VisibleMigration::Live);
         assert_eq!(live_of(&client), MAXIMIZE_TARGET_MONITOR);
-        let old = Rect::new(
-            client.geometry.old_x,
-            client.geometry.old_y,
-            client.geometry.old_w,
-            client.geometry.old_h,
+        assert!(migrate_hidden_restore_geometry(
+            &mut minimized,
+            Some(MAXIMIZE_SOURCE_WORK),
+            MAXIMIZE_TARGET_MONITOR,
+            MAXIMIZE_TARGET_WORK,
+            0,
+        ));
+        assert_eq!(
+            minimized.geometry.hidden_restore_rect,
+            Some(MAXIMIZE_TARGET_MONITOR)
         );
-        assert!(inside(MAXIMIZE_TARGET_WORK, old), "{old:?}");
-        let moved_restore = client.geometry.maximize_restore_rect.unwrap();
-        assert!(
-            inside(MAXIMIZE_TARGET_WORK, moved_restore),
-            "{moved_restore:?}"
-        );
-        assert_eq!(client.state.maximized_axes(), MaximizeAxes::BOTH);
+        assert!(minimized.geometry.x + minimized.total_width() <= 0);
+        for client in [&client, &minimized] {
+            let g = &client.geometry;
+            assert_eq!(g.border_w, 0);
+            assert_eq!(g.old_border_w, 2);
+            assert_eq!((g.old_x, g.old_y, g.old_w, g.old_h), (1920, 30, 1276, 686));
+            let expected = Rect::new(2396, 186, 800, 530);
+            assert_eq!(g.maximize_restore_rect, Some(expected));
+            assert_eq!(floating_of(client), expected);
+            assert_eq!(client.state.maximized_axes(), MaximizeAxes::BOTH);
+        }
     }
 
     // Display changes on a whole JWM, driven through the handlers the

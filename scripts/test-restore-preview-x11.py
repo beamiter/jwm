@@ -28,6 +28,9 @@ def main():
         env = dict(os.environ, XDG_CONFIG_HOME=str(work / "config"),
                    XDG_RUNTIME_DIR=str(work / "runtime"),
                    XDG_CACHE_HOME=str(work / "cache"), LIBGL_ALWAYS_SOFTWARE="1")
+        # Xvfb's software EGL can lack pixmap imports. Use the same GLX
+        # path as the other picker tests unless explicitly testing an API.
+        env.setdefault("JWM_COMPOSITOR_API", "glx")
         (work / "runtime").mkdir(mode=0o700)
         # Fail clearly in sandboxes that prohibit even AF_UNIX creation,
         # before Xvfb scans tens of thousands of unavailable display numbers.
