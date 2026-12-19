@@ -1,0 +1,61 @@
+name: Files X11 cold init diagnostic: default vs no OpenGL probe
+on:
+  push:
+    branches: [diag/files-first-paint-stock-dec20]
+permissions:
+  contents: read
+jobs:
+  first-paint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        order: ['A B B A', 'B A A B']
+    env:
+      CARGO_TERM_COLOR: 'always'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install GTK and private display dependencies
+        run: |
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth dbus-x11 xdotool python3-pil
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Build the exact stock Files benchmark
+        working-directory: crates/jwm_files
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1)" = "159e093ba864b77ca51989536885017b8616cee3"
+          test "$(git diff --name-only HEAD^1 HEAD)" = '.github/workflows/diag-files-first-paint.yml'
+          git log -1 --format='Diagnostic %H; parents %P; tree %T'
+          rustc -V
+          pkg-config --modversion gtk4
+          findmnt -n -o FSTYPE -T "${TMPDIR:-/tmp}"
+          cargo test --locked --release --no-run
+      - name: Isolate X11 GTK startup paths without changing Files
+        working-directory: crates/jwm_files
+        run: |
+          set -euo pipefail
+          index=0
+          for arm in ${{ matrix.order }}; do
+            index=$((index+1))
+            cache="$(mktemp -d "$RUNNER_TEMP/files-cold-cache.XXXXXX")"
+            log="$RUNNER_TEMP/jwm-files-first-paint-$index-$arm.log"
+            printf 'Cold-cache/display diagnostic branch=%s arm=%s iteration=%s\n' "${{ matrix.order }}" "$arm" "$index"
+            env -u GDK_DISABLE XDG_CACHE_HOME="$cache" GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+              JWM_FILE_LIST_TRACE=1 JWM_FILE_FRESH_WINDOW_ENTRIES=10000 JWM_FILE_FRESH_WINDOW_SAMPLES=5 \
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+              bash -eu -c 'if test "$1" = B; then export GDK_DISABLE=gl; fi
+                           exec cargo test --locked --release bench_ui::fresh_window_benchmark -- --exact --ignored --nocapture' \
+                "files-cold-init" "$arm" 2>&1 | tee "$log"
+            test "$(grep -c 'entries=10000 first_correct_paint_ms=' "$log")" -eq 5
+            test "$(grep -c 'entries=10000 committed_paint_ms=' "$log")" -eq 5
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-cold-init-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/jwm-files-first-paint-*.log
+          if-no-files-found: warn
