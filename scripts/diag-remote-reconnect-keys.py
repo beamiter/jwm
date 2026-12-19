@@ -31,7 +31,7 @@ def pc_modifiers(server, level_five):
     server.sync()
 
 
-def run(binary, work, screenshots, jwm, with_preview):
+def run(binary, work, screenshots, jwm, arm, mixed):
     env = {k: v for k, v in os.environ.items()
            if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'WAYLAND_SOCKET')
            and not k.startswith('JWM_REMOTE_')}
@@ -46,13 +46,14 @@ def run(binary, work, screenshots, jwm, with_preview):
         stack.callback(screen.close)
         desktop = xdisplay.Display(source)
         stack.callback(desktop.close)
-        pc_modifiers(desktop, level_five=False)
-        pc_modifiers(screen, level_five=True)
-        # A spare key is bound only on the viewer at connection time.
-        desktop.change_keyboard_mapping(210, [(0, 0)])
-        screen.change_keyboard_mapping(210, [(ord('x'), ord('X'))])
-        desktop.sync()
-        screen.sync()
+        if mixed:
+            pc_modifiers(desktop, level_five=False)
+            pc_modifiers(screen, level_five=True)
+            # A spare key is bound only on the viewer at connection time.
+            desktop.change_keyboard_mapping(210, [(0, 0)])
+            screen.change_keyboard_mapping(210, [(ord('x'), ord('X'))])
+            desktop.sync()
+            screen.sync()
 
         def cmd(*args):
             return subprocess.run(args, env=env, capture_output=True, check=True,
@@ -144,17 +145,13 @@ def run(binary, work, screenshots, jwm, with_preview):
         cmd(binary, 'profile', 'init')
         cmd(binary, 'profile', 'save', 'studio', '--', 'connect', '--grab-input', '--clipboard', *route)
         original = cmd(binary, 'profile', 'show', 'studio')
-        if with_preview:
-            picker = start('preview', 'pick')
+        if arm == 'picker':
+            picker = start('control', 'pick')
             dialog()
-            send('key', 'ctrl+Return')
-            wait_for('temporary view-only', lambda: 'connected; view-only; clipboard off' in log('preview'), picker, host)
-            close_viewer()
-            wait_for('host registered again', lambda: log('host').count('registered at relay') >= 2, host)
-
-        picker = start('control', 'pick')
-        dialog()
-        send('key', 'Return')
+            send('key', 'Return')
+        else:
+            assert arm == 'cli'
+            picker = start('control', 'connect', '--grab-input', '--clipboard', *route)
         wait_for('normal control ready', lambda: 'connected; keyboard + pointer; clipboard ' in log('control'),
                  picker, host)
         assert 'clipboard off' not in log('control')
@@ -184,6 +181,10 @@ def run(binary, work, screenshots, jwm, with_preview):
             return latest == keys
 
         try:
+            send('keydown','a')
+            letter=state('plain',[38])
+            send('keyup','a')
+            assert state('plain-released',[])
             send('keydown','Shift_L')
             single=state('shift',[50])
             send('keydown','a')
@@ -191,22 +192,25 @@ def run(binary, work, screenshots, jwm, with_preview):
         finally:
             send('keyup','a','keyup','Shift_L')
             neutral=state('released',[])
-        assert rows[0]['viewer']==[50] and rows[1]['viewer']==[38,50] and rows[2]['viewer']==[]
+        assert all(row['viewer'] == row['expected'] for row in rows), rows
         assert neutral, rows
         assert all(row['focus'] for row in rows), rows
         close_viewer()
-        print(json.dumps(dict(arm="after-view-only" if with_preview else "fresh-control",
-                              shift_delivered=single,combo_delivered=combo,neutral=neutral,states=rows)),flush=True)
-        return single and combo
+        print(json.dumps(dict(arm=arm, mixed_xkb=mixed, plain_delivered=letter,
+                              shift_delivered=single,combo_delivered=combo,
+                              neutral=neutral,states=rows)),flush=True)
+        return letter and single and combo
 
 if __name__ == '__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary',type=Path)
     parser.add_argument('--jwm',type=Path,required=True)
     args=parser.parse_args()
-    verdict=[]
-    for preview in (False,True,True,False):
-        with tempfile.TemporaryDirectory(prefix="jwm-reconnect-keys-") as name:
-            verdict.append(run(args.binary.resolve(),Path(name),None,args.jwm.resolve(),preview))
-    print(json.dumps(dict(receipt="ordinary-approved-input",fresh=[verdict[0],verdict[3]],after_view_only=verdict[1:3])),flush=True)
-    assert all(verdict), "one or more ordinary remote key tests did not reach the host"
+    results=[]
+    for arm,mixed in [('cli',False),('picker',True),('picker',False),('cli',True),
+                      ('cli',True),('picker',False),('picker',True),('cli',False)]:
+        with tempfile.TemporaryDirectory(prefix="jwm-remote-entry-keys-") as name:
+            ok=run(args.binary.resolve(),Path(name),None,args.jwm.resolve(),arm,mixed)
+            results.append(dict(entry=arm,mixed_xkb=mixed,delivered=ok))
+    print(json.dumps(dict(receipt="ordinary-approved-input-by-entry-and-keymap",results=results)),flush=True)
+    assert all(row['delivered'] for row in results), "an approved input path did not deliver keys"
