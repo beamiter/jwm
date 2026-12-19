@@ -30,6 +30,9 @@ mod batch_sources;
 mod code;
 mod content_passage;
 mod draft;
+
+mod deferred;
+pub(super) use deferred::DeferredView;
 mod excerpt_clipboard;
 mod federated_sources;
 mod graph;
