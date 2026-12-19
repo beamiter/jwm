@@ -7,6 +7,9 @@ monorepo use independent Semantic Versions.
 
 ### Remote Control Hub
 
+- Press **F5** to check saved relay IDs, then combine search words with
+  `is:online`, `is:offline` or `is:unknown`. If the highlighted computer
+  leaves the results, choose a new one before connecting.
 - Preserve user-added shortcuts such as **Super+R** when an installer
   upgrade replaces the configuration template. The X11 hub uses that
   shortcut only when it is free.
@@ -16,6 +19,9 @@ monorepo use independent Semantic Versions.
 
 ### Phone remote control
 
+- Pinch to zoom up to 5× around your fingertips. Tap the percentage to
+  fit the desktop again. An unchanged desktop skips JPEG encoding even
+  when the X server cannot report which pixels changed.
 - Share an X11 desktop or a single monitor with one phone browser on a
   trusted LAN. Pair with a short-lived PIN over HTTPS. Viewing is the
   default, with touch gestures and keyboard input available on request.
@@ -54,6 +60,8 @@ monorepo use independent Semantic Versions.
 
 ### Window navigation and workspaces
 
+- Switching screens or workspaces cancels an open layout preview. A late
+  wheel event can no longer apply the preview to another workspace.
 - Scroll over Alt+Tab to select a window even on a short list. A window
   that leaves the active workspace during the gesture cannot be closed
   or focused from its old row.
@@ -85,6 +93,8 @@ monorepo use independent Semantic Versions.
 
 - In **Alt+Ctrl+V**, press **Ctrl+P** or right-click to pin text and
   screenshots for this session. New copies keep the selected item in view.
+  Use **Ctrl+Shift+Delete** to review how many copies will be cleared
+  while keeping pinned entries, including those hidden by a search.
 - In **Alt+F11**, press **Ctrl+F** or `/` to find notifications by sender,
   title or message. New arrivals follow the active filter.
 - Search clipboard history across line breaks and tabs, or by the size and
@@ -102,6 +112,9 @@ monorepo use independent Semantic Versions.
 
 - Find a specific open window by combining title, class and instance in
   **Alt+R**. Try `/class:firefox title:report` or `窗口：类名：Firefox 标题：项目`.
+- Filter by screen, workspace and state with `/screen:other tag:3 is:minimized`.
+  Results follow renamed and moved windows. If the selected window stops
+  matching, Enter waits for a new selection.
 - Search by words in any order, use `apps:` or `应用：` to limit results to
   applications, and find translated desktop names and generic names. Changing
   the display language preserves launch history.
