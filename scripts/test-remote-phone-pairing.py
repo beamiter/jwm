@@ -245,8 +245,22 @@ def run(binary, work, relay_binary):
             env=displays['office'], capture_output=True).returncode == 0, office)
         second = phone('first')
         page = second.pages[0]
-        page.goto(bookmark)
+        # A link in another site sends cross-site navigation headers. A bad
+        # link must explain the failure even without loading phone.js.
+        bad = page.goto(bookmark + '?from=chat')
+        assert bad.status == 404 and '无法打开手机遥控' in page.inner_text('body')
+        assert 'from=chat' not in page.content()
+        landing = 'https://links.invalid/'
+        page.route(landing, lambda route: route.fulfill(
+            content_type='text/html', body=f'<a href="{bookmark}/">Open JWM</a>'), times=1)
+        page.goto(landing)
+        with page.expect_response(bookmark + '/') as navigation:
+            page.tap('a')
+        site = navigation.value.request.header_value('sec-fetch-site')
+        assert site == 'cross-site', site
+        assert navigation.value.status == 200
         connected(page, 'office', 'control')
+        assert page.url == bookmark
         assert page.is_hidden('#bookmark-hint')
         display(page, '1')
         assert servers['office'].poll() is None

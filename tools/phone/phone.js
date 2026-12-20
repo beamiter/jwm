@@ -1112,13 +1112,13 @@
     disconnect();
   });
 
-  if (location.pathname === "/connect") {
+  if (location.pathname === "/connect" || location.pathname === "/connect/") {
     // A scanner may open the invitation in an already open bookmark tab.
     window.addEventListener("hashchange", () => {
       if (location.hash.startsWith("#pair=")) location.reload();
     });
     invitation = /^#pair=([a-f0-9]{64})$/.exec(location.hash)?.[1];
-    if (location.hash) history.replaceState(null, "", location.pathname);
+    if (location.hash || location.pathname !== "/connect") history.replaceState(null, "", "/connect");
     if (invitation) invitationTimer = setTimeout(() => {
       forgetInvitation();
       if (!session && !byId("connect").disabled) savedPage("请扫描电脑上的新二维码。");
