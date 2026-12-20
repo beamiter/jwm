@@ -4298,11 +4298,9 @@ fn native_knowledge_auto_attaches_current_path_and_loads_previews() {
 fn native_knowledge_reopens_exact_document_from_a_cold_process() {
     let isolated = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
     assert!(isolated.starts_with(std::env::temp_dir()));
-    let initial = match std::env::var("JWM_KNOWLEDGE_COLD_PHASE").as_deref() {
-        Ok("save") => true,
-        Ok("restore") => false,
-        _ => panic!("test requires the save or restore phase"),
-    };
+    let phase = std::env::var("JWM_KNOWLEDGE_COLD_PHASE").unwrap();
+    assert!(matches!(phase.as_str(), "save" | "restore" | "restore-other"));
+    let initial = phase == "save";
     let source = isolated.join("knowledge-cold-source");
     let expected = "# Exact checkpoint\n\n唯一的恢复证据。\n";
     if initial {
@@ -4339,10 +4337,17 @@ fn native_knowledge_reopens_exact_document_from_a_cold_process() {
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.register(gio::Cancellable::NONE).unwrap();
+    let launch_path = if phase == "restore-other" {
+        let other = isolated.join("unrelated-files-folder");
+        fs::create_dir_all(&other).unwrap();
+        other
+    } else {
+        source.clone()
+    };
     crate::open_window(
         &app,
-        &source,
-        &source,
+        &launch_path,
+        &launch_path,
         &[],
         &crate::copy_ui::CopyBuffer::default(),
     );
@@ -4380,6 +4385,10 @@ fn native_knowledge_reopens_exact_document_from_a_cold_process() {
     if let Some(previous) = previous {
         assert_eq!(saved, previous);
     }
-    println!("KNOWLEDGE_COLD phase={} pid={}", if initial { "save" } else { "restore" }, std::process::id());
+    let store = Store::from_environment().unwrap();
+    let roots = store.roots(SpaceId::from_raw(saved.space_id.unwrap())).unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].path, source);
+    println!("KNOWLEDGE_COLD phase={phase} pid={}", std::process::id());
     window.destroy();
 }

@@ -33,7 +33,7 @@ jobs:
             source="$candidate"
             [[ "$variant" != previous ]] || source="$RUNNER_TEMP/previous"
             knowledge_root=$(mktemp -d)
-            for phase in save restore; do
+            for phase in save restore restore-other; do
               echo "KNOWLEDGE_VARIANT $variant phase=$phase"
               if JWM_KNOWLEDGE_COLD_PHASE="$phase" \
                 XDG_DATA_HOME="$knowledge_root/data" XDG_STATE_HOME="$knowledge_root/state" \
