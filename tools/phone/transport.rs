@@ -272,11 +272,21 @@ struct Persistent<'a>(&'a AtomicUsize);
 
 impl<'a> Persistent<'a> {
     fn acquire(pool: &'a AtomicUsize) -> Option<Self> {
-        pool.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < 2).then_some(n + 1)
-        })
-        .ok()
-        .map(|_| Self(pool))
+        let mut active = pool.load(Ordering::Relaxed);
+        loop {
+            if active >= 2 {
+                return None;
+            }
+            match pool.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(pool)),
+                Err(current) => active = current,
+            }
+        }
     }
 }
 
