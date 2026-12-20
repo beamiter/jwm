@@ -1739,6 +1739,78 @@ impl<C: CompositorConnection> Compositor<C> {
         }
     }
 
+    // Diagnostic benchmark only: neither timed arm replaces the cache or
+    // presents anything. Sync before and after to delimit software GL work.
+    fn diag_bench_glass_blur(&self, palette: &UiPalette, bounds: [f32; 4]) {
+        use super::diag_frame_glass_roi as roi;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+
+        fn cpu() -> u64 {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            let status = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) };
+            assert_eq!(status, 0);
+            t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+        }
+
+        let [x, y, w, h] = bounds;
+        let Some(glass) = palette.glass else { return };
+        if self.blur_fbos.is_empty() { return; }
+        let screen = [self.screen_w, self.screen_h];
+        let levels = (glass.blur_levels as usize).clamp(1, self.blur_fbos.len());
+        let sizes: Vec<_> = self.blur_fbos[..levels].iter().map(|f| [f.w, f.h]).collect();
+        let bounds = roi::Rect([
+            x.floor().max(0.0) as u32, y.floor().max(0.0) as u32,
+            (x + w).ceil().min(screen[0] as f32) as u32,
+            (y + h).ceil().min(screen[1] as f32) as u32,
+        ]);
+        let Some(plan) = roi::plan(bounds, screen, &sizes, glass.refraction) else { return };
+        let [tw, th] = sizes[0];
+        let gl = &self.gl;
+        unsafe {
+            let Ok((scratch, scratch_texture)) = Self::create_scene_fbo(gl, tw, th) else { return };
+            let old_scissor = gl.is_enabled(glow::SCISSOR_TEST);
+            if old_scissor { gl.disable(glow::SCISSOR_TEST); }
+            let timed = |local: bool| {
+                gl.finish();
+                let wall = std::time::Instant::now();
+                let started = cpu();
+                let clipped = local.then_some(&plan);
+                let value = self.diag_blur_passes_from_fbo(None, levels, clipped);
+                assert_eq!(value, Some(self.blur_fbos[0].texture));
+                let [x, y, right, top] = clipped
+                    .map_or([0, 0, tw, th], |value| value.copy.0)
+                    .map(|n| n as i32);
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.blur_fbos[0].fbo));
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(scratch));
+                gl.blit_framebuffer(
+                    x, y, right, top, x, y, right, top, glow::COLOR_BUFFER_BIT, glow::NEAREST,
+                );
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.finish();
+                (cpu().saturating_sub(started), wall.elapsed().as_nanos())
+            };
+            let sample = SAMPLES.fetch_add(1, Ordering::Relaxed);
+            let full_first = sample % 2 == 0;
+            let (full, local) = if full_first {
+                let full = timed(false);
+                (full, timed(true))
+            } else {
+                let local = timed(true);
+                (timed(false), local)
+            };
+            if old_scissor { gl.enable(glow::SCISSOR_TEST); }
+            gl.delete_framebuffer(scratch);
+            gl.delete_texture(scratch_texture);
+            let error = gl.get_error();
+            eprintln!(
+                "GLASS_ROI_BENCH index={} first={} screen={}x{} bounds={:?} full_cpu_ns={} local_cpu_ns={} full_wall_ns={} local_wall_ns={} error={}",
+                sample, if full_first {"full"} else {"local"}, screen[0], screen[1], bounds.0,
+                full.0, local.0, full.1, local.1, error,
+            );
+        }
+    }
+
     /// Copy a blurred frame into the owned backdrop cache and return the
     /// texture the panels should sample.
     ///
@@ -3256,6 +3328,9 @@ impl<C: CompositorConnection> Compositor<C> {
         // a dimmed one. Forced rather than lazy for the same reason.
         let diag_roi_ready = if !overlay.locked && !solid {
             self.capture_glass_backdrop(ui);
+            if std::env::var_os("JWM_PRIVATE_GLASS_ROI_BENCH").is_some() {
+                self.diag_bench_glass_blur(ui, [x, y, panel_w, panel_h]);
+            }
             std::env::var_os("JWM_PRIVATE_GLASS_ROI_SHADOW").is_some()
                 && self.diag_witness_glass_roi(ui, [x, y, panel_w, panel_h])
         } else {
