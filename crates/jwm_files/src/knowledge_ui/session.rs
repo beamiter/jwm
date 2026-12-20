@@ -82,8 +82,27 @@ fn load_from(path: &Path) -> Option<KnowledgeSession> {
     (session.version == SESSION_SCHEMA_VERSION).then_some(session)
 }
 
-pub(super) fn save(session: &KnowledgeSession) {
-    let _ = save_to(&session_path(), session);
+#[derive(Default)]
+pub(super) struct SessionWriter {
+    last_saved: Option<KnowledgeSession>,
+}
+
+impl SessionWriter {
+    pub(super) fn save(&mut self, session: KnowledgeSession) {
+        self.save_with(session, |session| save_to(&session_path(), session));
+    }
+
+    fn save_with(
+        &mut self,
+        session: KnowledgeSession,
+        write: impl FnOnce(&KnowledgeSession) -> Result<(), String>,
+    ) {
+        // Catalog repaints should not repeatedly sync the same view to disk or
+        // overwrite another window's newer session without a state change.
+        if self.last_saved.as_ref() != Some(&session) && write(&session).is_ok() {
+            self.last_saved = Some(session);
+        }
+    }
 }
 
 fn save_to(path: &Path, session: &KnowledgeSession) -> Result<(), String> {
@@ -111,6 +130,43 @@ fn save_to(path: &Path, session: &KnowledgeSession) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redraw_does_not_replace_another_windows_saved_session() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "jwm-kb-session-{}",
+            jwm_knowledge::markdown::new_id().unwrap()
+        ));
+        let path = dir.join("knowledge-session.json");
+        let first =
+            KnowledgeSession::from_state(Some(SpaceId::from_raw(7)), None, false, None, None, 0);
+        let second =
+            KnowledgeSession::from_state(Some(SpaceId::from_raw(8)), None, true, None, None, 1);
+        let mut a = SessionWriter::default();
+        let mut b = SessionWriter::default();
+        a.save_with(first.clone(), |session| save_to(&path, session));
+        b.save_with(second.clone(), |session| save_to(&path, session));
+        let inode = fs::metadata(&path).unwrap().ino();
+
+        for _ in 0..48 {
+            a.save_with(first.clone(), |_| panic!("unchanged redraw tried to write"));
+            b.save_with(second.clone(), |_| panic!("unchanged redraw tried to write"));
+        }
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(load_from(&path), Some(second.clone()));
+
+        let next = KnowledgeSession {
+            pdf_page: Some(3),
+            ..first
+        };
+        a.save_with(next.clone(), |_| Err("simulated write failure".into()));
+        assert_eq!(load_from(&path), Some(second));
+        a.save_with(next.clone(), |session| save_to(&path, session));
+        assert_eq!(load_from(&path), Some(next));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn knowledge_session_persists_atomically_and_roundtrips() {

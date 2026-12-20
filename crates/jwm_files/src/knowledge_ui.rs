@@ -200,6 +200,7 @@ pub(super) struct View {
     epoch: Cell<u64>,
     pending: RefCell<Option<Pending>>,
     rebuilding: Cell<bool>,
+    session_writer: RefCell<session::SessionWriter>,
     catalog: RefCell<Catalog>,
     open: RefCell<Option<Arc<OpenText>>>,
     pending_jump_range: RefCell<Option<std::ops::Range<usize>>>,
@@ -661,6 +662,7 @@ impl View {
             epoch: Cell::new(0),
             pending: RefCell::new(None),
             rebuilding: Cell::new(false),
+            session_writer: RefCell::default(),
             catalog: RefCell::default(),
             open: RefCell::default(),
             pending_jump_range: RefCell::default(),
@@ -2483,7 +2485,7 @@ impl View {
             state.pdf_page,
             self.text_reader.prose_scale(),
         );
-        session::save(&snap);
+        self.session_writer.borrow_mut().save(snap);
     }
 
     pub(super) fn active_ai_scope_targets(&self) -> (Option<PathBuf>, Option<CollectionId>) {
