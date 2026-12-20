@@ -118,9 +118,9 @@ else:
     text=fixture.edit_setting(config.read_text(),"status_bar","show_bar","false")
     text=fixture.edit_setting(text,"desktop_shell","enabled","false",required=False)
     text=fixture.edit_setting(text,"behavior","compositor","true")
-    # Read-only CPU / memory / network labels poll real runner state every
-    # two seconds. Disable only those unrelated dynamic labels in this profile.
-    text=fixture.edit_setting(text,"behavior","resource_rows","false")
+    # Keep true default telemetry rows; compare entire screenshots only across
+    # equal native text and geometry epochs, not a crop excluding resource rows.
+    text=fixture.edit_setting(text,"behavior","resource_rows","true")
     text=fixture.edit_setting(text,"appearance","ui_theme",json.dumps(args.optics_theme))
     text=fixture.edit_setting(text,"animation","enabled","false")
     config.write_text("# retained personal configuration note\n"+text)
@@ -202,7 +202,7 @@ else:
         gc = paint.create_gc()
 
         from PIL import Image, ImageChops
-        frame_re = re.compile(r"^SCOPED_GLASS_FRAME (stock|local) (\[[^\]]+\]) layout focused=(\S+) osd=(true|false)$",re.M)
+        frame_re = re.compile(r"^SCOPED_GLASS_FRAME (stock|local) (\[[^\]]+\]) layout focused=(\S+) osd=(true|false) text=([0-9a-f]{16})$",re.M)
         lens_re = re.compile(r"^SCOPED_GLASS_CONSUMER (card|switch|slider) (\[[^\]]+\])$",re.M)
         rail_re = re.compile(r"^SCOPED_GLASS_RAIL (stock|local) (brightness|volume) (\[[^\]]+\]) (\[[^\]]+\]) (\d+) (true|false) (\d+)$",re.M)
         def textlog():
@@ -237,7 +237,7 @@ else:
         time.sleep(.5)
         expected_env=tomllib.loads(config.read_text())
         assert expected_env["animation"]["enabled"] is False
-        assert expected_env["behavior"]["resource_rows"] is False
+        assert expected_env["behavior"]["resource_rows"] is True
         for cycle in range(2):
             if cycle:
                 mode_frame("local")
@@ -312,13 +312,25 @@ else:
                 mode_frame("stock")
             # Interleave identical final backdrop and actual visible rendered
             # card. No stale full cache sampled by the private local path.
-            state=mode_frame("stock")
-            stock=snap(f"stock-{cycle}")
-            state_local=mode_frame("local")
-            local=snap(f"local-{cycle}")
-            state_stock=mode_frame("stock")
-            recovered=snap(f"recovered-{cycle}")
-            assert state[1:]==state_local[1:]==state_stock[1:], (state,state_local,state_stock)
+            epochs=[]
+            for attempt_index in range(7):
+                captured=[]
+                for arm in ("stock","local","stock"):
+                    mode_frame(arm)
+                    state=last(arm)[1]
+                    image=snap(f"epoch-{cycle}-{attempt_index}-{arm}-{len(captured)}")
+                    next_state=last(arm)[1]
+                    captured.append((image,state,next_state))
+                keys=[tuple(value[1:]) for image,state,next_state in captured
+                      for value in (state,next_state)]
+                epochs.append(keys)
+                if len(set(keys))==1:
+                    (stock,state,_),(local,state_local,_),(recovered,state_stock,_)=captured
+                    break
+            else:
+                print("GLASS_SCOPED_MOVING_EPOCHS",json.dumps(epochs),flush=True)
+                raise AssertionError("no matched unchanged text epochs for a whole-screen comparison")
+            print("GLASS_SCOPED_MATCHED_EPOCH",cycle,len(epochs),json.dumps(keys[0]),flush=True)
             bounds=ImageChops.difference(stock,local).getbbox()
             same_as_first=ImageChops.difference(stock,recovered).getbbox()
             pairs.append(dict(cycle=cycle,delta=bounds,stock_repeat_delta=same_as_first,shape=state[1:]))
@@ -331,7 +343,10 @@ else:
         counts={name:sum(1 for row in lenses if row[0]==name) for name in ("card","switch","slider")}
         assert counts["card"]>=4 and counts["switch"] and counts["slider"], counts
         assert inactive.read_bytes()==inactive_baseline
-        print("GLASS_SCOPED_SCREEN_RESULT",json.dumps(dict(consumers=counts,pairs=pairs)),flush=True)
+        all_frame_keys=frame_re.findall(textlog())
+        actual_epochs=len(set(row[-1] for row in all_frame_keys))
+        assert actual_epochs>=2, actual_epochs
+        print("GLASS_SCOPED_SCREEN_RESULT",json.dumps(dict(consumers=counts,pairs=pairs,text_epochs=actual_epochs)),flush=True)
         report.update(status="passed",pointer_stock=pointer_stock,pointer_local=pointer_local,scope="isolated X11 software GLX active local capture and explicit card/switch/slider consumers with no global partial cache",pairs=pairs,lenses=counts)
         d.close()
     except Exception as error:

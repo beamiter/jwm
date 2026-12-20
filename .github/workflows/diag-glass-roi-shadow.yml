@@ -70,7 +70,7 @@ jobs:
       - name: Verify current frame through both blur paths
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1)" = "db07b1afece3ea8d7938be9e4cb0507d4bd0f8fe"
+          test "$(git rev-parse HEAD^1)" = "dca6590cf272d291381be04f0bb7a88270538311"
           /usr/bin/python3 -m py_compile scripts/diag-glass-roi-scoped.py
           cargo build --locked --no-default-features --features backend-x11rb --bin jwm
           /usr/bin/python3 -B scripts/diag-glass-roi-scoped.py --jwm target/debug/jwm --evidence-dir "$RUNNER_TEMP/glass-material" --optics-theme "${{ matrix.theme }}" --size "${{ matrix.size }}"

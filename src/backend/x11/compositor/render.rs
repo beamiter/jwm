@@ -3195,9 +3195,14 @@ impl<C: CompositorConnection> Compositor<C> {
             self.capture_glass_backdrop(ui);
         }
         if private_marker.is_some() && overlay.control_center {
-            eprintln!("SCOPED_GLASS_FRAME {} {:?} layout focused={:?} osd={}",
+            use std::hash::{Hash, Hasher};
+            let mut digest = std::collections::hash_map::DefaultHasher::new();
+            overlay.items.hash(&mut digest);
+            overlay.query.hash(&mut digest);
+            eprintln!("SCOPED_GLASS_FRAME {} {:?} layout focused={:?} osd={} text={:016x}",
                 if scoped_glass.is_some() {"local"} else {"stock"},
-                [x, y, panel_w, panel_h], overlay.selected, self.osd_slot.get().is_some());
+                [x, y, panel_w, panel_h], overlay.selected, self.osd_slot.get().is_some(),
+                digest.finish());
         }
 
         unsafe {
