@@ -3687,10 +3687,10 @@ impl<C: CompositorConnection> Compositor<C> {
                 };
                 self.needs_render |= moving;
                 if private_marker.is_some() {
-                    eprintln!("SCOPED_GLASS_RAIL {} {} {:?} {:?} {} {}",
+                    eprintln!("SCOPED_GLASS_RAIL {} {} {:?} {:?} {} {} {}",
                         if scoped_glass.is_some() {"local"} else {"stock"},
                         if index == 0 {"brightness"} else {"volume"},
-                        geom.track, geom.thumb, rail.percent, rail.pressed);
+                        geom.track, geom.thumb, rail.percent, rail.pressed, rail.row);
                 }
                 let pressure = f32::from(u8::from(rail.pressed && motion_enabled));
                 let lens = use_glass_controls
