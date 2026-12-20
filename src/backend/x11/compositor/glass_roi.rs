@@ -118,9 +118,9 @@ mod tests {
         assert!(p.down.iter().zip(sizes).all(|(r, size)| r.valid(size)));
         assert_eq!(p.copy, p.up[1].unwrap());
         assert_eq!(p.down[0].0[3], 800);
-        for (r, [w,h]) in p.down.iter().zip(sizes) {
-            let [x,y,x1,y1] = r.0;
-            assert!((x1-x)*(y1-y)*2 < w*h);
+        for (r, [w, h]) in p.down.iter().zip(sizes) {
+            let [x, y, x1, y1] = r.0;
+            assert!((x1 - x) * (y1 - y) * 2 < w * h);
         }
     }
 
@@ -133,14 +133,20 @@ mod tests {
                     for hi in [lo + 1, (lo + 3).min(dst), dst] {
                         for flip in [false, true] {
                             for tap in [0.5, 1.0, 6.2] {
-                                let (a,b) = project_axis(lo, hi, dst, src, tap, flip);
+                                let (a, b) = project_axis(lo, hi, dst, src, tap, flip);
                                 for j in lo..hi {
                                     let i = if flip { dst - 1 - j } else { j };
-                                    for offset in [-tap, -tap/2.0, 0.0, tap/2.0, tap] {
-                                        let x = (f64::from(i)+0.5) * f64::from(src) / f64::from(dst) - 0.5 + offset;
-                                        for k in [x.floor(), x.floor()+1.0] {
-                                            let k = k.clamp(0.0, f64::from(src-1)) as u32;
-                                            assert!((a..b).contains(&k), "{src} {dst} {lo} {hi} {flip} {tap}");
+                                    for offset in [-tap, -tap / 2.0, 0.0, tap / 2.0, tap] {
+                                        let x = (f64::from(i) + 0.5) * f64::from(src)
+                                            / f64::from(dst)
+                                            - 0.5
+                                            + offset;
+                                        for k in [x.floor(), x.floor() + 1.0] {
+                                            let k = k.clamp(0.0, f64::from(src - 1)) as u32;
+                                            assert!(
+                                                (a..b).contains(&k),
+                                                "{src} {dst} {lo} {hi} {flip} {tap}"
+                                            );
                                             count += 1;
                                         }
                                     }
@@ -167,9 +173,9 @@ mod tests {
 
     #[test]
     fn invalid_footprint_and_unrecognized_chain_never_opt_in() {
-        assert!(plan(Rect([0,0,1,1]), [17,19], &[[8,9],[4,4]], 8.0).is_some());
-        assert!(plan(Rect([0,0,1,1]), [17,19], &[[9,9]], 8.0).is_none());
-        assert!(plan(Rect([0,0,0,1]), [17,19], &[[8,9]], 8.0).is_none());
-        assert!(plan(Rect([0,0,1,1]), [17,19], &[[8,9]], f32::NAN).is_none());
+        assert!(plan(Rect([0, 0, 1, 1]), [17, 19], &[[8, 9], [4, 4]], 8.0).is_some());
+        assert!(plan(Rect([0, 0, 1, 1]), [17, 19], &[[9, 9]], 8.0).is_none());
+        assert!(plan(Rect([0, 0, 0, 1]), [17, 19], &[[8, 9]], 8.0).is_none());
+        assert!(plan(Rect([0, 0, 1, 1]), [17, 19], &[[8, 9]], f32::NAN).is_none());
     }
 }

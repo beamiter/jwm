@@ -1664,13 +1664,25 @@ impl<C: CompositorConnection> Compositor<C> {
         let [radius, radius_top] = radii;
         let local = local.filter(|local| {
             super::glass_roi::contains(local.quad, rect)
-                && palette.glass.is_some_and(|m| m.refraction <= local.refraction)
+                && palette
+                    .glass
+                    .is_some_and(|m| m.refraction <= local.refraction)
         });
         if let (Some(local), Some(material)) = (local, palette.glass) {
             let surface = palette.readable_surface_fill(tint, false, true);
             unsafe {
                 self.glass_fill_rounded(
-                    proj, x, y, w, h, radius, radius_top, surface, alpha, &material, false,
+                    proj,
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius,
+                    radius_top,
+                    surface,
+                    alpha,
+                    &material,
+                    false,
                     Some(local.texture),
                 );
                 self.gl.use_program(Some(self.border_program));
@@ -3309,11 +3321,15 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.sysui_fill_island(x, y, panel_w, panel_h, radius, radius_top, panel_fill);
             } else {
                 self.fill_panel_material(
-                    scoped_glass, proj, ui, [x, y, panel_w, panel_h],
-                    [radius, radius_top], panel_fill, 1.0,
+                    scoped_glass,
+                    proj,
+                    ui,
+                    [x, y, panel_w, panel_h],
+                    [radius, radius_top],
+                    panel_fill,
+                    1.0,
                 );
             }
-
 
             let hover_row = self
                 .system_ui_hovered
@@ -3550,7 +3566,8 @@ impl<C: CompositorConnection> Compositor<C> {
             let mut switch_seen = [false; 3];
             if !overlay.locked {
                 let now = std::time::Instant::now();
-                let use_glass_thumb = !solid && ui.glass.is_some()
+                let use_glass_thumb = !solid
+                    && ui.glass.is_some()
                     && (self.glass_backdrop.is_some() || scoped_glass.is_some());
                 for switch in &overlay.switches {
                     let slot = usize::from(switch.slot);
@@ -3592,8 +3609,13 @@ impl<C: CompositorConnection> Compositor<C> {
                         && let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 })
                     {
                         self.fill_panel_material(
-                            scoped_glass, proj, &lens, [knob_x, sy + 2.0, size, size],
-                            [size * 0.5; 2], ui.panel, content_a * 0.58,
+                            scoped_glass,
+                            proj,
+                            &lens,
+                            [knob_x, sy + 2.0, size, size],
+                            [size * 0.5; 2],
+                            ui.panel,
+                            content_a * 0.58,
                         );
                         self.gl.use_program(Some(self.border_program));
                         self.gl.uniform_matrix_4_f32_slice(
@@ -3704,7 +3726,8 @@ impl<C: CompositorConnection> Compositor<C> {
             // elevated circular thumb. Keyboard/wheel steps spring smoothly,
             // while pointer dragging tracks without lag.
             let now = std::time::Instant::now();
-            let use_glass_controls = !solid && ui.glass.is_some()
+            let use_glass_controls = !solid
+                && ui.glass.is_some()
                 && (self.glass_backdrop.is_some() || scoped_glass.is_some());
             let mut controls = [None, None];
             for (index, rail) in [overlay.brightness_rail, overlay.volume_rail]
@@ -3769,8 +3792,13 @@ impl<C: CompositorConnection> Compositor<C> {
                 let [gx, gy, gw, gh] = geom.thumb;
                 if let Some(lens) = lens {
                     self.fill_panel_material(
-                        scoped_glass, proj, lens, [gx, gy, gw, gh],
-                        [gh * 0.5; 2], ui.chip, content_a,
+                        scoped_glass,
+                        proj,
+                        lens,
+                        [gx, gy, gw, gh],
+                        [gh * 0.5; 2],
+                        ui.chip,
+                        content_a,
                     );
                 } else {
                     self.sysui_fill_rounded(
@@ -10532,7 +10560,10 @@ mod glass_backdrop_contract_tests {
             } else {
                 body.contains("self.ui_fill_island(") || body.contains("self.ui_fill_surface(")
             };
-            assert!(fills_glass, "{pass} stopped filling its card through the glass door");
+            assert!(
+                fills_glass,
+                "{pass} stopped filling its card through the glass door"
+            );
             assert!(
                 body.contains("self.ensure_glass_backdrop(")
                     || body.contains("self.capture_glass_backdrop("),

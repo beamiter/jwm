@@ -8,9 +8,9 @@ mod solar_system_wallpaper;
 #[cfg(all(test, feature = "wayland-backends"))]
 pub(crate) use jelly_renderer::check_pipeline_for_test as check_jelly_pipeline_for_test;
 mod desktop_visual;
+mod glass_roi;
 mod overview;
 mod pipeline;
-mod glass_roi;
 #[cfg(all(test, feature = "wayland-backends"))]
 pub(crate) use pipeline::check_presented_scene_for_test;
 mod platform;

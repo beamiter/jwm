@@ -354,7 +354,8 @@ impl<C: CompositorConnection> Compositor<C> {
             let previous_scissor = self.gl.is_enabled(glow::SCISSOR_TEST);
             let mut scissor_box = [0; 4];
             if roi.is_some() {
-                self.gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor_box);
+                self.gl
+                    .get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor_box);
                 self.gl.enable(glow::SCISSOR_TEST);
             }
             let clip = |rect: super::glass_roi::Rect| {
