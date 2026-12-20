@@ -10527,16 +10527,37 @@ mod glass_backdrop_contract_tests {
             (TOOLBAR, "fn render_screenshot_toolbar("),
         ] {
             let body = compact_item(source, pass);
-            assert!(
-                body.contains("self.ui_fill_island(") || body.contains("self.ui_fill_surface("),
-                "{pass} stopped filling its card through the glass door"
-            );
+            let fills_glass = if pass == "fn render_system_ui_panel(" {
+                body.contains("self.fill_panel_material(")
+            } else {
+                body.contains("self.ui_fill_island(") || body.contains("self.ui_fill_surface(")
+            };
+            assert!(fills_glass, "{pass} stopped filling its card through the glass door");
             assert!(
                 body.contains("self.ensure_glass_backdrop(")
                     || body.contains("self.capture_glass_backdrop("),
                 "{pass} fills a card without asking for a backdrop, so it draws flat"
             );
         }
+    }
+
+    #[test]
+    fn scoped_control_center_glass_never_becomes_a_shared_capture() {
+        let source = include_str!("render.rs");
+        let panel = compact_item(source, "fn render_system_ui_panel(");
+        let local = panel.find("self.panel_glass_backdrop(ui,bounds)").unwrap();
+        let fallback = panel.find("self.capture_glass_backdrop(ui)").unwrap();
+        let fill = panel.find("self.fill_panel_material(").unwrap();
+        assert!(local < fallback && fallback < fill);
+        assert!(panel.contains("scoped_glass.is_none()"));
+        assert!(panel.contains("!overlay.locked"));
+        assert!(panel.contains("self.glass_backdrop.is_none()"));
+        let capture = compact_item(source, "fn panel_glass_backdrop(");
+        assert!(capture.contains("self.blur_passes_with_roi("));
+        assert!(!capture.contains("self.glass_backdrop"));
+        let draw = compact_item(source, "unsafe fn fill_panel_material(");
+        assert!(draw.contains("Some(local.texture)"));
+        assert!(draw.contains("self.ui_fill_island("));
     }
 
     /// The exposé grid is a scrim, live window thumbnails, a hover ring and

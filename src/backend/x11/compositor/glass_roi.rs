@@ -3,22 +3,22 @@
 //! The input panel uses top-left screen coordinates.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Rect(pub [u32; 4]);
+pub(super) struct Rect(pub(super) [u32; 4]);
 
 impl Rect {
-    pub fn valid(self, size: [u32; 2]) -> bool {
+    fn valid(self, size: [u32; 2]) -> bool {
         let [x, y, x1, y1] = self.0;
         x1 > x && y1 > y && x1 <= size[0] && y1 <= size[1]
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Plan {
+pub(super) struct Plan {
     // First rect copies source scene, later ones fill targets of down passes.
-    pub down: Vec<Rect>,
+    pub(super) down: Vec<Rect>,
     // Indexed by target level (0 = scene, unused).
-    pub up: Vec<Option<Rect>>,
-    pub copy: Rect,
+    pub(super) up: Vec<Option<Rect>>,
+    pub(super) copy: Rect,
 }
 
 fn project_axis(
@@ -50,7 +50,7 @@ fn project(r: Rect, dst: [u32; 2], src: [u32; 2], tap: [f64; 2], flip: bool) -> 
     Rect([x.0, y.0, x.1, y.1])
 }
 
-pub fn plan(
+pub(super) fn plan(
     panel_top_left: Rect,
     framebuffer: [u32; 2],
     levels: &[[u32; 2]],
