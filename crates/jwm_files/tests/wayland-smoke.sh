@@ -280,27 +280,7 @@ for test_name in \
     mv -- "$weston_log" "$fixture/weston-first-phase.log"
     start_weston
     weston_window=$(DISPLAY="$parent_display" timeout 8s xdotool search --sync --onlyvisible \
-      --class '^Weston Compositor
-  test_timeout=30s
-  if [[ "$test_name" == operation_history::folder_move_acceptance::native_history_resumes_directory_move_after_process_exit ]]; then
-    # Three sequential durable-recovery scenarios exceed 30s on CI; their
-    # internal 20s waits and all native assertions remain independently bounded.
-    test_timeout=60s
-  fi
-  test_env=()
-  if [[ "$test_name" == knowledge_ui::* ]]; then
-    # Each Knowledge acceptance seeds its own DB and opens its initial space.
-    knowledge_root=$(mktemp -d "$fixture/knowledge.XXXXXX")
-    test_env=(env "XDG_DATA_HOME=$knowledge_root/data" "XDG_STATE_HOME=$knowledge_root/state"
-      "XDG_CONFIG_HOME=$knowledge_root/config" "XDG_CACHE_HOME=$knowledge_root/cache")
-  fi
-  timeout "$test_timeout" "${test_env[@]}" cargo test --locked "$test_name" -- --exact --ignored --nocapture
-  if ! kill -0 "$weston_pid" 2>/dev/null; then
-    echo "Weston exited after $test_name" >&2
-    exit 1
-  fi
-done
-)
+      --class '^Weston Compositor$')
     [[ "$weston_window" =~ ^[0-9]+$ ]]
     DISPLAY="$parent_display" timeout 8s xdotool windowfocus --sync "$weston_window"
     printf 'Private Weston compositor deliberately renewed before independent tab tests\n'
