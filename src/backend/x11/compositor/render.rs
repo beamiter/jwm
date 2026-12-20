@@ -9475,6 +9475,10 @@ impl<C: CompositorConnection> Compositor<C> {
             self.needs_render = true;
             return false;
         }
+        if std::env::var_os("JWM_PRIVATE_GLASS_ROI_SCOPED").is_some() {
+            self.gl.finish();
+            eprintln!("SCOPED_GLASS_SWAP");
+        }
         // Reuse the exact swap boundary. Zone bookkeeping must not inflate
         // the time reported inside GLX/EGL or enter a failed swap's history.
         self.frame_profiler.checkpoint_at("snapshot", swap_start);

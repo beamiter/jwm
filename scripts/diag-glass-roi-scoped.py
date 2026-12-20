@@ -208,7 +208,9 @@ else:
         def textlog():
             return (out/"jwm.log").read_text()
         def last(mode):
-            rows=frame_re.findall(textlog())
+            log=textlog()
+            last_swap=log.rfind("SCOPED_GLASS_SWAP")
+            rows=frame_re.findall(log[:last_swap]) if last_swap!=-1 else []
             return (len(rows),rows[-1]) if rows and rows[-1][0]==mode else None
         def paint_spans(alternate=False):
             for n,color in enumerate((0x1a8ba4,0x3d64ab,0x974f44,0xc9a05c,0x38734c)):
@@ -225,8 +227,24 @@ else:
                 paint_spans(alternate)
                 wait(lambda: last(mode) and last(mode)[0]>n, f"actual {mode} frame", timeout=8)
             return last(mode)[1]
+        def rapid_frame(mode):
+            if mode=="local":
+                scope_marker.touch()
+            else:
+                scope_marker.unlink(missing_ok=True)
+            current=last(mode)
+            before= len(frame_re.findall(textlog())) if current is None else current[0]
+            paint_spans(False)
+            end=time.monotonic()+4
+            while time.monotonic()<end:
+                seen=last(mode)
+                if seen is not None and seen[0]>before:
+                    return seen[1]
+                time.sleep(.008)
+            raise RuntimeError(f"no successful {mode} swap")
+
         def snap(label):
-            time.sleep(.23)
+            d.sync()  # wait for the private X server, after successful swap
             file=out/(label+".png")
             subprocess.run(["import","-window","root",str(file)],env=env,check=True,timeout=5)
             return Image.open(file).convert("RGB")
@@ -314,10 +332,14 @@ else:
             # card. No stale full cache sampled by the private local path.
             epochs=[]
             for attempt_index in range(7):
+                if cycle:
+                    rapid_frame("stock")
+                    previous=last("stock")[1][4]
+                    wait(lambda: last("stock") and last("stock")[1][4]!=previous,
+                         "new native telemetry epoch",timeout=7)
                 captured=[]
                 for arm in ("stock","local","stock"):
-                    mode_frame(arm)
-                    state=last(arm)[1]
+                    state=rapid_frame(arm)
                     image=snap(f"epoch-{cycle}-{attempt_index}-{arm}-{len(captured)}")
                     next_state=last(arm)[1]
                     captured.append((image,state,next_state))
