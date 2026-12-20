@@ -444,7 +444,7 @@ pub(super) struct TabStrip {
     owner: Rc<()>,
     context: Rc<crate::tab_context::Context>,
     reveal: Rc<ActiveReveal>,
-    knowledge: RefCell<Option<Rc<crate::knowledge_ui::View>>>,
+    knowledge: RefCell<Option<Rc<crate::knowledge_ui::DeferredView>>>,
 }
 
 impl TabStrip {
@@ -531,7 +531,7 @@ impl TabStrip {
         }
     }
 
-    pub(super) fn set_knowledge(&self, knowledge: Rc<crate::knowledge_ui::View>) {
+    pub(super) fn set_knowledge(&self, knowledge: Rc<crate::knowledge_ui::DeferredView>) {
         self.knowledge.replace(Some(knowledge));
     }
 
