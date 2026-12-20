@@ -113,6 +113,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagnostic_same_state_redraw_renames_once_per_render() {
+        use std::{os::unix::fs::MetadataExt, time::Instant};
+        let dir = std::env::temp_dir().join(format!(
+            "jwm-session-redraw-{}", jwm_knowledge::markdown::new_id().unwrap()
+        ));
+        let path = dir.join("knowledge-session.json");
+        let checkpoint = KnowledgeSession::from_state(
+            Some(SpaceId::from_raw(7)), Some(CollectionId::from_raw(3)), true,
+            Some("0123456789abcdef0123456789abcdef".into()), Some(4), 1,
+        );
+        save_to(&path, &checkpoint).unwrap();
+        let mut previous = fs::metadata(&path).unwrap().ino();
+        let mut ns = Vec::new();
+        for _ in 0..48 {
+            let at = Instant::now();
+            save_to(&path, &checkpoint).unwrap();
+            ns.push(at.elapsed().as_nanos());
+            let next = fs::metadata(&path).unwrap().ino();
+            assert_ne!(previous, next, "each redraw made a replacement inode");
+            previous = next;
+            assert_eq!(load_from(&path), Some(checkpoint.clone()));
+        }
+        let mut values = ns.clone();
+        values.sort_unstable();
+        println!("JWM_KNOWLEDGE_REDRAW_SAVE rows=48 p50_ns={} p95_ns={} raw_ns={ns:?}", values[23],values[45]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn knowledge_session_persists_atomically_and_roundtrips() {
         let dir = std::env::temp_dir().join(format!(
             "jwm-kb-session-{}",
