@@ -4487,5 +4487,19 @@ fn diagnostic_native_knowledge_pdf_cold_page() {
     assert_eq!(roots.len(),1);
     assert_eq!(roots[0].path,source);
     println!("KNOWLEDGE_PDF_COLD phase={phase} page=2 pid={}",std::process::id());
+    if !initial {
+        let path = source.join("Reference.PDF");
+        fs::rename(&path, source.join("Original.PDF")).unwrap();
+        fs::write(&path, PDF).unwrap();
+        assert!(next.is_sensitive());
+        next.emit_clicked();
+        let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+        until(|| {
+            picture.paintable().is_none()
+                && (status.text().contains("来源已被替换") || status.text().contains("PDF 版本或来源授权已变化"))
+        }, "do not show replacement content on a page turn");
+        assert_eq!(session::load(),Some(saved));
+        println!("KNOWLEDGE_PDF_COLD_REPLACEMENT_REFUSED saved_page=2");
+    }
     window.destroy();
 }

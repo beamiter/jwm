@@ -20,7 +20,7 @@ jobs:
         with:
           toolchain: '1.92.0'
       - run: |
-          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth poppler-utils
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth poppler-utils weston
       - run: |
           cargo test --locked --no-run
           profile=$(mktemp -d)
@@ -32,3 +32,9 @@ jobs:
               cargo test --locked knowledge_ui::tests::diagnostic_native_knowledge_pdf_cold_page -- --exact --ignored --nocapture
           done
         working-directory: crates/jwm_files
+      - name: Require actual Wayland buffers for both PDF sessions
+        working-directory: crates/jwm_files
+        run: |
+          bash -n tests/diag-knowledge-pdf-cold-wayland.sh
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            bash tests/diag-knowledge-pdf-cold-wayland.sh
