@@ -152,7 +152,9 @@ mod tests {
 
         for _ in 0..48 {
             a.save_with(first.clone(), |_| panic!("unchanged redraw tried to write"));
-            b.save_with(second.clone(), |_| panic!("unchanged redraw tried to write"));
+            b.save_with(second.clone(), |_| {
+                panic!("unchanged redraw tried to write")
+            });
         }
         assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
         assert_eq!(load_from(&path), Some(second.clone()));
