@@ -75,13 +75,21 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
     collected.set_active(true);
 
     window.set_default_size(660, 680);
+    let last = Cell::new(None);
     until(
         || {
-            window.width() < 800
-                && document_pane.is_mapped()
-                && navigation.is_mapped()
-                && !reader_pane.is_mapped()
-                && !switch.is_visible()
+            let state = (
+                window.width(),
+                document_pane.is_mapped(),
+                navigation.is_mapped(),
+                reader_pane.is_mapped(),
+                switch.is_visible(),
+            );
+            if last.replace(Some(state)) != Some(state) {
+                let (min, natural, _, _) = window.measure(gtk::Orientation::Horizontal, -1);
+                println!("COMPACT_ALLOCATION state={state:?} min={min} natural={natural}");
+            }
+            state.0 < 800 && state.1 && state.2 && !state.3 && !state.4
         },
         "unselected compact window starts on its list",
     );
