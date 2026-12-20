@@ -77,14 +77,21 @@ args=sys.argv[1:]
 with Path(os.environ["PRIVATE_GLASS_BACKLIGHT_QUERIES"]).open("a") as out:
     print(repr(args),file=out)
 if "-m" in args:
+    assert "-d" not in args or args[args.index("-d")+1]=="private-fixture"
     v=p.read_text()
     print(f"private-fixture,backlight,{v},{v}%,100")
 elif "set" in args:
     raw=args[args.index("set")+1]
-    if not raw.endswith("%") or not raw[:-1].isdigit():
-        raise SystemExit(f"unexpected isolated brightness value: {raw}")
-    v=int(raw[:-1])
-    if not 0<=v<=100:
+    pinned=args[args.index("-d")+1] if "-d" in args else None
+    if raw.isdigit() and pinned=="private-fixture":
+        v=int(raw)
+    elif raw.endswith("%+") and raw[:-2].isdigit() and pinned is None:
+        v=min(100,int(p.read_text())+int(raw[:-2]))
+    elif raw.endswith("%-") and raw[:-2].isdigit() and pinned is None:
+        v=max(1,int(p.read_text())-int(raw[:-2]))
+    else:
+        raise SystemExit(f"unexpected isolated brightness value: {raw!r}, device: {pinned!r}")
+    if not 1<=v<=100:
         raise SystemExit("brightness out of range")
     p.write_text(str(v))
     with Path(os.environ["PRIVATE_GLASS_BACKLIGHT_WRITES"]).open("a") as out:
@@ -276,13 +283,9 @@ else:
                     return press,drag
                 pointer_stock=attempt("stock",1)
                 pointer_local=attempt("local",-1 if any(pointer_stock) else 1)
-                assert pointer_local==pointer_stock,(pointer_stock,pointer_local)
-                if not all(pointer_stock):
-                    locate("local",selected=True)
-                    initial=int(backlight.read_text())
-                    key("Right")
-                    wait(lambda:int(backlight.read_text())>initial,
-                         "real selected-row Right key changed isolated brightness",timeout=5)
+                assert pointer_stock==pointer_local==(True, True),(pointer_stock,pointer_local)
+                writes = [int(v) for v in (out/"backlight-writes.log").read_text().split()]
+                assert len(writes)==4, ("two real separate writes per arm, no duplicate on release",writes)
                 print("GLASS_SCOPED_BACKLIGHT",backlight.read_text(),
                       (out/"backlight-writes.log").read_text(),flush=True)
                 xd("mousemove","--sync","1000","770")
