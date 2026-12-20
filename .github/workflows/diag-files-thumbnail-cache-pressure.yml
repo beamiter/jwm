@@ -20,7 +20,7 @@ jobs:
         with:
           toolchain: '1.92.0'
       - run: |
-          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth python3-pil
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth python3-pil sway
       - name: Check normal revisit and capacity pressure on actual native grids
         working-directory: crates/jwm_files
         shell: bash
@@ -44,9 +44,17 @@ jobs:
           export JWM_FILE_FRESH_WINDOW_ROOT="$profile/files" JWM_FILE_FRESH_WINDOW_ENTRIES=2001
           export JWM_FILE_MEASURE_GRID_PAINT=1 JWM_FILE_FRESH_THUMBNAIL_IMAGES=1000 JWM_FILE_THUMBNAIL_METRICS=1
           export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GIO_USE_VFS=local
-          for phase in warm-control pressure; do
-            export XDG_STATE_HOME="$profile/$phase/state" XDG_DATA_HOME="$profile/$phase/data" XDG_CONFIG_HOME="$profile/$phase/config" XDG_CACHE_HOME="$profile/$phase/cache"
-            if [[ "$phase" == pressure ]]; then export JWM_DIAG_FILES_THUMBNAIL_EVICT=1; fi
-            dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
-              cargo test --locked bench_ui::fresh_window_child -- --exact --ignored --nocapture
+          for backend in x11 wayland; do
+            for phase in warm-control pressure; do
+              printf 'THUMBNAIL_NATIVE_CASE backend=%s phase=%s\n' "$backend" "$phase"
+              root="$profile/$backend/$phase"
+              export XDG_STATE_HOME="$root/state" XDG_DATA_HOME="$root/data" XDG_CONFIG_HOME="$root/config" XDG_CACHE_HOME="$root/cache"
+              unset JWM_DIAG_FILES_THUMBNAIL_EVICT
+              if [[ "$phase" == pressure ]]; then export JWM_DIAG_FILES_THUMBNAIL_EVICT=1; fi
+              command=(cargo test --locked bench_ui::fresh_window_child -- --exact --ignored --nocapture)
+              if [[ "$backend" == wayland ]]; then
+                command=(bash ../../benchmarks/run-files-bench-wayland.sh "${command[@]}")
+              fi
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' "${command[@]}"
+            done
           done

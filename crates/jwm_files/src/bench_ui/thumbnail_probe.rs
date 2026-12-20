@@ -80,6 +80,7 @@ pub(super) fn measure(
         let revisit = painted_thumbnail(grid, "entry-000000.png", "evicted revisit", revisit_start);
         let after = diagnostics_snapshot().unwrap();
         assert!(after.decode_successes > before.decode_successes);
+        assert_eq!(after.cache_hits, before.cache_hits, "the revisited grid no longer has the old tiles cached");
         println!("JWM_FILES_THUMBNAIL_PRESSURE entries={} peak_bytes={} painted_positions=40 initial_ms={:.3} revisit_ms={:.3} revisit_new_decodes={}", after.max_cache_entries_per_loader, after.max_cache_bytes_per_loader, display_ms(initial), display_ms(revisit), after.decode_successes-before.decode_successes);
         return;
     }
