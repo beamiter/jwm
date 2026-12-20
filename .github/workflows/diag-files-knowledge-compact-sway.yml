@@ -1,0 +1,64 @@
+name: Validate exact Files compact candidate on independent native Wayland
+on:
+  push:
+    branches: [diag/files-knowledge-compact-sway-dec21]
+permissions:
+  contents: read
+jobs:
+  sway:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.92.0
+      - name: Install Linux GUI dependencies and Sway
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev sway dbus-x11
+      - name: Verify the original compact and deferred tab acceptance tests
+        working-directory: crates/jwm_files
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test in tab_transfer_acceptance::native_moves_never_displayed_guarded_tabs_and_refuses_replacements \
+                      knowledge_ui::tests::layout_tests::native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize; do
+            export JWM_NATIVE_TEST="$test"
+            root=$(mktemp -d)
+            mkdir -m 700 "$root/runtime"
+            export XDG_RUNTIME_DIR="$root/runtime" XDG_DATA_HOME="$root/data" XDG_STATE_HOME="$root/state"
+            export XDG_CONFIG_HOME="$root/config" XDG_CACHE_HOME="$root/cache"
+            dbus-run-session -- bash -s <<'NATIVE'
+          set -euo pipefail
+          unset DISPLAY WAYLAND_DISPLAY SWAYSOCK
+          export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+          export GDK_BACKEND=wayland GSK_RENDERER=cairo GTK_A11Y=none GTK_CSD=0
+          cat > "$XDG_RUNTIME_DIR/sway.conf" <<'SWAY'
+          xwayland disable
+          seat seat0 fallback true
+          output HEADLESS-1 resolution 1280x800
+          default_border none
+          default_floating_border none
+          for_window [app_id="^org[.]jwm[.]Files[.]"] floating enable, border none
+          SWAY
+          sway -c "$XDG_RUNTIME_DIR/sway.conf" > "$XDG_RUNTIME_DIR/sway.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :' EXIT
+          shopt -s nullglob
+          for i in {1..100}; do
+            socks=("$XDG_RUNTIME_DIR"/wayland-*)
+            for sock in "${socks[@]}"; do
+              [[ -S "$sock" ]] && export WAYLAND_DISPLAY="${sock##*/}"
+            done
+            [[ -z "${WAYLAND_DISPLAY:-}" ]] || break
+            kill -0 "$pid" || { cat "$XDG_RUNTIME_DIR/sway.log"; exit 1; }
+            sleep .1
+          done
+          test -n "${WAYLAND_DISPLAY:-}" && test -z "${DISPLAY:-}"
+          cargo test --locked "$JWM_NATIVE_TEST" -- --exact --ignored --nocapture
+          kill -0 "$pid"
+          NATIVE
+          done
