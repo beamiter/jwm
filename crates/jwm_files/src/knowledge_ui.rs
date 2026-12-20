@@ -1241,6 +1241,17 @@ impl View {
                 && let Some(saved) = session::load()
             {
                 self.text_reader.restore_prose_scale(saved.prose_scale);
+                if saved.space_id.is_some()
+                    && saved.show_collected
+                    && saved.document_id.is_some()
+                    && tab.remote.is_none()
+                {
+                    // Resume the explicit collected reader through the catalog.
+                    // Initial Files auto-attach would clear the restored selection;
+                    // a later navigation still has a different target.
+                    tab.knowledge.synced_location =
+                        Some(auto_attach::SyncedLocation::Local(tab.path.clone()));
+                }
                 tab.knowledge.space = saved.space_id.map(SpaceId::from_raw);
                 tab.knowledge.collection = saved.collection_id.map(CollectionId::from_raw);
                 tab.knowledge.show_collected = saved.show_collected;
