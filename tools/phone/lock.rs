@@ -17,6 +17,15 @@ pub(crate) struct LockGuard {
 }
 
 impl LockGuard {
+    /// Unattended access needs a live lock monitor, even during login.
+    pub(crate) fn require_jwm() -> RemoteResult<Self> {
+        let guard = Self::detect()?;
+        if guard.reader.is_none() {
+            return Err("Waiting for JWM lock monitoring".into());
+        }
+        Ok(guard)
+    }
+
     pub(crate) fn detect() -> RemoteResult<Self> {
         let mut guard = Self { reader: None };
         guard.check()?;

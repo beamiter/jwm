@@ -1,7 +1,7 @@
-//! One foreground share started from the Remote Control Hub. Resolve the
-//! route before consent but never open a listener or register while editing.
+//! Start a foreground share or manage a paired phone's login service.
+//! Never open a listener or register while editing permissions.
 use super::device::SavedPhone;
-use super::{DEFAULT_PORT, PhoneArgs, RelayArgs, lan_addresses, public_host};
+use super::{DEFAULT_PORT, PhoneArgs, RelayArgs, access, lan_addresses, public_host};
 use crate::picker_ui;
 use jwm::remote::RemoteResult;
 use jwm::remote::relay::RelayTarget;
@@ -17,10 +17,37 @@ pub(crate) fn share_dialog() -> RemoteResult<()> {
     let saved = current_remote_dir()
         .map(|dir| SavedPhone::list(&dir))
         .unwrap_or_default();
+    let automatic = access::read()?;
     let mut choices = saved
         .iter()
-        .map(|phone| format!("Reopen {}", saved_row(phone)))
+        .map(|phone| {
+            if let Some(grant) = automatic.as_ref().filter(|a| a.matches(phone)) {
+                format!(
+                    "Always allowed · {}  |  {} · {}",
+                    phone.target.id(),
+                    grant.permission(),
+                    access::state()
+                )
+            } else {
+                format!("Reopen {}", saved_row(phone))
+            }
+        })
         .collect::<Vec<_>>();
+    if let Some(grant) = &automatic {
+        choices.push(format!(
+            "Turn off phone access…  |  {} · Keep pairing",
+            grant.target
+        ));
+    } else {
+        choices.extend(saved.iter().map(|p| {
+            format!(
+                "Always allow {}…  |  Start at login · {}",
+                p.target.id(),
+                p.target.address()
+            )
+        }));
+    }
+    let first_manual = choices.len();
     choices.extend([
         "Trusted Wi-Fi  |  Connect a phone on this private network".to_owned(),
         "Internet relay  |  Scan once and remember this phone until revoked".to_owned(),
@@ -32,9 +59,18 @@ pub(crate) fn share_dialog() -> RemoteResult<()> {
         return Ok(());
     };
     if let Some(phone) = saved.get(index) {
+        if let Some(grant) = automatic.as_ref().filter(|a| a.matches(phone)) {
+            return manage(grant);
+        }
         return reopen(phone);
     }
-    let selected = match index - saved.len() {
+    if index < first_manual {
+        if let Some(grant) = &automatic {
+            return turn_off(grant);
+        }
+        return always_allow(&saved[index - saved.len()]);
+    }
+    let selected = match index - first_manual {
         0 => wifi_dialog()?,
         index @ (1 | 2) => relay_dialog(&[])?.map(|fields| fields.args(index == 1)),
         3 => return forget_dialog(&saved),
@@ -69,16 +105,80 @@ pub(crate) fn share_dialog() -> RemoteResult<()> {
     confirm_share(args, None)
 }
 
+pub(super) fn manage(grant: &access::Access) -> RemoteResult<()> {
+    let rows = [
+        format!(
+            "Show phone address  |  {} · {}",
+            access::state(),
+            grant.permission()
+        ),
+        "Turn off phone access…  |  Disconnect and keep pairing".to_owned(),
+    ];
+    match picker_ui::choose("Automatic phone access", &rows)? {
+        Some(0) => picker_ui::notice("Phone bookmark", &grant.details()?),
+        Some(1) => turn_off(grant),
+        _ => Ok(()),
+    }
+}
+
+fn turn_off(grant: &access::Access) -> RemoteResult<()> {
+    if picker_ui::confirm_action(
+        "Turn off phone access?",
+        &format!(
+            "Disconnect {} and stop automatic access at login. The saved pairing will stay on this computer.",
+            grant.target
+        ),
+        "Turn off",
+    )? {
+        access::disable(grant, false)?;
+        picker_ui::notice(
+            "Phone access off",
+            "Choose Reopen to share manually with the saved phone.",
+        )?;
+    }
+    Ok(())
+}
+
+fn always_allow(phone: &SavedPhone) -> RemoteResult<()> {
+    let scope = phone.monitor.as_deref().unwrap_or("All screens");
+    let Some(control) = permission(scope, phone.control)? else {
+        return Ok(());
+    };
+    let mode = if control {
+        "Control · Keys reach the focused window"
+    } else {
+        "View only"
+    };
+    if picker_ui::confirm_action(
+        "Always allow this phone?",
+        &format!(
+            "{} · {scope}\n{mode}\nStarts now and at JWM X11 login. Pauses while locked.\nTurn off in Remote Control → Ctrl+P.",
+            phone.target.as_str()
+        ),
+        "Enable",
+    )? {
+        access::enable(phone, control)?;
+        picker_ui::notice(
+            "Automatic phone access enabled",
+            &format!(
+                "Close any previous phone sharing window. Open the bookmark in your paired browser at any time.\n{}",
+                phone.bookmark()
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 fn saved_row(phone: &SavedPhone) -> String {
-    let address = super::authority(&phone.host, phone.port);
     let monitor = phone.monitor.as_deref().unwrap_or("All screens");
-    format!(
-        "{}  |  {monitor} · https://{address}/connect",
-        phone.target.id()
-    )
+    format!("{}  |  {monitor} · {}", phone.target.id(), phone.bookmark())
 }
 
 fn reopen(phone: &SavedPhone) -> RemoteResult<()> {
+    confirm_share(saved_args(phone)?, Some(phone))
+}
+
+pub(super) fn saved_args(phone: &SavedPhone) -> RemoteResult<PhoneArgs> {
     if let Some(name) = &phone.monitor
         && !active_monitors(None)?
             .iter()
@@ -93,21 +193,26 @@ fn reopen(phone: &SavedPhone) -> RemoteResult<()> {
     );
     args.remember = true;
     args.monitor = phone.monitor.clone();
-    confirm_share(args, Some(phone))
+    Ok(args)
 }
 
-fn confirm_share(args: PhoneArgs, saved: Option<&SavedPhone>) -> RemoteResult<()> {
-    let scope = args.monitor.as_deref().unwrap_or("all screens");
+fn permission(scope: &str, can_control: bool) -> RemoteResult<Option<bool>> {
     let mut permissions = vec![format!("View only  |  Share {scope} without input")];
-    if saved.is_none_or(|phone| phone.control) {
+    if can_control {
         permissions.push(format!(
             "Allow control  |  Keys go to the focused window. Show and control {scope}."
         ));
     }
-    let allow_input = match picker_ui::choose("Phone permissions", &permissions)? {
-        Some(0) => false,
-        Some(1) if permissions.len() > 1 => true,
-        _ => return Ok(()),
+    Ok(
+        picker_ui::choose("Phone permissions", &permissions)?
+            .map(|index| index == 1 && can_control),
+    )
+}
+
+fn confirm_share(args: PhoneArgs, saved: Option<&SavedPhone>) -> RemoteResult<()> {
+    let scope = args.monitor.as_deref().unwrap_or("all screens");
+    let Some(allow_input) = permission(scope, saved.is_none_or(|phone| phone.control))? else {
+        return Ok(());
     };
     super::run_share(
         PhoneArgs {
@@ -115,7 +220,11 @@ fn confirm_share(args: PhoneArgs, saved: Option<&SavedPhone>) -> RemoteResult<()
             allow_input,
             ..args
         },
-        saved.is_some(),
+        if saved.is_some() {
+            super::Start::Reopen
+        } else {
+            super::Start::Manual
+        },
     )
 }
 

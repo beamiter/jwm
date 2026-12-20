@@ -7,10 +7,12 @@ Use playwright install chromium or set CHROMIUM_PATH. No real profile is used.
 import argparse
 from contextlib import ExitStack
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import re
 import runpy
+import socket
 import subprocess
 import tempfile
 
@@ -22,7 +24,7 @@ helpers = runpy.run_path(str(Path(__file__).with_name('test-remote-phone.py')))
 launch, stop, wait_for = (helpers[k] for k in ('launch', 'stop', 'wait_for'))
 
 
-def run(binary, work, relay_binary):
+def run(binary, work, relay_binary, jwm):
     env = {k: v for k, v in os.environ.items()
            if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'XAUTHORITY',
                         'DBUS_SESSION_BUS_ADDRESS', 'SESSION_MANAGER')
@@ -182,6 +184,155 @@ def run(binary, work, relay_binary):
                                           env=displays['office'], timeout=5, text=True)
             return tuple(map(int, re.findall(r'^[XY]=(\d+)$', raw, re.MULTILINE)))
 
+        def automatic():
+            # Use a private PID namespace when running this optional case so
+            # auto-single can discover only this JWM. Never call host systemd.
+            fake = work / 'bin'
+            fake.mkdir()
+            ctl = fake / 'systemctl'
+            ctl.write_text('#!/bin/sh\necho "$@" >> "$HOME/ctl"\n'
+                           'if [ "$2" = enable ] && [ -f "$HOME/deny" ]; then exit 1; fi\n')
+            ctl.chmod(0o700)
+            session = displays['office'] | dict(PATH=str(fake) + ':' + env['PATH'],
+                                               DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(work / 'absent'))
+            ipc = work / 'jwm-ipc.sock'
+            settings = remote / 'phone-access.json'
+            unit = work / 'config/systemd/user/jwm-remote-phone.service'
+            def cli(*args, ok=True):
+                result = subprocess.run([binary, 'phone-access', *args], env=session,
+                                        capture_output=True, timeout=8, text=True)
+                assert (result.returncode == 0) == ok, result.stderr
+                return result.stdout
+
+            def xdo(*args):
+                assert servers['office'].poll() is None
+                return subprocess.run(['xdotool', *args], env=session, capture_output=True,
+                                      timeout=5, text=True).stdout.strip()
+
+            def strip():
+                return xdo('search', '--onlyvisible', '--name', '^Automatic phone access$')
+
+            assert 'off' in cli('status')
+            cli('enable', 'office', ok=False)  # No WM or lock monitor yet.
+            cli('enable', 'home', '--allow-input', ok=False)
+            assert not settings.exists() and not unit.exists()
+            subprocess.run([jwm, '--backend', 'x11rb', '--gen-config'], env=session,
+                           check=True, capture_output=True, timeout=15)
+            template = work / 'config/jwm/config_x11.toml'
+            text = re.sub(r'^(show_bar|compositor) = .*$', r'\1 = false', template.read_text(), flags=re.M)
+            template.write_text(text + '\n[desktop_shell]\nenabled = false\n')
+            wm = spawn('wm', ['--backend', 'x11rb'], session, jwm)
+            wait_for('private JWM', ipc.is_socket, wm)
+            wait_for('WM identity', lambda: 'window id #' in subprocess.check_output(
+                ['xprop', '-root', '_NET_SUPPORTING_WM_CHECK'], env=session, text=True), wm)
+            (work / 'deny').touch()
+            cli('enable', 'office', ok=False)
+            assert not settings.exists() and not unit.exists()
+            assert '--user disable --now' in (work / 'ctl').read_text()
+            (work / 'deny').unlink()
+
+            listener = cleanup.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+            listener.bind(str(work / 'status'))
+            listener.settimeout(8)
+            service = session | dict(NOTIFY_SOCKET=str(work / 'status'))
+            service.pop('DISPLAY')
+            def start_worker():
+                worker = spawn('background', ['phone-access', 'serve'], service)
+                assert listener.recv(128) == b'STATUS=Waiting for unlocked JWM desktop'
+                assert listener.recv(128) == b'STATUS=Connecting to relay'
+                assert listener.recv(128) == b'STATUS=Waiting for phone'
+                assert not strip()
+                return worker
+
+            # Confirm is cancel-by-default. Enable only after an explicit
+            # choice, then close the Hub before starting the background job.
+            picker = spawn('access-picker', ['pick'], session)
+            def dialog(title):
+                wait_for(title, lambda: xdo('search', '--onlyvisible', '--name', f'^{re.escape(title)}$'),
+                         picker, wm)
+
+            for confirm in [False, True]:
+                dialog('Remote Control')
+                xdo('key', 'ctrl+p')
+                dialog('Phone connection')
+                xdo('type', 'always allow office')
+                xdo('key', 'Return')
+                dialog('Phone permissions')
+                xdo('key', 'Return')
+                dialog('Always allow this phone?')
+                assert not settings.exists()
+                if confirm:
+                    xdo('key', 'Tab')
+                xdo('key', 'Return')
+                if confirm:
+                    dialog('Automatic phone access enabled')
+                    xdo('key', 'Return')
+            dialog('Remote Control')
+            xdo('key', 'Escape')
+            assert picker.wait(timeout=6) == 0
+            assert not json.loads(settings.read_text())['control']
+            assert settings.stat().st_mode & 0o777 == 0o600
+            assert bookmark in cli('status')
+            assert 'WantedBy=default.target' in unit.read_text()
+            assert 'phone-access serve' in unit.read_text() and 'relay.key' not in unit.read_text()
+            worker = start_worker()
+            profile = phone('first')
+            tab = profile.pages[0]
+            tab.goto(bookmark)
+            connected(tab, 'office', 'view')
+            assert '自动连接' in tab.text_content('#device-hint')
+            assert listener.recv(128) == b'STATUS=Phone connected'
+            wait_for('visible stop button', strip, worker)
+            tab.tap('#disconnect')
+            assert listener.recv(128) == b'STATUS=Waiting for phone'
+            wait_for('no window while idle', lambda: not strip(), worker)
+            tab.tap('#connect')
+            connected(tab, 'office', 'view')
+            assert listener.recv(128) == b'STATUS=Phone connected'
+            window = wait_for('visible stop button', strip, worker)
+            xdo('mousemove', '--window', window, '316', '33', 'click', '1')
+            assert worker.wait(timeout=6) == 0
+            assert not settings.exists() and not unit.exists()
+            tab.goto('about:blank')
+            cli('enable', 'office', '--allow-input')
+            worker = start_worker()
+            tab.goto(bookmark)
+            connected(tab, 'office', 'control')
+            assert listener.recv(128) == b'STATUS=Phone connected'
+            stop(wm)
+            assert worker.wait(timeout=7) != 0  # systemd retries on lost lock monitoring
+            assert settings.exists()
+            tab.goto('about:blank')
+            ipc.unlink(missing_ok=True)
+            # Simulate the login manager starting the helper before unlock.
+            # There must be no relay registration until a live WM confirms it.
+            with socket.socket(socket.AF_UNIX) as locked:
+                locked.bind(str(ipc))
+                locked.listen()
+                locked.settimeout(8)
+                worker = spawn('background', ['phone-access', 'serve'], service)
+                assert listener.recv(128) == b'STATUS=Waiting for unlocked JWM desktop'
+                with locked.accept()[0] as peer:
+                    assert b'get_system_ui' in peer.recv(512)
+                    peer.sendall(b'{"success":true,"data":{"active":true,"kind":"lock_screen"}}\n')
+                assert not strip()
+                assert worker.poll() is None
+            ipc.unlink()
+            wm = spawn('wm', ['--backend', 'x11rb'], session, jwm)
+            wait_for('private JWM restart', ipc.is_socket, wm)
+            assert listener.recv(128) == b'STATUS=Connecting to relay'
+            assert listener.recv(128) == b'STATUS=Waiting for phone'
+            tab.goto(bookmark)
+            connected(tab, 'office', 'control')
+            assert listener.recv(128) == b'STATUS=Phone connected'
+            cli('disable')
+            assert worker.wait(timeout=6) == 0
+            stop(wm)
+            assert not unit.exists() and not settings.exists()
+            profile.close()
+            ipc.unlink(missing_ok=True)
+            print('Automatic access, login discovery, control ceiling, background reconnect, local stop and WM loss passed.')
+
         first = phone('first')
         assert home.poll() is None, (work / 'home').read_text()
         assert office.poll() is None, (work / 'office').read_text()
@@ -226,6 +377,8 @@ def run(binary, work, relay_binary):
         stop(office)
         stop(home)
         assert len(list((remote / 'phones').glob('*/route.json'))) == 2
+        if jwm:
+            automatic()
         home, office = reopen('home', True), reopen('office', False)
         resumed = phone('first')
         page = resumed.pages[0]
@@ -293,6 +446,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
     parser.add_argument('--relay-binary', type=Path)
+    parser.add_argument('--jwm', type=Path, help='Also test automatic access in a private PID namespace')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='jwm-phone-pair-') as name:
-        run(args.binary.resolve(), Path(name), (args.relay_binary or args.binary).resolve())
+        run(args.binary.resolve(), Path(name), (args.relay_binary or args.binary).resolve(),
+            args.jwm.resolve() if args.jwm else None)

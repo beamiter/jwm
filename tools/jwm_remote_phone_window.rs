@@ -302,7 +302,24 @@ impl PhoneWindow {
     /// Reuse the same non-modal stop control for a foreground desktop host.
     /// Do not take focus, even briefly, while waiting for the viewer.
     pub fn desktop(id: &str, allow_input: bool) -> RemoteResult<Self> {
-        let dialog = Dialog::new("Desktop sharing", Mode::Phone)?;
+        Self::indicator(id, allow_input, Some(ShareProgress::Connecting))
+    }
+
+    pub fn automatic_phone(id: &str, allow_input: bool) -> RemoteResult<Self> {
+        Self::indicator(id, allow_input, None)
+    }
+
+    fn indicator(
+        id: &str,
+        allow_input: bool,
+        desktop: Option<ShareProgress>,
+    ) -> RemoteResult<Self> {
+        let title = if desktop.is_some() {
+            "Desktop sharing"
+        } else {
+            "Automatic phone access"
+        };
+        let dialog = Dialog::new(title, Mode::Phone)?;
         let previous_focus = dialog.conn.get_input_focus()?.reply()?.focus;
         let mut window = Self {
             dialog,
@@ -311,7 +328,7 @@ impl PhoneWindow {
             machine: Some(id.to_owned()),
             network: "Relay",
             permission: if allow_input { "Control" } else { "View only" },
-            desktop: Some(ShareProgress::Connecting),
+            desktop,
             pressed: false,
             last: None,
         };
@@ -532,7 +549,12 @@ impl PhoneWindow {
         let (bw, bh) = BUTTON;
         let (x, y) = (w - bw - 12, h - bh - 12);
         canvas.rect(x, y, bw, bh, Canvas::wash(style.top, style.wash));
-        canvas.text(x + 13, y + 9, "Stop sharing", 16., style.ink, bw - 16);
+        let action = if self.dialog.title == "Automatic phone access" {
+            "Turn off"
+        } else {
+            "Stop sharing"
+        };
+        canvas.text(x + 13, y + 9, action, 16., style.ink, bw - 16);
         canvas.upload(&d.conn, d.window, d.gc, d.depth, d.masks)?;
         d.conn.flush()?;
         Ok(())

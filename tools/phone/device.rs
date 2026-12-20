@@ -40,7 +40,14 @@ pub(super) fn directory(target: &RelayTarget) -> RemoteResult<PathBuf> {
     Ok(dir)
 }
 
-fn read<T: DeserializeOwned>(path: &Path) -> RemoteResult<Option<T>> {
+pub(super) fn read<T: DeserializeOwned>(path: &Path) -> RemoteResult<Option<T>> {
+    let Some(bytes) = read_private(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+pub(super) fn read_private(path: &Path) -> RemoteResult<Option<Zeroizing<Vec<u8>>>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -63,10 +70,10 @@ fn read<T: DeserializeOwned>(path: &Path) -> RemoteResult<Option<T>> {
     if bytes.len() > 16384 {
         return Err("phone state exceeds 16 KiB".into());
     }
-    Ok(Some(serde_json::from_slice(&bytes)?))
+    Ok(Some(bytes))
 }
 
-fn save(path: &Path, value: &impl Serialize, replace: bool) -> RemoteResult<()> {
+pub(super) fn save(path: &Path, value: &impl Serialize, replace: bool) -> RemoteResult<()> {
     let dir = path.parent().ok_or("missing phone directory")?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     temp.write_all(&Zeroizing::new(serde_json::to_vec(value)?))?;
@@ -116,6 +123,7 @@ pub(super) fn forget(target: &RelayTarget) -> RemoteResult<bool> {
     };
     // The shortcut grants nothing. Removing paired.json is the revocation.
     let _ = fs::remove_file(dir.join("route.json"));
+    super::access::forget(target)?;
     Ok(removed)
 }
 
@@ -137,6 +145,14 @@ struct Pairing {
     public_key: Vec<u8>,
 }
 
+impl Pairing {
+    // A replacement browser, TLS identity, relay route or display must never
+    // inherit an automatic grant, even when the friendly ID stays the same.
+    fn binding(&self) -> RemoteResult<String> {
+        Ok(digest(&serde_json::to_string(self)?))
+    }
+}
+
 // Keep this optional hint separate so older hosts can still read paired.json.
 // In particular, never persist a custom key path, invitation or new permission.
 #[derive(Serialize, Deserialize)]
@@ -155,9 +171,17 @@ pub(super) struct SavedPhone {
     pub port: u16,
     pub monitor: Option<String>,
     pub control: bool,
+    pub binding: String,
 }
 
 impl SavedPhone {
+    pub fn bookmark(&self) -> String {
+        format!(
+            "https://{}/connect",
+            super::authority(&self.host, self.port)
+        )
+    }
+
     fn read(path: &Path) -> Option<Self> {
         ensure_private_dir(path).ok()?;
         let route = read::<RouteHint>(&path.join("route.json")).ok()??;
@@ -179,6 +203,7 @@ impl SavedPhone {
         }
         Some(Self {
             target,
+            binding: scope.binding().ok()?,
             host: super::public_host(&route.host).ok()?,
             port: route.port,
             monitor: scope.monitor,
@@ -226,6 +251,7 @@ pub(super) struct Device {
     ticket: Option<Zeroizing<String>>,
     challenges: VecDeque<(String, Instant)>,
     route: Option<RouteHint>,
+    pub access: Option<super::access::Access>,
 }
 
 impl Device {
@@ -263,6 +289,7 @@ impl Device {
             ticket,
             challenges: VecDeque::new(),
             route: None,
+            access: None,
         })
     }
 
@@ -301,7 +328,20 @@ impl Device {
         !self.scope.public_key.is_empty()
     }
 
+    pub fn use_access(&mut self, access: super::access::Access) -> RemoteResult<()> {
+        if !self.trusted() || self.scope.binding()? != access.binding || !access.current()? {
+            return Err("Phone pairing changed. Enable phone access again.".into());
+        }
+        self.access = Some(access);
+        Ok(())
+    }
+
     pub fn still_trusted(&self) -> RemoteResult<bool> {
+        if let Some(access) = &self.access
+            && !access.current()?
+        {
+            return Ok(false);
+        }
         Ok(read::<Pairing>(&self.path)?.as_ref() == Some(&self.scope))
     }
 
