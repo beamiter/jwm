@@ -1,4 +1,4 @@
-name: Verify real XCB brightness OSD uses full-glass fallback
+name: Verify XCB power-profile OSD uses full-glass fallback
 on:
   push:
     branches: [diag/glass-roi-xcb-exact-dec20]

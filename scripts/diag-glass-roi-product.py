@@ -102,6 +102,27 @@ else:
     raise SystemExit("unexpected private brightness helper command")
 """)
     helper.chmod(0o700)
+    power_profile=private/"power-profile"
+    power_profile.write_text("balanced")
+    power_tool=fakebin/"powerprofilesctl"
+    power_tool.write_text("""#!/usr/bin/env python3
+import os,sys
+from pathlib import Path
+p=Path(os.environ["PRIVATE_GLASS_POWER_PROFILE"])
+args=sys.argv[1:]
+if args==["get"]:
+    print(p.read_text())
+elif args==["list"]:
+    active=p.read_text()
+    for profile in ("performance", "balanced", "power-saver"):
+        print(("* " if profile==active else "  ")+profile+":")
+elif args==["set", "performance"]:
+    p.write_text("performance")
+else:
+    raise SystemExit("unexpected isolated power profile invocation")
+""")
+    power_tool.chmod(0o700)
+    env["PRIVATE_GLASS_POWER_PROFILE"]=str(power_profile)
     env["PRIVATE_GLASS_BACKLIGHT_PERCENT"]=str(backlight)
     env["PRIVATE_GLASS_BACKLIGHT_WRITES"]=str(out/"backlight-writes.log")
     env["PRIVATE_GLASS_BACKLIGHT_QUERIES"]=str(out/"backlight-queries.log")
@@ -241,17 +262,17 @@ else:
         assert require_scoped or args.arm=="stock", "test context requires Glass"
         if require_scoped:
             assert not query("get_blur_status")["glass_backdrop_valid"], "partial texture appeared valid globally"
-        original_brightness = int(backlight.read_text())
         scoped_before = traces()
-        key("XF86MonBrightnessUp")
-        wait(lambda:int(backlight.read_text())>original_brightness,"real brightness key reached the private helper",timeout=2)
-        wait(lambda:query("get_blur_status")["glass_backdrop_valid"],"absolute full cache valid during active brightness OSD",timeout=.7)
+        wait(lambda:fixture.command(path,"set_power_profile",{"profile":"performance"},expect=False).get("success"),
+             "production IPC adopted private power profile",timeout=4)
+        wait(lambda:power_profile.read_text()=="performance","private power profile readback",timeout=.7)
+        wait(lambda:query("get_blur_status")["glass_backdrop_valid"],"absolute full cache valid during active power-profile OSD",timeout=.7)
         subprocess.run(["import","-window","root",str(out/"active-osd.png")],env=env,check=True,capture_output=True,timeout=3)
         frame_before=Image.open(out/"resolved.png").convert("RGB")
         frame_active=Image.open(out/"active-osd.png").convert("RGB")
         upper=ImageChops.difference(frame_before,frame_active).crop((0,0,frame_before.width,100))
-        assert upper.getbbox() is not None, "brightness OSD did not change the actual top of viewport"
-        assert query("get_system_ui")["kind"]=="control_center", "brightness key closed the modal"
+        assert upper.getbbox() is not None, "power-profile OSD did not change the actual top of viewport"
+        assert query("get_system_ui")["kind"]=="control_center", "power-profile action closed the modal"
         if require_scoped:
             assert traces()==scoped_before, "local stamp appeared while OSD was active"
         time.sleep(2)
@@ -262,7 +283,7 @@ else:
             wait(lambda:traces()>scoped_before,"local blur resumes after the OSD and a real repaint")
             assert not query("get_blur_status")["glass_backdrop_valid"]
         capture("recovered")
-        report.update(osd_cache="full", brightness_readback=int(backlight.read_text()),
+        report.update(osd_cache="full", power_readback=power_profile.read_text(),
                       active_top_difference=upper.getbbox(), resumed_scoped=require_scoped)
         key("Escape")
         wait(lambda:not query("get_system_ui").get("active"),"Escape release")
