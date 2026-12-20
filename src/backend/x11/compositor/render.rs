@@ -1658,6 +1658,87 @@ impl<C: CompositorConnection> Compositor<C> {
         }
     }
 
+    // Paint the actual card surface twice at the same position and time on
+    // the same drawable. The regular full path then presents as before.
+    fn diag_witness_glass_surface(
+        &mut self,
+        proj: &[f32; 16],
+        palette: &UiPalette,
+        bounds: [f32; 4],
+        radii: [f32; 2],
+        surface: [f32; 4],
+    ) {
+        let Some(cache) = self.glass_backdrop else { return };
+        let Some((_, owned)) = self.glass_backdrop_cache else { return };
+        let Some(local) = self.blur_fbos.first() else { return };
+        if cache != owned || palette.glass.is_none() || !bounds.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let (local_fbo, local_tex) = (local.fbo, local.texture);
+        let [x, y, w, h] = bounds;
+        let [radius, radius_top] = radii;
+        let (width, height) = (self.screen_w as i32, self.screen_h as i32);
+        let count = (width as usize) * (height as usize) * 4;
+        let mut stock = vec![0; count];
+        let mut partial = vec![0; count];
+        let mut invalid = vec![0; count];
+        unsafe {
+            let Ok((saved, saved_texture)) =
+                super::pipeline::create_presented_scene_target(&self.gl, self.screen_w, self.screen_h)
+            else { return };
+            super::pipeline::copy_presented_scene(&self.gl, saved, (0, 0, width, height));
+            let scissor = self.gl.is_enabled(glow::SCISSOR_TEST);
+            let copy_back = |gl: &glow::Context| {
+                if scissor { gl.disable(glow::SCISSOR_TEST); }
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(saved));
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                gl.blit_framebuffer(
+                    0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST,
+                );
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                if scissor { gl.enable(glow::SCISSOR_TEST); }
+            };
+            let read = |gl: &glow::Context, pixels: &mut [u8]| {
+                gl.read_pixels(
+                    0, 0, width, height, glow::RGBA, glow::UNSIGNED_INT_2_10_10_10_REV,
+                    glow::PixelPackData::Slice(Some(pixels)),
+                );
+            };
+            let draw = |this: &Self| {
+                this.gl.bind_vertex_array(Some(this.quad_vao));
+                this.ui_fill_island(proj, palette, x, y, w, h, radius, radius_top, surface, 1.0);
+            };
+            draw(self);
+            read(&self.gl, &mut stock);
+            copy_back(&self.gl);
+            self.glass_backdrop = Some(local_tex);
+            draw(self);
+            read(&self.gl, &mut partial);
+            copy_back(&self.gl);
+            // A negative control on the same visible draw. If the captured
+            // blur is not actually sampled, poisoning won't affect a pixel.
+            if scissor { self.gl.disable(glow::SCISSOR_TEST); }
+            self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(local_fbo));
+            self.gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.977, 0.022, 0.911, 0.333]);
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            if scissor { self.gl.enable(glow::SCISSOR_TEST); }
+            draw(self);
+            read(&self.gl, &mut invalid);
+            copy_back(&self.gl);
+            self.glass_backdrop = Some(cache);
+            self.gl.delete_framebuffer(saved);
+            self.gl.delete_texture(saved_texture);
+
+            let count_diff = |other: &[u8]| {
+                stock.chunks_exact(4).zip(other.chunks_exact(4)).filter(|(a, b)| a != b).count()
+            };
+            eprintln!(
+                "GLASS_ROI_SURFACE frame={}x{} mismatch={} negative={} error={}",
+                width, height, count_diff(&partial), count_diff(&invalid), self.gl.get_error(),
+            );
+        }
+    }
+
     /// Copy a blurred frame into the owned backdrop cache and return the
     /// texture the panels should sample.
     ///
@@ -3228,6 +3309,11 @@ impl<C: CompositorConnection> Compositor<C> {
                 );
                 self.sysui_fill_island(x, y, panel_w, panel_h, radius, radius_top, panel_fill);
             } else {
+                if std::env::var_os("JWM_PRIVATE_GLASS_ROI_SHADOW").is_some() {
+                    self.diag_witness_glass_surface(
+                        proj, ui, [x, y, panel_w, panel_h], [radius, radius_top], panel_fill,
+                    );
+                }
                 self.ui_fill_island(
                     proj, ui, x, y, panel_w, panel_h, radius, radius_top, panel_fill, 1.0,
                 );

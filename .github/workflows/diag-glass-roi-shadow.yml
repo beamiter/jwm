@@ -1,7 +1,7 @@
-name: Verify live per-frame Glass ROI in a private GL shadow
+name: Verify final Glass card pixels with clipped blur in a private GL shadow
 on:
   push:
-    branches: [diag/glass-roi-shadow-dec20]
+    branches: [diag/glass-roi-surface-dec20]
 permissions:
   contents: read
 jobs:
@@ -70,7 +70,7 @@ jobs:
       - name: Verify current frame through both blur paths
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1)" = "185b3b328a8acefc1805807f9e33fbd9ddcf7a4d"
+          test "$(git rev-parse HEAD^1)" = "33bd97f08821081934bf6cfc7f67673735f83436"
           /usr/bin/python3 -m py_compile scripts/diag-glass-roi-shadow.py
           cargo build --locked --no-default-features --features backend-x11rb --bin jwm
           /usr/bin/python3 -B scripts/diag-glass-roi-shadow.py --jwm target/debug/jwm --evidence-dir "$RUNNER_TEMP/glass-material" --optics-theme "${{ matrix.theme }}" --size "${{ matrix.size }}"

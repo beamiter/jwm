@@ -180,6 +180,13 @@ def main():
                    for size, bounds, level, texels, delta, error, copied, total, unique in rows), rows
         assert sum(v[-1]=="true" for v in rows)>=8, rows
         assert len(set(v[1] for v in rows))>=2, rows
+        surfaces=re.findall(r"^GLASS_ROI_SURFACE frame=(\d+x\d+) mismatch=(\d+) negative=(\d+) error=(\d+)$",
+                            (out/"jwm.log").read_text(),re.M)
+        assert len(surfaces)==len(rows), (len(surfaces),len(rows))
+        assert all(size==args.size and mismatch=="0" and error=="0"
+                   for size,mismatch,negative,error in surfaces), surfaces
+        assert sum(int(v[2])>0 for v in surfaces)>=8, surfaces
+        report["card_surface_witnesses"]=surfaces
         assert inactive.read_bytes()==inactive_baseline
         report.update(status="passed", scope="isolated X11 software GLX; packed 10-bit equal backdrop texels for same-frame full and clipped chains; displayed card remains stock", witnesses=rows)
         print("GLASS_ROI_SHADOW_RESULT", json.dumps(report),flush=True)
