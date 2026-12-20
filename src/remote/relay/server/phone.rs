@@ -31,7 +31,14 @@ struct Session {
 #[derive(Default)]
 struct Replacement {
     waiting: usize,
+    confirmed: u8,
     handoff: bool,
+}
+
+impl Replacement {
+    fn can_hold(&self) -> bool {
+        self.confirmed == 2 && self.waiting == 0 && !self.handoff
+    }
 }
 
 struct WaitingSlot<'a>(&'a Session);
@@ -44,14 +51,18 @@ impl Drop for WaitingSlot<'_> {
 
 impl Session {
     fn waiting(&self) -> WaitingSlot<'_> {
-        self.replacement.lock().unwrap().waiting += 1;
+        let mut state = self.replacement.lock().unwrap();
+        state.waiting += 1;
+        state.confirmed = (state.confirmed + 1).min(2);
         self.ready.notify_one();
         WaitingSlot(self)
     }
 
     fn hold_during_handoff(&self, shutdown: &AtomicBool) {
         let mut state = self.replacement.lock().unwrap();
-        if state.waiting != 0 || state.handoff || shutdown.load(Ordering::Acquire) {
+        // A one-shot HTTPS doctor only confirms one slot and has no replacement.
+        // Release its route normally, including when another doctor starts next.
+        if !state.can_hold() || shutdown.load(Ordering::Acquire) {
             return;
         }
         // The one completed slot keeps the original listener alive only until
@@ -200,6 +211,25 @@ pub(super) fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_only_holds_a_drained_slot_pool() {
+        let mut route = Port::new("127.0.0.1:0".parse().unwrap(), "phone").unwrap();
+        let session = route.claim([1; 16]).unwrap();
+
+        drop(session.waiting());
+        assert!(!session.replacement.lock().unwrap().can_hold());
+
+        let spare = session.waiting();
+        let current = session.waiting();
+        drop(current);
+        assert!(!session.replacement.lock().unwrap().can_hold());
+        drop(spare);
+        let mut state = session.replacement.lock().unwrap();
+        assert!(state.can_hold());
+        state.handoff = true;
+        assert!(!state.can_hold());
+    }
 
     #[test]
     fn phone_machines_must_have_distinct_ids_and_listeners() {
