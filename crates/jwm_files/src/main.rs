@@ -5674,15 +5674,22 @@ mod wayland_acceptance {
                 .find_map(|i| controllers.item(i)?.downcast::<gtk::DragSource>().ok())
         };
         let drag_source = drag_controller(&handle).expect("native drag source on the handle");
-        let start_drag = |label: &gtk::Label, drag_source: &gtk::DragSource| {
+        let drag_attempts = std::cell::Cell::new(0_u32);
+        let start_drag = |label: &gtk::Label, drag_source: &gtk::DragSource, call_line| {
             let (sx, sy) = widget_center(&from, label);
+            drag_attempts.set(drag_attempts.get() + 1);
             move_in("source", sx, sy);
             pump_for(60);
             xd(&["mousedown", "1"]);
             // GTK 4.14 requires 100 ms after press before threshold motion starts a drag.
             pump_for(180);
             move_in("source", sx + 32, sy);
-            until(|| drag_source.drag().is_some(), "XTEST started a GTK drag");
+            let timeout = format!(
+                "XTEST started a GTK drag: sample={} caller={} label={:?} volatile title={:?} at {sx},{sy}",
+                drag_attempts.get(), call_line, label.label(), from.title()
+            );
+            until(|| drag_source.drag().is_some(), &timeout);
+            println!("FILES_DND_DRAG_START sample={} caller={}", drag_attempts.get(), call_line);
         };
         let finish_hover_at =
             |destination: &gtk::Label, highlight: &gtk::Widget, drag_source: &gtk::DragSource| {
@@ -5711,7 +5718,7 @@ mod wayland_acceptance {
 
         let hover_to =
             |label: &gtk::Label, drag_source: &gtk::DragSource, destination: &gtk::Label| {
-                start_drag(label, drag_source);
+                start_drag(label, drag_source, line!());
                 finish_hover_at(destination, destination.upcast_ref(), drag_source);
             };
         let hover_from = |label: &gtk::Label, drag_source: &gtk::DragSource| {
@@ -5985,7 +5992,7 @@ mod wayland_acceptance {
                     .expect("the label is inside its registered row or tile")
             };
             let hover_folder = |label: &gtk::Label| {
-                start_drag(&handle, &drag_source);
+                start_drag(&handle, &drag_source, line!());
                 finish_hover_at(label, &highlight(label), &drag_source);
             };
             until(
@@ -6033,7 +6040,7 @@ mod wayland_acceptance {
 
             let new_label = folder_label(&new_leaf).unwrap();
             let plain_label = visible_label("notes %�.txt").expect("visible ordinary file");
-            start_drag(&handle, &drag_source);
+            start_drag(&handle, &drag_source, line!());
             let (px, py) = widget_center(&to, &plain_label);
             move_in("target", px, py);
             pump_for(160);
@@ -6059,7 +6066,7 @@ mod wayland_acceptance {
             assert!(!new_dest.join(raw).exists());
             assert_eq!(source_id(&input), original);
             assert_eq!(fs::read(&lookalike).unwrap(), b"different native leaf");
-            start_drag(&handle, &drag_source);
+            start_drag(&handle, &drag_source, line!());
             finish_hover_at(&new_label, &highlight(&new_label), &drag_source);
             xd(&["mouseup", "1"]);
             until(
@@ -6335,7 +6342,7 @@ mod wayland_acceptance {
                     ))
                 };
                 until(|| background().is_some(), "target list exposes blank space");
-                start_drag(&file, &controller);
+                start_drag(&file, &controller, line!());
                 let (x, y) = background().unwrap();
                 move_in("target", x, y);
                 pump_for(120);
