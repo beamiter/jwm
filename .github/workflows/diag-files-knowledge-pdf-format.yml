@@ -25,7 +25,10 @@ jobs:
         run: |
           cargo +stable fmt --manifest-path crates/jwm_files/Cargo.toml
           git diff --stat
-          test "$(git diff --name-only)" = crates/jwm_files/src/knowledge_ui/tests.rs
+          test -z "$(git diff --name-only -- . ':!crates/jwm_files/src/knowledge_ui/tests.rs' ':!crates/jwm_files/src/knowledge_ui/pdf.rs')"
+          echo PRODUCT_RUSTFMT_PATCH_BEGIN
+          git diff -- crates/jwm_files/src/knowledge_ui/pdf.rs
+          echo PRODUCT_RUSTFMT_PATCH_END
           echo REGRESSION_RUSTFMT_BEGIN
           sed -n '/^#\[ignore = "requires distinct processes on private X11 with Poppler"\]/,$p' crates/jwm_files/src/knowledge_ui/tests.rs
           echo REGRESSION_RUSTFMT_END
