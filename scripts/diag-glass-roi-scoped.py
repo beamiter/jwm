@@ -199,7 +199,7 @@ else:
         gc = paint.create_gc()
 
         from PIL import Image, ImageChops
-        frame_re = re.compile(r"^SCOPED_GLASS_FRAME (stock|local) (\[[^\]]+\]) layout focused=(.+)$",re.M)
+        frame_re = re.compile(r"^SCOPED_GLASS_FRAME (stock|local) (\[[^\]]+\]) layout focused=(\S+) osd=(true|false)$",re.M)
         lens_re = re.compile(r"^SCOPED_GLASS_CONSUMER (card|switch|slider) (\[[^\]]+\])$",re.M)
         rail_re = re.compile(r"^SCOPED_GLASS_RAIL (stock|local) (brightness|volume) (\[[^\]]+\]) (\[[^\]]+\]) (\d+) (true|false) (\d+)$",re.M)
         def textlog():
@@ -289,7 +289,21 @@ else:
                 print("GLASS_SCOPED_BACKLIGHT",backlight.read_text(),
                       (out/"backlight-writes.log").read_text(),flush=True)
                 xd("mousemove","--sync","1000","770")
-                time.sleep(.6)
+                # Do not compare samples on different phases of the genuine
+                # brightness OSD. First wait for the compositor's own inactive
+                # receipt, then require repeatable unmodified full captures.
+                mode_frame("stock")
+                wait(lambda: last("stock") and last("stock")[1][3]=="false",
+                     "Brightness OSD expired in real compositor",timeout=8)
+                for probe in range(5):
+                    mode_frame("stock")
+                    before=snap(f"stability-stock-{probe}-a")
+                    mode_frame("stock")
+                    after=snap(f"stability-stock-{probe}-b")
+                    if ImageChops.difference(before,after).getbbox() is None:
+                        break
+                else:
+                    raise AssertionError("real stock screenshot did not settle; cannot compare A/B")
             for _ in range(4):
                 mode_frame("stock")
             # Interleave identical final backdrop and actual visible rendered

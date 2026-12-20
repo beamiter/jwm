@@ -3195,9 +3195,9 @@ impl<C: CompositorConnection> Compositor<C> {
             self.capture_glass_backdrop(ui);
         }
         if private_marker.is_some() && overlay.control_center {
-            eprintln!("SCOPED_GLASS_FRAME {} {:?} layout focused={:?}",
+            eprintln!("SCOPED_GLASS_FRAME {} {:?} layout focused={:?} osd={}",
                 if scoped_glass.is_some() {"local"} else {"stock"},
-                [x, y, panel_w, panel_h], overlay.selected);
+                [x, y, panel_w, panel_h], overlay.selected, self.osd_slot.get().is_some());
         }
 
         unsafe {
