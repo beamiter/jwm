@@ -3,12 +3,15 @@ use super::{
     profile_directory, profile_error, profile_from_command, run, run_with_ssh_prompt,
     validated_profile,
 };
-use crate::{checks::Computer, picker_ui::Selection};
+use crate::{
+    checks::{Checks, Computer, Registration},
+    picker_ui::Selection,
+};
 use clap::{Args, Parser, ValueEnum};
 use jwm::remote::RemoteResult;
 use jwm::remote::key::load_key_file;
 use jwm::remote::peer_history::{self, InboundPeer, OutboundPeer};
-use jwm::remote::peer_probe::{ProbeResult, ProbeStatus, ProbeTarget, probe_all};
+use jwm::remote::peer_probe::{ProbeResult, ProbeStatus, ProbeTarget};
 use jwm::remote::profiles::{Connection, Profile, Store};
 use jwm::remote::relay::RelayTarget;
 use jwm::remote::relay_setup::{
@@ -28,6 +31,9 @@ pub struct PickerArgs {
     /// Print the same probed list in the terminal without opening a chooser.
     #[arg(long)]
     list: bool,
+    /// Also authenticate saved relay routes and check desktop availability.
+    #[arg(long, requires = "list")]
+    check_status: bool,
     /// Use a different private connection profile directory.
     #[arg(long, value_name = "DIRECTORY")]
     directory: Option<PathBuf>,
@@ -148,7 +154,7 @@ impl Candidate {
         }
     }
 
-    fn row(&self, probe: &ProbeResult, now: u64) -> String {
+    fn row(&self, probe: &ProbeResult, status: Option<Registration>, now: u64) -> String {
         let address: String = self.target.address().chars().take(240).collect();
         let mut row = if let Some((name, _)) = &self.saved {
             format!("{name} · {} {address}", self.target.label())
@@ -156,7 +162,10 @@ impl Candidate {
             format!("{} {address}", self.target.label())
         };
         row.push_str("  |  ");
-        if matches!(self.target, Target::Relay(_)) && probe.status == ProbeStatus::Reachable {
+        if status.is_some() && probe.status == ProbeStatus::Reachable {
+            row.push_str("Relay TCP reachable");
+        } else if matches!(self.target, Target::Relay(_)) && probe.status == ProbeStatus::Reachable
+        {
             row.push_str("Relay TCP reachable · desktop unchecked");
         } else {
             row.push_str(probe.status.label());
@@ -173,6 +182,9 @@ impl Candidate {
                     .take(80)
                     .collect::<String>()
             ));
+        }
+        if let Some(status) = status {
+            row.push_str(&format!("  |  Desktop: {}", status.label()));
         }
         if self.outbound != 0 {
             row.push_str(&format!("  |  connected {}", age(now, self.outbound)));
@@ -257,6 +269,7 @@ fn compare_recency(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
 pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
     let directory = profile_directory(args.directory)?;
     let mut recent_settings = std::collections::HashMap::new();
+    let mut resume: Option<(Option<String>, Target)> = None;
     loop {
         let mut entries = candidates(
             load_profiles(&directory)?,
@@ -272,24 +285,23 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let computers: Vec<_> = entries
+            .iter()
+            .map(|candidate| candidate.computer(now))
+            .collect();
         if args.list {
-            // Keep the text interface synchronous, TCP-only and compatible.
-            let targets: Vec<_> = entries
-                .iter()
-                .map(|candidate| candidate.target.probe())
-                .collect();
             let mut checked: Vec<_> = entries
                 .into_iter()
-                .zip(probe_all(&targets, Duration::from_millis(800)))
+                .zip(Checks::list(&computers, args.check_status))
                 .collect();
-            checked.sort_by(|(a, first), (b, second)| {
+            checked.sort_by(|(a, (first, _)), (b, (second, _))| {
                 compare_recency(a, b).then_with(|| {
                     (second.status == ProbeStatus::Reachable)
                         .cmp(&(first.status == ProbeStatus::Reachable))
                 })
             });
-            for (candidate, probe) in checked {
-                let row = candidate.row(&probe, now);
+            for (candidate, (probe, status)) in checked {
+                let row = candidate.row(&probe, status, now);
                 if let Some((_, profile)) = &candidate.saved {
                     println!("{row}  |  {}", quality_label(profile));
                 } else {
@@ -298,14 +310,15 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
             }
             return Ok(());
         }
-        let computers: Vec<_> = entries
-            .iter()
-            .map(|candidate| candidate.computer(now))
-            .collect();
         let mut rows: Vec<_> = computers
             .iter()
             .map(|c| format!("{}  |  {}", c.name, c.detail))
             .collect();
+        let setup = rows.len();
+        rows.push(
+            "Set up a computer…  |  Invite a desktop, join with an invite or move connections"
+                .to_owned(),
+        );
         let add = rows.len();
         rows.push(
             "Add connection…  |  Use a local desktop ID, SSH, LAN or an Internet relay".to_owned(),
@@ -332,6 +345,11 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
             rows.push("Shared displays…  |  Choose which screens this computer shares".to_owned());
             rows.len() - 1
         });
+        let guide = rows.len();
+        rows.push(
+            "Quick guide   F1  |  Find computers, check status and use keyboard shortcuts"
+                .to_owned(),
+        );
         let edit_quality = rows.len();
         if entries.iter().any(|candidate| candidate.saved.is_some()) {
             rows.push("Image quality…  |  Change a saved connection".to_owned());
@@ -347,12 +365,27 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
                     .unwrap_or(StreamQuality::High)
             })
             .collect();
+        let mut shortcuts = vec![(restore, b'r', "Restore   Ctrl+R")];
+        if let Some(backup) = backup {
+            shortcuts.push((backup, b'b', "Back up   Ctrl+B"));
+        }
+        shortcuts.extend([
+            (add, b'n', "+ Add   Ctrl+N"),
+            (phone, b'p', "Phone   Ctrl+P"),
+            (setup, b'j', "Set up   Ctrl+J"),
+        ]);
+        // A refresh can reorder history. Restore by identity, never by row.
+        let selected = resume.take().and_then(|(name, target)| {
+            entries.iter().position(|c| {
+                c.target == target && c.saved.as_ref().map(|(n, _)| n) == name.as_ref()
+            })
+        });
         let Some(selection) = picker_ui::choose_computer(
             &rows,
             computers,
             &mut qualities,
-            restore,
-            backup,
+            shortcuts,
+            selected,
             |index, quality| {
                 let candidate = &mut entries[index];
                 if let Some((name, profile)) = &mut candidate.saved {
@@ -368,6 +401,7 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
         };
         let error_title = match selection {
             Selection::Open(index) if index == phone => "Phone sharing failed",
+            Selection::Open(index) if index == setup => "Could not set up a computer",
             Selection::Open(index) if Some(index) == displays => "Could not change shared displays",
             Selection::Open(index) if index == restore || Some(index) == backup => {
                 "Connection transfer failed"
@@ -383,6 +417,13 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
                 }
                 result
             }
+            Selection::Open(index) if index == setup => {
+                let result = super::relay_cli::onboarding_dialog(&directory);
+                if !super::phone::can_return_to_hub() {
+                    return Ok(());
+                }
+                result
+            }
             Selection::Open(index) if index == restore => super::backup::restore_dialog(&directory),
             Selection::Open(index) if Some(index) == backup => {
                 super::backup::backup_dialog(&directory)
@@ -390,43 +431,43 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
             Selection::Open(index) if Some(index) == displays => {
                 super::relay_cli::displays::choose()
             }
+            Selection::Open(index) if index == guide => quick_guide(),
+            Selection::Guide => quick_guide(),
             Selection::Open(index) if index == edit_quality => edit_saved_quality(&directory),
             Selection::Options(index) => {
-                let (name, original) = entries[index]
+                let candidate = &entries[index];
+                let (name, original) = candidate
                     .saved
                     .as_ref()
                     .expect("only saved entries have options");
-                manage(&directory, name, original)
+                resume = Some((Some(name.clone()), candidate.target.clone()));
+                let result = manage(&directory, name, original, candidate.computer(now));
+                if !super::phone::can_return_to_hub() {
+                    return Ok(());
+                }
+                result
             }
             Selection::Open(index) | Selection::View(index) => {
                 let candidate = entries.swap_remove(index);
-                let profile = match candidate.saved {
-                    Some((name, profile)) => {
-                        unchanged_profile(&directory, &name, &profile).map(|_| Some(profile))
-                    }
-                    None => new_profile(Some(candidate.target), Some(qualities[index]), &[]),
+                let (name, profile) = match candidate.saved {
+                    Some((name, profile)) => (Some(name), Ok(Some(profile))),
+                    None => (
+                        None,
+                        new_profile(Some(candidate.target.clone()), Some(qualities[index]), &[]),
+                    ),
                 };
+                resume = Some((name.clone(), candidate.target));
                 match profile {
-                    Ok(Some(profile)) => {
-                        let session = if matches!(selection, Selection::View(_)) {
-                            view_once(&profile)
-                        } else {
-                            profile
-                        };
-                        match open(&session) {
-                            Ok(()) => return Ok(()),
-                            Err(error) => {
-                                picker_ui::notice(
-                                    "Connection failed",
-                                    &format!(
-                                        "{}\n\nReturn to Remote Control to check the destination or try again.",
-                                        error
-                                    ),
-                                )?;
-                                continue;
-                            }
-                        }
-                    }
+                    Ok(Some(profile)) => match connect(
+                        &directory,
+                        name.as_deref(),
+                        &profile,
+                        matches!(selection, Selection::View(_)),
+                    ) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => continue,
+                        Err(error) => Err(error),
+                    },
                     Ok(None) => continue,
                     Err(error) => Err(error),
                 }
@@ -434,6 +475,75 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
         };
         if let Err(error) = result {
             picker_ui::notice(error_title, &error.to_string())?;
+        }
+    }
+}
+
+fn quick_guide() -> RemoteResult<()> {
+    picker_ui::notice(
+        "Remote Control guide",
+        "\
+Ctrl+J   Set up a computer, invite another desktop or move connections.\n\
+Ctrl+P   Share with a phone. Choose permissions before scanning the QR code.\n\
+Ctrl+N   Add a known ID, SSH destination, LAN address or relay route.\n\
+Ctrl+B   Back up saved relay connections.    Ctrl+R   Restore a backup.\n\n\
+F5   Check saved relay IDs. Opening the list checks network ports only.\n\
+Ready means waiting for a viewer. Busy means a viewer is connected.\n\
+Older relays only report Online. Offline means no host is registered.\n\
+Unknown includes unchecked routes. Status expires after one minute.\n\
+Try a search like via:relay is:ready or in:saved is:busy. Esc clears the search.\n\n\
+Enter   Connect or open a tool.    Ctrl+Enter   View once without input or clipboard.\n\
+F2   Check one saved connection, view details, rename or remove it.\n\
+← →   Adjust image quality.    Tab   Switch between Saved, Recent and Tools.",
+    )
+}
+
+/// Retry is explicit, never holds the store across a dialog or a session,
+/// and cannot widen a one-time view-only request.
+fn connect(
+    directory: &Path,
+    name: Option<&str>,
+    original: &Profile,
+    preview: bool,
+) -> RemoteResult<bool> {
+    let restricted = preview.then(|| view_once(original));
+    let session = restricted.as_ref().unwrap_or(original);
+    loop {
+        if let Some(name) = name {
+            unchanged_profile(directory, name, original)?;
+        }
+        let Err(error) = open(session) else {
+            return Ok(true);
+        };
+        if !super::phone::can_return_to_hub() {
+            return Ok(true);
+        }
+        let target = Target::from_profile(session);
+        let access = if session.viewer.view_only {
+            "View only"
+        } else {
+            "Control requested"
+        };
+        let hint = if name.is_some() {
+            "Back returns to this computer. Use F2 to check the connection."
+        } else {
+            "Back returns to the recent list."
+        };
+        let retry = picker_ui::confirm_choice(
+            "Connection failed",
+            &format!(
+                "{} · {} · {access}\n\n{error}\n\n{hint}",
+                name.unwrap_or(target.label()),
+                target.address()
+            ),
+            "Back",
+            "Retry",
+        )?;
+        if !super::phone::can_return_to_hub() {
+            return Ok(true);
+        }
+        if !retry {
+            return Ok(false);
         }
     }
 }
@@ -472,7 +582,12 @@ fn unchanged_profile(directory: &Path, name: &str, original: &Profile) -> Remote
     Ok(store)
 }
 
-fn manage(directory: &Path, name: &str, original: &Profile) -> RemoteResult<()> {
+fn manage(
+    directory: &Path,
+    name: &str,
+    original: &Profile,
+    computer: Computer,
+) -> RemoteResult<()> {
     let target = Target::from_profile(original);
     let access = if original.viewer.view_only {
         "View only"
@@ -487,6 +602,11 @@ fn manage(directory: &Path, name: &str, original: &Profile) -> RemoteResult<()> 
     let actions = [
         format!("Connection details  |  {access} · {clipboard}"),
         "Rename connection…  |  Change its local name only".into(),
+        if computer.is_relay {
+            "Check connection…  |  Verify this relay ID and local key permissions".into()
+        } else {
+            "Check connection…  |  Test this address without opening a desktop".into()
+        },
         "Remove from Saved…  |  Keep desktop keys and history".into(),
     ];
     let Some(choice) = picker_ui::choose(&format!("Options · {name}"), &actions)? else {
@@ -509,6 +629,10 @@ fn manage(directory: &Path, name: &str, original: &Profile) -> RemoteResult<()> 
                 return Ok(());
             };
             Some(new_name.trim().to_owned())
+        }
+        2 => {
+            unchanged_profile(directory, name, original)?;
+            return check_connection(original, computer);
         }
         _ => {
             if !picker_ui::confirm_action(
@@ -539,10 +663,97 @@ fn manage(directory: &Path, name: &str, original: &Profile) -> RemoteResult<()> 
     Ok(())
 }
 
+fn check_connection(profile: &Profile, computer: Computer) -> RemoteResult<()> {
+    let target = Target::from_profile(profile);
+    let heading = format!(
+        "{} · {} · {}",
+        computer.name,
+        target.label(),
+        target.address()
+    );
+    let computers = [computer];
+    let mut checks = Checks::new(&computers);
+    checks.refresh(&computers, true);
+    let finished = picker_ui::wait_for(
+        "Checking connection",
+        &format!("{heading}\n\nChecking this route only. No desktop session will open."),
+        || {
+            checks.update();
+            (!checks.pending()).then_some(())
+        },
+    )?;
+    if finished.is_none() || !super::phone::can_return_to_hub() {
+        return Ok(());
+    }
+    let tcp = checks.tcp(0);
+    let reachability = match tcp.map(|r| &r.status) {
+        Some(ProbeStatus::Reachable) => "TCP reachable",
+        Some(status) => status.label(),
+        None => "TCP check timed out",
+    };
+    let latency = tcp
+        .and_then(|r| r.latency_ms)
+        .map_or_else(String::new, |n| format!(" · {n} ms"));
+    let mut result = format!("{heading}\n\nNetwork · {reachability}{latency}");
+    let registration = checks.registration(0);
+    if let Some(state) = registration {
+        result.push_str(&format!("\nDesktop · {}", state.label()));
+    }
+    if let Command::Connect {
+        key_file, relay, ..
+    } = command_from_profile(profile)?
+    {
+        let metadata = relay
+            .desktop_key(key_file, super::Role::Viewer)
+            .and_then(|path| {
+                jwm::remote::usability::key_metadata(&path, unsafe { libc::geteuid() })
+            });
+        match metadata {
+            Ok(_) => result.push_str("\nDesktop key · Private local file. Contents not checked."),
+            Err(error) => result.push_str(&format!("\nDesktop key · {error}\nCheck the saved key path and permissions before connecting.")),
+        }
+    }
+    let hint = match registration {
+        Some(Registration::Ready) => {
+            "The host is waiting. Connect or choose View only to verify desktop access."
+        }
+        Some(Registration::Busy) => {
+            "Another viewer is connected. Wait for them to disconnect, then press F5."
+        }
+        Some(Registration::Online) => {
+            "This relay confirms the host is online. It does not report whether the desktop is busy."
+        }
+        Some(Registration::Offline) => {
+            "The relay is working. Start sharing on the remote computer and check its ID."
+        }
+        Some(Registration::Key) => {
+            "Verify the relay address and access key. The desktop key is a separate file."
+        }
+        _ => match tcp.map(|r| &r.status) {
+            Some(ProbeStatus::Reachable) if computers[0].is_relay => {
+                "No confirmed desktop status. Check the relay key, server address and service, then retry."
+            }
+            Some(ProbeStatus::Reachable) => {
+                "The port responded. Sign-in and desktop access are checked when you connect."
+            }
+            Some(ProbeStatus::Refused) => {
+                "Check that the service is listening on this address and port."
+            }
+            Some(ProbeStatus::Unresolved) => "Check the host name and DNS settings.",
+            Some(ProbeStatus::Unchecked(_)) => {
+                "This route cannot be checked directly. Review its settings before connecting."
+            }
+            _ => "Check the network, destination port and firewall, then retry.",
+        },
+    };
+    result.push_str(&format!("\n\n{hint}"));
+    picker_ui::notice("Connection check", &result)
+}
+
 fn open(profile: &Profile) -> RemoteResult<()> {
     let command = picker_command(profile)?;
     if matches!(profile.connection, Connection::Ssh { .. }) {
-        let askpass = std::env::current_exe()?;
+        let askpass = crate::child::installed_executable()?;
         run_with_ssh_prompt(command, Some(&askpass))
     } else {
         run(command)
@@ -812,8 +1023,14 @@ fn add_connection(directory: &Path, entries: &[Candidate]) -> RemoteResult<()> {
     };
     let default_name: String = label
         .chars()
-        .take(60)
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .take(64)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
         .collect();
     let Some(name) = picker_ui::prompt("Name this connection", &default_name)? else {
         return Ok(());

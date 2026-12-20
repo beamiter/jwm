@@ -12,18 +12,18 @@ use std::time::{Duration, Instant};
 const TIMEOUT: Duration = Duration::from_millis(500);
 const QUERY: &[u8] = b"{\"query\":\"get_system_ui\"}\n";
 
-pub(super) struct LockGuard {
+pub(crate) struct LockGuard {
     reader: Option<BufReader<UnixStream>>,
 }
 
 impl LockGuard {
-    pub(super) fn detect() -> RemoteResult<Self> {
+    pub(crate) fn detect() -> RemoteResult<Self> {
         let mut guard = Self { reader: None };
         guard.check()?;
         Ok(guard)
     }
 
-    pub(super) fn check(&mut self) -> RemoteResult<()> {
+    pub(crate) fn check(&mut self) -> RemoteResult<()> {
         let deadline = Instant::now() + TIMEOUT;
         // Retain the same peer. A dead JWM must end sharing, never turn
         // this session into an unmonitored standalone X11 session.
@@ -62,7 +62,7 @@ fn check_reply(reply: &Value) -> RemoteResult<()> {
             (_, Some(Value::String(kind)))
                 if matches!(kind.as_str(), "lock_screen" | "monitor_lock") =>
             {
-                return Err("JWM lock active, phone sharing stopped".into());
+                return Err("JWM lock active, sharing stopped".into());
             }
             (Some(false), Some(Value::Null)) => return Ok(()),
             (Some(true), Some(Value::String(kind))) if !kind.is_empty() => return Ok(()),

@@ -24,9 +24,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, DirBuilder};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use zeroize::Zeroizing;
@@ -202,20 +202,34 @@ impl RelayConfig {
 /// Read `relay.toml` if it exists. Unknown fields and oversized files fail.
 pub fn load_config(dir: &Path) -> io::Result<Option<RelayConfig>> {
     let path = dir.join(CONFIG_FILE);
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
+    let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_CONFIG_BYTES {
         return Err(invalid_data(format!(
             "{} must be a small regular file",
             path.display()
         )));
     }
-    let text = fs::read_to_string(&path)?;
-    let config: RelayConfig = toml::from_str(&text)
-        .map_err(|error| invalid_data(format!("{}: {error}", path.display())))?;
+    let mut text = String::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(invalid_data("relay configuration exceeds the size limit"));
+    }
+    let config: RelayConfig = toml::from_str(&text).map_err(|_| {
+        // A misplaced key or invite must not be copied to terminal logs.
+        invalid_data(format!(
+            "{} must contain a relay address and an optional ID in TOML format",
+            path.display()
+        ))
+    })?;
     config
         .validate()
         .map_err(|error| invalid_data(format!("{}: {error}", path.display())))?;
@@ -260,7 +274,13 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            DirBuilder::new().mode(0o700).create(path)?;
+            // Two first-time shares may reach mkdir together. In either
+            // case validate the actual entry below, including symlinks.
+            if let Err(error) = DirBuilder::new().mode(0o700).create(path)
+                && error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(error);
+            }
         }
         Err(error) => return Err(error),
     }
@@ -490,7 +510,12 @@ mod tests {
             "address = \"a:1\"\nextra = 1\n",
         )
         .unwrap();
-        assert!(load_config(dir.path()).is_err());
+        assert!(
+            !load_config(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("extra")
+        );
         assert!(RelayConfig::new("http://x", None).is_err());
     }
 
@@ -530,8 +555,37 @@ mod tests {
             0o700
         );
         ensure_private_dir(&remote).unwrap();
+        let alias = root.path().join("link");
+        std::os::unix::fs::symlink(&remote, &alias).unwrap();
+        assert!(ensure_private_dir(&alias).is_err());
+        let file = root.path().join("file");
+        fs::write(&file, b"").unwrap();
+        assert!(ensure_private_dir(&file).is_err());
         fs::set_permissions(&remote, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(ensure_private_dir(&remote).is_err());
+        assert_eq!(
+            fs::metadata(&remote).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn simultaneous_first_shares_can_create_the_same_private_directory() {
+        let root = temporary_directory();
+        let path = root.path().join("phones");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    ensure_private_dir(&path).unwrap();
+                });
+            }
+        });
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]

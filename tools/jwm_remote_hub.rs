@@ -1,11 +1,12 @@
 //! Interaction and layout of the native X11 computer chooser. All network
 //! updates are applied on this thread without retargeting a selection.
 use super::{Answer, Canvas, Dialog, FOOT, Interaction, Mode, PAD, ROW, StreamQuality, TOP};
-use crate::checks::{Checks, Computer};
+use crate::checks::{Checks, Computer, Registration};
 use jwm::remote::RemoteResult;
 use jwm::remote::peer_probe::ProbeTarget;
 use nix::poll::{PollFd, PollFlags, poll};
 use std::os::fd::AsFd;
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 
@@ -17,8 +18,10 @@ pub(super) enum Hit {
     View(usize),
     Options(usize),
     Group(usize),
+    Status(usize),
     Clear,
     Check,
+    Guide,
     Accept,
     Cancel,
 }
@@ -32,12 +35,15 @@ pub(super) struct Hub {
     // same refresh, but another computer must never inherit its selection.
     waiting_for: Option<usize>,
     status_filter: bool,
+    last_check: Option<Instant>,
     pub(super) last_click: Option<(usize, u32, i16, i16)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Term<'a> {
     Word(&'a str),
+    Ready,
+    Busy,
     Online,
     Offline,
     Unknown,
@@ -49,9 +55,37 @@ enum Term<'a> {
     Tools,
 }
 
+// Three non-overlapping groups cover all saved computers. Ready and Busy
+// further narrow Online on relays that report occupancy.
+const FILTERS: [(&str, &str); 3] = [
+    ("Online", "is:online"),
+    ("Offline", "is:offline"),
+    ("Unknown", "is:unknown"),
+];
+
+fn toggle_status(query: &str, filter: &str) -> String {
+    let mut active = false;
+    let mut words = Vec::new();
+    for word in query.split_whitespace() {
+        let normalized = word.to_lowercase();
+        let term = Term::parse(&normalized);
+        if term.is_status() {
+            active |= term == Term::parse(filter);
+        } else {
+            words.push(word);
+        }
+    }
+    if !active {
+        words.push(filter);
+    }
+    words.join(" ")
+}
+
 impl<'a> Term<'a> {
     fn parse(word: &'a str) -> Self {
         match word.split_once([':', '：']) {
+            Some(("is" | "状态", "ready" | "就绪" | "可用")) => Self::Ready,
+            Some(("is" | "状态", "busy" | "忙碌" | "使用中")) => Self::Busy,
             Some(("is" | "状态", "online" | "在线")) => Self::Online,
             Some(("is" | "状态", "offline" | "离线")) => Self::Offline,
             Some(("is" | "状态", "unknown" | "未知")) => Self::Unknown,
@@ -65,9 +99,24 @@ impl<'a> Term<'a> {
         }
     }
 
-    fn matches(self, text: &str, computer: Option<&Computer>, online: Option<bool>) -> bool {
+    fn is_status(self) -> bool {
+        matches!(
+            self,
+            Self::Ready | Self::Busy | Self::Online | Self::Offline | Self::Unknown
+        )
+    }
+
+    fn matches(
+        self,
+        text: &str,
+        computer: Option<&Computer>,
+        status: Option<Registration>,
+    ) -> bool {
+        let online = status.and_then(Registration::online);
         match self {
             Self::Word(word) => text.contains(word),
+            Self::Ready => computer.is_some_and(|c| c.saved) && status == Some(Registration::Ready),
+            Self::Busy => computer.is_some_and(|c| c.saved) && status == Some(Registration::Busy),
             Self::Online => computer.is_some_and(|c| c.saved) && online == Some(true),
             Self::Offline => computer.is_some_and(|c| c.saved) && online == Some(false),
             Self::Unknown => computer.is_some_and(|c| c.saved) && online.is_none(),
@@ -86,10 +135,12 @@ impl<'a> Term<'a> {
 }
 
 impl Hub {
-    pub(super) fn new(computers: Vec<Computer>) -> Self {
+    pub(super) fn new(computers: Vec<Computer>, resume: Option<usize>) -> Self {
         let saved = computers.iter().filter(|c| c.saved).count();
         let counts = [saved, computers.len() - saved];
-        let group = if saved > 0 {
+        let group = if let Some(c) = resume.and_then(|i| computers.get(i)) {
+            usize::from(!c.saved)
+        } else if saved > 0 {
             0
         } else if !computers.is_empty() {
             1
@@ -103,6 +154,7 @@ impl Hub {
             counts,
             waiting_for: None,
             status_filter: false,
+            last_check: None,
             last_click: None,
         }
     }
@@ -115,22 +167,36 @@ impl Hub {
             })
     }
 
+    fn status_counts(&self) -> Option<[usize; 3]> {
+        let mut counts = [0; 3];
+        let mut checked = false;
+        for (i, c) in self.computers.iter().enumerate().filter(|(_, c)| c.saved) {
+            let registration = self.checks.registration(i);
+            checked |= c.is_relay && registration.is_some();
+            let group = match registration.and_then(Registration::online) {
+                Some(true) => 0,
+                Some(false) => 1,
+                None => 2,
+            };
+            counts[group] += 1;
+        }
+        checked.then_some(counts)
+    }
+
     fn matches(&mut self, rows: &[String], query: &str) -> Vec<usize> {
         let terms: Vec<_> = query.split_whitespace().map(Term::parse).collect();
-        self.status_filter = terms
-            .iter()
-            .any(|t| matches!(t, Term::Online | Term::Offline | Term::Unknown));
+        self.status_filter = terms.iter().any(|t| t.is_status());
         (0..rows.len())
             .filter(|&index| {
                 if terms.is_empty() {
                     return self.includes(index);
                 }
                 let computer = self.computers.get(index);
-                let online = computer.and_then(|_| self.checks.online(index));
+                let status = computer.and_then(|_| self.checks.registration(index));
                 let row = rows[index].to_lowercase();
                 terms
                     .iter()
-                    .all(|term| term.matches(&row, computer, online))
+                    .all(|term| term.matches(&row, computer, status))
             })
             .collect()
     }
@@ -172,6 +238,11 @@ struct Layout {
     row: usize,
     foot: usize,
     pad: usize,
+}
+
+pub(super) fn preferred_list_height(rows: usize, hub: bool) -> usize {
+    let layout = Layout::new(1040, 690, hub);
+    (layout.top + layout.row * rows.clamp(3, 8) + layout.foot).min(690)
 }
 
 impl Layout {
@@ -216,6 +287,17 @@ impl Layout {
         let width = ((self.width - 2 * self.pad - 12) / 3).min(146);
         let h = if self.top < 150 { 29 } else { 36 };
         Rect(self.pad + index * (width + 6), self.top - h - 10, width, h)
+    }
+    fn status(&self, index: usize) -> Option<Rect> {
+        let Rect(x, y, w, h) = self.group(2);
+        let left = x + w + 20;
+        let width = 114;
+        (left + 3 * (width + 6) - 6 <= self.width - self.pad).then_some(Rect(
+            left + index * (width + 6),
+            y,
+            width,
+            h,
+        ))
     }
     fn quality(&self, y: usize) -> Option<Rect> {
         (self.width >= 530).then(|| {
@@ -288,55 +370,86 @@ impl Dialog<'_> {
             .then_some(index)
     }
 
-    pub(super) fn next_event(&mut self, qualities: &[StreamQuality]) -> RemoteResult<Event> {
-        while let Some(hub) = self.hub.as_mut() {
+    pub(super) fn next_event(
+        &mut self,
+        qualities: &[StreamQuality],
+    ) -> RemoteResult<Option<Event>> {
+        let timeout = if let Some(hub) = self.hub.as_mut() {
             let dirty = hub.checks.update();
-            let pending = hub.checks.pending();
+            let timeout = hub.checks.wake_after_ms();
             if dirty {
                 self.filter_hub(true);
                 self.draw(qualities)?;
             }
-            if !pending {
-                break;
-            }
-            if let Some(event) = self.conn.poll_for_event()? {
-                return Ok(event);
-            }
-            let mut fds = [PollFd::new(self.conn.stream().as_fd(), PollFlags::POLLIN)];
-            match poll(&mut fds, 50u16) {
-                Ok(_) | Err(nix::errno::Errno::EINTR) => {}
-                Err(err) => return Err(err.into()),
-            }
+            timeout
+        } else {
+            matches!(self.mode, Mode::Waiting(_)).then_some(50)
+        };
+        let Some(timeout) = timeout else {
+            return Ok(Some(self.conn.wait_for_event()?));
+        };
+        if let Some(event) = self.conn.poll_for_event()? {
+            return Ok(Some(event));
         }
-        Ok(self.conn.wait_for_event()?)
+        let mut fds = [PollFd::new(self.conn.stream().as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, timeout) {
+            Ok(_) | Err(nix::errno::Errno::EINTR) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    // Draw and hit-test prompt actions with the same geometry and interaction
+    // states as the chooser, including a cancellable network wait.
+    fn prompt_actions(&self) -> [Option<(Rect, Hit, &str, bool)>; 2] {
+        let top = self.height - FOOT + 4;
+        let full = Rect(PAD, top, self.width - PAD * 2, 38);
+        let (back, action, accept) = match self.mode {
+            Mode::Confirm(_, back, action) => (back, action, self.accept),
+            Mode::Input { .. } => ("Esc  Cancel", "Enter  Continue", true),
+            Mode::Notice(_) => return [Some((full, Hit::Accept, "Enter  Done", true)), None],
+            Mode::Waiting(_) => return [Some((full, Hit::Cancel, "Esc  Cancel", true)), None],
+            _ => return [None, None],
+        };
+        let width = self.width / 2 - PAD - 8;
+        [
+            Some((Rect(PAD, top, width, 38), Hit::Cancel, back, !accept)),
+            Some((
+                Rect(self.width / 2 + 8, top, width, 38),
+                Hit::Accept,
+                action,
+                accept,
+            )),
+        ]
+    }
+
+    pub(super) fn draw_prompt_actions(&self, c: &mut Canvas<'_>) {
+        for (rect, hit, label, selected) in self.prompt_actions().into_iter().flatten() {
+            self.button(c, rect, hit, label, selected);
+        }
     }
 
     pub(super) fn hit(&self, x: i16, y: i16) -> Option<Hit> {
         let (x, y) = (usize::try_from(x).ok()?, usize::try_from(y).ok()?);
         let l = self.layout();
         if !matches!(self.mode, Mode::Choose(_)) {
-            let top = self.height - FOOT + 4;
-            if matches!(self.mode, Mode::Notice(_)) {
-                return Rect(PAD, top, self.width - PAD * 2, 38)
-                    .contains(x, y)
-                    .then_some(Hit::Accept);
-            }
-            let width = self.width / 2 - PAD - 8;
-            if Rect(PAD, top, width, 38).contains(x, y) {
-                return Some(Hit::Cancel);
-            }
-            return Rect(self.width / 2 + 8, top, width, 38)
-                .contains(x, y)
-                .then_some(Hit::Accept);
+            return self
+                .prompt_actions()
+                .into_iter()
+                .flatten()
+                .find_map(|(rect, hit, _, _)| rect.contains(x, y).then_some(hit));
         }
-        if self.hub.is_some() {
+        if let Some(hub) = &self.hub {
             for (index, _, left) in self.shortcut_buttons() {
                 if Rect(left, 16, 148, 40).contains(x, y) {
                     return Some(Hit::Open(index));
                 }
             }
             if l.check().contains(x, y) {
-                return Some(Hit::Check);
+                return Some(if hub.computers.is_empty() {
+                    Hit::Guide
+                } else {
+                    Hit::Check
+                });
             }
             if !self.typed.is_empty() && l.clear().contains(x, y) {
                 return Some(Hit::Clear);
@@ -344,6 +457,11 @@ impl Dialog<'_> {
             for index in 0..3 {
                 if l.group(index).contains(x, y) {
                     return Some(Hit::Group(index));
+                }
+                if l.status(index).is_some_and(|r| r.contains(x, y))
+                    && hub.status_counts().is_some()
+                {
+                    return Some(Hit::Status(index));
                 }
             }
             if let Some(index) = self.selected_saved() {
@@ -419,6 +537,7 @@ impl Dialog<'_> {
             Hit::Open(index) => return Some(Answer::Choice(index)),
             Hit::Options(index) => return Some(Answer::Options(index)),
             Hit::View(index) => return Some(Answer::View(index)),
+            Hit::Guide => return Some(Answer::Guide),
             Hit::Select(index) | Hit::Quality(index, _) => {
                 self.selected = self.matches.iter().position(|&i| i == index)?;
                 if let Hit::Quality(_, step) = hit {
@@ -427,8 +546,26 @@ impl Dialog<'_> {
             }
             Hit::Check => {
                 let hub = self.hub.as_mut()?;
+                // A held F5 can otherwise authenticate many times a second.
+                if hub.checks.checking_relays()
+                    || hub
+                        .last_check
+                        .is_some_and(|last| last.elapsed() < Duration::from_secs(1))
+                {
+                    return None;
+                }
+                hub.last_check = Some(Instant::now());
                 hub.checks.refresh(&hub.computers, true);
                 self.filter_hub(true);
+            }
+            Hit::Status(index) => {
+                let query = toggle_status(&self.typed, FILTERS[index].1);
+                if query.len() <= super::MAX_INPUT {
+                    self.hub.as_mut()?.group = 0;
+                    self.typed.clear();
+                    self.typed.push_str(&query);
+                    self.filter();
+                }
             }
             Hit::Group(_) | Hit::Clear => {
                 if let Hit::Group(group) = hit {
@@ -459,7 +596,12 @@ impl Dialog<'_> {
             self.palette.field
         };
         c.rect(x, y, w, h, Canvas::wash(base, style.wash));
-        c.text(x + 10, y + (h - 18) / 2, label, 16., style.ink, w - 16);
+        let size = if w < 140 && label.chars().count() > 14 {
+            14.
+        } else {
+            16.
+        };
+        c.text(x + 10, y + (h - 18) / 2, label, size, style.ink, w - 16);
     }
 
     pub(super) fn draw_choices(&self, c: &mut Canvas<'_>, qualities: &[StreamQuality]) {
@@ -481,11 +623,15 @@ impl Dialog<'_> {
                 (false, true) => "Wait…",
                 (false, false) => "Check  F5",
             };
-            self.button(c, l.check(), Hit::Check, label, false);
+            if hub.computers.is_empty() {
+                self.button(c, l.check(), Hit::Guide, "Help   F1", false);
+            } else {
+                self.button(c, l.check(), Hit::Check, label, false);
+            }
             let labels = [
                 format!("Saved   {}", hub.counts[0]),
                 format!("Recent   {}", hub.counts[1]),
-                "Tools".to_string(),
+                format!("Tools   {}", rows.len() - hub.computers.len()),
             ];
             for (i, label) in labels.iter().enumerate() {
                 self.button(
@@ -496,11 +642,30 @@ impl Dialog<'_> {
                     self.typed.is_empty() && hub.group == i,
                 );
             }
-            if self.width >= 800 {
-                let info = if !self.typed.is_empty() {
+            let summary = hub.status_counts().filter(|_| l.status(0).is_some());
+            if let Some(counts) = summary {
+                let query = self.typed.to_lowercase();
+                for (i, &(label, token)) in FILTERS.iter().enumerate() {
+                    let active = query
+                        .split_whitespace()
+                        .map(Term::parse)
+                        .any(|t| t == Term::parse(token));
+                    self.button(
+                        c,
+                        l.status(i).unwrap(),
+                        Hit::Status(i),
+                        &format!("{label}   {}", counts[i]),
+                        active,
+                    );
+                }
+            }
+            if self.width >= 800 && (summary.is_none() || self.width >= 1030) {
+                let info = if !self.typed.is_empty() && self.matches.len() == 1 {
+                    "1 result".into()
+                } else if !self.typed.is_empty() {
                     format!("{} results", self.matches.len())
                 } else if hub.group == 2 {
-                    "Connection tools".into()
+                    "Ctrl+J   Set up".into()
                 } else {
                     "← →   Image quality".into()
                 };
@@ -520,8 +685,11 @@ impl Dialog<'_> {
         let Rect(sx, sy, sw, sh) = search;
         c.rect(sx, sy, sw, sh, p.field);
         let hint = match (self.hub.is_some(), sw) {
+            (true, _) if self.hub.as_ref().is_some_and(|h| h.computers.is_empty()) => {
+                "Search tools"
+            }
             (true, 740..) => {
-                "Search  ·  is:online  is:offline  is:unknown  ·  via:relay  via:ssh  via:lan  ·  in:saved"
+                "Search  ·  is:ready  is:busy  is:online  is:offline  is:unknown  ·  via:relay  via:ssh  via:lan  ·  in:saved"
             }
             (true, 540..) => "Search  ·  is:online  is:offline  is:unknown  ·  via:relay  in:saved",
             (true, 380..) => "Search  ·  is:online  via:relay  in:saved",
@@ -534,10 +702,8 @@ impl Dialog<'_> {
             c.text(x, y, error, 16., p.ink, width);
         } else if self.typed.is_empty() {
             c.text(x, y, hint, 16., p.muted_ink, width);
-        } else if self.hub.is_some() {
-            c.search_text(x, y, &self.typed, 16., p.ink, width);
         } else {
-            c.text(x, y, &self.typed, 16., p.ink, width);
+            c.search_text(x, y, &self.typed, 16., p.ink, width);
         }
         if self.hub.is_some() && !self.typed.is_empty() {
             c.text(l.clear().0 + 6, sy + (sh - 20) / 2, "×", 18., p.ink, 20);
@@ -573,6 +739,8 @@ impl Dialog<'_> {
             let subdued = if selected { ink } else { p.muted_ink };
             let x = l.pad + 12;
             let mut right = self.width - l.pad - 10;
+            let mut name_inset = 0;
+            let offset = if compact { 3 } else { 7 };
             let mut fields = rows[index].split("  |  ");
             let mut name = fields.next().unwrap_or_default();
             let mut detail = fields.collect::<Vec<_>>().join(" · ");
@@ -605,8 +773,8 @@ impl Dialog<'_> {
                 }
                 let (status, latency) = hub.checks.label(index, computer.is_relay);
                 let mut status = status.to_string();
-                if let Some(ms) = latency {
-                    if computer.is_relay && status == "Online" {
+                if let Some(ms) = latency.filter(|_| self.width >= 530) {
+                    if computer.is_relay && hub.checks.registration(index).is_some() {
                         status.push_str(&format!(" · relay {ms} ms"));
                     } else {
                         status.push_str(&format!(" · {ms} ms"));
@@ -617,21 +785,32 @@ impl Dialog<'_> {
                     c.text(status_x, y + (l.row - 26) / 2, &status, 16., ink, 195);
                     right = status_x - 14;
                     detail = computer.detail.clone();
-                } else if column.is_none() {
-                    // Left/Right still edits the preset when the arrows do not fit.
-                    detail = format!("{label} · {status} · {}", computer.detail);
                 } else {
-                    detail = format!("{status} · {}", computer.detail);
+                    // Reserve the first line for identity and status so access
+                    // settings and the route stay readable on compact screens.
+                    name_inset = if self.width < 530 { 120 } else { 152 };
+                    c.text(
+                        right - name_inset + 8,
+                        y + offset + 2,
+                        &status,
+                        14.,
+                        ink,
+                        name_inset - 8,
+                    );
+                    detail = if column.is_none() {
+                        format!("{label} · {}", computer.detail)
+                    } else {
+                        computer.detail.clone()
+                    };
                 }
             }
-            let offset = if compact { 3 } else { 7 };
             c.text(
                 x,
                 y + offset,
                 name,
                 if compact { 17. } else { 20. },
                 ink,
-                right - x,
+                right - x - name_inset,
             );
             if !detail.is_empty() {
                 let (dy, size) = if compact { (23, 14.) } else { (26, 16.) };
@@ -650,7 +829,7 @@ impl Dialog<'_> {
             } else if !self.typed.is_empty() {
                 "No matches"
             } else if self.hub.as_ref().is_some_and(|h| h.group == 0) {
-                "No saved connections · open Tools to add one"
+                "No saved computers · Ctrl+J to set up"
             } else {
                 "No recent computers"
             };
@@ -693,7 +872,7 @@ impl Dialog<'_> {
                 false,
             );
             footer = if self.width >= 880 {
-                "Double-click to connect     Tab  Switch list     Esc  Close"
+                "Double-click to connect     Tab  Switch list     F1  Help     Esc  Close"
             } else if self.width >= 720 {
                 "Tab  Switch list     Esc  Close"
             } else if self.width >= 472 {
@@ -706,15 +885,25 @@ impl Dialog<'_> {
             footer = "↑ ↓  Choose a computer    Esc  Clear";
         } else if self.hub.is_some() {
             footer = if wide {
-                "Enter  Open     Tab  Switch list     Esc  Close"
+                "Enter  Open     Tab  Switch list     F1  Help     Esc  Close"
             } else {
                 "Enter  Open    Tab  Next    Esc  Close"
             };
         }
+        let mut hint = String::new();
+        if self.matches.len() > self.visible() && limit >= l.pad + 250 {
+            hint = format!(
+                "{}–{} / {}     ",
+                self.first + 1,
+                self.first + self.visible(),
+                self.matches.len()
+            );
+        }
+        hint.push_str(footer);
         c.text(
             l.pad,
             y,
-            footer,
+            &hint,
             15.,
             p.muted_ink,
             limit.saturating_sub(l.pad),
@@ -767,26 +956,50 @@ mod tests {
     fn status_search_matches_only_confirmed_states_and_combines_words() {
         let relay = computer(true, true, ProbeTarget::Direct("localhost:1234".into()));
         let example = "studio desk   |   relay · clipboard on · desk@localhost";
-        let matches = |query: &str, online| {
+        let matches = |query: &str, status| {
             query
                 .to_lowercase()
                 .split_whitespace()
                 .map(Term::parse)
-                .all(|term| term.matches(example, Some(&relay), online))
+                .all(|term| term.matches(example, Some(&relay), status))
         };
         assert!(matches(
             "CLIPBOARD   is:online Studio via:relay in:saved",
-            Some(true)
+            Some(Registration::Ready)
         ));
-        assert!(matches("状态：在线 desk relay", Some(true)));
-        assert!(matches("is:离线 desk", Some(false)));
+        assert!(matches("状态：在线 desk relay", Some(Registration::Online)));
+        assert!(matches("is:离线 desk", Some(Registration::Offline)));
+        assert!(matches("is:online is:ready", Some(Registration::Ready)));
+        assert!(matches("状态：可用", Some(Registration::Ready)));
+        assert!(matches("is:online is:busy", Some(Registration::Busy)));
+        assert!(matches("状态：使用中", Some(Registration::Busy)));
+        assert!(!matches("is:ready", Some(Registration::Busy)));
+        assert!(!matches("is:ready", Some(Registration::Online)));
+        assert!(!matches("is:busy", Some(Registration::Online)));
         assert!(matches("状态：未知", None));
         assert!(!matches("is:offline", None));
         assert!(!matches("is:online", None));
-        assert!(!matches("is:unknown", Some(false)));
-        assert!(!matches("is:online is:offline", Some(true)));
-        assert!(!matches("is:online laptop", Some(true)));
+        assert!(!matches("is:unknown", Some(Registration::Offline)));
+        assert!(!matches("is:online is:offline", Some(Registration::Online)));
+        assert!(!matches("is:online laptop", Some(Registration::Ready)));
         assert_eq!(Term::parse("desk:4922"), Term::Word("desk:4922"));
+    }
+
+    #[test]
+    fn status_buttons_toggle_only_recognized_presence_terms() {
+        assert_eq!(
+            toggle_status("Desk via:relay 状态：在线", "is:online"),
+            "Desk via:relay"
+        );
+        assert_eq!(
+            toggle_status("IS:BUSY Office in:saved", "is:offline"),
+            "Office in:saved is:offline"
+        );
+        assert_eq!(
+            toggle_status("is:custom", "is:unknown"),
+            "is:custom is:unknown"
+        );
+        assert_eq!(toggle_status(" ", "is:online"), "is:online");
     }
 
     #[test]
@@ -823,12 +1036,13 @@ mod tests {
 
     #[test]
     fn compact_and_full_size_controls_fit_without_overlapping() {
-        for width in [320, 420, 529, 530, 609, 610, 700, 1040] {
+        for width in [320, 420, 529, 530, 609, 610, 700, 879, 880, 1040] {
             for height in [240, 354, 355, 416, 690] {
                 let l = Layout::new(width, height, true);
                 let mut controls = vec![l.search(), l.check()];
                 for i in 0..3 {
                     controls.extend([l.group(i), l.footer(i)]);
+                    controls.extend(l.status(i));
                 }
                 for row in 0..l.visible() {
                     controls.push(Rect(

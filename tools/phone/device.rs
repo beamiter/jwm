@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 
 const PROOF_TTL: Duration = Duration::from_secs(30);
 const MAX_CHALLENGES: usize = 16;
+const ROUTE_VERSION: u8 = 1;
 
 fn digest(text: &str) -> String {
     Sha256::digest(text.as_bytes())
@@ -107,12 +108,15 @@ pub(super) fn identity(
 }
 
 pub(super) fn forget(target: &RelayTarget) -> RemoteResult<bool> {
-    let path = directory(target)?.join("paired.json");
-    match fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    let dir = directory(target)?;
+    let removed = match fs::remove_file(dir.join("paired.json")) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    // The shortcut grants nothing. Removing paired.json is the revocation.
+    let _ = fs::remove_file(dir.join("route.json"));
+    Ok(removed)
 }
 
 #[derive(Deserialize)]
@@ -133,12 +137,95 @@ struct Pairing {
     public_key: Vec<u8>,
 }
 
+// Keep this optional hint separate so older hosts can still read paired.json.
+// In particular, never persist a custom key path, invitation or new permission.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteHint {
+    schema_version: u8,
+    target: String,
+    host: String,
+    port: u16,
+    machine: String,
+}
+
+pub(super) struct SavedPhone {
+    pub target: RelayTarget,
+    pub host: String,
+    pub port: u16,
+    pub monitor: Option<String>,
+    pub control: bool,
+}
+
+impl SavedPhone {
+    fn read(path: &Path) -> Option<Self> {
+        ensure_private_dir(path).ok()?;
+        let route = read::<RouteHint>(&path.join("route.json")).ok()??;
+        if route.schema_version != ROUTE_VERSION {
+            return None;
+        }
+        let scope = read::<Pairing>(&path.join("paired.json")).ok()??;
+        let target: RelayTarget = route.target.parse().ok()?;
+        if path.file_name()?.to_str()? != digest(target.as_str())
+            || scope.machine != route.machine
+            || scope.public_key.len() != 65
+            || route.port == 0
+            || scope
+                .monitor
+                .as_ref()
+                .is_some_and(|s| s.is_empty() || s.len() > 255 || s.chars().any(char::is_control))
+        {
+            return None;
+        }
+        Some(Self {
+            target,
+            host: super::public_host(&route.host).ok()?,
+            port: route.port,
+            monitor: scope.monitor,
+            control: scope.control,
+        })
+    }
+
+    // Browsing the Hub must not create configuration or contact a relay.
+    // A malformed or obsolete shortcut never prevents manual setup.
+    pub fn list(remote: &Path) -> Vec<Self> {
+        let root = remote.join("phones");
+        if !root.exists()
+            || ensure_private_dir(remote).is_err()
+            || ensure_private_dir(&root).is_err()
+        {
+            return vec![];
+        }
+        let Ok(entries) = fs::read_dir(root) else {
+            return vec![];
+        };
+        let mut phones = entries
+            .take(256)
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let hash = name.to_str()?;
+                if hash.len() != 64
+                    || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    || !entry.file_type().ok()?.is_dir()
+                {
+                    return None;
+                }
+                Self::read(&entry.path())
+            })
+            .collect::<Vec<_>>();
+        phones.sort_by(|a, b| a.target.as_str().cmp(b.target.as_str()));
+        phones
+    }
+}
+
 pub(super) struct Device {
     pub name: String,
     path: PathBuf,
     scope: Pairing,
     ticket: Option<Zeroizing<String>>,
     challenges: VecDeque<(String, Instant)>,
+    route: Option<RouteHint>,
 }
 
 impl Device {
@@ -175,7 +262,35 @@ impl Device {
             scope,
             ticket,
             challenges: VecDeque::new(),
+            route: None,
         })
+    }
+
+    pub fn remember_route(&mut self, target: &RelayTarget, host: &str, port: u16) {
+        self.route = Some(RouteHint {
+            schema_version: ROUTE_VERSION,
+            target: target.as_str().to_owned(),
+            host: host.to_owned(),
+            port,
+            machine: self.scope.machine.clone(),
+        });
+        if self.trusted() {
+            self.save_route();
+        }
+    }
+
+    fn save_route(&mut self) {
+        if let Some(route) = self.route.take() {
+            // A missing hint can be restored by reopening the original route.
+            // Never interrupt a successful pairing if only this write failed.
+            let path = self.path.with_file_name("route.json");
+            let Ok(existing) = read::<RouteHint>(&path) else {
+                return;
+            };
+            if existing.is_none_or(|old| old.schema_version == ROUTE_VERSION) {
+                let _ = save(&path, &route, true);
+            }
+        }
     }
 
     pub fn ticket(&self) -> Option<&str> {
@@ -241,6 +356,7 @@ impl Device {
             self.scope.public_key = proof.public_key;
             save(&self.path, &self.scope, true)?;
             self.ticket = None;
+            self.save_route();
         }
         self.challenges.clear();
         Ok(true)
@@ -287,6 +403,65 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn shortcuts_need_a_successful_pairing_and_cannot_change_its_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote");
+        assert!(SavedPhone::list(&remote).is_empty());
+        assert!(!remote.exists());
+        let target: RelayTarget = "office@relay.example".parse().unwrap();
+        let phones = remote.join("phones");
+        let dir = phones.join(digest(target.as_str()));
+        for path in [&remote, &phones, &dir] {
+            ensure_private_dir(path).unwrap();
+        }
+        let mut host = Device::load(
+            &dir,
+            &target,
+            "phone.example:8444",
+            "fingerprint",
+            Some("DP-1".into()),
+            false,
+        )
+        .unwrap();
+        host.remember_route(&target, "phone.example", 8444);
+        assert!(!dir.join("route.json").exists());
+        assert!(SavedPhone::list(&remote).is_empty());
+
+        let now = Instant::now();
+        let enrollment = proof(&mut host, &signer(), now);
+        assert!(host.verify(enrollment, now).unwrap());
+        let saved = SavedPhone::list(&remote);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].target, target);
+        assert_eq!(saved[0].host, "phone.example");
+        assert_eq!(saved[0].port, 8444);
+        assert_eq!(saved[0].monitor.as_deref(), Some("DP-1"));
+        assert!(!saved[0].control);
+
+        let route = dir.join("route.json");
+        assert_eq!(fs::metadata(&route).unwrap().mode() & 0o777, 0o600);
+        let mut hint = read::<RouteHint>(&route).unwrap().unwrap();
+        assert_eq!(hint.schema_version, 1);
+        hint.schema_version = 2;
+        save(&route, &hint, true).unwrap();
+        host.remember_route(&target, "phone.example", 8444);
+        assert!(SavedPhone::list(&remote).is_empty());
+        assert_eq!(
+            read::<RouteHint>(&route).unwrap().unwrap().schema_version,
+            2
+        );
+        hint.schema_version = ROUTE_VERSION;
+        hint.target = "other@relay.example".to_owned();
+        save(&route, &hint, true).unwrap();
+        assert!(SavedPhone::list(&remote).is_empty());
+        assert!(host.still_trusted().unwrap());
+        host.remember_route(&target, "phone.example", 8444);
+        assert_eq!(SavedPhone::list(&remote).len(), 1);
+        fs::remove_file(dir.join("paired.json")).unwrap();
+        assert!(SavedPhone::list(&remote).is_empty());
     }
 
     #[test]

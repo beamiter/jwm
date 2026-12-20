@@ -2,11 +2,12 @@
 Type=Application
 Name=Remote Control
 GenericName=JWM Remote Desktop
-Comment=Choose a computer and configure remote desktop image quality
+Comment=Connect to a computer, invite a desktop or share with a phone
+Comment[zh_CN]=连接电脑、邀请新电脑加入或通过手机控制桌面
 Exec=jwm-remote --notify pick
 TryExec=jwm-remote
 Terminal=false
 Icon=preferences-desktop-remote-desktop
 Categories=Network;RemoteAccess;
-Keywords=JWM;remote;desktop;SSH;LAN;Internet;relay;远控;远程桌面;公网;中继;
+Keywords=JWM;remote;desktop;SSH;LAN;Internet;relay;phone;QR;invite;远控;远程桌面;公网;中继;手机;扫码;加入;换机;
 StartupNotify=false

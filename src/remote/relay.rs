@@ -25,8 +25,13 @@ use zeroize::Zeroizing;
 
 mod phone_host;
 mod server;
+mod status;
 pub use phone_host::PhoneRelay;
-pub use server::{run_relay, run_relay_with_phone, run_relay_with_phones};
+pub use server::{
+    check_relay_config, run_relay, run_relay_configured, run_relay_with_phone,
+    run_relay_with_phones,
+};
+pub use status::{HostStatus, ProbeStatus, ShareProgress, probe, probe_status};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 // After pairing, the desktop handshake through HelloAck takes about 3.5
@@ -39,6 +44,7 @@ const POLL_MS: u16 = 200;
 const HOST: u8 = b'H';
 const VIEWER: u8 = b'V';
 const PHONE: u8 = b'P';
+const STATUS: u8 = b'S';
 const WAITING: &[u8] = b"waiting";
 const PAIRED: &[u8] = b"paired";
 const OFFLINE: &[u8] = b"offline";
@@ -199,7 +205,9 @@ impl Access<'_> {
     pub(super) fn next_host_stream(
         &mut self,
         shutdown: &AtomicBool,
+        progress: fn(ShareProgress),
     ) -> RemoteResult<Option<TcpStream>> {
+        progress(ShareProgress::Connecting);
         let mut backoff = Duration::from_secs(1);
         let mut conflict_since = None;
         while !shutdown.load(Ordering::Acquire) {
@@ -208,7 +216,7 @@ impl Access<'_> {
                 super::client::CONNECT_TIMEOUT,
             );
             let connect_failed = connection.is_err();
-            let error = match connection.and_then(|stream| self.wait(stream, shutdown)) {
+            let error = match connection.and_then(|stream| self.wait(stream, shutdown, progress)) {
                 Ok(stream) => return Ok(stream),
                 Err(_) if shutdown.load(Ordering::Acquire) => return Ok(None),
                 Err(error) => error,
@@ -257,6 +265,7 @@ impl Access<'_> {
             {
                 return Err(error);
             }
+            progress(ShareProgress::Reconnecting);
             let delay = backoff.as_secs();
             if stale {
                 eprintln!(
@@ -287,10 +296,12 @@ impl Access<'_> {
         &mut self,
         stream: TcpStream,
         shutdown: &AtomicBool,
+        progress: fn(ShareProgress),
     ) -> RemoteResult<Option<TcpStream>> {
         let mut control = self.register(stream, HOST)?;
         control.expect_status(WAITING)?;
         self.host_registered = true;
+        progress(ShareProgress::Waiting);
         eprintln!(
             "jwm-remote: registered at relay {}; waiting for a viewer",
             self.target
@@ -303,43 +314,6 @@ impl Access<'_> {
         request.extend_from_slice(self.target.id().as_bytes());
         Control::register(stream, &self.key, &request)
     }
-}
-
-/// What a relay reports for one routing ID after an authenticated check.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProbeStatus {
-    /// Credentials work and no host currently holds the ID.
-    Free,
-    /// Credentials work and a host holds the ID (waiting or in a session).
-    HostOnline,
-}
-
-/// Authenticate to the relay and check whether a host holds `target`'s ID.
-///
-/// The check briefly registers as a host and closes the socket at once, so
-/// the relay vacates the ID immediately. It never pairs with a viewer and
-/// never opens a desktop session.
-pub fn probe(target: &RelayTarget, key_file: &Path) -> RemoteResult<ProbeStatus> {
-    let access = Access {
-        target,
-        key: load_relay_key(key_file)?,
-        host_registered: false,
-    };
-    let stream =
-        super::client::connect_with_timeout(target.address(), super::client::CONNECT_TIMEOUT)?;
-    let mut control = access.register(stream, HOST)?;
-    let status = match control.expect_status(WAITING) {
-        Ok(()) => ProbeStatus::Free,
-        Err(error)
-            if error.downcast_ref::<io::Error>().map(io::Error::kind)
-                == Some(io::ErrorKind::AddrInUse) =>
-        {
-            ProbeStatus::HostOnline
-        }
-        Err(error) => return Err(error),
-    };
-    let _ = control.socket().shutdown(std::net::Shutdown::Both);
-    Ok(status)
 }
 
 fn readable(socket: &TcpStream, timeout: u16) -> io::Result<bool> {

@@ -78,6 +78,113 @@ fn access(target: &RelayTarget) -> Access<'_> {
     }
 }
 
+fn relay_key_file() -> tempfile::NamedTempFile {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    writeln!(file, "{}", crate::remote::key::printable_key(&RELAY_KEY)).unwrap();
+    file
+}
+
+#[test]
+fn check_config_validates_named_listeners_without_binding() {
+    let key = relay_key_file();
+    let endpoint = "localhost:48221";
+    let conflict = [("0.0.0.0:48221".parse().unwrap(), "office".into())];
+    let error = check_relay_config(endpoint, key.path(), &conflict, None).unwrap_err();
+    assert!(error.to_string().contains("conflicts with the relay"));
+    let ok = [("127.0.0.1:8443".parse().unwrap(), "office".into())];
+    assert_eq!(
+        check_relay_config(endpoint, key.path(), &ok, None).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn desktop_only_relay_explains_disabled_phone_routes_for_long_ids() {
+    let relay = Relay::start();
+    let key = relay_key_file();
+    for length in [1, 47, 48] {
+        let target = relay.target(&"p".repeat(length));
+        let error = PhoneRelay::connect(target.clone(), key.path())
+            .err()
+            .expect("no phone listener is configured");
+        assert!(
+            error.to_string().contains("phone relay disabled"),
+            "{error}"
+        );
+        assert_eq!(probe_status(&target, key.path()).unwrap(), HostStatus::Free);
+    }
+}
+
+#[test]
+fn presence_does_not_reserve_or_consume_a_room() {
+    let relay = Relay::start();
+    let id = "k".repeat(48);
+    let target = relay.target(&id);
+    let key = relay_key_file();
+    let status = || probe_status(&target, key.path()).unwrap();
+
+    // Keep an authenticated, non-reading client open. Other checks and a
+    // real registration must still see the ID as unoccupied.
+    let mut pending = access(&target).register(relay.connect(), STATUS).unwrap();
+    pending.expect_status(OFFLINE).unwrap();
+    assert_eq!(status(), HostStatus::Free);
+    assert_eq!(probe(&target, key.path()).unwrap(), ProbeStatus::Free);
+    let mut host = relay.host(&id).unwrap();
+    assert_eq!(status(), HostStatus::Waiting);
+    assert_eq!(probe(&target, key.path()).unwrap(), ProbeStatus::HostOnline);
+    assert_eq!(
+        probe_status(&relay.target("K"), key.path()).unwrap(),
+        HostStatus::Free
+    );
+    let mut viewer = relay.viewer(&id).unwrap();
+    host.expect_status(PAIRED).unwrap();
+    assert_eq!(status(), HostStatus::Busy);
+    assert_eq!(probe(&target, key.path()).unwrap(), ProbeStatus::HostOnline);
+    let mut stream = host.into_stream().unwrap();
+    configure(&stream).unwrap();
+    viewer.write_all(b"unchanged").unwrap();
+    let mut bytes = [0; 9];
+    stream.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"unchanged");
+}
+
+#[test]
+fn presence_falls_back_once_when_an_older_relay_closes_on_unknown_roles() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target: RelayTarget = format!("test@{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let server = thread::spawn(move || {
+        for reply in [WAITING, DUPLICATE] {
+            drop(accept_role(&listener, b"Stest"));
+            let mut legacy = accept_registration(&listener);
+            legacy.send(MessageKind::HelloAck, reply).unwrap();
+            assert_eq!(legacy.socket().read(&mut [0]).unwrap(), 0);
+        }
+        let mut bad = accept_role(&listener, b"Stest");
+        bad.send(MessageKind::HelloAck, PAIRED).unwrap();
+        // Even a truncated response must not trigger a new registration.
+        let partial = accept_role(&listener, b"Stest");
+        partial.socket().write_all(&[0x01]).unwrap();
+    });
+    let key = relay_key_file();
+    let status = || probe_status(&target, key.path());
+    assert_eq!(status().unwrap(), HostStatus::Free);
+    assert_eq!(status().unwrap(), HostStatus::HostOnline);
+    assert!(
+        status()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid relay response")
+    );
+    let error = status().unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ProtocolError>(),
+        Some(ProtocolError::Io(_))
+    ));
+    server.join().unwrap();
+}
+
 #[test]
 fn routes_use_normal_addresses_but_never_contain_credentials_or_extra_components() {
     for (spec, expected) in [
@@ -204,7 +311,7 @@ fn unique_case_sensitive_ids_cannot_be_stolen_or_cross_paired() {
     let mut first = relay.host("Home").unwrap();
     let mut second = relay.host("home").unwrap();
     let duplicate = access(&relay.target("Home"))
-        .next_host_stream(&relay.shutdown)
+        .next_host_stream(&relay.shutdown, |_| {})
         .unwrap_err();
     assert!(duplicate.to_string().contains("already registered"));
     let mut viewer2 = relay.viewer("home").unwrap();
@@ -311,6 +418,10 @@ fn fresh_desktop_noise_and_large_records_survive_a_busy_bidirectional_relay() {
 }
 
 fn accept_registration(listener: &TcpListener) -> Control {
+    accept_role(listener, b"Htest")
+}
+
+fn accept_role(listener: &TcpListener, expected: &[u8]) -> Control {
     let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
     assert_eq!(poll(&mut fds, 6000u16).unwrap(), 1);
     let (mut socket, _) = listener.accept().unwrap();
@@ -319,7 +430,7 @@ fn accept_registration(listener: &TcpListener) -> Control {
     let mut control = Control::new(socket, keys.into_server()).unwrap();
     assert_eq!(
         control.reader.read_message().unwrap(),
-        (MessageKind::Hello, b"Htest".to_vec())
+        (MessageKind::Hello, expected.to_vec())
     );
     control
 }
@@ -346,7 +457,7 @@ fn a_registered_host_can_wait_out_a_stale_route_after_network_loss() {
     let shutdown = AtomicBool::new(false);
     assert!(
         access(&target)
-            .next_host_stream(&shutdown)
+            .next_host_stream(&shutdown, |_| {})
             .unwrap()
             .is_some()
     );
@@ -376,7 +487,13 @@ fn authenticated_keepalive_never_enters_the_desktop_byte_stream() {
     });
     let route = format!("test@{addr}").parse().unwrap();
     let mut socket = access(&route)
-        .wait(TcpStream::connect(addr).unwrap(), &AtomicBool::new(false))
+        .wait(
+            TcpStream::connect(addr).unwrap(),
+            &AtomicBool::new(false),
+            |event| {
+                assert_eq!(event, ShareProgress::Waiting);
+            },
+        )
         .unwrap()
         .unwrap();
     configure(&socket).unwrap();

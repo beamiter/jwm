@@ -9,7 +9,7 @@ use super::{
 use jwm::remote::{
     RemoteResult,
     key::generate_session_key,
-    phone_desktop::{PhoneDesktop, PhoneInput},
+    phone_desktop::{PhoneDesktop, PhoneInput, PhoneLayout},
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -185,6 +185,8 @@ pub(super) struct Session {
     last_input: Option<Instant>,
     last_capture: Option<Instant>,
     cached: FrameCache,
+    layout: Option<PhoneLayout>,
+    checked_layout: Instant,
 }
 
 impl Session {
@@ -216,12 +218,15 @@ impl Session {
             last_input: None,
             last_capture: None,
             cached: FrameCache::default(),
+            layout: None,
+            checked_layout: now,
         }
     }
 
     fn disconnect(&mut self) -> RemoteResult<()> {
         self.desktop.release()?;
         self.last_input = None;
+        self.layout = None;
         self.grant = if self.device.as_ref().is_some_and(Device::trusted) {
             Grant::Standby
         } else {
@@ -312,10 +317,13 @@ impl Session {
                     self.grant.issue(now)
                 }
             };
+            self.layout = self.desktop.layout();
+            self.checked_layout = now;
             let info = serde_json::json!({
                 "token": token, "allow_input": self.allow_input, "relayed": self.relayed,
                 "session_seconds": SESSION_LIMIT.as_secs(), "idle_seconds": IDLE.as_secs(),
                 "remembered": self.device.as_ref().map(|d| d.name.as_str()),
+                "layout": self.layout,
             });
             // A lock could have appeared since the last periodic check.
             // Do not hand out the bearer or restore focus over a lock screen.
@@ -332,13 +340,37 @@ impl Session {
         if !self.grant.authorize(request.bearer.as_deref(), now) {
             return Ok(Reply::Status(401));
         }
+        if request.path == "/input" && !self.allow_input {
+            return Ok(Reply::Status(403));
+        }
+        // Clients opting into local crops must discard a stale layout.
+        // Check promptly on view switches and cropped input, at most once
+        // a second during passive viewing. Repeated 409s cover lost replies.
+        if request.check_layout {
+            if self.layout.is_none() {
+                return Ok(Reply::Status(409));
+            }
+            let interval = if request.frame_id == Some(0) || request.path == "/input" {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(1)
+            };
+            if now.duration_since(self.checked_layout) >= interval {
+                self.checked_layout = now;
+                if self.desktop.layout() != self.layout {
+                    self.layout = None;
+                    self.desktop.release()?;
+                    self.last_input = None;
+                    return Ok(Reply::Status(409));
+                }
+            }
+        }
         match request.path.as_str() {
             "/disconnect" => {
                 self.disconnect()?;
                 Ok(Reply::Status(204))
             }
-            "/frame" => self.frame(now, request.frame_id),
-            "/input" if !self.allow_input => Ok(Reply::Status(403)),
+            "/frame" => self.frame(now, request.frame_id, request.save_data),
             "/input" => {
                 let Ok(input) = serde_json::from_slice::<PhoneInput>(&request.body) else {
                     return Ok(Reply::Status(400));
@@ -355,7 +387,12 @@ impl Session {
         }
     }
 
-    fn frame(&mut self, now: Instant, confirmed: Option<u32>) -> RemoteResult<Reply> {
+    fn frame(
+        &mut self,
+        now: Instant,
+        confirmed: Option<u32>,
+        save_data: bool,
+    ) -> RemoteResult<Reply> {
         if self
             .last_capture
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(75))
@@ -364,7 +401,8 @@ impl Session {
         }
         self.check_lock()?;
         self.last_capture = Some(now);
-        Ok(self.cached.reply(now, self.desktop.frame()?, confirmed))
+        let jpeg = self.desktop.frame_with_data_saver(save_data)?;
+        Ok(self.cached.reply(now, jpeg, confirmed))
     }
 }
 

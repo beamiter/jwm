@@ -5,7 +5,7 @@ use super::{
 use jwm::remote::RemoteResult;
 use jwm::remote::key::load_key_file;
 use jwm::remote::profiles::{Connection, MAX_PROFILES, Profile, Store};
-use jwm::remote::relay::{self, ProbeStatus};
+use jwm::remote::relay::{self, HostStatus};
 use jwm::remote::relay_backup::{Backup, Desktop, check_password};
 use jwm::remote::relay_setup::{
     HOSTS_DIR, KeyInstall, RelayConfig, Role, create_config, current_remote_dir,
@@ -217,26 +217,29 @@ fn receipt(backup: &Backup, dir: &Path, added: usize, offline: bool) -> String {
             .collect();
         let key = relay_key_path(dir);
         let (sender, receiver) = std::sync::mpsc::channel();
-        let _ = std::thread::Builder::new()
-            .name("backup-relay-check".into())
-            .spawn(move || {
-                for route in routes {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    let result = relay::probe(&route, &key);
-                    let failed = result.is_err();
-                    if sender.send(result).is_err() || failed {
-                        break;
-                    }
+        if let Err(error) = relay_cli::spawn_setup_check(move || {
+            for route in routes {
+                if Instant::now() >= deadline {
+                    break;
                 }
-            });
+                let result = relay::probe_status(&route, &key);
+                let failed = result.is_err();
+                if sender.send(result).is_err() || failed {
+                    break;
+                }
+            }
+        }) {
+            text.push_str(&format!("Saved locally. Relay check skipped. {error}"));
+            return text;
+        }
         for desktop in &backup.desktops {
             let status = match receiver
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
-                Ok(Ok(ProbeStatus::HostOnline)) => "registered at relay",
-                Ok(Ok(ProbeStatus::Free)) => "offline",
+                Ok(Ok(HostStatus::HostOnline)) => "registered at relay",
+                Ok(Ok(HostStatus::Waiting)) => "registered at relay · waiting for a viewer",
+                Ok(Ok(HostStatus::Busy)) => "registered at relay · busy",
+                Ok(Ok(HostStatus::Free)) => "offline",
                 result => {
                     let reason = match result {
                         Ok(Err(e)) => e.to_string(),
@@ -256,7 +259,7 @@ fn receipt(backup: &Backup, dir: &Path, added: usize, offline: bool) -> String {
     text
 }
 
-fn download_dir() -> io::Result<PathBuf> {
+pub(super) fn download_dir() -> io::Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| io::Error::other("Missing home directory."))?;
     Ok(dirs::download_dir().unwrap_or_else(|| home.join("Downloads")))
 }
@@ -274,6 +277,16 @@ fn write_backup(backup: &Backup, path: &Path, passphrase: &str) -> RemoteResult<
         fs::create_dir_all(parent)?;
     }
     backup.write(path, passphrase)
+}
+
+pub(super) fn new_password() -> RemoteResult<Zeroizing<String>> {
+    let password = relay_cli::read_secret_line("New passphrase (12+ characters): ")?;
+    check_password(&password)?;
+    if io::stdin().is_terminal() && relay_cli::read_secret_line("Confirm passphrase: ")? != password
+    {
+        return Err(profile_error("Passphrases do not match.").into());
+    }
+    Ok(password)
 }
 
 pub(super) fn run_backup(file: Option<PathBuf>, relay: Option<String>) -> RemoteResult<()> {
@@ -305,12 +318,7 @@ pub(super) fn run_backup(file: Option<PathBuf>, relay: Option<String>) -> Remote
         "{}Keep the passphrase separate from this backup.",
         summary(&backup)
     );
-    let password = relay_cli::read_secret_line("New passphrase (12+ characters): ")?;
-    check_password(&password)?;
-    if io::stdin().is_terminal() && relay_cli::read_secret_line("Confirm passphrase: ")? != password
-    {
-        return Err(profile_error("Passphrases do not match.").into());
-    }
+    let password = new_password()?;
     write_backup(&backup, &file, &password)?;
     println!("Saved encrypted backup to {}", file.display());
     Ok(())
@@ -341,37 +349,44 @@ pub(super) fn backup_dialog(directory: &Path) -> RemoteResult<()> {
         &addresses[index]
     };
     let backup = collect(&current_remote_dir()?, address, &groups[address])?;
+    export_dialog(backup)
+}
+
+pub(super) fn single_dialog(directory: &Path) -> RemoteResult<()> {
+    let groups = groups(directory)?;
+    let mut choices = Vec::new();
+    let mut rows = Vec::new();
+    for (address, profiles) in &groups {
+        for entry in profiles {
+            let Connection::Relay { target, .. } = &entry.1.connection else {
+                continue;
+            };
+            rows.push(format!("{}  |  {}", entry.0, target.as_str()));
+            choices.push((address, entry));
+        }
+    }
+    let Some(index) = picker_ui::choose("Back up one connection", &rows)? else {
+        return Ok(());
+    };
+    let (address, profile) = choices[index];
+    export_dialog(collect(
+        &current_remote_dir()?,
+        address,
+        std::slice::from_ref(profile),
+    )?)
+}
+
+fn export_dialog(backup: Backup) -> RemoteResult<()> {
     let path = default_path()?;
     let message = format!(
         "Choose a passphrase of 12 or more characters.\nAnyone with the file and passphrase can use these keys.\n\n{}\nSave to {}",
         summary(&backup),
         path.display()
     );
-    loop {
-        let Some(password) = picker_ui::secret_prompt("Back up connections", &message)? else {
-            return Ok(());
-        };
-        if let Err(error) = check_password(&password) {
-            picker_ui::notice("Choose a longer passphrase", &error.to_string())?;
-            continue;
-        }
-        let Some(second) = picker_ui::secret_prompt(
-            "Confirm passphrase",
-            "Enter the same passphrase again to create your encrypted backup.",
-        )?
-        else {
-            return Ok(());
-        };
-        if second != password {
-            picker_ui::notice(
-                "Passphrases did not match",
-                "Try again. No file was written.",
-            )?;
-            continue;
-        }
-        write_backup(&backup, &path, &password)?;
-        break;
-    }
+    let Some(password) = password_dialog("Back up connections", &message)? else {
+        return Ok(());
+    };
+    write_backup(&backup, &path, &password)?;
     picker_ui::notice(
         "Backup saved",
         &format!(
@@ -381,7 +396,41 @@ pub(super) fn backup_dialog(directory: &Path) -> RemoteResult<()> {
     )
 }
 
-fn choose_backup() -> RemoteResult<Option<PathBuf>> {
+pub(super) fn password_dialog(
+    title: &str,
+    message: &str,
+) -> RemoteResult<Option<Zeroizing<String>>> {
+    loop {
+        let Some(password) = picker_ui::secret_prompt(title, message)? else {
+            return Ok(None);
+        };
+        if let Err(error) = check_password(&password) {
+            picker_ui::notice("Choose a longer passphrase", &error.to_string())?;
+            continue;
+        }
+        let Some(second) = picker_ui::secret_prompt(
+            "Confirm passphrase",
+            "Enter the same passphrase again to create the encrypted file.",
+        )?
+        else {
+            return Ok(None);
+        };
+        if second != password {
+            picker_ui::notice(
+                "Passphrases did not match",
+                "Try again. No file was written.",
+            )?;
+            continue;
+        }
+        return Ok(Some(password));
+    }
+}
+
+pub(super) fn choose_file(
+    title: &str,
+    extension: &str,
+    prompt: &str,
+) -> RemoteResult<Option<PathBuf>> {
     let mut files = Vec::new();
     let mut folders = vec![download_dir()?];
     if let Some(home) = dirs::home_dir() {
@@ -396,7 +445,7 @@ fn choose_backup() -> RemoteResult<Option<PathBuf>> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "jwmremote")
+            if path.extension().is_some_and(|ext| ext == extension)
                 && entry.file_type().is_ok_and(|t| t.is_file())
                 && path
                     .to_str()
@@ -419,46 +468,60 @@ fn choose_backup() -> RemoteResult<Option<PathBuf>> {
                 )
             })
             .collect();
-        rows.push("Other file…  |  Enter the path to a .jwmremote file".to_owned());
-        let Some(index) = picker_ui::choose("Restore connections", &rows)? else {
+        rows.push(format!(
+            "Other file…  |  Enter the path to a .{extension} file"
+        ));
+        let Some(index) = picker_ui::choose(title, &rows)? else {
             return Ok(None);
         };
         if index < files.len() {
             return Ok(Some(files.swap_remove(index).1));
         }
     }
-    Ok(picker_ui::prompt(
-        "Backup file · enter a path or put the file in Downloads",
-        "",
-    )?
-    .filter(|s| !s.is_empty())
-    .map(PathBuf::from))
+    Ok(picker_ui::prompt(prompt, "")?
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from))
 }
 
-pub(super) fn restore_dialog(directory: &Path) -> RemoteResult<()> {
-    let Some(path) = choose_backup()? else {
-        return Ok(());
-    };
+pub(super) fn unlock_dialog<T>(
+    path: &Path,
+    kind: &str,
+    read: impl Fn(&Path, &str) -> RemoteResult<T>,
+) -> RemoteResult<Option<T>> {
     let message = format!(
-        "Enter the passphrase for this backup.\nOnly restore files from a computer you trust.\n{}",
+        "Enter the passphrase for this {kind}.\nOnly open files from a computer you trust.\n{}",
         path.display()
     );
-    let backup = loop {
-        let Some(password) = picker_ui::secret_prompt("Unlock backup", &message)? else {
-            return Ok(());
+    loop {
+        let Some(password) = picker_ui::secret_prompt(&format!("Unlock {kind}"), &message)? else {
+            return Ok(None);
         };
-        match Backup::read(&path, &password) {
-            Ok(backup) => break backup,
+        match read(path, &password) {
+            Ok(data) => return Ok(Some(data)),
             Err(error) => {
                 if !picker_ui::confirm_action(
-                    "Could not unlock backup",
+                    &format!("Could not unlock {kind}"),
                     &error.to_string(),
                     "Try again",
                 )? {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
+    }
+}
+
+pub(super) fn restore_dialog(directory: &Path) -> RemoteResult<()> {
+    let Some(path) = choose_file(
+        "Restore connections",
+        "jwmremote",
+        "Backup file · enter a path or put the file in Downloads",
+    )?
+    else {
+        return Ok(());
+    };
+    let Some(backup) = unlock_dialog(&path, "backup", Backup::read)? else {
+        return Ok(());
     };
     let message = format!(
         "Save connections and check the relay?\nYour desktop and clipboard stay private.\n\n{}",

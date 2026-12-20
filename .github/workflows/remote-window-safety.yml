@@ -67,6 +67,11 @@ jobs:
           cargo test --locked --no-default-features --features remote-x11 --lib resize_owner_lifetime_ends_at_disconnect_or_read_half_close
           cargo test --locked --no-default-features --features remote-x11,backend-x11rb,backend-xcb --lib resize_history_fence
           cargo build --locked --no-default-features --features remote-x11,backend-x11rb --bin jwm --bin jwm-remote
+      - name: Check standalone relay and desktop ZIPs and the per-user installer
+        timeout-minutes: 3
+        run: |
+          strip -o "$RUNNER_TEMP/package-jwm-remote" target/debug/jwm-remote
+          python3 -B scripts/test-remote-packages.py "$RUNNER_TEMP/package-jwm-remote"
       - name: Phone HTTPS pairing, view-only isolation and touch input on private X11
         timeout-minutes: 2
         run: python3 -B scripts/test-remote-phone.py target/debug/jwm-remote
@@ -85,6 +90,12 @@ jobs:
       - name: Remote Control hub and temporary view-only permissions
         timeout-minutes: 2
         run: /usr/bin/python3 -B scripts/test-remote-hub.py target/debug/jwm-remote --jwm target/debug/jwm
+      - name: Encrypted relay invitations, controller migration and display permissions
+        timeout-minutes: 4
+        run: |
+          /usr/bin/python3 -B scripts/test-remote-onboarding.py target/debug/jwm-remote --jwm target/debug/jwm
+          /usr/bin/python3 -B scripts/test-remote-backup.py target/debug/jwm-remote --jwm target/debug/jwm
+          /usr/bin/python3 -B scripts/test-remote-displays.py target/debug/jwm-remote --jwm target/debug/jwm
       - name: Sequential viewer lifecycle tests on one owned X server
         run: |
           # Do not reset the server between independent client lifetimes.

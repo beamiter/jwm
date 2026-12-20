@@ -77,10 +77,13 @@ def run(binary, work, control):
         tls.check_hostname = False
         tls.verify_mode = ssl.CERT_NONE
 
-        def request(path, expected, data=None, *, token=None, source=origin, method='POST', frame_id=None):
+        def request(path, expected, data=None, *, token=None, source=origin, method='POST',
+                    frame_id=None, save_data=False):
             headers = {'Origin': source, 'Content-Type': 'application/json'}
             if frame_id is not None:
                 headers['X-JWM-Frame'] = str(frame_id)
+            if save_data:
+                headers['X-JWM-Data-Saver'] = '1'
             if token is not None:
                 headers['Authorization'] = f'Bearer {token}'
             body = json.dumps(data).encode() if data is not None else None
@@ -115,6 +118,7 @@ def run(binary, work, control):
         request('/pair', 401, {'pin': f'{(int(pin) + 1) % 100000000:08d}'})
         session = json.loads(request('/pair', 200, {'pin': pin}))
         token = session['token']
+        require(session.get('layout') is None, 'single screen produced a monitor selector')
         require(isinstance(token, str) and token and session['allow_input'] is control, 'wrong session grant')
         require(session['relayed'] is False and session['session_seconds'] == 1800
                 and session['idle_seconds'] == 90, 'incorrect direct connection details')
@@ -122,8 +126,8 @@ def run(binary, work, control):
         request('/frame', 401, token=token + 'x')
         request('/disconnect', 401)
 
-        def frame(confirmed=None):
-            return request('/frame', (200, 204), token=token, frame_id=confirmed)
+        def frame(confirmed=None, save_data=False):
+            return request('/frame', (200, 204), token=token, frame_id=confirmed, save_data=save_data)
 
         initial, revision = wait_for('first JPEG', frame, host, server)
         require(revision == '1', 'missing initial JPEG revision')
@@ -131,6 +135,7 @@ def run(binary, work, control):
         if not control:
             request('/input', 403, tap, token=token)
             request('/input', 403, {'type': 'key', 'key': 'Ctrl+V'}, token=token)
+            request('/input', 403, {'type': 'text', 'text': 'Hello'}, token=token)
             require(b'KeyPress' not in events.read_bytes(), 'view-only shortcut reached X11')
         require(xdo('getmouselocation', '--shell') == baseline and b'ButtonPress' not in events.read_bytes(),
                 'a rejected request moved or clicked the pointer')
@@ -142,11 +147,20 @@ def run(binary, work, control):
             request('/frame', 204, token=token, frame_id=revision)
             time.sleep(.11)
             require(frame(0) == (initial, revision), 'lost static JPEG was not restored')
+            time.sleep(.11)
+            request('/frame', 204, token=token, frame_id=revision, save_data=True)
             # The cursor stays still. Mapping a window in the private desktop
             # must produce a different image even without a remote input.
             window = start('xmessage', '-bg', 'orange', '-geometry', '300x120+20+20', 'JWM phone test')
-            changed, next_revision = wait_for('changed desktop JPEG', lambda: frame(revision), window, host, server)
+            changed, next_revision = wait_for('changed desktop JPEG', lambda: frame(revision, True),
+                                              window, host, server)
             require(changed != initial and next_revision == '2', 'new desktop did not advance the JPEG revision')
+            restored, normal_revision = wait_for('restored normal JPEG', lambda: frame(next_revision),
+                                                  window, host, server)
+            require(len(restored) > len(changed) and normal_revision == '3',
+                    'leaving data saver did not restore original quality')
+            time.sleep(.11)
+            request('/frame', 204, token=token, frame_id=normal_revision)
         else:
             def send(action, **fields):
                 request('/input', 204, {'type': action, **fields}, token=token)
@@ -162,12 +176,21 @@ def run(binary, work, control):
             request('/input', 422, tap | {'type': 'scroll', 'dy': 6}, token=token)
             for key in ('Control_L', 'Ctrl+X', 'Ctrl+Shift+V'):
                 request('/input', 422, {'type': 'key', 'key': key}, token=token)
+            for text in ('', 'bad\n', 'bad\t', 'a中', 'a' * 33):
+                request('/input', 422, {'type': 'text', 'text': text}, token=token)
             require(not observed(rb'KeyPress'), 'invalid shortcut reached X11')
             xdo('keydown', 'Shift_L')
             try:
                 request('/input', 422, {'type': 'key', 'key': 'Ctrl+C'}, token=token)
+                request('/input', 422, {'type': 'text', 'text': 'b'}, token=token)
             finally:
                 xdo('keyup', 'Shift_L')
+            send('text', text='J w!')
+            wait_for('short text delivery', lambda: observed(rb'KeyRelease .* exclam\)'),
+                     observer, host, server)
+            typed = re.findall(rb'KeyPress .*keycode [0-9]+ \(keysym [^,]+, ([^)]+)\)', events.read_bytes())
+            require([k for k in typed if not k.startswith(b'Shift_')] == [b'J', b'space', b'w', b'exclam'],
+                    'text reordered or rejected prefix reached X11')
             require(xdo('getmouselocation', '--shell') == baseline, 'invalid input reached X11')
             request('/input', 204, tap, token=token)
             width, height = map(int, xdo('getdisplaygeometry').split())

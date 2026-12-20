@@ -149,6 +149,19 @@ const fn shell_entry(active: bool, locked: bool, mine: bool) -> ShellEntry {
     }
 }
 
+/// Match a per-user Remote Control install selected by PATH. Keep the
+/// bundled helper ahead of arbitrary system or working-directory entries.
+fn user_remote_helper(
+    environment: &crate::child_environment::ChildEnvironment,
+) -> Option<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(environment.var_os("HOME")?);
+    if !home.is_absolute() {
+        return None;
+    }
+    let helper = super::media_playback::find_program("jwm-remote", false, environment)?;
+    (helper == home.join(".local/bin/jwm-remote")).then_some(helper)
+}
+
 /// Whether a status-bar ShellHub request targets the surface already on screen.
 ///
 /// Hub home (`None`) mirrors `Alt+F10`: the hub itself, or any child page
@@ -1492,21 +1505,19 @@ impl Jwm {
         }
         if route == ShellHubRoute::RemoteControl {
             let environment = crate::child_environment::current_or_default();
-            let helper = crate::jwm::features::media_playback::find_program(
-                "jwm-remote",
-                true,
-                &environment,
-            )
-            .or_else(|| {
-                let path = std::path::PathBuf::from("/usr/local/lib/jwm/current/bin/jwm-remote");
-                use std::os::unix::fs::PermissionsExt;
-                path.metadata()
-                    .is_ok_and(|metadata| {
-                        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-                    })
-                    .then_some(path)
-            })
-            .ok_or("jwm-remote is not installed; install JWM's remote desktop helper")?;
+            let helper = user_remote_helper(&environment)
+                .or_else(|| super::media_playback::find_program("jwm-remote", true, &environment))
+                .or_else(|| {
+                    let path =
+                        std::path::PathBuf::from("/usr/local/lib/jwm/current/bin/jwm-remote");
+                    use std::os::unix::fs::PermissionsExt;
+                    path.metadata()
+                        .is_ok_and(|metadata| {
+                            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                        })
+                        .then_some(path)
+                })
+                .ok_or("jwm-remote is not installed; install JWM's remote desktop helper")?;
             self.close_system_ui(backend);
             return self.spawn(
                 backend,
@@ -6435,6 +6446,32 @@ mod shell_entry_tests {
         status_bar_shell_is_mine,
     };
     use crate::jwm::features::{ShellHubRoute, SystemUiState, system_ui::ControlCenterInputs};
+
+    #[test]
+    fn only_a_selected_personal_remote_install_precedes_the_bundled_helper() {
+        use std::os::unix::fs::PermissionsExt;
+        let env = crate::child_environment::ChildEnvironment::default();
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        let other = home.path().join("other");
+        env.set("HOME", home.path());
+        env.set("PATH", &bin);
+        for dir in [&bin, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            let exe = dir.join("jwm-remote");
+            std::fs::write(&exe, "").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(
+            super::user_remote_helper(&env),
+            Some(bin.join("jwm-remote"))
+        );
+        env.set("PATH", std::env::join_paths([&other, &bin]).unwrap());
+        assert_eq!(super::user_remote_helper(&env), None);
+        env.set("PATH", &bin);
+        std::fs::remove_file(bin.join("jwm-remote")).unwrap();
+        assert_eq!(super::user_remote_helper(&env), None);
+    }
 
     #[test]
     fn an_empty_screen_just_opens() {

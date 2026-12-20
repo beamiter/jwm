@@ -5,7 +5,9 @@ Use [SSH](#quickest-over-ssh) when you can log in to the desktop, a
 connect outbound, or a [direct LAN connection](#first-lan-connection)
 when the viewer can reach the host. For a phone, choose a
 [trusted LAN](#phone-browser) or a [phone relay](#phone-relay) ·
-[手机遥控指南](remote-phone.zh-CN.md).
+[手机遥控指南](remote-phone.zh-CN.md). To [add a desktop](#add-a-computer)
+to an existing relay, open Remote Control and press **Ctrl+J** ·
+[新电脑加入指南](remote-onboarding.zh-CN.md).
 
 ## Third-party remote desktop shortcuts
 
@@ -74,8 +76,9 @@ use the same capture and XTEST paths. The browser page is embedded in
 
 ### Share from the desktop
 
-1. Open [Remote Control](#remote-control-hub) and select **Share with phone…**.
-   Type `phone` to find it in a long list.
+1. Open [Remote Control](#remote-control-hub) and press **Ctrl+P** for
+   **Share with phone…**. To reuse a saved display, select **Reopen**
+   and confirm permissions. A view-only pairing stays view-only.
 2. Choose **Trusted Wi-Fi** if both devices are on the same private network.
    If **Computer address** appears, select the IPv4 address reachable from
    the phone. For mobile data, choose **Internet relay** after
@@ -84,7 +87,7 @@ use the same capture and XTEST paths. The browser page is embedded in
    (for example, `home@relay.example.org:48221`), the absolute path to the
    local relay key, and the DNS name or IPv4 address the phone will use.
    A bare ID uses the default relay in `relay.toml`. Check that the ID
-   matches the server's `--phone-id`. **Ctrl+U** clears a prefilled field.
+   matches a server route. **Ctrl+U** clears a prefilled field.
 3. With multiple monitors, select one screen in **Phone display** or choose
    **Whole desktop** to include them all. The Hub selects a lone monitor
    automatically. The selection limits the picture and pointer. Keyboard
@@ -127,7 +130,7 @@ connects outbound. It opens no local listener and never falls back to LAN.
 2. On the server, allow inbound TCP 48221 from the desktop and TCP 8443
    from the phone in both the cloud firewall and the host firewall. Run
    one relay process as an unprivileged user. For an existing systemd
-   service, [update its command](remote-relay-server.zh-CN.md#手机公网中继).
+   service, [configure its phone ports](remote-relay-server.zh-CN.md#手机公网中继).
 
    ```bash
    jwm-remote relay --listen 0.0.0.0:48221 --relay-key-file relay.key \
@@ -163,6 +166,42 @@ If registration fails, check the relay version, ID, key and registration
 port. If the phone cannot open the URL, check the public DNS record and
 the browser port while sharing is active. Leave the desktop router closed
 to incoming connections.
+
+#### Test a phone port
+
+Before sharing, choose **Ctrl+P → Test phone relay…** or run the following
+on the desktop. Use the same ID, key and optional `--public-host` as for
+sharing. Stop any existing share on that ID before testing.
+
+```bash
+jwm-remote doctor --phone --relay home@relay.example.org:48221 --relay-key-file relay.key
+```
+
+The test authenticates with the relay, reserves one temporary browser slot,
+then connects from this computer to the public port and makes a TLS 1.3
+request with a temporary certificate. It never captures the screen or saves
+a pairing. Allow the desktop's source address for this test. The phone's
+own network and certificate trust still need checking on the phone.
+
+#### Add phone ports without stopping desktop sessions
+
+For a service started with `--phone-routes-file /etc/jwm-relay/phones.toml`,
+make changes in that file. Keep existing mappings stable for bookmarks.
+
+```toml
+[phones]
+"home" = "0.0.0.0:8443"
+"office.pc" = "0.0.0.0:8444"
+```
+
+Run the same relay command with `--check-config` as the service user to
+validate the key and route definitions without opening any ports. Reload
+the packaged service with `sudo systemctl reload jwm-remote-relay` or send
+SIGHUP to a relay started with the file option. Check its journal for the
+result. The relay retains CLI routes, rejects conflicting IDs or addresses,
+and keeps its previous mappings on error. Stop a phone share before
+removing or changing its route. Other shares can stay connected. Keep
+`[phones]` even when empty. Use fixed, nonzero ports and quote dotted IDs.
 
 ### Pair the phone
 
@@ -210,10 +249,20 @@ use **Share with phone… → Forget paired phone** or run
 `jwm-remote phone --relay home@relay.example.org --forget` on the desktop.
 Revocation also stops the associated active share.
 
-For small targets, open **会话详情** (session details) and turn on
-**精细触控板** in control mode. Slide one finger anywhere on the picture
-to move the crosshair. Tap or hold to left- or right-click there. Turn it
-off to drag a window directly.
+Tap the four corners icon to hide the toolbars. Tap the floating button
+in the upper right or press Escape on a physical keyboard to restore them.
+For small targets, tap **直触** to switch to **触控板** or turn on
+**精细触控板** in session details. Slide one finger to move the crosshair.
+Tap or hold to left- or right-click there. On taller portrait screens,
+the mouse buttons click or scroll at the crosshair even when zoomed.
+To drag, place the crosshair, tap **拖动**, then slide one finger.
+Lifting the finger releases the button. When the host has shared the
+whole desktop, choose a monitor to focus its part of the image. A single
+monitor grant keeps the other displays private.
+
+The browser sends up to 32 printable ASCII characters per request and
+keeps shortcuts in order. The host checks the entire run against the
+current layout before sending any of it to the focused window.
 
 Tap **更多** to reach Home, End, Page Up, Page Down, Delete and five
 shortcuts on the desktop. **返回** restores the usual keys. The focused
@@ -225,13 +274,19 @@ Session details show the route, permissions, resolution, time left, most
 recent frame request duration and total JPEG bytes received. The duration
 includes desktop processing and transfer. The byte counter excludes
 protocol overhead. The browser confirms each successfully decoded image.
-After ten unchanged confirmations it waits 350 ms between requests instead
-of 110 ms. A new image or acknowledged input restores active polling.
-**省流量模式** keeps a 500 ms interval even during input. A retry requests
-the full image again.
+Active polling targets a 110 ms period including transfer and decoding,
+with at least 20 ms between a completed frame and the next request.
+After ten unchanged confirmations the browser waits 350 ms between requests.
+A new image or acknowledged input restores active polling.
+**省流量模式** increases JPEG compression and keeps a 500 ms interval even
+during input. Turning it off restores normal quality on a fresh frame.
 
-During a brief interruption the page retries automatically. Tap **立即重试**
-to retry sooner. Input stays paused until a fresh image arrives. Sessions
+The page hides the frame and pauses input when the browser goes into the
+background. During a brief interruption the page retries automatically.
+Tap **立即重试** to retry sooner. Input stays paused until a fresh image
+arrives. Unconfirmed input is discarded. If the first QR pairing was
+interrupted, stay on the page and tap **重试配对** before the invitation
+expires. Sessions
 end after 90 seconds without authenticated requests or 30 minutes after
 connection. Remembered shares return to standby. A four-second input timeout releases a held drag even while frames
 are still being requested.
@@ -279,10 +334,59 @@ For Ubuntu 24.04, see the [step-by-step server setup (中文)](remote-relay-serv
 with the [systemd unit](../packaging/jwm-remote-relay.service) and a dedicated
 unprivileged service account.
 
+To share a tested Linux binary with a new X11 computer, run
+`python3 scripts/package-remote.py target/release/jwm-remote`. The two
+[standalone packages](remote-packages.zh-CN.md) contain no keys or invitations.
+Use `--server-binary FILE` for a separate, smaller server build.
+
 Use a build with the `relay` command on all three machines. The server runs
 without a graphical session. The helper still needs its shared libraries,
 including `libxkbcommon`. A minimal helper build is
 `cargo build --locked --release --no-default-features --features remote-x11 --bin jwm-remote`.
+
+### Add a computer
+
+With an existing relay, use a unique ID for each new desktop. You can
+keep the server running and the desktop key stays on the two computers.
+
+1. On the trusted controller, open Remote Control and press **Ctrl+J**.
+   Choose **Invite a new desktop…**, supply the relay address and private
+   relay access key if prompted, then choose a device ID and local name.
+2. Transfer the encrypted `.jwminvite` privately. Send its passphrase
+   separately. The file contains the relay access key and that one desktop's
+   key. It is reusable and has no expiry. Reissuing an ID reuses its key.
+3. On the new desktop, choose **Ctrl+J → Join as a desktop…** and check
+   the relay and ID. Importing the invitation leaves sharing off. Choose
+   a temporary view-only share first or separately allow input. Enable
+   background sharing only if the computer should accept future sessions.
+4. On the controller press **F5**, select the saved desktop and connect.
+   **Ctrl+Enter** limits this session to viewing without clipboard access.
+
+For a one-session share the desktop strip reports registration, reconnects,
+and desktop authentication. **Viewer connected** shows the actual negotiated
+input permissions. The viewer can request less access than the desktop offers.
+**Stop sharing** ends this host, as does a JWM lock or the viewer disconnecting.
+
+The GUI's opt-in login service uses `--display auto-single`. It only shares
+when the user has one identifiable JWM X11 desktop. The existing `--display
+auto` behavior for manual connections is unchanged. With several active
+logins, use a one-session share on the intended desktop.
+
+The CLI can also create a file and install it. Enter passwords when prompted.
+
+```bash
+# On the controller with relay.key in the default configuration directory
+jwm-remote invite office-pc --relay relay.example.org --output office.jwminvite --view-only
+# On the new desktop
+jwm-remote enroll --file office.jwminvite
+jwm-remote host --relay office-pc --once
+```
+
+`--view-only` on an invitation sets the controller's local preference.
+The host controls the actual grant. To use the older secret line format,
+omit `--output` and pass the result privately to `jwm-remote enroll`.
+To move access to a different **controller**, use **Back up one connection…**
+under **Ctrl+J** or [back up all saved connections](#move-to-another-controller).
 
 ### Set up two independent keys
 
@@ -429,7 +533,10 @@ are excluded. Restoring never starts a host. To share a new desktop, use
   to expire. A new host cannot replace it. A failed desktop
   handshake leaves `--once` available. A persistent host registers again
   after a completed session. Stop the host with Ctrl+C to stop sharing.
-- Each relay supports up to 32 simultaneous host IDs. At most 16 pending
+- Each relay supports up to 32 simultaneous desktop IDs. Phone sharing has
+  a separate budget of 64 sockets. A phone host normally holds four slots.
+  Leave headroom for replacement sockets while responses finish. The phone
+  route file may contain up to 256 entries and 64 KiB. At most 16 pending
   handshakes are admitted, with up to 4 per source IP and an 8-second
   registration deadline. A paired connection idle for 60 seconds is closed.
   The relay makes no outbound connections and provides no account directory,
@@ -473,7 +580,15 @@ an offline host, view-only permissions and normal control after the preview.
 
 ```sh
 python3 -B scripts/test-remote-hub.py target/release/jwm-remote --jwm target/release/jwm
+python3 -B scripts/test-remote-onboarding.py target/release/jwm-remote --jwm target/release/jwm
+python3 -B scripts/test-remote-backup.py target/release/jwm-remote
 ```
+
+`python3 -B scripts/test-remote-packages.py target/release/jwm-remote`
+checks both manifests and an installation in a disposable home. With
+Bubblewrap, systemd-analyze and Linux user namespaces available,
+`scripts/test-remote-relay-install.sh target/release/jwm-remote` tests
+upgrade and rollback in an isolated filesystem with simulated systemd.
 
 The optional `--nat` run of `test-remote-relay.py` puts each desktop at `10.22.0.2` behind a separate
 router in temporary Linux network namespaces. Both routers allow outbound
@@ -1454,14 +1569,14 @@ an adaptive quality of 40–85. A 2560-pixel desktop
 previously became 1280 pixels even when the viewer could show more; enlarging
 that viewer only magnified the lost detail. Explicit width limits still win,
 source dimensions are never upscaled for encoding, and all existing dimension,
-pixel-count and payload safety limits remain. The first frame may use native
-source dimensions before the viewer reports its size, so very large roots can
-cost more at startup; set an explicit ceiling when needed. The viewer window
-itself opens at that frame's size shrunk to 90% of the local monitor under the
-pointer (aspect kept, never enlarged) and centred on it. A 5120x1440 desk viewed
-from a 2560x1600 laptop used to open a 5120-pixel window, mostly off-screen
-wherever the window manager did not tile it; it now opens at 2304x648, and the
-host narrows the stream to that size from the second frame on.
+pixel-count and payload safety limits remain. With automatic quality and window
+size, the X11 viewer negotiates a box covering 90% of each axis of the local
+monitor before the first frame. The default monitor is the one under the
+pointer. A 5120x1440 desktop viewed from a 2560x1600 laptop opens centred at
+2304x648, keeping the aspect ratio. When that first frame already fits the
+window, an interactive session can keep the first click and any held keys
+without another size negotiation. A tiling window manager can still override
+the requested dimensions, and actual frame geometry changes release input.
 
 The quality floor stays 40 so congested sessions can still shed detail. A
 higher frame/quality ceiling is not a promise to sustain that rate: two-frame
@@ -2930,15 +3045,22 @@ existing bindings and chord leaders, including shortcuts to a particular
 viewer or to the hub. You can also use the launcher (**Alt+R**), the Shell
 Hub (**Alt+F10**, then **R**) or run `jwm-remote pick`.
 
+The built-in shortcut and Shell Hub prefer a personal installation when the
+first `jwm-remote` on JWM's PATH is `$HOME/.local/bin/jwm-remote`. Otherwise
+they keep the bundled helper preference. With an older shell, launch the
+**Remote Control** application from **Alt+R** to use the standalone package.
+
 **Saved** holds your connections. **Recent** shows other destinations from
 history. **Tools** includes setup, transfer and display settings when available.
 Use **Tab** or **Shift+Tab** to change lists. Typing searches all three lists.
 **Esc** clears a search, then closes the hub. **Ctrl+U** clears search or a
 non-secret text field.
 
-Search words can appear in any order. Press **F5** to [check relay
-status](#check-status), then try `studio is:online` to find a saved
-connection. Use `is:offline` for free relay IDs or `is:unknown` for entries
+Press **F1** for the quick guide. Search words can appear in any order.
+Press **F5** to [check relay status](#check-status), then try
+`studio is:ready` or `is:busy` for idle and occupied hosts on newer relays.
+`is:online` includes both and any hosts registered on older relays. Use
+`is:offline` for free relay IDs or `is:unknown` for entries
 without a verified result, including LAN and SSH. The equivalent filters
 are `状态：在线`, `状态：离线` and `状态：未知`. Typing a filter sends no new
 network requests. If a status update removes the highlighted computer,
@@ -2954,10 +3076,12 @@ settings even if the display name mentions another method.
 
 | Action | How to use it |
 | --- | --- |
-| Connect | Select a saved computer and press **Enter**, click **Connect** or double-click its row. If the connection fails, dismiss the error to try again. |
+| Connect | Press **Enter**, click **Connect** or double-click a computer. On failure, choose **Retry** to repeat the same request or **Back** to return to the list. |
 | View once | **Ctrl+Enter** or **View only** disables input, input grabs and clipboard sharing for this session. Saved permissions stay unchanged. |
-| Manage | **F2** or **Options** shows details, renames the local entry or removes it from Saved. Removal requires confirmation and leaves keys, history and the host intact. |
+| Manage | **F2** or **Options** checks one connection, shows details, renames the entry or removes it from Saved. Removal leaves keys, history and the host intact. |
 | Add | **Ctrl+N** opens connection setup. |
+| Set up a computer | **Ctrl+J** creates or imports an invitation, manages sharing and moves connections. |
+| Phone | **Ctrl+P** opens phone sharing, paired devices and the HTTPS test. |
 | Move computers | Use [Back up and Restore](#move-to-another-controller) with **Ctrl+B** and **Ctrl+R**. |
 
 When the controller already has a default relay and per-device keys,
@@ -3012,18 +3136,21 @@ host key policy and uses your existing SSH configuration and agent.
 The list opens immediately and checks known TCP endpoints in the background,
 without loading keys or changing row order. **Relay reachable** describes
 the server. **Check status** (**F5**) repeats the TCP checks and uses each
-saved relay access key to check the corresponding ID. The check uses the
-same handshake as `doctor --relay`. It briefly registers a free ID and
-releases it without opening a desktop or consuming a waiting host.
+saved relay access key to check the corresponding ID. Like `doctor --relay`,
+it makes a read-only query on updated relays. Older relays require a brief
+registration of an unused ID. Neither method opens a desktop or consumes a
+waiting host. Results expire after one minute. Press **F5** to refresh.
 
-- **Online** means the ID was registered at the time of the check. The host
-  may be busy. A latency shown for a relay measures the TCP connection to
+- **Ready** means a host is waiting. **Busy** means a viewer has taken the
+  slot. Older relays report **Online** for either state.
+  A latency shown for a relay measures the TCP connection to
   the server. Desktop authentication happens when you connect.
 - **Offline** means the ID was free. **Unverified** means the check was
   inconclusive. **Check relay key** indicates a key or authentication problem.
 - LAN, SSH and unsaved destinations get TCP checks only. Proxy or dynamic
   SSH configurations may remain unchecked. `jwm-remote pick --list` also
-  performs only TCP checks.
+  performs only TCP checks. Use `jwm-remote pick --list --check-status`
+  to request authenticated relay status from a terminal.
 
 ### Older X11 installations
 

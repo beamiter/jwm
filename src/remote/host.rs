@@ -37,6 +37,7 @@ use super::protocol::{
     MessageKind, PayloadBufferRetention, ProtocolError, SessionReader, SessionWriter,
     server_handshake,
 };
+use super::relay::ShareProgress;
 use super::source_session::{MAX_GRANTED_SOURCES, SourceId, SourceSession, SourceVersion};
 use super::source_wire::{
     SourceCatalog, SourceEntry, SourceRequest, encode_source_changed, encode_source_payload,
@@ -3162,6 +3163,24 @@ pub fn run_host_with_video_codecs(
     allow_h264: bool,
     allow_hevc444: bool,
 ) -> RemoteResult<()> {
+    run_host_with_progress(options, allow_h264, allow_hevc444, |_| {})
+}
+
+#[derive(Clone, Copy)]
+struct HostVideoPolicy {
+    allow_h264: bool,
+    allow_hevc444: bool,
+    hevc444_lossless: bool,
+}
+
+/// Report relay registration and the actual negotiated X11 desktop grant
+/// to a local status surface. The callback must not block the session.
+pub fn run_host_with_progress(
+    options: HostOptions,
+    allow_h264: bool,
+    allow_hevc444: bool,
+    progress: fn(ShareProgress),
+) -> RemoteResult<()> {
     let hevc444_lossless =
         parse_hevc444_lossless(std::env::var_os("JWM_REMOTE_HEVC444_LOSSLESS").as_deref())?;
     if hevc444_lossless {
@@ -3255,9 +3274,12 @@ pub fn run_host_with_video_codecs(
             &session_options,
             &session_shutdown,
             &window_capture,
-            allow_h264,
-            allow_hevc444,
-            hevc444_lossless,
+            HostVideoPolicy {
+                allow_h264,
+                allow_hevc444,
+                hevc444_lossless,
+            },
+            progress,
         )
     };
     if let Some(relay) = relay {
@@ -3265,7 +3287,7 @@ pub fn run_host_with_video_codecs(
         if !options.allow_input {
             eprintln!("jwm-remote: input control is disabled (view-only host)");
         }
-        return accept_relay_sessions(relay, &key, &shutdown, options.once, serve);
+        return accept_relay_sessions(relay, &key, &shutdown, options.once, progress, serve);
     }
     let listen = options.listen.tcp_address();
     let listener = bind_listener(listen).map_err(|error| listener_bind_error(listen, error))?;
@@ -3300,10 +3322,12 @@ fn accept_relay_sessions(
     key: &[u8],
     shutdown: &AtomicBool,
     once: bool,
+    progress: fn(ShareProgress),
     serve: impl Fn(AuthenticatedPeer) -> RemoteResult<()>,
 ) -> RemoteResult<()> {
     let active = Arc::new(AtomicU8::new(VIEWER_IDLE));
-    while let Some(stream) = relay.next_host_stream(shutdown)? {
+    while let Some(stream) = relay.next_host_stream(shutdown, progress)? {
+        progress(ShareProgress::Verifying);
         let peer = match authenticate_peer_with_timeout(
             stream,
             key,
@@ -3731,9 +3755,12 @@ fn serve_authenticated(
         options,
         shutdown,
         window_capture,
-        allow_h264,
-        allow_hevc444,
-        false,
+        HostVideoPolicy {
+            allow_h264,
+            allow_hevc444,
+            hevc444_lossless: false,
+        },
+        |_| {},
     )
 }
 
@@ -3742,10 +3769,14 @@ fn serve_authenticated_with_video_policy(
     options: &HostOptions,
     shutdown: &Arc<AtomicBool>,
     window_capture: &Mutex<Option<GrantedCapture>>,
-    allow_h264: bool,
-    allow_hevc444: bool,
-    hevc444_lossless: bool,
+    video: HostVideoPolicy,
+    progress: fn(ShareProgress),
 ) -> RemoteResult<()> {
+    let HostVideoPolicy {
+        allow_h264,
+        allow_hevc444,
+        hevc444_lossless,
+    } = video;
     let AuthenticatedPeer {
         accepted_at,
         correlation_id,
@@ -4280,6 +4311,10 @@ fn serve_authenticated_with_video_policy(
         )?;
         writer.write_message(MessageKind::SourceCatalog, &catalog.encode()?)?;
         writer.flush()?;
+        progress(ShareProgress::Connected {
+            pointer: pointer_enabled,
+            keyboard: keyboard_enabled,
+        });
         eprintln!(
             "jwm-remote: authenticated session started ({})",
             if negotiated_stream.wayland_control {

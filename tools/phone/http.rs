@@ -12,6 +12,8 @@ pub(super) struct Request {
     pub(super) bearer: Option<String>,
     // Last JPEG actually decoded by this phone. Zero requests a full image.
     pub(super) frame_id: Option<u32>,
+    pub(super) save_data: bool,
+    pub(super) check_layout: bool,
     pub(super) body: Vec<u8>,
     pub(super) keep_alive: bool,
 }
@@ -141,6 +143,16 @@ pub(super) fn read_request(stream: &mut impl BufRead, authority: &str) -> Result
         }
         _ => return Err(400),
     };
+    let save_data = match header("X-JWM-Data-Saver") {
+        None => false,
+        Some(b"1") if path == "/frame" => true,
+        _ => return Err(400),
+    };
+    let check_layout = match header("X-JWM-Layout") {
+        None => false,
+        Some(b"1") if matches!(path, "/frame" | "/input") => true,
+        _ => return Err(400),
+    };
     if length > MAX_BODY {
         return Err(413);
     }
@@ -154,6 +166,8 @@ pub(super) fn read_request(stream: &mut impl BufRead, authority: &str) -> Result
         path: path.into(),
         bearer,
         frame_id,
+        save_data,
+        check_layout,
         body,
         // HTTP/1.1 defaults to persistence. Honor close, including lists
         // containing it, and conservatively close on unknown extensions.
@@ -259,9 +273,33 @@ mod tests {
     }
 
     #[test]
+    fn data_saver_is_optional_and_only_meaningful_for_frames() {
+        let header = "X-JWM-Data-Saver: 1\r\n";
+        assert!(parse(&post("/frame", header, "")).unwrap().save_data);
+        assert!(!parse(&post("/frame", "", "")).unwrap().save_data);
+        assert_eq!(parse(&post("/disconnect", header, "")).err(), Some(400));
+        for invalid in ["", "0", "2", "true", "1, 1"] {
+            let header = format!("X-JWM-Data-Saver: {invalid}\r\n");
+            assert_eq!(parse(&post("/frame", &header, "")).err(), Some(400));
+        }
+    }
+
+    #[test]
+    fn a_phone_can_check_the_shared_layout_but_not_select_a_source() {
+        let header = "X-JWM-Layout: 1\r\n";
+        assert!(parse(&post("/frame", header, "")).unwrap().check_layout);
+        assert!(!parse(&post("/frame", "", "")).unwrap().check_layout);
+        assert_eq!(parse(&post("/disconnect", header, "")).err(), Some(400));
+        for invalid in ["", "0", "2", "HDMI-1", "1, 1"] {
+            let header = format!("X-JWM-Layout: {invalid}\r\n");
+            assert_eq!(parse(&post("/frame", &header, "")).err(), Some(400));
+        }
+    }
+
+    #[test]
     fn routes_are_exact_and_get_needs_no_origin() {
         let get = |path| parse(&format!("GET {path} HTTP/1.1\r\nhOsT: {AUTHORITY}\r\n\r\n"));
-        for path in ["/", "/phone.js", "/phone.css"] {
+        for path in ["/", "/connect", "/phone.js", "/phone.css"] {
             let request = get(path).unwrap();
             assert_eq!(request.method, "GET");
             assert_eq!(request.path, path);

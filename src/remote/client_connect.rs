@@ -35,7 +35,7 @@ pub(in crate::remote) fn connect_with_timeout(
 /// when its SocketAddr fast path fails. Pass the host separately so getaddrinfo
 /// can resolve an interface name. Numeric scopes and ordinary endpoints keep
 /// the same system resolution and connect-budget behavior.
-fn resolve_address(address: &str) -> io::Result<Vec<SocketAddr>> {
+pub(in crate::remote) fn resolve_address(address: &str) -> io::Result<Vec<SocketAddr>> {
     if let Some(bracketed) = address.strip_prefix('[')
         && let Some((host, port)) = bracketed.split_once("]:")
         && host.contains('%')

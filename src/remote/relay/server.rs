@@ -5,7 +5,8 @@
 use super::*;
 use crate::remote::host::{accept_error_is_transient, bind_listener};
 use crate::remote::protocol::relay_server_handshake;
-use signal_hook::consts::{SIGINT, SIGTERM};
+use nix::sys::eventfd::{EfdFlags, EventFd};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener};
@@ -17,6 +18,11 @@ mod phone;
 const MAX_HOSTS: usize = 32;
 const MAX_PENDING: usize = 16;
 const MAX_PENDING_PER_IP: usize = 4;
+// Keep the previous maximum of 64 simultaneous phone sockets, but reserve
+// space for every desktop host and a bounded set of new handshakes. A
+// paired desktop forwards both directions in its original host worker.
+const MAX_PHONE_SOCKETS: usize = 64;
+const MAX_WORKERS: usize = MAX_HOSTS + MAX_PHONE_SOCKETS + MAX_PENDING;
 
 // Each worker owns its socket. Weak references let the accept loop cancel
 // even a blocked handshake without keeping dead connections open.
@@ -27,7 +33,7 @@ struct Connection {
 }
 
 fn can_accept(workers: &[Weak<Connection>], origin: IpAddr) -> bool {
-    if workers.len() >= MAX_HOSTS * 2 {
+    if workers.len() >= MAX_WORKERS {
         return false;
     }
     let mut pending = 0;
@@ -41,9 +47,23 @@ fn can_accept(workers: &[Weak<Connection>], origin: IpAddr) -> bool {
     pending < MAX_PENDING && same_ip < MAX_PENDING_PER_IP
 }
 
-// Some(sender) receives exactly one viewer. None reserves the ID while
+// Some(waiter) receives exactly one viewer. None reserves the ID while
 // forwarding. Never hold the registry lock across socket I/O or a wait.
-type Rooms = Mutex<HashMap<String, Option<mpsc::SyncSender<Control>>>>;
+type Rooms = Mutex<HashMap<String, Option<Waiter>>>;
+
+struct Waiter {
+    viewer: mpsc::SyncSender<Control>,
+    ready: Arc<EventFd>,
+}
+
+impl Waiter {
+    fn pair(self, viewer: Control) -> RemoteResult<()> {
+        self.viewer.send(viewer).map_err(|_| "host disconnected")?;
+        // The channel is authoritative even if notification fails.
+        let _ = self.ready.write(1);
+        Ok(())
+    }
+}
 
 struct Registration<'a> {
     rooms: &'a Rooms,
@@ -57,7 +77,7 @@ impl Drop for Registration<'_> {
 }
 
 pub fn run_relay(listen: &str, key_file: &Path) -> RemoteResult<()> {
-    run(listen, key_file, &[])
+    run_relay_with_phones(listen, key_file, &[])
 }
 
 /// Also accept browser TLS on a dedicated port while the configured phone
@@ -77,35 +97,59 @@ pub fn run_relay_with_phones(
     key_file: &Path,
     routes: &[(SocketAddr, String)],
 ) -> RemoteResult<()> {
-    let ports = phone::ports(routes)?;
-    run(listen, key_file, &ports)
+    run_relay_configured(listen, key_file, routes, None)
 }
 
-fn run(listen: &str, key_file: &Path, phone: &[phone::Port]) -> RemoteResult<()> {
+/// Read the access key and validate all routes without opening any sockets.
+/// The actual listener address is also checked after binding on startup.
+pub fn check_relay_config(
+    listen: &str,
+    key_file: &Path,
+    fixed: &[(SocketAddr, String)],
+    path: Option<&Path>,
+) -> RemoteResult<usize> {
+    load_relay_key(key_file)?;
+    let addresses = crate::remote::client::resolve_address(listen)?;
+    if addresses.is_empty() {
+        return Err("relay --listen resolved to no addresses".into());
+    }
+    Ok(phone::Routes::new(addresses, fixed, path)?.len())
+}
+
+/// Fixed CLI routes are retained when the optional mappings file is reloaded.
+pub fn run_relay_configured(
+    listen: &str,
+    key_file: &Path,
+    fixed: &[(SocketAddr, String)],
+    path: Option<&Path>,
+) -> RemoteResult<()> {
     let key = load_relay_key(key_file)?;
     let listener = bind_listener(listen).map_err(|error| {
         io::Error::new(error.kind(), format!("cannot bind relay {listen}: {error}"))
     })?;
+    let phone = phone::Routes::new(Some(listener.local_addr()?), fixed, path)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(SIGINT, Arc::clone(&shutdown))?;
     signal_hook::flag::register(SIGTERM, Arc::clone(&shutdown))?;
+    signal_hook::flag::register(SIGHUP, Arc::clone(&phone.reload))?;
     eprintln!("jwm-remote: relay listening on {}", listener.local_addr()?);
-    if phone.is_empty() {
-        serve(listener, &key, &shutdown)
-    } else {
-        serve_with_phone(listener, &key, &shutdown, phone)
+    if phone.configured() {
+        eprintln!("jwm-remote: {} phone routes configured", phone.len());
     }
+    serve_with_phone(listener, &key, &shutdown, &phone)
 }
 
+#[cfg(test)]
 pub(super) fn serve(listener: TcpListener, key: &[u8], shutdown: &AtomicBool) -> RemoteResult<()> {
-    serve_with_phone(listener, key, shutdown, &[])
+    let phone = phone::Routes::new(None, &[], None)?;
+    serve_with_phone(listener, key, shutdown, &phone)
 }
 
 fn serve_with_phone(
     listener: TcpListener,
     key: &[u8],
     shutdown: &AtomicBool,
-    phone: &[phone::Port],
+    phone: &phone::Routes<'_>,
 ) -> RemoteResult<()> {
     listener.set_nonblocking(true)?;
     let rooms = Rooms::default();
@@ -115,6 +159,7 @@ fn serve_with_phone(
             if shutdown.load(Ordering::Acquire) {
                 break Ok(());
             }
+            phone.reload_if_requested();
             let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
             match poll(&mut fds, POLL_MS) {
                 Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
@@ -165,18 +210,17 @@ fn handle(
     key: &[u8],
     rooms: &Rooms,
     shutdown: &AtomicBool,
-    phone: &[phone::Port],
+    phone: &phone::Routes<'_>,
 ) -> RemoteResult<()> {
     let mut stream = connection.socket.try_clone()?;
     configure(&stream)?;
     let deadline = TcpStreamDeadline::arm(&stream, SETUP_TIMEOUT)?;
     let keys = relay_server_handshake(&mut stream, key)?;
     let mut peer = Control::new(stream, keys.into_server())?;
-    if !phone.is_empty() {
-        // A role byte, 16-byte session tag and 48-byte ID can reach the
-        // second padding bucket. Only the first message needs this bound.
-        peer.reader.set_max_payload_len(256);
-    }
+    // A role byte, 16-byte session tag and 48-byte ID can reach the second
+    // padding bucket. Even a desktop-only relay should answer such a request
+    // with OFFLINE instead of dropping the authenticated connection.
+    peer.reader.set_max_payload_len(256);
     let (kind, request) = peer.reader.read_message()?;
     peer.reader.set_max_payload_len(64);
     let Some((&role, body)) = request.split_first() else {
@@ -196,12 +240,26 @@ fn handle(
     }
     match role {
         HOST => host(peer, id, rooms, shutdown),
+        STATUS => {
+            // Snapshot one authenticated ID. Never reserve it, consume a
+            // waiting host or hold the lock while replying to a slow client.
+            let status = {
+                let rooms = rooms.lock().unwrap();
+                match rooms.get(id) {
+                    Some(Some(_)) => WAITING,
+                    Some(None) => BUSY,
+                    None if rooms.len() >= MAX_HOSTS => FULL,
+                    None => OFFLINE,
+                }
+            };
+            peer.send(MessageKind::HelloAck, status)
+        }
         VIEWER => {
             let waiting = rooms.lock().unwrap().get_mut(id).map(Option::take);
             match waiting {
                 None => peer.send(MessageKind::HelloAck, OFFLINE),
                 Some(None) => peer.send(MessageKind::HelloAck, BUSY),
-                Some(Some(sender)) => sender.send(peer).map_err(|_| "host disconnected".into()),
+                Some(Some(waiter)) => waiter.pair(peer),
             }
         }
         _ => Err(invalid_response().into()),
@@ -210,6 +268,9 @@ fn handle(
 
 fn host(mut host: Control, id: &str, rooms: &Rooms, shutdown: &AtomicBool) -> RemoteResult<()> {
     let (sender, receiver) = mpsc::sync_channel(1);
+    let ready = Arc::new(EventFd::from_flags(
+        EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK,
+    )?);
     let status = {
         let mut registry = rooms.lock().unwrap();
         if registry.contains_key(id) {
@@ -217,7 +278,11 @@ fn host(mut host: Control, id: &str, rooms: &Rooms, shutdown: &AtomicBool) -> Re
         } else if registry.len() >= MAX_HOSTS {
             FULL
         } else {
-            registry.insert(id.to_owned(), Some(sender));
+            let waiter = Waiter {
+                viewer: sender,
+                ready: Arc::clone(&ready),
+            };
+            registry.insert(id.to_owned(), Some(waiter));
             WAITING
         }
     };
@@ -231,20 +296,33 @@ fn host(mut host: Control, id: &str, rooms: &Rooms, shutdown: &AtomicBool) -> Re
         if shutdown.load(Ordering::Acquire) {
             return Ok(());
         }
-        match receiver.recv_timeout(Duration::from_millis(POLL_MS.into())) {
-            Ok(viewer) => break viewer,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        // Wake on either FIN or a viewer. Waiting just on the channel left
+        // a stopped desktop registered for up to a poll period, enough to
+        // reject an immediate restart with a narrower monitor grant.
+        let mut fds = [
+            PollFd::new(host.socket().as_fd(), PollFlags::POLLIN),
+            PollFd::new(ready.as_fd(), PollFlags::POLLIN),
+        ];
+        match poll(&mut fds, POLL_MS) {
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(error) => return Err(io::Error::from(error).into()),
+            Ok(_) => {}
         }
-        // Unsolicited bytes or FIN: vacate the slot even before the next ping.
-        if readable(host.socket(), 0)? {
+        // FIN or unsolicited host data takes priority over a viewer.
+        if fds[0].revents() != Some(PollFlags::empty()) {
             return Ok(());
+        }
+        match receiver.try_recv() {
+            Ok(viewer) => break viewer,
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            Err(mpsc::TryRecvError::Empty) => {}
         }
         if heartbeat.elapsed() >= KEEPALIVE {
             ping(&mut host)?;
             heartbeat = Instant::now();
         }
     };
+    drop(ready);
     // Finish both control streams before forwarding any desktop bytes.
     viewer.send(MessageKind::HelloAck, PAIRED)?;
     host.send(MessageKind::HelloAck, PAIRED)?;

@@ -8,12 +8,13 @@ use super::*;
 const MAX_SLOTS: usize = 8;
 type SessionId = [u8; 16];
 
-pub(super) struct Port {
-    id: String,
-    state: Mutex<State>,
-}
+mod routes;
+pub(super) use routes::Routes;
 
-struct State {
+#[derive(Clone)]
+struct Port {
+    id: String,
+    configured: SocketAddr,
     address: SocketAddr,
     active: Weak<Session>,
 }
@@ -24,22 +25,20 @@ struct Session {
 }
 
 impl Port {
-    pub(super) fn new(address: SocketAddr, id: &str) -> RemoteResult<Self> {
+    fn new(address: SocketAddr, id: &str) -> RemoteResult<Self> {
         if !valid_id(id) {
             return Err("invalid --phone-id, expected a relay routing ID".into());
         }
         Ok(Self {
             id: id.to_owned(),
-            state: Mutex::new(State {
-                address,
-                active: Weak::new(),
-            }),
+            configured: address,
+            address,
+            active: Weak::new(),
         })
     }
 
-    fn claim(&self, tag: SessionId) -> Result<Arc<Session>, &'static [u8]> {
-        let mut state = self.state.lock().unwrap();
-        if let Some(active) = state.active.upgrade() {
+    fn claim(&mut self, tag: SessionId) -> Result<Arc<Session>, &'static [u8]> {
+        if let Some(active) = self.active.upgrade() {
             if active.tag != tag {
                 return Err(DUPLICATE);
             }
@@ -53,27 +52,31 @@ impl Port {
 
         // The last slot closes the listener and discards any queued sockets.
         // Never deliver a previous session's queued browser to a new host.
-        let listener = TcpListener::bind(state.address).map_err(|_| BUSY)?;
+        let listener = TcpListener::bind(self.address).map_err(|_| BUSY)?;
         listener.set_nonblocking(true).map_err(|_| BUSY)?;
         // Retain the assigned port even across brief gaps when using :0.
-        state.address = listener.local_addr().map_err(|_| BUSY)?;
+        self.address = listener.local_addr().map_err(|_| BUSY)?;
         let session = Arc::new(Session { tag, listener });
-        state.active = Arc::downgrade(&session);
+        self.active = Arc::downgrade(&session);
         Ok(session)
     }
 }
 
-pub(super) fn ports(routes: &[(SocketAddr, String)]) -> RemoteResult<Vec<Port>> {
+fn overlaps(left: SocketAddr, right: SocketAddr) -> bool {
+    left.port() != 0
+        && left.port() == right.port()
+        && (left.ip().to_canonical() == right.ip().to_canonical()
+            || left.ip().to_canonical().is_unspecified()
+            || right.ip().to_canonical().is_unspecified())
+}
+
+fn ports(routes: &[(SocketAddr, String)]) -> RemoteResult<Vec<Port>> {
     let mut ports = Vec::new();
     for (index, (address, id)) in routes.iter().enumerate() {
-        if routes[..index].iter().any(|(other, name)| {
-            name == id
-                || (address.port() != 0
-                    && address.port() == other.port()
-                    && (address.ip() == other.ip()
-                        || address.ip().is_unspecified()
-                        || other.ip().is_unspecified()))
-        }) {
+        if routes[..index]
+            .iter()
+            .any(|(other, name)| name == id || overlaps(*address, *other))
+        {
             return Err(
                 "each --phone-id needs a unique ID and a dedicated --phone-listen address".into(),
             );
@@ -84,7 +87,7 @@ pub(super) fn ports(routes: &[(SocketAddr, String)]) -> RemoteResult<Vec<Port>> 
 }
 
 pub(super) fn register(
-    ports: &[Port],
+    routes: &Routes<'_>,
     mut host: Control,
     body: &[u8],
     shutdown: &AtomicBool,
@@ -96,10 +99,7 @@ pub(super) fn register(
     if !valid_id(id) {
         return Err(invalid_response().into());
     }
-    let Some(port) = ports.iter().find(|p| p.id == id) else {
-        return host.send(MessageKind::HelloAck, OFFLINE);
-    };
-    let session = match port.claim(*tag) {
+    let session = match routes.claim(id, *tag) {
         Ok(slot) => slot,
         Err(status) => return host.send(MessageKind::HelloAck, status),
     };
@@ -163,7 +163,7 @@ mod tests {
     fn only_one_session_can_hold_the_bounded_port_and_reuse_cannot_inherit_a_queue() {
         let listen = "127.0.0.1:0".parse().unwrap();
         assert!(Port::new(listen, "bad:id").is_err());
-        let port = Port::new(listen, "mobile").unwrap();
+        let mut port = Port::new(listen, "mobile").unwrap();
         let mut slots: Vec<_> = (0..MAX_SLOTS)
             .map(|_| port.claim([1; 16]).unwrap())
             .collect();
@@ -206,21 +206,99 @@ mod tests {
     }
 
     #[test]
+    fn full_phone_pool_keeps_desktop_and_status_capacity() {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let fixed: Vec<_> = (0..=MAX_PHONE_SOCKETS / MAX_SLOTS)
+            .map(|n| (listen, format!("phone-{n}")))
+            .collect();
+        let routes = Routes::new(None, &fixed, None).unwrap();
+        let listener = TcpListener::bind(listen).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| serve_with_phone(listener, &KEY, &shutdown, &routes).unwrap());
+            let _stop = Stop(&shutdown);
+            let mut pending = Vec::new();
+            for n in 0..MAX_PHONE_SOCKETS {
+                let mut slot = hello(addr, PHONE, [1; 16], &fixed[n / MAX_SLOTS].1);
+                let (kind, response) = slot.reader.read_message().unwrap();
+                assert_eq!(kind, MessageKind::HelloAck);
+                assert!(response.starts_with(WAITING));
+                pending.push(slot);
+            }
+            let extra = &fixed.last().unwrap().1;
+            hello(addr, PHONE, [1; 16], extra)
+                .expect_status(FULL)
+                .unwrap();
+            let mut host = hello(addr, HOST, [0; 16], "office");
+            host.expect_status(WAITING).unwrap();
+            hello(addr, STATUS, [0; 16], "office")
+                .expect_status(WAITING)
+                .unwrap();
+            let mut viewer = hello(addr, VIEWER, [0; 16], "office");
+            viewer.expect_status(PAIRED).unwrap();
+            host.expect_status(PAIRED).unwrap();
+            hello(addr, STATUS, [0; 16], "office")
+                .expect_status(BUSY)
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn https_check_uses_only_the_configured_phone_port_and_releases_it() {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let fixed = [(listen, "phone".into())];
+        let routes = Routes::new(None, &fixed, None).unwrap();
+        let listener = TcpListener::bind(listen).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = AtomicBool::new(false);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "{}", crate::remote::key::printable_key(&KEY)).unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| serve_with_phone(listener, &KEY, &shutdown, &routes).unwrap());
+            let _stop = Stop(&shutdown);
+            let connect =
+                |id| PhoneRelay::connect(format!("{id}@{addr}").parse().unwrap(), file.path());
+            assert!(connect("missing").is_err());
+            let probe = connect("phone").unwrap();
+            let public = probe.port();
+            assert_ne!(public, 0);
+            assert!(connect("phone").is_err());
+            hello(addr, STATUS, [0; 16], "phone")
+                .expect_status(OFFLINE)
+                .unwrap();
+            probe.check_https("127.0.0.1", &shutdown).unwrap();
+            let until = Instant::now() + Duration::from_secs(3);
+            while routes.is_active("phone") {
+                assert!(Instant::now() < until, "probe left its listener open");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let next = connect("phone").unwrap();
+            assert_eq!(next.port(), public);
+            assert!(
+                next.check_https("127.0.0.1", &AtomicBool::new(true))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cancelled")
+            );
+        });
+    }
+
+    #[test]
     fn dedicated_phone_route_cannot_be_joined_by_a_desktop_or_another_host() {
         let id = "f".repeat(48);
-        let port = Port::new("127.0.0.1:0".parse().unwrap(), &id).unwrap();
+        let fixed = [("127.0.0.1:0".parse().unwrap(), id.clone())];
+        let routes = Routes::new(None, &fixed, None).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let shutdown = AtomicBool::new(false);
         thread::scope(|scope| {
-            scope.spawn(|| {
-                serve_with_phone(listener, &KEY, &shutdown, std::slice::from_ref(&port)).unwrap()
-            });
+            scope.spawn(|| serve_with_phone(listener, &KEY, &shutdown, &routes).unwrap());
             let _stop = Stop(&shutdown);
             hello(addr, PHONE, [1; 16], "other")
                 .expect_status(OFFLINE)
                 .unwrap();
-            assert!(port.state.lock().unwrap().active.upgrade().is_none());
+            assert!(!routes.is_active(&id));
             let mut host = hello(addr, PHONE, [1; 16], &id);
             let (kind, response) = host.reader.read_message().unwrap();
             assert_eq!(kind, MessageKind::HelloAck);

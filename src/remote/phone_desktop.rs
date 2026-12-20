@@ -7,14 +7,15 @@ use super::RemoteResult;
 use super::frame::BoundedPayloadWriter;
 use super::protocol::MAX_PAYLOAD_LEN;
 use super::x11_capture::{
-    CaptureArea, CaptureImageRecycler, CaptureOutcome, CaptureRegion, CaptureSource, CapturedFrame,
-    ScalingPolicy, X11Capture, open_display, resolve_capture_area,
+    ActiveMonitor, CaptureArea, CaptureImageRecycler, CaptureOutcome, CaptureRegion, CaptureSource,
+    CapturedFrame, ScalingPolicy, X11Capture, clip_region_to_root, open_display,
+    resolve_capture_area,
 };
 use super::x11_input::{InputArea, InputEvent, InputInjector};
 use image::codecs::jpeg::JpegEncoder;
 use serde::Deserialize;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask, Window};
+use x11rb::protocol::xproto::{ConnectionExt as _, GetKeyboardMappingReply, KeyButMask, Window};
 use x11rb::rust_connection::RustConnection;
 use xkbcommon::xkb::keysyms;
 
@@ -22,7 +23,51 @@ const MAX_WIDTH: u16 = 1280;
 const MAX_HEIGHT: u16 = 960;
 const MAX_BASELINE_BYTES: usize = MAX_WIDTH as usize * MAX_HEIGHT as usize * 3;
 
-/// A single gesture or keystroke. Only a drag can span requests.
+/// Optional local crops of a whole-desktop JPEG. This is output only.
+/// The browser can never select an X11 source or replace the input area.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PhoneLayout {
+    schema_version: u8,
+    width: u16,
+    height: u16,
+    monitors: Vec<ActiveMonitor>,
+}
+
+impl PhoneLayout {
+    fn new(width: u16, height: u16, mut monitors: Vec<ActiveMonitor>) -> Option<Self> {
+        if width < 2 || height < 2 || !(2..=16).contains(&monitors.len()) {
+            return None;
+        }
+        monitors.retain_mut(|monitor| {
+            let region = CaptureRegion {
+                x: monitor.origin.0,
+                y: monitor.origin.1,
+                width: monitor.size.0,
+                height: monitor.size.1,
+            };
+            let Some(rect) = clip_region_to_root(region, width, height) else {
+                return false;
+            };
+            monitor.origin = (rect.x, rect.y);
+            monitor.size = (rect.width, rect.height);
+            rect.width > 1 && rect.height > 1
+        });
+        // Stable labels and indices even if RandR enumerates outputs in a
+        // different order. Mirrored outputs offer only one distinct crop.
+        monitors.sort_by(|a, b| {
+            (a.origin, a.size, !a.primary, &a.name).cmp(&(b.origin, b.size, !b.primary, &b.name))
+        });
+        monitors.dedup_by_key(|m| (m.origin, m.size));
+        (monitors.len() > 1).then_some(Self {
+            schema_version: 1,
+            width,
+            height,
+            monitors,
+        })
+    }
+}
+
+/// A single gesture, keystroke or short run of text. Only a drag can span requests.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum PhoneInput {
@@ -33,6 +78,7 @@ pub enum PhoneInput {
     Up { x: f64, y: f64 },
     Scroll { x: f64, y: f64, dy: i8 },
     Key { key: String },
+    Text { text: String },
     Release {},
 }
 
@@ -43,6 +89,7 @@ pub struct PhoneDesktop {
     control: Option<Control>,
     source: Option<(u16, u16)>,
     previous: Option<CapturedFrame>,
+    compact: bool,
 }
 
 struct Control {
@@ -84,15 +131,43 @@ impl PhoneDesktop {
             control,
             source: None,
             previous: None,
+            compact: false,
         })
+    }
+
+    /// Omit the selector on scoped shares, single screens and X servers
+    /// without usable RandR monitor metadata.
+    pub fn layout(&self) -> Option<PhoneLayout> {
+        let (width, height, monitors) = self.capture.monitor_layout().ok()?;
+        PhoneLayout::new(width, height, monitors)
     }
 
     /// Return a standalone JPEG, or no body when the previous image is
     /// still current. End the session on a capture error.
     pub fn frame(&mut self) -> RemoteResult<Option<Vec<u8>>> {
-        let CaptureOutcome::Frame(frame) = self.capture.frame()? else {
-            return Ok(None);
+        self.frame_with_data_saver(false)
+    }
+
+    /// Compress subsequent changes more aggressively on a metered connection.
+    /// Keep the image dimensions and pointer mapping identical in both modes.
+    pub fn frame_with_data_saver(&mut self, save_data: bool) -> RemoteResult<Option<Vec<u8>>> {
+        let frame = match self.capture.frame()? {
+            CaptureOutcome::Frame(frame) => Some(frame),
+            CaptureOutcome::NoChange => None,
+            CaptureOutcome::RetainedProofBlocked => return Ok(None),
         };
+        let restore = self.compact && !save_data;
+        // Enabling the saver never resends an unchanged image. Leaving it
+        // should restore text sharpness even if the desktop stays still.
+        if restore
+            && frame.is_none()
+            && let Some(previous) = &self.previous
+        {
+            let jpeg = encode_jpeg(&previous.image, false)?;
+            self.compact = false;
+            return Ok(Some(jpeg));
+        }
+        let Some(frame) = frame else { return Ok(None) };
         let size = (frame.source_width, frame.source_height);
         // The phone sends normalized points without a source epoch. Never
         // reinterpret in-flight gestures on a replacement desktop geometry.
@@ -100,7 +175,14 @@ impl PhoneDesktop {
             self.release()?;
             return Err("desktop size changed, restart phone sharing".into());
         }
-        let jpeg = encode_changed_frame(&mut self.previous, frame, &self.capture.image_recycler())?;
+        let recycler = self.capture.image_recycler();
+        if restore && let Some(old) = self.previous.take() {
+            recycler.recycle_image(old.image);
+        }
+        let jpeg = encode_changed_frame(&mut self.previous, frame, &recycler, save_data)?;
+        if jpeg.is_some() {
+            self.compact = save_data;
+        }
         self.source = Some(size);
         Ok(jpeg)
     }
@@ -133,6 +215,17 @@ impl PhoneDesktop {
     }
 }
 
+fn encode_jpeg(image: &image::RgbImage, save_data: bool) -> RemoteResult<Vec<u8>> {
+    let mut jpeg = Vec::new();
+    let quality = if save_data { 48 } else { 75 };
+    JpegEncoder::new_with_quality(
+        BoundedPayloadWriter::new(&mut jpeg, MAX_PAYLOAD_LEN),
+        quality,
+    )
+    .encode_image(image)?;
+    Ok(jpeg)
+}
+
 // A forced XDamage refresh or a display without damage tracking can yield
 // the same pixels again. Compare the final, cursor-composited RGB image
 // before JPEG compression. The session still handles delivery and retries.
@@ -140,6 +233,7 @@ fn encode_changed_frame(
     previous: &mut Option<CapturedFrame>,
     frame: CapturedFrame,
     recycler: &CaptureImageRecycler,
+    save_data: bool,
 ) -> RemoteResult<Option<Vec<u8>>> {
     if previous
         .as_ref()
@@ -148,9 +242,7 @@ fn encode_changed_frame(
         recycler.recycle_image(frame.image);
         return Ok(None);
     }
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(BoundedPayloadWriter::new(&mut jpeg, MAX_PAYLOAD_LEN), 75)
-        .encode_image(&frame.image)?;
+    let jpeg = encode_jpeg(&frame.image, save_data)?;
     // Move the new baseline into place, returning the previous allocation
     // to capture. A scaled image may still own a full-size staging buffer.
     // In that case forget the old baseline too, so A → B → A sends both changes.
@@ -170,6 +262,13 @@ impl Control {
         self.injector.take_keymap_change()?;
         let events = match input {
             PhoneInput::Key { key } => self.keystroke(&key)?,
+            PhoneInput::Text { text } => {
+                let (min, map) = self.keyboard_mapping()?;
+                let events = text_events(&text, min, map.keysyms_per_keycode, &map.keysyms)
+                    .ok_or("unsupported phone text")?;
+                self.check_modifiers()?;
+                events
+            }
             other => pointer_events(other, size)?,
         };
         // Recheck immediately before XTEST, even when no frame is due. A
@@ -195,38 +294,62 @@ impl Control {
         Ok(())
     }
 
+    fn keyboard_mapping(&self) -> RemoteResult<(u8, GetKeyboardMappingReply)> {
+        let setup = self.metadata.setup();
+        let min = setup.min_keycode;
+        let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
+        Ok((
+            min,
+            self.metadata.get_keyboard_mapping(min, count)?.reply()?,
+        ))
+    }
+
+    // Never combine a text run or shortcut with a chord held at the desktop.
+    fn check_modifiers(&self) -> RemoteResult<()> {
+        let held = self.metadata.query_pointer(self.root)?.reply()?.mask;
+        if held.intersects(
+            KeyButMask::SHIFT
+                | KeyButMask::CONTROL
+                | KeyButMask::MOD1
+                | KeyButMask::MOD3
+                | KeyButMask::MOD4
+                | KeyButMask::MOD5,
+        ) {
+            return Err("host keyboard modifiers are active".into());
+        }
+        Ok(())
+    }
+
     fn keystroke(&self, key: &str) -> RemoteResult<Vec<InputEvent>> {
         let shortcut = control_shortcut(key);
         let sym = shortcut
             .or_else(|| keysym(key))
             .ok_or("unsupported phone key")?;
-        let setup = self.metadata.setup();
-        let min = setup.min_keycode;
-        let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
-        let mapping = self.metadata.get_keyboard_mapping(min, count)?.reply()?;
+        let (min, mapping) = self.keyboard_mapping()?;
         let width = mapping.keysyms_per_keycode;
         let symbols = &mapping.keysyms;
         let events = if shortcut.is_some() {
-            // Do not combine a shortcut with an existing local chord or
-            // release Control while the desktop user is holding it.
             let modifiers = self.metadata.get_modifier_mapping()?.reply()?;
-            let held = self.metadata.query_pointer(self.root)?.reply()?.mask;
-            if held.intersects(
-                KeyButMask::SHIFT
-                    | KeyButMask::CONTROL
-                    | KeyButMask::MOD1
-                    | KeyButMask::MOD3
-                    | KeyButMask::MOD4
-                    | KeyButMask::MOD5,
-            ) {
-                return Err("host keyboard modifiers are active".into());
-            }
+            self.check_modifiers()?;
             control_events(sym, min, width, symbols, &modifiers.keycodes)
         } else {
             key_events(sym, min, width, symbols)
         };
         events.ok_or_else(|| "key unavailable in the host keyboard map".into())
     }
+}
+
+// Resolve the complete run against one map before sending any events. Each
+// character needs at most four events, including a balanced Shift chord.
+fn text_events(text: &str, min: u8, width: u8, symbols: &[u32]) -> Option<Vec<InputEvent>> {
+    if !(1..=32).contains(&text.len()) || !text.bytes().all(|c| matches!(c, b' '..=b'~')) {
+        return None;
+    }
+    let mut events = Vec::with_capacity(text.len() * 4);
+    for byte in text.bytes() {
+        events.extend(key_events(u32::from(byte), min, width, symbols)?);
+    }
+    Some(events)
 }
 
 fn pixel(value: f64, extent: u16) -> RemoteResult<u16> {
@@ -388,12 +511,48 @@ mod tests {
     }
 
     #[test]
+    fn phone_layout_clips_monitors_to_the_root_and_skips_mirrors() {
+        let monitor = |name: &str, x, y| ActiveMonitor {
+            name: name.into(),
+            origin: (x, y),
+            size: (100, 100),
+            primary: name == "left",
+        };
+        let left = monitor("left", -20, -10);
+        let mut monitors = vec![monitor("clone", -20, -10), left, monitor("outside", 200, 0)];
+        assert!(PhoneLayout::new(160, 100, monitors.clone()).is_none());
+        monitors.push(monitor("right", 80, 10));
+        let layout = PhoneLayout::new(160, 100, monitors).unwrap();
+        assert_eq!(layout.schema_version, 1);
+        assert_eq!(layout.monitors.len(), 2);
+        let left = &layout.monitors[0];
+        assert_eq!(left.name, "left");
+        assert_eq!((left.origin, left.size), ((0, 0), (80, 90)));
+        let right = &layout.monitors[1];
+        assert_eq!((right.origin, right.size), ((80, 10), (80, 90)));
+    }
+
+    #[test]
+    fn data_saver_reduces_jpeg_size_without_changing_coordinates() {
+        let desktop = image::RgbImage::from_fn(320, 180, |x, y| {
+            image::Rgb([(x * y) as u8, (x ^ y) as u8, (x * 29 + y * 31) as u8])
+        });
+        let normal = encode_jpeg(&desktop, false).unwrap();
+        let compact = encode_jpeg(&desktop, true).unwrap();
+        assert!(compact.len() * 5 < normal.len() * 4);
+        for jpeg in [normal, compact] {
+            let decoded = image::load_from_memory(&jpeg).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), desktop.dimensions());
+        }
+    }
+
+    #[test]
     fn static_phone_readbacks_reuse_both_allocations_and_skip_jpeg() {
         let mut previous = None;
         let mut recycler = CaptureImageRecycler::default();
         let image = image::RgbImage::new(32, 16);
         let baseline = image.as_raw().as_ptr();
-        let jpeg = encode_changed_frame(&mut previous, captured(image), &recycler)
+        let jpeg = encode_changed_frame(&mut previous, captured(image), &recycler, false)
             .unwrap()
             .unwrap();
         assert!(jpeg.starts_with(&[0xff, 0xd8]));
@@ -403,7 +562,7 @@ mod tests {
         for _ in 0..100 {
             let frame = captured(image::RgbImage::from_raw(32, 16, next).unwrap());
             assert!(
-                encode_changed_frame(&mut previous, frame, &recycler)
+                encode_changed_frame(&mut previous, frame, &recycler, true)
                     .unwrap()
                     .is_none()
             );
@@ -414,7 +573,7 @@ mod tests {
         *next.last_mut().unwrap() = 255;
         let frame = captured(image::RgbImage::from_raw(32, 16, next).unwrap());
         assert!(
-            encode_changed_frame(&mut previous, frame, &recycler)
+            encode_changed_frame(&mut previous, frame, &recycler, false)
                 .unwrap()
                 .is_some()
         );
@@ -428,7 +587,7 @@ mod tests {
         let mut previous = None;
         let recycler = CaptureImageRecycler::default();
         let mut encoded = |frame| {
-            encode_changed_frame(&mut previous, frame, &recycler)
+            encode_changed_frame(&mut previous, frame, &recycler, false)
                 .unwrap()
                 .is_some()
         };
@@ -450,7 +609,8 @@ mod tests {
             encode_changed_frame(
                 &mut previous,
                 resized(image::RgbImage::new(4, 8)),
-                &recycler
+                &recycler,
+                false,
             )
             .unwrap()
             .is_some()
@@ -620,6 +780,18 @@ mod tests {
         }
         assert!(control_events(KEY_A, 24, 2, &map, &mods).is_none());
         assert!(control_events(KEY_a, 24, 0, &map, &mods).is_none());
+    }
+
+    #[test]
+    fn text_is_bounded_and_fully_mapped_before_injection() {
+        use keysyms::{KEY_A, KEY_Shift_L, KEY_a, KEY_space};
+        let symbols = [KEY_a, KEY_A, KEY_Shift_L, 0, KEY_space, 0];
+        let text = |s: &str| text_events(s, 8, 2, &symbols);
+        assert_eq!(text("a A").unwrap().len(), 8);
+        assert_eq!(text(&"A".repeat(32)).unwrap().len(), 128);
+        for invalid in ["", "aa\r", "a\t", "a\n", "a中", "a!", &"a".repeat(33)] {
+            assert!(text(invalid).is_none());
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
-//! The phone session owns this non-modal surface. Never put the invitation
+//! Foreground sharing owns this non-modal surface. Never put the invitation
 //! in a window property or pass it through a command line or a file.
 use super::*;
 use jwm::backend::compositor_font::render_ui_text_to_rgba;
+use jwm::remote::relay::ShareProgress;
 use qrcode::{Color, QrCode};
 use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConfigureWindowAux};
 
@@ -12,6 +13,7 @@ pub struct PhoneWindow {
     network: &'static str,
     machine: Option<String>,
     permission: &'static str,
+    desktop: Option<ShareProgress>,
     pressed: bool,
     last: Option<(u64, u8)>,
 }
@@ -216,9 +218,9 @@ impl Invitation {
         } else {
             let address_y = if url.text.lines().count() <= 2 {
                 let instruction = if self.remember {
-                    "Scan once to remember this phone"
+                    "Scan with your phone camera"
                 } else if self.qr.is_some() {
-                    "Scan or open this address"
+                    "Scan with your camera or visit"
                 } else {
                     "Open on this computer only"
                 };
@@ -291,9 +293,60 @@ impl PhoneWindow {
                 "LAN"
             },
             permission: if allow_input { "Control" } else { "View only" },
+            desktop: None,
             pressed: false,
             last: None,
         })
+    }
+
+    /// Reuse the same non-modal stop control for a foreground desktop host.
+    /// Do not take focus, even briefly, while waiting for the viewer.
+    pub fn desktop(id: &str, allow_input: bool) -> RemoteResult<Self> {
+        let dialog = Dialog::new("Desktop sharing", Mode::Phone)?;
+        let previous_focus = dialog.conn.get_input_focus()?.reply()?.focus;
+        let mut window = Self {
+            dialog,
+            invitation: None,
+            previous_focus,
+            machine: Some(id.to_owned()),
+            network: "Relay",
+            permission: if allow_input { "Control" } else { "View only" },
+            desktop: Some(ShareProgress::Connecting),
+            pressed: false,
+            last: None,
+        };
+        window.connected()?;
+        Ok(window)
+    }
+
+    fn desktop_labels(&self, phase: ShareProgress) -> (&'static str, &'static str) {
+        match phase {
+            ShareProgress::Connecting => ("Connecting…", self.permission),
+            ShareProgress::Reconnecting => ("Reconnecting…", self.permission),
+            ShareProgress::Waiting => ("Waiting for viewer", self.permission),
+            ShareProgress::Verifying => ("Verifying viewer…", self.permission),
+            ShareProgress::Connected { pointer, keyboard } => (
+                "Viewer connected",
+                match (pointer, keyboard) {
+                    (true, true) => "Control",
+                    (true, false) => "Pointer only",
+                    (false, true) => "Keyboard only",
+                    (false, false) => "View only",
+                },
+            ),
+        }
+    }
+
+    pub fn update_desktop(&mut self, phase: ShareProgress) -> RemoteResult<()> {
+        if self.desktop == Some(phase) {
+            return Ok(());
+        }
+        let (label, permission) = self.desktop_labels(phase);
+        let title = format!("Desktop sharing - {label} - {permission}");
+        set_window_title(&self.dialog.conn, self.dialog.window, &title)?;
+        self.desktop = Some(phase);
+        self.last = None;
+        Ok(())
     }
 
     // Erase the invitation before any capture can be requested. Keep only a
@@ -426,10 +479,10 @@ impl PhoneWindow {
             let unit = if attempts == 1 { "attempt" } else { "attempts" };
             let mut status = format!("{}:{:02} left · {attempts} {unit}", time / 60, time % 60);
             if !compact {
-                status.push_str(if invitation.remember {
-                    "   ·   Keep QR private"
-                } else {
-                    "   ·   Esc to stop"
+                status.push_str(match (invitation.remember, w) {
+                    (true, 720..) => "   ·   Keep QR private · Bookmark after pairing",
+                    (true, _) => "   ·   Keep QR private",
+                    (false, _) => "   ·   Esc to stop",
                 });
                 canvas.rect(
                     pad,
@@ -448,8 +501,22 @@ impl PhoneWindow {
                 w - pad - 145,
             );
         } else {
-            let (title, status) = if time == 0 {
-                ("Waiting for phone", mode)
+            let (title, status) = if let Some(phase) = self.desktop {
+                let (title, permission) = self.desktop_labels(phase);
+                (
+                    title,
+                    format!(
+                        "{} · {}",
+                        permission,
+                        self.machine.as_deref().unwrap_or_default()
+                    ),
+                )
+            } else if time == 0 {
+                let status = match self.machine.as_deref() {
+                    Some(name) => format!("{} · {name}", self.permission),
+                    None => mode,
+                };
+                ("Waiting for phone", status)
             } else if w < 360 {
                 (
                     "Phone connected",

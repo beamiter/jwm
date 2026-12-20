@@ -2,7 +2,7 @@
 //! browser. Only the local user chooses the display and input permissions.
 mod device;
 mod http;
-mod lock;
+pub(crate) mod lock;
 mod session;
 mod setup;
 mod transport;
@@ -10,6 +10,7 @@ mod transport;
 use super::{RelayArgs, picker_ui::PhoneWindow};
 use clap::Args;
 use jwm::remote::relay::{Endpoint, PhoneRelay};
+use jwm::remote::relay_setup::{current_remote_dir, relay_key_path};
 use jwm::remote::{RemoteResult, phone_desktop::PhoneDesktop};
 use nix::net::if_::InterfaceFlags;
 use qrcode::{QrCode, render::unicode::Dense1x2};
@@ -111,7 +112,7 @@ fn lan_addresses() -> RemoteResult<Vec<Ipv4Addr>> {
 
 // Use a canonical browser host for certificate generation, QR and same-origin
 // validation. Never interpolate arbitrary routing strings into the HTTPS URL.
-fn public_host(value: &str) -> Result<String, String> {
+pub(crate) fn public_host(value: &str) -> Result<String, String> {
     if let Ok(ip) = value.parse::<Ipv4Addr>()
         && !ip.is_unspecified()
         && !ip.is_multicast()
@@ -212,6 +213,10 @@ fn server_config(
 }
 
 pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
+    run_share(args, false)
+}
+
+fn run_share(args: PhoneArgs, resume: bool) -> RemoteResult<()> {
     if args.forget {
         let Endpoint::Relay { target, .. } = args.relay.endpoint(None)? else {
             return Err("select a phone relay to forget".into());
@@ -253,14 +258,21 @@ pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
         let relay = PhoneRelay::connect(target.clone(), &key_file)?;
         let authority = authority(&host, relay.port());
         if let Some(dir) = dir {
-            device = Some(device::Device::load(
+            let mut paired = device::Device::load(
                 &dir,
                 &target,
                 &authority,
                 &fingerprint,
                 args.monitor.clone(),
                 args.allow_input,
-            )?);
+            )?;
+            if resume && !paired.trusted() {
+                return Err("The saved pairing or relay address changed. Select Internet relay to scan a new QR.".into());
+            }
+            if args.cert.is_none() && key_file == relay_key_path(&current_remote_dir()?) {
+                paired.remember_route(&target, &host, relay.port());
+            }
+            device = Some(paired);
         }
         (
             Incoming::Relay(Box::new(relay)),

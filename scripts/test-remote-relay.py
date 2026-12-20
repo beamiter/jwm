@@ -8,6 +8,8 @@ import re
 import runpy
 import secrets
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -219,6 +221,47 @@ def check_existing_relay(binary, source, display, route, start, command, log, re
         require(host.wait(timeout=5) == 0, 'waiting host did not shut down cleanly')
 
 
+def check_phone_reload(binary, mappings, key, server, relay, command, log):
+    """Keep the live desktop pair on Desk while configuring its phone port."""
+    opts = ('--listen', server, '--relay-key-file', key, '--phone-routes-file', mappings)
+    test = ('doctor', '--phone', '--relay', f'Desk@{server}', '--relay-key-file', key)
+
+    def reload(expected):
+        before = len(log('relay'))
+        relay.send_signal(signal.SIGHUP)
+        wait_for(expected, lambda: expected in log('relay')[before:], relay)
+
+    def probe(expected=None):
+        reply = command(binary, *test, check=False)
+        require('PIN:' not in reply.stderr and 'qr=' not in reply.stderr, 'doctor offered pairing')
+        if expected is not None:
+            require(reply.returncode == 1 and expected in reply.stderr, reply.stderr)
+        else:
+            require(reply.returncode == 0 and 'TLS 1.3' in reply.stdout and
+                    f'127.0.0.1:{port}' in reply.stdout, reply.stderr or reply.stdout)
+
+    probe('--phone-id')
+    with socket.socket() as held:
+        held.bind(('127.0.0.1', 0))
+        held.listen()
+        port = held.getsockname()[1]
+        mappings.write_text(f'[phones]\nDesk = "127.0.0.1:{port}"\n')
+        # A dry run must not contend with the service or open a public port.
+        check = command(binary, 'relay', *opts, '--check-config')
+        require('No ports opened' in check.stdout, check.stdout)
+        reload('reloaded 1 phone route')
+        probe('cannot bind')
+    probe()
+    mappings.write_text('[phones]\nDesk = "127.0.0.1:0"\n')
+    check = command(binary, 'relay', *opts, '--check-config', check=False)
+    require(check.returncode == 1 and 'nonzero' in check.stderr, check.stderr)
+    reload('previous routes kept')
+    probe()
+    mappings.write_text('[phones]\n')
+    reload('reloaded 0 phone routes')
+    probe('--phone-id')
+
+
 def run(binary, directory, *, nat=False, external_relay=None, relay_key_file=None, require_public=False):
     env = {k: v for k, v in os.environ.items()
            if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'WAYLAND_SOCKET')
@@ -266,7 +309,10 @@ def run(binary, directory, *, nat=False, external_relay=None, relay_key_file=Non
         relay_key, wrong = directory / 'relay.key', directory / 'wrong.key'
         for key in (relay_key, wrong):
             command(binary, 'keygen', '--output', key)
-        relay = start('relay', 'relay', '--listen', f'{address}:0', '--relay-key-file', relay_key)
+        mappings = directory / 'phones.toml'
+        mappings.write_text('[phones]\n')
+        relay = start('relay', 'relay', '--listen', f'{address}:0', '--relay-key-file', relay_key,
+                      '--phone-routes-file', mappings)
         server = wait_for('relay listener', lambda: re.search(r'relay listening on (\S+)', log('relay')), relay)[1]
         target = f'Desk@{server}'
 
@@ -313,6 +359,15 @@ def run(binary, directory, *, nat=False, external_relay=None, relay_key_file=Non
 
         viewer = control_viewer('viewer', host)
         wait_for('remote pointer movement', moved, host, relay, viewer)
+        if not nat:
+            check_phone_reload(binary, mappings, relay_key, server, relay, command, log)
+            # A fresh input event after the reloads must reach the original desktop.
+            command('xdotool', 'mousemove', '10', '10', display=source)
+            window, = command('xdotool', 'search', '--onlyvisible', '--name', 'JWM Remote',
+                              display=display).stdout.split()
+            command('xdotool', 'mousemove', '--window', window, '140', '120',
+                    'mousemove', '--window', window, '100', '100', display=display)
+            wait_for('input after phone reload', moved, host, relay, viewer)
         viewer.stdin.write(b'{"command":"disconnect","request":1}\n')
         viewer.stdin.flush()
         require(viewer.wait(timeout=10) == 0 and host.wait(timeout=10) == 0,

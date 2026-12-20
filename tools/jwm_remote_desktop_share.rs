@@ -1,0 +1,270 @@
+//! Explicit X11 sharing after enrollment. A one-session host belongs to the
+//! stop strip. Only a separate, confirmed choice can install a user service.
+use super::*;
+use crate::child::Foreground;
+use crate::phone::lock::LockGuard;
+use jwm::remote::x11_capture::{CaptureArea, active_monitors};
+use std::process::Stdio;
+
+pub(super) fn offer(dir: &Path, target: &RelayTarget, joined: bool) -> RemoteResult<()> {
+    let title = if joined {
+        "Desktop joined"
+    } else {
+        "Share this desktop"
+    };
+    let relay = relay_key_path(dir);
+    let desktop = desktop_key_path(dir);
+    let access = Zeroizing::new(load_key_file(&relay)?);
+    let key = Zeroizing::new(load_key_file(&desktop)?);
+    if access == key {
+        return Err(invalid_input("The relay and desktop keys must be different.").into());
+    }
+    drop((access, key));
+    let Some(status) = check_relay(target, &relay)? else {
+        return Ok(());
+    };
+    match status {
+        Ok(HostStatus::Free) => {}
+        Ok(state) => {
+            let reason = match state {
+                HostStatus::Waiting => "is online and waiting for a viewer",
+                HostStatus::Busy => "is already in a session",
+                _ => "is already online",
+            };
+            return picker_ui::notice(
+                title,
+                &format!(
+                    "{} {reason}.\n\nNo new sharing started. If this is another computer, stop its host before sharing here.",
+                    target.id()
+                ),
+            );
+        }
+        Err(error) => {
+            return picker_ui::notice(
+                title,
+                &format!(
+                    "Settings saved. No new sharing started.\n\n{error}\n\nCheck {} and the relay key, then return to Remote Control → Ctrl+J → Share this desktop.",
+                    target.address()
+                ),
+            );
+        }
+    }
+    let mut choices = vec![
+        format!("Done  |  {} · Keep current sharing settings", target.id()),
+        "Share one session…  |  Stops on disconnect, JWM lock or Stop sharing".to_owned(),
+    ];
+    if !displays::available() {
+        choices.push("Share after login…  |  Requires JWM X11 · Start now and at login".to_owned());
+    }
+    let persistent = match picker_ui::choose(title, &choices)? {
+        Some(1) => false,
+        Some(2) => true,
+        _ => return Ok(()),
+    };
+    if std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
+    {
+        return Err(invalid_input("Sign in to a JWM X11 session to share this desktop.").into());
+    }
+    if persistent && !jwm::remote::session_env::jwm_desktop(None) {
+        return picker_ui::notice(
+            "Automatic sharing unavailable",
+            "Start Remote Control in a JWM X11 desktop. You can still use Share one session here. Nothing was installed.",
+        );
+    }
+    if persistent && !systemctl_quiet(&["is-active", "--quiet", "graphical-session.target"]) {
+        return picker_ui::notice(
+            "Automatic sharing unavailable",
+            "This login has no active systemd graphical session. Use Share one session instead. Nothing was installed.",
+        );
+    }
+    let Some(permission) = picker_ui::choose(
+        "Desktop access",
+        &[
+            "View only  |  Keep keyboard, mouse and clipboard private".to_owned(),
+            "Allow control  |  Keyboard and mouse, no clipboard".to_owned(),
+        ],
+    )?
+    else {
+        return Ok(());
+    };
+    let input = permission == 1;
+    let monitors = active_monitors(None)?;
+    let choice = if monitors.len() == 1 {
+        0
+    } else {
+        let mut rows: Vec<_> = monitors.iter().map(picker_ui::monitor_choice).collect();
+        rows.push("All displays  |  Allow switching and a combined view".to_owned());
+        let Some(index) = picker_ui::choose("Choose what to share", &rows)? else {
+            return Ok(());
+        };
+        index
+    };
+    let (screen, scope) = if let Some(monitor) = monitors.get(choice) {
+        (
+            format!("--monitor={}", monitor.name),
+            format!("Only {}", monitor.name),
+        )
+    } else {
+        crate::all_monitor_grants(
+            &CaptureArea::Root,
+            monitors.iter().map(|m| m.name.clone()).collect(),
+        )?;
+        (
+            "--share-all-monitors".to_owned(),
+            "All displays at each start".to_owned(),
+        )
+    };
+    let mut args = vec![
+        "--relay".to_owned(),
+        target.as_str().to_owned(),
+        screen,
+        "--relay-key-file".to_owned(),
+        path_arg(&relay)?,
+        "--key-file".to_owned(),
+        path_arg(&desktop)?,
+    ];
+    if input {
+        args.push("--allow-input".to_owned());
+    }
+    let access = if input {
+        "Control · No clipboard\nKeys go to the focused window."
+    } else {
+        "View only · No clipboard"
+    };
+    let (title, duration, action) = if persistent {
+        (
+            "Enable automatic sharing?",
+            "Starts now and at each JWM X11 login, even while locked.",
+            "Enable",
+        )
+    } else {
+        (
+            "Share one session?",
+            "Stops on disconnect, JWM lock or Stop sharing.",
+            "Share",
+        )
+    };
+    let message = format!("{duration}\n{scope}\n{access}\n{}", target.as_str());
+    if !picker_ui::confirm_action(title, &message, action)? {
+        return Ok(());
+    }
+    let guard = LockGuard::detect()?;
+    if persistent {
+        let unit = unit_path()?;
+        ensure_new_file(&unit)?;
+        ensure_new_file(&unit.with_file_name(format!("{UNIT_NAME}.d")))?;
+        args.extend(["--display".to_owned(), "auto-single".to_owned()]);
+        run_autostart(AutostartAction::Install {
+            replace: false,
+            no_enable: false,
+            host_args: args,
+        })?;
+        picker_ui::notice(
+            "Automatic sharing enabled",
+            "Return to Remote Control → Ctrl+J → Turn off background sharing to end access. The desktop keys stay saved.",
+        )
+    } else {
+        args.push("--once".to_owned());
+        share_once(target.id(), input, args, guard)
+    }
+}
+
+fn path_arg(path: &Path) -> io::Result<String> {
+    path.to_str()
+        .filter(|s| !s.chars().any(char::is_control))
+        .map(str::to_owned)
+        .ok_or_else(|| invalid_input("Use a UTF-8 configuration path without control characters."))
+}
+
+fn managed_service(unit: &Path) -> RemoteResult<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    const MAX_UNIT_BYTES: u64 = 64 * 1024;
+
+    // Do not follow links or read an arbitrary file while building the menu.
+    let custom = || invalid_input("Manage this custom service with systemctl --user.");
+    let drop_in = unit.with_file_name(format!("{UNIT_NAME}.d"));
+    if !drop_in
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        || !unit.symlink_metadata()?.is_file()
+    {
+        return Err(custom().into());
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(unit)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(custom().into());
+    }
+    let mut text = String::new();
+    file.take(MAX_UNIT_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_UNIT_BYTES || displays::service_args(&text).is_err() {
+        return Err(custom().into());
+    }
+    Ok(text)
+}
+
+pub(super) fn can_remove_service() -> bool {
+    unit_path().is_ok_and(|unit| managed_service(&unit).is_ok())
+}
+
+pub(super) fn remove_service() -> RemoteResult<()> {
+    let unit = unit_path()?;
+    let original = managed_service(&unit)?;
+    if !picker_ui::confirm_action(
+        "Turn off background sharing?",
+        "Disconnect any active viewer and remove the automatic desktop service. Your saved keys, connections and phone settings will stay unchanged.",
+        "Turn off",
+    )? {
+        return Ok(());
+    }
+    if managed_service(&unit)? != original {
+        return Err(invalid_input("Service settings changed. Reopen Remote Control.").into());
+    }
+    run_autostart(AutostartAction::Remove)?;
+    picker_ui::notice(
+        "Automatic sharing off",
+        "The background desktop service was stopped and removed.",
+    )
+}
+
+fn share_once(id: &str, input: bool, args: Vec<String>, mut guard: LockGuard) -> RemoteResult<()> {
+    let executable = crate::child::installed_executable()?;
+    let mut window = picker_ui::PhoneWindow::desktop(id, input)?;
+    if !window.poll(false, 0, 0)? {
+        return Ok(());
+    }
+    let mut command = Process::new(executable);
+    command.arg("host").args(&args).stdin(Stdio::null());
+    let progress = crate::child::watch_progress(&mut command)?;
+    guard.check()?;
+    let mut host = Foreground::spawn(&mut command)?;
+    drop(command);
+    let mut checked = Instant::now();
+    loop {
+        if let Some(state) = crate::child::latest_progress(&progress)? {
+            window.update_desktop(state)?;
+        }
+        if !window.poll(false, 0, 0)? {
+            return Ok(());
+        }
+        if checked.elapsed() >= Duration::from_millis(150) {
+            guard.check()?;
+            checked = Instant::now();
+        }
+        if let Some(status) = host.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            return Err(io::Error::other(format!(
+                "Desktop sharing ended ({status}). Check this ID, the relay and the selected display."
+            )).into());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}

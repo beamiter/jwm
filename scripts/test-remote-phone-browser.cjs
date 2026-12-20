@@ -7,7 +7,8 @@ const path = require('node:path');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const origin = 'https://phone.invalid';
-const assets = new Map([['/', 'index.html'], ['/phone.css', 'phone.css'], ['/phone.js', 'phone.js']]);
+const assets = new Map([['/', 'index.html'], ['/connect', 'index.html'],
+  ['/phone.css', 'phone.css'], ['/phone.js', 'phone.js']]);
 
 async function mockDesktop(page, control) {
   // Use a genuine JPEG so that the page must decode the image before accepting input.
@@ -20,7 +21,7 @@ async function mockDesktop(page, control) {
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     return canvas.toDataURL('image/jpeg').split(',')[1];
   });
-  const host = { inputs: [], frame: 'image', revision: '42', confirmations: [], disconnects: 0 };
+  const host = { inputs: [], frame: 'image', revision: '42', confirmations: [], saving: [], disconnects: 0 };
   await page.route('**/*', async route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -33,18 +34,30 @@ async function mockDesktop(page, control) {
     assert.equal(request.method(), 'POST');
     const auth = request.headers().authorization;
     const revision = request.headers()['x-jwm-frame'];
-    if (url.pathname !== '/frame') assert.equal(revision, undefined);
+    const saving = request.headers()['x-jwm-data-saver'];
+    const layout = request.headers()['x-jwm-layout'];
+    if (layout != null) {
+      assert.equal(layout, '1');
+      assert(host.layout?.schema_version === 1 && ['/frame', '/input'].includes(url.pathname));
+    }
+    if (url.pathname !== '/frame') {
+      assert.equal(revision, undefined);
+      assert.equal(saving, undefined);
+    }
     if (url.pathname === '/pair') {
       assert.equal(auth, undefined);
       if (request.postDataJSON().pin !== '01234567') return route.fulfill({ status: 401 });
       return route.fulfill({ json: {
         token: 'test-grant', allow_input: control, relayed: control, session_seconds: 1800, idle_seconds: 90,
+        layout: host.layout,
       } });
     }
     assert.equal(auth, 'Bearer test-grant');
     switch (url.pathname) {
       case '/frame':
         host.confirmations.push(revision);
+        host.saving.push(saving);
+        if (host.holdFrame) await host.holdFrame;
         if (host.frame === 'offline') return route.abort('connectionreset');
         if (host.frame !== 'unchanged') {
           const body = host.frame === 'corrupt' ? 'broken' : Buffer.from(jpeg, 'base64');
@@ -56,6 +69,10 @@ async function mockDesktop(page, control) {
       case '/input':
         host.inputs.push(request.postDataJSON());
         if (host.holdInput) await host.holdInput;
+        if (host.dropInput) {
+          host.dropInput = false;
+          return route.abort('connectionreset');
+        }
         break;
       case '/disconnect':
         host.disconnects++;
@@ -69,14 +86,21 @@ async function mockDesktop(page, control) {
 }
 
 async function checkLayout(page) {
-  const overflow = await page.evaluate(() => {
-    const clipped = [...document.querySelectorAll('.toolbar button')].filter(button => {
+  const overflow = await page.evaluate(width => {
+    const clipped = [...document.querySelectorAll('.toolbar button, #controls button')].filter(button => {
+      if (!button.getClientRects().length) return false;
       const box = button.getBoundingClientRect();
-      return box.width < 1 || box.left < 0 || box.right > innerWidth || box.bottom > innerHeight;
+      // The pressed-state transform momentarily shrinks the painted button.
+      return button.offsetWidth < 44 || button.offsetHeight < 44
+        || box.left < 0 || box.right > width || box.bottom > innerHeight
+        || button.scrollWidth > button.clientWidth;
     });
-    return document.documentElement.scrollWidth > innerWidth || clipped.length > 0;
-  });
-  assert.equal(overflow, false, 'Phone toolbar does not fit the viewport');
+    // Mobile Chromium can silently widen the layout viewport and scale down
+    // the whole page, including every 44 px touch target.
+    return visualViewport.scale !== 1 || innerWidth !== width
+      || document.documentElement.scrollWidth > width || clipped.length > 0;
+  }, page.viewportSize().width);
+  assert.equal(overflow, false, 'Phone controls must fit and keep their touch targets');
 }
 
 async function checkGestures(page, host, control) {
@@ -160,8 +184,8 @@ async function checkGestures(page, host, control) {
     await page.touchscreen.tap(stage.x + 10, cy); // letterbox
     assert.deepEqual(host.inputs.slice(initial + 2).map(input => input.type), ['down', 'move', 'release']);
 
-    // A connection loss keeps the last good view but revokes the fingers
-    // that were on it. Moving those contacts must do nothing on recovery.
+    // A connection loss revokes the fingers on the last good view.
+    // Moving those contacts must do nothing on recovery.
     await touch('touchStart', pair(cx, cy, 60));
     await touch('touchMove', pair(cx, cy, 120));
     await page.clock.runFor(50);
@@ -198,26 +222,15 @@ async function checkShortcutKeys(page, host, control) {
   assert.equal(await page.getAttribute('#more-keys', 'aria-expanded'), 'true');
   assert.equal(await page.isVisible('#basic-keys'), false);
   assert.equal((await page.locator('#stage').boundingBox()).height, height);
-  async function checkFit() {
-    await checkLayout(page);
-    const keys = await page.locator('#controls button:visible').evaluateAll(buttons =>
-      buttons.filter(button => {
-        const box = button.getBoundingClientRect();
-        // Measure the layout target, independent of transient :active scaling.
-        return button.offsetWidth < 44 || button.offsetHeight < 44 || box.bottom > innerHeight
-          || button.scrollWidth > button.clientWidth;
-      }).map(button => button.textContent));
-    assert.deepEqual(keys, [], 'Shortcut buttons must fit and keep touch targets');
-  }
-  await checkFit();
+  await checkLayout(page);
   for (const key of expected) {
     await Promise.all([page.waitForResponse('**/input'), page.tap(`[data-key="${key}"]`)]);
   }
   await page.setViewportSize({ width: 568, height: 320 });
-  await checkFit();
+  await checkLayout(page);
   await page.tap('#more-keys');
   assert.equal(await page.isVisible('#extra-keys'), false);
-  await checkFit();
+  await checkLayout(page);
   assert.deepEqual(host.inputs.slice(start), expected.map(key => ({ type: 'key', key })));
 }
 
@@ -283,6 +296,41 @@ async function checkTrackpad(page, host, control) {
   await page.locator('#aim').waitFor();
   await touch('touchEnd');
   assert.deepEqual(host.inputs.slice(initial).map(a => a.type), ['move', 'tap', 'right', 'scroll']);
+  // Arming the toolbar cannot click by itself. A stationary finger, even
+  // held for longer than the right-click threshold, simply cancels it.
+  await checkLayout(page);
+  const start = host.inputs.length;
+  await page.tap('#pad-drag');
+  await touch('touchStart', [[x, cy]]);
+  await page.clock.runFor(600);
+  await touch('touchEnd');
+  assert.equal(await page.getAttribute('#pad-drag', 'aria-pressed'), 'false');
+  assert.equal(host.inputs.length, start);
+  const slide = async arm => {
+    await arm();
+    assert.equal(await page.getAttribute('#pad-drag', 'aria-pressed'), 'true');
+    await touch('touchStart', [[x, cy]]);
+    const moved = page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().type === 'move');
+    await touch('touchMove', [[x + 24, cy + 12]]);
+    await moved;
+  };
+  await slide(() => page.tap('#pad-drag'));
+  const up = await input(() => touch('touchEnd'));
+  assert.deepEqual(host.inputs[start], { ...motion, type: 'down' });
+  assert.deepEqual(host.inputs[start + 1], { ...up, type: 'move' });
+  assert.equal(up.type, 'up');
+  assert(Math.abs(up.x - motion.x - 24 / width) < .005);
+  assert(Math.abs(up.y - motion.y - 12 / stage.height) < .005);
+  await slide(() => page.press('#pad-drag', 'Space'));
+  assert.deepEqual(await input(() => touch('touchCancel')), { type: 'release' });
+  assert.equal(await page.getAttribute('#pad-drag', 'aria-pressed'), 'false');
+  await slide(() => page.press('#pad-drag', 'Space'));
+  const blur = () => page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  assert.deepEqual(await input(blur), { type: 'release' });
+  await touch('touchEnd');
+  assert.deepEqual(host.inputs.slice(start).map(a => a.type), [
+    'down', 'move', 'up', 'down', 'move', 'release', 'down', 'move', 'release',
+  ]);
   // The pointer can reach the last desktop column at fit. When magnified,
   // the next click must remain inside the visible crop.
   await touch('touchStart', [[x, cy]]);
@@ -313,6 +361,7 @@ async function checkTrackpad(page, host, control) {
   await input(() => page.touchscreen.tap(cx, cy));
   await page.locator('body[data-mode=view]').waitFor();
   assert.equal(await page.isVisible('#aim'), false);
+  assert.equal(await page.isVisible('#pad-drag'), false);
   assert.equal(await page.isVisible('#more-keys'), false);
   await page.tap('#details');
   assert.equal(await page.isVisible('#trackpad'), false);
@@ -326,11 +375,16 @@ async function checkRecovery(page, host) {
   let release;
   host.holdInput = new Promise(resolve => { release = resolve; });
   await Promise.all([page.waitForRequest('**/input'), page.tap('#screen')]);
+  assert.equal(await page.isVisible('#touch-mark'), true);
   await page.tap('#screen');
+  await page.tap('#focus-mode');
   // The clock is paused so the automatic backoff cannot mask a broken Retry button.
   host.frame = 'offline';
   await page.clock.fastForward(1000);
   await page.locator('body[data-state=retrying] #retry').waitFor();
+  assert.equal(await page.isVisible('#disconnect'), true);
+  assert.equal(await page.isVisible('#touch-mark'), false);
+  assert.equal(await page.isDisabled('#pointer-mode'), true);
   const accepted = page.waitForResponse('**/input');
   release();
   await accepted;
@@ -377,6 +431,48 @@ async function checkConfirmations(page, host) {
   assert.deepEqual(host.confirmations, ['42', '42', '0', '0', '43', '0']);
 }
 
+async function checkInterruptedInput(page, host) {
+  const start = host.inputs.length;
+  let release;
+  host.dropInput = true;
+  host.holdInput = new Promise(resolve => { release = resolve; });
+  await Promise.all([page.waitForRequest('**/input'), page.tap('[data-key=Enter]')]);
+  await page.tap('[data-key=Enter]');
+  release();
+  await page.locator('body[data-state=retrying] #retry').waitFor();
+  assert.match(await page.innerText('#recovery-message'), /结果未知/);
+  assert.equal(await page.isVisible('#screen'), false);
+  assert.equal(await page.isDisabled('[data-key=Enter]'), true);
+  const change = name => page.evaluate(name => window.dispatchEvent(new Event(name)), name);
+  const resume = async () => {
+    host.frame = 'image';
+    await change('online');
+    await page.locator('body[data-state=connected] #screen').waitFor();
+    assert.equal(host.confirmations.at(-1), '0');
+  };
+  await resume();
+  assert.match(await page.innerText('#notice'), /未自动重发/);
+  await change('offline');
+  assert.equal(await page.isVisible('#screen'), false);
+  assert.equal(await page.isDisabled('#keyboard'), true);
+  await resume();
+  const visible = show => page.evaluate(show => {
+    if (show) delete document.hidden;
+    else Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, show);
+  const before = host.confirmations.length;
+  await visible(false);
+  assert.equal(await page.isVisible('#screen'), false);
+  await page.clock.fastForward(2000);
+  assert.equal(host.confirmations.length, before, 'Background tab kept polling');
+  host.frame = 'image';
+  await visible(true);
+  await page.locator('body[data-state=connected] #screen').waitFor();
+  assert.equal(host.confirmations.at(-1), '0');
+  assert.deepEqual(host.inputs.slice(start), [{ type: 'key', key: 'Enter' }], 'Replayed uncertain input');
+}
+
 async function checkQuietDesktop(page, host) {
   // The mocked clock is paused. Every step below must result in exactly
   // one completed request, including after an idle or data-saving period.
@@ -414,6 +510,7 @@ async function checkQuietDesktop(page, host) {
   await page.tap('#close-info');
   await advance(110);
   const saving = host.confirmations.length;
+  assert.equal(host.saving.at(-1), '1');
   await Promise.all([page.waitForResponse('**/input'), page.tap('[data-key=Enter]')]);
   await page.clock.fastForward(499);
   assert.equal(host.confirmations.length, saving, 'Input overrode data-saving mode');
@@ -422,6 +519,100 @@ async function checkQuietDesktop(page, host) {
   await page.tap('#save-data');
   await page.tap('#close-info');
   await advance(110);
+  assert.equal(host.saving.at(-1), undefined);
+  // Transfer time counts toward the next active interval. With 90 ms
+  // already spent in flight, there should only be 20 ms left to wait.
+  let release;
+  host.holdFrame = new Promise(resolve => { release = resolve; });
+  await Promise.all([page.waitForRequest('**/frame'), page.clock.fastForward(110)]);
+  await page.clock.fastForward(90);
+  const response = page.waitForResponse('**/frame');
+  release();
+  await response;
+  await page.locator('#retry:enabled').waitFor({ state: 'attached' });
+  await advance(20);
+}
+
+async function checkMobileTools(page, host, control) {
+  const initial = host.inputs.length;
+  const height = async () => (await page.locator('#stage').boundingBox()).height;
+  const normal = await height();
+  await page.tap('#focus-mode');
+  assert.equal(await page.isVisible('#disconnect'), false);
+  assert.equal(await page.isVisible('#controls'), false);
+  assert.equal(await page.isVisible('#focus-mode .collapse'), true);
+  assert((await height()) >= normal + 44);
+  await page.tap('#focus-mode');
+  assert.equal(await height(), normal);
+  await page.tap('#focus-mode');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.isVisible('#disconnect'), true);
+  assert.equal(await page.isVisible('#pointer-mode'), control);
+  assert.equal(await page.isVisible('#pad-drag'), false);
+  assert.equal(host.inputs.length, initial);
+  if (!control) return;
+
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.tap('#pointer-mode');
+  assert.equal(await page.isChecked('#trackpad'), true);
+  assert.equal(await page.getAttribute('#pointer-mode', 'aria-pressed'), 'true');
+  const drag = await page.locator('#pad-drag').boundingBox();
+  assert(drag.width >= 44 && drag.height >= 44);
+  for (const [width, height] of [[280, 620], [390, 844], [460, 880], [844, 390], [320, 568]]) {
+    await page.setViewportSize({ width, height });
+    await checkLayout(page);
+  }
+  await page.tap('#zoom');
+  for (const button of await page.locator('#pad-buttons button').all()) {
+    const box = await button.boundingBox();
+    assert(box.width >= 44 && box.height >= 44);
+    await Promise.all([page.waitForResponse('**/input'), button.tap()]);
+  }
+  assert.deepEqual(host.inputs.slice(initial), [
+    { type: 'tap', x: .5, y: .5 }, { type: 'right', x: .5, y: .5 },
+    { type: 'scroll', dy: -1, x: .5, y: .5 }, { type: 'scroll', dy: 1, x: .5, y: .5 },
+  ]);
+  await page.tap('#zoom');
+  await page.tap('#pointer-mode');
+  assert.equal(await page.isVisible('#pad-buttons'), false);
+  assert.equal(await page.isChecked('#trackpad'), false);
+
+  const start = host.inputs.length;
+  await page.tap('#keyboard');
+  assert.equal(await page.getAttribute('#keyboard', 'aria-pressed'), 'true');
+  await page.setViewportSize({ width: 320, height: 300 });
+  await page.waitForFunction(() => document.getElementById('remote').offsetHeight === 300);
+  assert((await height()) > 100);
+  for (const [width, available] of [[520, 164], [480, 142]]) {
+    await page.setViewportSize({ width, height: available });
+    await page.waitForFunction(h => document.getElementById('remote').offsetHeight === h, available);
+    await checkLayout(page);
+    const stage = await page.locator('#stage').boundingBox();
+    const keys = await page.locator('#controls').boundingBox();
+    assert(stage.width >= 160 && stage.height >= 90 && stage.x + stage.width <= keys.x);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'typing');
+  }
+  let release;
+  host.holdInput = new Promise(resolve => { release = resolve; });
+  await Promise.all([page.waitForRequest('**/input'), page.keyboard.insertText('First run!')]);
+  await page.keyboard.insertText('a');
+  await page.keyboard.insertText('B');
+  await page.tap('[data-key=Enter]');
+  assert.equal(await page.getAttribute('#keyboard', 'aria-pressed'), 'true');
+  await page.keyboard.insertText('done');
+  await page.keyboard.insertText('中');
+  await page.keyboard.insertText('x'.repeat(33));
+  assert.match(await page.innerText('#notice'), /32/);
+  const last = page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().text === 'done');
+  release();
+  await last;
+  assert.deepEqual(host.inputs.slice(start), [
+    { type: 'text', text: 'First run!' }, { type: 'text', text: 'aB' },
+    { type: 'key', key: 'Enter' }, { type: 'text', text: 'done' },
+  ]);
+  await page.tap('#keyboard');
+  assert.equal(await page.getAttribute('#keyboard', 'aria-pressed'), 'false');
+  await page.setViewportSize({ width: 568, height: 320 });
 }
 
 async function exercise(browser, control) {
@@ -449,6 +640,7 @@ async function exercise(browser, control) {
   await page.locator('body[data-state=connected] #screen').waitFor();
   await checkLayout(page);
   assert.equal(await page.isVisible('#controls'), control);
+  assert.equal(await page.isVisible('#display-picker'), false);
   await page.tap('#details');
   await page.locator('#session-info[open]').waitFor();
   assert.equal(await page.innerText('#access'), control ? '可控制' : '仅查看');
@@ -468,6 +660,7 @@ async function exercise(browser, control) {
     const first = (await page.waitForResponse('**/frame')).request();
     const next = (await page.waitForResponse('**/frame')).request();
     assert(next.timing().startTime - first.timing().startTime >= 475, 'Polling still at full rate');
+    assert.equal(next.headers()['x-jwm-data-saver'], '1');
   }
   await page.tap('#zoom');
   assert.equal(await page.getAttribute('#zoom', 'aria-pressed'), 'true');
@@ -484,11 +677,13 @@ async function exercise(browser, control) {
     await checkRecovery(page, host);
     await checkConfirmations(page, host);
     await checkQuietDesktop(page, host);
+    await checkInterruptedInput(page, host);
   } else {
     await page.tap('#screen');
   }
   await checkGestures(page, host, control);
   await checkShortcutKeys(page, host, control);
+  await checkMobileTools(page, host, control);
   await checkTrackpad(page, host, control);
   await Promise.all([page.waitForResponse('**/disconnect'), page.tap('#disconnect')]);
   await page.locator('body[data-state=ended]').waitFor();
@@ -501,10 +696,133 @@ async function exercise(browser, control) {
   console.log('Phone browser passed', control ? 'relay control and recovery' : 'direct view-only and data saving');
 }
 
+async function checkPairFallback(browser) {
+  const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(5000);
+  const host = await mockDesktop(page, false);
+  // Browsers without a durable signing-key store may only use a manual
+  // PIN, and a future layout version cannot accidentally enable cropping.
+  host.layout = { schema_version: 2, width: 1280, height: 800, monitors: [
+    { name: 'Left', origin: [0, 0], size: [640, 800] },
+    { name: 'Right', origin: [640, 0], size: [640, 800] },
+  ] };
+  await page.addInitScript(() => Object.defineProperty(window, 'indexedDB', { value: undefined }));
+  const machine = 'a'.repeat(64), secret = 'b'.repeat(64);
+  let enrolled = false;
+  await page.route('**/challenge', route => route.fulfill({ json: {
+    machine, enrolled, challenge: 'jwm-phone-v1:' + machine + ':' + 'c'.repeat(64),
+  } }));
+  await page.goto(origin + '/connect#pair=' + secret);
+  await page.locator('#connect:enabled').waitFor();
+  assert.equal(page.url(), origin + '/connect');
+  assert.equal((await page.innerText('body')).includes(secret), false);
+  assert.match(await page.innerText('#pair-error'), /无法保存配对/);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected]').waitFor();
+  assert.equal(await page.isVisible('#device-hint'), false);
+  assert.equal(await page.isVisible('#display-picker'), false);
+  await Promise.all([page.waitForResponse('**/disconnect'), page.tap('#disconnect')]);
+  enrolled = true;
+  await page.reload();
+  await page.locator('#connect:enabled').waitFor();
+  assert.equal(await page.isVisible('#pin'), false);
+  assert.match(await page.innerText('#pair-error'), /无法读取配对/);
+  assert.equal(await page.isVisible('#remote'), false);
+  await page.close();
+  console.log('Phone browser passed unavailable storage and unknown display layout');
+}
+
+async function checkDisplays(browser) {
+  const page = await browser.newPage({
+    isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 }, serviceWorkers: 'block',
+  });
+  page.setDefaultTimeout(5000);
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 10000);
+  const host = await mockDesktop(page, true);
+  // The host scales the complete root by 1/2 for this JPEG. The right
+  // monitor's top edge is offset, leaving a gap in the desktop.
+  host.layout = { schema_version: 1, width: 2560, height: 1600, monitors: [
+    { name: 'Left', origin: [0, 0], size: [1120, 1600] },
+    { name: 'Right', origin: [1120, 200], size: [1440, 900] },
+  ] };
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  const connected = () => page.locator('body[data-state=connected] #screen').waitFor();
+  await connected();
+  const select = async value => {
+    host.frame = 'image';
+    const [frame] = await Promise.all([page.waitForRequest('**/frame'), page.selectOption('#display', value)]);
+    assert.equal(frame.headers()['x-jwm-frame'], '0');
+    assert.equal(frame.headers()['x-jwm-layout'], '1');
+  };
+  await select('1');
+  await connected();
+  assert.equal(await page.innerText('#display-caption'), '2/2');
+  const rect = () => page.locator('#viewport').boundingBox();
+  const box = await rect();
+  assert(Math.abs(box.width / box.height - 1.6) < .001);
+  const x = box.x + box.width / 2, y = box.y + box.height / 2;
+  const input = type => page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().type === type);
+  const tap = async () => {
+    const [response] = await Promise.all([input('tap'), page.touchscreen.tap(x, y)]);
+    const action = response.request().postDataJSON();
+    assert(Math.abs(action.x - (1120 + 719.5) / 2559) < .002);
+    assert(Math.abs(action.y - (200 + 449.5) / 1599) < .002);
+  };
+  await tap();
+  await page.tap('#zoom');
+  await tap();
+  await page.tap('#zoom');
+  for (const pad of [false, true]) {
+    if (pad) await page.tap('#pointer-mode');
+    for (const [width, height] of [[280, 620], [320, 568], [345, 740], [460, 880], [844, 390], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await checkLayout(page);
+      const picker = await page.locator('#display-picker').boundingBox();
+      assert(picker.width >= 44 && picker.height >= 44 && picker.x + picker.width <= width);
+    }
+  }
+  await tap();
+  await page.tap('#pointer-mode');
+  // Switch in the middle of a drag. A fresh JPEG must arrive before any
+  // further input, and lifting the original finger must not click or move.
+  const client = await page.context().newCDPSession(page);
+  const touch = (type, points) => client.send('Input.dispatchTouchEvent', { type, touchPoints: points });
+  const before = host.inputs.length;
+  await touch('touchStart', [{ x, y }]);
+  await Promise.all([input('move'), touch('touchMove', [{ x: x + 24, y }])]);
+  let release;
+  host.holdFrame = new Promise(resolve => { release = resolve; });
+  await Promise.all([input('release'), select('0')]);
+  assert.equal(await page.isVisible('#screen'), false);
+  assert.equal(await page.isDisabled('#keyboard'), true);
+  await touch('touchEnd', []);
+  release();
+  await connected();
+  assert.deepEqual(host.inputs.slice(before).map(a => a.type), ['down', 'move', 'release']);
+  const left = await rect();
+  assert(Math.abs(left.width / left.height - .7) < .001);
+  await client.detach();
+  await select('all');
+  await connected();
+  assert.equal(await page.locator('#viewport[data-crop]').count(), 0);
+  assert.equal(await page.innerText('#display-caption'), '切屏');
+  await Promise.all([page.waitForResponse('**/disconnect'), page.press('#disconnect', 'Enter')]);
+  assert.equal(await page.locator('#display option').count(), 0);
+  await page.close();
+  console.log('Phone browser passed multi-display selection, crop coordinates and drag release');
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
     for (const control of [false, true]) await exercise(browser, control);
+    await checkPairFallback(browser);
+    await checkDisplays(browser);
   } finally {
     await browser.close();
   }

@@ -2590,6 +2590,20 @@ impl X11Capture {
         }
     }
 
+    /// Resolve monitor positions against the same X11 root as the capture.
+    /// A scoped capture must never disclose its neighbours.
+    pub(super) fn monitor_layout(&self) -> RemoteResult<(u16, u16, Vec<ActiveMonitor>)> {
+        if !matches!(self.area, CaptureArea::Root) || self.region.is_some() {
+            return Err(invalid_data("monitor layout needs a whole-desktop share").into());
+        }
+        let geometry = self.conn.get_geometry(self.root)?.reply()?;
+        Ok((
+            geometry.width,
+            geometry.height,
+            list_active_monitors(&self.conn, self.root)?,
+        ))
+    }
+
     /// Borrow the capture connection's file descriptor.
     #[must_use]
     pub fn connection_fd(&self) -> BorrowedFd<'_> {
@@ -5276,9 +5290,10 @@ pub(crate) fn open_display(display: Option<&str>) -> RemoteResult<(RustConnectio
 
 /// A snapshot for the host's local sharing controls. Never accept names or
 /// coordinates from the network to construct grants.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ActiveMonitor {
     pub name: String,
+    pub origin: (i16, i16),
     pub size: (u16, u16),
     pub primary: bool,
 }
@@ -5286,8 +5301,12 @@ pub struct ActiveMonitor {
 pub fn active_monitors(display: Option<&str>) -> RemoteResult<Vec<ActiveMonitor>> {
     let (conn, screen) = open_display(display)?;
     let root = conn.setup().roots[screen].root;
+    list_active_monitors(&conn, root)
+}
+
+fn list_active_monitors(conn: &RustConnection, root: Window) -> RemoteResult<Vec<ActiveMonitor>> {
     let mut result = Vec::new();
-    for monitor in randr::get_monitors(&conn, root, true)?.reply()?.monitors {
+    for monitor in randr::get_monitors(conn, root, true)?.reply()?.monitors {
         if monitor.width == 0 || monitor.height == 0 {
             continue;
         }
@@ -5303,6 +5322,7 @@ pub fn active_monitors(display: Option<&str>) -> RemoteResult<Vec<ActiveMonitor>
         }
         result.push(ActiveMonitor {
             name,
+            origin: (monitor.x, monitor.y),
             size: (monitor.width, monitor.height),
             primary: monitor.primary,
         });
@@ -5345,7 +5365,7 @@ pub fn validate_capture_area(display: Option<&str>, area: &CaptureArea) -> Remot
 ///
 /// Returns `None` when nothing of the region remains on screen, which is what
 /// a monitor being unplugged looks like.
-fn clip_region_to_root(
+pub(super) fn clip_region_to_root(
     region: CaptureRegion,
     root_width: u16,
     root_height: u16,

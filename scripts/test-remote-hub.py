@@ -5,6 +5,7 @@ import json
 import os
 import re
 import runpy
+import socket
 import subprocess
 import tempfile
 import time
@@ -80,6 +81,30 @@ def run(binary, work, screenshots, jwm):
                     return None
             return wait_for(title, focused, picker)
 
+        root = screen.screen().root
+
+        def lock_shortcut(title='Remote Control'):
+            # JWM binds Ctrl+Alt+Escape at the root and must also be able to
+            # acquire an active keyboard grab independently for the idle lock.
+            previous = dialog(title)
+            code, mask = screen.keysym_to_keycode(0xff1b), X.ControlMask | X.Mod1Mask
+            root.grab_key(code, mask, False, X.GrabModeAsync, X.GrabModeAsync)
+            screen.sync()
+            try:
+                send('key', 'ctrl+alt+Escape')
+                screen.sync()
+                events = [screen.next_event() for _ in range(screen.pending_events())]
+                assert any(e.type == X.KeyPress and e.detail == code for e in events), title
+            finally:
+                root.ungrab_key(code, mask)
+                screen.sync()
+            assert root.grab_keyboard(False, X.GrabModeAsync, X.GrabModeAsync,
+                                      X.CurrentTime) == X.GrabSuccess
+            send('key', 'Return')  # Must go to the simulated lock, not the picker.
+            screen.ungrab_keyboard(X.CurrentTime)
+            screen.sync()
+            assert dialog(title) == previous
+
         def snapshot(window, name):
             if screenshots:
                 time.sleep(.12)
@@ -138,11 +163,41 @@ def run(binary, work, screenshots, jwm):
         setup.write_text(f'address = "{endpoint}"\n')
         setup.chmod(0o600)
         route = ['--relay', f'Desk@{endpoint}', '--key-file', desk, '--relay-key-file', access]
+        desktop.screen().root.change_attributes(background_pixel=0x185899)
+        desktop.screen().root.clear_area()
+        desktop.sync()
         host = start('host', 'host', '--capture-source', 'root', '--allow-input',
                      '--allow-clipboard', *route, on=source)
         wait_for('registration', lambda: 'registered at relay' in log('host'), host)
         cmd(binary, 'profile', 'init')
-        cmd(binary, 'profile', 'save', 'studio', '--', 'connect', '--grab-input', '--clipboard', *route)
+        # A launcher that never releases its grab must leave no orphan window.
+        assert root.grab_keyboard(False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime) == X.GrabSuccess
+        picker = start('held', 'pick')
+        assert picker.wait(timeout=5) != 0 and 'acquire the keyboard' in log('held')
+        assert all(w.get_wm_name() != 'Remote Control' for w in root.query_tree().children)
+        screen.ungrab_keyboard(X.CurrentTime)
+        screen.sync()
+        # A first run has no selected destination. Offer the setup wizard
+        # immediately without starting sharing or importing on its own.
+        picker = start('empty', 'pick')
+        snapshot(dialog(), 'first-run')
+        lock_shortcut()
+        send('mousemove', '640', '400')
+        send('key', 'Return')
+        # A focus-follows-mouse WM can process a stale crossing of the
+        # empty desktop between two dialogs after the next one opens.
+        wizard = dialog('Set up a computer')
+        root.set_input_focus(X.RevertToParent, X.CurrentTime)
+        screen.sync()
+        assert dialog('Set up a computer') == wizard
+        lock_shortcut('Set up a computer')
+        send('key', 'Escape')
+        dialog()
+        send('key', 'Escape')
+        assert picker.wait(timeout=10) == 0
+        # Check both a saved window size and the automatic first window.
+        studio = ['--grab-input', '--clipboard', '--window-size', '1024x640', *route]
+        cmd(binary, 'profile', 'save', 'studio', '--', 'connect', *studio)
         original = cmd(binary, 'profile', 'show', 'studio')
         # Reproduce a still-held launcher shortcut. The new window must wait
         # for the initiating grab to be released, including on an older WM.
@@ -151,10 +206,26 @@ def run(binary, work, screenshots, jwm):
         picker = start('hub', 'pick')
         wait_for('mapped hub', lambda: any(w.get_wm_name() == 'Remote Control'
                  for w in screen.screen().root.query_tree().children), picker)
-        time.sleep(.15)
+        send('key', 'alt+r', 'Return')
+        time.sleep(.1)
         screen.ungrab_keyboard(X.CurrentTime)
         screen.sync()
         win = dialog()
+        send('key', 'alt+Return', 'super+Return', 'ctrl+alt+Return')
+        assert dialog() == win
+        for key, title in [('ctrl+j', 'Set up a computer'), ('ctrl+p', 'Phone connection'),
+                           ('F1', 'Remote Control guide')]:
+            send('key', key)
+            snapshot(dialog(title), key.replace('+', '-'))
+            send('key', 'Escape')
+            win = dialog()
+        # Password entry remains exclusive and cancellation never starts a backup.
+        send('key', 'ctrl+b')
+        dialog('Back up connections')
+        assert root.grab_keyboard(False, X.GrabModeAsync, X.GrabModeAsync,
+                                  X.CurrentTime) == X.AlreadyGrabbed
+        send('key', 'Escape')
+        dialog()
         # The first known ID is already saved under another name. Only Laptop is offered.
         send('key', 'ctrl+n')
         snapshot(dialog('Connection type'), 'add')
@@ -165,10 +236,33 @@ def run(binary, work, screenshots, jwm):
         added = json.loads(cmd(binary, 'profile', 'show', 'Laptop'))
         assert added['connection']['target'] == f'Laptop@{endpoint}'
         assert not added['viewer']['clipboard']
+        text = cmd(binary, 'pick', '--list')
+        assert text.count('Relay TCP reachable · desktop unchecked') == 2, text
+        states = cmd(binary, 'pick', '--list', '--check-status')
+        assert re.search(r'^studio .*Desktop: Ready', states, re.M), states
+        assert re.search(r'^Laptop .*Desktop: Offline', states, re.M), states
         send('key', 'F5')
         time.sleep(.6)
         snapshot(win, 'status')
         assert log('host').count('registered at relay') == 1 and 'connected;' not in log('hub')
+        # A status count is a real filter. Switching it preserves the rest
+        # of the query. A single check never opens a desktop or runs SSH.
+        send('type', 'via:relay')
+        send('mousemove', '--window', win, '550', '161', 'click', '1')
+        send('mousemove', '--window', win, '670', '161', 'click', '1')
+        snapshot(win, 'status-filter')
+        send('key', 'F2')
+        dialog('Options · Laptop')
+        send('type', 'check connection')
+        send('key', 'Return')
+        snapshot(dialog('Connection check'), 'diagnosis')
+        send('key', 'Return')
+        dialog()
+        send('type', 'is:ready')
+        send('key', 'F5')
+        lock_shortcut()
+        filtered_options('studio')
+        send('key', 'F5')
         # Saved names and details can match in any order. Only the actual
         # registered desktop is online, although both relay routes respond.
         send('type', 'CLIP via:relay is:online stu')
@@ -213,6 +307,22 @@ def run(binary, work, screenshots, jwm):
         snapshot(dialog('Connection failed'), 'offline')
         send('key', 'Return')
         win = dialog()
+        # Back restores the failed computer. A change made while Retry is
+        # offered must invalidate the attempt before any connection starts.
+        send('key', 'F2')
+        dialog('Options · Laptop')
+        send('key', 'Escape')
+        dialog()
+        send('key', 'Return')
+        dialog('Connection failed')
+        cmd(binary, 'profile', 'remove', 'Laptop')
+        laptop = ['--relay', f'Laptop@{endpoint}', '--key-file', keys / 'hosts/Laptop.key',
+                  '--relay-key-file', access]
+        cmd(binary, 'profile', 'save', 'Laptop', '--', 'connect', '--view-only', *laptop)
+        send('key', 'Tab', 'Return')
+        dialog('Remote Control needs attention')
+        send('key', 'Return')
+        win = dialog()
         send('key', 'Tab', 'Tab')
         snapshot(win, 'tools')
         send('type', 'laptop')
@@ -234,8 +344,9 @@ def run(binary, work, screenshots, jwm):
             send('mousemove', '--window', confirm, '790', '255', 'mousedown', '1',
                  'mousemove', '--window', confirm, '60', '50', 'mouseup', '1')
             dialog('Remove saved connection?')
-            if remove:
-                send('key', 'Tab')
+            send('key', 'Tab')
+            if not remove:
+                lock_shortcut('Remove saved connection?')
             send('key', 'Return')
             dialog()
             assert ('travel' in cmd(binary, 'profile', 'list')) != remove
@@ -248,7 +359,7 @@ def run(binary, work, screenshots, jwm):
         send('key', 'Return')
         dialog()
         cmd(binary, 'profile', 'remove', 'studio')
-        cmd(binary, 'profile', 'save', 'studio', '--', 'connect', '--grab-input', '--clipboard', *route)
+        cmd(binary, 'profile', 'save', 'studio', '--', 'connect', *studio)
         send('key', 'Escape')
         assert picker.wait(timeout=10) == 0
         picker = start('preview', 'pick')
@@ -256,6 +367,9 @@ def run(binary, work, screenshots, jwm):
         send('type', 'absent')
         send('key', 'Escape', 'ctrl+Return')
         wait_for('preview', lambda: 'connected; view-only; clipboard off' in log('preview'), picker, host)
+        states = cmd(binary, 'pick', '--list', '--check-status')
+        assert re.search(r'^studio .*Desktop: Busy', states, re.M), states
+        assert picker.poll() is None and host.poll() is None
         close_viewer()
         # A normal connection immediately afterwards retains the original permissions.
         wait_for('second registration', lambda: log('host').count('registered at relay') >= 2, host)
@@ -265,18 +379,41 @@ def run(binary, work, screenshots, jwm):
         wait_for('control', lambda: 'connected; keyboard + pointer; clipboard ' in log('control'),
                  picker, host)
         assert 'clipboard off' not in log('control')
-        # Exercise the actual grab and XTEST edges, not just the mode label.
-        viewer = send('search', '--onlyvisible', '--name', 'JWM Remote')
-        send('windowfocus', '--sync', viewer, 'mousemove', '--window', viewer,
-             '320', '200', 'click', '1')
 
         def held(code):
             return bool(desktop.query_keymap()[code // 8] & (1 << (code % 8)))
 
-        send('keydown', 'Shift_L', 'keydown', 'a')
-        wait_for('remote Shift+A', lambda: held(50) and held(38), picker, host)
-        send('keyup', 'a', 'keyup', 'Shift_L')
-        wait_for('remote key releases', lambda: not held(38) and not held(50), picker, host)
+        def verify_control(size, repaint=False):
+            viewer = send('search', '--onlyvisible', '--name', 'JWM Remote')
+            surface = screen.create_resource_object('window', int(viewer))
+            geometry = surface.get_geometry()
+            assert (geometry.width, geometry.height) == size
+
+            def blue_minus_red():
+                pixel = surface.get_image(500, 300, 1, 1, X.ZPixmap, 0xffffff).data
+                return pixel[0] - pixel[2]
+
+            # Click once as soon as the first desktop image is visible.
+            wait_for('remote desktop pixels', lambda: blue_minus_red() > 50, picker, host)
+            send('windowfocus', '--sync', viewer, 'mousemove', '--window', viewer,
+                 '320', '200', 'click', '1')
+            wait_for('viewer input grab', lambda: '; grabbed -' in send('getwindowname', viewer),
+                     picker, host)
+            send('keydown', 'Shift_L', 'keydown', 'a')
+            wait_for('remote Shift+A', lambda: held(50) and held(38), picker, host)
+            if repaint:
+                # Fitting the initial window must not look like a subsequent
+                # resize that invalidates input on the next desktop frame.
+                desktop.screen().root.change_attributes(background_pixel=0x9e3529)
+                desktop.screen().root.clear_area()
+                desktop.sync()
+                wait_for('desktop redraw', lambda: blue_minus_red() < -50, picker, host)
+                assert held(50) and held(38)
+                assert '; grabbed -' in send('getwindowname', viewer)
+            send('keyup', 'a', 'keyup', 'Shift_L')
+            wait_for('remote key releases', lambda: not held(38) and not held(50), picker, host)
+
+        verify_control((1024, 640))
         # A typing tool can bind the spare on the host. It must neither
         # interrupt control nor turn the spare into a remotely usable key.
         desktop.change_keyboard_mapping(210, [(0xff1b, 0)])
@@ -318,12 +455,16 @@ def run(binary, work, screenshots, jwm):
         pc_modifiers(desktop, level_five=True)
         hints.write_bytes(cached)
         wait_for('upgraded host', lambda: log('host').count('registered at relay') >= 5, host)
+        cmd(binary, 'profile', 'save', 'auto-fit', '--', 'connect', '--grab-input', *route)
         picker = start('upgraded', 'pick')
         dialog()
+        send('type', 'auto-fit')
         send('key', 'Return')
         wait_for('cached keyboard', lambda: 'connected; keyboard + pointer;' in log('upgraded'),
                  picker, host)
+        verify_control((1152, 720), repaint=True)
         close_viewer()
+        cmd(binary, 'profile', 'remove', 'auto-fit')
         assert cmd(binary, 'profile', 'show', 'studio') == original
         # A misleading profile name and a shared TCP endpoint must not turn
         # a direct route into a relay route. Only open Options, never connect.
@@ -342,6 +483,98 @@ def run(binary, work, screenshots, jwm):
         send('key', 'Escape')
         assert picker.wait(timeout=10) == 0
         cmd(binary, 'profile', 'remove', 'relay-box')
+        # An unresponsive relay must not freeze the window, hold a keyboard
+        # grab or keep an exclusive profile lock during a connection check.
+        with socket.socket() as stalled:
+            stalled.bind(('127.0.0.1', 0))
+            stalled.listen()
+            # More stalled IDs than workers ahead of healthy IDs. Ensure peers
+            # sharing a responsive server still receive a timely status.
+            for n in range(6):
+                cmd(binary, 'profile', 'save', f'slow{n}', '--', 'connect', '--relay',
+                    f'A{n}@127.0.0.1:{stalled.getsockname()[1]}', '--relay-key-file', access,
+                    '--key-file', desk)
+                cmd(binary, 'profile', 'save', f'other{n}', '--', 'connect', '--relay',
+                    f'Z{n}@{endpoint}', '--relay-key-file', access, '--key-file', desk)
+            states = cmd(binary, 'pick', '--list', '--check-status')
+            assert states.count('Desktop: Offline') == 6 and states.count('Desktop: Ready') == 1, states
+            assert states.count('Desktop: Unverified') == 6, states
+            picker = start('progress', 'pick')
+            win = dialog()
+            send('key', 'F5', 'F5', 'F5')
+            send('type', 'is:offline other5')
+            filtered_options('other5')
+            for cancel in ('Escape', 'click', 'lock'):
+                dialog()
+                send('type', 'slow0')
+                send('key', 'F2')
+                dialog('Options · slow0')
+                send('key', 'Down', 'Down', 'Return')
+                progress = dialog('Checking connection')
+                assert screen.screen().root.grab_keyboard(
+                    False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime) == X.GrabSuccess
+                screen.ungrab_keyboard(X.CurrentTime)
+                screen.sync()
+                assert cmd(binary, 'profile', 'show', 'slow0')
+                if cancel == 'click':
+                    send('mousemove', '--window', progress, '500', '257', 'click', '1')
+                elif cancel == 'lock':
+                    # The progress window must relinquish focus and the chooser
+                    # must not reopen when JWM locks during a network wait.
+                    path = work / 'jwm-ipc.sock'
+                    with socket.socket(socket.AF_UNIX) as ipc:
+                        ipc.settimeout(5)
+                        ipc.bind(str(path))
+                        ipc.listen(2)
+                        for _ in range(2):
+                            with ipc.accept()[0] as peer:
+                                peer.settimeout(2)
+                                with peer.makefile('rb') as request:
+                                    assert b'get_system_ui' in request.readline(512)
+                                peer.sendall(b'{"success":true,"data":{"active":true,"kind":"lock_screen"}}\n')
+                        assert picker.wait(timeout=5) == 0
+                    path.unlink()
+                else:
+                    send('key', 'Escape')
+            for n in range(6):
+                cmd(binary, 'profile', 'remove', f'slow{n}')
+                cmd(binary, 'profile', 'remove', f'other{n}')
+        # Retry after the remote host comes online. It must keep the original
+        # one-session view-only restriction even though this profile allows input.
+        cmd(binary, 'profile', 'save', 'retry-laptop', '--', 'connect', '--grab-input',
+            '--clipboard', *laptop)
+        picker = start('retry', 'pick')
+        dialog()
+        send('type', 'retry-laptop')
+        send('key', 'ctrl+Return')
+        dialog('Connection failed')
+        returning = start('laptop-host', 'host', '--capture-source', 'root', '--allow-input',
+                          '--allow-clipboard', *laptop, on=source)
+        wait_for('laptop registration', lambda: 'registered at relay' in log('laptop-host'), returning)
+        send('key', 'Tab', 'Return')
+        wait_for('view-only retry', lambda: 'connected; view-only; clipboard off' in log('retry'),
+                 picker, returning)
+        close_viewer()
+        assert json.loads(cmd(binary, 'profile', 'show', 'retry-laptop'))['viewer']['clipboard']
+        cmd(binary, 'profile', 'remove', 'retry-laptop')
+        # A narrow laptop has room for two header shortcuts. Leave setup
+        # and phone visible and keep all other tools available by keyboard.
+        cmd('xrandr', '--setmonitor', 'MEDIUM', '640/172x480/128+0+0', 'screen')
+        send('mousemove', '100', '100')
+        picker = start('medium', 'pick')
+        for x, title in [('292', 'Set up a computer'), ('450', 'Phone connection')]:
+            win = dialog()
+            geometry = screen.create_resource_object('window', int(win)).get_geometry()
+            assert (geometry.width, geometry.height) == (592, 416)
+            send('mousemove', '--window', win, x, '34', 'click', '1')
+            dialog(title)
+            send('key', 'Escape')
+        win = dialog()
+        send('key', 'F5')
+        snapshot(win, 'medium')
+        send('key', 'Escape')
+        assert picker.wait(timeout=10) == 0
+        cmd('xrandr', '--delmonitor', 'MEDIUM')
         # The smallest supported monitor still has a reachable row and footer.
         cmd('xrandr', '--setmonitor', 'SMALL', '320/86x240/64+0+0', 'screen')
         send('mousemove', '100', '100')
@@ -349,6 +582,12 @@ def run(binary, work, screenshots, jwm):
         win = dialog()
         geometry = screen.create_resource_object('window', int(win)).get_geometry()
         assert (geometry.width, geometry.height) == (320, 240)
+        send('key', 'F1')
+        guide = dialog('Remote Control guide')
+        send('mousemove', '--window', guide, '150', '110', 'click', '5', 'key', 'Page_Down')
+        snapshot(guide, 'compact-guide')
+        send('key', 'Escape')
+        win = dialog()
         # The last token of a long query stays visible next to the clear button.
         send('type', '--delay', '65' if screenshots else '12', 'via:relay is:unknown in:saved studio')
         snapshot(win, 'compact-filter')
@@ -362,7 +601,7 @@ def run(binary, work, screenshots, jwm):
         snapshot(dialog(), 'compact')
         send('key', 'Escape')
         assert picker.wait(timeout=10) == 0
-        print('Quick add, status, search, safe edits, view-only connection and small screen passed.')
+        print('Hub shortcuts, status filters, diagnostics, retry, safe edits, viewer and compact layout passed.')
 
 
 if __name__ == '__main__':

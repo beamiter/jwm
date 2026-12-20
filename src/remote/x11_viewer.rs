@@ -838,12 +838,25 @@ fn configured_viewer_dimensions(width: u16, height: u16) -> RemoteResult<(u16, u
 /// Share of the local monitor a new viewer window may ask for, per axis.
 const INITIAL_WINDOW_PERCENT: u32 = 90;
 
+/// Negotiate the same box that window creation will use. Starting with the
+/// entire monitor and shrinking after presentation used to cause a geometry
+/// change (and thus a forced input release) just after the first click.
+fn initial_window_bounds(monitor: (u16, u16)) -> (u16, u16) {
+    let bound = |axis| (u32::from(axis) * INITIAL_WINDOW_PERCENT / 100) as u16;
+    let bounds = (bound(monitor.0), bound(monitor.1));
+    if bounds.0 == 0 || bounds.1 == 0 {
+        monitor
+    } else {
+        bounds
+    }
+}
+
 /// Size a new viewer window: the first frame, shrunk to fit inside
 /// `INITIAL_WINDOW_PERCENT` of `monitor` with its aspect kept, never enlarged.
 fn fit_initial_window(frame: (u16, u16), monitor: (u16, u16)) -> (u16, u16) {
     let (frame_width, frame_height) = (u64::from(frame.0), u64::from(frame.1));
-    let bound_width = u64::from(monitor.0) * u64::from(INITIAL_WINDOW_PERCENT) / 100;
-    let bound_height = u64::from(monitor.1) * u64::from(INITIAL_WINDOW_PERCENT) / 100;
+    let (width, height) = initial_window_bounds(monitor);
+    let (bound_width, bound_height) = (u64::from(width), u64::from(height));
     if bound_width == 0
         || bound_height == 0
         || frame_width == 0
@@ -953,7 +966,7 @@ pub(crate) fn initial_viewport(
     if monitor.2 == 0 || monitor.3 == 0 {
         return Err(invalid_data("local monitor has an empty dimension").into());
     }
-    Ok((monitor.2, monitor.3))
+    Ok(initial_window_bounds((monitor.2, monitor.3)))
 }
 
 /// Select only currently visible monitor bounds for an explicit position.
@@ -1008,7 +1021,7 @@ pub(crate) fn initial_viewport_with_position(
         (screen.width_in_pixels, screen.height_in_pixels),
         position,
     )?;
-    Ok((target.bounds.2, target.bounds.3))
+    Ok(initial_window_bounds((target.bounds.2, target.bounds.3)))
 }
 
 pub(super) fn initial_embedded_viewport(
@@ -6605,6 +6618,19 @@ mod tests {
             b"ubuntu@desk2 - JWM Remote - view-only",
             "ubuntu@desk"
         ));
+    }
+
+    #[test]
+    fn initial_negotiation_and_default_window_share_one_box() {
+        for (monitor, expected) in [
+            ((1280, 800), (1152, 720)),
+            ((1920, 1080), (1728, 972)),
+            ((1366, 768), (1229, 691)),
+            ((1, 1), (1, 1)),
+        ] {
+            assert_eq!(initial_window_bounds(monitor), expected);
+            assert_eq!(startup_window_size(expected, monitor, None), expected);
+        }
     }
 
     #[test]

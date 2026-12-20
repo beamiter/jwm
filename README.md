@@ -491,9 +491,10 @@ report to a public issue.
 
 ## Control JWM from a phone
 
-On the X11 desktop, open **Remote Control → Share with phone…**. Choose
+On the X11 desktop, open **Remote Control** and press **Ctrl+P**. Choose
 **Trusted Wi-Fi** on the same network or **Internet relay** for mobile data.
-The relay needs a [phone port](docs/remote-control.md#phone-relay). On a
+The relay needs a [phone port](docs/remote-control.md#phone-relay). Use
+**Test phone relay…** to check HTTPS without sharing the screen. On a
 multi-monitor desktop, choose one screen or the whole desktop. Select
 **View only** (default) or **Allow control** for this session.
 
@@ -501,12 +502,13 @@ Scan the QR code and verify the HTTPS certificate. **Internet relay**
 pairs this browser automatically. Bookmark the resulting page to reconnect
 to the same computer. Use **One-time relay** or **Trusted Wi-Fi** for an
 eight-digit PIN session. Tap **断开** to disconnect. Stop sharing on the
-computer, or use **Forget paired phone** to revoke access.
+computer, or use **Forget paired phone** to revoke access. **Reopen** lets
+you share a saved display again after confirming this session’s permissions.
 
 Pinch to zoom from 1× to 5×. In control mode, use two fingers to pan
 while zoomed in. Tap the percentage to return to 1× and scroll with
-two fingers. Turn on **精细触控板** in session details to aim with a
-crosshair, or tap **更多** for navigation and editing shortcuts. Copy
+two fingers. Tap **直触** for a precision trackpad and **拖动** for a
+one-finger drag. Tap **更多** for navigation and editing shortcuts. Copy
 and paste use the remote computer's clipboard.
 
 This terminal command starts a controllable session on a trusted LAN.
@@ -544,9 +546,11 @@ key) to release the local keyboard and pointer.
 Press **Super+R** on JWM X11 or open **Remote Control** from the launcher.
 Existing shortcuts take priority. Type to search, then press **Enter** to
 connect or **Ctrl+Enter** for one view-only session with clipboard sharing
-off. **F5** checks which saved relay IDs are online. Use **F2** to manage
+off. **F1** shows the shortcuts. **F5** checks which saved relay IDs
+are ready or busy. Older relays report only online or offline.
+Use **F2** to diagnose or manage
 a saved connection and **Left/Right** to adjust its image quality.
-Combine search terms with `is:online`, `is:offline` or `is:unknown` to
+Combine search terms with `is:ready`, `is:busy`, `is:online`, `is:offline` or `is:unknown` to
 filter saved computers by the last relay check. Try `in:saved via:relay`
 to find saved relay connections or `in:tools phone` to start phone sharing.
 See the [Remote Control Hub guide](docs/remote-control.md#remote-control-hub).
@@ -557,6 +561,18 @@ choose **Shared displays → All displays** on the host. In the viewer, use
 
 Closing the SSH viewer stops its temporary host. Both machines need compatible
 `jwm-remote` versions.
+
+**Adding a desktop to your relay?** In Remote Control, press **Ctrl+J**
+on the controller and choose **Invite a new desktop…**. Transfer the
+encrypted `.jwminvite` and its passphrase separately. On the new computer,
+press **Ctrl+J**, choose **Join as a desktop…** and review the sharing
+options. Joining leaves the desktop private until you start sharing.
+[Add a computer](docs/remote-control.md#add-a-computer) ·
+[新电脑加入指南](docs/remote-onboarding.zh-CN.md)
+
+For a standalone X11 build, use the [desktop and server packages](docs/remote-packages.zh-CN.md).
+The desktop installer needs no administrator access. The server package
+keeps relay keys and phone routes outside the archive.
 
 **Moving to a new controller?** In Remote Control, choose **Back up** (Ctrl+B)
 on the old machine. Copy the encrypted `.jwmremote` file to Downloads on the new

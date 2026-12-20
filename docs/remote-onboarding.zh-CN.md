@@ -1,0 +1,85 @@
+# 公网中继加入新电脑与换机
+
+两台电脑都需要新版 **Remote Control**，可随 JWM 安装，也可安装桌面独立包。被控电脑需要 X11 图形会话，登录后自动共享还需要 **JWM X11**。中继已部署时，桌面端使用同一个中继地址和访问密钥，通常只需能向外连接 TCP 48221。中继服务器无需为每台新电脑单独开端口。尚未部署时请先看[中继服务器配置](remote-relay-server.zh-CN.md)。
+
+打开 **Remote Control**，按 **Ctrl+J**，或选择 **Set up a computer…**。已有的 Alt+R 等自定义快捷键会保留。新版 JWM X11 在快捷键可用时默认用 Super+R，也可以运行 `jwm-remote pick`。独立包可用 `"$HOME/.local/bin/jwm-remote" pick`，下文命令中的 `jwm-remote` 也可以换成该程序的完整路径。
+
+| 你要做什么 | 在哪台电脑操作 | 选择 |
+| --- | --- | --- |
+| 控制一台新电脑 | 现在用来控制其他电脑的电脑 | **Invite a new desktop…**，生成 `.jwminvite` |
+| 让新电脑加入 | 新的被控电脑 | **Join as a desktop…**，打开 `.jwminvite` |
+| 开始共享已加入的电脑 | 被控电脑 | **Share this desktop…** |
+| 让另一台控制端也能连接某台电脑 | 旧控制端 | **Back up one connection…**，生成 `.jwmremote` |
+| 把同一中继的全部已保存连接迁走 | 旧控制端 | 在 Remote Control 主界面按 **Ctrl+B** |
+| 导入已有连接 | 新控制端 | **Restore connections…**，或主界面按 **Ctrl+R** 打开 `.jwmremote` |
+
+手机请用[扫码配对](remote-phone.zh-CN.md)。电脑邀请和备份都不包含手机配对信息。
+
+![控制端的电脑设置菜单](images/remote-onboarding-menu.png)
+
+## 从家里控制办公室的新电脑
+
+### 在家里的控制端生成邀请
+
+1. 选择 **Invite a new desktop…**。已有默认中继时会自动使用。首次配置需输入中继的主机名或 IP，可附端口，如 `relay.example.org:48221`。准备好中继管理员提供的私有 `relay.key`，放入下载目录或输入文件路径。文件应由本人拥有，权限为 `0600`。只选择中继访问密钥，切勿选择已有的桌面密钥。
+2. 给新电脑指定一个唯一的设备 ID，如 `office.pc`。长度为 1 到 48 个字符，以英文字母或数字开头，还可包含点、短横线和下划线。另填本地连接名称，默认将点改为短横线，示例中为 `office-pc`。
+3. **View only** 会保存只读连接。需要操作远程键鼠时选择 **Request control**，办公室电脑还需单独授权。此处设置仅影响本地连接，无法限制其他控制端或命令行客户端的请求。
+4. 输入两次至少 12 个字符的独立密码。将下载目录中的 `.jwminvite` 文件私下传到办公室电脑的下载目录，通过另一种可信方式传递密码。
+
+### 在办公室电脑上确认并共享
+
+1. 选择 **Join as a desktop…**，选中邀请，输入密码。列表会查找下载目录、桌面和主目录中的邀请。也可在 **Other file…** 中输入文件路径。
+2. 确认设备 ID 和中继地址都正确，再点 **Join**。这一步保存密钥并检查中继。默认选中的 **Done** 保持现有共享状态，新电脑不会自动开始共享。
+3. 首次连接建议选择 **Share one session…**。默认仅观看，需要键鼠时选择 **Allow control**。多屏时默认只选一个屏幕，选择 **All displays** 才允许在各个屏幕和合并桌面之间切换。确认后，屏幕右上角出现 **Stop sharing**。
+4. 回到家里的电脑，在 Remote Control 中选择 `office-pc` 连接。观看者断开、办公室电脑进入 JWM 锁屏、点击 **Stop sharing** 或关闭共享窗口，都会结束这次前台共享。下次只需在办公室电脑选择 **Share this desktop…**，无需重复加入。
+
+![新电脑已加入，默认选择 Done，不启用新的共享](images/remote-onboarding-joined.png)
+
+单次共享时，右上角的状态条会显示连接进度。**Waiting for viewer** 表示中继已登记这台电脑，**Reconnecting…** 表示正在重新连接中继。对方通过桌面验证后才会显示 **Viewer connected**，下方的 **View only**、**Pointer only** 或 **Control** 表示本次实际开放的权限。即使你允许控制，对方选择只读时也只能观看。
+
+**键盘输入会发往当前聚焦的窗口，即使它位于另一块屏幕上。** 向导只设置画面和键鼠权限，不开启剪贴板。被控端选择 **View only** 才能确保本次共享不接受键鼠操作。
+
+确需无人值守时，先确认被控电脑使用 **JWM X11** 且 systemd 用户图形会话已激活。在被控电脑选择 **Share after login…**，核对授权后点 **Enable**。这会使用 systemd 用户服务立即启动共享，并在后续 JWM X11 登录时自动启动。**锁屏期间服务也可能继续可用。**
+
+新版向导启用的后台服务在启动时只接受一个可识别的 JWM X11 会话。同一账号同时登录了多个 JWM X11 桌面时，请在目标桌面选择 **Share one session…**。其他 X11 桌面也可选择单次共享。
+
+要关闭后台共享，请在被控端打开 **Remote Control → Ctrl+J → Turn off background sharing…**，确认断开现有观看者并移除服务。密钥和连接仍会保留。自定义服务应通过原有管理方式维护。
+
+如果希望双方互相控制，可在办公室电脑上用另一个唯一 ID 发出新邀请，家里的电脑再按上面的步骤加入。每一端独立选择是否共享和允许输入。
+
+## 更换控制端
+
+只迁移一台电脑时选择 **Back up one connection…**，选中对应连接并设置独立密码。迁移同一中继下所有已保存的连接用 **Ctrl+B**。将 `.jwmremote` 放入新控制端下载目录，按 **Ctrl+R**，核对连接后选择 **Restore**。恢复不会给新控制端设置被控 ID，不会导入剪贴板授权或本地显示器路径，也不会开启共享。已有相同连接的本地偏好会保留。
+
+**两类文件均可重复使用，不会自动过期。** 邀请和单台备份都包含中继密钥和相应桌面密钥。只把文件交给受信任的人。完成后移除下载目录和传输渠道里不需要的副本，确需保留时分开保存文件与密码。
+
+- 弄丢文件但仍保有控制端时，可以为原电脑、原 ID 重新签发邀请。仍有原桌面密钥时会复用它。相同文件可在同一台电脑上再次导入。请勿让两台不同的被控电脑使用同一 ID。
+- 若怀疑密钥泄露，请先停止相关共享，再与中继管理员协调更换中继密钥及涉及的桌面密钥，更新所有需要访问的设备。删除本地连接、删除旧文件或重新生成同一 ID 的邀请都不能撤销已泄露的密钥。
+
+## 在终端操作
+
+在控制端运行以下命令，按提示设置文件密码。设备 ID 与本地名称可以不同。示例给新连接保存只读偏好。要请求操作键鼠，可省略 `--view-only`，并在被控端授权。重新签发会保留已有连接的本地偏好。没有预先安装密钥时，用 `--relay-key-file /绝对路径/relay.key` 指定已有文件，后续请保留该路径。
+
+```bash
+jwm-remote invite office.pc --name office-pc --relay relay.example.org:48221 \
+  --view-only --output office.jwminvite
+```
+
+复制文件后，在新电脑上加入、检查并开始一次只读共享。示例中的命令行共享会显示整个桌面。需要限制屏幕时加 `--monitor 屏幕名`，允许切换所有屏幕时加 `--share-all-monitors`。需要控制时还要在被控端显式加 `--allow-input`。
+
+```bash
+jwm-remote enroll --file office.jwminvite
+jwm-remote doctor --relay
+jwm-remote host --relay office.pc --once
+```
+
+离线配置可加 `enroll --offline`。旧版的 `jwm-remote invite ID` 与 `jwm-remote enroll` 仍支持一行 `jwmr1-` 邀请，它包含完整密钥，切勿写入命令参数、日志或截图。旧版客户端需要升级后才能识别加密邀请文件。
+
+## 常见问题
+
+- **中继显示在线但不能连接**。在控制端运行 `jwm-remote doctor --relay office.pc`。新中继可区分等待观看者和正忙，旧中继只报告已注册。设备在线并不能证明桌面密钥匹配，连接时才会验证。
+- **连接名称已占用**。更换本地名称，命令行可用 `--name`。若设备 ID 已在中继注册，请核实是哪台电脑在共享，避免误用别人的 ID。
+- **中继、桌面密钥或本机身份冲突**。图形向导保留原配置，不会覆盖。先核对是否选错了文件。命令行 `enroll --force` 会替换本机不同的密钥和中继设置，可能影响既有连接，仅适合明确要切换身份的情况。
+- **配置损坏或密钥丢失，想先停止共享**。在被控端打开 **Remote Control → Ctrl+J → Turn off background sharing…**，确认关闭 JWM 创建的后台服务。即使 `relay.toml` 已损坏或缺少 `relay.key`，也可以先关闭服务再修复配置。自定义服务及有额外覆盖配置的服务需通过原有管理方式关闭。
+- **升级后无法开始共享**。先关闭旧面板，重新打开 **Remote Control**。若旧版留下异常自启动项，在被控电脑运行 `jwm-remote autostart status`，再用 `systemctl --user cat jwm-remote-host.service` 检查服务和覆盖配置。仅当确认服务由 JWM 自动生成、没有自定义修改或覆盖配置，且 `ExecStart` 的程序路径以 `jwm-remote (deleted)` 结尾时，再运行 `jwm-remote autostart remove`。这会断开该服务的现有观看者并移除启动项。随后按需在新面板中重新授权。
+- **加入后中继不可达**。已确认的配置会保留。检查地址、端口、服务和防火墙，恢复后从 **Share this desktop…** 重试。

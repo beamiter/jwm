@@ -1158,6 +1158,17 @@ impl ViewportPolicy {
             Self::NativeSizeFollow => None,
         }
     }
+    /// An automatic X11 window follows the first frame's aspect ratio. When
+    /// that frame already fits the negotiated box, narrowing the unused axis
+    /// can only cause a redundant geometry change on the host. A different
+    /// actual window size (tiling, monitor changes) is still reported.
+    fn fitted_frame(self, bounds: (u16, u16), frame: (u16, u16)) -> Option<(u16, u16)> {
+        (matches!(self, Self::Fit(super::quality::StreamQuality::Auto))
+            && frame.0 <= bounds.0
+            && frame.1 <= bounds.1)
+            .then_some(frame)
+    }
+
     fn report(
         self,
         writer: &mut impl RecordWriter,
@@ -1300,7 +1311,13 @@ fn run_client_session(
             false,
         ),
     };
-    if let Some(viewer) = recovery_window.as_deref().and_then(Option::as_ref) {
+    let restored = recovery_window.as_deref().and_then(Option::as_ref);
+    let automatic_input_window = restored.is_none()
+        && request_input
+        && options.viewer_backend == ViewerBackend::X11
+        && options.x11_parent_window.is_none()
+        && options.window_size.is_none();
+    if let Some(viewer) = restored {
         initial_viewport = viewer.viewport();
     }
     let requested_codec = requested_video_codec(&options, preferred);
@@ -1912,8 +1929,14 @@ fn run_client_session(
 
         let pointer_enabled = hello.pointer_enabled && !options.view_only;
         let keyboard_enabled = hello.keyboard_enabled && !options.view_only;
+        let fitted = if automatic_input_window {
+            viewport_policy.fitted_frame(initial_viewport, (initial_width, initial_height))
+        } else {
+            None
+        };
         viewer_loop(
             viewport_policy,
+            fitted,
             &mut viewer,
             &mut writer,
             &state,
@@ -2782,6 +2805,7 @@ fn send_control_action(
 
 fn viewer_loop(
     viewport_policy: ViewportPolicy,
+    mut fitted: Option<(u16, u16)>,
     viewer: &mut Viewer,
     writer: &mut Sender,
     state: &ReceiveState,
@@ -2806,7 +2830,7 @@ fn viewer_loop(
     // Tell the host how much this window can actually show. Without it the
     // host encodes to a fixed width forever, so a small window receives detail
     // it immediately throws away.
-    let mut reported_viewport = None;
+    let mut reported_viewport = fitted;
     let mut source_epoch = 1;
     let mut presented_scope = (1, 1);
     let mut switching = false;
@@ -3685,6 +3709,11 @@ fn viewer_loop(
                         pointer_enabled || keyboard_enabled,
                     )?;
                     viewer.begin_source_change(label)?;
+                    // The initial fit only applies to the first source. Send
+                    // the actual box before switching to a different aspect.
+                    if fitted.take().is_some() {
+                        viewport_policy.report(writer, &mut None, viewer.viewport())?;
+                    }
                     writer.write_message(
                         MessageKind::SourceRequest,
                         &SourceRequest {
@@ -3742,7 +3771,10 @@ fn viewer_loop(
                 // Native keys and capture proofs are anchored to the lease's
                 // host geometry. The managed viewer scales locally until the
                 // host confirms that input authority has ended.
-                wrote |= viewport_policy.report(writer, &mut reported_viewport, viewport)?;
+                if viewport_policy.report(writer, &mut reported_viewport, viewport)? {
+                    fitted = None;
+                    wrote = true;
+                }
             }
         }
         if let Some(clipboard) = clipboard {
@@ -7723,7 +7755,7 @@ fn receive_frame_records(
 
 #[path = "client_connect.rs"]
 mod connect;
-pub(super) use connect::connect_with_timeout;
+pub(super) use connect::{connect_with_timeout, resolve_address};
 
 fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -13068,6 +13100,35 @@ mod follow_viewport_policy_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn first_frame_fit_does_not_renegotiate_until_the_window_really_changes() {
+        let auto = ViewportPolicy::new(false, Default::default());
+        let bounds = (1152, 720);
+        for frame in [bounds, (1152, 648), (405, 720), (640, 480)] {
+            let mut records = Records::default();
+            let mut previous = auto.fitted_frame(bounds, frame);
+            assert_eq!(previous, Some(frame));
+            assert!(!auto.report(&mut records, &mut previous, frame).unwrap());
+            assert!(records.0.is_empty());
+            // A WM override or a later resize must still take effect.
+            assert!(
+                auto.report(&mut records, &mut previous, (700, 500))
+                    .unwrap()
+            );
+            assert_eq!(
+                records.0,
+                [(MessageKind::Viewport, encode_viewport(700, 500).to_vec())]
+            );
+        }
+        for frame in [(1200, 620), (1100, 800)] {
+            assert_eq!(auto.fitted_frame(bounds, frame), None);
+        }
+        let fixed = ViewportPolicy::new(false, crate::remote::quality::StreamQuality::Economy);
+        assert_eq!(fixed.fitted_frame(bounds, (640, 400)), None);
+        let follow = ViewportPolicy::new(true, Default::default());
+        assert_eq!(follow.fitted_frame(bounds, bounds), None);
     }
 
     #[test]

@@ -5,6 +5,8 @@ use super::*;
 use crate::remote::client::{CONNECT_TIMEOUT, connect_with_timeout};
 use std::sync::Mutex;
 
+mod check;
+
 pub struct PhoneRelay {
     target: RelayTarget,
     key: Zeroizing<Vec<u8>>,
@@ -67,7 +69,7 @@ fn register(target: &RelayTarget, key: &[u8], request: &[u8]) -> RemoteResult<(C
     let _deadline = TcpStreamDeadline::arm(control.socket(), SETUP_TIMEOUT)?;
     let (kind, body) = control.reader.read_message().map_err(|error| {
         io::Error::other(format!(
-            "phone registration failed, check the relay version and --phone-listen: {error}"
+            "phone registration failed, check the relay version and configured phone routes: {error}"
         ))
     })?;
     let port = phone_port(kind, &body)?;
@@ -79,10 +81,10 @@ fn phone_port(kind: MessageKind, reply: &[u8]) -> RemoteResult<u16> {
         return Err(invalid_response().into());
     }
     match reply {
-        OFFLINE => Err("phone relay disabled or --phone-id does not match".into()),
-        DUPLICATE => Err("another desktop is already using this phone relay".into()),
+        OFFLINE => Err("phone relay disabled or --phone-id does not match. Check the ID in the server's [phones] settings or relay command.".into()),
+        DUPLICATE => Err("another desktop is already using this phone relay. Stop sharing on this ID before testing or reusing it.".into()),
         BUSY => {
-            Err("cannot bind relay browser port, check --phone-listen and port permissions".into())
+            Err("cannot bind relay browser port. Check the phone route address, port permissions and other services on that port.".into())
         }
         FULL => Err("phone relay is at capacity".into()),
         _ => reply

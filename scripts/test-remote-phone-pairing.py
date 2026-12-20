@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real QR, relay and persistent browser test on two private Xvfb desktops.
 
-Requires ImageMagick, xdotool, Python playwright, pillow and zxing-cpp.
+Requires ImageMagick, xdotool, xrandr, Python playwright, pillow and zxing-cpp.
 Use playwright install chromium or set CHROMIUM_PATH. No real profile is used.
 """
 import argparse
@@ -38,7 +38,9 @@ def run(binary, work, relay_binary):
             cleanup.callback(stop, proc)
             return proc
 
-        key = work / 'relay.key'
+        remote = work / 'config' / 'jwm' / 'remote'
+        remote.mkdir(parents=True, mode=0o700)
+        key = remote / 'relay.key'
         subprocess.run([binary, 'keygen', '--output', key], check=True, env=env, capture_output=True)
         args = ['relay', '--listen', '127.0.0.1:0', '--relay-key-file', key]
         for name in ('office', 'home'):
@@ -46,18 +48,67 @@ def run(binary, work, relay_binary):
         relay = spawn('relay', args, executable=relay_binary)
         endpoint = wait_for('private relay', lambda: re.search(
             r'relay listening on (127\.0\.0\.1:\d+)', (work / 'relay').read_text()), relay)[1]
-        displays = {}
+        displays, servers = {}, {}
         for name in ('office', 'home'):
             server, display = launch()
             cleanup.callback(stop, server)
+            servers[name] = server
             displays[name] = env | {'DISPLAY': display}
+            for label, x, output in [('LEFT', 0, 'screen'), ('RIGHT', 640, 'none')]:
+                assert server.poll() is None
+                subprocess.run(['xrandr', '--setmonitor', label, f'640/170x800/210+{x}+0', output],
+                               env=displays[name], timeout=5, check=True, capture_output=True)
 
         def share(name, control=False):
             args = ['phone', '--remember', '--gui', '--relay', name + '@' + endpoint,
                     '--relay-key-file', key]
             if control:
                 args.append('--allow-input')
+            if name == 'home':
+                args.extend(['--monitor', 'LEFT'])
             return spawn(name, args, displays[name])
+
+        def reopen(name, control):
+            # The shortcut must honor the original route, require a local
+            # permission choice and keep a view-only phone view-only.
+            proc = spawn(name, ['pick'], displays[name])
+
+            def xdo(*args):
+                assert servers[name].poll() is None
+                return subprocess.run(['xdotool', *args], env=displays[name], timeout=5,
+                                      capture_output=True, text=True)
+
+            def dialog(title):
+                wait_for(title, lambda: xdo('search', '--onlyvisible', '--name',
+                                            f'^{title}$').returncode == 0, proc, servers[name])
+
+            dialog('Remote Control')
+            xdo('type', 'phone').check_returncode()
+            xdo('key', 'Return').check_returncode()
+            dialog('Phone connection')
+            if name == 'office':
+                # "home" is already in use. Only the chosen, still idle
+                # office route can pass this test.
+                xdo('type', 'test phone relay').check_returncode()
+                xdo('key', 'Return').check_returncode()
+                dialog('Select phone relay')
+                xdo('type', name).check_returncode()
+                xdo('key', 'Return').check_returncode()
+                for title in ('Relay key file', 'Public host for the phone', 'Phone relay test passed'):
+                    dialog(title)
+                    xdo('key', 'Return').check_returncode()
+                dialog('Remote Control')
+                xdo('key', 'ctrl+p').check_returncode()
+                dialog('Phone connection')
+            xdo('type', 'reopen ' + name).check_returncode()
+            xdo('key', 'Return').check_returncode()
+            dialog('Phone permissions')
+            assert xdo('search', '--onlyvisible', '--name', '^Share with phone$').returncode != 0
+            if control:
+                xdo('key', 'Down').check_returncode()
+            xdo('key', 'Return').check_returncode()
+            dialog('Share with phone')
+            return proc
 
         def scan(name, process):
             def decode():
@@ -95,6 +146,14 @@ def run(binary, work, relay_binary):
             page.wait_for_selector(f'body[data-state="connected"][data-mode="{mode}"]')
             assert page.title().startswith(name + ' ·')
             assert '#' not in page.url and '?' not in page.url
+            if name == 'home':
+                assert page.is_hidden('#display-picker')
+                assert page.locator('#display option').count() == 0
+                assert page.inner_text('#resolution') == '640 × 800'
+            else:
+                page.wait_for_selector('#display-picker')
+                labels = page.locator('#display option').all_text_contents()
+                assert len(labels) == 3 and 'LEFT' in labels[1] and 'RIGHT' in labels[2]
             assert page.evaluate('localStorage.length + sessionStorage.length') == 0
             assert page.evaluate('''() => new Promise((resolve, reject) => {
                 const request = indexedDB.open('jwm-phone-v1');
@@ -108,14 +167,45 @@ def run(binary, work, relay_binary):
                 };
             })''')
 
+        def display(page, value):
+            page.select_option('#display', value)
+            page.wait_for_selector('body[data-state="connected"] #display:enabled')
+            assert page.input_value('#display') == value
+            if value != 'all':
+                box = page.locator('#viewport').bounding_box()
+                assert abs(box['width'] / box['height'] - .8) < .001
+                return (box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+
+        def pointer():
+            assert servers['office'].poll() is None
+            raw = subprocess.check_output(['xdotool', 'getmouselocation', '--shell'],
+                                          env=displays['office'], timeout=5, text=True)
+            return tuple(map(int, re.findall(r'^[XY]=(\d+)$', raw, re.MULTILINE)))
+
         first = phone('first')
         assert home.poll() is None, (work / 'home').read_text()
         assert office.poll() is None, (work / 'office').read_text()
         page = first.pages[0]
+        # A dropped first challenge must not lose the secret before it can
+        # be used. The visible address and the browser's storage stay clean.
+        page.route('**/challenge', lambda route: route.abort('connectionreset'), times=2)
         page.goto(url)
+        page.wait_for_selector('#connect:enabled:text("重试配对")')
+        assert page.url == bookmark and page.is_hidden('#pin')
+        assert page.evaluate('localStorage.length + sessionStorage.length') == 0
+        page.tap('#connect')
         connected(page, 'office', 'control')
+        for index, expected in [('0', 320), ('1', 960)]:
+            x, y = display(page, index)
+            with page.expect_response('**/input') as reply:
+                page.touchscreen.tap(x, y)
+            assert reply.value.status == 204
+            actual_x, actual_y = pointer()
+            assert abs(actual_x - expected) <= 2 and abs(actual_y - 400) <= 2
+        display(page, 'all')
         page.reload()
         connected(page, 'office', 'control')
+        assert page.is_hidden('#bookmark-hint')
         page.tap('#disconnect')
         page.tap('#connect')
         connected(page, 'office', 'control')
@@ -126,9 +216,28 @@ def run(binary, work, relay_binary):
         assert stranger.is_hidden('#remote')
         guest.close()
         assert home.poll() is None, (work / 'home').read_text()
-        page.goto(other)
+        with page.expect_response('**/pair') as result:
+            page.goto(other)
+        # A scoped share must not reveal other monitor names or geometry,
+        # even to the authenticated browser.
+        assert result.value.json().get('layout') is None
         connected(page, 'home', 'view')
         first.close()
+        stop(office)
+        stop(home)
+        assert len(list((remote / 'phones').glob('*/route.json'))) == 2
+        home, office = reopen('home', True), reopen('office', False)
+        resumed = phone('first')
+        page = resumed.pages[0]
+        page.goto(other.partition('#')[0])
+        connected(page, 'home', 'view')
+        page.goto(bookmark)
+        connected(page, 'office', 'view')
+        before = pointer()
+        page.touchscreen.tap(*display(page, '1'))
+        display(page, 'all')
+        assert pointer() == before
+        resumed.close()
         stop(office)
         office = share('office', True)
         wait_for('restarted host', lambda: subprocess.run(
@@ -138,19 +247,32 @@ def run(binary, work, relay_binary):
         page = second.pages[0]
         page.goto(bookmark)
         connected(page, 'office', 'control')
+        assert page.is_hidden('#bookmark-hint')
+        display(page, '1')
+        assert servers['office'].poll() is None
+        subprocess.run(['xrandr', '--delmonitor', 'RIGHT'], env=displays['office'],
+                       timeout=5, check=True, capture_output=True)
+        page.wait_for_selector('body[data-state="connected"] #display-picker[hidden]', state='attached')
+        assert not page.locator('#viewport[data-crop]').count()
+        assert '布局已变' in page.inner_text('#notice')
         subprocess.run([binary, 'phone', '--relay', 'office@' + endpoint, '--forget'],
                        check=True, timeout=5, env=env)
         assert office.wait(timeout=6) == 0
+        assert len(list((remote / 'phones').glob('*/route.json'))) == 1
         office = share('office', True)
         fresh = scan('office', office)
         assert fresh != url and fresh.partition('#')[0] == bookmark
+        # A fresh host rejects the previous page's token. It must not be
+        # silently paired again or display the last frame in the background.
+        page.wait_for_selector('body[data-state="ended"] #connect:enabled')
+        assert page.is_hidden('#remote') and page.get_attribute('#screen', 'src') is None
         page.goto('about:blank')
         page.goto(url)
         page.wait_for_selector('#pair-error:text("已失效")')
         assert page.is_hidden('#remote')
         page.goto(other.partition('#')[0])
         connected(page, 'home', 'view')
-        print('Two QR routes, refresh, disconnect, browser and host restart, isolation and revocation passed.')
+        print('Two QR routes, retry, Hub reopen, multi-display XTEST, hotplug, restart, isolation and revocation passed.')
 
 
 if __name__ == '__main__':

@@ -15,7 +15,7 @@ pub(crate) fn available() -> bool {
 
 // Accept only an exact round trip of our own unit writer. Do not interpret
 // arbitrary systemd units, environment substitutions, or shell expressions.
-fn service_args(text: &str) -> io::Result<Vec<String>> {
+pub(super) fn service_args(text: &str) -> io::Result<Vec<String>> {
     let custom = || {
         invalid_input(
             "This is a custom host service. Change the display options in its ExecStart line instead.",
@@ -44,7 +44,19 @@ fn service_args(text: &str) -> io::Result<Vec<String>> {
         }
         args.push(value);
     }
-    if args.len() < 3 || args[1] != "host" || unit_text(Path::new(&args[0]), &args[2..]) != text {
+    let executable = Path::new(args.first().ok_or_else(custom)?);
+    // An operator may have retained our header but substituted another
+    // program. Permit an installation move and this exact running helper.
+    let known = executable
+        .file_name()
+        .is_some_and(|name| name == "jwm-remote")
+        || std::env::current_exe().is_ok_and(|own| own == executable);
+    if args.len() < 3
+        || !executable.is_absolute()
+        || !known
+        || args[1] != "host"
+        || unit_text(executable, &args[2..]) != text
+    {
         return Err(custom());
     }
     Ok(args.split_off(2))
@@ -149,7 +161,7 @@ pub(crate) fn choose() -> RemoteResult<()> {
             format!("Only {name}. Sharing will be unavailable if it is disconnected.")
         }
     };
-    let executable = std::env::current_exe()?;
+    let executable = crate::child::installed_executable()?;
     let updated = unit_text(
         &executable,
         &autostart_host_args(updated, current_remote_dir)?,
@@ -163,6 +175,11 @@ pub(crate) fn choose() -> RemoteResult<()> {
     );
     if !picker_ui::confirm_action("Change shared displays?", &message, "Apply")? {
         return Ok(());
+    }
+    // The confirmation may have stayed open through an upgrade or a move.
+    // The service must still use the helper the user just reviewed.
+    if crate::child::installed_executable()? != executable {
+        return Err(invalid_input("The helper moved. Close and reopen Remote Control.").into());
     }
     replace_unit(&path, &original, &updated)?;
     let reload =
@@ -204,6 +221,7 @@ mod tests {
         let unit = unit_text(Path::new("/test path/jwm-remote"), &args);
         let parsed = service_args(&unit).unwrap();
         assert_eq!(parsed, args);
+        assert!(service_args(&unit.replace("/test path/jwm-remote", "/bin/other")).is_err());
         assert!(service_args(&(unit + "# custom\n")).is_err());
         assert_eq!(
             without_displays(&parsed).unwrap().0,

@@ -1,23 +1,24 @@
 //! Relay onboarding: invite, enroll, autostart and `doctor --relay`.
 //!
-//! The usual flow for a new machine is one line on each side:
+//! Transfer the encrypted invitation privately and convey its passphrase separately.
 //!
 //! ```text
-//! controller$ jwm-remote invite office-pc      # prints jwmr1-...
-//! new host$   jwm-remote enroll                # paste the line
-//! new host$   jwm-remote autostart install --allow-input
+//! controller$ jwm-remote invite office-pc --output office.jwminvite
+//! new host$   jwm-remote enroll --file office.jwminvite
+//! new host$   jwm-remote host --relay office-pc --once
 //! ```
 
 use super::{Cli, Command, profile_directory, profile_from_command, validated_profile};
 use clap::{Args, Parser, Subcommand};
 use jwm::remote::RemoteResult;
 use jwm::remote::key::load_key_file;
-use jwm::remote::profiles::Store;
-use jwm::remote::relay::{self, ProbeStatus, RelayTarget};
+use jwm::remote::profiles::{Profile, Store, validate_name};
+use jwm::remote::relay::{self, HostStatus, RelayTarget};
 use jwm::remote::relay_setup::{
-    Invite, KeyInstall, RelayConfig, RelayRoute, Role, current_remote_dir, default_desktop_key,
-    desktop_key_path, ensure_private_dir, host_key_for_invite, install_key, load_config,
-    relay_key_path, save_config, validate_id,
+    CONFIG_FILE, Invite, KeyInstall, RelayConfig, RelayRoute, Role, create_config,
+    current_remote_dir, default_desktop_key, desktop_key_path, ensure_private_dir,
+    host_key_for_invite, install_key, load_config, peer_key_path, relay_key_path, save_config,
+    validate_id,
 };
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal};
@@ -28,32 +29,68 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 pub(super) const INVITE_HELP: &str = "\
-Run this on a machine that already reaches the relay (normally the controller).
-It creates jwm/remote/hosts/ID.key, saves a picker profile named ID, and prints
-one line starting with jwmr1-. That line contains the relay key and the new
-desktop key: send it only over a trusted channel (SSH session, password manager,
-end-to-end encrypted chat). Running invite again for the same ID reprints the
-same keys. To revoke a host, delete its hosts/ID.key and profile.
+Run on the controller. Use the same relay key as the relay server.
+  jwm-remote invite office-pc --relay relay.example.org --output office.jwminvite
 
-First time on this machine:
-  jwm-remote keygen --output ~/.config/jwm/remote/relay.key   # the relay server's key
-  jwm-remote invite office-pc --relay 203.0.113.10:48221";
+Transfer the reusable encrypted file privately. Send the passphrase separately.
+It does not expire. Without --output the command prints a secret jwmr1-
+line for direct transfer. Never put it in a command, screenshot or log.
+
+The invitation includes the relay key and one desktop key. Reusing an ID
+reuses that desktop key. Give each new desktop a unique ID. Removing a local
+profile does not revoke keys already given to another computer.";
 
 pub(super) const ENROLL_HELP: &str = "\
-Paste the jwmr1- line from 'jwm-remote invite' when asked (input is hidden on a
-terminal), or pipe it in. Writes jwm/remote/relay.key, desktop.key and
-relay.toml with private permissions. Existing different keys or a different
-default relay are kept unless --force is given.
+On the new desktop run 'jwm-remote enroll --file office.jwminvite' and enter
+its passphrase. Without --file, paste a secret jwmr1- line when prompted.
+Input is hidden in a terminal. You can also pipe one line on stdin.
 
-Afterwards:
-  jwm-remote host --relay ID --allow-input          # share now
-  jwm-remote autostart install --allow-input        # share in every session";
+This saves private relay.key, desktop.key and relay.toml files. It does not
+start sharing. Only enroll invitations from a controller you trust.
+  jwm-remote host --relay ID --once                # one view-only session
+  jwm-remote host --relay ID --once --allow-input  # allow keyboard and mouse";
 
 #[path = "jwm_remote_displays.rs"]
 pub(crate) mod displays;
 
+#[path = "jwm_remote_onboarding.rs"]
+mod onboarding;
+pub(super) use onboarding::onboarding_dialog;
+
 const UNIT_NAME: &str = "jwm-remote-host.service";
 const MAX_TOKEN_LINE: usize = 1024;
+
+/// A dialog can return before the system resolver does. Count the worker
+/// until it actually exits, including cancelled checks and backup receipts.
+pub(super) fn spawn_setup_check(
+    work: impl FnOnce() + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    ACTIVE
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < 2).then_some(n + 1)
+        })
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Previous relay checks are still finishing. Try again shortly.",
+            )
+        })?;
+    let slot = Slot;
+    std::thread::Builder::new()
+        .name("relay-setup-check".into())
+        .spawn(move || {
+            let _slot = slot;
+            work();
+        })
+}
 
 #[derive(Debug, Args)]
 pub(super) struct InviteArgs {
@@ -65,16 +102,28 @@ pub(super) struct InviteArgs {
     /// Relay access key (default: jwm/remote/relay.key).
     #[arg(long, value_name = "PATH")]
     relay_key_file: Option<PathBuf>,
+    /// Save a passphrase-protected invitation. Never overwrites an existing file.
+    #[arg(long, value_name = "FILE")]
+    output: Option<PathBuf>,
+    /// Local picker name (default: ID with dots replaced by dashes).
+    #[arg(long, conflicts_with = "no_profile", value_name = "NAME")]
+    name: Option<String>,
     /// Do not save a picker profile for the new host.
     #[arg(long)]
     no_profile: bool,
-    /// Save the profile as view-only instead of grabbing input.
+    /// Request view-only in a new local profile. The desktop grants permissions.
     #[arg(long, conflicts_with = "no_profile")]
     view_only: bool,
 }
 
 #[derive(Debug, Args)]
 pub(super) struct EnrollArgs {
+    /// Open an encrypted .jwminvite file instead of reading a secret invite line.
+    #[arg(long, value_name = "FILE")]
+    file: Option<PathBuf>,
+    /// Save the configuration without contacting the relay.
+    #[arg(long)]
+    offline: bool,
     /// Replace existing different keys or default relay.
     #[arg(long)]
     force: bool,
@@ -107,90 +156,221 @@ pub(super) enum AutostartAction {
 }
 
 pub(super) fn run_invite(args: InviteArgs) -> RemoteResult<()> {
-    validate_id(&args.id).map_err(invalid_input)?;
     let dir = current_remote_dir()?;
-    ensure_private_dir(&dir)?;
-    let config = load_config(&dir)?;
-    let address = match (&args.relay, &config) {
-        (Some(address), _) => {
-            RelayConfig::new(address, None)
-                .map_err(invalid_input)?
-                .address
+    let directory = profile_directory(None)?;
+    let plan = InvitePlan::prepare(&args, &dir)?;
+    let invite = match &args.output {
+        Some(file) => {
+            ensure_new_file(file)?;
+            let password = crate::backup::new_password()?;
+            let invite = plan.issue(&dir, &directory, Some((file, &password)), false)?;
+            eprintln!("Encrypted invite saved to {}", file.display());
+            eprintln!(
+                "Transfer privately. Send the passphrase separately. The file is reusable and does not expire."
+            );
+            eprintln!("On the new desktop run 'jwm-remote enroll --file FILE'.");
+            invite
         }
-        (None, Some(config)) => config.address.clone(),
-        (None, None) => {
-            return Err(invalid_input(format!(
-                "no default relay in {}; pass --relay HOST[:PORT] once",
-                dir.join(jwm::remote::relay_setup::CONFIG_FILE).display()
-            ))
-            .into());
+        None => {
+            let invite = plan.issue(&dir, &directory, None, false)?;
+            eprintln!(
+                "Secret invite for {}. Paste it into 'jwm-remote enroll' over a trusted channel.",
+                invite.target.as_str()
+            );
+            println!("{}", invite.encode().as_str());
+            invite
         }
     };
-    let target = RelayTarget::try_from(format!("{}@{address}", args.id)).map_err(invalid_input)?;
-    let relay_key_file = absolute(args.relay_key_file.unwrap_or_else(|| relay_key_path(&dir)))?;
-    let relay_key = Zeroizing::new(load_key_file(&relay_key_file).map_err(|error| {
-        invalid_input(format!(
-            "cannot load relay key {}: {error}. Create it once with 'jwm-remote keygen --output {}' and install the same file on the relay server",
-            relay_key_file.display(),
-            relay_key_file.display()
-        ))
-    })?);
-    let (desktop_key_file, desktop_key, reused) = host_key_for_invite(&dir, &args.id)?;
-    let invite = Invite::new(target.clone(), &relay_key, &desktop_key)?;
-
-    if let Some(default) = config {
-        if default.address != address {
-            eprintln!(
-                "Note: the default relay stays {}; this invite uses {address}.",
-                default.address
-            );
-        }
-    } else {
-        save_config(
-            &dir,
-            &RelayConfig::new(&address, None).map_err(invalid_input)?,
-        )?;
-        eprintln!("Saved default relay {address}.");
-    }
-    if reused {
+    if let Some(name) = plan.name {
         eprintln!(
-            "Reusing the existing desktop key {}.",
-            desktop_key_file.display()
+            "In Remote Control, choose {name} to connect to {} once it is shared.",
+            invite.target.id()
         );
-    } else {
-        eprintln!("Created desktop key {}.", desktop_key_file.display());
     }
-    if !args.no_profile {
-        save_invite_profile(
-            &args.id,
-            &target,
-            &relay_key_file,
-            &desktop_key_file,
-            args.view_only,
-        )?;
-    }
-    eprintln!(
-        "\nInvite for {} via {address}. It contains secret keys: send it only over a trusted channel.\n\
-         On the new machine run 'jwm-remote enroll' and paste this line:\n",
-        args.id
-    );
-    println!("{}", invite.encode().as_str());
-    eprintln!(
-        "\nThen on the new machine:\n  jwm-remote host --relay {id} --allow-input\n  jwm-remote autostart install --allow-input   # optional: share in every session\n\
-         Here: jwm-remote connect --relay {id} --grab-input, or pick it in 'jwm-remote pick'.",
-        id = args.id
-    );
     Ok(())
 }
 
-fn save_invite_profile(
-    id: &str,
+fn ensure_new_file(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists. Choose a new file.", path.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+struct InvitePlan {
+    target: RelayTarget,
+    relay_key_file: PathBuf,
+    relay_key: Zeroizing<Vec<u8>>,
+    name: Option<String>,
+    view_only: bool,
+}
+
+impl InvitePlan {
+    fn prepare(args: &InviteArgs, dir: &Path) -> RemoteResult<Self> {
+        validate_id(&args.id).map_err(invalid_input)?;
+        let config = load_config(dir)?;
+        let address = match (&args.relay, &config) {
+            (Some(address), _) => {
+                RelayConfig::new(address, None)
+                    .map_err(invalid_input)?
+                    .address
+            }
+            (None, Some(config)) => config.address.clone(),
+            (None, None) => {
+                return Err(invalid_input(format!(
+                    "no default relay in {}. Pass --relay HOST[:PORT] once",
+                    dir.join(CONFIG_FILE).display()
+                ))
+                .into());
+            }
+        };
+        if config
+            .as_ref()
+            .is_some_and(|c| c.address == address && c.id.as_ref() == Some(&args.id))
+        {
+            return Err(invalid_input(
+                "This computer already uses that relay ID. Choose another ID for the new desktop.",
+            )
+            .into());
+        }
+        let target =
+            RelayTarget::try_from(format!("{}@{address}", args.id)).map_err(invalid_input)?;
+        let relay_key_file = absolute(
+            args.relay_key_file
+                .clone()
+                .unwrap_or_else(|| relay_key_path(dir)),
+        )?;
+        let name = (!args.no_profile).then(|| {
+            args.name
+                .clone()
+                .unwrap_or_else(|| args.id.replace('.', "-"))
+        });
+        if let Some(name) = &name {
+            validate_name(name)?;
+        }
+        let relay_key = Zeroizing::new(load_key_file(&relay_key_file).map_err(|error| {
+            invalid_input(format!(
+                "Cannot load {}. Use the private relay key from your relay administrator. {error}",
+                relay_key_file.display()
+            ))
+        })?);
+        Ok(Self {
+            target,
+            relay_key_file,
+            relay_key,
+            name,
+            view_only: args.view_only,
+        })
+    }
+
+    /// Keep a controller's display, input and clipboard choices on reissue.
+    /// A matching name alone never authorizes switching to a different route.
+    fn profile(
+        &self,
+        dir: &Path,
+        directory: &Path,
+        access_path: &Path,
+    ) -> RemoteResult<Option<(Store, Profile)>> {
+        let Some(name) = &self.name else {
+            return Ok(None);
+        };
+        let profile = invite_profile(
+            &self.target,
+            access_path,
+            &peer_key_path(dir, self.target.id()),
+            self.view_only,
+        )?;
+        let store = Store::init(directory)?;
+        match store.load(name) {
+            Ok(existing) if existing.connection == profile.connection => {
+                if existing.viewer != profile.viewer {
+                    eprintln!("Keeping the existing permissions and viewer settings for {name}.");
+                }
+                Ok(None)
+            }
+            Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!(
+                "Connection {name} already points elsewhere. Choose another name with --name or in Remote Control."
+            )).into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some((store, profile))),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn issue(
+        &self,
+        dir: &Path,
+        directory: &Path,
+        file: Option<(&Path, &str)>,
+        import_relay_key: bool,
+    ) -> RemoteResult<Invite> {
+        // The Downloads file may have changed while the user verified the
+        // relay and chose a passphrase. Never package a different key.
+        if Zeroizing::new(load_key_file(&self.relay_key_file)?) != self.relay_key {
+            return Err(invalid_input("The relay key changed. Start the invitation again.").into());
+        }
+        ensure_private_dir(dir)?;
+        let current = load_config(dir)?;
+        let config = RelayConfig::new(self.target.address(), None).map_err(invalid_input)?;
+        let access_path = if import_relay_key {
+            relay_key_path(dir)
+        } else {
+            self.relay_key_file.clone()
+        };
+        let profile = self.profile(dir, directory, &access_path)?;
+        let (desktop_path, desktop_key, reused) = host_key_for_invite(dir, self.target.id())?;
+        let mut installed = false;
+        let mut saved = None;
+        let mut created_default = false;
+        let result = (|| -> RemoteResult<Invite> {
+            let invite = Invite::new(self.target.clone(), &self.relay_key, &desktop_key)?;
+            if import_relay_key {
+                installed =
+                    install_key(&access_path, &self.relay_key, false)? == KeyInstall::Created;
+            }
+            if let (Some((store, profile)), Some(name)) = (&profile, &self.name) {
+                store.save(name, profile, false)?;
+                saved = Some((store, name));
+            }
+            if current.is_none() {
+                create_config(dir, &config)?;
+                created_default = true;
+            }
+            if let Some((path, password)) = file {
+                invite.write(path, password)?;
+            }
+            Ok(invite)
+        })();
+        if result.is_err() {
+            if created_default {
+                let _ = std::fs::remove_file(dir.join(CONFIG_FILE));
+            }
+            if let Some((store, name)) = saved {
+                let _ = store.remove(name);
+            }
+            if installed {
+                let _ = std::fs::remove_file(access_path);
+            }
+            if !reused {
+                let _ = std::fs::remove_file(desktop_path);
+            }
+        } else if reused {
+            eprintln!("Reusing the existing desktop key for {}.", self.target.id());
+        }
+        result
+    }
+}
+
+fn invite_profile(
     target: &RelayTarget,
     relay_key_file: &Path,
     desktop_key_file: &Path,
     view_only: bool,
-) -> RemoteResult<()> {
-    let mut arguments: Vec<OsString> = vec![
+) -> RemoteResult<Profile> {
+    let arguments: Vec<OsString> = vec![
         "jwm-remote".into(),
         "connect".into(),
         "--relay".into(),
@@ -199,108 +379,115 @@ fn save_invite_profile(
         relay_key_file.into(),
         "--key-file".into(),
         desktop_key_file.into(),
-    ];
-    arguments.push(
         if view_only {
             "--view-only"
         } else {
             "--grab-input"
         }
         .into(),
-    );
-    let profile = validated_profile(profile_from_command(
+    ];
+    validated_profile(profile_from_command(
         Cli::try_parse_from(arguments)?.command,
-    )?)?;
-    let store = Store::init(&profile_directory(None)?)?;
-    match store.load(id) {
-        Ok(existing) if existing == profile => eprintln!("Picker profile {id} is up to date."),
-        Ok(_) => eprintln!(
-            "Picker profile {id} already exists with other settings; left unchanged. Remove it with 'jwm-remote profile remove {id}' and run invite again to refresh it."
-        ),
-        Err(_) => {
-            store.save(id, &profile, false)?;
-            eprintln!("Saved picker profile {id}.");
-        }
-    }
-    Ok(())
+    )?)
 }
 
 pub(super) fn run_enroll(args: EnrollArgs) -> RemoteResult<()> {
-    let line = read_token()?;
-    let invite: Invite = line.parse().map_err(invalid_input)?;
-    let id = invite.target.id().to_owned();
-    let address = invite.target.address().to_owned();
-    let dir = current_remote_dir()?;
-    ensure_private_dir(&dir)?;
-
-    let existing = load_config(&dir)?;
-    let wanted = RelayConfig {
-        address: address.clone(),
-        id: Some(id.clone()),
+    let invite = match &args.file {
+        Some(path) => Invite::read(path, &read_secret_line("Invite passphrase: ")?)?,
+        None => read_token()?.parse::<Invite>().map_err(invalid_input)?,
     };
-    if let Some(existing) = &existing {
-        let conflict = existing.address != wanted.address
-            || existing.id.as_ref().is_some_and(|old| *old != id);
-        if conflict && !args.force {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "this machine is already set up for {}{}; pass --force to switch to {id}@{address}",
-                    existing.id.as_deref().map(|id| format!("{id}@")).unwrap_or_default(),
-                    existing.address
-                ),
-            )
-            .into());
+    let dir = current_remote_dir()?;
+    enroll(&dir, &invite, args.force)?;
+    let id = invite.target.id();
+    eprintln!(
+        "Default relay {}, this host's ID {id}.",
+        invite.target.address()
+    );
+    if !args.offline {
+        match relay::probe_status(&invite.target, &relay_key_path(&dir)) {
+            Ok(HostStatus::Free) => eprintln!("Relay check: authenticated, ID {id} is free."),
+            Ok(_) => eprintln!(
+                "Relay check: authenticated. A host is already online as {id}. Stop that host before sharing."
+            ),
+            Err(error) => eprintln!(
+                "Relay check failed: {error}\nKeys are saved. Check the relay address, port and firewalls, then run 'jwm-remote doctor --relay'."
+            ),
         }
     }
-    // Check every key before writing anything, so a refusal changes nothing.
-    let relay_path = relay_key_path(&dir);
-    let desktop_path = desktop_key_path(&dir);
-    if !args.force {
-        for (path, key) in [
-            (&relay_path, &invite.relay_key),
-            (&desktop_path, &invite.desktop_key),
-        ] {
-            if path.exists() && load_key_file(path)?.as_slice() != key.as_slice() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!(
-                        "{} already holds a different key; pass --force to replace it",
-                        path.display()
-                    ),
-                )
-                .into());
+    eprintln!(
+        "To share one view-only session, run 'jwm-remote host --relay {id} --once'. Add --allow-input for control."
+    );
+    Ok(())
+}
+
+fn enroll(dir: &Path, invite: &Invite, force: bool) -> RemoteResult<()> {
+    let id = invite.target.id();
+    let address = invite.target.address();
+    ensure_private_dir(dir)?;
+    let existing = load_config(dir)?;
+    let wanted = RelayConfig::new(address, Some(id.to_owned())).map_err(invalid_input)?;
+    if let Some(existing) = &existing
+        && !force
+        && (existing.address != wanted.address
+            || existing.id.as_deref().is_some_and(|old| old != id))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "This computer is set up for {}{}. Nothing was replaced. Use 'enroll --force' only to switch to {id}@{address}.",
+                existing.id.as_deref().map(|id| format!("{id}@")).unwrap_or_default(),
+                existing.address
+            ),
+        ).into());
+    }
+    let keys = [
+        (relay_key_path(dir), &invite.relay_key),
+        (desktop_key_path(dir), &invite.desktop_key),
+    ];
+    // Preflight both paths, including dangling links, before installing either key.
+    let mut previous = Vec::new();
+    for (path, key) in &keys {
+        let saved = match std::fs::symlink_metadata(path) {
+            Ok(_) => Some(Zeroizing::new(load_key_file(path)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if !force && saved.as_ref().is_some_and(|prior| prior != *key) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!(
+                "{} already holds a different key. Nothing was replaced. Use 'enroll --force' only to replace it.",
+                path.display()
+            )).into());
+        }
+        previous.push(saved);
+    }
+    let mut changed = Vec::new();
+    let result = (|| -> RemoteResult<()> {
+        for (index, (path, key)) in keys.iter().enumerate() {
+            if install_key(path, key, force)? != KeyInstall::Unchanged {
+                changed.push(index);
+            }
+        }
+        if existing.is_none() {
+            create_config(dir, &wanted)?;
+        } else if existing.as_ref() != Some(&wanted) {
+            save_config(dir, &wanted)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for index in changed {
+            let path = &keys[index].0;
+            match &previous[index] {
+                Some(key) => {
+                    let _ = install_key(path, key, true);
+                }
+                None => {
+                    let _ = std::fs::remove_file(path);
+                }
             }
         }
     }
-    for (label, path, key) in [
-        ("relay key", &relay_path, &invite.relay_key),
-        ("desktop key", &desktop_path, &invite.desktop_key),
-    ] {
-        let action = match install_key(path, key, args.force)? {
-            KeyInstall::Created => "installed",
-            KeyInstall::Unchanged => "already present",
-            KeyInstall::Replaced => "replaced",
-        };
-        eprintln!("{label} {action}: {}", path.display());
-    }
-    if existing.as_ref() != Some(&wanted) {
-        save_config(&dir, &wanted)?;
-    }
-    eprintln!("Default relay {address}, this host's ID {id}.");
-    match relay::probe(&invite.target, &relay_path) {
-        Ok(ProbeStatus::Free) => eprintln!("Relay check: authenticated, ID {id} is free."),
-        Ok(ProbeStatus::HostOnline) => {
-            eprintln!("Relay check: authenticated; warning: a host is already online as {id}.")
-        }
-        Err(error) => eprintln!(
-            "Relay check failed: {error}\n  Keys are saved; check the relay address, port 48221 and firewalls, then run 'jwm-remote doctor --relay'."
-        ),
-    }
-    eprintln!(
-        "\nShare this desktop now:\n  jwm-remote host --relay {id} --allow-input\nOr in every graphical session:\n  jwm-remote autostart install --allow-input"
-    );
-    Ok(())
+    result
 }
 
 /// One token line from stdin; hidden while typing on a terminal.
@@ -382,19 +569,15 @@ pub(super) fn run_autostart(action: AutostartAction) -> RemoteResult<()> {
             host_args,
         } => {
             let host_args = autostart_host_args(host_args, current_remote_dir)?;
-            if unit.exists() && !replace {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} exists; pass --replace to rewrite it", unit.display()),
-                )
-                .into());
+            let executable = crate::child::installed_executable()?;
+            if executable
+                .to_str()
+                .is_none_or(|s| s.chars().any(char::is_control))
+            {
+                return Err(invalid_input("The helper path must be a single UTF-8 line.").into());
             }
-            let executable = std::env::current_exe()?;
             let text = unit_text(&executable, &host_args);
-            if let Some(parent) = unit.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&unit, text)?;
+            write_unit(&unit, &text, replace)?;
             eprintln!("Wrote {}", unit.display());
             eprintln!(
                 "  ExecStart: {} host {}",
@@ -407,8 +590,22 @@ pub(super) fn run_autostart(action: AutostartAction) -> RemoteResult<()> {
                 );
                 return Ok(());
             }
-            systemctl(&["daemon-reload"])?;
-            systemctl(&["enable", "--now", UNIT_NAME])?;
+            if let Err(error) = systemctl(&["daemon-reload"]) {
+                if !replace {
+                    let _ = std::fs::remove_file(&unit);
+                }
+                return Err(error.into());
+            }
+            if let Err(error) = systemctl(&["enable", "--now", UNIT_NAME]) {
+                if !replace {
+                    systemctl(&["disable", "--now", UNIT_NAME]).map_err(|rollback| {
+                        io::Error::other(format!("{error}. Could not confirm that sharing stopped ({rollback}). Check 'jwm-remote autostart status'."))
+                    })?;
+                    std::fs::remove_file(&unit)?;
+                    systemctl(&["daemon-reload"])?;
+                }
+                return Err(error.into());
+            }
             eprintln!("Enabled and started {UNIT_NAME}. Logs: journalctl --user -u {UNIT_NAME} -f");
             if !systemctl_quiet(&["is-active", "--quiet", "graphical-session.target"]) {
                 eprintln!(
@@ -422,9 +619,9 @@ pub(super) fn run_autostart(action: AutostartAction) -> RemoteResult<()> {
                 eprintln!("{} is not installed.", unit.display());
                 return Ok(());
             }
-            let _ = systemctl(&["disable", "--now", UNIT_NAME]);
+            systemctl(&["disable", "--now", UNIT_NAME])?;
             std::fs::remove_file(&unit)?;
-            let _ = systemctl(&["daemon-reload"]);
+            systemctl(&["daemon-reload"])?;
             eprintln!("Removed {}", unit.display());
             Ok(())
         }
@@ -436,6 +633,35 @@ pub(super) fn run_autostart(action: AutostartAction) -> RemoteResult<()> {
             Ok(())
         }
     }
+}
+
+fn write_unit(unit: &Path, text: &str, replace: bool) -> io::Result<()> {
+    use std::io::Write;
+    let parent = unit
+        .parent()
+        .ok_or_else(|| invalid_input("Missing service directory."))?;
+    std::fs::create_dir_all(parent)?;
+    if let Ok(metadata) = unit.symlink_metadata() {
+        if !metadata.is_file() {
+            return Err(invalid_input("The service path must be a regular file."));
+        }
+        if !replace {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists. Pass --replace to rewrite it.", unit.display()),
+            ));
+        }
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(text.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    if replace {
+        temporary.persist(unit)
+    } else {
+        temporary.persist_noclobber(unit)
+    }
+    .map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn autostart_state(unit: &Path) -> String {
@@ -464,6 +690,9 @@ fn autostart_host_args(
     mut args: Vec<String>,
     dir: impl Fn() -> io::Result<PathBuf>,
 ) -> RemoteResult<Vec<String>> {
+    if args.iter().any(|arg| arg.chars().any(char::is_control)) {
+        return Err(invalid_input("Service arguments cannot contain control characters.").into());
+    }
     if !args
         .iter()
         .any(|arg| arg == "--relay" || arg.starts_with("--relay="))
@@ -664,7 +893,8 @@ pub(super) fn run_relay_doctor(
         },
     };
     let relay_key_file = relay_key_file.unwrap_or_else(|| relay_key_path(&dir));
-    let mut healthy = report_key("relay key", &relay_key_file);
+    let access = report_key("relay key", &relay_key_file);
+    let mut healthy = access.is_some();
     if id_given {
         let desktop = desktop_key_file.or_else(|| default_desktop_key(&dir, role, target.id()));
         match desktop {
@@ -673,7 +903,12 @@ pub(super) fn run_relay_doctor(
                     Role::Host => "desktop key (sharing)",
                     Role::Viewer => "desktop key (connecting)",
                 };
-                healthy &= report_key(label, &path);
+                let key = report_key(label, &path);
+                healthy &= key.is_some();
+                if key.is_some() && key == access {
+                    println!("  ERROR: the relay and desktop keys must be different");
+                    healthy = false;
+                }
             }
             None => println!(
                 "  desktop key: none for {} (expected {} or {})",
@@ -703,13 +938,20 @@ pub(super) fn run_relay_doctor(
     if !healthy {
         return Err(io::Error::other("fix the key problems above").into());
     }
-    match relay::probe(&target, &relay_key_file) {
+    match relay::probe_status(&target, &relay_key_file) {
         Ok(status) => {
             println!("  relay authentication: ok");
             if id_given {
                 match status {
-                    ProbeStatus::HostOnline => println!("  ID {}: host online", target.id()),
-                    ProbeStatus::Free => println!(
+                    HostStatus::HostOnline => println!("  ID {}: host online", target.id()),
+                    HostStatus::Waiting => {
+                        println!("  ID {}: host online (waiting for a viewer)", target.id())
+                    }
+                    HostStatus::Busy => println!(
+                        "  ID {}: host online (busy, session in progress)",
+                        target.id()
+                    ),
+                    HostStatus::Free => println!(
                         "  ID {}: no host registered (start 'jwm-remote host --relay {}' on that machine)",
                         target.id(),
                         target.id()
@@ -731,15 +973,15 @@ pub(super) fn run_relay_doctor(
     Ok(())
 }
 
-fn report_key(label: &str, path: &Path) -> bool {
+fn report_key(label: &str, path: &Path) -> Option<Zeroizing<Vec<u8>>> {
     match load_key_file(path) {
-        Ok(_) => {
+        Ok(key) => {
             println!("  {label}: ok {}", path.display());
-            true
+            Some(Zeroizing::new(key))
         }
         Err(error) => {
             println!("  {label}: ERROR {} ({error})", path.display());
-            false
+            None
         }
     }
 }
@@ -766,6 +1008,176 @@ fn invalid_input(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn example_invite() -> Invite {
+        let target = "desk.a@127.0.0.1:48221".parse().unwrap();
+        Invite::new(target, &[8; 32], &[2; 32]).unwrap()
+    }
+
+    #[test]
+    fn unfinished_checks_are_bounded_and_release_their_slots() {
+        let mut jobs = Vec::new();
+        for _ in 0..2 {
+            let (send, receive) = std::sync::mpsc::channel::<()>();
+            let job = spawn_setup_check(move || {
+                let _ = receive.recv();
+            })
+            .unwrap();
+            jobs.push((send, job));
+        }
+        assert_eq!(
+            spawn_setup_check(|| {}).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        for (send, job) in jobs {
+            drop(send);
+            job.join().unwrap();
+        }
+        spawn_setup_check(|| {}).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn enrollment_rejects_a_collision_or_link_before_touching_either_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("remote");
+        ensure_private_dir(&dir).unwrap();
+        let key = desktop_key_path(&dir);
+        let missing = tmp.path().join("missing");
+        symlink(&missing, &key).unwrap();
+        for force in [false, true] {
+            assert!(enroll(&dir, &example_invite(), force).is_err());
+            assert!(!relay_key_path(&dir).exists());
+            assert!(load_config(&dir).unwrap().is_none());
+            assert!(!missing.exists());
+        }
+        fs::remove_file(&key).unwrap();
+        let relay = relay_key_path(&dir);
+        install_key(&relay, &[1; 32], false).unwrap();
+        assert!(enroll(&dir, &example_invite(), false).is_err());
+        assert!(!key.exists());
+        assert_eq!(load_key_file(&relay).unwrap(), vec![1; 32]);
+        assert!(load_config(&dir).unwrap().is_none());
+        fs::remove_file(relay).unwrap();
+        install_key(&key, &[7; 32], false).unwrap();
+        assert!(enroll(&dir, &example_invite(), false).is_err());
+        assert!(!relay_key_path(&dir).exists());
+        assert_eq!(load_key_file(&key).unwrap(), vec![7; 32]);
+        enroll(&dir, &example_invite(), true).unwrap();
+        enroll(&dir, &example_invite(), false).unwrap();
+        assert_eq!(load_key_file(&key).unwrap(), vec![2; 32]);
+        assert_eq!(
+            load_config(&dir).unwrap().unwrap().id.as_deref(),
+            Some("desk.a")
+        );
+    }
+
+    #[test]
+    fn invitation_checks_identity_and_private_key_before_publishing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("remote");
+        let profiles = tmp.path().join("profiles");
+        let key = tmp.path().join("server.key");
+        install_key(&key, &[4; 32], false).unwrap();
+        let args = InviteArgs {
+            id: "desk.a".into(),
+            relay: Some("127.0.0.1".into()),
+            relay_key_file: Some(key.clone()),
+            no_profile: false,
+            name: None,
+            view_only: true,
+            output: None,
+        };
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(InvitePlan::prepare(&args, &dir).is_err());
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let plan = InvitePlan::prepare(&args, &dir).unwrap();
+        install_key(&key, &[5; 32], true).unwrap();
+        assert!(plan.issue(&dir, &profiles, None, true).is_err());
+        assert!(!dir.exists() && !profiles.exists());
+        enroll(&dir, &example_invite(), false).unwrap();
+        assert!(InvitePlan::prepare(&args, &dir).is_err());
+        assert!(!peer_key_path(&dir, &args.id).exists());
+    }
+
+    #[test]
+    fn failed_invite_rolls_back_only_the_new_files_and_preserves_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("remote");
+        let profiles = tmp.path().join("profiles");
+        let key = tmp.path().join("relay.key");
+        install_key(&key, &[4; 32], false).unwrap();
+        let args = InviteArgs {
+            id: "desk.a".into(),
+            relay: Some("127.0.0.1".into()),
+            relay_key_file: Some(key.clone()),
+            no_profile: false,
+            name: None,
+            view_only: true,
+            output: None,
+        };
+        let mut plan = InvitePlan::prepare(&args, &dir).unwrap();
+        assert_eq!(plan.name.as_deref(), Some("desk-a"));
+        let output = tmp.path().join("invite");
+        let fail = Some((output.as_path(), "too short"));
+        assert!(plan.issue(&dir, &profiles, fail, true).is_err());
+        assert!(!output.exists());
+        assert!(!relay_key_path(&dir).exists());
+        assert!(!peer_key_path(&dir, "desk.a").exists());
+        assert!(load_config(&dir).unwrap().is_none());
+        assert!(Store::open(&profiles).unwrap().list().unwrap().is_empty());
+        let original = plan.issue(&dir, &profiles, None, true).unwrap();
+        plan.view_only = false;
+        assert!(plan.issue(&dir, &profiles, fail, true).is_err());
+        assert!(
+            Store::open(&profiles)
+                .unwrap()
+                .load("desk-a")
+                .unwrap()
+                .viewer
+                .view_only
+        );
+        assert_eq!(
+            load_key_file(&peer_key_path(&dir, "desk.a"))
+                .unwrap()
+                .as_slice(),
+            original.desktop_key.as_slice()
+        );
+        assert!(relay_key_path(&dir).exists());
+        assert!(load_config(&dir).unwrap().is_some());
+        assert!(key.exists());
+    }
+
+    #[test]
+    fn service_install_is_no_clobber_and_never_follows_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("unit");
+        let other = tmp.path().join("other");
+        symlink(&other, &path).unwrap();
+        for replace in [false, true] {
+            assert!(write_unit(&path, "command", replace).is_err());
+            assert!(!other.exists());
+        }
+        fs::remove_file(&path).unwrap();
+        write_unit(&path, "original", false).unwrap();
+        assert!(write_unit(&path, "new", false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        write_unit(&path, "new", true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert!(
+            autostart_host_args(
+                vec![
+                    "--relay".into(),
+                    "x@h".into(),
+                    "--key-file".into(),
+                    "/k\npath".into()
+                ],
+                || Ok(tmp.path().to_owned())
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn autostart_arguments_are_relay_only_and_self_contained() {

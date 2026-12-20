@@ -10,12 +10,12 @@ use jwm::remote::client::{
 use jwm::remote::clipboard_files::{parse_size, staging_root};
 use jwm::remote::clipboard_policy::{ClipboardDirection, ClipboardMode};
 use jwm::remote::clipboard_staging_budget::{self, Status as StagingBudgetStatus};
-use jwm::remote::host::{HostOptions, run_host_with_video_codecs};
+use jwm::remote::host::{HostOptions, run_host_with_progress};
 use jwm::remote::key::{KeySource, generate_key_file};
 use jwm::remote::messages::{FrameCodec, FrameLimits};
 use jwm::remote::profiles::{Connection, Profile, Store, Viewer};
 use jwm::remote::quality::StreamQuality;
-use jwm::remote::relay::{Endpoint, run_relay, run_relay_with_phones};
+use jwm::remote::relay::{Endpoint, check_relay_config, run_relay_configured};
 use jwm::remote::relay_setup::{
     RelayRoute, Role, current_remote_dir, default_desktop_key, relay_key_path,
 };
@@ -42,10 +42,14 @@ mod askpass;
 mod backup;
 #[path = "jwm_remote_checks.rs"]
 mod checks;
+#[path = "jwm_remote_child.rs"]
+mod child;
 #[path = "jwm_remote_session.rs"]
 mod managed_session;
 #[path = "phone/mod.rs"]
 mod phone;
+#[path = "jwm_remote_phone_check.rs"]
+mod phone_check;
 #[path = "jwm_remote_picker.rs"]
 mod picker;
 #[path = "jwm_remote_picker_ui.rs"]
@@ -205,12 +209,16 @@ Keep desktop.key on the two desktops only. Start the server, host and viewer in 
   jwm-remote host --relay home@relay.example.org --relay-key-file relay.key --key-file desktop.key
   jwm-remote connect --relay home@relay.example.org --relay-key-file relay.key --key-file desktop.key --view-only
 
-To add a machine to an existing relay, invite it from the controller and enroll it.
-Keys and the default relay then live in $XDG_CONFIG_HOME/jwm/remote, so a bare ID is enough.
-  jwm-remote invite office-pc            (controller; prints one secret jwmr1- line)
-  jwm-remote enroll                      (new machine; paste the line)
-  jwm-remote autostart install --allow-input
-  jwm-remote connect --relay office-pc --grab-input
+To add a computer, open 'jwm-remote pick' and press Ctrl+J. In a terminal,
+use the controller's relay.key, then transfer the file and passphrase separately.
+  jwm-remote invite office-pc --relay relay.example.org --output office.jwminvite --view-only
+  jwm-remote enroll --file office.jwminvite         # on the new desktop
+  jwm-remote host --relay office-pc --once           # share one session
+  jwm-remote connect --relay office-pc --view-only   # on the controller
+
+Check a phone route without granting access to the desktop, then share it.
+  jwm-remote doctor --phone --relay home
+  jwm-remote phone --relay home --remember --gui
 
 For direct LAN access, check 'jwm-remote doctor' and create a private key with
 'jwm-remote keygen'. Copy it securely to the other desktop.
@@ -257,6 +265,12 @@ enum Command {
         /// Machine ID for the corresponding --phone-listen. Repeat both flags in the same order.
         #[arg(long, requires = "phone_listen", value_name = "ID")]
         phone_id: Vec<String>,
+        /// Read additional dedicated phone ports from [phones] in TOML. SIGHUP reloads this file.
+        #[arg(long, value_name = "PATH")]
+        phone_routes_file: Option<PathBuf>,
+        /// Validate the access key and phone mappings without binding or starting the relay.
+        #[arg(long)]
+        check_config: bool,
     },
     /// Start a viewer controlled by versioned JSON lines on standard input and output.
     Session(managed_session::SessionArgs),
@@ -319,10 +333,10 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
     },
-    /// Prepare a new relayed host: create its desktop key and print a one-line invite.
+    /// Create an encrypted desktop invite file or print a one-line invite.
     #[command(after_help = relay_cli::INVITE_HELP)]
     Invite(relay_cli::InviteArgs),
-    /// Join a relay with an invite from 'jwm-remote invite', read from standard input.
+    /// Join from an encrypted invitation or a one-line invite on standard input.
     #[command(after_help = relay_cli::ENROLL_HELP)]
     Enroll(relay_cli::EnrollArgs),
     /// Save a relay's desktop connections and keys in one passphrase-protected file.
@@ -352,6 +366,13 @@ enum Command {
         /// whether a host holds the ID (default: this machine's ID from relay.toml).
         #[arg(long = "relay", value_name = "ID[@HOST[:PORT]]", num_args = 0..=1)]
         relay_check: Option<Option<RelayRoute>>,
+        /// Test this ID's public phone port and TLS 1.3 without sharing a desktop.
+        /// Temporarily uses the route. Stop any existing phone share first.
+        #[arg(long, requires = "relay_check", conflicts_with_all = ["key_file", "display", "viewer_backend", "viewer_wayland_display", "probe_video", "probe_gpu_import", "probe_gpu_present", "probe_gpu_encode"])]
+        phone: bool,
+        /// Public phone DNS name or IPv4, if different from the relay host.
+        #[arg(long, requires = "phone", value_name = "HOST", value_parser = phone::public_host)]
+        public_host: Option<String>,
         /// Relay access key for doctor --relay (default: jwm/remote/relay.key).
         #[arg(long, value_name = "PATH", requires = "relay_check")]
         relay_key_file: Option<PathBuf>,
@@ -405,7 +426,8 @@ enum Command {
         ///
         /// `auto` uses the display of your running JWM session, which is what
         /// a host started over SSH needs; it is also used when DISPLAY is unset.
-        #[arg(long, value_name = "DISPLAY|auto")]
+        /// `auto-single` requires exactly one identifiable JWM X11 desktop.
+        #[arg(long, value_name = "DISPLAY|auto|auto-single")]
         display: Option<String>,
 
         /// Interactive upper frame-rate limit; unchanged areas are still suppressed.
@@ -595,6 +617,10 @@ enum Command {
         /// Exit after the first connection ends (useful for tests/scripts).
         #[arg(long)]
         once: bool,
+
+        // Internal status channel to the foreground stop control.
+        #[arg(long, hide = true, requires_all = ["once", "relay"])]
+        foreground_status: bool,
 
         /// Emit host pipeline statistics as JSON lines on stderr.
         #[arg(long)]
@@ -1649,15 +1675,20 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             relay_key_file,
             phone_listen,
             phone_id,
+            phone_routes_file,
+            check_config,
         } => {
             if phone_listen.len() != phone_id.len() {
                 return Err("provide one --phone-listen per --phone-id".into());
             }
-            if phone_listen.is_empty() {
-                return run_relay(&listen, &relay_key_file);
-            }
             let routes = phone_listen.into_iter().zip(phone_id).collect::<Vec<_>>();
-            run_relay_with_phones(&listen, &relay_key_file, &routes)
+            let file = phone_routes_file.as_deref();
+            if check_config {
+                let count = check_relay_config(&listen, &relay_key_file, &routes, file)?;
+                println!("Relay configuration OK: {count} phone routes. No ports opened.");
+                return Ok(());
+            }
+            run_relay_configured(&listen, &relay_key_file, &routes, file)
         }
         Command::Pick(args) => picker::run_picker(args),
         Command::Session(args) => managed_session::run(args),
@@ -1727,6 +1758,13 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
         Command::Restore { file, offline } => backup::run_restore(&file, offline),
         Command::Autostart { action } => relay_cli::run_autostart(action),
         Command::Doctor {
+            phone: true,
+            relay_check: Some(route),
+            relay_key_file,
+            public_host,
+            ..
+        } => phone_check::run(route, relay_key_file, public_host),
+        Command::Doctor {
             relay_check: Some(route),
             relay_key_file,
             key_file,
@@ -1791,6 +1829,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             clipboard_file_limit,
             frame_limits,
             once,
+            foreground_status,
             stats_json,
         } => {
             validate_control_lossless_cli(
@@ -1835,7 +1874,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             } else {
                 shares.areas(&capture_area)?
             };
-            run_host_with_video_codecs(
+            run_host_with_progress(
                 HostOptions {
                     max_control_duration: max_wayland_control_duration.unwrap_or_default(),
                     listen: relay.endpoint(Some(listen))?,
@@ -1878,6 +1917,11 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
                 },
                 allow_h264 || automatic_video,
                 allow_hevc444 || (automatic_video && !allow_h264),
+                if foreground_status {
+                    child::report_progress
+                } else {
+                    |_| {}
+                },
             )
         }
         Command::Ssh {
@@ -1996,19 +2040,25 @@ fn all_monitor_grants(
 }
 
 /// The display a host shares: as given, else DISPLAY, else -- and always for
-/// `auto` -- the display of the user's running JWM session.
+/// `auto` -- the display of the user's running JWM session. GUI background
+/// sharing uses `auto-single` to avoid selecting another graphical login.
 fn resolve_host_display(display: Option<String>) -> RemoteResult<Option<String>> {
     let from_environment = || {
         std::env::var("DISPLAY")
             .ok()
             .filter(|value| !value.trim().is_empty())
     };
+    let single = display.as_deref() == Some("auto-single");
     match display {
-        Some(display) if display != "auto" => return Ok(Some(display)),
+        Some(display) if !single && display != "auto" => return Ok(Some(display)),
         None if from_environment().is_some() => return Ok(None),
         _ => {}
     }
-    let session = session_env::discover()?;
+    let session = if single {
+        session_env::discover_single()?
+    } else {
+        session_env::discover()?
+    };
     eprintln!(
         "jwm-remote: using DISPLAY {} of your JWM session (pid {})",
         session.display, session.pid
@@ -2018,6 +2068,9 @@ fn resolve_host_display(display: Option<String>) -> RemoteResult<Option<String>>
         // SAFETY: still single-threaded here; no thread has been started
         // that could read the environment concurrently.
         unsafe { std::env::set_var("XAUTHORITY", xauthority) };
+    }
+    if single && !session_env::jwm_desktop(Some(&session.display)) {
+        return Err(profile_error("Cannot confirm this JWM X11 desktop. Use Share one session to choose a desktop explicitly.").into());
     }
     Ok(Some(session.display))
 }
@@ -2245,6 +2298,42 @@ fn parse_window_id(value: &str) -> Result<u32, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phone_checks_require_a_relay_and_do_not_accept_desktop_or_input_options() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["jwm-remote", "doctor"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["--phone", "--relay", "pc"]).is_ok());
+        assert!(
+            parse(&[
+                "--relay",
+                "pc@relay.example.org",
+                "--phone",
+                "--public-host",
+                "phone.example.org"
+            ])
+            .is_ok()
+        );
+        for invalid in [
+            "--phone",
+            "--relay pc --public-host relay.example.org",
+            "--relay pc --phone --public-host https://example.org",
+            "--relay pc --phone --key-file desktop.key",
+            "--relay pc --phone --allow-input",
+            "--relay pc --phone --display :0",
+            "--relay pc --phone --probe-video",
+        ] {
+            assert!(
+                parse(&invalid.split_whitespace().collect::<Vec<_>>()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
     #[test]
     fn relay_routes_accept_default_keys_and_never_open_a_desktop_listener() {
         let route = [

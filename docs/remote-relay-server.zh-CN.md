@@ -6,6 +6,21 @@
 
 使用手机控制电脑时，可在同一个中继服务上[启用手机入口](#手机公网中继)。只部署手机共享时，按下方第 1、2 步安装中继，跳过 `desktop.key` 的生成和分发，再启用手机入口。
 
+如果手里已有 `jwm-desktop.zip` 或 `jwm-relay.zip`，请直接看[独立包安装与升级](remote-packages.zh-CN.md)。已有中继时，邀请新电脑或迁移控制端可以沿用服务器当前版本。
+
+## 按用途选择入口
+
+已部署中继时，在 X11 桌面打开 **Remote Control**，已有快捷键（例如 Alt+R）继续有效。也可以运行 `jwm-remote pick`。
+
+| 想完成的事 | 在哪里操作 | 步骤 |
+| --- | --- | --- |
+| [加入一台新的被控电脑](remote-onboarding.zh-CN.md) | 控制端和新电脑 | 两边都按 **Ctrl+J**。控制端选 **Invite a new desktop…**，新电脑选 **Join as a desktop…**，再选择是否共享 |
+| [把连接迁到另一台控制端](#控制端换机) | 旧、新控制端 | **Ctrl+B** 备份全部，或 **Ctrl+J → Back up one connection…** 只备份单台。新机按 **Ctrl+R** 恢复 |
+| [连接电脑或检查占用](#日常连接) | 控制端 | **F5** 检查状态，**Enter** 连接，**Ctrl+Enter** 临时只读 |
+| [手机公网扫码和复连](#手机公网中继) | 被控电脑 | **Ctrl+P**，先选 **Test phone relay…**，再选 **Internet relay**。下次选 **Reopen**，手机打开书签 |
+
+邀请文件 `.jwminvite` 用于新被控电脑，备份文件 `.jwmremote` 用于控制端。它们不包含手机配对。双方需要互相控制时，分别用不同的设备 ID 发出邀请、确认共享。每台电脑的键鼠权限由本机决定。
+
 ## 控制端换机
 
 已有一台电脑能通过中继连接其他桌面时，只需要备份一次。旧控制端和新控制端都要安装带备份功能的 JWM。中继服务器和被控端不用升级或重启。
@@ -14,7 +29,7 @@
 2. 将 **`.jwmremote` 文件**复制到新电脑的下载目录。密码请分开保管。拿到文件和密码的人可以用里面的密钥连接桌面。
 3. **新电脑**打开 Remote Control，点 **Restore** 或按 **Ctrl+R**，选择文件并输入密码。核对中继地址、设备名和控制权限，点击 **Restore** 确认。随后直接选电脑连接即可。
 
-同一份备份可重复使用。更换密钥、修改中继地址或新增电脑后，请重新备份。每份备份包含同一个中继下已保存的全部桌面连接，不包含 SSH、局域网连接和仅在历史记录里出现的设备。新连接默认关闭剪贴板共享。恢复不会开启本机的被控服务，也不会覆盖已有的其他中继、密钥或同名不同目标的配置。
+同一份备份可重复使用。更换密钥、修改中继地址或新增电脑后，请重新备份。Ctrl+B 批量备份包含同一个中继下已保存的全部桌面连接，不包含 SSH、局域网连接和仅在历史记录里出现的设备。新连接默认关闭剪贴板共享。恢复不会开启本机的被控服务，也不会覆盖已有的其他中继、密钥或同名不同目标的配置。
 
 也可以在终端完成换机。密码按提示输入，命令里不用写密码。
 
@@ -34,10 +49,11 @@ jwm-remote pick
 在新版 JWM X11 按 **Super+R** 打开 Remote Control。已有快捷键和组合键前缀会保留。也可以从应用启动器打开，或运行 `jwm-remote pick`。
 
 - 默认先显示已保存的电脑。按 **Tab** 切换到最近记录或工具，直接输入可搜索所有列表。按 **Esc** 清空搜索，再按一次关闭。
-- **Relay reachable** 只说明中继端口可达。按 **F5** 会用中继密钥检查已保存的设备。**Online** 表示设备 ID 已注册，也可能正在使用中。**Offline** 表示这个 ID 当前空闲。**Unverified** 表示检查未完成。连接时才会验证桌面密钥。
+- 按 **F1** 查看快捷键。**Relay reachable** 只说明中继端口可达。按 **F5** 用中继密钥检查已保存的设备，结果一分钟后失效。新版中继支持只读查询。**Ready** 表示已等待连接，**Busy** 表示使用中，**Offline** 表示没有被控端注册，**Unverified** 表示未能完成检查。旧中继会短暂注册并释放空闲 ID，已注册只能显示 **Online**。连接时才会验证桌面密钥。
+- 输入 `is:ready`、`is:busy` 或 `状态：就绪`、`状态：使用中` 筛选。用 `is:online` 包含已注册的所有状态。命令行可用 `jwm-remote pick --list --check-status`。
 - 选中电脑后按 **Enter** 或双击连接。只想看一眼时按 **Ctrl+Enter**，本次会话禁用键鼠控制和剪贴板，原有设置保留。
-- 按 **F2** 查看详情、重命名或移除已保存的连接。移除要再次确认，保留密钥和历史记录，不影响被控端。
-- 按 **Ctrl+N** 添加连接。已有默认中继、对应桌面密钥的电脑会列出尚未保存的设备 ID，选择后确认名称即可。也可以选 **Internet relay** 直接填设备 ID。新机器缺少密钥时，先用 **Ctrl+R** 恢复备份。
+- 按 **F2** 单独诊断、查看详情、重命名或移除连接。连接失败可选 **Retry** 保持原权限重试，或选 **Back** 返回列表。移除要再次确认，保留密钥和历史记录，不影响被控端。
+- 按 **Ctrl+N** 添加连接。已有默认中继、对应桌面密钥的电脑会列出尚未保存的设备 ID，选择后确认名称即可。也可以选 **Internet relay** 直接填设备 ID。还没有桌面密钥时，按 **Ctrl+J** 创建邀请或恢复已有连接。
 
 ## 多显示器和切屏
 
@@ -117,31 +133,62 @@ ss -lnt | grep ':48221'
 
 ## 手机公网中继
 
-升级服务器和被控电脑的 `jwm-remote`，在服务器上用 `/usr/local/libexec/jwm-remote-relay relay --help` 确认已有 `--phone-listen`。手机入口默认关闭。如需启用，运行 `sudo systemctl edit jwm-remote-relay`，为上面的标准服务添加以下配置。已有自定义监听地址或密钥路径时保留原值。
+手机入口默认关闭。每台电脑使用独立且固定的 HTTPS 端口，端口仅在电脑开启共享或自检时监听。中继直接转发 TLS，证书留在被控电脑。域名、端口、设备 ID 和分享范围共同影响已保存的配对，请保留现有值。
 
-```ini
-[Service]
-ExecStart=
-ExecStart=/usr/local/libexec/jwm-remote-relay relay --listen 0.0.0.0:48221 --relay-key-file /etc/jwm-relay/relay.key --phone-listen 0.0.0.0:8443 --phone-id home
+### 配置或新增手机入口
+
+新版标准服务读取 `/etc/jwm-relay/phones.toml`。先在服务器查看服务实际启动参数，尤其是自己改过 `ExecStart` 的机器。
+
+```bash
+systemctl show jwm-remote-relay -p ExecStart -p ExecReload --no-pager
 ```
 
-重启会断开现有连接。选择合适的时间运行 `sudo systemctl restart jwm-remote-relay`。在云安全组和主机防火墙中为手机放行入站 TCP 8443，电脑仍使用 TCP 48221。每个手机入口绑定一台机器和一个固定 HTTPS 端口，与桌面连接标识分开管理。请勿在 8443 端口上配置 HTTP 代理或终止 TLS。
+如果启动参数有 `--phone-routes-file /etc/jwm-relay/phones.toml`，用 `sudoedit /etc/jwm-relay/phones.toml` 编辑。保留现有行，在同一个 `[phones]` 下为每台新机器增加一行。ID 区分大小写，带点的名称需要引号。
 
-**多机配置**。同一台服务器可以同时接入多台电脑。用下面这行替换上面的第二条 `ExecStart`，并额外为手机放行 TCP 8444。按出现的顺序一一匹配 ID 和监听地址。每台电脑打开对应机器的共享后，手机扫描各自的二维码。已有单入口服务可以继续使用原配置。
-
-```ini
-ExecStart=/usr/local/libexec/jwm-remote-relay relay --listen 0.0.0.0:48221 --relay-key-file /etc/jwm-relay/relay.key --phone-listen 0.0.0.0:8443 --phone-id home --phone-listen 0.0.0.0:8444 --phone-id gz-office
+```toml
+[phones]
+"home" = "0.0.0.0:8443"
+"office.pc" = "0.0.0.0:8444"
 ```
 
-在被控电脑的 X11 会话中打开 **Remote Control → Share with phone… → Internet relay**，选择机器 ID 和权限。也可以运行以下命令。第二台电脑把 `home` 换为 `gz-office`。
+用服务账号检查密钥和配置。下面使用标准监听地址和路径。配置检查不会启动第二个服务或占用端口。
 
+```bash
+sudo -u jwm-relay /usr/local/libexec/jwm-remote-relay relay \
+  --listen 0.0.0.0:48221 --relay-key-file /etc/jwm-relay/relay.key \
+  --phone-routes-file /etc/jwm-relay/phones.toml --check-config &&
+  sudo systemctl reload jwm-remote-relay
+sudo journalctl -u jwm-remote-relay -n 10 --no-pager
+```
+
+确认日志中出现 `reloaded` 和正确的入口数量。重新载入只更新手机入口，现有电脑会话和未改动的手机共享继续运行。要删除或更改正在使用的映射，请先在对应电脑停止共享。格式错误、ID 重复、地址冲突或改动使用中入口时，服务保留上一份配置。看到 `previous routes kept` 请修正磁盘上的文件再重新载入。即使删除全部入口，也保留 `[phones]` 一行。
+
+在云安全组和服务器防火墙中为手机放行对应的 TCP 端口，自检也需要允许被控电脑的来源 IP。电脑注册仍然用 TCP 48221。手机端口使用原始 TCP 转发，请勿添加 HTTP 代理或在中继终止 TLS。无需给被控电脑开放入站端口。
+
+### 从旧服务迁移
+
+旧版 `--phone-id home --phone-listen 0.0.0.0:8443` 可以继续使用。多个入口按参数出现顺序一一匹配。新旧配置可以同时使用，同一个 ID 或地址只能出现一次。升级前用 `systemctl cat jwm-remote-relay` 查看主文件和已有覆盖配置。安装脚本保留现有密钥、手机端口文件以及自定义服务。替换程序或改变启动命令需要重启一次，会断开现有连接，请选择空闲时间。
+
+如果已有自定义 `ExecStart`，升级后将 `--phone-routes-file /etc/jwm-relay/phones.toml` 追加到原启动命令，或把每个现有 ID 和端口原样移入文件并去掉对应的旧参数。保留自己的监听地址与密钥路径。检查生效的服务具有新版 [ExecReload](../packaging/jwm-remote-relay.service) 配置。执行 `sudo systemctl daemon-reload` 和 `sudo systemctl restart jwm-remote-relay`，复核启动参数后再使用热加载。
+
+### 在电脑上检查并配对
+
+在被控电脑打开 **Ctrl+P → Test phone relay…**，输入对应 ID 或完整地址。也可在终端运行以下自检。
+
+```bash
+jwm-remote doctor --phone --relay home@203.0.113.10:48221
+```
+
+该命令使用中继密钥，在电脑所在网络通过公网端口完成一次临时 HTTPS 请求，不采集桌面，也不产生配对。先停止同一 ID 的手机共享。提示找不到 ID 时检查路由配置，提示端口不可达时检查公网地址、安全组和主机防火墙。自检通过后，手机还需要能访问该端口并核验证书。
+
+在被控电脑的 X11 会话中选择 **Ctrl+P → Internet relay**，核对 ID、屏幕和权限。也可以运行以下命令，第二台电脑把 `home` 换为对应的 ID。
 
 ```bash
 jwm-remote phone --relay home@203.0.113.10:48221 \
   --relay-key-file "$HOME/.config/jwm/remote/relay.key" --remember --allow-input
 ```
 
-只读时省略 `--allow-input`。保持电脑共享运行，按[手机配对指南](remote-phone.zh-CN.md#开始配对)扫码、核验证书并收藏连接后的页面。下次用同一浏览器打开书签即可。去掉 `--remember` 可继续使用一次性 PIN。证书和私钥留在电脑上。手机无需密钥文件。若要关闭手机入口，移除上述覆盖配置，重启服务并收回所有手机端口的入站规则。
+只读时省略 `--allow-input`。保持电脑共享运行，按[手机配对指南](remote-phone.zh-CN.md#开始配对)扫码、核验证书并收藏连接后的页面。下次用同一浏览器打开书签即可。去掉 `--remember` 可使用一次性 PIN。手机无需密钥文件。停用某个入口后记得收回对应端口的入站规则。
 
 ## 3. 在两台电脑上连接
 

@@ -86,8 +86,10 @@ def run(binary, work):
         defaults.chmod(0o600)
         hub_log = work / 'hub.log'
         picker = start(hub_log, 'pick')
-        for action in ('cancel', 'control', 'view', 'lock', 'cancel-display', 'left'):
+        for action in ('test-unknown', 'test-cancel', 'test-ok', 'cancel', 'control', 'view', 'lock',
+                       'cancel-display', 'left'):
             dialog(picker, 'Remote Control')
+            testing = action.startswith('test-')
             if action == 'cancel-display':
                 # Exercise both single-display and multiple-display paths on
                 # the same owned X server. Never alter the ambient desktop.
@@ -95,11 +97,21 @@ def run(binary, work):
                     require(server.poll() is None, 'owned X server exited')
                     subprocess.run(['xrandr', '--setmonitor', name, f'640/170x800/210+{offset}+0', output],
                                    env=env, check=True, timeout=5, capture_output=True)
-            xdo('type', 'phone')
-            xdo('key', 'Return')
+            if testing:
+                xdo('key', 'ctrl+p')
+            else:
+                xdo('type', 'phone')
+                xdo('key', 'Return')
             dialog(picker, 'Phone connection')
-            xdo('key', 'Down', 'Return')
+            if testing:
+                xdo('type', 'test phone relay')
+                xdo('key', 'Return')
+            else:
+                xdo('key', 'Down', 'Return')
             dialog(picker, 'Phone relay ID or ID@HOST[:PORT]')
+            if action == 'test-unknown':
+                xdo('key', 'ctrl+u')
+                xdo('type', 'other')
             if action == 'control':
                 # Correct a bad value without starting the wizard again.
                 xdo('key', 'slash', 'Return')
@@ -111,7 +123,34 @@ def run(binary, work):
             xdo('key', 'Return')
             for label in ('Relay key file', 'Public host for the phone'):
                 dialog(picker, label)
+                if label == 'Public host for the phone' and action == 'test-cancel':
+                    # The second address accepts TCP but never forwards to
+                    # the relay. Esc must close the client *and* registration.
+                    stalled = cleanup.enter_context(socket.socket())
+                    stalled.bind(('127.0.0.2', public[1]))
+                    stalled.listen()
+                    stalled.settimeout(4)
+                    xdo('key', 'ctrl+u')
+                    xdo('type', '127.0.0.2')
                 xdo('key', 'Return')
+            if testing:
+                if action == 'test-cancel':
+                    with stalled.accept()[0] as peer:
+                        dialog(picker, 'Test phone relay')
+                        xdo('key', 'Escape')
+                        peer.settimeout(2)
+                        require(peer.recv(1) == b'', 'cancel left the HTTPS test socket open')
+                else:
+                    dialog(picker, 'Phone relay test passed' if action == 'test-ok' else 'Phone relay test failed')
+                wait_for('test released the phone port', closed, picker, relay, server)
+                require(not (remote / 'phones').exists(), 'test created a pairing directory')
+                require(defaults.read_text() == original, 'phone test changed the desktop relay settings')
+                windows = xdo('search', '--onlyvisible', '--name', '.*').splitlines()
+                require(all(xdo('getwindowname', w) != 'Share with phone' for w in windows),
+                        'test started the sharing window')
+                if action != 'test-cancel':
+                    xdo('key', 'Return')
+                continue
             if action in ('cancel-display', 'left'):
                 dialog(picker, 'Phone display')
                 require(closed(), 'phone port opened before monitor selection')
@@ -187,7 +226,7 @@ def run(binary, work):
         output = b''.join(path.read_bytes() for path in work.glob('*.log'))
         require(key.read_bytes().strip() not in output and b'PIN:' not in output
                 and not re.search(rb'\b\d{4} ?\d{4}\b', output), 'graphical sharing leaked a key or PIN')
-        print('Phone Hub consent, relay defaults, manual route, monitor selection and stop controls passed.')
+        print('Phone Hub Ctrl+P, relay test, consent, defaults, manual route, monitor selection and stop controls passed.')
 
 
 if __name__ == '__main__':
