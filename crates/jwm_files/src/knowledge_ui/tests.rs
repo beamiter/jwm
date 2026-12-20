@@ -4299,7 +4299,10 @@ fn native_knowledge_reopens_exact_document_from_a_cold_process() {
     let isolated = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
     assert!(isolated.starts_with(std::env::temp_dir()));
     let phase = std::env::var("JWM_KNOWLEDGE_COLD_PHASE").unwrap();
-    assert!(matches!(phase.as_str(), "save" | "restore" | "restore-other"));
+    assert!(matches!(
+        phase.as_str(),
+        "save" | "restore" | "restore-other"
+    ));
     let initial = phase == "save";
     let source = isolated.join("knowledge-cold-source");
     let expected = "# Exact checkpoint\n\n唯一的恢复证据。\n";
@@ -4368,7 +4371,10 @@ fn native_knowledge_reopens_exact_document_from_a_cold_process() {
             "private Knowledge workspace opens",
         );
         collected.set_active(true);
-        until(|| list.row_at_index(1).is_some(), "both documents are listed");
+        until(
+            || list.row_at_index(1).is_some(),
+            "both documents are listed",
+        );
         list.select_row(list.row_at_index(1).as_ref());
     }
     until(
