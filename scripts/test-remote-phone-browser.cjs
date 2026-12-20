@@ -87,20 +87,24 @@ async function mockDesktop(page, control) {
 
 async function checkLayout(page) {
   const overflow = await page.evaluate(width => {
-    const clipped = [...document.querySelectorAll('.toolbar button, #controls button')].filter(button => {
-      if (!button.getClientRects().length) return false;
-      const box = button.getBoundingClientRect();
-      // The pressed-state transform momentarily shrinks the painted button.
-      return button.offsetWidth < 44 || button.offsetHeight < 44
-        || box.left < 0 || box.right > width || box.bottom > innerHeight
-        || button.scrollWidth > button.clientWidth;
-    });
-    // Mobile Chromium can silently widen the layout viewport and scale down
-    // the whole page, including every 44 px touch target.
-    return visualViewport.scale !== 1 || innerWidth !== width
+    const controls = [...document.querySelectorAll('.toolbar button, #controls button')]
+      .filter(button => button.getClientRects().length)
+      .map(button => {
+        const box = button.getBoundingClientRect();
+        return { id: button.id, text: button.textContent.trim(), left: box.left,
+          right: box.right, bottom: box.bottom, width: button.offsetWidth,
+          height: button.offsetHeight, scroll: button.scrollWidth, client: button.clientWidth };
+      });
+    const clipped = controls.filter(button => button.width < 44 || button.height < 44
+      || button.left < 0 || button.right > width || button.bottom > innerHeight
+      || button.scroll > button.client);
+    const overflow = visualViewport.scale !== 1 || innerWidth !== width
       || document.documentElement.scrollWidth > width || clipped.length > 0;
+    return { overflow, clipped, controls, width, innerWidth, height: innerHeight,
+      scale: visualViewport.scale, scrollWidth: document.documentElement.scrollWidth };
   }, page.viewportSize().width);
-  assert.equal(overflow, false, 'Phone controls must fit and keep their touch targets');
+  console.log('REMOTE_PHONE_LAYOUT', JSON.stringify(overflow));
+  assert.equal(overflow.overflow, false, 'Phone controls must fit and keep their touch targets');
 }
 
 async function checkGestures(page, host, control) {

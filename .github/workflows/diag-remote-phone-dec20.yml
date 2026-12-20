@@ -1,0 +1,28 @@
+name: Diagnostic 44px phone pointer-mode target
+
+on:
+  push:
+    branches: [diag/remote-phone-pointer-hitbox-dec20]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: remote-window-safety-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  phone-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check phone layouts, permissions and network recovery in Chrome
+        run: |
+          npm install --prefix "$RUNNER_TEMP/phone-browser" --ignore-scripts --no-package-lock playwright@1.62.1
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/phone-browser/node_modules/playwright"
+          export CHROMIUM_PATH="$(command -v google-chrome)"
+          node scripts/test-remote-phone-browser.cjs
+
