@@ -1963,12 +1963,12 @@ mod tests {
         );
         let window = app.active_window().unwrap();
         let widget = window.upcast_ref::<gtk::Widget>();
+        gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
         let find = |name| named(widget, name).unwrap();
         let entry: gtk::Entry = find("jwm-knowledge-query").downcast().unwrap();
         let status: gtk::Label = find("jwm-knowledge-index-status").downcast().unwrap();
         let summary: gtk::Label = find("jwm-knowledge-search-summary").downcast().unwrap();
         let results: gtk::ListBox = find("jwm-knowledge-search-results").downcast().unwrap();
-        gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
         until(
             || status.text().contains("继续未完成"),
             "started the saved request",
@@ -2058,6 +2058,7 @@ mod tests {
         let window = app.active_window().unwrap();
         let widget = window.upcast_ref::<gtk::Widget>();
         let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+        action("win.knowledge");
         let find = |name| named(widget, name).unwrap();
         let panel = find("jwm-files-knowledge");
         let spaces: gtk::ComboBoxText = find("jwm-knowledge-spaces").downcast().unwrap();
@@ -2070,7 +2071,6 @@ mod tests {
         let page: gtk::Label = find("jwm-knowledge-search-page").downcast().unwrap();
         let collect: gtk::Button = find("jwm-knowledge-search-collect").downcast().unwrap();
 
-        action("win.knowledge");
         until(
             || spaces.active_text().as_deref() == Some(space_name.as_str()),
             "workspace ready",
@@ -2217,6 +2217,7 @@ mod tests {
         );
         let window = app.active_window().unwrap();
         let widget = window.upcast_ref::<gtk::Widget>();
+        gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
         let find = |name| named(widget, name).unwrap();
         let spaces: gtk::ComboBoxText = find("jwm-knowledge-spaces").downcast().unwrap();
         let entry: gtk::Entry = find("jwm-knowledge-query").downcast().unwrap();
@@ -2227,7 +2228,6 @@ mod tests {
         let page: gtk::Label = find("jwm-knowledge-pdf-page").downcast().unwrap();
         let paragraph: gtk::TextView = find("jwm-knowledge-pdf-text").downcast().unwrap();
 
-        gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
         until(
             || spaces.active_text().as_deref() == Some(name.as_str()),
             "PDF search workspace ready",
