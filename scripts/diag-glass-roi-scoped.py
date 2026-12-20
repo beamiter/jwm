@@ -74,6 +74,8 @@ import os,sys
 from pathlib import Path
 p=Path(os.environ["PRIVATE_GLASS_BACKLIGHT_PERCENT"])
 args=sys.argv[1:]
+with Path(os.environ["PRIVATE_GLASS_BACKLIGHT_QUERIES"]).open("a") as out:
+    print(repr(args),file=out)
 if "-m" in args:
     v=p.read_text()
     print(f"private-fixture,backlight,{v},{v}%,100")
@@ -93,6 +95,7 @@ else:
     helper.chmod(0o700)
     env["PRIVATE_GLASS_BACKLIGHT_PERCENT"]=str(backlight)
     env["PRIVATE_GLASS_BACKLIGHT_WRITES"]=str(out/"backlight-writes.log")
+    env["PRIVATE_GLASS_BACKLIGHT_QUERIES"]=str(out/"backlight-queries.log")
     env["PATH"]=str(fakebin)+os.pathsep+env["PATH"]
     if args.font_dir:
         from xml.sax.saxutils import escape
@@ -226,11 +229,25 @@ else:
         for cycle in range(2):
             if cycle:
                 mode_frame("local")
-                slider = wait(lambda: next((value for kind,value in reversed(lens_re.findall(textlog()))
-                                                   if kind=="slider"),None), "private simulated slider drawn")
+                queries=out/"backlight-queries.log"
+                wait(lambda:queries.exists() and "-m" in queries.read_text(),"real backlight read")
+                slider=None
+                for offset in range(25):
+                    previous=len(lens_re.findall(textlog()))
+                    mode_frame("local")
+                    slider=next((value for kind,value in reversed(lens_re.findall(textlog())[previous:])
+                                 if kind=="slider"),None)
+                    if slider:
+                        break
+                    key("Down")
+                if not slider:
+                    print("GLASS_SCOPED_MISSING_SLIDER",query("get_system_ui"),queries.read_text(),
+                          lens_re.findall(textlog())[-16:],flush=True)
+                assert slider, "no real slider lens in visible control rows"
                 x,y,w,h = json.loads(slider)
                 a,b=round(x+w*.5),round(y+h*.5)
-                assert 0<a<a+34<paint.get_geometry().width+400 and 0<b<780, slider
+                canvas=screen.root.get_geometry()
+                assert 0<a<a+34<canvas.width and 0<b<canvas.height, slider
                 def xd(*args):
                     subprocess.run(["xdotool",*args],env=env,check=True,timeout=5)
                 xd("mousemove","--sync",str(a),str(b),"mousedown","1")
