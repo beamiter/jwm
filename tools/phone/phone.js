@@ -105,6 +105,7 @@
     setFocusMode(false);
     clearTimeout(owner.clock);
     info.close();
+    stopRepeat();
     resetGesture();
     setTrackpad(false);
     setZoom(1);
@@ -141,6 +142,7 @@
     pointerMode.disabled = trackpad.disabled = !allowed || !session.ready;
     setTrackpad(false);
     byId("controls").hidden = !allowed;
+    byId("typing-help").hidden = !allowed;
     setupShortcuts(allowed ? session.shortcuts : null);
     updateDisplayHint();
     if (!allowed) typing.blur();
@@ -184,7 +186,7 @@
     padDrag.disabled = pointerMode.disabled = trackpad.disabled = !value || !session.control;
     aim.hidden = !value || !cursor;
     if (value && cursor) moveAim();
-    for (const button of document.querySelectorAll("#controls button")) button.disabled = !value;
+    for (const button of document.querySelectorAll("#controls button, #typing-edit button")) button.disabled = !value;
   }
 
   // Only remembered relay pages touch browser storage. Save a non-exportable
@@ -247,7 +249,7 @@
     byId("connect").textContent = invitation ? "重试配对" : "重新连接";
     byId("connect").disabled = false;
     document.querySelector(".privacy").textContent = invitation
-      ? "请勿刷新此页。二维码有效期为 2 分钟，过期后请在电脑端重新开启共享。"
+      ? "请勿刷新此页。二维码有效期为 2 分钟，过期后请在电脑端重新生成。"
       : "请保持电脑上的手机共享开启，用同一浏览器打开此书签。";
   }
 
@@ -290,11 +292,12 @@
         return;
       }
       enrolled = data.enrolled;
-      if (enrolled) forgetInvitation();
+      if (enrolled && !data.adding) forgetInvitation();
+      const adding = enrolled && !!invitation;
       if (!enrolled && !invitation) return temporaryPage("");
       let device;
       try {
-        device = await phoneKey(data.machine, !enrolled);
+        device = await phoneKey(data.machine, !enrolled || adding);
       } catch {
         if (version !== pageVersion) return;
         if (enrolled) {
@@ -305,7 +308,7 @@
         return;
       }
       if (!device) {
-        savedPage("此电脑已与其他浏览器配对。请使用原浏览器，或先在电脑端移除配对。");
+        savedPage("此电脑已与其他浏览器配对。在电脑上打开 Remote Control → Ctrl+P → Add browser，用此浏览器扫描新二维码。");
         return;
       }
       const signature = await crypto.subtle.sign(
@@ -315,7 +318,7 @@
         challenge: data.challenge, public_key: device.public_key,
         signature: Array.from(new Uint8Array(signature)),
       };
-      if (!enrolled) {
+      if (!enrolled || adding) {
         if (!invitation) return savedPage("二维码已失效，请扫描电脑上的新二维码。");
         proof.invitation = invitation;
       }
@@ -324,10 +327,14 @@
       if (result.code >= 500) throw new Error();
       forgetInvitation();
       if (result.code !== 200 || !result.data?.token || !result.data.remembered) {
-        savedPage(enrolled ? "配对验证失败，请在电脑上检查已保存的手机。" : "二维码已失效，请扫描电脑上的新二维码。");
+        if (adding) {
+          savedPage("请用尚未配对的浏览器扫描新二维码。已配对的浏览器可以直接打开书签。");
+        } else {
+          savedPage(enrolled ? "此浏览器未获授权。请在电脑上选择 Ctrl+P → Add browser，扫描新二维码。" : "二维码已失效，请扫描电脑上的新二维码。");
+        }
         return;
       }
-      connected(result.data, !enrolled);
+      connected(result.data, !enrolled || adding);
     } catch {
       if (version === pageVersion) savedPage("暂时无法连接，请检查网络和电脑端共享状态。");
     } finally {
@@ -340,7 +347,8 @@
     if (data.remembered) {
       document.title = data.remembered + " · JWM Remote";
       byId("device-hint").hidden = false;
-      byId("device-hint").textContent = "已配对 " + data.remembered + (data.automatic
+      const browser = data.browser_id ? " · 浏览器 " + data.browser_id : "";
+      byId("device-hint").textContent = "已配对 " + data.remembered + browser + (data.automatic
         ? "。已开启自动连接，电脑锁屏时暂停。"
         : "。收藏此页，下次直接打开即可连接。");
     }
@@ -348,6 +356,7 @@
       remembered: data.remembered, automatic: data.automatic, token: data.token, queue: [], failures: 0, generation: 0,
       imageBytes: 0, unchanged: 0, showBookmark,
       layout: monitorLayout(data.layout), monitor: null, shortcuts: data.jwm_shortcuts,
+      textLimit: data.text_limit === 128 ? 128 : 32,
       until: Date.now() + data.session_seconds * 1000,
     };
     byId("route").textContent = data.relayed ? "公网中继" : "直连";
@@ -460,6 +469,15 @@
       const { code, data, frameId } = await post("/frame", owner);
       if (!current()) return;
       if (code === 401) return expired();
+      if (code === 423) {
+        if (owner.ready) pause();
+        state("retrying", "配对中");
+        recovery.hidden = false;
+        byId("recovery-message").textContent = "电脑正在添加浏览器，配对结束后自动恢复";
+        owner.failures = 0;
+        backoff = 800;
+        return;
+      }
       if (code === 409 && owner.layout) return switchDisplay(null, true);
       owner.requestMs = Math.round(performance.now() - start);
       if (code === 200) {
@@ -523,16 +541,20 @@
     if (!canControl()) return;
     const queue = session.queue;
     if (action.type === "move" && queue.at(-1)?.type === "move") queue.pop();
-    // Keep the same pending keystroke limit even after merging text.
-    if (queue.reduce((sum, item) => sum + cost(item), cost(action)) > 48) {
-      interrupt();
+    // Reserve room for one complete paste. Keep the action backlog bounded
+    // separately so a slow link cannot collect hundreds of special keys.
+    const tail = queue.at(-1);
+    const merge = action.type === "text" && action !== pendingLine && tail?.type === "text" && tail !== pendingLine &&
+      tail.text.length + action.text.length <= session.textLimit;
+    if ((!merge && queue.length >= 48) ||
+        queue.reduce((sum, item) => sum + cost(item), cost(action)) > session.textLimit + 48) {
+      if (action.type !== "text" && action.type !== "key") interrupt();
       notice("输入过快，请稍后再试");
       return;
     }
-    const tail = queue.at(-1);
-    if (action.type === "text" && tail?.type === "text" && tail.text.length + action.text.length <= 32) {
+    if (merge) {
       tail.text += action.text;
-      return;
+      return true;
     }
     if (action.type === "tap" || action.type === "right") showTarget(action);
     if (session.monitor && action.x != null) {
@@ -547,6 +569,7 @@
     }
     queue.push(action);
     drain(session);
+    return true;
   }
 
   async function drain(owner) {
@@ -566,6 +589,7 @@
       const { code } = await post("/input", owner, action).catch(() => ({ code: 0 }));
       if (session !== owner) return;
       if (code === 401) return expired();
+      if (action === pendingLine && generation === owner.generation) finishLine(action, code);
       if (code === 204 && action.type === "up") owner.held = false;
       if (code === 403) {
         interrupt();
@@ -574,6 +598,9 @@
       } else if (generation !== owner.generation) {
         // A release from the interrupted gesture can still be queued.
         continue;
+      } else if (code === 423 || code === 429) {
+        interrupt();
+        notice(code === 423 ? "正在添加浏览器" : "其他浏览器正在拖动，请稍候");
       } else if (code === 409 && owner.layout) {
         switchDisplay(null, true);
       } else if (code === 204) {
@@ -582,7 +609,9 @@
         recover();
       } else {
         interrupt();
-        notice(action.type === "jwm" ? "JWM 当前无法执行此操作" : code === 422 ? "暂不支持此操作" : "输入未送达");
+        if (!controls.hasAttribute("data-line")) {
+          notice(action.type === "jwm" ? "JWM 当前无法执行此操作" : code === 422 ? "暂不支持此操作" : "输入未送达");
+        }
       }
     }
     owner.sending = false;
@@ -599,8 +628,10 @@
   }
 
   function interrupt() {
+    stopRepeat();
     resetGesture();
     if (!session) return;
+    if (pendingLine && session.queue.includes(pendingLine)) finishLine(pendingLine, 0);
     session.queue.length = 0;
     if (session.held) {
       session.queue.push({ type: "release" });
@@ -1060,12 +1091,68 @@
   const jwmToggle = byId("jwm-toggle");
   const jwmKeys = byId("jwm-keys");
   const jwmGroups = byId("jwm-groups");
+  const toolTabs = byId("typing-edit");
+  const bankKeys = byId("bank-keys");
+  const banks = {
+    edit: [
+      ["Ctrl+ArrowLeft", "上一词", "Ctrl+←"], ["Ctrl+ArrowRight", "下一词", "Ctrl+→"],
+      ["Ctrl+Backspace", "删词", "Ctrl+⌫"], ["Ctrl+S", "保存"], ["Delete", "删除", "Del"],
+      ["Ctrl+A", "全选"], ["Ctrl+C", "复制"], ["Ctrl+V", "粘贴"], ["Ctrl+Z", "撤销"], ["Ctrl+F", "查找"],
+    ],
+    move: [
+      ["Home", "行首"], ["End", "行尾"], ["PageUp", "上页", "PgUp"], ["PageDown", "下页", "PgDn"], ["Tab", "制表"],
+      ["ArrowLeft", "←", "向左"], ["ArrowUp", "↑", "向上"], ["ArrowDown", "↓", "向下"],
+      ["ArrowRight", "→", "向右"], ["Enter", "回车"],
+    ],
+    terminal: [
+      ["Ctrl+Shift+C", "复制", "⌃⇧C"], ["Ctrl+Shift+V", "粘贴", "⌃⇧V"], ["Ctrl+L", "清屏"],
+      ["Ctrl+R", "历史"], ["Ctrl+C", "中断"], ["Ctrl+A", "行首"], ["Ctrl+E", "行尾"],
+      ["Ctrl+U", "删行首"], ["Tab", "补全"], ["Enter", "回车"],
+    ],
+    digits: Array.from("1234567890", key => [key, key]),
+    symbols: Array.from("/-_.:~|\\=@", key => [key, key]),
+  };
+  function showBank(name) {
+    stopRepeat();
+    bankKeys.dataset.bank = name;
+    for (const tab of toolTabs.querySelectorAll("[data-bank]")) {
+      const selected = tab.dataset.bank === name;
+      tab.setAttribute("aria-pressed", String(selected));
+      if (selected) bankKeys.setAttribute("aria-label", tab.textContent);
+    }
+    bankKeys.replaceChildren();
+    for (const [value, label, hint = value] of banks[name]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.key = value;
+      button.textContent = label;
+      if (label !== value) {
+        const small = document.createElement("small");
+        small.textContent = hint;
+        button.append(small);
+        button.setAttribute("aria-label", label + " " + value);
+      }
+      bankKeys.append(button);
+    }
+  }
+  toolTabs.addEventListener("pointerdown", event => event.preventDefault());
+  toolTabs.addEventListener("click", event => {
+    const name = event.target.closest("[data-bank]")?.dataset.bank;
+    if (name && canControl()) showBank(name);
+  });
 
   function keyPage(page) {
+    stopRepeat();
     const extra = page === "extra";
     const native = page === "jwm";
     byId("basic-keys").hidden = byId("gesture-hint").hidden = native || extra;
-    byId("extra-keys").hidden = byId("shortcut-hint").hidden = !extra;
+    const tools = extra && document.activeElement === typing;
+    byId("extra-keys").hidden = byId("shortcut-hint").hidden = !extra || tools;
+    byId("typing-tools").hidden = native || extra;
+    remote.toggleAttribute("data-bank-open", tools);
+    toolTabs.hidden = bankKeys.hidden = !tools;
+    if (tools) showBank("edit");
+    else bankKeys.replaceChildren();
     jwmKeys.hidden = jwmGroups.hidden = !native;
     moreKeys.textContent = extra ? "返回" : "更多";
     moreKeys.setAttribute("aria-expanded", String(extra));
@@ -1077,10 +1164,10 @@
   function selectKeyPage(page) {
     if (!canControl()) return;
     if (gesture || dragArmed) interrupt();
-    typing.blur();
+    if (page === "jwm") typing.blur();
     keyPage(page);
   }
-  moreKeys.addEventListener("click", () => selectKeyPage(byId("extra-keys").hidden ? "extra" : "basic"));
+  moreKeys.addEventListener("click", () => selectKeyPage(moreKeys.getAttribute("aria-expanded") === "true" ? "basic" : "extra"));
   jwmToggle.addEventListener("click", () => selectKeyPage(jwmKeys.hidden ? "jwm" : "basic"));
 
   function showGroup(group, selected) {
@@ -1140,13 +1227,69 @@
     showGroup(groups[0], jwmGroups.firstElementChild);
   }
   const key = value => send({ type: "key", key: value });
-  for (const button of document.querySelectorAll("[data-key]")) {
-    button.addEventListener("pointerdown", event => {
-      if (document.activeElement === typing) event.preventDefault();
+  const symbols = byId("symbols");
+  function showSymbols(active) {
+    const labels = active ? ["/", "-", "_", ".", ":"] : ["1", "2", "3", "4", "5"];
+    byId("typing-tools").querySelectorAll("[data-key]").forEach((button, index) => {
+      button.textContent = button.dataset.key = labels[index];
     });
-    button.addEventListener("click", () => key(button.dataset.key));
+    symbols.textContent = active ? "123" : "符号";
+    symbols.setAttribute("aria-pressed", String(active));
   }
-  keyboard.addEventListener("pointerdown", event => event.preventDefault());
+  symbols.addEventListener("click", () => showSymbols(symbols.getAttribute("aria-pressed") !== "true"));
+
+  // Repeat complete taps. Never hold a desktop key across HTTP requests or
+  // build up a tail of deletions that would continue after the finger lifts.
+  let repeating, suppressClick;
+  function stopRepeat() {
+    clearTimeout(repeating?.timer);
+    repeating = null;
+  }
+  function startRepeat(button, pointer) {
+    const hold = repeating = { button, pointer };
+    const tick = () => {
+      if (repeating !== hold || !canControl() || !button.getClientRects().length) return stopRepeat();
+      if (!session.sending && !session.queue.length) {
+        suppressClick = button;
+        key(button.dataset.key);
+      }
+      hold.timer = setTimeout(tick, 90);
+    };
+    hold.timer = setTimeout(tick, 390);
+  }
+  const controls = byId("controls");
+  const repeatKeys = new Set(["Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]);
+  controls.addEventListener("pointerdown", event => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    if (document.activeElement === typing || button === keyboard) event.preventDefault();
+    stopRepeat();
+    suppressClick = null;
+    if (canControl() && event.isPrimary && event.button === 0 && repeatKeys.has(button.dataset.key)) {
+      button.setPointerCapture(event.pointerId);
+      startRepeat(button, event.pointerId);
+    }
+  });
+  controls.addEventListener("pointermove", event => {
+    if (repeating?.pointer !== event.pointerId) return;
+    const box = repeating.button.getBoundingClientRect();
+    if (event.clientX < box.left || event.clientX > box.right ||
+        event.clientY < box.top || event.clientY > box.bottom) {
+      suppressClick = repeating.button;
+      stopRepeat();
+    }
+  });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    controls.addEventListener(type, event => {
+      if (repeating?.pointer === event.pointerId) stopRepeat();
+    });
+  }
+  controls.addEventListener("click", event => {
+    const button = event.target.closest("[data-key]");
+    if (!button) return;
+    if (suppressClick !== button || event.detail === 0) key(button.dataset.key);
+    suppressClick = null;
+  });
   keyboard.addEventListener("click", () => {
     if (!canControl()) return;
     if (gesture || dragArmed) interrupt();
@@ -1156,6 +1299,79 @@
 
   // A sentinel lets soft keyboards delete backwards even after we consume a key.
   const sentinel = "\u200b";
+  const liveLabel = typing.getAttribute("aria-label");
+  const lineMeta = byId("line-meta");
+  const sendLine = byId("send-line");
+  const cancelLine = byId("cancel-line");
+  let pendingLine = null;
+  let composing = false;
+  let committed = null;
+  function resetTyping() {
+    composing = false;
+    committed = null;
+    typing.value = document.activeElement === typing ? sentinel : "";
+  }
+  // Keep the focused input in place on iOS. In line mode the browser owns
+  // all editing, including selection, paste and IME events, until submission.
+  function lineMode(active) {
+    keyPage("basic");
+    pendingLine = null;
+    remote.toggleAttribute("data-line-open", active);
+    controls.toggleAttribute("data-line", active);
+    lineMeta.hidden = !active;
+    typing.setAttribute("aria-label", active ? "编辑单行英文，发送时不附加回车" : liveLabel);
+    typing.placeholder = active ? "输入或粘贴一行英文" : "";
+    resetTyping();
+    if (active) {
+      typing.value = "";
+      typing.setAttribute("aria-describedby", "line-feedback line-count");
+      updateLine();
+    } else {
+      typing.removeAttribute("aria-describedby");
+      typing.removeAttribute("aria-invalid");
+    }
+  }
+  function invalidText(text) {
+    if (/[\r\n\t]/.test(text)) return "请一次粘贴一行，不含换行或制表符";
+    if (/[^ -~]/.test(text)) return "仅支持英文、数字和半角符号";
+    if (text.length > session.textLimit) return "每次最多 " + session.textLimit + " 个字符";
+    return "";
+  }
+  function updateLine(error = "") {
+    if (!session || !controls.hasAttribute("data-line")) return;
+    const text = typing.value;
+    const invalid = invalidText(text);
+    const busy = !!pendingLine;
+    byId("line-count").textContent = text.length + "/" + session.textLimit;
+    byId("line-feedback").textContent = busy ? "等待电脑确认…" : error || invalid || "只发送文字，不按回车";
+    lineMeta.toggleAttribute("data-error", !busy && !!(invalid || error));
+    typing.setAttribute("aria-invalid", String(!!invalid));
+    sendLine.disabled = busy || composing || !text || !!invalid;
+    cancelLine.disabled = busy;
+  }
+  function finishLine(action, code) {
+    pendingLine = null;
+    if (code === 204) {
+      if (typing.value === action.text && !composing) lineMode(false);
+      else updateLine();
+    } else {
+      updateLine(code === 422 ? "请检查电脑键盘布局或松开修饰键" : "未确认发送，请检查电脑画面");
+    }
+  }
+  function submitLine() {
+    if (!canControl() || !controls.hasAttribute("data-line") || composing || pendingLine) return;
+    if (!typing.value || invalidText(typing.value)) return updateLine();
+    // Keep an explicit line distinct from live typing, even behind a slow
+    // request. Only its own acknowledgement can clear the matching draft.
+    pendingLine = { type: "text", text: typing.value };
+    if (!send(pendingLine)) pendingLine = null;
+    updateLine();
+  }
+  byId("edit-line").addEventListener("click", () => {
+    if (canControl() && !composing) lineMode(true);
+  });
+  cancelLine.addEventListener("click", () => lineMode(false));
+  sendLine.addEventListener("click", submitLine);
   function fitKeyboard() {
     const viewport = window.visualViewport;
     if (!viewport || document.activeElement !== typing || viewport.scale !== 1) return;
@@ -1167,40 +1383,114 @@
   typing.addEventListener("focus", () => {
     remote.toggleAttribute("data-typing", true);
     fitKeyboard();
-    typing.value = sentinel;
+    resetTyping();
+    showSymbols(false);
     keyboard.setAttribute("aria-pressed", "true");
   });
   typing.addEventListener("blur", () => {
     remote.removeAttribute("data-typing");
     remote.style.removeProperty("--keyboard-height");
     remote.style.removeProperty("--keyboard-top");
-    typing.value = "";
+    stopRepeat();
+    lineMode(false);
     keyboard.setAttribute("aria-pressed", "false");
   });
+  const navigation = new Set(["Enter", "Backspace", "Delete", "Escape", "Tab",
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
   typing.addEventListener("keydown", event => {
-    if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
-    if (["Enter", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
-      "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
-      event.preventDefault();
-      key(event.key);
-    }
-  });
-  function consumeText(event) {
-    if (!canControl()) {
-      typing.value = "";
+    if (composing || event.isComposing || event.keyCode === 229 || event.metaKey || event.altKey) return;
+    let name = event.key;
+    if (controls.hasAttribute("data-line")) {
+      if (name === "Escape" || name === "Enter") {
+        event.preventDefault();
+        if (name === "Escape" && !pendingLine) lineMode(false);
+        else if (!event.repeat) submitLine();
+      }
       return;
     }
-    if (event.isComposing) return;
-    const text = typing.value.replace(/^\u200b/, "");
-    typing.value = sentinel;
-    if (event.inputType === "deleteContentForward") return key("Delete");
-    if (event.inputType?.startsWith("delete")) return key("Backspace");
-    if (!/^[ -~]*$/.test(text)) return notice("仅支持英文键盘字符");
-    if (text.length > 32) return notice("每次最多 32 个字符");
-    if (text) send({ type: "text", text });
+    if (event.ctrlKey) {
+      if (event.shiftKey) return;
+      if (name === " ") name = "Space";
+      else if (/^[aczfs]$/i.test(name)) name = name.toUpperCase();
+      else if (!["ArrowLeft", "ArrowRight", "Backspace"].includes(name)) return;
+      name = "Ctrl+" + name;
+    } else if (!navigation.has(name) || name === "Tab" && event.shiftKey) return;
+    event.preventDefault();
+    if (!event.repeat || repeatKeys.has(name) && !session?.sending) key(name);
+  });
+  function sendText(text) {
+    if (!canControl() || !text) return;
+    const error = invalidText(text);
+    if (error) return notice(/[^\x00-\x7f]/.test(text)
+      ? "请用手机英文键盘，点“中/英”切换电脑输入法后打拼音" : error);
+    send({ type: "text", text });
   }
-  typing.addEventListener("input", consumeText);
-  typing.addEventListener("compositionend", consumeText);
+  typing.addEventListener("paste", event => {
+    // Validate before a single-line input silently strips newlines.
+    if (!event.clipboardData) return;
+    const text = event.clipboardData.getData("text/plain");
+    if (controls.hasAttribute("data-line")) {
+      if (/[\r\n\t]/.test(text)) {
+        event.preventDefault();
+        updateLine(invalidText(text));
+      }
+      return;
+    }
+    event.preventDefault();
+    if (!composing) sendText(text);
+  });
+  typing.addEventListener("compositionstart", () => {
+    composing = true;
+    committed = null;
+    updateLine();
+  });
+  typing.addEventListener("compositionend", event => {
+    if (!composing) return;
+    if (controls.hasAttribute("data-line")) {
+      composing = false;
+      updateLine();
+      return;
+    }
+    resetTyping();
+    // Some IMEs finish with an additional input for the same commit.
+    const text = event.data;
+    if (!text) return;
+    committed = text;
+    setTimeout(() => { committed = null; }, 0);
+    sendText(text);
+  });
+  function editKey(type) {
+    if (type === "insertLineBreak" || type === "insertParagraph") return "Enter";
+    if (type === "deleteContentForward") return "Delete";
+    if (type === "deleteWordBackward") return "Ctrl+Backspace";
+    if (type === "deleteContentBackward") return "Backspace";
+  }
+  typing.addEventListener("beforeinput", event => {
+    if (composing || event.isComposing || !event.cancelable) return;
+    const name = editKey(event.inputType);
+    if (controls.hasAttribute("data-line")) {
+      if (name === "Enter") {
+        event.preventDefault();
+        submitLine();
+      }
+      return;
+    }
+    if (name) {
+      event.preventDefault();
+      key(name);
+    }
+  });
+  typing.addEventListener("input", event => {
+    if (controls.hasAttribute("data-line")) return updateLine();
+    if (composing || event.isComposing) return;
+    const text = typing.value.replace(/^\u200b/, "");
+    const echo = committed && (committed === event.data || committed === text);
+    resetTyping();
+    if (echo || document.activeElement !== typing) return;
+    const name = editKey(event.inputType);
+    if (name) return key(name);
+    if (!event.inputType?.startsWith("delete")) sendText(text);
+  });
 
   window.addEventListener("blur", interrupt);
   window.addEventListener("resize", () => { if (gesture) interrupt(); });

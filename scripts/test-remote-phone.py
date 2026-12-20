@@ -118,6 +118,7 @@ def run(binary, work, control):
         request('/pair', 401, {'pin': f'{(int(pin) + 1) % 100000000:08d}'})
         session = json.loads(request('/pair', 200, {'pin': pin}))
         token = session['token']
+        require(session['text_limit'] == 128, 'wrong single-run text limit')
         require(session.get('layout') is None, 'single screen produced a monitor selector')
         require(session.get('jwm_shortcuts') is None, 'standalone X11 advertised native JWM commands')
         require(isinstance(token, str) and token and session['allow_input'] is control, 'wrong session grant')
@@ -176,14 +177,17 @@ def run(binary, work, control):
             request('/input', 400, {'type': 'tap', 'x': .5}, token=token)
             request('/input', 422, tap | {'x': 1.01}, token=token)
             request('/input', 422, tap | {'type': 'scroll', 'dy': 6}, token=token)
-            for key in ('Control_L', 'Ctrl+X', 'Ctrl+Shift+V'):
+            for key in ('Control_L', 'Ctrl+X', 'Ctrl+Shift+X', 'Ctrl+Shift', 'Ctrl+Shift+v'):
                 request('/input', 422, {'type': 'key', 'key': key}, token=token)
-            for text in ('', 'bad\n', 'bad\t', 'a中', 'a' * 33):
+            for text in ('', 'bad\n', 'bad\t', 'a中', 'a' * 129):
                 request('/input', 422, {'type': 'text', 'text': text}, token=token)
             require(not observed(rb'KeyPress'), 'invalid shortcut reached X11')
             xdo('keydown', 'Shift_L')
             try:
                 request('/input', 422, {'type': 'key', 'key': 'Ctrl+C'}, token=token)
+                request('/input', 422, {'type': 'key', 'key': 'Ctrl+Space'}, token=token)
+                request('/input', 422, {'type': 'key', 'key': 'Ctrl+Shift+C'}, token=token)
+                request('/input', 422, {'type': 'key', 'key': 'Enter'}, token=token)
                 request('/input', 422, {'type': 'text', 'text': 'b'}, token=token)
             finally:
                 xdo('keyup', 'Shift_L')
@@ -193,6 +197,15 @@ def run(binary, work, control):
             typed = re.findall(rb'KeyPress .*keycode [0-9]+ \(keysym [^,]+, ([^)]+)\)', events.read_bytes())
             require([k for k in typed if not k.startswith(b'Shift_')] == [b'J', b'space', b'w', b'exclam'],
                     'text reordered or rejected prefix reached X11')
+            xdo('key', 'Caps_Lock')
+            try:
+                send('text', text='aA' * 64)
+                wait_for('full text under Caps Lock', lambda: len(re.findall(
+                    rb'KeyRelease .* [Aa]\)', events.read_bytes())) == 128, observer, host, server)
+                letters = re.findall(rb'KeyPress .* ([Aa])\)', events.read_bytes())
+                require(b''.join(letters) == b'aA' * 64, 'Caps Lock changed typed text')
+            finally:
+                xdo('key', 'Caps_Lock')
             require(xdo('getmouselocation', '--shell') == baseline, 'invalid input reached X11')
             request('/input', 204, tap, token=token)
             width, height = map(int, xdo('getdisplaygeometry').split())
@@ -202,6 +215,8 @@ def run(binary, work, control):
             send('right', x=.5, y=.5)
             send('scroll', x=.5, y=.5, dy=1)
             for key in ('Ctrl+A', 'Ctrl+C', 'Ctrl+V', 'Ctrl+Z', 'Ctrl+F',
+                        'Ctrl+Space', 'Ctrl+S', 'Ctrl+ArrowLeft', 'Ctrl+ArrowRight', 'Ctrl+Backspace',
+                        'Ctrl+L', 'Ctrl+R', 'Ctrl+E', 'Ctrl+U', 'Ctrl+Shift+C', 'Ctrl+Shift+V',
                         'Home', 'End', 'PageUp', 'PageDown', 'Delete', 'Enter', 'A', 'a'):
                 send('key', key=key)
             send('down', x=.1, y=.1)
@@ -215,10 +230,13 @@ def run(binary, work, control):
                 require(observed(rb'KeyPress .* ' + key + rb'\)'), 'wrong Shift state for ASCII input')
             for event in (b'KeyPress', b'KeyRelease'):
                 require(observed(event + rb' .* Return\)'), 'missing Enter event')
-                for letter in b'acvzf':
-                    require(observed(event + rb' .*state 0x4, .* ' + bytes([letter]) + rb'\)'),
+                for sym in b'a c v z f s space Left Right BackSpace l r e u'.split():
+                    require(observed(event + rb' .*state 0x4, .* ' + sym + rb'\)'),
                             'shortcut missing Control state')
-                require(len(re.findall(event + rb' .* Control_[LR]\)', events.read_bytes())) == 5,
+                for sym in (b'C', b'V'):
+                    require(observed(event + rb' .*state 0x5, .* ' + sym + rb'\)'),
+                            'terminal shortcut missing Control or Shift')
+                require(len(re.findall(event + rb' .* Control_[LR]\)', events.read_bytes())) == 16,
                         'Control press/release count mismatch')
                 for name in (b'Home', b'End', b'Prior', b'Next', b'Delete'):
                     require(observed(event + rb' .*state 0x0, .* ' + name + rb'\)'),

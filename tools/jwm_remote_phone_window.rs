@@ -14,6 +14,7 @@ pub struct PhoneWindow {
     machine: Option<String>,
     permission: &'static str,
     desktop: Option<ShareProgress>,
+    phones: usize,
     pressed: bool,
     last: Option<(u64, u8)>,
 }
@@ -89,7 +90,8 @@ impl Invitation {
         validate_line(url)?;
         if !url.is_ascii()
             || !url.starts_with("https://")
-            || pin.len() != 8
+            || (pin.is_empty() && !url.contains("#pair="))
+            || (!pin.is_empty() && pin.len() != 8)
             || !pin.bytes().all(|b| b.is_ascii_digit())
             || fingerprint.len() != 64
             || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
@@ -118,7 +120,11 @@ impl Invitation {
         Ok(Self {
             qr,
             remember,
-            pin: Zeroizing::new(format!("{} {}", &pin[..4], &pin[4..])),
+            pin: Zeroizing::new(if pin.is_empty() {
+                String::new()
+            } else {
+                format!("{} {}", &pin[..4], &pin[4..])
+            }),
             address: Lines::fit(url, &d.font, width, height, false)?,
             digest: Lines::fit(
                 fingerprint,
@@ -195,7 +201,9 @@ impl Invitation {
             canvas.text(
                 x,
                 41 + offset,
-                if self.remember {
+                if self.pin.is_empty() {
+                    "One browser"
+                } else if self.remember {
                     "One-time PIN"
                 } else {
                     "Pairing code"
@@ -204,7 +212,11 @@ impl Invitation {
                 p.muted_ink,
                 right,
             );
-            canvas.text(x, 57 + offset, &self.pin, 28., p.ink, right);
+            if self.pin.is_empty() {
+                canvas.text(x, 57 + offset, "Scan to add", 18., p.ink, right);
+            } else {
+                canvas.text(x, 57 + offset, &self.pin, 28., p.ink, right);
+            }
             canvas.text(x, 89 + offset, "Verify SHA-256", 13., p.muted_ink, right);
             canvas.text(x, 105 + offset, &sha.text, sha.size, p.ink, right);
             canvas.text(
@@ -242,7 +254,9 @@ impl Invitation {
             canvas.text(
                 x,
                 y + 164,
-                if self.remember {
+                if self.pin.is_empty() {
+                    "Scan once in the new browser."
+                } else if self.remember {
                     "Or use a one-time PIN"
                 } else {
                     "Enter the pairing code"
@@ -251,7 +265,11 @@ impl Invitation {
                 p.muted_ink,
                 right,
             );
-            canvas.text(x, y + 191, &self.pin, 46., p.ink, right);
+            if self.pin.is_empty() {
+                canvas.text(x, y + 191, "Other browsers are paused.", 16., p.ink, right);
+            } else {
+                canvas.text(x, y + 191, &self.pin, 46., p.ink, right);
+            }
         }
     }
 }
@@ -273,7 +291,14 @@ impl PhoneWindow {
         loopback: bool,
     ) -> RemoteResult<Self> {
         let relayed = relay_id.is_some();
-        let dialog = Dialog::new("Share with phone", Mode::Phone)?;
+        let dialog = Dialog::new(
+            if pin.is_empty() {
+                "Add browser"
+            } else {
+                "Share with phone"
+            },
+            Mode::Phone,
+        )?;
         let invitation = Invitation::new(&dialog, url, pin, fingerprint, loopback && !relayed)?;
         let previous_focus = dialog.conn.get_input_focus()?.reply()?.focus;
         dialog
@@ -294,6 +319,7 @@ impl PhoneWindow {
             },
             permission: if allow_input { "Control" } else { "View only" },
             desktop: None,
+            phones: 0,
             pressed: false,
             last: None,
         })
@@ -329,6 +355,7 @@ impl PhoneWindow {
             network: "Relay",
             permission: if allow_input { "Control" } else { "View only" },
             desktop,
+            phones: 0,
             pressed: false,
             last: None,
         };
@@ -402,6 +429,28 @@ impl PhoneWindow {
             .width(d.width as u32)
             .height(d.height as u32);
         c.configure_window(d.window, &bounds)?.check()?;
+        Ok(())
+    }
+
+    pub fn phone_clients(&mut self, count: usize, control: bool) {
+        let permission = if control { "Control" } else { "View only" };
+        if self.phones != count || self.permission != permission {
+            self.phones = count;
+            self.permission = permission;
+            self.last = None;
+        }
+    }
+
+    pub fn dismiss_invitation(&mut self) -> RemoteResult<()> {
+        // Synchronize erasure with the X server before capture can resume.
+        let d = &self.dialog;
+        if d.conn.get_input_focus()?.reply()?.focus == d.window {
+            let _ = d
+                .conn
+                .set_input_focus(InputFocus::PARENT, self.previous_focus, x11rb::CURRENT_TIME)?
+                .check();
+        }
+        let _ = d.conn.unmap_window(d.window)?.check();
         Ok(())
     }
 
@@ -494,7 +543,10 @@ impl PhoneWindow {
             canvas.text(left, top + 2, &mode, detail, p.muted_ink, w - left - pad);
             invitation.draw(&mut canvas, d);
             let unit = if attempts == 1 { "attempt" } else { "attempts" };
-            let mut status = format!("{}:{:02} left · {attempts} {unit}", time / 60, time % 60);
+            let mut status = format!("{}:{:02} left", time / 60, time % 60);
+            if !invitation.pin.is_empty() {
+                status.push_str(&format!(" · {attempts} {unit}"));
+            }
             if !compact {
                 status.push_str(match (invitation.remember, w) {
                     (true, 720..) => "   ·   Keep QR private · Bookmark after pairing",
@@ -534,6 +586,11 @@ impl PhoneWindow {
                     None => mode,
                 };
                 ("Waiting for phone", status)
+            } else if self.phones > 1 {
+                (
+                    "Sharing with phones",
+                    format!("{} browsers · {}", self.phones, self.permission),
+                )
             } else if w < 360 {
                 (
                     "Phone connected",
@@ -549,7 +606,9 @@ impl PhoneWindow {
         let (bw, bh) = BUTTON;
         let (x, y) = (w - bw - 12, h - bh - 12);
         canvas.rect(x, y, bw, bh, Canvas::wash(style.top, style.wash));
-        let action = if self.dialog.title == "Automatic phone access" {
+        let action = if self.dialog.title == "Add browser" {
+            "Cancel"
+        } else if self.dialog.title == "Automatic phone access" {
             "Turn off"
         } else {
             "Stop sharing"

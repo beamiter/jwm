@@ -10,7 +10,7 @@ use super::{
 use jwm::remote::{
     RemoteResult,
     key::generate_session_key,
-    phone_desktop::{PhoneDesktop, PhoneInput, PhoneLayout},
+    phone_desktop::{MAX_PHONE_TEXT_BYTES, PhoneDesktop, PhoneInput, PhoneLayout},
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -173,8 +173,21 @@ impl Grant {
     }
 }
 
+struct Client {
+    browser: Option<String>,
+    grant: Grant,
+    control: bool,
+    layout: Option<PhoneLayout>,
+    checked_layout: Instant,
+    received_frame: bool,
+    save_data: bool,
+}
+
 pub(super) struct Session {
     grant: Grant,
+    clients: Vec<Client>,
+    invitation: Option<(PhoneWindow, Instant)>,
+    drag: Option<(Option<String>, Instant)>,
     device: Option<Device>,
     checked_device: Instant,
     allow_input: bool,
@@ -184,11 +197,8 @@ pub(super) struct Session {
     desktop: PhoneDesktop,
     guard: LockGuard,
     last_lock_check: Instant,
-    last_input: Option<Instant>,
     last_capture: Option<Instant>,
     cached: FrameCache,
-    layout: Option<PhoneLayout>,
-    checked_layout: Instant,
 }
 
 impl Session {
@@ -218,27 +228,80 @@ impl Session {
             desktop,
             guard,
             last_lock_check: now,
-            last_input: None,
+            drag: None,
+            clients: vec![],
+            invitation: None,
             last_capture: None,
             cached: FrameCache::default(),
-            layout: None,
-            checked_layout: now,
         }
     }
 
-    fn disconnect(&mut self) -> RemoteResult<()> {
-        self.desktop.release()?;
-        self.last_input = None;
-        self.layout = None;
-        if self.automatic().is_some() {
-            self.window = None;
-            super::access::status("Waiting for phone");
+    fn release(&mut self) -> RemoteResult<()> {
+        self.drag = None;
+        self.desktop.release()
+    }
+
+    fn remove_client(&mut self, index: usize) -> RemoteResult<()> {
+        let client = self.clients.swap_remove(index);
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == client.browser)
+        {
+            self.release()?;
         }
-        self.grant = if self.device.as_ref().is_some_and(Device::trusted) {
-            Grant::Standby
-        } else {
-            Grant::Closed
+        Ok(())
+    }
+
+    fn disconnect(&mut self, index: usize) -> RemoteResult<()> {
+        self.remove_client(index)?;
+        if self.clients.is_empty() {
+            if self.automatic().is_some() {
+                self.window = None;
+                super::access::status("Waiting for phone");
+            }
+            if self.device.is_none() {
+                self.grant = Grant::Closed;
+            }
+        }
+        Ok(())
+    }
+
+    fn close_invitation(&mut self) -> RemoteResult<()> {
+        if let Some((mut window, _)) = self.invitation.take() {
+            window.dismiss_invitation()?;
+            self.device.as_mut().unwrap().cancel_invite();
+        }
+        Ok(())
+    }
+
+    fn invitations(&mut self, now: Instant) -> RemoteResult<()> {
+        let Some(device) = &mut self.device else {
+            return Ok(());
         };
+        let requested = device.requested()?;
+        if let Some((window, deadline)) = &mut self.invitation {
+            let left = deadline.saturating_duration_since(now);
+            if left.is_zero() || !window.poll(false, left.as_millis().div_ceil(1000) as u64, 0)? {
+                self.close_invitation()?;
+            }
+        } else if requested {
+            self.check_lock()?;
+            self.release()?;
+            let device = self.device.as_mut().unwrap();
+            if let Some(url) = device.invite() {
+                let mut window = PhoneWindow::new(
+                    &url,
+                    "",
+                    &device.fingerprint,
+                    self.allow_input,
+                    Some(&device.name),
+                    false,
+                )?;
+                window.poll(false, PAIR_WINDOW.as_secs(), 0)?;
+                self.invitation = Some((window, now + PAIR_WINDOW));
+            }
+        }
         Ok(())
     }
 
@@ -249,38 +312,59 @@ impl Session {
     pub(super) fn active(&mut self) -> RemoteResult<bool> {
         let now = Instant::now();
         if self.grant.expired(now) {
-            if !matches!(self.grant, Grant::Paired { .. }) {
-                return Ok(false);
-            }
-            self.disconnect()?;
-            if matches!(self.grant, Grant::Closed) {
-                return Ok(false);
-            }
+            return Ok(false);
         }
-        // A separate local --forget also stops a currently connected phone.
-        if now.duration_since(self.checked_device) >= Duration::from_secs(1)
-            && let Some(device) = &self.device
+        // Check the route and its individual members even during idle periods.
+        let refresh = now.duration_since(self.checked_device) >= Duration::from_secs(1);
+        if refresh
+            && let Some(device) = &mut self.device
             && device.trusted()
         {
-            if !device.still_trusted()? {
+            if !device.refresh()? {
                 return Ok(false);
             }
             self.checked_device = now;
         }
+        for index in (0..self.clients.len()).rev() {
+            let client = &self.clients[index];
+            if client.grant.expired(now)
+                || refresh
+                    && client.browser.as_deref().is_some_and(|id| {
+                        self.device
+                            .as_ref()
+                            .and_then(|d| d.member(id))
+                            .is_none_or(|m| client.control && !m.control)
+                    })
+            {
+                self.disconnect(index)?;
+            }
+        }
+        if matches!(self.grant, Grant::Closed) {
+            return Ok(false);
+        }
         if self
-            .last_input
-            .is_some_and(|t| now.duration_since(t) >= INPUT_LEASE)
+            .drag
+            .as_ref()
+            .is_some_and(|(_, t)| now.duration_since(*t) >= INPUT_LEASE)
         {
-            self.desktop.release()?;
-            self.last_input = None;
+            self.release()?;
         }
         if now.duration_since(self.last_lock_check) >= LOCK_POLL {
             self.check_lock()?;
         }
+        self.invitations(now)?;
         // All capture and XTEST requests go through this check on the same
         // thread. Closing the window takes precedence over queued requests.
         if let Some(window) = &mut self.window {
-            let (paired, seconds, attempts) = self.grant.progress(now);
+            let (paired, seconds, attempts) = self
+                .clients
+                .iter()
+                .map(|c| c.grant.progress(now))
+                .max_by_key(|(_, seconds, _)| *seconds)
+                .unwrap_or_else(|| self.grant.progress(now));
+            let control = self.allow_input
+                && (self.clients.is_empty() || self.clients.iter().any(|c| c.control));
+            window.phone_clients(self.clients.len(), control);
             if !window.poll(paired, seconds, attempts)? {
                 self.desktop.release()?;
                 if let Some(grant) = self.automatic() {
@@ -311,39 +395,66 @@ impl Session {
                 return Ok(Reply::Status(400));
             };
             self.check_lock()?;
-            let token = match attempt {
-                Pair::Pin { pin } => match self.grant.pair(&pin, now) {
-                    Ok(token) => {
-                        // Entering a PIN never enrolls a long-lived browser.
-                        self.device = None;
-                        token
+            let (browser, control, grant) = match attempt {
+                Pair::Pin { pin } => {
+                    if let Err(code) = self.grant.pair(&pin, now) {
+                        return Ok(Reply::Status(code));
                     }
-                    Err(code) => return Ok(Reply::Status(code)),
-                },
+                    // PIN sessions are still single use and never enroll.
+                    self.device = None;
+                    (
+                        None,
+                        self.allow_input,
+                        std::mem::replace(&mut self.grant, Grant::Standby),
+                    )
+                }
                 Pair::Device(proof) => {
                     let Some(device) = &mut self.device else {
                         return Ok(Reply::Status(401));
                     };
+                    let id = proof.id();
                     if self.grant.expired(now) || !device.verify(proof, now)? {
                         return Ok(Reply::Status(401));
                     }
-                    // Refresh or reopen takes over from the previous page.
-                    // Release its input and invalidate its token immediately.
-                    self.desktop.release()?;
-                    self.last_input = None;
-                    self.grant.issue(now)
+                    let control = self.allow_input && device.member(&id).is_some_and(|m| m.control);
+                    if device.ticket().is_none() {
+                        self.close_invitation()?;
+                    }
+                    // Only a reload of this browser replaces its previous token.
+                    if let Some(index) = self
+                        .clients
+                        .iter()
+                        .position(|c| c.browser.as_ref() == Some(&id))
+                    {
+                        self.remove_client(index)?;
+                    }
+                    self.grant = Grant::Standby;
+                    let mut grant = Grant::Standby;
+                    grant.issue(now);
+                    (Some(id), control, grant)
                 }
             };
-            self.layout = self.desktop.layout();
-            self.checked_layout = now;
-            self.last_capture = None;
+            let Grant::Paired { token, .. } = &grant else {
+                unreachable!()
+            };
+            let layout = self.desktop.layout();
             let info = serde_json::json!({
-                "token": token, "allow_input": self.allow_input, "relayed": self.relayed,
+                "token": token, "browser_id": browser, "allow_input": control, "relayed": self.relayed,
                 "session_seconds": SESSION_LIMIT.as_secs(), "idle_seconds": IDLE.as_secs(),
                 "remembered": self.device.as_ref().map(|d| d.name.as_str()),
                 "automatic": self.automatic().is_some(),
-                "jwm_shortcuts": self.jwm_shortcuts.then_some(shortcuts::GROUPS),
-                "layout": self.layout,
+                "jwm_shortcuts": (control && self.jwm_shortcuts).then_some(shortcuts::GROUPS),
+                "text_limit": MAX_PHONE_TEXT_BYTES,
+                "layout": layout,
+            });
+            self.clients.push(Client {
+                browser,
+                grant,
+                control,
+                layout,
+                checked_layout: now,
+                received_frame: false,
+                save_data: false,
             });
             // A lock could have appeared since the last periodic check.
             // Do not hand out the bearer or restore focus over a lock screen.
@@ -367,17 +478,26 @@ impl Session {
             }
             return Ok(Reply::Json(serde_json::to_vec(&info)?));
         }
-        if !self.grant.authorize(request.bearer.as_deref(), now) {
+        let Some(index) = self
+            .clients
+            .iter_mut()
+            .position(|c| c.grant.authorize(request.bearer.as_deref(), now))
+        else {
             return Ok(Reply::Status(401));
+        };
+        // Never capture the local QR or let remote input operate the dialog.
+        if self.invitation.is_some() && request.path != "/disconnect" {
+            return Ok(Reply::Status(423));
         }
-        if request.path == "/input" && !self.allow_input {
+        let client = &mut self.clients[index];
+        if request.path == "/input" && !client.control {
             return Ok(Reply::Status(403));
         }
         // Clients opting into local crops must discard a stale layout.
         // Check promptly on view switches and cropped input, at most once
         // a second during passive viewing. Repeated 409s cover lost replies.
         if request.check_layout {
-            if self.layout.is_none() {
+            if client.layout.is_none() {
                 return Ok(Reply::Status(409));
             }
             let interval = if request.frame_id == Some(0) || request.path == "/input" {
@@ -385,32 +505,65 @@ impl Session {
             } else {
                 Duration::from_secs(1)
             };
-            if now.duration_since(self.checked_layout) >= interval {
-                self.checked_layout = now;
-                if self.desktop.layout() != self.layout {
-                    self.layout = None;
-                    self.desktop.release()?;
-                    self.last_input = None;
+            if now.duration_since(client.checked_layout) >= interval {
+                client.checked_layout = now;
+                if self.desktop.layout() != client.layout {
+                    client.layout = None;
+                    if self
+                        .drag
+                        .as_ref()
+                        .is_some_and(|(owner, _)| *owner == client.browser)
+                    {
+                        self.release()?;
+                    }
                     return Ok(Reply::Status(409));
                 }
             }
         }
         match request.path.as_str() {
             "/disconnect" => {
-                self.disconnect()?;
+                self.disconnect(index)?;
                 Ok(Reply::Status(204))
             }
-            "/frame" => self.frame(now, request.frame_id, request.save_data),
+            "/frame" => {
+                client.save_data = request.save_data;
+                let compact = self.clients.iter().all(|c| c.save_data);
+                let reply = self.frame(now, request.frame_id, compact)?;
+                if matches!(reply, Reply::Jpeg(..)) {
+                    self.clients[index].received_frame = true;
+                }
+                Ok(reply)
+            }
             "/input" => {
+                if !client.received_frame {
+                    return Ok(Reply::Status(422));
+                }
+                if self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|(owner, _)| *owner != client.browser)
+                {
+                    return Ok(Reply::Status(429));
+                }
                 let Ok(input) = serde_json::from_slice::<PhoneInput>(&request.body) else {
                     return self.native_input(&request.body);
                 };
+                match input {
+                    PhoneInput::Down { .. } => self.drag = Some((client.browser.clone(), now)),
+                    PhoneInput::Move { .. } => {
+                        if let Some((_, last)) = &mut self.drag {
+                            *last = now;
+                        }
+                    }
+                    PhoneInput::Up { .. } | PhoneInput::Release {} => self.drag = None,
+                    _ if self.drag.is_some() => self.release()?,
+                    _ => {}
+                }
                 self.check_lock()?;
                 if self.desktop.input(input).is_err() {
-                    self.desktop.release()?;
+                    self.release()?;
                     return Ok(Reply::Status(422));
                 }
-                self.last_input = Some(Instant::now());
                 Ok(Reply::Status(204))
             }
             _ => Ok(Reply::Status(404)),
@@ -431,7 +584,7 @@ impl Session {
         {
             return Ok(Reply::Status(422));
         }
-        self.last_input = None;
+        self.drag = None;
         self.check_lock()?;
         Ok(Reply::Status(if self.guard.shortcut(shortcut)? {
             204
@@ -450,7 +603,9 @@ impl Session {
             .last_capture
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(75))
         {
-            return Ok(Reply::Status(204));
+            // A second browser can reuse this capture without waiting for
+            // the first one to stop polling or changing its frame revision.
+            return Ok(self.cached.reply(now, None, confirmed));
         }
         self.check_lock()?;
         self.last_capture = Some(now);

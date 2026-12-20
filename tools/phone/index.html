@@ -158,6 +158,14 @@
         <span class="fit-hint">旋转手机可横屏查看，双指捏合可缩放。</span>
         <span class="zoom-hint">单指拖动可平移，轻点倍率还原画面。</span>
       </p>
+      <div id="typing-edit" role="group" aria-label="键盘工具" hidden>
+        <button type="button" data-bank="edit">编辑</button>
+        <button type="button" data-bank="move">移动</button>
+        <button type="button" data-bank="terminal">终端</button>
+        <button type="button" data-bank="digits">数字</button>
+        <button type="button" data-bank="symbols">符号</button>
+        <button type="button" id="edit-line" aria-label="整行编辑后发送">整行</button>
+      </div>
       <div id="controls" hidden>
         <div id="pad-buttons" role="group" aria-label="准星处的鼠标操作" hidden>
           <button type="button" data-pointer="tap">左键</button>
@@ -173,6 +181,15 @@
         <p class="gestures" id="shortcut-hint" hidden>按键发送到电脑当前窗口 · 使用电脑剪贴板</p>
         <div id="jwm-groups" role="group" aria-label="JWM 快捷键分类" hidden></div>
         <div id="jwm-keys" class="keys" role="group" aria-label="JWM 快捷键" hidden></div>
+        <div id="typing-tools" role="group" aria-label="选词与符号">
+          <button type="button" data-key="1">1</button>
+          <button type="button" data-key="2">2</button>
+          <button type="button" data-key="3">3</button>
+          <button type="button" data-key="4">4</button>
+          <button type="button" data-key="5">5</button>
+          <button type="button" id="symbols" aria-pressed="false">符号</button>
+        </div>
+        <div class="keys" id="bank-keys" role="group" hidden></div>
         <div class="keys" id="basic-keys" role="group" aria-label="远程快捷键">
           <button type="button" data-key="Escape">Esc</button>
           <button type="button" data-key="Tab">Tab</button>
@@ -186,7 +203,7 @@
               <path d="M20 5v9H4m5-5-5 5 5 5"/>
             </svg>
           </button>
-          <button id="keyboard" type="button" aria-label="英文键盘" aria-pressed="false">
+          <button id="keyboard" type="button" aria-label="手机键盘" aria-pressed="false">
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
               <rect x="2" y="5" width="20" height="14" rx="2"/>
               <path d="M6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M9 15h6"/>
@@ -219,11 +236,18 @@
           <button type="button" data-key="Ctrl+F">查找<small>Ctrl+F</small></button>
         </div>
         <div id="key-switches">
+          <button type="button" id="ime" data-key="Ctrl+Space" aria-label="切换电脑输入法 Ctrl 加空格">中/英</button>
           <button type="button" id="jwm-toggle" aria-label="JWM 快捷键" aria-controls="jwm-groups jwm-keys" aria-expanded="false" hidden>JWM</button>
-          <button type="button" id="more-keys" aria-controls="extra-keys" aria-expanded="false">更多</button>
+          <button type="button" id="more-keys" aria-controls="extra-keys typing-edit bank-keys" aria-expanded="false">更多</button>
         </div>
-        <input id="typing" type="text" aria-label="向电脑输入英文、数字和符号" tabindex="-1"
+        <div id="line-meta" hidden>
+          <span id="line-feedback" role="status"></span>
+          <span id="line-count"></span>
+        </div>
+        <input id="typing" type="text" aria-label="使用英文键盘输入，点中英切换电脑输入法" tabindex="-1"
                autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+        <button type="button" id="cancel-line">取消</button>
+        <button type="button" id="send-line">发送</button>
       </div>
       <dialog id="session-info" aria-labelledby="info-title">
         <header>
@@ -257,6 +281,7 @@
             <input type="checkbox" id="save-data" aria-describedby="save-hint" autocomplete="off">
           </label>
           <h3>手势提示</h3>
+          <p id="typing-help" hidden>点键盘图标后，用手机英文键盘打字。点“中/英”发送 Ctrl+空格，切换电脑输入法。用拼音输入时，按数字选词或按空格确认。长按方向键或退格可连发。点“更多 → 整行”可以先编辑或粘贴单行英文，再发送到电脑，不会自动回车。</p>
           <p id="jwm-help" hidden>点底部 JWM 可启动应用、切换窗口、工作区或调整布局。“分屏”操作电脑上的窗口和屏幕焦点。只想换个屏幕看，请用顶部的切屏按钮。</p>
           <p id="view-help">双指捏合缩放，单指拖动平移。轻点顶部倍率还原画面。仅查看时，触摸不会操作电脑。</p>
           <p id="control-help">轻点左键，长按右键，单指拖动。双指捏合缩放，轻点顶部倍率还原。双指上下滑动可滚动电脑内容，放大后双指平移画面。</p>

@@ -10,10 +10,12 @@ use jwm::remote::{
 use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use subtle::ConstantTimeEq;
@@ -21,10 +23,11 @@ use zeroize::Zeroizing;
 
 const PROOF_TTL: Duration = Duration::from_secs(30);
 const MAX_CHALLENGES: usize = 16;
+pub(super) const MAX_BROWSERS: usize = 12;
 const ROUTE_VERSION: u8 = 1;
 
-fn digest(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
+fn digest(text: impl AsRef<[u8]>) -> String {
+    Sha256::digest(text)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -116,6 +119,7 @@ pub(super) fn identity(
 
 pub(super) fn forget(target: &RelayTarget) -> RemoteResult<bool> {
     let dir = directory(target)?;
+    let lock = lock_pairing(&dir)?;
     let removed = match fs::remove_file(dir.join("paired.json")) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -123,6 +127,7 @@ pub(super) fn forget(target: &RelayTarget) -> RemoteResult<bool> {
     };
     // The shortcut grants nothing. Removing paired.json is the revocation.
     let _ = fs::remove_file(dir.join("route.json"));
+    drop(lock);
     super::access::forget(target)?;
     Ok(removed)
 }
@@ -136,25 +141,86 @@ pub(super) struct Proof {
     invitation: Option<Zeroizing<String>>,
 }
 
+impl Proof {
+    pub fn id(&self) -> String {
+        digest(&self.public_key)[..10].to_owned()
+    }
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 struct Pairing {
     machine: String,
     monitor: Option<String>,
     control: bool,
+    // The original key remains part of the stable automatic-access binding.
+    // Once a list exists ONLY its entries authorize connections. Old versions
+    // reject the unknown field rather than readmitting a revoked first key.
     public_key: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browsers: Option<Vec<Browser>>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Browser {
+    public_key: Vec<u8>,
+    pub control: bool,
+}
+
+impl Browser {
+    pub fn id(&self) -> String {
+        digest(&self.public_key)[..10].to_owned()
+    }
+}
+
+fn lock_pairing(dir: &Path) -> RemoteResult<fs::File> {
+    let lock = fs::File::open(dir)?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 impl Pairing {
     // A replacement browser, TLS identity, relay route or display must never
     // inherit an automatic grant, even when the friendly ID stays the same.
     fn binding(&self) -> RemoteResult<String> {
-        Ok(digest(&serde_json::to_string(self)?))
+        Ok(digest(serde_json::to_vec(&Self {
+            browsers: None,
+            ..self.clone()
+        })?))
+    }
+
+    fn members(&self) -> Vec<Browser> {
+        self.browsers.clone().unwrap_or_else(|| {
+            vec![Browser {
+                public_key: self.public_key.clone(),
+                control: self.control,
+            }]
+        })
+    }
+
+    fn valid(&self) -> bool {
+        let members = self.members();
+        let mut ids = HashSet::new();
+        self.public_key.len() == 65
+            && (1..=MAX_BROWSERS).contains(&members.len())
+            && members.iter().all(|member| {
+                member.public_key.len() == 65
+                    && (!member.control || self.control)
+                    && ids.insert(member.id())
+            })
+    }
+
+    fn matching(path: &Path, binding: &str) -> RemoteResult<Option<Self>> {
+        let Some(saved) = read::<Self>(path)? else {
+            return Ok(None);
+        };
+        Ok((saved.valid() && saved.binding()? == binding).then_some(saved))
     }
 }
 
-// Keep this optional hint separate so older hosts can still read paired.json.
-// In particular, never persist a custom key path, invitation or new permission.
+// Keep routing hints separate from the trusted list. Never persist a
+// custom key path, invitation or new permission in a shortcut.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RouteHint {
@@ -174,7 +240,60 @@ pub(super) struct SavedPhone {
     pub binding: String,
 }
 
+// This local signal can only request a fresh on-screen QR. There is no
+// enrollment secret on disk, in IPC or in the HTTP challenge.
+fn management_address(binding: &str) -> io::Result<SocketAddr> {
+    SocketAddr::from_abstract_name(format!("jwm-phone-add-{}-{binding}", unsafe {
+        libc::geteuid()
+    }))
+}
+
+fn revoke_member(path: &Path, binding: &str, id: &str) -> RemoteResult<()> {
+    let mut saved = Pairing::matching(path, binding)?.ok_or("Pairing changed.")?;
+    let mut members = saved.members();
+    let index = members
+        .iter()
+        .position(|m| m.id() == id)
+        .ok_or("Browser not found.")?;
+    if members.len() == 1 {
+        return Err("Last browser. Use Forget all browsers to remove this pairing.".into());
+    }
+    members.remove(index);
+    saved.browsers = Some(members);
+    save(path, &saved, true)
+}
+
 impl SavedPhone {
+    pub fn request_add(&self, wait: bool) -> RemoteResult<bool> {
+        let mut stream = match UnixStream::connect_addr(&management_address(&self.binding)?) {
+            Ok(stream) => stream,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        jwm_ipc_transport::verify_same_user(&stream)?;
+        if wait {
+            // Keep the Hub from grabbing focus over the QR. The host drops
+            // this connection when the invitation closes, even on lock.
+            stream.set_read_timeout(Some(Duration::from_secs(130)))?;
+            let _ = stream.read(&mut [0])?;
+        }
+        Ok(true)
+    }
+
+    pub fn browsers(&self) -> RemoteResult<Vec<Browser>> {
+        let path = directory(&self.target)?.join("paired.json");
+        Ok(Pairing::matching(&path, &self.binding)?
+            .ok_or("Pairing changed. Reopen Phone connection.")?
+            .members())
+    }
+
+    pub fn revoke(&self, id: &str) -> RemoteResult<()> {
+        let dir = directory(&self.target)?;
+        let _lock = lock_pairing(&dir)?;
+        let path = dir.join("paired.json");
+        revoke_member(&path, &self.binding, id)
+    }
+
     pub fn bookmark(&self) -> String {
         format!(
             "https://{}/connect",
@@ -192,7 +311,7 @@ impl SavedPhone {
         let target: RelayTarget = route.target.parse().ok()?;
         if path.file_name()?.to_str()? != digest(target.as_str())
             || scope.machine != route.machine
-            || scope.public_key.len() != 65
+            || !scope.valid()
             || route.port == 0
             || scope
                 .monitor
@@ -244,12 +363,24 @@ impl SavedPhone {
     }
 }
 
+struct Challenge {
+    nonce: String,
+    issued: Instant,
+    retired: Vec<String>,
+}
+
 pub(super) struct Device {
     pub name: String,
     path: PathBuf,
     scope: Pairing,
     ticket: Option<Zeroizing<String>>,
-    challenges: VecDeque<(String, Instant)>,
+    challenges: VecDeque<Challenge>,
+    pub start_adding: bool,
+    listener: Option<UnixListener>,
+    requester: Option<UnixStream>,
+    pub fingerprint: String,
+    pub bookmark: String,
+    control: bool,
     route: Option<RouteHint>,
     pub access: Option<super::access::Access>,
 }
@@ -265,16 +396,17 @@ impl Device {
     ) -> RemoteResult<Self> {
         let path = dir.join("paired.json");
         let mut scope = Pairing {
-            machine: digest(&format!("{}\n{authority}\n{fingerprint}", target.as_str())),
+            machine: digest(format!("{}\n{authority}\n{fingerprint}", target.as_str())),
             monitor,
             control,
             public_key: Vec::new(),
+            browsers: None,
         };
         if let Some(saved) = read::<Pairing>(&path)?
             && saved.machine == scope.machine
             && saved.monitor == scope.monitor
             && (!control || saved.control)
-            && saved.public_key.len() == 65
+            && saved.valid()
         {
             scope = saved;
         }
@@ -288,6 +420,12 @@ impl Device {
             scope,
             ticket,
             challenges: VecDeque::new(),
+            start_adding: false,
+            listener: None,
+            requester: None,
+            fingerprint: fingerprint.to_owned(),
+            bookmark: format!("https://{authority}/connect"),
+            control,
             route: None,
             access: None,
         })
@@ -336,13 +474,63 @@ impl Device {
         Ok(())
     }
 
-    pub fn still_trusted(&self) -> RemoteResult<bool> {
+    pub fn refresh(&mut self) -> RemoteResult<bool> {
         if let Some(access) = &self.access
             && !access.current()?
         {
             return Ok(false);
         }
-        Ok(read::<Pairing>(&self.path)?.as_ref() == Some(&self.scope))
+        let Some(saved) = Pairing::matching(&self.path, &self.scope.binding()?)? else {
+            return Ok(false);
+        };
+        self.scope = saved;
+        Ok(true)
+    }
+
+    pub fn member(&self, id: &str) -> Option<Browser> {
+        self.scope.members().into_iter().find(|m| m.id() == id)
+    }
+
+    pub fn requested(&mut self) -> RemoteResult<bool> {
+        if !self.trusted() {
+            return Ok(false);
+        }
+        if self.listener.is_none() {
+            let socket = UnixListener::bind_addr(&management_address(&self.scope.binding()?)?)?;
+            socket.set_nonblocking(true)?;
+            self.listener = Some(socket);
+        }
+        if std::mem::take(&mut self.start_adding) {
+            return Ok(true);
+        }
+        match self.listener.as_ref().unwrap().accept() {
+            Ok((stream, _))
+                if jwm_ipc_transport::verify_same_user(&stream).is_ok()
+                    && self.ticket.is_none()
+                    && self.scope.members().len() < MAX_BROWSERS =>
+            {
+                self.requester = Some(stream);
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn invite(&mut self) -> Option<Zeroizing<String>> {
+        if !self.trusted() || self.scope.members().len() >= MAX_BROWSERS {
+            return None;
+        }
+        let ticket = Zeroizing::new(generate_session_key().1);
+        let url = Zeroizing::new(format!("{}#pair={}", self.bookmark, ticket.as_str()));
+        self.ticket = Some(ticket);
+        Some(url)
+    }
+
+    pub fn cancel_invite(&mut self) {
+        self.ticket = None;
+        self.requester = None;
     }
 
     pub fn challenge(&mut self, now: Instant) -> serde_json::Value {
@@ -351,54 +539,87 @@ impl Device {
         }
         let nonce = generate_session_key().1;
         let challenge = format!("jwm-phone-v1:{}:{nonce}", self.scope.machine);
-        self.challenges.push_back((challenge.clone(), now));
-        serde_json::json!({"challenge":challenge, "machine": self.scope.machine, "enrolled":self.trusted()})
+        self.challenges.push_back(Challenge {
+            nonce: challenge.clone(),
+            issued: now,
+            retired: Vec::new(),
+        });
+        serde_json::json!({
+            "challenge":challenge, "machine":self.scope.machine,
+            "enrolled":self.trusted(), "adding":self.trusted() && self.ticket.is_some(),
+        })
     }
 
     pub fn verify(&mut self, proof: Proof, now: Instant) -> RemoteResult<bool> {
         let Some(index) = self
             .challenges
             .iter()
-            .position(|(challenge, _)| challenge == &proof.challenge)
+            .position(|entry| entry.nonce == proof.challenge)
         else {
             return Ok(false);
         };
-        let (_, issued) = self.challenges.remove(index).unwrap();
-        if now.duration_since(issued) >= PROOF_TTL
-            || proof.public_key.len() != 65
+        let challenge = self.challenges.remove(index).unwrap();
+        let browser = Browser {
+            public_key: proof.public_key,
+            control: self.control,
+        };
+        let id = browser.id();
+        if now.duration_since(challenge.issued) >= PROOF_TTL
+            || challenge.retired.contains(&id)
+            || browser.public_key.len() != 65
             || proof.signature.len() != 64
+            || (proof.invitation.is_none() && (!self.trusted() || self.member(&id).is_none()))
+            || (proof.invitation.is_some() && self.ticket.is_none())
+            || UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &browser.public_key)
+                .verify(proof.challenge.as_bytes(), &proof.signature)
+                .is_err()
         {
             return Ok(false);
         }
-        if self.trusted() {
-            if proof.invitation.is_some()
-                || self.scope.public_key != proof.public_key
-                || !self.still_trusted()?
+        let _lock = lock_pairing(self.path.parent().unwrap())?;
+        if self.trusted() && !self.refresh()? {
+            return Ok(false);
+        }
+        let known = self.trusted()
+            && self
+                .member(&id)
+                .is_some_and(|saved| saved.public_key == browser.public_key);
+        if known && proof.invitation.is_some() {
+            // A phone camera may have opened the default browser. Do not
+            // spend the new browser's invitation on an already trusted key.
+            return Ok(false);
+        }
+        if !known {
+            if !self
+                .ticket()
+                .zip(proof.invitation.as_ref())
+                .is_some_and(|(ticket, supplied)| {
+                    bool::from(ticket.as_bytes().ct_eq(supplied.as_bytes()))
+                })
             {
                 return Ok(false);
             }
-        } else if !self
-            .ticket()
-            .zip(proof.invitation.as_ref())
-            .is_some_and(|(ticket, supplied)| {
-                bool::from(ticket.as_bytes().ct_eq(supplied.as_bytes()))
-            })
-        {
-            return Ok(false);
-        }
-        if UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &proof.public_key)
-            .verify(proof.challenge.as_bytes(), &proof.signature)
-            .is_err()
-        {
-            return Ok(false);
-        }
-        if !self.trusted() {
-            self.scope.public_key = proof.public_key;
+            if self.trusted() {
+                let mut members = self.scope.members();
+                if members.len() >= MAX_BROWSERS || self.member(&id).is_some() {
+                    return Ok(false);
+                }
+                members.push(browser.clone());
+                self.scope.browsers = Some(members);
+            } else {
+                self.scope.public_key = browser.public_key.clone();
+            }
             save(&self.path, &self.scope, true)?;
             self.ticket = None;
             self.save_route();
         }
-        self.challenges.clear();
+        // An older simultaneous login by the same browser cannot replace
+        // this session. A different browser's outstanding proof stays valid.
+        for pending in &mut self.challenges {
+            if !pending.retired.contains(&id) {
+                pending.retired.push(id.clone());
+            }
+        }
         Ok(true)
     }
 }
@@ -497,7 +718,7 @@ mod tests {
         hint.target = "other@relay.example".to_owned();
         save(&route, &hint, true).unwrap();
         assert!(SavedPhone::list(&remote).is_empty());
-        assert!(host.still_trusted().unwrap());
+        assert!(host.refresh().unwrap());
         host.remember_route(&target, "phone.example", 8444);
         assert_eq!(SavedPhone::list(&remote).len(), 1);
         fs::remove_file(dir.join("paired.json")).unwrap();
@@ -533,6 +754,67 @@ mod tests {
         let pending = proof(&mut host, &key, now);
         fs::remove_file(&host.path).unwrap();
         assert!(!host.verify(pending, now).unwrap());
+    }
+
+    #[test]
+    fn legacy_binding_survives_adding_and_revoking_the_first_browser() {
+        let root = tempfile::tempdir().unwrap();
+        let target = "office@relay.example".parse().unwrap();
+        let dir = root.path();
+        let now = Instant::now();
+        let first = signer();
+        let second = signer();
+        let mut host = Device::load(
+            dir,
+            &target,
+            "public.example:8443",
+            "fingerprint",
+            None,
+            true,
+        )
+        .unwrap();
+        let original = proof(&mut host, &first, now);
+        let id = original.id();
+        assert!(host.verify(original, now).unwrap());
+        let legacy = fs::read_to_string(dir.join("paired.json")).unwrap();
+        assert!(!legacy.contains("browsers"));
+        let binding = digest(&legacy);
+
+        // A view-only share of a control-capable route must not give a new
+        // browser control next time, even under a broader automatic grant.
+        let mut host = load(dir);
+        host.invite().unwrap();
+        let wrong_browser = proof(&mut host, &first, now);
+        assert!(!host.verify(wrong_browser, now).unwrap());
+        let canceled = proof(&mut host, &second, now);
+        host.cancel_invite();
+        host.invite().unwrap();
+        assert!(!host.verify(canceled, now).unwrap());
+        let add = proof(&mut host, &second, now);
+        let new_id = add.id();
+        let reuse = proof(&mut host, &signer(), now);
+        assert!(host.verify(add, now).unwrap());
+        assert!(!host.verify(reuse, now).unwrap());
+        assert!(host.member(&id).unwrap().control);
+        assert!(!host.member(&new_id).unwrap().control);
+        assert_eq!(host.scope.binding().unwrap(), binding);
+        // Both outstanding challenges remain valid for their own keys.
+        let a = proof(&mut host, &first, now);
+        let b = proof(&mut host, &second, now);
+        assert!(host.verify(b, now).unwrap());
+        assert!(host.verify(a, now).unwrap());
+        let pending = proof(&mut host, &first, now);
+        let path = dir.join("paired.json");
+        revoke_member(&path, &binding, &id).unwrap();
+        assert!(!host.verify(pending, now).unwrap());
+        assert!(revoke_member(&path, &binding, &new_id).is_err());
+        let mut restarted = load(dir);
+        assert_eq!(restarted.scope.binding().unwrap(), binding);
+        let a = proof(&mut restarted, &first, now);
+        let b = proof(&mut restarted, &second, now);
+        assert!(!restarted.verify(a, now).unwrap());
+        assert!(restarted.verify(b, now).unwrap());
+        assert!(!restarted.member(&new_id).unwrap().control);
     }
 
     #[test]

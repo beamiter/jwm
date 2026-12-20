@@ -22,6 +22,8 @@ use xkbcommon::xkb::keysyms;
 const MAX_WIDTH: u16 = 1280;
 const MAX_HEIGHT: u16 = 960;
 const MAX_BASELINE_BYTES: usize = MAX_WIDTH as usize * MAX_HEIGHT as usize * 3;
+/// One printable ASCII run, validated in full before the first key is sent.
+pub const MAX_PHONE_TEXT_BYTES: usize = 128;
 
 /// Optional local crops of a whole-desktop JPEG. This is output only.
 /// The browser can never select an X11 source or replace the input area.
@@ -276,10 +278,9 @@ impl Control {
             PhoneInput::Key { key } => self.keystroke(&key)?,
             PhoneInput::Text { text } => {
                 let (min, map) = self.keyboard_mapping()?;
-                let events = text_events(&text, min, map.keysyms_per_keycode, &map.keysyms)
-                    .ok_or("unsupported phone text")?;
-                self.check_modifiers()?;
-                events
+                let caps = self.check_modifiers()?;
+                text_events(&text, min, map.keysyms_per_keycode, &map.keysyms, caps)
+                    .ok_or("unsupported phone text")?
             }
             other => pointer_events(other, size)?,
         };
@@ -321,8 +322,9 @@ impl Control {
         ))
     }
 
-    // Never combine a text run or shortcut with a chord held at the desktop.
-    fn check_modifiers(&self) -> RemoteResult<()> {
+    // Never combine phone keys with a chord held at the desktop. Return
+    // the lock bit from the same snapshot for printable letter mapping.
+    fn check_modifiers(&self) -> RemoteResult<bool> {
         let held = self.metadata.query_pointer(self.root)?.reply()?.mask;
         if held.intersects(
             KeyButMask::SHIFT
@@ -334,23 +336,24 @@ impl Control {
         ) {
             return Err("host keyboard modifiers are active".into());
         }
-        Ok(())
+        Ok(held.contains(KeyButMask::LOCK))
     }
 
     fn keystroke(&self, key: &str) -> RemoteResult<Vec<InputEvent>> {
         let shortcut = control_shortcut(key);
         let sym = shortcut
+            .map(|(sym, _)| sym)
             .or_else(|| keysym(key))
             .ok_or("unsupported phone key")?;
         let (min, mapping) = self.keyboard_mapping()?;
         let width = mapping.keysyms_per_keycode;
         let symbols = &mapping.keysyms;
-        let events = if shortcut.is_some() {
+        let caps = self.check_modifiers()?;
+        let events = if let Some(shortcut) = shortcut {
             let modifiers = self.metadata.get_modifier_mapping()?.reply()?;
-            self.check_modifiers()?;
-            control_events(sym, min, width, symbols, &modifiers.keycodes)
+            control_events(shortcut, min, width, symbols, &modifiers.keycodes)
         } else {
-            key_events(sym, min, width, symbols)
+            key_events(sym, min, width, symbols, caps)
         };
         events.ok_or_else(|| "key unavailable in the host keyboard map".into())
     }
@@ -358,13 +361,21 @@ impl Control {
 
 // Resolve the complete run against one map before sending any events. Each
 // character needs at most four events, including a balanced Shift chord.
-fn text_events(text: &str, min: u8, width: u8, symbols: &[u32]) -> Option<Vec<InputEvent>> {
-    if !(1..=32).contains(&text.len()) || !text.bytes().all(|c| matches!(c, b' '..=b'~')) {
+fn text_events(
+    text: &str,
+    min: u8,
+    width: u8,
+    symbols: &[u32],
+    caps: bool,
+) -> Option<Vec<InputEvent>> {
+    if !(1..=MAX_PHONE_TEXT_BYTES).contains(&text.len())
+        || !text.bytes().all(|c| matches!(c, b' '..=b'~'))
+    {
         return None;
     }
     let mut events = Vec::with_capacity(text.len() * 4);
     for byte in text.bytes() {
-        events.extend(key_events(u32::from(byte), min, width, symbols)?);
+        events.extend(key_events(u32::from(byte), min, width, symbols, caps)?);
     }
     Some(events)
 }
@@ -441,15 +452,27 @@ fn keysym(key: &str) -> Option<u32> {
 
 // Only these complete shortcuts are accepted. Control is never exposed as
 // a separate key and the desktop keeps its own clipboard.
-fn control_shortcut(key: &str) -> Option<u32> {
-    Some(match key {
+fn control_shortcut(key: &str) -> Option<(u32, bool)> {
+    let sym = match key {
         "Ctrl+A" => keysyms::KEY_a,
         "Ctrl+C" => keysyms::KEY_c,
         "Ctrl+V" => keysyms::KEY_v,
         "Ctrl+Z" => keysyms::KEY_z,
         "Ctrl+F" => keysyms::KEY_f,
+        "Ctrl+Space" => keysyms::KEY_space,
+        "Ctrl+S" => keysyms::KEY_s,
+        "Ctrl+ArrowLeft" => keysyms::KEY_Left,
+        "Ctrl+ArrowRight" => keysyms::KEY_Right,
+        "Ctrl+Backspace" => keysyms::KEY_BackSpace,
+        "Ctrl+L" => keysyms::KEY_l,
+        "Ctrl+R" => keysyms::KEY_r,
+        "Ctrl+E" => keysyms::KEY_e,
+        "Ctrl+U" => keysyms::KEY_u,
+        "Ctrl+Shift+C" => return Some((keysyms::KEY_c, true)),
+        "Ctrl+Shift+V" => return Some((keysyms::KEY_v, true)),
         _ => return None,
-    })
+    };
+    Some((sym, false))
 }
 
 fn chord(modifier: u8, code: u8) -> Vec<InputEvent> {
@@ -463,38 +486,71 @@ fn chord(modifier: u8, code: u8) -> Vec<InputEvent> {
 }
 
 fn control_events(
-    sym: u32,
+    (sym, shifted): (u32, bool),
     min: u8,
     width: u8,
     symbols: &[u32],
     modifiers: &[u8],
 ) -> Option<Vec<InputEvent>> {
     // Core modifier mapping has eight equal rows. Only accept a base-level
-    // Control key assigned to the Control row and a non-modifier letter.
+    // Control key assigned to the Control row and a non-modifier target.
     let per = modifiers.len() / 8;
     if width == 0 || per == 0 || per * 8 != modifiers.len() {
         return None;
     }
+    let assigned_only = |code, row: usize| {
+        modifiers[row * per..(row + 1) * per].contains(&code)
+            && !modifiers[..row * per].contains(&code)
+            && !modifiers[(row + 1) * per..].contains(&code)
+    };
     let mut control = None;
-    let mut letter = None;
+    let mut shift = None;
+    let mut target = None;
     for (index, row) in symbols.chunks_exact(usize::from(width)).enumerate() {
         let code = min.checked_add(u8::try_from(index).ok()?)?;
-        if row[0] == sym && !modifiers.contains(&code) {
-            letter.get_or_insert(code);
+        if row[0] == sym
+            && !modifiers.contains(&code)
+            && (!shifted || row.get(1) == Some(&(sym - keysyms::KEY_a + keysyms::KEY_A)))
+        {
+            target.get_or_insert(code);
         } else if matches!(row[0], keysyms::KEY_Control_L | keysyms::KEY_Control_R)
-            && modifiers[2 * per..3 * per].contains(&code)
-            && !modifiers[..2 * per].contains(&code)
-            && !modifiers[3 * per..].contains(&code)
+            && assigned_only(code, 2)
         {
             control.get_or_insert(code);
+        } else if matches!(row[0], keysyms::KEY_Shift_L | keysyms::KEY_Shift_R)
+            && assigned_only(code, 0)
+        {
+            shift.get_or_insert(code);
         }
     }
-    Some(chord(control?, letter?))
+    let (control, target) = (control?, target?);
+    if !shifted {
+        return Some(chord(control, target));
+    }
+    let mut events = chord(shift?, target);
+    events.insert(
+        0,
+        InputEvent::Key {
+            keycode: control,
+            pressed: true,
+        },
+    );
+    events.push(InputEvent::Key {
+        keycode: control,
+        pressed: false,
+    });
+    Some(events)
 }
 
 /// Only use the base and Shift levels of the first core group. Never replace
 /// a host keymap entry to synthesize unsupported text.
-fn key_events(sym: u32, min: u8, width: u8, symbols: &[u32]) -> Option<Vec<InputEvent>> {
+fn key_events(
+    sym: u32,
+    min: u8,
+    width: u8,
+    symbols: &[u32],
+    caps: bool,
+) -> Option<Vec<InputEvent>> {
     if width == 0 {
         return None;
     }
@@ -505,10 +561,18 @@ fn key_events(sym: u32, min: u8, width: u8, symbols: &[u32]) -> Option<Vec<Input
         min.checked_add(u8::try_from(index).ok()?)
     };
     let key = |keycode, pressed| InputEvent::Key { keycode, pressed };
-    if let Some(code) = find(sym, 0) {
+    let base = find(sym, 0);
+    let code = base.or_else(|| find(sym, 1))?;
+    // Invert Shift only on conventional letter pairs. Do not toggle a
+    // desktop lock or change how punctuation and navigation keys behave.
+    let row = &symbols[usize::from(code - min) * usize::from(width)..];
+    let caps_pair = caps
+        && width >= 2
+        && (keysyms::KEY_a..=keysyms::KEY_z).contains(&row[0])
+        && row[1] == row[0] - keysyms::KEY_a + keysyms::KEY_A;
+    if base.is_some() != caps_pair {
         return Some(vec![key(code, true), key(code, false)]);
     }
-    let code = find(sym, 1)?;
     let shift = find(keysyms::KEY_Shift_L, 0).or_else(|| find(keysyms::KEY_Shift_R, 0))?;
     Some(chord(shift, code))
 }
@@ -758,6 +822,16 @@ mod tests {
             KEY_Z,
             KEY_f,
             KEY_F,
+            KEY_space,
+            0,
+            KEY_s,
+            KEY_S,
+            KEY_Left,
+            0,
+            KEY_Right,
+            0,
+            KEY_BackSpace,
+            0,
         ];
         for (name, code) in [
             ("Ctrl+A", 24),
@@ -765,6 +839,11 @@ mod tests {
             ("Ctrl+V", 27),
             ("Ctrl+Z", 28),
             ("Ctrl+F", 29),
+            ("Ctrl+Space", 30),
+            ("Ctrl+S", 31),
+            ("Ctrl+ArrowLeft", 32),
+            ("Ctrl+ArrowRight", 33),
+            ("Ctrl+Backspace", 34),
         ] {
             let sym = control_shortcut(name).unwrap();
             assert_eq!(
@@ -782,7 +861,7 @@ mod tests {
             "Control_L",
             "Ctrl+X",
             "Ctrl+c",
-            "Ctrl+Shift+C",
+            "Ctrl+Shift+X",
             "Ctrl+C ",
             "Ctrl+V\n",
         ] {
@@ -793,20 +872,48 @@ mod tests {
             [0, 0, 25, 24, 0, 0, 0, 0],
             [0, 0, 25, 25, 0, 0, 0, 0],
         ] {
-            assert!(control_events(KEY_a, 24, 2, &map, &unavailable).is_none());
+            assert!(control_events((KEY_a, false), 24, 2, &map, &unavailable).is_none());
         }
-        assert!(control_events(KEY_A, 24, 2, &map, &mods).is_none());
-        assert!(control_events(KEY_a, 24, 0, &map, &mods).is_none());
+        assert!(control_events((KEY_A, false), 24, 2, &map, &mods).is_none());
+        assert!(control_events((KEY_a, false), 24, 0, &map, &mods).is_none());
+    }
+
+    #[test]
+    fn terminal_copy_paste_require_both_modifiers_and_unwind_in_reverse() {
+        use keysyms::*;
+        let map = [KEY_Shift_L, 0, KEY_Control_L, 0, KEY_c, KEY_C, KEY_v, KEY_V];
+        let key = |keycode, pressed| Key { keycode, pressed };
+        let mods = [24, 0, 25, 0, 0, 0, 0, 0];
+        for (name, code) in [("Ctrl+Shift+C", 26), ("Ctrl+Shift+V", 27)] {
+            let shortcut = control_shortcut(name).unwrap();
+            let events = |modifiers: &[u8]| control_events(shortcut, 24, 2, &map, modifiers);
+            assert_eq!(
+                events(&mods).unwrap(),
+                [
+                    key(25, true),
+                    key(24, true),
+                    key(code, true),
+                    key(code, false),
+                    key(24, false),
+                    key(25, false)
+                ]
+            );
+            assert!(events(&[0, 0, 25, 0, 0, 0, 0, 0]).is_none());
+            assert!(events(&[24, 0, 25, 24, 0, 0, 0, 0]).is_none());
+            let mut custom = map;
+            custom[usize::from(code - 24) * 2 + 1] = KEY_X;
+            assert!(control_events(shortcut, 24, 2, &custom, &mods).is_none());
+        }
     }
 
     #[test]
     fn text_is_bounded_and_fully_mapped_before_injection() {
         use keysyms::{KEY_A, KEY_Shift_L, KEY_a, KEY_space};
         let symbols = [KEY_a, KEY_A, KEY_Shift_L, 0, KEY_space, 0];
-        let text = |s: &str| text_events(s, 8, 2, &symbols);
+        let text = |s: &str| text_events(s, 8, 2, &symbols, false);
         assert_eq!(text("a A").unwrap().len(), 8);
-        assert_eq!(text(&"A".repeat(32)).unwrap().len(), 128);
-        for invalid in ["", "aa\r", "a\t", "a\n", "a中", "a!", &"a".repeat(33)] {
+        assert_eq!(text(&"A".repeat(128)).unwrap().len(), 512);
+        for invalid in ["", "aa\r", "a\t", "a\n", "a中", "a!", &"a".repeat(129)] {
             assert!(text(invalid).is_none());
         }
     }
@@ -821,7 +928,7 @@ mod tests {
             assert_eq!(keysym(&char::from(byte).to_string()), Some(u32::from(byte)));
         }
         let map = [KEY_a, KEY_A, KEY_Shift_L, 0, KEY_Return, 0];
-        let events = |name| key_events(keysym(name).unwrap(), 24, 2, &map);
+        let events = |name| key_events(keysym(name).unwrap(), 24, 2, &map, false);
         let key = |keycode, pressed| Key { keycode, pressed };
         assert_eq!(events("Enter").unwrap(), [key(26, true), key(26, false)]);
         assert_eq!(
@@ -829,7 +936,29 @@ mod tests {
             [key(25, true), key(24, true), key(24, false), key(25, false)]
         );
         assert!(events("z").is_none());
-        assert!(key_events(KEY_A, 24, 2, &map[..2]).is_none());
-        assert!(key_events(KEY_A, 24, 0, &map).is_none());
+        assert!(key_events(KEY_A, 24, 2, &map[..2], false).is_none());
+        assert!(key_events(KEY_A, 24, 0, &map, false).is_none());
+    }
+
+    #[test]
+    fn caps_lock_only_inverts_shift_for_matching_letter_pairs() {
+        use keysyms::*;
+        let map = [
+            KEY_a,
+            KEY_A,
+            KEY_Shift_L,
+            0,
+            KEY_1,
+            KEY_exclam,
+            KEY_Return,
+            0,
+        ];
+        let events = |sym, caps| key_events(sym, 24, 2, &map, caps).unwrap();
+        assert_eq!(events(KEY_A, true), events(KEY_a, false));
+        assert_eq!(events(KEY_a, true), events(KEY_A, false));
+        for sym in [KEY_1, KEY_exclam, KEY_Return] {
+            assert_eq!(events(sym, true), events(sym, false));
+        }
+        assert!(key_events(KEY_a, 24, 2, &[KEY_a, KEY_A], true).is_none());
     }
 }

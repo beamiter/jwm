@@ -16,7 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsFd;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
@@ -117,6 +117,7 @@ pub(super) fn serve(
     let _signals = ShareSignals::install()?;
     let stop = AtomicBool::new(false);
     let failure = OnceLock::new();
+    let reusable = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         // Each worker owns at most one request. The relay limits simultaneous
         // pending registrations from the same source address to four.
@@ -125,14 +126,14 @@ pub(super) fn serve(
         for _ in 0..workers {
             let (source, config, send, stop) = (&incoming, &config, send.clone(), &stop);
             let failure = &failure;
+            let pool = relayed.then_some(&reusable);
             scope.spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     match source.accept(stop) {
                         Ok(Some(stream)) => {
                             // A broken browser connection must not revoke another
                             // request. Never log bytes containing credentials.
-                            let _ =
-                                exchange(stream, config.clone(), authority, &send, relayed, stop);
+                            let _ = exchange(stream, config.clone(), authority, &send, pool, stop);
                         }
                         Ok(None) => break,
                         Err(error) => {
@@ -233,12 +234,32 @@ impl Write for Socket<'_> {
     }
 }
 
+// Some browsers open a fresh connection for every request even when the
+// previous stream is reusable. Leave two relay workers for new requests.
+struct Persistent<'a>(&'a AtomicUsize);
+
+impl<'a> Persistent<'a> {
+    fn acquire(pool: &'a AtomicUsize) -> Option<Self> {
+        pool.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < 2).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| Self(pool))
+    }
+}
+
+impl Drop for Persistent<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn exchange(
     socket: TcpStream,
     config: Arc<ServerConfig>,
     authority: &str,
     send: &mpsc::Sender<Exchange>,
-    reuse: bool,
+    pool: Option<&AtomicUsize>,
     stop: &AtomicBool,
 ) -> RemoteResult<()> {
     use std::io::BufRead;
@@ -255,6 +276,7 @@ fn exchange(
             stop,
         },
     );
+    let mut persistent = None;
     for number in 1..=MAX_REQUESTS {
         stream.sock.deadline = Instant::now() + IO_LIMIT;
         if stop.load(Ordering::Relaxed) || stream.fill_buf()?.is_empty() {
@@ -269,7 +291,10 @@ fn exchange(
                 break;
             }
         };
-        let keep = reuse && number < MAX_REQUESTS && request.keep_alive;
+        if number == 1 && request.keep_alive && request.path != "/challenge" {
+            persistent = pool.and_then(Persistent::acquire);
+        }
+        let keep = persistent.is_some() && number < MAX_REQUESTS && request.keep_alive;
         let reply;
         let mut frame_id = None;
         let (status, mime, body): (u16, &str, &[u8]) = if request.method == "GET" {

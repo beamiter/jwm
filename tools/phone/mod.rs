@@ -1,5 +1,5 @@
-//! Foreground phone sharing and opt-in access for a single remembered
-//! browser. Only the local user chooses the display and input permissions.
+//! Foreground phone sharing and opt-in access for remembered browsers.
+//! Only the local user chooses the display and input permissions.
 pub(super) mod access;
 mod device;
 mod http;
@@ -53,11 +53,11 @@ pub(super) struct PhoneArgs {
     allow_lan: bool,
     #[command(flatten)]
     relay: RelayArgs,
-    /// Pair one browser by QR and keep accepting it until stopped or locked.
+    /// Pair a browser by QR. Use phone-access add-browser for more browsers.
     /// Run again with the same route and scope to reuse the pairing.
     #[arg(long, requires = "relay", conflicts_with = "forget")]
     remember: bool,
-    /// Revoke this route's saved phone without contacting the relay.
+    /// Revoke all saved browsers for this relay route.
     #[arg(long, requires = "relay", conflicts_with_all = ["gui", "allow_input", "monitor", "cert", "public_host"])]
     forget: bool,
     /// Public DNS name or IPv4 for the phone's HTTPS URL and certificate.
@@ -230,6 +230,7 @@ pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
 enum Start {
     Manual,
     Reopen,
+    AddBrowser,
     Automatic(access::Access),
 }
 
@@ -291,6 +292,7 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
             if !matches!(start, Start::Manual) && !paired.trusted() {
                 return Err("The saved pairing or relay address changed. Select Internet relay to scan a new QR.".into());
             }
+            paired.start_adding = matches!(start, Start::AddBrowser);
             if let Start::Automatic(access) = start {
                 paired.use_access(access)?;
             } else if args.cert.is_none() && key_file == relay_key_path(&current_remote_dir()?) {
@@ -323,7 +325,8 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
     // Verify again before revealing the invitation or changing keyboard focus.
     guard.check()?;
     if automatic {
-        // No enrollment path, PIN, or desktop window while waiting. The
+        // No PIN or invitation while waiting. A local Add browser request
+        // can open a fresh QR on the unlocked desktop. The
         // session creates its stop strip before issuing a browser token.
         let device = device
             .filter(|d| d.access.is_some())
@@ -417,7 +420,7 @@ fn announce(
     }
     eprintln!("Certificate SHA-256: {fingerprint}");
     if standby {
-        eprintln!("Ready for the paired phone. Ctrl+C stops sharing.");
+        eprintln!("Ready for paired browsers. Ctrl+C stops sharing.");
         return Ok(());
     }
     if args.remember {

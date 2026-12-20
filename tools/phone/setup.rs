@@ -47,12 +47,28 @@ pub(crate) fn share_dialog() -> RemoteResult<()> {
             )
         }));
     }
+    let first_add = choices.len();
+    choices.extend(saved.iter().map(|p| {
+        format!(
+            "Add browser {}  |  Show a new QR · {}",
+            p.target.id(),
+            p.target.address()
+        )
+    }));
+    let first_manage = choices.len();
+    choices.extend(saved.iter().map(|p| {
+        format!(
+            "Manage browsers {}  |  List or revoke · {}",
+            p.target.id(),
+            p.target.address()
+        )
+    }));
     let first_manual = choices.len();
     choices.extend([
         "Trusted Wi-Fi  |  Connect a phone on this private network".to_owned(),
         "Internet relay  |  Scan once and remember this phone until revoked".to_owned(),
         "One-time relay  |  Pair by PIN for one session only".to_owned(),
-        "Forget paired phone  |  Revoke a saved relay pairing".to_owned(),
+        "Forget all browsers  |  Revoke a saved relay pairing".to_owned(),
         "Test phone relay…  |  Check the public HTTPS port without sharing the desktop".to_owned(),
     ]);
     let Some(index) = picker_ui::choose("Phone connection", &choices)? else {
@@ -64,7 +80,13 @@ pub(crate) fn share_dialog() -> RemoteResult<()> {
         }
         return reopen(phone);
     }
-    if index < first_manual {
+    if (first_add..first_manage).contains(&index) {
+        return add_browser(&saved[index - first_add]);
+    }
+    if (first_manage..first_manual).contains(&index) {
+        return manage_browsers(&saved[index - first_manage]);
+    }
+    if index < first_add {
         if let Some(grant) = &automatic {
             return turn_off(grant);
         }
@@ -112,13 +134,104 @@ pub(super) fn manage(grant: &access::Access) -> RemoteResult<()> {
             access::state(),
             grant.permission()
         ),
+        "Add browser  |  Show a new QR · Keep existing browsers".to_owned(),
+        "Manage browsers  |  List or revoke a browser".to_owned(),
         "Turn off phone access…  |  Disconnect and keep pairing".to_owned(),
     ];
     match picker_ui::choose("Automatic phone access", &rows)? {
         Some(0) => picker_ui::notice("Phone bookmark", &grant.details()?),
-        Some(1) => turn_off(grant),
+        Some(index @ (1 | 2)) => {
+            let phone = grant
+                .saved_phone()?
+                .ok_or("Pairing changed. Check automatic access.")?;
+            if index == 1 {
+                add_browser(&phone)
+            } else {
+                manage_browsers(&phone)
+            }
+        }
+        Some(3) => turn_off(grant),
         _ => Ok(()),
     }
+}
+
+fn add_browser(phone: &SavedPhone) -> RemoteResult<()> {
+    if phone.browsers()?.len() >= super::device::MAX_BROWSERS {
+        return picker_ui::notice(
+            "Browser limit reached",
+            "Revoke a browser under Manage browsers first.",
+        );
+    }
+    let automatic = access::read()?.filter(|a| a.matches(phone));
+    let scope = phone.monitor.as_deref().unwrap_or("All screens");
+    let mode = automatic
+        .as_ref()
+        .map(|a| a.permission())
+        .unwrap_or("Current sharing permissions");
+    if !picker_ui::confirm_action(
+        "Add a trusted browser?",
+        &format!(
+            "{} · {scope} · {mode}\nScan within 2 minutes. This browser can return whenever sharing is on, including automatic access. Other browsers pause during pairing.",
+            phone.target.id()
+        ),
+        "Show QR",
+    )? {
+        return Ok(());
+    }
+    if phone.request_add(true)? {
+        return Ok(());
+    }
+    if automatic.is_some() {
+        return Err(
+            "Automatic phone access is unavailable. Check the service and try again.".into(),
+        );
+    }
+    let Some(allow_input) = permission(scope, phone.control)? else {
+        return Ok(());
+    };
+    super::run_share(
+        PhoneArgs {
+            gui: true,
+            allow_input,
+            ..saved_args(phone)?
+        },
+        super::Start::AddBrowser,
+    )
+}
+
+fn manage_browsers(phone: &SavedPhone) -> RemoteResult<()> {
+    let members = phone.browsers()?;
+    let rows = members
+        .iter()
+        .map(|m| {
+            format!(
+                "{}  |  {} · Revoke…",
+                m.id(),
+                if m.control { "Control" } else { "View only" }
+            )
+        })
+        .collect::<Vec<_>>();
+    let Some(index) = picker_ui::choose("Paired browsers", &rows)? else {
+        return Ok(());
+    };
+    if members.len() == 1 {
+        return picker_ui::notice(
+            "Last browser",
+            "Use Forget all browsers to remove the final browser and turn off automatic access.",
+        );
+    }
+    let id = members[index].id();
+    if picker_ui::confirm_action(
+        "Revoke browser?",
+        &format!(
+            "{} · {id}\nCheck the ID in the phone's connection details. Other browsers will stay paired.",
+            phone.target.id()
+        ),
+        "Revoke",
+    )? {
+        phone.revoke(&id)?;
+    }
+    Ok(())
 }
 
 fn turn_off(grant: &access::Access) -> RemoteResult<()> {
@@ -152,7 +265,7 @@ fn always_allow(phone: &SavedPhone) -> RemoteResult<()> {
     if picker_ui::confirm_action(
         "Always allow this phone?",
         &format!(
-            "{} · {scope}\n{mode}\nStarts now and at JWM X11 login. Pauses while locked.\nTurn off in Remote Control → Ctrl+P.",
+            "{} · {scope}\n{mode}\nApplies to paired browsers. Starts now and at JWM X11 login. Pauses while locked.\nTurn off in Remote Control → Ctrl+P.",
             phone.target.as_str()
         ),
         "Enable",
@@ -328,8 +441,8 @@ fn forget_dialog(saved: &[SavedPhone]) -> RemoteResult<()> {
         return Ok(());
     };
     if picker_ui::confirm_action(
-        "Forget paired phone",
-        &format!("Revoke phone access for {}?", target.as_str()),
+        "Forget all browsers",
+        &format!("Revoke all paired browsers for {}?", target.as_str()),
         "Forget",
     )? {
         let message = if super::device::forget(&target)? {

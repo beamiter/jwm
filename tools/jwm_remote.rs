@@ -246,9 +246,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Share this X11 desktop with one phone browser over HTTPS.
+    /// Share this X11 desktop with phone browsers over HTTPS.
     Phone(phone::PhoneArgs),
-    /// Let one already paired browser reconnect after JWM X11 login.
+    /// Manage paired browsers and automatic access after JWM X11 login.
     PhoneAccess {
         #[command(subcommand)]
         action: phone::access::Action,

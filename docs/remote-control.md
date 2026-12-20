@@ -83,7 +83,7 @@ use the same capture and XTEST paths. The browser page is embedded in
 2. Choose **Trusted Wi-Fi** if both devices are on the same private network.
    If **Computer address** appears, select the IPv4 address reachable from
    the phone. For mobile data, choose **Internet relay** after
-   [setting up the server](#phone-relay) to remember one browser. Choose
+   [setting up the server](#phone-relay) to remember a browser. Choose
    **One-time relay** for PIN-only access. Enter the phone ID and server
    (for example, `home@relay.example.org:48221`), the absolute path to the
    local relay key, and the DNS name or IPv4 address the phone will use.
@@ -109,8 +109,9 @@ After pairing via **Internet relay** with the default relay key and generated
 TLS identity, stop the foreground share. Open **Remote Control → Ctrl+P**,
 choose **Always allow** beside the saved ID, choose permissions and confirm
 **Enable**. The browser keeps using its existing HTTPS bookmark. Each user
-can enable one saved browser. The display is fixed to the saved scope and
-a view-only pairing cannot gain control.
+can enable one saved route. All paired browsers on that route, including
+later additions, may reconnect. The shared display stays fixed. Each browser
+keeps its own permission ceiling, further limited by the current share.
 
 The equivalent commands use your saved ID. Omit `--allow-input` for view only.
 
@@ -259,23 +260,50 @@ removing or changing its route. Other shares can stay connected. Keep
    supports printable ASCII available in the host's first keyboard group
    and navigation keys. Keyboard events reach the focused X11 window even
    on another monitor. The monitor bounds apply to the image and pointer.
-5. Tap **断开** to disconnect. With a remembered phone the desktop
-   returns to standby and the phone can reconnect. Click **Stop sharing**
+5. Tap **断开** to disconnect. When the last remembered browser
+   disconnects, the desktop returns to standby. Click **Stop sharing**
    or press **Ctrl+C** on the desktop to stop accepting connections.
    Restart sharing with the same settings to use the bookmark again.
 
 The browser stores a non-exportable signing key in IndexedDB. The desktop
-stores its TLS identity and the authorized browser public key under
+stores its TLS identity and authorized browser public keys under
 `$XDG_CONFIG_HOME/jwm/remote/phones/`. Each new connection signs a fresh
-challenge and receives a memory-only token. Reloading replaces the old
-session and releases held input. The default certificate lasts one year
+challenge and receives a memory-only token. Reloading replaces only that browser’s
+previous session and releases its held input. The default certificate lasts one year
 in remembered mode. Changing the certificate, route, public origin or
 monitor, or upgrading a view-only phone to control, requires a new scan.
 
-To replace a lost phone or reset pairing after clearing browser storage,
-use **Share with phone… → Forget paired phone** or run
-`jwm-remote phone --relay home@relay.example.org --forget` on the desktop.
-Revocation also stops the associated active share.
+### Add or remove a browser
+
+A saved route supports up to 12 paired browsers. In **Remote Control**,
+press **Ctrl+P**, choose **Add browser** for that ID and confirm **Show QR**.
+Open the QR in the new browser within two minutes. Verify the certificate
+and bookmark the resulting page. An existing pairing keeps its bookmark.
+If the camera opens an already paired browser, the QR remains valid.
+Use the intended browser's scanner or temporarily change the default browser.
+
+The desktop pauses remote frames and input until the QR closes. Press
+**Esc** to cancel. Browsers can then connect concurrently, with independent
+display selections, expiry and disconnect. They share the desktop pointer
+and keyboard focus. During a drag, only its owner can send input.
+A browser added while viewing only cannot gain control on a later share.
+
+Match the browser ID in the phone's session details with **Ctrl+P →
+Manage browsers** to revoke one browser. The terminal equivalents for a
+saved route are below. The first command requires an active share and
+displays the QR on the desktop. Replace the example ID with the one listed.
+
+```bash
+jwm-remote phone-access add-browser home
+jwm-remote phone-access browsers home
+jwm-remote phone-access revoke-browser home 123456789a
+```
+
+To remove the last browser or revoke the whole route, use **Forget all
+browsers** or run `jwm-remote phone --relay home@relay.example.org --forget`.
+This stops the share and revokes automatic access for this route.
+
+### Phone controls
 
 Tap the four corners icon to hide the toolbars. Tap the floating button
 in the upper right or press Escape on a physical keyboard to restore them.
@@ -288,9 +316,22 @@ Lifting the finger releases the button. When the host has shared the
 whole desktop, choose a monitor to focus its part of the image. A single
 monitor grant keeps the other displays private.
 
-The browser sends up to 32 printable ASCII characters per request and
+The browser sends up to 128 printable ASCII characters per request and
 keeps shortcuts in order. The host checks the entire run against the
 current layout before sending any of it to the focused window.
+
+Open the phone keyboard and tap **中/英** to send Ctrl+Space to the
+desktop. With desktop Pinyin enabled, use the phone's English keyboard
+to type a spelling, then choose a candidate with a number or Space.
+The host input method and application must support this. The browser
+cannot send Chinese characters composed on the phone directly.
+Hold an arrow key, Backspace or Delete to repeat while the host responds.
+Under **更多 → 终端**, copy and paste send Ctrl+Shift+C and Ctrl+Shift+V.
+The separate interrupt key sends Ctrl+C. **更多 → 整行** lets you review
+or paste one line on the phone. The field displays plain text. Avoid
+secrets. **发送** sends the text without pressing Enter. Acknowledgment
+clears the matching draft. A rejected line stays editable. Closing the
+keyboard discards the draft.
 
 On a verified JWM X11 desktop with control enabled, tap **JWM** for
 50 native actions grouped by common tasks, windows, workspaces, layouts

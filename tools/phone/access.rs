@@ -1,5 +1,5 @@
 //! Automatic access is separate from enrollment. A user service may resume
-//! exactly one saved browser, with an explicit permission ceiling. Deleting
+//! one saved route and its approved browsers, with an explicit permission ceiling. Deleting
 //! the grant stops access even if the service manager is unavailable.
 use super::device::{self, SavedPhone};
 use super::{Start, lock::LockGuard, run_share, setup::saved_args};
@@ -29,6 +29,12 @@ pub(crate) enum Action {
         #[arg(long)]
         allow_input: bool,
     },
+    /// Display a single-use QR on the unlocked desktop of a running share.
+    AddBrowser { id: String },
+    /// List the browser IDs shown in phone connection details.
+    Browsers { id: String },
+    /// Revoke one browser while keeping other browsers connected.
+    RevokeBrowser { id: String, browser: String },
     /// Show the selected phone, permission and service status.
     Status,
     /// Stop automatic access and keep the saved pairing.
@@ -68,7 +74,7 @@ impl Access {
             && (!self.control || phone.control)
     }
 
-    fn saved_phone(&self) -> RemoteResult<Option<SavedPhone>> {
+    pub fn saved_phone(&self) -> RemoteResult<Option<SavedPhone>> {
         Ok(SavedPhone::list(&current_remote_dir()?)
             .into_iter()
             .find(|p| self.matches(p)))
@@ -288,21 +294,53 @@ fn serve() -> RemoteResult<()> {
     Ok(())
 }
 
+fn saved(id: &str) -> RemoteResult<SavedPhone> {
+    let mut choices = SavedPhone::list(&current_remote_dir()?)
+        .into_iter()
+        .filter(|p| p.target.id() == id || p.target.as_str() == id);
+    let phone = choices
+        .next()
+        .ok_or("No matching phone. Pair using Internet relay with the default relay key first.")?;
+    if choices.next().is_some() {
+        return Err("Multiple phones have this ID. Specify ID@HOST:PORT.".into());
+    }
+    Ok(phone)
+}
+
 pub(crate) fn run(action: Action) -> RemoteResult<()> {
     match action {
         Action::Serve => serve(),
-        Action::Enable { id, allow_input } => {
-            let phones = SavedPhone::list(&current_remote_dir()?);
-            let mut choices = phones
-                .iter()
-                .filter(|p| p.target.id() == id || p.target.as_str() == id);
-            let phone = choices.next().ok_or(
-                "No matching phone. Pair using Internet relay with the default relay key first.",
-            )?;
-            if choices.next().is_some() {
-                return Err("Multiple phones have this ID. Specify ID@HOST:PORT.".into());
+        Action::AddBrowser { id } => {
+            let phone = saved(&id)?;
+            if phone.browsers()?.len() >= device::MAX_BROWSERS {
+                return Err("Browser limit reached. Revoke a browser first.".into());
             }
-            enable(phone, allow_input)?;
+            if !phone.request_add(false)? {
+                return Err("Reopen this phone share first, or enable automatic access.".into());
+            }
+            println!(
+                "Scan on the computer with the new browser within two minutes. This browser can return while sharing is enabled."
+            );
+            Ok(())
+        }
+        Action::Browsers { id } => {
+            for b in saved(&id)?.browsers()? {
+                println!(
+                    "{}  {}",
+                    b.id(),
+                    if b.control { "Control" } else { "View only" }
+                );
+            }
+            Ok(())
+        }
+        Action::RevokeBrowser { id, browser } => {
+            saved(&id)?.revoke(&browser)?;
+            println!("Browser revoked.");
+            Ok(())
+        }
+        Action::Enable { id, allow_input } => {
+            let phone = saved(&id)?;
+            enable(&phone, allow_input)?;
             println!(
                 "Automatic phone access enabled for {}. Close any previous foreground share.\n{}",
                 phone.target.id(),

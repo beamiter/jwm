@@ -49,7 +49,7 @@ async function mockDesktop(page, control) {
       if (request.postDataJSON().pin !== '01234567') return route.fulfill({ status: 401 });
       return route.fulfill({ json: {
         token: 'test-grant', allow_input: control, relayed: control, session_seconds: 1800, idle_seconds: 90,
-        layout: host.layout, jwm_shortcuts: host.shortcuts,
+        layout: host.layout, jwm_shortcuts: host.shortcuts, text_limit: host.textLimit,
       } });
     }
     assert.equal(auth, 'Bearer test-grant');
@@ -69,6 +69,7 @@ async function mockDesktop(page, control) {
       case '/input':
         host.inputs.push(request.postDataJSON());
         if (host.holdInput) await host.holdInput;
+        if (host.rejectInput) return route.fulfill({ status: 422 });
         if (host.dropInput) {
           host.dropInput = false;
           return route.abort('connectionreset');
@@ -87,7 +88,7 @@ async function mockDesktop(page, control) {
 
 async function checkLayout(page) {
   const overflow = await page.evaluate(width => {
-    const clipped = [...document.querySelectorAll('.toolbar button, #controls button')].filter(button => {
+    const clipped = [...document.querySelectorAll('.toolbar button, #controls button, #typing-edit button')].filter(button => {
       if (!button.getClientRects().length) return false;
       const box = button.getBoundingClientRect();
       // The pressed-state transform momentarily shrinks the painted button.
@@ -649,6 +650,7 @@ async function exercise(browser, control) {
   assert.match(await page.innerText('#resolution'), /1280\s*×\s*800/);
   assert.match(await page.innerText('#remaining'), /^(30:00|29:[0-5]\d)$/);
   assert.equal(await page.isVisible('#control-help'), control);
+  assert.equal(await page.isVisible('#typing-help'), control);
   assert.equal(await page.isVisible('#view-help'), !control);
   assert.equal(await page.isChecked('#save-data'), false);
   if (!control) {
@@ -818,9 +820,160 @@ async function checkDisplays(browser) {
   console.log('Phone browser passed multi-display selection, crop coordinates and drag release');
 }
 
+async function checkTyping(page, host) {
+  const start = host.inputs.length;
+  const sent = fn => Promise.all([page.waitForResponse('**/input'), fn()]);
+  await page.tap('#keyboard');
+  for (const [width, height] of [[280, 560], [320, 340], [390, 450], [560, 320], [844, 390], [480, 142]]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(h => document.getElementById('remote').offsetHeight === h, height);
+    await checkLayout(page);
+    assert.equal(await page.isVisible('#typing-tools'), height >= 320);
+    assert.equal(await page.isVisible('#ime'), true);
+    assert.equal(await page.isVisible('#jwm-toggle'), false);
+  }
+  await page.setViewportSize({ width: 390, height: 420 });
+  await sent(() => page.tap('#ime'));
+  await sent(() => page.keyboard.insertText('nihao'));
+  await sent(() => page.tap('#typing-tools [data-key="1"]'));
+  await page.tap('#symbols');
+  await sent(() => page.tap('#typing-tools [data-key="/"]'));
+  await page.tap('#more-keys');
+  await checkLayout(page);
+  await sent(() => page.tap('[data-key="Ctrl+ArrowRight"]'));
+  await page.tap('#more-keys');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'typing');
+  await sent(() => page.keyboard.press('Control+s'));
+  await sent(() => page.keyboard.press('Backspace'));
+  await sent(() => page.locator('#typing').evaluate(input => {
+    const compose = (type, data) => input.dispatchEvent(new CompositionEvent(type, { data }));
+    const edit = (type, data) => {
+      input.value = data;
+      input.dispatchEvent(new InputEvent('input', { inputType: type, data }));
+    };
+    compose('compositionstart', '');
+    edit('insertCompositionText', 'n');
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    compose('compositionend', '');
+    compose('compositionstart', '');
+    edit('insertCompositionText', 'a');
+    compose('compositionend', 'abc');
+    edit('insertFromComposition', 'abc');
+  }));
+  await sent(() => page.locator('#typing').evaluate(input => {
+    input.dispatchEvent(new InputEvent('beforeinput', { cancelable: true, inputType: 'insertLineBreak' }));
+  }));
+  const paste = text => page.locator('#typing').evaluate((input, value) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', value);
+    input.dispatchEvent(new ClipboardEvent('paste', { clipboardData, cancelable: true }));
+  }, text);
+  await paste('first\nsecond');
+  assert.match(await page.innerText('#notice'), /换行/);
+  await paste('a'.repeat(129));
+  assert.match(await page.innerText('#notice'), /128/);
+  await sent(() => paste('X'.repeat(128)));
+  const key = value => ({ type: 'key', key: value });
+  assert.deepEqual(host.inputs.slice(start), [
+    key('Ctrl+Space'), { type: 'text', text: 'nihao' }, key('1'), key('/'),
+    key('Ctrl+ArrowRight'), key('Ctrl+S'), key('Backspace'),
+    { type: 'text', text: 'abc' }, key('Enter'), { type: 'text', text: 'X'.repeat(128) },
+  ]);
+  const draft = host.inputs.length;
+  await page.tap('#more-keys');
+  await page.tap('#edit-line');
+  await page.keyboard.insertText('hostname -Ix');
+  await page.keyboard.press('Backspace');
+  await checkLayout(page);
+  assert.equal(await page.inputValue('#typing'), 'hostname -I');
+  assert.equal(await page.isHidden('#basic-keys'), true);
+  await paste('hidden\nnewline');
+  assert.equal(await page.inputValue('#typing'), 'hostname -I');
+  assert.equal(host.inputs.length, draft);
+  await sent(() => page.tap('#send-line'));
+  await page.tap('#more-keys');
+  await page.tap('#edit-line');
+  await page.keyboard.insertText('cancel me');
+  await page.tap('#cancel-line');
+  assert.equal(await page.inputValue('#typing'), '\u200b');
+  assert.deepEqual(host.inputs.slice(draft), [{ type: 'text', text: 'hostname -I' }]);
+  for (const [width, height] of [[280, 560], [480, 142]]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(h => document.getElementById('remote').offsetHeight === h, height);
+    await page.tap('#more-keys');
+    await page.tap('#typing-edit [data-bank="terminal"]');
+    await checkLayout(page);
+    const index = host.inputs.length;
+    for (const combo of ['Ctrl+Shift+C', 'Ctrl+Shift+V', 'Ctrl+C']) {
+      await sent(() => page.tap(`#bank-keys [data-key="${combo}"]`));
+    }
+    assert.deepEqual(host.inputs.slice(index), ['Ctrl+Shift+C', 'Ctrl+Shift+V', 'Ctrl+C'].map(key));
+    await page.tap('#edit-line');
+    await checkLayout(page);
+    await page.keyboard.insertText('x'.repeat(129));
+    assert.equal(await page.innerText('#line-count'), '129/128');
+    assert(await page.isDisabled('#send-line'));
+    await page.keyboard.press('Backspace');
+    assert.equal(await page.innerText('#line-count'), '128/128');
+    host.rejectInput = true;
+    await sent(() => page.tap('#send-line'));
+    await page.waitForFunction(() => document.getElementById('line-feedback').textContent.includes('键盘布局'));
+    assert.equal(await page.inputValue('#typing'), 'x'.repeat(128));
+    host.rejectInput = false;
+    let acknowledge;
+    host.holdInput = new Promise(resolve => { acknowledge = resolve; });
+    await Promise.all([page.waitForRequest('**/input'), page.tap('#send-line')]);
+    assert(await page.isDisabled('#send-line') && await page.isDisabled('#cancel-line'));
+    await page.keyboard.press('Enter');
+    assert.equal(await page.inputValue('#typing'), 'x'.repeat(128));
+    await sent(acknowledge);
+    host.holdInput = null;
+    await page.locator('#line-meta').waitFor({ state: 'hidden' });
+    assert.equal(host.inputs.length, index + 5);
+  }
+  await page.setViewportSize({ width: 390, height: 420 });
+  await page.waitForFunction(() => document.getElementById('remote').offsetHeight === 420);
+  // Hold a real touch through a slow response. No queued repeats or extra
+  // synthesized click may arrive after touchend.
+  const client = await page.context().newCDPSession(page);
+  const box = await page.locator('[data-key="Backspace"]').boundingBox();
+  const down = () => client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [
+    { x: box.x + box.width / 2, y: box.y + box.height / 2 },
+  ] });
+  const up = type => client.send('Input.dispatchTouchEvent', { type, touchPoints: [] });
+  const before = host.inputs.length;
+  let release;
+  host.holdInput = new Promise(resolve => { release = resolve; });
+  await down();
+  await Promise.all([page.waitForRequest('**/input'), page.clock.runFor(450)]);
+  await page.clock.runFor(600);
+  await up('touchEnd');
+  await sent(release);
+  host.holdInput = null;
+  await down();
+  await up('touchCancel');
+  await page.clock.runFor(600);
+  await down();
+  await sent(() => page.clock.runFor(400));
+  await sent(() => page.clock.runFor(90));
+  await up('touchEnd');
+  await page.clock.runFor(600);
+  await sent(() => page.keyboard.press('Enter'));
+  assert.deepEqual(host.inputs.slice(before), [...Array(3).fill(key('Backspace')), key('Enter')]);
+  await client.detach();
+  await page.tap('#keyboard');
+  assert.equal(await page.isHidden('#ime'), true);
+  assert.equal(await page.isVisible('#jwm-toggle'), true);
+}
+
 async function checkNativeKeys(browser) {
   const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 568 } });
+  page.setDefaultTimeout(5000);
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 10000);
   const host = await mockDesktop(page, true);
+  host.textLimit = 128;
   const items = [
     { id: 'app_launcher', label: '启动器' }, { id: 'window_switcher', label: '切窗口' },
     { id: 'toggle_expose', label: '总览' }, { id: 'show_desktop', label: '桌面' },
@@ -856,8 +1009,10 @@ async function checkNativeKeys(browser) {
   assert.equal(await page.isVisible('#extra-keys'), true);
   assert.equal(await page.isVisible('#jwm-keys'), false);
   assert.deepEqual(host.inputs, [{ type: 'jwm', action: 'app_launcher' }, { type: 'jwm', action: 'tag2' }]);
+  await page.tap('#more-keys');
+  await checkTyping(page, host);
   await page.close();
-  console.log('Phone browser passed JWM shortcut groups, touch targets and return to keyboard');
+  console.log('Phone browser passed JWM shortcuts, keyboard focus, IME, paste, editing and repeat');
 }
 
 (async () => {

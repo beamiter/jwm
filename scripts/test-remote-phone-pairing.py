@@ -112,11 +112,11 @@ def run(binary, work, relay_binary, jwm):
             dialog('Share with phone')
             return proc
 
-        def scan(name, process):
+        def scan(name, process, title='Share with phone'):
             def decode():
                 display = displays[name]
                 window = subprocess.run(['xdotool', 'search', '--onlyvisible', '--name',
-                                         '^Share with phone$'], env=display, capture_output=True)
+                                         f'^{title}$'], env=display, capture_output=True)
                 if window.returncode:
                     return None
                 raw = subprocess.check_output(['import', '-window', window.stdout.strip(), 'png:-'],
@@ -283,7 +283,7 @@ def run(binary, work, relay_binary, jwm):
                 return tab.evaluate("""async ([token, action]) => (await fetch('/input', {
                     method: 'POST', headers: {'Content-Type': 'application/json',
                         'Authorization': 'Bearer ' + token}, body: JSON.stringify(action)
-                })).status""", [grant.value.json()['token'], action])
+                })).status""", [grant if isinstance(grant, str) else grant.value.json()['token'], action])
 
             def query(name):
                 with socket.socket(socket.AF_UNIX) as peer:
@@ -348,6 +348,61 @@ def run(binary, work, relay_binary, jwm):
                 current = query('get_layout')['layout']
                 assert current == f'LayoutEnum("{layout.replace("_", "")}")', (layout, current)
             print('JWM launcher, Escape, workspaces, tiling and shortcut permissions passed.')
+            # Existing sessions cannot see or operate a second browser's QR.
+            original = grant.value.json()['browser_id']
+            assert original in cli('browsers', 'office')
+            assert original in tab.text_content('#device-hint')
+            cli('add-browser', 'office')
+            canceled = scan('office', worker, 'Add browser')
+            tab.wait_for_selector('#recovery-message:text("添加浏览器")')
+            assert post_input(grant, dict(type='key', key='Enter')) == 423
+            xdo('key', 'Escape')
+            connected(tab, 'office', 'control')
+            another = phone('second')
+            peer = another.pages[0]
+            peer.goto(canceled)
+            peer.wait_for_selector('#pair-error:text("Add browser")')
+            assert peer.is_hidden('#remote')
+            picker = spawn('add-picker', ['pick'], session)
+            dialog('Remote Control')
+            xdo('key', 'ctrl+p')
+            dialog('Phone connection')
+            xdo('type', 'add browser office')
+            xdo('key', 'Return')
+            dialog('Add a trusted browser?')
+            xdo('key', 'Tab')
+            xdo('key', 'Return')
+            code = scan('office', worker, 'Add browser')
+            assert not xdo('search', '--onlyvisible', '--name', '^Remote Control$')
+            assert code not in (work / 'background').read_text() and code != canceled
+            assert code.partition('#')[0] == bookmark and code != url
+            with peer.expect_response('**/pair') as other_grant:
+                peer.goto(code)
+            connected(peer, 'office', 'control')
+            connected(tab, 'office', 'control')
+            dialog('Remote Control')
+            xdo('key', 'Escape')
+            assert picker.wait(timeout=6) == 0
+            added = other_grant.value.json()['browser_id']
+            retired = other_grant.value.json()['token']
+            assert added != original and added in cli('browsers', 'office')
+            assert post_input(grant, dict(type='down', x=.2, y=.5)) == 204
+            assert post_input(other_grant, dict(type='release')) == 429
+            assert post_input(grant, dict(type='up', x=.2, y=.5)) == 204
+            assert post_input(other_grant, dict(type='move', x=.8, y=.5)) == 204
+            peer.tap('#disconnect')
+            assert post_input(grant, dict(type='move', x=.2, y=.5)) == 204
+            peer.goto(bookmark)
+            connected(peer, 'office', 'control')
+            assert post_input(grant, dict(type='move', x=.2, y=.5)) == 204
+            assert post_input(retired, dict(type='move', x=.8, y=.5)) == 401
+            stranger_profile = phone('untrusted')
+            stranger = stranger_profile.pages[0]
+            stranger.goto(code)
+            stranger.wait_for_selector('#pair-error:text("其他浏览器")')
+            assert stranger.is_hidden('#remote')
+            stranger_profile.close()
+            another.close()
             stop(wm)
             assert worker.wait(timeout=7) != 0  # systemd retries on lost lock monitoring
             assert settings.exists()
@@ -374,6 +429,38 @@ def run(binary, work, relay_binary, jwm):
             tab.goto(bookmark)
             connected(tab, 'office', 'control')
             assert listener.recv(128) == b'STATUS=Phone connected'
+            another = phone('second')
+            peer = another.pages[0]
+            with peer.expect_response('**/pair') as other_grant:
+                peer.goto(bookmark)
+            connected(peer, 'office', 'control')
+            assert added in peer.text_content('#device-hint')
+            picker = spawn('revoke-picker', ['pick'], session)
+            dialog('Remote Control')
+            xdo('key', 'ctrl+p')
+            dialog('Phone connection')
+            xdo('type', 'manage browsers office')
+            xdo('key', 'Return')
+            dialog('Paired browsers')
+            xdo('type', added)
+            xdo('key', 'Return')
+            dialog('Revoke browser?')
+            xdo('key', 'Tab')
+            xdo('key', 'Return')
+            dialog('Remote Control')
+            xdo('key', 'Escape')
+            assert picker.wait(timeout=6) == 0
+            peer.wait_for_selector('body[data-state="ended"] #connect:enabled')
+            assert peer.is_hidden('#remote') and original in cli('browsers', 'office')
+            assert added not in cli('browsers', 'office')
+            cli('revoke-browser', 'office', original, ok=False)  # last needs route-wide consent
+            assert post_input(other_grant, dict(type='move', x=.8, y=.5)) == 401
+            peer.goto(bookmark)
+            peer.wait_for_selector('#pair-error:text("未获授权")')
+            another.close()
+            tab.reload()
+            connected(tab, 'office', 'control')
+            print('Multi-browser QR, privacy pause, parallel control, restart and individual revocation passed.')
             cli('disable')
             assert worker.wait(timeout=6) == 0
             stop(wm)
