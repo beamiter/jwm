@@ -22,6 +22,13 @@ pub(crate) const VISIBLE_LIMIT: usize = 128;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 256;
 
+fn diagnostic_cache_entries() -> usize {
+    static CACHE_LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CACHE_LIMIT.get_or_init(|| {
+        if std::env::var_os("JWM_DIAG_FILES_THUMBNAIL_CACHE_512").is_some() { 512 } else { CACHE_ENTRIES }
+    })
+}
+
 /// Opt-in process aggregates; cache and mailbox peaks are per loader, not sums.
 /// Decoder successes can still fail final route/version checks or be discarded
 /// as stale. Cache hits/misses refer to the in-memory raster cache. Disk cache
@@ -122,7 +129,7 @@ pub(crate) fn diagnostics_snapshot() -> Option<DiagnosticsSnapshot> {
         max_cache_entries_per_loader: value!(max_cache_entries_per_loader),
         max_cache_bytes_per_loader: value!(max_cache_bytes_per_loader),
         visible_limit: VISIBLE_LIMIT as u64,
-        cache_entry_limit: CACHE_ENTRIES as u64,
+        cache_entry_limit: diagnostic_cache_entries() as u64,
         cache_byte_limit: CACHE_BYTES as u64,
     })
 }
@@ -387,7 +394,7 @@ struct Cache {
 impl Default for Cache {
     fn default() -> Self {
         Self {
-            entries: ByteCache::new(CACHE_BYTES, CACHE_ENTRIES),
+            entries: ByteCache::new(CACHE_BYTES, diagnostic_cache_entries()),
             diagnostics: None,
         }
     }

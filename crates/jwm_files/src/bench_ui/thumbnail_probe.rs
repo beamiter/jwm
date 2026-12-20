@@ -66,7 +66,11 @@ pub(super) fn measure(
             painted_thumbnail(grid, &name, "cache pressure", Instant::now());
         }
         let pressure = diagnostics_snapshot().expect("thumbnail metrics enabled");
-        assert_eq!(pressure.max_cache_entries_per_loader, pressure.cache_entry_limit);
+        if pressure.cache_entry_limit == 256 {
+            assert_eq!(pressure.max_cache_entries_per_loader, pressure.cache_entry_limit);
+        } else {
+            assert!(pressure.max_cache_entries_per_loader > 256 && pressure.max_cache_entries_per_loader <= pressure.cache_entry_limit);
+        }
         assert!(pressure.max_cache_bytes_per_loader <= pressure.cache_byte_limit);
         assert!(pressure.max_pending_per_loader <= pressure.visible_limit);
         assert_eq!(pressure.active_loads_peak, 1);
@@ -79,9 +83,13 @@ pub(super) fn measure(
         scroll_to_row(grid, 1);
         let revisit = painted_thumbnail(grid, "entry-000000.png", "evicted revisit", revisit_start);
         let after = diagnostics_snapshot().unwrap();
-        assert!(after.decode_successes > before.decode_successes);
-        assert_eq!(after.cache_hits, before.cache_hits, "the revisited grid no longer has the old tiles cached");
-        println!("JWM_FILES_THUMBNAIL_PRESSURE entries={} peak_bytes={} painted_positions=40 initial_ms={:.3} revisit_ms={:.3} revisit_new_decodes={}", after.max_cache_entries_per_loader, after.max_cache_bytes_per_loader, display_ms(initial), display_ms(revisit), after.decode_successes-before.decode_successes);
+        if pressure.cache_entry_limit == 256 {
+            assert!(after.decode_successes > before.decode_successes);
+            assert_eq!(after.cache_hits, before.cache_hits, "the revisited grid no longer has the old tiles cached");
+        } else {
+            assert!(after.cache_hits > before.cache_hits, "candidate should retain useful original tiles");
+        }
+        println!("JWM_FILES_THUMBNAIL_PRESSURE entries={} cap={} peak_bytes={} painted_positions=40 initial_ms={:.3} revisit_ms={:.3} revisit_new_decodes={} revisit_hits={}", after.max_cache_entries_per_loader, after.cache_entry_limit, after.max_cache_bytes_per_loader, display_ms(initial), display_ms(revisit), after.decode_successes-before.decode_successes, after.cache_hits-before.cache_hits);
         return;
     }
     // The adjustment's upper bound is an estimate while distant rows are
