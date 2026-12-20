@@ -238,6 +238,32 @@ else:
         else:
             raise AssertionError("stock/candidate independently repeated screen did not settle")
         assert (traces()>0)==require_scoped,(args.arm,args.optics_theme,args.solid,traces())
+        assert require_scoped or args.arm=="stock", "test context requires Glass"
+        if require_scoped:
+            assert not query("get_blur_status")["glass_backdrop_valid"], "partial texture appeared valid globally"
+        original_brightness = int(backlight.read_text())
+        scoped_before = traces()
+        key("XF86MonBrightnessUp")
+        wait(lambda:int(backlight.read_text())>original_brightness,"real brightness key reached the private helper",timeout=2)
+        wait(lambda:query("get_blur_status")["glass_backdrop_valid"],"absolute full cache valid during active brightness OSD",timeout=.7)
+        subprocess.run(["import","-window","root",str(out/"active-osd.png")],env=env,check=True,capture_output=True,timeout=3)
+        frame_before=Image.open(out/"resolved.png").convert("RGB")
+        frame_active=Image.open(out/"active-osd.png").convert("RGB")
+        upper=ImageChops.difference(frame_before,frame_active).crop((0,0,frame_before.width,100))
+        assert upper.getbbox() is not None, "brightness OSD did not change the actual top of viewport"
+        assert query("get_system_ui")["kind"]=="control_center", "brightness key closed the modal"
+        if require_scoped:
+            assert traces()==scoped_before, "local stamp appeared while OSD was active"
+        time.sleep(2)
+        gc.change(foreground=0x9264aa)
+        paint.fill_rectangle(gc, 8, 8, geom.width-16, 54)
+        d.sync()
+        if require_scoped:
+            wait(lambda:traces()>scoped_before,"local blur resumes after the OSD and a real repaint")
+            assert not query("get_blur_status")["glass_backdrop_valid"]
+        capture("recovered")
+        report.update(osd_cache="full", brightness_readback=int(backlight.read_text()),
+                      active_top_difference=upper.getbbox(), resumed_scoped=require_scoped)
         key("Escape")
         wait(lambda:not query("get_system_ui").get("active"),"Escape release")
         assert inactive.read_bytes()==inactive_baseline

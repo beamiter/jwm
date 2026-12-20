@@ -1,4 +1,4 @@
-name: Compare XCB viewport pixels and scoped route on the exact latest stock and candidate
+name: Verify real XCB brightness OSD uses full-glass fallback
 on:
   push:
     branches: [diag/glass-roi-xcb-exact-dec20]
@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [glass, glass-dark, paper, solid]
+        case: [glass, glass-dark]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -69,7 +69,6 @@ jobs:
       - name: Build exact independent native binaries and compare equal-state screens
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1)" = "9e213b405bea1bcd664f6f2abb389c1a695980d7"
           /usr/bin/python3 -m py_compile scripts/diag-glass-roi-product.py
           git worktree add --detach "$RUNNER_TEMP/stock" f6273f6a86db5e534829cb4b88ad056bf2324f3c
           git worktree add --detach "$RUNNER_TEMP/product" "9e213b405bea1bcd664f6f2abb389c1a695980d7"
@@ -98,8 +97,8 @@ jobs:
           from pathlib import Path
           from PIL import Image, ImageChops
           root=Path(sys.argv[1])
-          stock=Image.open(root/"stock/resolved.png").convert("RGB")
-          product=Image.open(root/"product/resolved.png").convert("RGB")
+          stock=Image.open(root/"stock/recovered.png").convert("RGB")
+          product=Image.open(root/"product/recovered.png").convert("RGB")
           assert stock.size==product.size
           diff=ImageChops.difference(stock,product)
           if diff.getbbox():
