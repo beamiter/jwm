@@ -674,6 +674,21 @@ jobs:
               dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
               cargo test --locked knowledge_ui::tests::native_knowledge_reopens_exact_document_from_a_cold_process -- --exact --ignored --nocapture
           done
+      - name: Reopen the exact Knowledge PDF page in a clean process
+        working-directory: crates/jwm_files
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          pdf_root=$(mktemp -d)
+          trap 'rm -rf -- "$pdf_root"' EXIT
+          for phase in save restore; do
+            JWM_KNOWLEDGE_COLD_PHASE="$phase" \
+              XDG_DATA_HOME="$pdf_root/data" XDG_STATE_HOME="$pdf_root/state" \
+              XDG_CONFIG_HOME="$pdf_root/config" XDG_CACHE_HOME="$pdf_root/cache" \
+              GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none \
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+              cargo test --locked knowledge_ui::tests::native_knowledge_reopens_exact_pdf_page_from_a_cold_process -- --exact --ignored --nocapture
+          done
       - name: Verify native Wayland mapping and navigation
         working-directory: crates/jwm_files
         timeout-minutes: 3
