@@ -1589,8 +1589,18 @@ impl<C: CompositorConnection> Compositor<C> {
         if scissor {
             unsafe { self.gl.disable(glow::SCISSOR_TEST) };
         }
+        let start = std::time::Instant::now();
         let blurred = self.run_blur_passes_from_fbo(None, levels);
+        let blur_submit_us = start.elapsed().as_micros();
+        let copy = std::time::Instant::now();
         self.glass_backdrop = blurred.map(|texture| self.store_glass_backdrop(texture));
+        eprintln!(
+            "GLASS_CAPTURE_TRACE levels={} captured={} blur_submit_us={} copy_submit_us={}",
+            levels,
+            self.glass_backdrop.is_some(),
+            blur_submit_us,
+            copy.elapsed().as_micros()
+        );
         if scissor {
             unsafe { self.gl.enable(glow::SCISSOR_TEST) };
         }
