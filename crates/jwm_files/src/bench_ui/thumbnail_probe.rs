@@ -9,6 +9,7 @@ use std::{
 };
 
 fn painted_thumbnail(grid: &gtk::GridView, name: &str, phase: &str, start: Instant) -> Duration {
+    let pixel_size = if std::env::var_os("JWM_DIAG_FILES_THUMBNAIL_ZOOM_200").is_some() { (120, 90) } else { (56, 42) };
     let clock = grid.frame_clock().unwrap();
     let painted = Rc::new(Cell::new(None));
     let handler = clock.connect_after_paint({
@@ -28,7 +29,7 @@ fn painted_thumbnail(grid: &gtk::GridView, name: &str, phase: &str, start: Insta
                         && image
                             .paintable()
                             .and_downcast::<gtk::gdk::Texture>()
-                            .is_some_and(|texture| texture.width() == 56 && texture.height() == 42)
+                            .is_some_and(|texture| (texture.width(), texture.height()) == pixel_size)
                 })
             {
                 painted.set(Some(start.elapsed()));
@@ -56,8 +57,50 @@ pub(super) fn measure(
     images: u32,
     grid_start: Instant,
 ) {
+    let zoom_large = std::env::var_os("JWM_DIAG_FILES_THUMBNAIL_ZOOM_200").is_some();
+    if zoom_large {
+        for _ in 0..2 {
+            gtk::prelude::WidgetExt::activate_action(window, "win.zoom-in", None).unwrap();
+        }
+    }
     let initial = painted_thumbnail(grid, "entry-000000.png", "initial viewport", grid_start);
     let adjustment = grid.vadjustment().expect("scrollable grid");
+    if std::env::var_os("JWM_DIAG_FILES_THUMBNAIL_EVICT").is_some() {
+        assert_eq!(images, 1000, "fixed native cache-pressure corpus");
+        let (positions, stride) = if zoom_large { (96, 10) } else { (40, 24) };
+        for index in (1..=positions).map(|step| step * stride) {
+            scroll_to_row(grid, index * 2 + 1);
+            let name = format!("entry-{index:06}.png");
+            painted_thumbnail(grid, &name, "cache pressure", Instant::now());
+        }
+        let pressure = diagnostics_snapshot().expect("thumbnail metrics enabled");
+        if zoom_large {
+            assert_eq!(pressure.max_cache_entries_per_loader, 256);
+            assert!(pressure.max_cache_bytes_per_loader <= 256 * 120 * 90 * 4);
+        } else {
+            assert!(pressure.max_cache_entries_per_loader > 256 && pressure.max_cache_entries_per_loader <= pressure.cache_entry_limit);
+        }
+        assert!(pressure.max_cache_bytes_per_loader <= pressure.cache_byte_limit);
+        assert!(pressure.max_pending_per_loader <= pressure.visible_limit);
+        assert_eq!(pressure.active_loads_peak, 1);
+        gtk::prelude::WidgetExt::activate_action(window, "win.show-list", None).unwrap();
+        wait_for(Duration::from_secs(8), || !grid.is_mapped());
+        let before = diagnostics_snapshot().unwrap();
+        let revisit_start = Instant::now();
+        gtk::prelude::WidgetExt::activate_action(window, "win.show-grid", None).unwrap();
+        wait_for(Duration::from_secs(8), || grid.is_mapped() && adjustment.page_size() > 0.0);
+        scroll_to_row(grid, 1);
+        let revisit = painted_thumbnail(grid, "entry-000000.png", "evicted revisit", revisit_start);
+        let after = diagnostics_snapshot().unwrap();
+        if zoom_large {
+            assert_eq!(after.cache_hits, before.cache_hits);
+            assert!(after.decode_successes > before.decode_successes);
+        } else {
+            assert!(after.cache_hits > before.cache_hits);
+        }
+        println!("JWM_FILES_THUMBNAIL_PRESSURE entries={} cap={} peak_bytes={} painted_positions={positions} initial_ms={:.3} revisit_ms={:.3} revisit_new_decodes={} revisit_hits={}", after.max_cache_entries_per_loader, after.cache_entry_limit, after.max_cache_bytes_per_loader, display_ms(initial), display_ms(revisit), after.decode_successes-before.decode_successes, after.cache_hits-before.cache_hits);
+        return;
+    }
     // The adjustment's upper bound is an estimate while distant rows are
     // unrealized. Reveal the exact PNG row rather than using that estimate.
     let last_image = images - 2;
