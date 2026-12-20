@@ -20,7 +20,9 @@ use std::{
 
 pub(crate) const VISIBLE_LIMIT: usize = 128;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
-const CACHE_ENTRIES: usize = 256;
+// Small raster tiles hit the entry cap before the 16 MiB byte limit.
+// Retain more nearby tiles without increasing the per-loader memory ceiling.
+const CACHE_ENTRIES: usize = 512;
 
 /// Opt-in process aggregates; cache and mailbox peaks are per loader, not sums.
 /// Decoder successes can still fail final route/version checks or be discarded
@@ -877,5 +879,40 @@ mod tests {
                 .sum::<usize>()
         );
         assert!(cache.get(&request.target(), source.version()).is_none());
+    }
+
+    #[test]
+    fn small_rasters_keep_recent_tiles_within_the_entry_limit() {
+        let fixture = Fixture::new();
+        let request = fixture.request(1);
+        let source = request
+            .parent
+            .open_preview_source(
+                &request.path,
+                &request.name,
+                request.identity,
+                &Cancellation::default(),
+            )
+            .unwrap();
+        let target = |index| {
+            let mut item = request.target();
+            item.name = format!("tile-{index}.png").into();
+            item
+        };
+        let raster = Raster {
+            width: 56,
+            height: 42,
+            rgba: vec![0; 56 * 42 * 4].into(),
+        };
+        let mut cache = Cache::default();
+        for index in 0..CACHE_ENTRIES {
+            cache.insert(target(index), source.version(), raster.clone());
+        }
+        assert_eq!(cache.entries.bytes(), CACHE_ENTRIES * 56 * 42 * 4);
+        assert!(cache.get(&target(0), source.version()).is_some());
+        cache.insert(target(CACHE_ENTRIES), source.version(), raster);
+        assert_eq!(cache.entries.len(), CACHE_ENTRIES);
+        assert!(cache.get(&target(1), source.version()).is_none());
+        assert!(cache.get(&target(0), source.version()).is_some());
     }
 }
