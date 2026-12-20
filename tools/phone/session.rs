@@ -10,7 +10,7 @@ use super::{
 use jwm::remote::{
     RemoteResult,
     key::generate_session_key,
-    phone_desktop::{MAX_PHONE_TEXT_BYTES, PhoneDesktop, PhoneInput, PhoneLayout},
+    phone_desktop::{MAX_PHONE_TEXT_CHARS, PhoneDesktop, PhoneInput, PhoneLayout},
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -282,7 +282,13 @@ impl Session {
         let requested = device.requested()?;
         if let Some((window, deadline)) = &mut self.invitation {
             let left = deadline.saturating_duration_since(now);
-            if left.is_zero() || !window.poll(false, left.as_millis().div_ceil(1000) as u64, 0)? {
+            if left.is_zero()
+                || !window.poll(
+                    false,
+                    left.as_millis().div_ceil(1000) as u64,
+                    device.attempts(),
+                )?
+            {
                 self.close_invitation()?;
             }
         } else if requested {
@@ -292,13 +298,15 @@ impl Session {
             if let Some(url) = device.invite() {
                 let mut window = PhoneWindow::new(
                     &url,
-                    "",
+                    crate::picker_ui::PhoneCode::Browser(
+                        device.code().ok_or("Missing browser code")?,
+                    ),
                     &device.fingerprint,
                     self.allow_input,
                     Some(&device.name),
                     false,
                 )?;
-                window.poll(false, PAIR_WINDOW.as_secs(), 0)?;
+                window.poll(false, PAIR_WINDOW.as_secs(), device.attempts())?;
                 self.invitation = Some((window, now + PAIR_WINDOW));
             }
         }
@@ -413,7 +421,11 @@ impl Session {
                         return Ok(Reply::Status(401));
                     };
                     let id = proof.id();
+                    let by_code = proof.browser_code.is_some();
                     if self.grant.expired(now) || !device.verify(proof, now)? {
+                        if by_code && device.code().is_some() && device.attempts() == 0 {
+                            return Ok(Reply::Status(429));
+                        }
                         return Ok(Reply::Status(401));
                     }
                     let control = self.allow_input && device.member(&id).is_some_and(|m| m.control);
@@ -444,7 +456,8 @@ impl Session {
                 "remembered": self.device.as_ref().map(|d| d.name.as_str()),
                 "automatic": self.automatic().is_some(),
                 "jwm_shortcuts": (control && self.jwm_shortcuts).then_some(shortcuts::GROUPS),
-                "text_limit": MAX_PHONE_TEXT_BYTES,
+                "text_limit": MAX_PHONE_TEXT_CHARS,
+                "unicode_input": control,
                 "layout": layout,
             });
             self.clients.push(Client {
@@ -560,7 +573,13 @@ impl Session {
                     _ => {}
                 }
                 self.check_lock()?;
-                if self.desktop.input(input).is_err() {
+                let mut unlocked = Ok(());
+                let result = self.desktop.input(input, || {
+                    unlocked = self.guard.check();
+                    unlocked.is_ok()
+                });
+                unlocked?;
+                if result.is_err() {
                     self.release()?;
                     return Ok(Reply::Status(422));
                 }

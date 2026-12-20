@@ -48,7 +48,7 @@ body, h1, p { margin: 0; }
   stroke-linejoin: round;
 }
 
-button, input {
+button, input, textarea {
   color: inherit;
   background: var(--control);
   font: inherit;
@@ -143,6 +143,14 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
 }
 #connect { width: 100%; min-height: 3.3rem; margin-top: 1rem; gap: .65rem; }
 .privacy { margin-top: 1.25rem; color: var(--dim); font-size: .825rem; line-height: 1.6; }
+#pair-form[data-enroll] label { margin-bottom: .5rem; }
+#enroll-steps { margin: 0 0 1rem; font-size: .88rem; line-height: 1.6; color: var(--dim); white-space: pre-line; }
+#check-browser { width: 100%; margin-top: .5rem; color: var(--accent); background: transparent; border: 0; }
+#pair-form[data-enroll] .privacy { margin-top: .5rem; white-space: pre-line; }
+@media (max-height: 39rem) and (orientation: portrait) {
+  .pair-layout:has([data-enroll]) { padding-block: .4rem; gap: .5rem; }
+  .pair-layout:has([data-enroll]) .devices { max-height: 20vh; }
+}
 
 @media (min-width: 48rem), (orientation: landscape) and (min-width: 30rem) and (max-height: 30rem) {
   .pair-layout {
@@ -165,6 +173,7 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
 
 /* The image box is also the gesture surface. JS maps its letterboxed content. */
 #remote {
+  grid-template-columns: minmax(0, 1fr);
   position: relative;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
@@ -182,9 +191,8 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
   container: typing / size;
   grid-template-columns: minmax(0, 1fr) auto;
 }
-.toolbar { padding: .35rem .65rem; font-size: .875rem; }
-.logo { flex: none; width: 1.6rem; height: 1.6rem; }
-#status { font-weight: 600; overflow-wrap: anywhere; }
+.toolbar { gap: .25rem; padding: .25rem .5rem; font-size: .875rem; }
+#status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #status::before {
   display: inline-block;
   margin-right: .4rem;
@@ -216,16 +224,22 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
 #display { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 16px; }
 body:not([data-state="connected"]) #display-picker { display: none; }
 #display-hint { overflow-wrap: anywhere; margin-bottom: .5rem; }
-#pointer-mode, #view-mode { color: var(--accent); padding-inline: .5rem; font-size: .8rem; }
-#pointer-mode { gap: .3rem; margin-left: .25rem; }
-#pointer-mode .icon { width: 1.1rem; }
-#pointer-mode[aria-pressed="true"] { background: var(--soft); border-color: var(--accent); }
+#view-mode { color: var(--accent); font-size: .8rem; }
 #pad-drag { width: 44px; padding-inline: .1rem; font-size: .8rem; }
 #pad-drag[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .toolbar button, #view-mode { flex: none; }
-#details, #zoom, #focus-mode, #close-info { width: 44px; background: transparent; border: 0; }
-#details { margin-left: auto; }
-#details, #close-info { color: var(--dim); }
+.toolbar button:where(:not(#pad-drag)), #close-info { width: 44px; background: transparent; border: 0; }
+.toolbar #details:not([hidden]) {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 44px;
+  margin-right: auto;
+  gap: .25rem;
+  padding-inline: .375rem;
+}
+#details .icon:first-child { display: none; }
+#details .chevron { width: 1rem; }
+#details .icon, #close-info { color: var(--dim); }
 #zoom[aria-pressed="true"] {
   background: var(--soft);
   color: var(--accent);
@@ -234,11 +248,10 @@ body:not([data-state="connected"]) #display-picker { display: none; }
   padding-inline: 0;
 }
 #zoom[aria-pressed="true"] .icon, #zoom[aria-pressed="false"] #magnification { display: none; }
-#disconnect { background: transparent; color: var(--danger); border: 0; min-width: 44px; }
-#disconnect .icon { width: 1.15rem; }
+#disconnect { color: var(--danger); }
 
 #remote:not([data-focus]) #focus-mode .collapse, [data-focus] #focus-mode .expand,
-[data-focus] .toolbar > :not(#focus-mode), [data-focus] #controls,
+[data-focus] .toolbar > :not(#focus-mode), [data-focus] #controls, #remote[data-focus] #tool-row,
 #remote[data-focus] .view-hint, [data-focus] #bookmark-hint { display: none; }
 [data-focus] .toolbar {
   position: absolute;
@@ -252,7 +265,7 @@ body:not([data-state="connected"]) #display-picker { display: none; }
   background: rgb(8 17 23 / 76%);
   border: 1px solid rgb(255 255 255 / 40%);
 }
-#bookmark-hint, #notice {
+#bookmark-hint, #notice, #preedit, #input-wait {
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
@@ -266,7 +279,19 @@ body:not([data-state="connected"]) #display-picker { display: none; }
   font-size: .85rem;
   pointer-events: none;
 }
-#bookmark-hint { bottom: .75rem; }
+#bookmark-hint, #input-wait { bottom: .75rem; }
+[data-typing] #bookmark-hint, #input-wait:not([hidden]) ~ #bookmark-hint,
+#preedit:not([hidden]) ~ #input-wait, [data-line-open] #input-wait { display: none; }
+#input-wait { font-variant-numeric: tabular-nums; color: var(--accent); }
+#preedit {
+  bottom: .4rem;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-color: var(--accent);
+  font-size: 1rem;
+}
+#preedit::before { content: "选词"; margin-right: .55rem; font-size: .8rem; color: var(--accent); }
 #notice { top: .75rem; max-width: calc(100% - 7rem); text-align: center; overflow-wrap: anywhere; }
 #stage { grid-row: 2; position: relative; background: #081117; overflow: hidden; }
 body:not([data-state="connected"]) #screen { visibility: hidden; }
@@ -283,7 +308,37 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
   -webkit-user-select: none;
   user-select: none;
 }
-#surface { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; }
+#picture {
+  position: absolute;
+  inset: 0 0 var(--pad-height, 0px);
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  overflow: hidden;
+}
+#gesture-hint, #pad-area {
+  position: absolute;
+  inset: auto 0 1.25rem;
+  text-align: center;
+  font-size: .8rem;
+  color: #acc1cc;
+  pointer-events: none;
+}
+[data-zoomed] #gesture-hint { display: none; }
+#pad-area {
+  bottom: 0;
+  height: var(--pad-height);
+  margin-inline: .5rem;
+  border-radius: 1.1rem;
+  border: 1px solid #2c444d;
+  background: radial-gradient(circle, #2c414b .8px, transparent 1px) center / 16px 16px, #10232e;
+  display: grid;
+  align-content: center;
+  gap: .5rem;
+}
+#pad-area strong { font-size: .95rem; color: #e2f4f4; }
+#surface:active #pad-area { border-color: #72dfcc; }
+
 #viewport { position: relative; width: 100%; height: 100%; overflow: hidden; }
 #viewport[data-crop] #screen { object-fit: fill; }
 #screen:not([src]) { visibility: hidden; }
@@ -396,7 +451,12 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
 #session-info label:not([hidden]) + label { margin-top: 0; padding-top: 0; border-top: 0; }
 #session-info small { display: block; font-weight: 400; margin-top: .2rem; }
 #session-info input { flex: none; width: 1.4rem; height: 1.4rem; accent-color: var(--accent); }
-#session-info h3 { margin: 0 0 .35rem; font-size: 1rem; }
+#browser-link { margin: .75rem 0; }
+#copy-link { width: 100%; background: var(--soft); color: var(--accent); }
+#link-message { margin-top: .375rem; }
+#session-info #link-address { width: 100%; height: auto; margin-top: .4rem; padding: .5rem; font-size: 1rem; }
+#session-info summary { cursor: pointer; min-height: 44px; line-height: 44px; font-weight: 600; }
+#session-info details p + p { margin-top: .5rem; }
 [data-mode="view"] #control-help, [data-mode="control"] #view-help { display: none; }
 @media (min-width: 34rem) and (max-height: 30rem) {
   #session-info[open] {
@@ -415,7 +475,6 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
   #session-info label { margin-block: .5rem; padding-block: .5rem; min-height: 44px; }
   #session-info p, #session-info small { line-height: 1.45; }
   #session-info small { margin-top: .1rem; }
-  #session-info h3 { margin-bottom: .125rem; }
 }
 @media (min-width: 34rem) and (max-height: 23rem) {
   #session-info label { margin-top: 0; padding-top: 0; }
@@ -443,17 +502,31 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
   padding: .65rem;
   font-size: .875rem;
 }
-.gestures { grid-column: 1 / -1; color: var(--dim); font-size: .8rem; text-align: center; margin-bottom: .65rem; }
-#pad-buttons { display: none; }
+#tool-row { display: contents; }
+#pad-buttons {
+  display: none;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: .25rem;
+  margin-inline: auto;
+  width: min(100%, 33rem);
+  padding: .3rem .5rem 0;
+  font-size: .875rem;
+}
+#pad-buttons button { padding-inline: 0; color: var(--accent); background: var(--soft); border-color: transparent; }
 @media (orientation: portrait) and (min-height: 34rem) {
-  #remote:not([data-typing]) #pad-buttons:not([hidden]) {
+  #remote:not([data-typing]) #pad-buttons:not([hidden]) { display: grid; }
+}
+@media (min-height: 300px) {
+  #remote[data-bank-open]:not([data-typing]) #pad-buttons:not([hidden]) { display: grid; }
+}
+@media (min-width: 35rem) and (min-height: 300px) {
+  #remote[data-pad][data-bank-open]:not([data-typing], [data-focus]) #tool-row {
     display: grid;
-    grid-column: 1 / -1;
-    grid-template-columns: 2fr 2fr 1fr 1fr;
-    gap: var(--key-gap);
-    margin-bottom: .65rem;
+    grid-template-columns: 5fr 6fr;
+    width: min(100%, 57rem);
+    margin-inline: auto;
   }
-  #pad-buttons button { color: var(--accent); background: var(--soft); border-color: transparent; }
+  [data-pad]:not([data-typing]) #tool-row > div { grid-column: auto; padding: .25rem .25rem 0; gap: .15rem; }
 }
 .keys {
   display: grid;
@@ -463,27 +536,64 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
 .keys button, #key-switches button { min-height: 2.9rem; padding: .15rem; border-radius: .65rem; }
 #key-switches { display: grid; gap: var(--key-gap); }
 #key-switches button { background: var(--soft); color: var(--accent); border-color: transparent; }
-#key-switches #jwm-toggle { background: var(--accent); color: var(--on-accent); font-size: .82rem; }
+/* Fold the keyboard down to the actions that start a task. */
+#remote:not([data-typing]) #controls {
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: var(--key-gap);
+  padding-block: .35rem;
+}
+#remote:not([data-typing]) #key-switches {
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+}
+#remote:not([data-typing]) #key-switches button {
+  flex-direction: column;
+  gap: .25rem;
+  min-height: 54px;
+  background: transparent;
+  color: var(--ink);
+  line-height: 1.2;
+  font-size: .78rem;
+}
+#remote:not([data-typing]) #key-switches :is([aria-pressed="true"], [aria-expanded="true"], [data-draft]) {
+  background: var(--soft);
+  color: var(--accent);
+  border-color: transparent;
+}
+#remote:not([data-typing]) #key-switches button:active { background: var(--soft); }
+[data-typing] #keyboard span, [data-typing] #edit-line svg, [data-typing] #more-keys svg,
+[data-typing] #pointer-mode { display: none; }
+
 #ime, #typing-tools { display: none; }
 [data-typing] #jwm-toggle { display: none; }
-[data-typing] #ime { display: inline-flex; padding-inline: 0; font-size: .8rem; }
+[data-typing] #ime { display: inline-flex; flex-direction: column; gap: .1rem; line-height: 1.2; padding-inline: 0; font-size: .8rem; }
+#ime small { font-size: .7rem; font-weight: 500; }
 #typing-tools, #typing-edit {
   grid-column: 1 / -1;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: var(--key-gap);
   margin-bottom: var(--key-gap);
 }
 #typing-edit {
   display: grid;
-  grid-row: 3;
   width: min(100%, 33rem);
   margin: 0 auto;
   padding: .2rem clamp(2px, 2vw, .65rem) 0;
   gap: clamp(2px, 1vw - 1px, .4rem);
   font-size: .85rem;
 }
-@media (max-width: 19.5rem) {
-  #typing-edit { padding-inline: 2px; gap: 2px; }
+#remote:not([data-typing]) #typing-edit { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+[data-typing] #typing-edit :is([data-bank="common"], [data-bank="basic"]),
+#remote:not([data-typing]) #typing-edit :is([data-bank="digits"], [data-bank="symbols"]) { display: none; }
+@media (max-width: 22rem) {
+  #typing-edit { padding-inline: 2px; gap: 1px; }
+  #typing-tools { gap: 1px; margin-inline: -.5rem; }
+}
+@media (max-width: 317px) {
+  #typing-edit { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; }
+  [data-typing] #typing-edit #edit-line { grid-column: span 2; }
+  #typing-tools { grid-template-columns: repeat(6, minmax(0, 1fr)); margin-inline: 0; gap: 2px; }
+  #typing-tools #shift-tap { display: none; }
 }
 #typing-tools button, #typing-edit button {
   padding: 0;
@@ -492,11 +602,19 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
   font-variant-numeric: tabular-nums;
 }
 #typing-edit button { background: transparent; color: var(--dim); }
-#typing-tools #symbols, #typing-edit [aria-pressed="true"] { background: var(--soft); color: var(--accent); }
+#typing-tools #symbols, #shift-tap, #typing-edit [aria-pressed="true"] { background: var(--soft); color: var(--accent); }
 #typing-edit [aria-pressed="true"] { border-color: currentColor; }
+#typing-tools #edit-line { display: none; }
 /* The visual viewport, not the full screen, determines room above the IME. */
 @container typing (min-height: 285px) {
   #typing-tools { display: grid; }
+}
+@container typing (min-width: 375px) {
+  #typing-tools { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+  #typing-tools #edit-line { display: inline-flex; }
+}
+@container typing (min-width: 375px) and (max-width: 424px) {
+  #typing-tools { gap: 2px; margin-inline: -.5rem; }
 }
 #key-switches [aria-expanded="true"] { border-color: currentColor; }
 #jwm-groups {
@@ -518,9 +636,8 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
 }
 #jwm-keys .icon { color: var(--accent); width: 1.2rem; height: 1.2rem; }
 #jwm-keys .tag-number { font-size: 1.1rem; font-variant-numeric: tabular-nums; }
-:is(#extra-keys, #bank-keys) button { flex-direction: column; gap: .15rem; line-height: 1.2; }
-:is(#extra-keys, #bank-keys) small { font-size: .68rem; color: var(--dim); font-weight: 500; }
-#bank-keys button { padding-inline: 0; font-size: .8rem; }
+#bank-keys button { flex-direction: column; gap: .15rem; line-height: 1.2; padding-inline: 0; font-size: .8rem; }
+#bank-keys small { font-size: .68rem; color: var(--dim); font-weight: 500; }
 #bank-keys[data-bank="terminal"] [data-key="Ctrl+C"] { color: var(--danger); }
 #bank-keys:is([data-bank="digits"], [data-bank="symbols"]) button {
   font: 600 1.1rem ui-monospace, monospace;
@@ -538,7 +655,7 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
   border: 0;
   clip-path: inset(50%);
 }
-#typing { font-size: 16px; }
+#typing { resize: none; font-size: 16px; line-height: 24px; }
 #cancel-line, #send-line { display: none; }
 #controls[data-line] > :not(#typing, #cancel-line, #send-line, #line-meta) { display: none; }
 #line-meta {
@@ -554,73 +671,93 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
 }
 #line-count { font-variant-numeric: tabular-nums; white-space: nowrap; }
 #line-meta[data-error] { color: var(--danger); }
-#controls[data-line] #typing { padding: .5rem; border-color: var(--accent); }
-#controls[data-line] :is(#cancel-line, #send-line) { display: inline-flex; min-width: 44px; }
-#send-line, #typing-edit #edit-line { color: var(--on-accent); background: var(--accent); }
+#controls[data-line] #typing {
+  padding: 9px .5rem;
+  min-height: 44px;
+  max-height: 116px;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  border-color: var(--accent);
+}
+/* Keep whole rows visible above a short landscape keyboard. */
+@container typing (max-height: 380px) {
+  #controls[data-line] #typing { max-height: 92px; }
+}
+@container typing (max-height: 300px) {
+  #controls[data-line] #typing { max-height: 68px; }
+}
+@container typing (max-height: 220px) {
+  #controls[data-line] #typing { max-height: 44px; white-space: pre; overflow-wrap: normal; }
+}
+#controls[data-line] :is(#cancel-line, #send-line) { display: inline-flex; align-self: end; min-width: 44px; }
+#send-line, #tool-row #edit-line, #typing-tools #edit-line { color: var(--on-accent); background: var(--accent); }
 
 @media (min-width: 35rem) {
   #typing-edit { width: min(100%, 57rem); }
   #controls { --key-gap: clamp(.25rem, 1vw - .1rem, .45rem); width: min(100%, 57rem); grid-template-columns: minmax(0, 1fr) 9%; }
   .keys { grid-template-columns: repeat(10, minmax(0, 1fr)); }
-  #controls[data-jwm], [data-typing] #controls { grid-template-columns: minmax(0, 1fr) max(92px, 16%); }
+  [data-typing] #controls { grid-template-columns: minmax(0, 1fr) max(92px, 16%); }
   #key-switches { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
 }
 @media (min-width: 35rem) and (max-width: 38rem) {
-  #controls[data-jwm], [data-typing] #controls { --key-gap: 2px; padding-inline: .2rem; }
+  [data-typing] #controls { --key-gap: 2px; padding-inline: .2rem; }
 }
 @media (max-height: 28rem) {
   .toolbar { padding-block: 0; }
-  .gestures { display: none; }
   #controls { padding-block: .3rem; }
   .keys button, #key-switches button { min-height: 44px; }
+  #remote:not([data-typing]) #key-switches button { min-height: 44px; gap: .125rem; }
 }
 @media (max-width: 28rem), (max-height: 28rem) {
   #controls { --key-gap: .25rem; }
-  .logo { display: none; }
-  .toolbar { gap: .25rem; padding-inline: .5rem; }
-}
-@media (max-width: 36rem) {
-  [data-layout] .logo { display: none; }
-  [data-state="connected"] [data-layout] #status { font-size: 0; }
-  [data-layout] .toolbar { gap: .25rem; padding-inline: .25rem; }
-}
-@media (max-width: 32rem) {
-  [data-pad] .logo { display: none; }
-  [data-pad] .toolbar { gap: .25rem; padding-inline: .25rem; }
-}
-@media (max-width: 28rem) {
-  [data-pad] #pointer-mode .icon, [data-pad] #disconnect .icon { display: none; }
-  [data-pad] .toolbar { gap: .125rem; padding-inline: .25rem; }
 }
 @media (max-width: 24rem) {
-  #disconnect .icon, #pointer-mode .icon { display: none; }
   .toolbar { gap: .125rem; padding-inline: .25rem; }
-  #pointer-mode, #view-mode { padding-inline: .25rem; min-width: 44px; }
-  [data-pad] #status { font-size: 0; }
-  [data-layout] #display-picker { padding-inline: 0; gap: 0; }
-  [data-layout] #disconnect { font-size: 0; width: 44px; gap: 0; }
-  [data-layout] #disconnect .icon { display: block; width: 1.15rem; }
-}
-@media (max-width: 21rem) {
-  #disconnect { font-size: 0; width: 44px; gap: 0; }
-  #disconnect .icon, [data-pad] #disconnect .icon { display: block; width: 1.15rem; }
-  .toolbar:not([hidden]) { padding-inline: .5rem; }
+  #display-picker { padding-inline: .125rem; gap: 0; }
 }
 @media (max-width: 22rem) {
-  :is([data-layout], [data-pad]) .toolbar { gap: 1px; padding-inline: 1px; }
-  :is([data-layout], [data-pad]) #pointer-mode { margin: 0; padding: 0; width: 44px; }
-  [data-layout] #display-picker .icon { display: none; }
-  [data-state="connected"] :is([data-layout], [data-pad]) #status { position: absolute; clip-path: inset(50%); }
-}
-@media (max-width: 319px) {
-  [data-layout][data-pad] .toolbar { flex-wrap: wrap; }
-  [data-layout][data-pad] #display-picker { order: 1; width: 100%; }
+  .toolbar { gap: 1px; padding-inline: 1px; }
+  #display-picker .icon { display: none; }
+  :is([data-layout], [data-pad]) #details :is(#status, .chevron) { display: none; }
+  :is([data-layout], [data-pad]) #details .icon:first-child { display: block; }
 }
 @media (max-width: 19.5rem) {
   #controls { padding-inline: .15rem; --key-gap: .125rem; grid-template-columns: minmax(0, 1fr) 44px; }
-  [data-state="connected"] #status { font-size: 0; }
 }
-#remote[data-typing] .gestures { display: none; }
+
+/* Keep both thumb rails in place while panels open below the picture.
+   The soft keyboard uses a separate layout based on visualViewport. */
+@media (min-width: 660px) and (min-height: 310px) and (min-aspect-ratio: 8/5) {
+  #remote:not([data-focus], [data-typing]) {
+    grid-template-columns: 52px minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) auto auto;
+  }
+  #remote:not([data-typing], [data-focus]) #stage { grid-area: 1 / 2; }
+  #remote:not([data-typing], [data-focus]) .toolbar {
+    grid-area: 1 / 1 / -1;
+    flex-direction: column;
+    padding: .25rem;
+    gap: .125rem;
+  }
+  #remote:not([data-typing], [data-focus]) #controls { display: contents; }
+  #remote:not([data-typing]) #key-switches {
+    grid-area: 1 / 3 / -1;
+    grid-auto-flow: row;
+    grid-auto-rows: minmax(44px, 1fr);
+    gap: .125rem;
+    width: 64px;
+    padding: .25rem;
+  }
+  #remote:not([data-typing]) :is(#tool-row, #jwm-groups),
+  #remote:not([data-typing], [data-pad]) #typing-edit { grid-area: 2 / 2; }
+  #remote:not([data-typing]) #jwm-groups { padding: .25rem .25rem 0; margin-bottom: 0; }
+  #remote:not([data-typing]) .keys { grid-area: 3 / 2; padding: .25rem; }
+  #remote:not([data-typing]) #details :is(#status, .chevron),
+  #remote:not([data-typing]) #display-picker .icon { display: none; }
+  #remote:not([data-typing]) #display-picker { padding-inline: 0; }
+  #remote:not([data-typing]) #details .icon:first-child { display: block; }
+  #remote:not([data-typing]) #disconnect { margin-top: auto; }
+}
 #remote[data-typing] .toolbar, #remote[data-typing] #controls { grid-column: 1 / -1; }
 #remote[data-typing] #controls { padding-block: .2rem; }
 #remote[data-typing] .toolbar { padding-block: 0; }
@@ -628,7 +765,7 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
 /* A landscape soft keyboard can leave less height than the toolbar and
    both key rows. Measure the visible region even if the page did not resize. */
 @container typing (min-width: 368px) and (max-height: 220px) {
-  #remote[data-typing] #controls, #remote[data-typing] #controls[data-jwm] {
+  #remote[data-typing] #controls {
     grid-column: 2;
     grid-row: 2;
     align-self: center;

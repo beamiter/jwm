@@ -139,6 +139,9 @@ pub(super) struct Proof {
     public_key: Vec<u8>,
     signature: Vec<u8>,
     invitation: Option<Zeroizing<String>>,
+    // Distinct from a temporary PIN. A browser code always requires proof
+    // of possession and cannot create an initial pairing.
+    pub browser_code: Option<Zeroizing<String>>,
 }
 
 impl Proof {
@@ -369,11 +372,42 @@ struct Challenge {
     retired: Vec<String>,
 }
 
+// Only valid while the local Add browser invitation is open. The retry
+// budget belongs to the invitation, across every client and challenge.
+struct BrowserCode {
+    digits: Zeroizing<String>,
+    attempts: u8,
+}
+
+impl BrowserCode {
+    fn new() -> Self {
+        Self {
+            digits: Zeroizing::new(format!("{:08}", rand::random_range(0..100_000_000u32))),
+            attempts: 5,
+        }
+    }
+
+    fn accepts(&mut self, supplied: &str) -> bool {
+        if self.attempts == 0
+            || supplied.len() != 8
+            || !supplied.bytes().all(|c| c.is_ascii_digit())
+        {
+            return false;
+        }
+        if bool::from(self.digits.as_bytes().ct_eq(supplied.as_bytes())) {
+            return true;
+        }
+        self.attempts -= 1;
+        false
+    }
+}
+
 pub(super) struct Device {
     pub name: String,
     path: PathBuf,
     scope: Pairing,
     ticket: Option<Zeroizing<String>>,
+    browser_code: Option<BrowserCode>,
     challenges: VecDeque<Challenge>,
     pub start_adding: bool,
     listener: Option<UnixListener>,
@@ -419,6 +453,7 @@ impl Device {
             path,
             scope,
             ticket,
+            browser_code: None,
             challenges: VecDeque::new(),
             start_adding: false,
             listener: None,
@@ -525,11 +560,21 @@ impl Device {
         let ticket = Zeroizing::new(generate_session_key().1);
         let url = Zeroizing::new(format!("{}#pair={}", self.bookmark, ticket.as_str()));
         self.ticket = Some(ticket);
+        self.browser_code = Some(BrowserCode::new());
         Some(url)
+    }
+
+    pub fn code(&self) -> Option<&str> {
+        self.browser_code.as_ref().map(|code| code.digits.as_str())
+    }
+
+    pub fn attempts(&self) -> u8 {
+        self.browser_code.as_ref().map_or(0, |code| code.attempts)
     }
 
     pub fn cancel_invite(&mut self) {
         self.ticket = None;
+        self.browser_code = None;
         self.requester = None;
     }
 
@@ -547,6 +592,7 @@ impl Device {
         serde_json::json!({
             "challenge":challenge, "machine":self.scope.machine,
             "enrolled":self.trusted(), "adding":self.trusted() && self.ticket.is_some(),
+            "browser_codes": self.trusted(),
         })
     }
 
@@ -564,12 +610,15 @@ impl Device {
             control: self.control,
         };
         let id = browser.id();
+        let enrolling = proof.invitation.is_some() || proof.browser_code.is_some();
         if now.duration_since(challenge.issued) >= PROOF_TTL
             || challenge.retired.contains(&id)
             || browser.public_key.len() != 65
             || proof.signature.len() != 64
-            || (proof.invitation.is_none() && (!self.trusted() || self.member(&id).is_none()))
-            || (proof.invitation.is_some() && self.ticket.is_none())
+            || (!enrolling && (!self.trusted() || self.member(&id).is_none()))
+            || (enrolling && self.ticket.is_none())
+            || (proof.browser_code.is_some()
+                && (proof.invitation.is_some() || self.browser_code.is_none()))
             || UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &browser.public_key)
                 .verify(proof.challenge.as_bytes(), &proof.signature)
                 .is_err()
@@ -584,19 +633,26 @@ impl Device {
             && self
                 .member(&id)
                 .is_some_and(|saved| saved.public_key == browser.public_key);
-        if known && proof.invitation.is_some() {
+        if known && enrolling {
             // A phone camera may have opened the default browser. Do not
             // spend the new browser's invitation on an already trusted key.
             return Ok(false);
         }
         if !known {
-            if !self
-                .ticket()
-                .zip(proof.invitation.as_ref())
-                .is_some_and(|(ticket, supplied)| {
-                    bool::from(ticket.as_bytes().ct_eq(supplied.as_bytes()))
-                })
-            {
+            let authorized = match (proof.invitation, proof.browser_code) {
+                (Some(supplied), None) => self
+                    .ticket()
+                    .is_some_and(|ticket| bool::from(ticket.as_bytes().ct_eq(supplied.as_bytes()))),
+                (None, Some(supplied)) => {
+                    self.trusted()
+                        && self
+                            .browser_code
+                            .as_mut()
+                            .is_some_and(|code| code.accepts(&supplied))
+                }
+                _ => false,
+            };
+            if !authorized {
                 return Ok(false);
             }
             if self.trusted() {
@@ -611,6 +667,7 @@ impl Device {
             }
             save(&self.path, &self.scope, true)?;
             self.ticket = None;
+            self.browser_code = None;
             self.save_route();
         }
         // An older simultaneous login by the same browser cannot replace
@@ -651,6 +708,7 @@ mod tests {
             public_key: key.public_key().as_ref().to_vec(),
             signature: signature.as_ref().to_vec(),
             invitation: device.ticket().map(|value| value.to_owned().into()),
+            browser_code: None,
         }
     }
 
@@ -754,6 +812,68 @@ mod tests {
         let pending = proof(&mut host, &key, now);
         fs::remove_file(&host.path).unwrap();
         assert!(!host.verify(pending, now).unwrap());
+    }
+
+    #[test]
+    fn browser_code_requires_a_local_invitation_and_a_fresh_signed_key() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = load(root.path());
+        let now = Instant::now();
+        let first = signer();
+        let second = signer();
+        let with_code = |host: &mut Device, key: &EcdsaKeyPair, digits: &str| {
+            let mut proof = proof(host, key, now);
+            proof.invitation = None;
+            proof.browser_code = Some(digits.to_owned().into());
+            proof
+        };
+        let uninvited = with_code(&mut host, &first, "01234567");
+        assert!(!host.verify(uninvited, now).unwrap());
+        let enrollment = proof(&mut host, &first, now);
+        assert!(host.verify(enrollment, now).unwrap());
+        let uninvited = with_code(&mut host, &second, "01234567");
+        assert!(!host.verify(uninvited, now).unwrap());
+        host.invite().unwrap();
+        let digits = host.code().unwrap().to_owned();
+        let canceled = with_code(&mut host, &second, &digits);
+        host.cancel_invite();
+        assert!(!host.verify(canceled, now).unwrap());
+
+        host.invite().unwrap();
+        host.browser_code.as_mut().unwrap().digits = "01234567".to_owned().into();
+        let mut mixed = proof(&mut host, &second, now);
+        mixed.browser_code = Some("01234567".to_owned().into());
+        assert!(!host.verify(mixed, now).unwrap());
+        let mut invalid = with_code(&mut host, &second, "01234567");
+        invalid.signature[0] ^= 1;
+        assert!(!host.verify(invalid, now).unwrap());
+        for remaining in (0..5).rev() {
+            let wrong = with_code(&mut host, &signer(), "11234567");
+            assert!(!host.verify(wrong, now).unwrap());
+            assert_eq!(host.attempts(), remaining);
+        }
+        let blocked = with_code(&mut host, &second, "01234567");
+        assert!(!host.verify(blocked, now).unwrap());
+        // Lockout is limited to the short code. QR and known keys still work.
+        let qr = proof(&mut host, &second, now);
+        assert!(host.verify(qr, now).unwrap());
+        let known = proof(&mut host, &first, now);
+        assert!(host.verify(known, now).unwrap());
+
+        host.invite().unwrap();
+        let third = signer();
+        let digits = host.code().unwrap().to_owned();
+        let old_qr = proof(&mut host, &signer(), now);
+        let valid = with_code(&mut host, &third, &digits);
+        assert!(host.verify(valid, now).unwrap());
+        assert!(host.ticket().is_none() && host.code().is_none());
+        assert!(!host.verify(old_qr, now).unwrap());
+        let replay = with_code(&mut host, &signer(), &digits);
+        assert!(!host.verify(replay, now).unwrap());
+        let mut restarted = load(root.path());
+        let returning = proof(&mut restarted, &third, now);
+        assert!(restarted.verify(returning, now).unwrap());
+        assert_eq!(restarted.scope.members().len(), 3);
     }
 
     #[test]

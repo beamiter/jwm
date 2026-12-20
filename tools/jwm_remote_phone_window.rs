@@ -19,6 +19,11 @@ pub struct PhoneWindow {
     last: Option<(u64, u8)>,
 }
 
+pub enum PhoneCode<'a> {
+    Temporary(&'a str),
+    Browser(&'a str),
+}
+
 struct Invitation {
     qr: Option<QrCode>,
     remember: bool,
@@ -90,8 +95,7 @@ impl Invitation {
         validate_line(url)?;
         if !url.is_ascii()
             || !url.starts_with("https://")
-            || (pin.is_empty() && !url.contains("#pair="))
-            || (!pin.is_empty() && pin.len() != 8)
+            || pin.len() != 8
             || !pin.bytes().all(|b| b.is_ascii_digit())
             || fingerprint.len() != 64
             || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
@@ -120,11 +124,7 @@ impl Invitation {
         Ok(Self {
             qr,
             remember,
-            pin: Zeroizing::new(if pin.is_empty() {
-                String::new()
-            } else {
-                format!("{} {}", &pin[..4], &pin[4..])
-            }),
+            pin: Zeroizing::new(format!("{} {}", &pin[..4], &pin[4..])),
             address: Lines::fit(url, &d.font, width, height, false)?,
             digest: Lines::fit(
                 fingerprint,
@@ -184,7 +184,7 @@ impl Invitation {
         }
     }
 
-    fn draw(&self, canvas: &mut Canvas<'_>, d: &Dialog<'_>) {
+    fn draw(&self, canvas: &mut Canvas<'_>, d: &Dialog<'_>, attempts: u8) {
         let (w, h) = (d.width, d.height);
         let p = d.palette;
         let (x, y, pad) = if self.compact {
@@ -196,13 +196,15 @@ impl Invitation {
         self.draw_tile(canvas, p, pad, y);
         let url = &self.address;
         let sha = &self.digest;
+        let adding = d.title == "Add browser";
+        let disabled = adding && attempts == 0;
         if self.compact {
             let offset = self.side.saturating_sub(128) / 2;
             canvas.text(
                 x,
                 41 + offset,
-                if self.pin.is_empty() {
-                    "One browser"
+                if adding {
+                    "Browser code"
                 } else if self.remember {
                     "One-time PIN"
                 } else {
@@ -212,8 +214,8 @@ impl Invitation {
                 p.muted_ink,
                 right,
             );
-            if self.pin.is_empty() {
-                canvas.text(x, 57 + offset, "Scan to add", 18., p.ink, right);
+            if disabled {
+                canvas.text(x, 57 + offset, "QR only", 18., p.ink, right);
             } else {
                 canvas.text(x, 57 + offset, &self.pin, 28., p.ink, right);
             }
@@ -229,7 +231,9 @@ impl Invitation {
             );
         } else {
             let address_y = if url.text.lines().count() <= 2 {
-                let instruction = if self.remember {
+                let instruction = if adding {
+                    "Scan or open this link"
+                } else if self.remember {
                     "Scan with your phone camera"
                 } else if self.qr.is_some() {
                     "Scan with your camera or visit"
@@ -254,8 +258,10 @@ impl Invitation {
             canvas.text(
                 x,
                 y + 164,
-                if self.pin.is_empty() {
-                    "Scan once in the new browser."
+                if disabled {
+                    "Code disabled"
+                } else if adding {
+                    "Browser code · Enter on first use"
                 } else if self.remember {
                     "Or use a one-time PIN"
                 } else {
@@ -265,8 +271,8 @@ impl Invitation {
                 p.muted_ink,
                 right,
             );
-            if self.pin.is_empty() {
-                canvas.text(x, y + 191, "Other browsers are paused.", 16., p.ink, right);
+            if disabled {
+                canvas.text(x, y + 191, "Scan the QR or start again.", 16., p.ink, right);
             } else {
                 canvas.text(x, y + 191, &self.pin, 46., p.ink, right);
             }
@@ -284,21 +290,18 @@ fn stop_at(w: usize, h: usize, x: i16, y: i16) -> bool {
 impl PhoneWindow {
     pub fn new(
         url: &str,
-        pin: &str,
+        code: PhoneCode<'_>,
         fingerprint: &str,
         allow_input: bool,
         relay_id: Option<&str>,
         loopback: bool,
     ) -> RemoteResult<Self> {
         let relayed = relay_id.is_some();
-        let dialog = Dialog::new(
-            if pin.is_empty() {
-                "Add browser"
-            } else {
-                "Share with phone"
-            },
-            Mode::Phone,
-        )?;
+        let (title, pin) = match code {
+            PhoneCode::Temporary(pin) => ("Share with phone", pin),
+            PhoneCode::Browser(pin) => ("Add browser", pin),
+        };
+        let dialog = Dialog::new(title, Mode::Phone)?;
         let invitation = Invitation::new(&dialog, url, pin, fingerprint, loopback && !relayed)?;
         let previous_focus = dialog.conn.get_input_focus()?.reply()?.focus;
         dialog
@@ -541,14 +544,14 @@ impl PhoneWindow {
                 left - pad * 2,
             );
             canvas.text(left, top + 2, &mode, detail, p.muted_ink, w - left - pad);
-            invitation.draw(&mut canvas, d);
+            invitation.draw(&mut canvas, d, attempts);
             let unit = if attempts == 1 { "attempt" } else { "attempts" };
-            let mut status = format!("{}:{:02} left", time / 60, time % 60);
-            if !invitation.pin.is_empty() {
-                status.push_str(&format!(" · {attempts} {unit}"));
-            }
+            let mut status = format!("{}:{:02} left · {attempts} {unit}", time / 60, time % 60);
             if !compact {
                 status.push_str(match (invitation.remember, w) {
+                    (true, 720..) if d.title == "Add browser" => {
+                        "   ·   Keep both private · Sharing paused"
+                    }
                     (true, 720..) => "   ·   Keep QR private · Bookmark after pairing",
                     (true, _) => "   ·   Keep QR private",
                     (false, _) => "   ·   Esc to stop",

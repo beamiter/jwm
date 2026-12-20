@@ -319,7 +319,7 @@ pub(crate) fn run(action: Action) -> RemoteResult<()> {
                 return Err("Reopen this phone share first, or enable automatic access.".into());
             }
             println!(
-                "Scan on the computer with the new browser within two minutes. This browser can return while sharing is enabled."
+                "Open the saved link and enter the browser code, or scan the QR on the computer within two minutes."
             );
             Ok(())
         }

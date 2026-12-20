@@ -1,4 +1,4 @@
-//! X11 capture and bounded touch input for one paired browser.
+//! X11 capture and bounded touch input for paired browsers.
 //!
 //! The host chooses the display and area. Phone coordinates are relative
 //! to the visible image, never root pixels or X11 keycodes.
@@ -19,11 +19,13 @@ use x11rb::protocol::xproto::{ConnectionExt as _, GetKeyboardMappingReply, KeyBu
 use x11rb::rust_connection::RustConnection;
 use xkbcommon::xkb::keysyms;
 
+mod unicode;
+
 const MAX_WIDTH: u16 = 1280;
 const MAX_HEIGHT: u16 = 960;
 const MAX_BASELINE_BYTES: usize = MAX_WIDTH as usize * MAX_HEIGHT as usize * 3;
-/// One printable ASCII run, validated in full before the first key is sent.
-pub const MAX_PHONE_TEXT_BYTES: usize = 128;
+/// Limit in Unicode scalar values. Even four-byte characters fit the HTTP body.
+pub const MAX_PHONE_TEXT_CHARS: usize = 128;
 
 /// Optional local crops of a whole-desktop JPEG. This is output only.
 /// The browser can never select an X11 source or replace the input area.
@@ -74,6 +76,7 @@ impl PhoneLayout {
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum PhoneInput {
     Tap { x: f64, y: f64 },
+    Double { x: f64, y: f64 },
     Right { x: f64, y: f64 },
     Move { x: f64, y: f64 },
     Down { x: f64, y: f64 },
@@ -189,7 +192,8 @@ impl PhoneDesktop {
         Ok(jpeg)
     }
 
-    pub fn input(&mut self, input: PhoneInput) -> RemoteResult<()> {
+    /// Recheck the session before continuing a multi-batch text operation.
+    pub fn input(&mut self, input: PhoneInput, recheck: impl FnMut() -> bool) -> RemoteResult<()> {
         let control = self.control.as_mut().ok_or("phone sharing is view-only")?;
         if matches!(input, PhoneInput::Release {}) {
             return self.release();
@@ -197,7 +201,7 @@ impl PhoneDesktop {
         let size = self
             .source
             .ok_or("wait for a desktop frame before sending input")?;
-        let result = control.send(input, size, self.capture.input_area());
+        let result = control.send(input, size, self.capture.input_area(), recheck);
         if result.is_err() {
             // A rejected motion or a failed XTEST flush must not leave the
             // previous drag active. InputInjector also unwinds on drop.
@@ -272,10 +276,19 @@ fn encode_changed_frame(
 }
 
 impl Control {
-    fn send(&mut self, input: PhoneInput, size: (u16, u16), area: InputArea) -> RemoteResult<()> {
+    fn send(
+        &mut self,
+        input: PhoneInput,
+        size: (u16, u16),
+        area: InputArea,
+        recheck: impl FnMut() -> bool,
+    ) -> RemoteResult<()> {
         self.injector.take_keymap_change()?;
         let events = match input {
             PhoneInput::Key { key } => self.keystroke(&key)?,
+            PhoneInput::Text { text } if !text.is_ascii() => {
+                return unicode::send(self, &text, size, area, recheck);
+            }
             PhoneInput::Text { text } => {
                 let (min, map) = self.keyboard_mapping()?;
                 let caps = self.check_modifiers()?;
@@ -340,20 +353,22 @@ impl Control {
     }
 
     fn keystroke(&self, key: &str) -> RemoteResult<Vec<InputEvent>> {
-        let shortcut = control_shortcut(key);
-        let sym = shortcut
-            .map(|(sym, _)| sym)
-            .or_else(|| keysym(key))
-            .ok_or("unsupported phone key")?;
+        let shortcut = shortcut(key);
         let (min, mapping) = self.keyboard_mapping()?;
         let width = mapping.keysyms_per_keycode;
         let symbols = &mapping.keysyms;
         let caps = self.check_modifiers()?;
         let events = if let Some(shortcut) = shortcut {
             let modifiers = self.metadata.get_modifier_mapping()?.reply()?;
-            control_events(shortcut, min, width, symbols, &modifiers.keycodes)
+            shortcut_events(shortcut, min, width, symbols, &modifiers.keycodes)
         } else {
-            key_events(sym, min, width, symbols, caps)
+            key_events(
+                keysym(key).ok_or("unsupported phone key")?,
+                min,
+                width,
+                symbols,
+                caps,
+            )
         };
         events.ok_or_else(|| "key unavailable in the host keyboard map".into())
     }
@@ -368,7 +383,7 @@ fn text_events(
     symbols: &[u32],
     caps: bool,
 ) -> Option<Vec<InputEvent>> {
-    if !(1..=MAX_PHONE_TEXT_BYTES).contains(&text.len())
+    if !(1..=MAX_PHONE_TEXT_CHARS).contains(&text.len())
         || !text.bytes().all(|c| matches!(c, b' '..=b'~'))
     {
         return None;
@@ -391,6 +406,7 @@ fn pointer_events(input: PhoneInput, (width, height): (u16, u16)) -> RemoteResul
     use PhoneInput::*;
     let (x, y) = match input {
         Tap { x, y }
+        | Double { x, y }
         | Right { x, y }
         | Down { x, y }
         | Up { x, y }
@@ -405,6 +421,11 @@ fn pointer_events(input: PhoneInput, (width, height): (u16, u16)) -> RemoteResul
     let click = |button| [true, false].map(|pressed| InputEvent::Button { button, pressed });
     match input {
         Tap { .. } => events.extend(click(1)),
+        // Keep both clicks in one input batch, independent of relay latency.
+        Double { .. } => {
+            events.extend(click(1));
+            events.extend(click(1));
+        }
         Right { .. } => events.extend(click(3)),
         Down { .. } => events.push(InputEvent::Button {
             button: 1,
@@ -452,8 +473,21 @@ fn keysym(key: &str) -> Option<u32> {
 
 // Only these complete shortcuts are accepted. Control is never exposed as
 // a separate key and the desktop keeps its own clipboard.
-fn control_shortcut(key: &str) -> Option<(u32, bool)> {
+#[derive(Clone, Copy)]
+enum Shortcut {
+    Control(u32),
+    ControlShift(u32),
+    Shift(u32),
+    ShiftTap,
+}
+
+fn shortcut(key: &str) -> Option<Shortcut> {
     let sym = match key {
+        "Shift" => return Some(Shortcut::ShiftTap),
+        "Shift+ArrowLeft" | "Shift+ArrowRight" | "Shift+ArrowUp" | "Shift+ArrowDown"
+        | "Shift+Home" | "Shift+End" | "Shift+Enter" | "Shift+Tab" | "Shift+Space" => {
+            return Some(Shortcut::Shift(keysym(&key[6..])?));
+        }
         "Ctrl+A" => keysyms::KEY_a,
         "Ctrl+C" => keysyms::KEY_c,
         "Ctrl+V" => keysyms::KEY_v,
@@ -468,11 +502,11 @@ fn control_shortcut(key: &str) -> Option<(u32, bool)> {
         "Ctrl+R" => keysyms::KEY_r,
         "Ctrl+E" => keysyms::KEY_e,
         "Ctrl+U" => keysyms::KEY_u,
-        "Ctrl+Shift+C" => return Some((keysyms::KEY_c, true)),
-        "Ctrl+Shift+V" => return Some((keysyms::KEY_v, true)),
+        "Ctrl+Shift+C" => return Some(Shortcut::ControlShift(keysyms::KEY_c)),
+        "Ctrl+Shift+V" => return Some(Shortcut::ControlShift(keysyms::KEY_v)),
         _ => return None,
     };
-    Some((sym, false))
+    Some(Shortcut::Control(sym))
 }
 
 fn chord(modifier: u8, code: u8) -> Vec<InputEvent> {
@@ -485,15 +519,15 @@ fn chord(modifier: u8, code: u8) -> Vec<InputEvent> {
     ]
 }
 
-fn control_events(
-    (sym, shifted): (u32, bool),
+fn shortcut_events(
+    shortcut: Shortcut,
     min: u8,
     width: u8,
     symbols: &[u32],
     modifiers: &[u8],
 ) -> Option<Vec<InputEvent>> {
     // Core modifier mapping has eight equal rows. Only accept a base-level
-    // Control key assigned to the Control row and a non-modifier target.
+    // key assigned to its own modifier row and a non-modifier target.
     let per = modifiers.len() / 8;
     if width == 0 || per == 0 || per * 8 != modifiers.len() {
         return None;
@@ -508,10 +542,21 @@ fn control_events(
     let mut target = None;
     for (index, row) in symbols.chunks_exact(usize::from(width)).enumerate() {
         let code = min.checked_add(u8::try_from(index).ok()?)?;
-        if row[0] == sym
-            && !modifiers.contains(&code)
-            && (!shifted || row.get(1) == Some(&(sym - keysyms::KEY_a + keysyms::KEY_A)))
-        {
+        let shifted = row.get(1).copied().unwrap_or_default();
+        let matches_key = match shortcut {
+            Shortcut::Control(sym) => row[0] == sym,
+            Shortcut::ControlShift(sym) => {
+                row[0] == sym && shifted == sym - keysyms::KEY_a + keysyms::KEY_A
+            }
+            Shortcut::Shift(sym) => {
+                row[0] == sym
+                    && (shifted == 0
+                        || shifted == sym
+                        || (sym == keysyms::KEY_Tab && shifted == keysyms::KEY_ISO_Left_Tab))
+            }
+            Shortcut::ShiftTap => false,
+        };
+        if matches_key && !modifiers.contains(&code) {
             target.get_or_insert(code);
         } else if matches!(row[0], keysyms::KEY_Control_L | keysyms::KEY_Control_R)
             && assigned_only(code, 2)
@@ -523,11 +568,28 @@ fn control_events(
             shift.get_or_insert(code);
         }
     }
-    let (control, target) = (control?, target?);
-    if !shifted {
-        return Some(chord(control, target));
+    // Even a standalone Shift is a complete press and release in the
+    // same input batch. Never leave a modifier held for another client.
+    match shortcut {
+        Shortcut::ShiftTap => {
+            let keycode = shift?;
+            return Some(vec![
+                InputEvent::Key {
+                    keycode,
+                    pressed: true,
+                },
+                InputEvent::Key {
+                    keycode,
+                    pressed: false,
+                },
+            ]);
+        }
+        Shortcut::Shift(_) => return Some(chord(shift?, target?)),
+        Shortcut::Control(_) => return Some(chord(control?, target?)),
+        Shortcut::ControlShift(_) => {}
     }
-    let mut events = chord(shift?, target);
+    let control = control?;
+    let mut events = chord(shift?, target?);
     events.insert(
         0,
         InputEvent::Key {
@@ -752,6 +814,12 @@ mod tests {
         for (kind, edges) in [
             ("move", vec![]),
             (
+                "double",
+                [true, false, true, false]
+                    .map(|pressed| Button { button: 1, pressed })
+                    .to_vec(),
+            ),
+            (
                 "down",
                 vec![Button {
                     button: 1,
@@ -845,9 +913,9 @@ mod tests {
             ("Ctrl+ArrowRight", 33),
             ("Ctrl+Backspace", 34),
         ] {
-            let sym = control_shortcut(name).unwrap();
+            let sym = shortcut(name).unwrap();
             assert_eq!(
-                control_events(sym, 24, 2, &map, &mods).unwrap(),
+                shortcut_events(sym, 24, 2, &map, &mods).unwrap(),
                 [
                     key(25, true),
                     key(code, true),
@@ -865,17 +933,56 @@ mod tests {
             "Ctrl+C ",
             "Ctrl+V\n",
         ] {
-            assert!(control_shortcut(invalid).is_none() && keysym(invalid).is_none());
+            assert!(shortcut(invalid).is_none() && keysym(invalid).is_none());
         }
         for unavailable in [
             [0; 8],
             [0, 0, 25, 24, 0, 0, 0, 0],
             [0, 0, 25, 25, 0, 0, 0, 0],
         ] {
-            assert!(control_events((KEY_a, false), 24, 2, &map, &unavailable).is_none());
+            assert!(shortcut_events(Shortcut::Control(KEY_a), 24, 2, &map, &unavailable).is_none());
         }
-        assert!(control_events((KEY_A, false), 24, 2, &map, &mods).is_none());
-        assert!(control_events((KEY_a, false), 24, 0, &map, &mods).is_none());
+        assert!(shortcut_events(Shortcut::Control(KEY_A), 24, 2, &map, &mods).is_none());
+        assert!(shortcut_events(Shortcut::Control(KEY_a), 24, 0, &map, &mods).is_none());
+    }
+
+    #[test]
+    fn shift_and_navigation_require_an_unambiguous_modifier_and_release_it() {
+        use keysyms::*;
+        let map = [
+            KEY_Shift_R,
+            0,
+            KEY_Left,
+            0,
+            KEY_Tab,
+            KEY_ISO_Left_Tab,
+            KEY_End,
+            KEY_Delete,
+        ];
+        let mods = [24, 0, 0, 0, 0, 0, 0, 0];
+        let events =
+            |name, modifiers: &[u8]| shortcut_events(shortcut(name)?, 24, 2, &map, modifiers);
+        assert_eq!(
+            events("Shift", &mods).unwrap(),
+            [
+                Key {
+                    keycode: 24,
+                    pressed: true
+                },
+                Key {
+                    keycode: 24,
+                    pressed: false
+                },
+            ]
+        );
+        assert_eq!(events("Shift+ArrowLeft", &mods).unwrap(), chord(24, 25));
+        assert_eq!(events("Shift+Tab", &mods).unwrap(), chord(24, 26));
+        assert!(events("Shift+End", &mods).is_none());
+        assert!(events("Shift+Tab", &[24, 0, 24, 0, 0, 0, 0, 0]).is_none());
+        assert!(events("Shift", &[0; 8]).is_none());
+        for invalid in ["Shift_L", "Shift+Delete", "Shift+Shift", "Shift+Ctrl+C"] {
+            assert!(events(invalid, &mods).is_none());
+        }
     }
 
     #[test]
@@ -885,8 +992,8 @@ mod tests {
         let key = |keycode, pressed| Key { keycode, pressed };
         let mods = [24, 0, 25, 0, 0, 0, 0, 0];
         for (name, code) in [("Ctrl+Shift+C", 26), ("Ctrl+Shift+V", 27)] {
-            let shortcut = control_shortcut(name).unwrap();
-            let events = |modifiers: &[u8]| control_events(shortcut, 24, 2, &map, modifiers);
+            let shortcut = shortcut(name).unwrap();
+            let events = |modifiers: &[u8]| shortcut_events(shortcut, 24, 2, &map, modifiers);
             assert_eq!(
                 events(&mods).unwrap(),
                 [
@@ -902,7 +1009,7 @@ mod tests {
             assert!(events(&[24, 0, 25, 24, 0, 0, 0, 0]).is_none());
             let mut custom = map;
             custom[usize::from(code - 24) * 2 + 1] = KEY_X;
-            assert!(control_events(shortcut, 24, 2, &custom, &mods).is_none());
+            assert!(shortcut_events(shortcut, 24, 2, &custom, &mods).is_none());
         }
     }
 

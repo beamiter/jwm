@@ -21,7 +21,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[path = "jwm_remote_phone_window.rs"]
 mod phone_window;
-pub use phone_window::PhoneWindow;
+pub use phone_window::{PhoneCode, PhoneWindow};
 
 #[path = "jwm_remote_hub.rs"]
 mod hub;

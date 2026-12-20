@@ -257,8 +257,8 @@ removing or changing its route. Other shares can stay connected. Keep
    zoom from 1× to 5× around the midpoint of your fingers, or tap the
    magnifier for 2.5×. Pan with two fingers in control mode or one in
    view-only mode. Tap the percentage to restore the original view. The keyboard
-   supports printable ASCII available in the host's first keyboard group
-   and navigation keys. Keyboard events reach the focused X11 window even
+   supports native phone Chinese input, printable ASCII available in the
+   host's first keyboard group and navigation keys. Keyboard events reach the focused X11 window even
    on another monitor. The monitor bounds apply to the image and pointer.
 5. Tap **断开** to disconnect. When the last remembered browser
    disconnects, the desktop returns to standby. Click **Stop sharing**
@@ -275,12 +275,16 @@ monitor, or upgrading a view-only phone to control, requires a new scan.
 
 ### Add or remove a browser
 
-A saved route supports up to 12 paired browsers. In **Remote Control**,
-press **Ctrl+P**, choose **Add browser** for that ID and confirm **Show QR**.
-Open the QR in the new browser within two minutes. Verify the certificate
-and bookmark the resulting page. An existing pairing keeps its bookmark.
-If the camera opens an already paired browser, the QR remains valid.
-Use the intended browser's scanner or temporarily change the default browser.
+A saved route supports up to 12 paired browsers using the same `/connect`
+bookmark. In the phone's session details, **复制远控链接** copies only that
+address. Open it in the target browser. A paired browser reconnects directly.
+
+For a new browser, open **Remote Control** on the desktop, press **Ctrl+P**,
+choose **Add browser** for that ID and confirm **Show code**. Verify the
+certificate and enter the eight-digit **Browser code** on the page, or scan
+the QR in that browser. Both expire in two minutes. Using either option
+revokes the other. Five wrong guesses disable the code while the QR stays
+valid. The regular one-session PIN still grants temporary access only.
 
 The desktop pauses remote frames and input until the QR closes. Press
 **Esc** to cancel. Browsers can then connect concurrently, with independent
@@ -291,7 +295,7 @@ A browser added while viewing only cannot gain control on a later share.
 Match the browser ID in the phone's session details with **Ctrl+P →
 Manage browsers** to revoke one browser. The terminal equivalents for a
 saved route are below. The first command requires an active share and
-displays the QR on the desktop. Replace the example ID with the one listed.
+displays both codes on the desktop. Replace the example ID with the one listed.
 
 ```bash
 jwm-remote phone-access add-browser home
@@ -305,45 +309,81 @@ This stops the share and revokes automatic access for this route.
 
 ### Phone controls
 
+Tap the desktop directly. The bottom row opens the phone keyboard, line
+editor, trackpad, shortcut keys and, on supported desktops, JWM actions.
+On wide phones in landscape, the controls stay on the sides as you open
+and close shortcut panels. Tap the device name or the info icon for
+session details and gesture help.
+
 Tap the four corners icon to hide the toolbars. Tap the floating button
 in the upper right or press Escape on a physical keyboard to restore them.
-For small targets, tap **直触** to switch to **触控板** or turn on
+For small targets, tap **触控板** or turn on
 **精细触控板** in session details. Slide one finger to move the crosshair.
-Tap or hold to left- or right-click there. On taller portrait screens,
-the mouse buttons click or scroll at the crosshair even when zoomed.
+In portrait, a dotted pad appears when there is room below the desktop.
+Slide on the pad to keep your finger clear of the picture. Pinch there
+to zoom around the crosshair, or pinch the picture to zoom around the
+midpoint of your fingers. Tap or hold to left- or right-click at the
+crosshair. Use **双击** to send both
+clicks in one request. The mouse buttons also scroll at the crosshair
+even when zoomed. In landscape, tap **快捷键** to show these buttons.
+The magnifier zooms to 250% around the crosshair or a direct tap within
+the last eight seconds.
 To drag, place the crosshair, tap **拖动**, then slide one finger.
+When zoomed in, continue sliding near the edge to pan the view with
+the crosshair. The view stops as soon as your finger stops moving.
 Lifting the finger releases the button. When the host has shared the
 whole desktop, choose a monitor to focus its part of the image. A single
 monitor grant keeps the other displays private.
 
-The browser sends up to 128 printable ASCII characters per request and
-keeps shortcuts in order. The host checks the entire run against the
-current layout before sending any of it to the focused window.
+Focus a desktop text field, open the phone keyboard and use the phone's
+Chinese input method. Pick a candidate on the phone. Only the confirmed
+text is sent. The desktop needs no Chinese input method. Leave the desktop
+in English mode for mixed input. **整行** also supports Chinese.
 
-Open the phone keyboard and tap **中/英** to send Ctrl+Space to the
-desktop. With desktop Pinyin enabled, use the phone's English keyboard
-to type a spelling, then choose a candidate with a number or Space.
-The host input method and application must support this. The browser
-cannot send Chinese characters composed on the phone directly.
+The browser sends up to 128 Unicode code points per request in input order.
+The host checks the whole run before injecting the first key. ASCII uses
+the current keyboard layout. For Chinese and other non-ASCII text, the
+host temporarily assigns Unicode keysyms to unused X11 keycodes and
+restores them after delivery. This does not use either clipboard. If focus
+changes during a long run, input stops. Check the target before retrying.
+Some applications ignore Unicode keysyms. For those applications,
+**电脑中/英** sends Ctrl+Space to switch desktop input methods. With
+desktop Pinyin enabled, type the spelling on the phone's English keyboard
+and choose a desktop candidate with a number or Space.
+
 Hold an arrow key, Backspace or Delete to repeat while the host responds.
-Under **更多 → 终端**, copy and paste send Ctrl+Shift+C and Ctrl+Shift+V.
-The separate interrupt key sends Ctrl+C. **更多 → 整行** lets you review
-or paste one line on the phone. The field displays plain text. Avoid
-secrets. **发送** sends the text without pressing Enter. Acknowledgment
-clears the matching draft. A rejected line stays editable. Closing the
-keyboard discards the draft.
+Use **快捷键 → 基础 → Shift** for a single press, or tap **Shift** above
+the phone keyboard when it is open. The editing, navigation, Shift and
+terminal panels also work with the keyboard closed.
+**快捷键 → Shift** (**更多 → Shift** while typing) sends complete combinations for arrows,
+Home, End, Tab, Enter and Space. Hold an arrow to extend a selection.
+Under **快捷键 → 终端**, copy and paste send Ctrl+Shift+C and Ctrl+Shift+V.
+The separate interrupt key sends Ctrl+C. **整行** lets you review
+or paste one line on the phone. On larger screens, **整行** also appears
+above the keyboard. Long lines wrap for review. The field displays plain
+text, so avoid secrets. **发送** sends the text without pressing Enter.
+Acknowledgment clears the matching draft. A rejected line stays editable.
+
+After dismissing the keyboard or a brief interruption, tap **草稿** in
+place of **整行** to resume editing. The keyboard button still opens live
+input without changing your draft. The page keeps the last
+confirmed text within the length limit and its selection in memory only.
+Canceling, refreshing the page or ending the session discards the draft.
+On slow connections, **输入发送中** shows how many actions are queued.
+Check unconfirmed input on the desktop before sending again. Reconnecting
+never resends a line.
 
 On a verified JWM X11 desktop with control enabled, tap **JWM** for
 50 native actions grouped by common tasks, windows, workspaces, layouts
 and monitors. **常用 → 启动器** opens the launcher and brings back the
 keyboard, arrow keys, Enter and Esc. **工作区** lets you jump between
 workspaces 1–9. **分屏** can change focus or move a window to another
-monitor. Use **切屏** at the top to change only the phone's view.
+monitor. Use **切屏** to change only the phone's view.
 The host maps each action ID to a fixed JWM command and arguments.
 Custom desktop key bindings do not affect these buttons.
 
-Tap **更多** to reach Home, End, Page Up, Page Down, Delete and five
-shortcuts on the desktop. **返回** restores the usual keys. The focused
+Tap **快捷键 → 常用** to reach Home, End, Page Up, Page Down, Delete and five
+shortcuts on the desktop. **收起** closes the panel. The focused
 application interprets Ctrl+A, Ctrl+C, Ctrl+V, Ctrl+Z and Ctrl+F. In a
 terminal Ctrl+C can interrupt a command. Copy and paste use the desktop
 clipboard only.

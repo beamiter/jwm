@@ -361,7 +361,7 @@ def run(binary, work, relay_binary, jwm):
             another = phone('second')
             peer = another.pages[0]
             peer.goto(canceled)
-            peer.wait_for_selector('#pair-error:text("Add browser")')
+            peer.wait_for_selector('#enroll-steps:text("Add browser")')
             assert peer.is_hidden('#remote')
             picker = spawn('add-picker', ['pick'], session)
             dialog('Remote Control')
@@ -399,7 +399,7 @@ def run(binary, work, relay_binary, jwm):
             stranger_profile = phone('untrusted')
             stranger = stranger_profile.pages[0]
             stranger.goto(code)
-            stranger.wait_for_selector('#pair-error:text("其他浏览器")')
+            stranger.wait_for_selector('#pair-form[data-enroll] #pin:enabled')
             assert stranger.is_hidden('#remote')
             stranger_profile.close()
             another.close()
@@ -482,6 +482,20 @@ def run(binary, work, relay_binary, jwm):
         assert page.evaluate('localStorage.length + sessionStorage.length') == 0
         page.tap('#connect')
         connected(page, 'office', 'control')
+        # Send a real IME commit through the remembered relay. Exercise
+        # the full character limit across multiple X11 mapping batches.
+        page.tap('#keyboard')
+        ime = first.new_cdp_session(page)
+        ime.send('Input.imeSetComposition', dict(text='nihao', selectionStart=5, selectionEnd=5))
+        assert page.inner_text('#preedit') == 'nihao'
+        line = '你好！' + ''.join(chr(0x4e00 + i) for i in range(125))
+        with page.expect_response('**/input') as reply:
+            ime.send('Input.insertText', dict(text=line))
+        assert reply.value.status == 204
+        assert reply.value.request.post_data_json == dict(type='text', text=line)
+        assert page.is_hidden('#preedit')
+        ime.detach()
+        page.tap('#keyboard')
         for index, expected in [('0', 320), ('1', 960)]:
             x, y = display(page, index)
             with page.expect_response('**/input') as reply:
@@ -499,7 +513,7 @@ def run(binary, work, relay_binary, jwm):
         guest = phone('guest')
         stranger = guest.pages[0]
         stranger.goto(url)
-        stranger.wait_for_selector('#pair-error:text("其他浏览器")')
+        stranger.wait_for_selector('#pair-form[data-enroll] #pin:enabled')
         assert stranger.is_hidden('#remote')
         guest.close()
         assert home.poll() is None, (work / 'home').read_text()

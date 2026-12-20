@@ -50,7 +50,7 @@ pub(crate) fn share_dialog() -> RemoteResult<()> {
     let first_add = choices.len();
     choices.extend(saved.iter().map(|p| {
         format!(
-            "Add browser {}  |  Show a new QR · {}",
+            "Add browser {}  |  Show code and QR · {}",
             p.target.id(),
             p.target.address()
         )
@@ -134,7 +134,7 @@ pub(super) fn manage(grant: &access::Access) -> RemoteResult<()> {
             access::state(),
             grant.permission()
         ),
-        "Add browser  |  Show a new QR · Keep existing browsers".to_owned(),
+        "Add browser  |  Show code and QR · Keep existing browsers".to_owned(),
         "Manage browsers  |  List or revoke a browser".to_owned(),
         "Turn off phone access…  |  Disconnect and keep pairing".to_owned(),
     ];
@@ -171,10 +171,10 @@ fn add_browser(phone: &SavedPhone) -> RemoteResult<()> {
     if !picker_ui::confirm_action(
         "Add a trusted browser?",
         &format!(
-            "{} · {scope} · {mode}\nScan within 2 minutes. This browser can return whenever sharing is on, including automatic access. Other browsers pause during pairing.",
+            "{} · {scope} · {mode}\nOpen the link and enter the code or scan within 2 minutes. This browser can return whenever sharing is on, including automatic access. Other browsers pause during pairing.",
             phone.target.id()
         ),
-        "Show QR",
+        "Show code",
     )? {
         return Ok(());
     }

@@ -361,7 +361,7 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
         // No PIN, QR or certificate material in the Hub's inherited logs.
         Some(PhoneWindow::new(
             &qr,
-            &pin,
+            crate::picker_ui::PhoneCode::Temporary(&pin),
             &fingerprint,
             args.allow_input,
             args.relay.relay.as_ref().map(|route| route.id()),
