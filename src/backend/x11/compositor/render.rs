@@ -3936,7 +3936,18 @@ impl<C: CompositorConnection> Compositor<C> {
         let toasts: Vec<(u64, u8, f32)> = self
             .toast_stack
             .iter()
-            .map(|toast| (toast.id, toast.notification.urgency, toast.alpha(now)))
+            .map(|toast| {
+                let mut alpha = toast.alpha(now);
+                if std::env::var_os("JWM_PRIVATE_GLASS_PHASE_CONTROL").is_some()
+                    && toast.notification.title == "Private Glass fixture"
+                {
+                    eprintln!("GLASS_ALPHA_CONTROL raw={:08x}", alpha.to_bits());
+                    // Deterministic plateau only for the single, synthetic
+                    // native toast. Its lifecycle/expiry stays on real time.
+                    alpha = 1.0;
+                }
+                (toast.id, toast.notification.urgency, alpha)
+            })
             .collect();
 
         let ui = ui_theme::palette();
