@@ -749,7 +749,7 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
         find(window.upcast_ref(), &|widget: &T| {
             widget.widget_name() == name
         })
-        .unwrap()
+        .unwrap_or_else(|| panic!("missing {name} in anchor window"))
     }
 
     fn text(reader: &gtk::TextView) -> String {
@@ -898,7 +898,12 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
     assert_eq!(excerpts.selected_row().unwrap().index(), 1);
     assert_eq!(text(&reader), body);
     highlighted(&reader, body, text_offset, quote);
-    assert!(!named::<gtk::Box>(&files, "jwm-files-knowledge").is_mapped());
+    assert!(
+        find(files.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == "jwm-files-knowledge"
+        }).is_none(),
+        "opening an anchor must not construct the unrelated Files window's Knowledge panel"
+    );
     linked.destroy();
 
     let (_, source_key) = store
@@ -1948,12 +1953,6 @@ fn native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt() {
         .unwrap()
     };
     let named = |name| find(root, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
-    let panel = named("jwm-files-knowledge");
-    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
-    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
-    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
-    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
-    let collections: gtk::ComboBoxText = named("jwm-knowledge-collections").downcast().unwrap();
     let file_list = find(root, &|list: &gtk::ListView| {
         list.model()
             .and_downcast::<gtk::MultiSelection>()
@@ -1975,7 +1974,14 @@ fn native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt() {
     );
     assert!(file_selection.select_item(0, true));
 
+    assert!(find(root, &|widget: &gtk::Widget| widget.widget_name() == "jwm-files-knowledge").is_none());
     action("win.knowledge-add-root");
+    let panel = named("jwm-files-knowledge");
+    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    let collections: gtk::ComboBoxText = named("jwm-knowledge-collections").downcast().unwrap();
     until(
         || panel.is_mapped(),
         "the source intake switches to Knowledge",
