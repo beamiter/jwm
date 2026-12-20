@@ -64,6 +64,7 @@ def main():
     reuse_marker = private/"runtime"/"private-optics-reuse"
     scope_marker = private/"runtime"/"local-panel-glass"
     env["JWM_PRIVATE_GLASS_ROI_SCOPED"] = str(scope_marker)
+    env["JWM_PRIVATE_GLASS_ROI_LENS_SHADOW"] = "1"
     backlight = private/"backlight-percent"
     backlight.write_text("43")
     fakebin=private/"fakebin"
@@ -122,7 +123,7 @@ else:
     # equal native text and geometry epochs, not a crop excluding resource rows.
     text=fixture.edit_setting(text,"behavior","resource_rows","true")
     text=fixture.edit_setting(text,"appearance","ui_theme",json.dumps(args.optics_theme))
-    text=fixture.edit_setting(text,"animation","enabled","false")
+    text=fixture.edit_setting(text,"animation","enabled","true")
     config.write_text("# retained personal configuration note\n"+text)
     config.chmod(0o600)
     path=private/"runtime/jwm-ipc.sock"
@@ -254,7 +255,7 @@ else:
         wait(lambda:query("get_system_ui").get("kind")=="control_center","private Control Center")
         time.sleep(.5)
         expected_env=tomllib.loads(config.read_text())
-        assert expected_env["animation"]["enabled"] is False
+        assert expected_env["animation"]["enabled"] is True
         assert expected_env["behavior"]["resource_rows"] is True
         for cycle in range(2):
             if cycle:
@@ -328,43 +329,36 @@ else:
                     raise AssertionError("real stock screenshot did not settle; cannot compare A/B")
             for _ in range(4):
                 mode_frame("stock")
-            # Interleave identical final backdrop and actual visible rendered
-            # card. No stale full cache sampled by the private local path.
-            epochs=[]
-            for attempt_index in range(7):
-                if cycle:
-                    rapid_frame("stock")
-                    previous=last("stock")[1][4]
-                    wait(lambda: last("stock") and last("stock")[1][4]!=previous,
-                         "new native telemetry epoch",timeout=7)
-                captured=[]
-                for arm in ("stock","local","stock"):
-                    state=rapid_frame(arm)
-                    image=snap(f"epoch-{cycle}-{attempt_index}-{arm}-{len(captured)}")
-                    next_state=last(arm)[1]
-                    captured.append((image,state,next_state))
-                keys=[tuple(value[1:]) for image,state,next_state in captured
-                      for value in (state,next_state)]
-                epochs.append(keys)
-                if len(set(keys))==1:
-                    (stock,state,_),(local,state_local,_),(recovered,state_stock,_)=captured
-                    break
-            else:
-                print("GLASS_SCOPED_MOVING_EPOCHS",json.dumps(epochs),flush=True)
-                raise AssertionError("no matched unchanged text epochs for a whole-screen comparison")
-            print("GLASS_SCOPED_MATCHED_EPOCH",cycle,len(epochs),json.dumps(keys[0]),flush=True)
-            bounds=ImageChops.difference(stock,local).getbbox()
-            same_as_first=ImageChops.difference(stock,recovered).getbbox()
-            pairs.append(dict(cycle=cycle,delta=bounds,stock_repeat_delta=same_as_first,shape=state[1:]))
-            print("GLASS_SCOPED_SCREEN_PAIR",json.dumps(pairs[-1]),flush=True)
-            assert same_as_first is None, pairs[-1]
-            assert bounds is None, pairs[-1]
+            if not cycle:
+                mode_frame("local")
+                # Keep the marker active during a complete close and reopen,
+                # so the real spring changes positions and lens sizes.
+                key("Escape")
+                wait(lambda:not query("get_system_ui").get("active"),"normal-motion Escape")
+                key("alt+F10")
+                wait(lambda:query("get_system_ui").get("kind")=="control_center","normal-motion reopen")
+                for _ in range(4):
+                    mode_frame("local")
+            pairs.append(dict(cycle=cycle,observed_mode=last("local")))
         key("Escape")
         wait(lambda:not query("get_system_ui").get("active"),"regular Escape closes Control Center")
         lenses=lens_re.findall(textlog())
         counts={name:sum(1 for row in lenses if row[0]==name) for name in ("card","switch","slider")}
         assert counts["card"]>=4 and counts["switch"] and counts["slider"], counts
         assert inactive.read_bytes()==inactive_baseline
+        verified=re.findall(r"^SCOPED_MOTION_LENS (card|switch|slider) dimension=(\[[^\]]+\]) samples=(\d+) mismatch=(\d+) error=(\d+)$",
+                            textlog(),re.M)
+        good={kind:sum(v[0]==kind for v in verified) for kind in ("card","switch","slider")}
+        print("SCOPED_MOTION_RESULT",json.dumps(dict(samples=sum(int(v[2]) for v in verified),
+                                                    by_kind=good,
+                                                    first_mismatch=next((v for v in verified
+                                                                         if v[3]!="0" or v[4]!="0"),None))),
+              flush=True)
+        assert all(v[3]=="0" and v[4]=="0" for v in verified)
+        assert good["card"]>=12 and good["switch"]>=12 and good["slider"]>=4, good
+        assert len(set(v[1] for v in verified if v[0]=="card"))>=4
+        assert any(json.loads(rect)[2:] == [12.0, 12.0] for mode,kind,track,rect,value,pressed,row in rail_re.findall(textlog())
+                   if mode=="local" and kind=="brightness" and pressed=="true"),textlog()[-4000:]
         all_frame_keys=frame_re.findall(textlog())
         actual_epochs=len(set(row[-1] for row in all_frame_keys))
         assert actual_epochs>=2, actual_epochs

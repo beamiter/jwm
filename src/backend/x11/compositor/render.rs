@@ -1653,8 +1653,15 @@ impl<C: CompositorConnection> Compositor<C> {
             eprintln!("SCOPED_GLASS_CONSUMER {target} {rect:?}");
             unsafe {
                 let surface = palette.readable_surface_fill(tint, false, true);
-                self.glass_fill_rounded(proj, x, y, w, h, radius, radius_top, surface, alpha,
-                    &material, false, Some(owned.texture));
+                if std::env::var_os("JWM_PRIVATE_GLASS_ROI_LENS_SHADOW").is_some() {
+                    self.diag_lens_draw_pair(proj, rect, radii, surface, alpha, &material, owned.texture, target);
+                    // Only stock is presented in this comparison harness.
+                    self.glass_fill_rounded(proj, x, y, w, h, radius, radius_top, surface, alpha,
+                        &material, false, None);
+                } else {
+                    self.glass_fill_rounded(proj, x, y, w, h, radius, radius_top, surface, alpha,
+                        &material, false, Some(owned.texture));
+                }
                 self.gl.use_program(Some(self.border_program));
                 self.gl.uniform_matrix_4_f32_slice(
                     self.border_uniforms.projection.as_ref(), false, proj,
@@ -1662,6 +1669,59 @@ impl<C: CompositorConnection> Compositor<C> {
             }
         } else {
             unsafe { self.ui_fill_island(proj, palette, x, y, w, h, radius, radius_top, tint, alpha); }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn diag_lens_draw_pair(
+        &self, proj: &[f32; 16], rect: [f32; 4], radii: [f32; 2],
+        tint: [f32; 4], alpha: f32, material: &ui_theme::GlassParams,
+        local: glow::Texture, target: &str,
+    ) {
+        let Some((_, full_tex)) = self.glass_backdrop_cache else {return};
+        assert_eq!(self.glass_backdrop, Some(full_tex));
+        let [x, y, w, h] = rect;
+        let [r, r_top] = radii;
+        let width = self.screen_w as i32;
+        let height = self.screen_h as i32;
+        let x0 = (x.floor() as i32 - 1).clamp(0, width);
+        let y0 = (height - (y+h).ceil() as i32 - 1).clamp(0,height);
+        let x1 = ((x+w).ceil() as i32 + 1).clamp(0,width);
+        let y1 = (height-y.floor() as i32 + 1).clamp(0,height);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let mut full = vec![0; (x1-x0) as usize*(y1-y0) as usize*4];
+        let mut cropped = vec![0; full.len()];
+        unsafe {
+            let (saved, saved_tex) = super::pipeline::create_presented_scene_target(&self.gl, self.screen_w, self.screen_h)
+                .expect("isolated diagnostic backdrop");
+            super::pipeline::copy_presented_scene(&self.gl, saved, (x0,y0,x1-x0,y1-y0));
+            let scissor = self.gl.is_enabled(glow::SCISSOR_TEST);
+            let restore = || {
+                if scissor { self.gl.disable(glow::SCISSOR_TEST); }
+                self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(saved));
+                self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                self.gl.blit_framebuffer(x0,y0,x1,y1,x0,y0,x1,y1,glow::COLOR_BUFFER_BIT,glow::NEAREST);
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER,None);
+                if scissor { self.gl.enable(glow::SCISSOR_TEST); }
+            };
+            let draw_read = |tex, px: &mut [u8]| {
+                self.gl.bind_vertex_array(Some(self.quad_vao));
+                self.glass_fill_rounded(proj,x,y,w,h,r,r_top,tint,alpha,material,false,tex);
+                self.gl.read_pixels(x0,y0,x1-x0,y1-y0,glow::RGBA,glow::UNSIGNED_INT_2_10_10_10_REV,
+                    glow::PixelPackData::Slice(Some(px)));
+            };
+            draw_read(None, &mut full);
+            restore();
+            draw_read(Some(local), &mut cropped);
+            restore();
+            self.gl.delete_framebuffer(saved);
+            self.gl.delete_texture(saved_tex);
+            let mismatch = full.chunks_exact(4).zip(cropped.chunks_exact(4)).filter(|(a,b)|a!=b).count();
+            let error=self.gl.get_error();
+            eprintln!("SCOPED_MOTION_LENS {} dimension={:?} samples={} mismatch={} error={}",
+                target, rect, full.len()/4, mismatch, error);
         }
     }
 
@@ -3184,6 +3244,10 @@ impl<C: CompositorConnection> Compositor<C> {
         let private_marker = std::env::var_os("JWM_PRIVATE_GLASS_ROI_SCOPED");
         let private_scope = !overlay.locked && !solid && overlay.control_center
             && overlay.side_preview.is_none() && overlay.window_preview.is_none();
+        let shadow_lenses = std::env::var_os("JWM_PRIVATE_GLASS_ROI_LENS_SHADOW").is_some();
+        if shadow_lenses && !overlay.locked && !solid {
+            self.capture_glass_backdrop(ui);
+        }
         let scoped_glass = if private_scope
             && private_marker.as_ref().is_some_and(|path| std::path::Path::new(path).is_file())
         {
@@ -3191,7 +3255,7 @@ impl<C: CompositorConnection> Compositor<C> {
         } else {
             None
         };
-        if !overlay.locked && !solid && scoped_glass.is_none() {
+        if !overlay.locked && !solid && scoped_glass.is_none() && !shadow_lenses {
             self.capture_glass_backdrop(ui);
         }
         if private_marker.is_some() && overlay.control_center {
