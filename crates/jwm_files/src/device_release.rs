@@ -57,7 +57,7 @@ pub(super) struct View<'a> {
     pub(super) selection: &'a gtk::MultiSelection,
     pub(super) comparison: comparison::Controller,
     pub(super) copy_buffer: &'a copy_ui::CopyBuffer,
-    pub(super) knowledge: &'a Rc<knowledge_ui::View>,
+    pub(super) knowledge: &'a Rc<knowledge_ui::DeferredView>,
 }
 
 struct Registered {
@@ -70,7 +70,7 @@ struct Registered {
     selection: glib::WeakRef<gtk::MultiSelection>,
     comparison: comparison::Controller,
     copy_buffer: Weak<copy_ui::ClipboardState>,
-    knowledge: Weak<knowledge_ui::View>,
+    knowledge: Weak<knowledge_ui::DeferredView>,
     closed: Cell<bool>,
 }
 

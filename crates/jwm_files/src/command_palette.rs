@@ -626,7 +626,7 @@ fn subsequence_penalty(needle: &str, haystack: &str) -> Option<u32> {
 fn build_catalog(
     state: &Shared,
     places: &[(&'static str, PathBuf)],
-    knowledge: &Rc<crate::knowledge_ui::View>,
+    knowledge: &Rc<crate::knowledge_ui::DeferredView>,
 ) -> Vec<CommandEntry> {
     let mut entries = Vec::with_capacity(STATIC_COMMANDS.len() + places.len() + 32);
     if state.borrow().in_knowledge() {
@@ -885,7 +885,7 @@ fn show(
     parent: &gtk::ApplicationWindow,
     state: &Shared,
     places: &Rc<Vec<(&'static str, PathBuf)>>,
-    knowledge: &Rc<crate::knowledge_ui::View>,
+    knowledge: &Rc<crate::knowledge_ui::DeferredView>,
     navigate: &Rc<dyn Fn(PathBuf)>,
 ) -> gtk::Window {
     let dialog = gtk::Window::builder()
@@ -956,7 +956,7 @@ pub(super) fn install(
     window: &gtk::ApplicationWindow,
     state: &Shared,
     places: Rc<Vec<(&'static str, PathBuf)>>,
-    knowledge: Rc<crate::knowledge_ui::View>,
+    knowledge: Rc<crate::knowledge_ui::DeferredView>,
     navigate: impl Fn(PathBuf) + 'static,
 ) {
     let action = gio::SimpleAction::new("command-palette", None);
