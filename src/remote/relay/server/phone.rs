@@ -24,6 +24,22 @@ struct Session {
     listener: TcpListener,
 }
 
+// Diagnostic only: static labels, no hashes, credentials or route values.
+fn trace_slot(stage: &'static str, lease_count: usize) {
+    if std::env::var_os("JWM_DIAG_PHONE_SLOT").is_some() {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |stamp| stamp.as_micros());
+        eprintln!("PHONE_SLOT_TRACE at={at} stage={stage} leases={lease_count}");
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        trace_slot("listener_drop", 0);
+    }
+}
+
 impl Port {
     fn new(address: SocketAddr, id: &str) -> RemoteResult<Self> {
         if !valid_id(id) {
@@ -47,6 +63,7 @@ impl Port {
             if Arc::strong_count(&active) > MAX_SLOTS {
                 return Err(FULL);
             }
+            trace_slot("slot_claim", Arc::strong_count(&active));
             return Ok(active);
         }
 
@@ -58,6 +75,7 @@ impl Port {
         self.address = listener.local_addr().map_err(|_| BUSY)?;
         let session = Arc::new(Session { tag, listener });
         self.active = Arc::downgrade(&session);
+        trace_slot("listener_open", 1);
         Ok(session)
     }
 }
@@ -138,7 +156,19 @@ pub(super) fn register(
         };
         browser.set_nodelay(true)?;
         host.send(MessageKind::HelloAck, PAIRED)?;
-        forward(host.into_stream()?, browser, shutdown)?;
+        trace_slot("forward_begin", Arc::strong_count(&session));
+        let result = forward(host.into_stream()?, browser, shutdown);
+        trace_slot("forward_end", Arc::strong_count(&session));
+        // Diagnostic only. Keep the already authorized listener briefly
+        // while the desktop opens a replacement transport. Never forward
+        // another browser on this completed slot or change session identity.
+        if std::env::var_os("JWM_DIAG_PHONE_LINGER").is_some() {
+            let until = Instant::now() + Duration::from_millis(125);
+            while !shutdown.load(Ordering::Acquire) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        result?;
         break;
     }
     Ok(())
