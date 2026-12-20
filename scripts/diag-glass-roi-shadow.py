@@ -174,14 +174,17 @@ def main():
             capture(f"stock-card-{cycle}")
             key("Escape")
             wait(lambda:not query("get_system_ui").get("active"),"Escape closed Control Center")
-        rows=evidence()
+        all_logs=(out/"jwm.log").read_text()
+        rows=regex.findall(all_logs)
         assert len(rows)>=16, rows
         assert all(size==args.size and int(level)>0 and int(texels)>0 and delta=="0" and error=="0" and 0<int(copied)<=int(total)
                    for size, bounds, level, texels, delta, error, copied, total, unique in rows), rows
         assert sum(v[-1]=="true" for v in rows)>=8, rows
         assert len(set(v[1] for v in rows))>=2, rows
         surfaces=re.findall(r"^GLASS_ROI_SURFACE frame=(\d+x\d+) mismatch=(\d+) negative=(\d+) error=(\d+)$",
-                            (out/"jwm.log").read_text(),re.M)
+                            all_logs,re.M)
+        print("GLASS_ROI_SURFACE_COUNTS", len(rows), len(surfaces),
+              "first_bad", next((v for v in surfaces if v[1]!="0" or v[3]!="0"),None), flush=True)
         assert len(surfaces)==len(rows), (len(surfaces),len(rows))
         assert all(size==args.size and mismatch=="0" and error=="0"
                    for size,mismatch,negative,error in surfaces), surfaces

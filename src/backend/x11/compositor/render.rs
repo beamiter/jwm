@@ -1598,14 +1598,14 @@ impl<C: CompositorConnection> Compositor<C> {
 
     // Private diagnostic only. The actual card still uses the full owned cache.
     // Both executions read the same default back buffer after this frame's scrim.
-    fn diag_witness_glass_roi(&self, palette: &UiPalette, bounds: [f32; 4]) {
+    fn diag_witness_glass_roi(&self, palette: &UiPalette, bounds: [f32; 4]) -> bool {
         use super::diag_frame_glass_roi as roi;
         let [x, y, w, h] = bounds;
-        let Some(glass) = palette.glass else { return };
-        let Some((cache_fbo, cache_texture)) = self.glass_backdrop_cache else { return };
-        let Some((scene_fbo, _)) = self.scene_fbo else { return };
+        let Some(glass) = palette.glass else { return false };
+        let Some((cache_fbo, cache_texture)) = self.glass_backdrop_cache else { return false };
+        let Some((scene_fbo, _)) = self.scene_fbo else { return false };
         if self.glass_backdrop != Some(cache_texture) || self.blur_fbos.is_empty() {
-            return;
+            return false;
         }
         let screen = [self.screen_w, self.screen_h];
         let levels = (glass.blur_levels as usize).clamp(1, self.blur_fbos.len());
@@ -1616,7 +1616,7 @@ impl<C: CompositorConnection> Compositor<C> {
             (x + w).ceil().min(screen[0] as f32) as u32,
             (y + h).ceil().min(screen[1] as f32) as u32,
         ]);
-        let Some(plan) = roi::plan(bounds, screen, &sizes, glass.refraction) else { return };
+        let Some(plan) = roi::plan(bounds, screen, &sizes, glass.refraction) else { return false };
         let [x, y, right, top] = plan.copy.0.map(|n| n as i32);
         let bytes = ((right - x) as usize) * ((top - y) as usize) * 4;
         let mut full = vec![0; bytes];
@@ -1654,7 +1654,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 sum_area(plan.down[0]), u64::from(screen[0]) * u64::from(screen[1]),
                 full.chunks_exact(4).any(|v| v != &full[..4]),
             );
-            assert_eq!(blurred, Some(self.blur_fbos[0].texture));
+            blurred == Some(self.blur_fbos[0].texture)
         }
     }
 
@@ -3254,12 +3254,13 @@ impl<C: CompositorConnection> Compositor<C> {
         // The scrim is part of what the panel covers, so the backdrop is taken
         // after it — otherwise the glass would show an undimmed desktop inside
         // a dimmed one. Forced rather than lazy for the same reason.
-        if !overlay.locked && !solid {
+        let diag_roi_ready = if !overlay.locked && !solid {
             self.capture_glass_backdrop(ui);
-            if std::env::var_os("JWM_PRIVATE_GLASS_ROI_SHADOW").is_some() {
-                self.diag_witness_glass_roi(ui, [x, y, panel_w, panel_h]);
-            }
-        }
+            std::env::var_os("JWM_PRIVATE_GLASS_ROI_SHADOW").is_some()
+                && self.diag_witness_glass_roi(ui, [x, y, panel_w, panel_h])
+        } else {
+            false
+        };
 
         unsafe {
             self.gl.bind_vertex_array(Some(self.quad_vao));
@@ -3309,7 +3310,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 );
                 self.sysui_fill_island(x, y, panel_w, panel_h, radius, radius_top, panel_fill);
             } else {
-                if std::env::var_os("JWM_PRIVATE_GLASS_ROI_SHADOW").is_some() {
+                if diag_roi_ready {
                     self.diag_witness_glass_surface(
                         proj, ui, [x, y, panel_w, panel_h], [radius, radius_top], panel_fill,
                     );
