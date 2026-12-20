@@ -1563,6 +1563,34 @@ impl<C: CompositorConnection> Compositor<C> {
         self.sysui_text_dirty = false;
     }
 
+    fn diag_glass_stage(&self, label: &str, cache: bool) {
+        use std::hash::Hasher;
+        let fbo = if cache {
+            match (self.glass_backdrop, self.glass_backdrop_cache) {
+                (Some(_), Some((fbo, _))) => Some(fbo),
+                _ => { eprintln!("GLASS_STAGE {label} absent"); return; }
+            }
+        } else {
+            None
+        };
+        let (w,h) = if cache {(self.screen_w/2,self.screen_h/2)}
+                    else {(self.screen_w,self.screen_h)};
+        let margin = w / 4;
+        let height = (h / 5).max(1);
+        let width = w - 2*margin;
+        let mut pixels = vec![0_u8; width as usize * height as usize * 4];
+        unsafe {
+            self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, fbo);
+            let y = if cache { 0 } else { (h-height) as i32 };
+            self.gl.read_pixels(margin as i32,y,width as i32,height as i32,
+                glow::RGBA, glow::UNSIGNED_INT_2_10_10_10_REV,glow::PixelPackData::Slice(Some(&mut pixels)));
+            self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER,None);
+        }
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        digest.write(&pixels);
+        eprintln!("GLASS_STAGE {label} {:016x} shared={}",digest.finish(),self.glass_backdrop.is_some());
+    }
+
     /// Capture a blurred copy of the frame for the frosted-glass panels to
     /// sample.
     ///
@@ -9246,7 +9274,18 @@ impl<C: CompositorConnection> Compositor<C> {
 
         // Toast cards sit above clients but under the modal system UI (its
         // scrim dims them; the lock screen hides them).
+        let audit_toast = std::env::var_os("JWM_PRIVATE_GLASS_STAGE_AUDIT").is_some()
+            && !self.toast_stack.is_empty()
+            && self.system_ui.as_ref().is_some_and(|m| m.control_center && !m.locked);
+        if audit_toast {
+            self.diag_glass_stage("before_toast", false);
+            self.diag_glass_stage("prior_cache", true);
+        }
         self.render_toasts(&proj);
+        if audit_toast {
+            self.diag_glass_stage("after_toast", false);
+            self.diag_glass_stage("used_cache", true);
+        }
         self.render_osd(&proj);
         self.render_companion_node(&proj);
         self.render_eva_overlay(&proj);
@@ -9269,6 +9308,9 @@ impl<C: CompositorConnection> Compositor<C> {
             self.render_system_ui(&proj);
         }
 
+        if audit_toast {
+            self.diag_glass_stage("after_panel", false);
+        }
         // Keep the repair scissor active through post-processing and overlays,
         // then reset it before the final brightness multiply / capture / swap.
         if use_scissor {
