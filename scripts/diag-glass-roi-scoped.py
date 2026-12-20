@@ -194,6 +194,7 @@ else:
         from PIL import Image, ImageChops
         frame_re = re.compile(r"^SCOPED_GLASS_FRAME (stock|local) (\[[^\]]+\]) layout focused=(.+)$",re.M)
         lens_re = re.compile(r"^SCOPED_GLASS_CONSUMER (card|switch|slider) (\[[^\]]+\])$",re.M)
+        rail_re = re.compile(r"^SCOPED_GLASS_RAIL (stock|local) (brightness|volume) (\[[^\]]+\]) (\[[^\]]+\]) (\d+) (true|false)$",re.M)
         def textlog():
             return (out/"jwm.log").read_text()
         def last(mode):
@@ -231,32 +232,44 @@ else:
                 mode_frame("local")
                 queries=out/"backlight-queries.log"
                 wait(lambda:queries.exists() and "-m" in queries.read_text(),"real backlight read")
+                def brightness():
+                    return next((row for row in reversed(rail_re.findall(textlog()))
+                                 if row[0] == "local" and row[1]=="brightness"),None)
                 slider=None
                 for offset in range(25):
-                    previous=len(lens_re.findall(textlog()))
+                    previous=len(rail_re.findall(textlog()))
                     mode_frame("local")
-                    slider=next((value for kind,value in reversed(lens_re.findall(textlog())[previous:])
-                                 if kind=="slider"),None)
+                    slider=next((row for row in reversed(rail_re.findall(textlog())[previous:])
+                                 if row[0]=="local" and row[1]=="brightness"),None)
                     if slider:
                         break
                     key("Down")
                 if not slider:
                     print("GLASS_SCOPED_MISSING_SLIDER",query("get_system_ui"),queries.read_text(),
                           lens_re.findall(textlog())[-16:],flush=True)
-                assert slider, "no real slider lens in visible control rows"
-                x,y,w,h = json.loads(slider)
-                a,b=round(x+w*.5),round(y+h*.5)
+                assert slider, "no actual brightness slider in the visible control rows"
+                x,y,w,h = json.loads(slider[2])
+                a,b,c=round(x+w*.61),round(y+h*.5),round(x+w*.81)
                 canvas=screen.root.get_geometry()
-                assert 0<a<a+34<canvas.width and 0<b<canvas.height, slider
+                assert 0<a<c<canvas.width and 0<b<canvas.height, slider
+                print("GLASS_SCOPED_DRAG_TARGET",slider,[a,b,c],flush=True)
                 def xd(*args):
                     subprocess.run(["xdotool",*args],env=env,check=True,timeout=5)
                 xd("mousemove","--sync",str(a),str(b),"mousedown","1")
                 try:
-                    xd("mousemove","--sync",str(a+34),str(b))
+                    wait(lambda: int(backlight.read_text())>=50,"initial real click wrote fake brightness",timeout=4)
+                    after_press=int(backlight.read_text())
+                    xd("mousemove","--sync",str(c),str(b))
+                    wait(lambda: int(backlight.read_text())>after_press,"native drag continued",timeout=4)
+                except RuntimeError:
+                    print("GLASS_SCOPED_DRAG_DETAILS",query("get_system_ui"),backlight.read_text(),
+                          queries.read_text()[-1600:],rail_re.findall(textlog())[-12:],flush=True)
+                    raise
                 finally:
                     xd("mouseup","1")
-                wait(lambda:int(backlight.read_text())>43, "drag changed private simulated backlight")
-                assert int(backlight.read_text()) in [int(v) for v in (out/"backlight-writes.log").read_text().split()]
+                writes=[int(v) for v in (out/"backlight-writes.log").read_text().split()]
+                assert len(writes)>=2 and writes[-1]>after_press, writes
+                print("GLASS_SCOPED_BACKLIGHT",writes,brightness(),flush=True)
                 xd("mousemove","--sync","1000","770")
                 time.sleep(.6)
             for _ in range(4):
