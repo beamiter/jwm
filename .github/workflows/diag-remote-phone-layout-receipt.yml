@@ -1,0 +1,24 @@
+name: Read exact Chromium geometry for mobile remote controls
+on:
+  push:
+    branches: [diag/remote-phone-narrow-receipt-dec20]
+permissions:
+  contents: read
+jobs:
+  layout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the stock CSS and original test predicates
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1)" = 'be86631afe58d949084133f2b1576f72b6f3cabe'
+          test "$(git diff --name-only HEAD^1 HEAD)" = "$(printf '%s\n' '.github/workflows/diag-remote-phone-layout-receipt.yml' 'scripts/test-remote-phone-browser.cjs')"
+          npm install --prefix "$RUNNER_TEMP/phone-browser" --ignore-scripts --no-package-lock playwright@1.62.1
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/phone-browser/node_modules/playwright"
+          export CHROMIUM_PATH="$(command -v google-chrome)"
+          node scripts/test-remote-phone-browser.cjs
