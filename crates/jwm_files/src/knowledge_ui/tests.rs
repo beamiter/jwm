@@ -4457,7 +4457,14 @@ fn diagnostic_native_knowledge_pdf_cold_page() {
         action("win.knowledge-add-file");
         until(|| add.is_mapped() && add.is_sensitive(),"can add the single selected PDF");
         add.emit_clicked();
-        until(|| page.text()=="1 / 3" && picture.paintable().is_some() && next.is_sensitive(), "first PDF page appears");
+        until(|| page.text()=="1 / 3" && picture.paintable().is_some() && next.is_sensitive(), "first PDF page appears after intake");
+        mode.set_active(true);
+        assert!(mode.is_active());
+        let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+        until(|| documents.row_at_index(0).is_some() && documents.is_sensitive(), "PDF is available in collected mode");
+        documents.select_row(None::<&gtk::ListBoxRow>);
+        documents.select_row(documents.row_at_index(0).as_ref());
+        until(|| page.text()=="1 / 3" && picture.paintable().is_some() && next.is_sensitive(), "the collected PDF's first page appears");
         next.emit_clicked();
     } else {
         action("win.knowledge");
