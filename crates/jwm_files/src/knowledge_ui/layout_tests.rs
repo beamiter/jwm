@@ -88,6 +88,9 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
             if last.replace(Some(state)) != Some(state) {
                 let (min, natural, _, _) = window.measure(gtk::Orientation::Horizontal, -1);
                 println!("COMPACT_ALLOCATION state={state:?} min={min} natural={natural}");
+                if state.0 < 1000 {
+                    dump_width(window.upcast_ref(), 0, false);
+                }
             }
             state.0 < 800 && state.1 && state.2 && !state.3 && !state.4
         },
@@ -228,4 +231,29 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
     let (start, end) = buffer.selection_bounds().unwrap();
     assert_eq!((start.offset(), end.offset()), (1400, 1420));
     window.destroy();
+}
+
+fn dump_width(widget: &gtk::Widget, depth: usize, toolbar: bool) {
+    if depth > 12 || !widget.is_mapped() {
+        return;
+    }
+    let toolbar = toolbar
+        || widget.has_css_class("jwm-knowledge-toolbar")
+        || widget.has_css_class("jwm-knowledge-toolbar-group");
+    let (min, natural, _, _) = widget.measure(gtk::Orientation::Horizontal, -1);
+    if depth <= 3 || min >= 160 || toolbar {
+        println!(
+            "WIDTH_TREE level={depth} type={} name={} width={} min={min} nat={natural} request={} classes={:?}",
+            widget.type_(),
+            widget.widget_name(),
+            widget.width(),
+            widget.width_request(),
+            widget.css_classes()
+        );
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        dump_width(&widget, depth + 1, toolbar);
+    }
 }
