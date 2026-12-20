@@ -9476,7 +9476,7 @@ impl<C: CompositorConnection> Compositor<C> {
             return false;
         }
         if std::env::var_os("JWM_PRIVATE_GLASS_ROI_SCOPED").is_some() {
-            self.gl.finish();
+            unsafe { self.gl.finish(); }
             eprintln!("SCOPED_GLASS_SWAP");
         }
         // Reuse the exact swap boundary. Zone bookkeeping must not inflate
