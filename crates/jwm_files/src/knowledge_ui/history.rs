@@ -13,11 +13,12 @@ use std::{
 };
 
 pub(super) fn button() -> gtk::Button {
-    let button = gtk::Button::with_label("全库历史…");
+    let button = gtk::Button::from_icon_name("document-open-recent-symbolic");
     button.set_widget_name("jwm-knowledge-history");
     button.set_tooltip_text(Some(
-        "在已保存位置中按文件名或路径查询，可从最早的资料开始翻页",
+        "全库历史：按文件名或路径查询已保存位置，可从最早的资料开始翻页",
     ));
+    crate::browser_chrome::accessible_text(&button, "全库历史", None);
     button.set_sensitive(false);
     button
 }
