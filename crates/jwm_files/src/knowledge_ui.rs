@@ -2156,7 +2156,16 @@ impl View {
                 match open {
                     Ok(open) => {
                         let pending = view.pending_jump_range.take();
+                        let opened_id = open.document_id().to_owned();
                         view.display_document(open);
+                        // Opening from the catalog does not redraw it. Save
+                        // only the successfully resolved current document.
+                        if let Some(state) = view
+                            .current()
+                            .filter(|state| state.document.as_deref() == Some(opened_id.as_str()))
+                        {
+                            view.persist_knowledge_session(&state);
+                        }
                         if let Some(range) = pending
                             && let Some(source) = view.open.borrow().clone()
                         {
