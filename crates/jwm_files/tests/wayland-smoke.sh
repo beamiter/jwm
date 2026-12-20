@@ -40,6 +40,7 @@ cleanup() {
     wait "$weston_pid" 2>/dev/null || true
   fi
   if [[ "$result" != 0 ]]; then
+    if [[ -f "$fixture/weston-first-phase.log" ]]; then tail -n 30 "$fixture/weston-first-phase.log" >&2; fi
     if [[ -f "$weston_log" ]]; then tail -n 80 "$weston_log" >&2; fi
     if [[ -f "$client_log" ]]; then tail -n 120 "$client_log" >&2; fi
   fi
@@ -78,19 +79,22 @@ if [[ "$benchmark" == false && "$atspi" == false ]]; then
   printf '[shell]\nclose-animation=none\n' >"$fixture/weston.ini"
   weston_config=(--config="$fixture/weston.ini")
 fi
-"${weston_command[@]}" --renderer=pixman "${weston_config[@]}" \
-  --socket="$WAYLAND_DISPLAY" --width=1280 --height=800 --idle-time=0 \
-  --log="$weston_log" &
-weston_pid=$!
-for _ in {1..80}; do
-  [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] || break
-  if ! kill -0 "$weston_pid" 2>/dev/null; then
-    echo 'Weston exited before its private socket became available' >&2
-    exit 1
-  fi
-  sleep 0.1
-done
-[[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
+start_weston() {
+  "${weston_command[@]}" --renderer=pixman "${weston_config[@]}" \
+    --socket="$WAYLAND_DISPLAY" --width=1280 --height=800 --idle-time=0 \
+    --log="$weston_log" &
+  weston_pid=$!
+  for _ in {1..80}; do
+    [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] || break
+    if ! kill -0 "$weston_pid" 2>/dev/null; then
+      echo 'Weston exited before its private socket became available' >&2
+      exit 1
+    fi
+    sleep 0.1
+  done
+  [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
+}
+start_weston
 if [[ "$benchmark" == true ]]; then
   # Isolate the timed clients from the smoke compositor and its prior sessions.
   GTK_A11Y=none JWM_FILE_FRESH_WINDOW_SAMPLES="${JWM_FILE_FRESH_WINDOW_SAMPLES:-5}" \
@@ -260,6 +264,47 @@ for test_name in \
   tab_transfer_acceptance::native_moves_exact_tab_to_ready_window_without_losing_source \
   tab_transfer_acceptance::native_moves_never_displayed_guarded_tabs_and_refuses_replacements \
   tabs::tests::native_reorders_tabs_and_closes_inactive_without_reloading_view; do
+  # Retire the healthy compositor before the independent multi-window
+  # phase. Keep all earlier receipts and fail if either instance exits early.
+  if [[ "$test_name" == tab_context_acceptance::native_pinned_tabs_preserve_view_group_close_and_saved_session ]]; then
+    kill -0 "$weston_pid"
+    kill -TERM "$weston_pid"
+    status=0
+    wait "$weston_pid" || status=$?
+    weston_pid=
+    if [[ "$status" != 0 && "$status" != 143 ]]; then
+      printf 'Weston did not shut down cleanly before tab tests (%s)\n' "$status" >&2
+      exit 1
+    fi
+    [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
+    mv -- "$weston_log" "$fixture/weston-first-phase.log"
+    start_weston
+    weston_window=$(DISPLAY="$parent_display" timeout 8s xdotool search --sync --onlyvisible \
+      --class '^Weston Compositor
+  test_timeout=30s
+  if [[ "$test_name" == operation_history::folder_move_acceptance::native_history_resumes_directory_move_after_process_exit ]]; then
+    # Three sequential durable-recovery scenarios exceed 30s on CI; their
+    # internal 20s waits and all native assertions remain independently bounded.
+    test_timeout=60s
+  fi
+  test_env=()
+  if [[ "$test_name" == knowledge_ui::* ]]; then
+    # Each Knowledge acceptance seeds its own DB and opens its initial space.
+    knowledge_root=$(mktemp -d "$fixture/knowledge.XXXXXX")
+    test_env=(env "XDG_DATA_HOME=$knowledge_root/data" "XDG_STATE_HOME=$knowledge_root/state"
+      "XDG_CONFIG_HOME=$knowledge_root/config" "XDG_CACHE_HOME=$knowledge_root/cache")
+  fi
+  timeout "$test_timeout" "${test_env[@]}" cargo test --locked "$test_name" -- --exact --ignored --nocapture
+  if ! kill -0 "$weston_pid" 2>/dev/null; then
+    echo "Weston exited after $test_name" >&2
+    exit 1
+  fi
+done
+)
+    [[ "$weston_window" =~ ^[0-9]+$ ]]
+    DISPLAY="$parent_display" timeout 8s xdotool windowfocus --sync "$weston_window"
+    printf 'Private Weston compositor deliberately renewed before independent tab tests\n'
+  fi
   cargo test --locked -- --list --ignored | grep -Fx "$test_name: test"
   test_timeout=30s
   if [[ "$test_name" == operation_history::folder_move_acceptance::native_history_resumes_directory_move_after_process_exit ]]; then
