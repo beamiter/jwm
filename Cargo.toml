@@ -94,6 +94,7 @@ default = [
     "backend-wayland-nested",
     "media-audio",
     "remote-x11",
+    "remote-direct",
     "remote-wayland",
 ]
 # Internal: shared X11 transport helpers and the GLX/EGL compositor.
@@ -114,7 +115,10 @@ remote-x11 = [
     "dep:rayon", "dep:x11rb", "x11rb/image", "dep:sha2", "dep:chacha20poly1305",
     "dep:argon2", "dep:snow", "dep:zeroize", "xbar_core/x11-connection",
     "nix/net", "dep:httparse", "dep:rustls", "dep:rcgen", "dep:ring", "dep:qrcode", "dep:subtle",
+    "dep:openh264",
 ]
+# Optional private-network WebRTC data channel. HTTPS relay stays available.
+remote-direct = ["remote-x11", "dep:str0m"]
 # Opt-in NVENC encoding and hardware decoding linked to the system FFmpeg.
 remote-h264 = ["remote-x11", "dep:ffmpeg-next", "dep:libloading", "dep:gbm"]
 # Alternate JPEG encoder for controlled performance comparisons.
@@ -243,6 +247,8 @@ ring = { version = "0.17", optional = true }
 rcgen = { version = "0.14", default-features = false, features = ["ring"], optional = true }
 qrcode = { version = "0.15", default-features = false, features = ["std"], optional = true }
 subtle = { version = "2.6", optional = true }
+openh264 = { version = "0.9.10", optional = true }
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"], optional = true }
 xcursor = "0.3.10"
 tracing = "0.1.44"
 drm-ffi = { version = "0.9.1", optional = true }

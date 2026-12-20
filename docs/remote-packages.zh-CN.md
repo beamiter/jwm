@@ -2,7 +2,7 @@
 
 电脑端用 `jwm-desktop.zip`，服务器端用 `jwm-relay.zip`。两份包都不含密钥、个人配置和手机配对。请选择匹配目标机器架构及运行库的构建。请通过可信渠道接收文件并核对打包方提供的 SHA-256。校验文件中的文件名相对于**执行命令的当前目录**。
 
-两端都需要 Python 3 来解包。Ubuntu 上若提示缺少 `libxkbcommon.so.0`，请安装 `libxkbcommon0`。若提示 `GLIBC_… not found` 或 `Exec format error`，请改用与目标机兼容的构建。安装器会先试运行新程序，此时原程序仍可使用。
+两端都需要 Python 3 来解包。Ubuntu 上若提示缺少 `libxkbcommon.so.0` 或 `libstdc++.so.6`，请分别安装 `libxkbcommon0` 或 `libstdc++6`。若提示 `GLIBC_… not found` 或 `Exec format error`，请改用与目标机兼容的构建。安装器会先试运行新程序，此时原程序仍可使用。
 
 ## 控制端或被控电脑
 
@@ -23,7 +23,8 @@ python3 -I "$work/desktop/install-remote-desktop.py"
 "$HOME/.local/bin/jwm-remote" pick
 ```
 
-- 新增一台被控电脑，在控制端按 **Ctrl+J → Invite a new desktop…**，在新电脑按 **Ctrl+J → Join as a desktop…**，先试 **Share one session…**。加密邀请和密码请分开传递。
+- 新增一台被控电脑，控制端有空闲的手机自动连接入口时可以按 **Ctrl+J → Quick invite…**。新电脑复制邀请码，在主面板按 **Ctrl+V**。也可以在控制端按 **Ctrl+J → Invite a new desktop…**，在新电脑按 **Ctrl+J → Join as a desktop…**，先试 **Share one session…**。加密邀请和密码请分开传递。
+- 按 **Ctrl+D** 统一管理连接、手机浏览器权限和唤醒目标。使用电脑声音时，被控端需要 `parec`，桌面控制端需要 `paplay`。在 Ubuntu 上可从 `pulseaudio-utils` 安装。
 - 要换控制端，在旧机按 **Ctrl+B**，在新机按 **Ctrl+R**。只转移一台连接可选 **Ctrl+J → Back up one connection…**。
 - 手机控制电脑，在电脑按 **Ctrl+P → Test phone relay…**。检查通过后选择 **Internet relay**，核对权限，扫码后收藏手机浏览器的连接页面。已有配对用原方式启动一次后，可用 **Reopen**。
 - 按 **F5** 检查电脑状态，**F2** 诊断一台电脑，**Ctrl+Enter** 临时只读，**F1** 查看快捷键。
@@ -66,6 +67,8 @@ systemctl show jwm-remote-relay -p ExecStart -p ExecReload --no-pager
 在 JWM 仓库根目录执行下列命令。生成的包使用本次构建的架构和运行库，若服务端需要不同的程序，可在第二条命令后添加 `--server-binary 路径`。
 
 ```bash
-cargo build --locked --release --no-default-features --features remote-x11 --bin jwm-remote
+cargo build --locked --release --no-default-features --features remote-direct --bin jwm-remote
 python3 scripts/package-remote.py target/release/jwm-remote --output-dir "$HOME/Downloads"
 ```
+
+`remote-direct` 包含 `remote-x11` 和手机局域网 WebRTC 支持。手机视频使用随构建编译的 OpenH264。x86 主机建议先装 NASM 以启用汇编优化。没有启用局域网加速时，手机仍可使用原 HTTPS 中继。

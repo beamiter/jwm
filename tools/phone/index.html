@@ -4,6 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#101b25">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="JWM 远控">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="icon" href="/icon-192.png">
   <title>JWM Remote · 手机遥控</title>
   <link rel="stylesheet" href="/phone.css">
   <script defer src="/phone.js"></script>
@@ -86,6 +93,7 @@
           </button>
           <button type="button" id="check-browser" hidden>重新检查配对</button>
           <p class="privacy">核对电脑证书后再输入配对码，请勿与他人分享。</p>
+          <div id="saved-device-list"></div>
         </form>
       </div>
     </section>
@@ -131,7 +139,10 @@
       <div id="stage">
         <div id="surface">
           <div id="picture">
-            <div id="viewport"><img id="screen" alt="远程电脑桌面" draggable="false"></div>
+            <div id="viewport">
+              <img id="screen" alt="远程电脑桌面" draggable="false">
+              <canvas id="video" aria-hidden="true" hidden></canvas>
+            </div>
             <span id="aim" aria-hidden="true" hidden></span>
             <span id="touch-mark" aria-hidden="true" hidden></span>
           </div>
@@ -264,42 +275,62 @@
       </div>
       <dialog id="session-info" aria-labelledby="info-title">
         <header>
-          <h2 id="info-title">会话详情</h2>
+          <h2 id="info-title">连接与工具</h2>
           <button id="close-info" type="button" aria-label="关闭会话详情" autofocus>
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
               <path d="M6 6l12 12M6 18 18 6"/>
             </svg>
           </button>
         </header>
+        <nav id="session-tabs" aria-label="远程工具">
+          <button type="button" aria-controls="session-panel" aria-pressed="true">会话</button>
+          <button type="button" id="transfer-tab" aria-controls="transfer-panel" aria-pressed="false">传输</button>
+          <button type="button" id="devices-tab" aria-controls="devices-panel" aria-pressed="false">设备</button>
+        </nav>
+        <div id="session-panel">
         <div>
           <dl>
             <div><dt>连接方式</dt><dd id="route"></dd></div>
             <div><dt>操作权限</dt><dd id="access"></dd></div>
             <div><dt>画面尺寸<span id="detail-quality" hidden> · 高清</span></dt><dd id="resolution">等待画面</dd></div>
             <div><dt>剩余时间</dt><dd id="remaining" role="timer"></dd></div>
-            <div><dt>画面请求耗时</dt><dd id="frame-time">—</dd></div>
-            <div><dt>累计图像数据</dt><dd id="frame-bytes">0 B</dd></div>
           </dl>
-          <p id="device-hint" hidden></p>
+          <details id="diagnostics">
+            <summary>连接详情<span id="quality-summary"></span></summary>
+            <dl>
+              <div><dt>请求往返</dt><dd id="frame-time">—</dd></div>
+              <div><dt>累计图像数据</dt><dd id="frame-bytes">0 B</dd></div>
+              <div id="video-stats" hidden><dt>实时画面</dt><dd id="video-rate">自动</dd></div>
+              <div id="video-bandwidth" hidden><dt>当前码率</dt><dd id="video-bitrate">—</dd></div>
+            </dl>
+            <p id="idle-hint"></p>
+          </details>
           <div id="browser-link" hidden>
             <button type="button" id="copy-link">复制远控链接</button>
             <p id="link-message" role="status"></p>
             <input id="link-address" readonly aria-label="远控链接" hidden>
           </div>
           <p id="display-hint" hidden></p>
-          <p id="idle-hint"></p>
         </div>
         <div>
           <label for="trackpad" hidden>
             <span>精细触控板<small id="trackpad-hint">滑动瞄准，轻点左键，长按右键</small></span>
             <input type="checkbox" id="trackpad" aria-describedby="trackpad-hint" autocomplete="off" disabled>
           </label>
+          <label for="live" hidden>
+            <span>流畅视频<small>随网络自动调节，最高 60 帧。放大时优先显示高清文字。</small></span>
+            <input type="checkbox" id="live" autocomplete="off">
+          </label>
+          <label for="sound" hidden>
+            <span>电脑声音<small id="sound-hint" role="status">播放系统输出，切到后台自动关闭</small></span>
+            <input type="checkbox" id="sound" autocomplete="off" aria-describedby="sound-hint">
+          </label>
           <label for="save-data">
             <span>省流量模式<small id="save-hint">降低刷新频率，放大时也使用普通分辨率，仅本次有效</small></span>
             <input type="checkbox" id="save-data" aria-describedby="save-hint" autocomplete="off">
           </label>
           <details>
-            <summary>手势与按键</summary>
+            <summary id="gesture-help">手势与按键</summary>
             <p id="typing-help" hidden>点“键盘”，用手机中文输入法选字即可发送。“中/英”只切换电脑输入法。点“快捷键”（输入时点“更多”）使用 Shift 和终端快捷键，复制粘贴使用电脑剪贴板。长按方向键或退格可连发。点“整行”先编辑再发送，不会自动回车。收起键盘后，点“草稿”继续编辑，点“取消”丢弃。草稿只保留到本次连接结束。</p>
             <p id="jwm-help" hidden>点 JWM 可启动应用、切换窗口、工作区或调整布局。“分屏”操作电脑上的窗口和屏幕焦点。只想换个屏幕看，请用切屏按钮。</p>
             <p id="view-help">双指捏合缩放，单指拖动平移。轻点倍率还原画面。仅查看时，触摸不会操作电脑。</p>
@@ -307,6 +338,72 @@
             <p id="trackpad-help" hidden>滑动瞄准，轻点左键，长按右键。点“拖动”，单指滑动可从准星处拖拽，抬手松开。双指上下滑动滚动，放大后双指平移。在下方触控板捏合时，画面围绕准星缩放。放大时把准星滑到边缘，画面会跟随移动。点“双击”可打开文件。横屏时点“快捷键”显示鼠标按键。点“触控板”切回直触。</p>
           </details>
         </div>
+        </div>
+        <section id="transfer-panel" class="tool-panel" hidden>
+          <div id="clipboard-tools" hidden>
+            <h3>文字剪贴板</h3>
+            <textarea id="clipboard-text" rows="3" placeholder="输入或粘贴文字" aria-label="剪贴板文字"
+                      autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="32768"></textarea>
+            <div class="tool-actions">
+              <button type="button" id="clipboard-send" aria-label="发送文字到电脑剪贴板">发到电脑</button>
+              <button type="button" id="clipboard-get">从电脑取回</button>
+              <button type="button" id="clipboard-copy">复制到手机</button>
+            </div>
+            <p>只传文字，最多 32 KiB。不会自动粘贴，关闭面板会清空预览。</p>
+          </div>
+          <div id="file-tools" hidden>
+            <h3>文件</h3>
+            <p>每个文件最多 64 MiB。电脑下载目录的 JWM Remote 文件夹里，Inbox 收件，Outbox 发件。传输时请留在此页。</p>
+            <input id="upload-picker" type="file" hidden>
+            <div class="tool-actions">
+              <button type="button" id="upload-file">发送文件</button>
+              <button type="button" id="list-files">查看电脑发件箱</button>
+            </div>
+            <div id="outbox"></div>
+            <div id="file-progress" hidden>
+              <progress max="1" value="0" aria-label="文件传输进度"></progress>
+              <button type="button" id="stop-file">取消</button>
+            </div>
+            <a id="save-file" hidden>保存到手机</a>
+          </div>
+          <p id="transfer-message" role="status"></p>
+          <p id="transfer-hint"></p>
+        </section>
+        <section id="devices-panel" class="tool-panel" hidden>
+          <div>
+            <h3 id="connected-name">当前电脑</h3>
+            <p id="browser-id"></p>
+            <p id="device-hint" hidden></p>
+            <p id="service-list"></p>
+            <p id="permission-hint" hidden></p>
+            <details id="home-install">
+              <summary>添加到主屏幕</summary>
+              <button type="button" id="install" hidden>安装 JWM 远控</button>
+              <p>iPhone 请在 Safari 中点“分享 → 添加到主屏幕”，选择作为网页 App 打开。安卓可用浏览器菜单的“安装应用”或“添加到主屏幕”。</p>
+              <p>请确认电脑的 HTTPS 证书可信。主屏应用若使用独立存储，首次打开需再配对一次。</p>
+              <p id="install-status" role="status"></p>
+            </details>
+          </div>
+          <div id="wake-tools" hidden>
+            <h3>唤醒其他电脑</h3>
+            <p>由当前电脑发送唤醒包。目标电脑需在同一局域网并开启网络唤醒。</p>
+            <button type="button" id="wake-list">查看可唤醒的电脑</button>
+            <div class="tool-actions" id="wake-targets"></div>
+            <p id="wake-message" role="status"></p>
+          </div>
+          <div>
+            <h3>我的电脑</h3>
+            <div id="device-list"></div>
+            <details id="add-device">
+              <summary>添加另一台电脑</summary>
+              <p>从另一台电脑的“会话”页复制远控链接。名称和地址仅保存在当前浏览器的此站点，首次连接仍需配对。</p>
+              <input id="device-name" type="text" aria-label="电脑名称" placeholder="名称，例如办公室" maxlength="40" autocomplete="off">
+              <input id="device-url" type="url" aria-label="电脑远控链接" placeholder="https://…/connect" autocomplete="off" spellcheck="false">
+              <button type="button" id="save-device">保存电脑</button>
+            </details>
+            <p id="device-message" role="status"></p>
+          </div>
+        </section>
       </dialog>
     </section>
   </main>

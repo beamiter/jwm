@@ -466,6 +466,55 @@ def run(binary, work, screenshots, jwm):
         close_viewer()
         cmd(binary, 'profile', 'remove', 'auto-fit')
         assert cmd(binary, 'profile', 'show', 'studio') == original
+        # Settings reached through the unified Devices view keep display,
+        # credentials, quality and permissions unrelated to this change.
+        cmd(binary, 'profile', 'save', 'multi-path', '--', 'connect', *route)
+        picker = start('devices', 'pick')
+        dialog()
+        for action in ('network route', 'clipboard'):
+            send('key', 'ctrl+d')
+            dialog('Devices')
+            send('type', 'multi-path')
+            send('key', 'Return')
+            dialog('Options · multi-path')
+            send('type', action)
+            send('key', 'Return')
+            if action == 'network route':
+                dialog('Network route')
+                send('key', 'Down', 'Return')
+                dialog('Private desktop IPv4 address or IP:port')
+                send('type', '192.168.10.90')
+                send('key', 'Return')
+                dialog('Change network route?')
+            else:
+                dialog('Share clipboard')
+                send('key', 'Down', 'Return')
+                dialog('Clipboard direction')
+                send('key', 'Return')
+                dialog('Change clipboard sharing?')
+            send('key', 'Tab', 'Return')
+            dialog()
+        selected = json.loads(cmd(binary, 'profile', 'show', 'multi-path'))
+        assert selected['connection']['prefer_lan'] == '192.168.10.90:48221'
+        assert selected['viewer']['clipboard_mode'] == 'text'
+        assert selected['viewer']['clipboard_direction'] == 'to-host'
+        assert selected['viewer']['clipboard']
+        send('key', 'ctrl+d')
+        dialog('Devices')
+        send('type', 'multi-path')
+        send('key', 'Return')
+        dialog('Options · multi-path')
+        send('type', 'connect with options')
+        send('key', 'Return')
+        dialog('Connection options')
+        send('key', 'End', 'Return')
+        dialog('Connect with options?')
+        send('key', 'Return')  # default is Cancel
+        dialog()
+        assert json.loads(cmd(binary, 'profile', 'show', 'multi-path')) == selected
+        send('key', 'Escape')
+        assert picker.wait(timeout=10) == 0
+        cmd(binary, 'profile', 'remove', 'multi-path')
         # A misleading profile name and a shared TCP endpoint must not turn
         # a direct route into a relay route. Only open Options, never connect.
         cmd(binary, 'profile', 'save', 'relay-box', '--', 'connect', endpoint,

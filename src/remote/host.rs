@@ -3171,6 +3171,7 @@ struct HostVideoPolicy {
     allow_h264: bool,
     allow_hevc444: bool,
     hevc444_lossless: bool,
+    allow_audio: bool,
 }
 
 /// Report relay registration and the actual negotiated X11 desktop grant
@@ -3181,6 +3182,21 @@ pub fn run_host_with_progress(
     allow_hevc444: bool,
     progress: fn(ShareProgress),
 ) -> RemoteResult<()> {
+    run_host_with_media(options, allow_h264, allow_hevc444, false, progress)
+}
+
+pub fn run_host_with_media(
+    options: HostOptions,
+    allow_h264: bool,
+    allow_hevc444: bool,
+    allow_audio: bool,
+    progress: fn(ShareProgress),
+) -> RemoteResult<()> {
+    if allow_audio
+        && (options.wayland_select || matches!(options.capture_area, CaptureArea::Window(_)))
+    {
+        return Err(invalid_data("system audio requires a desktop share").into());
+    }
     let hevc444_lossless =
         parse_hevc444_lossless(std::env::var_os("JWM_REMOTE_HEVC444_LOSSLESS").as_deref())?;
     if hevc444_lossless {
@@ -3277,17 +3293,40 @@ pub fn run_host_with_progress(
             HostVideoPolicy {
                 allow_h264,
                 allow_hevc444,
+                allow_audio,
                 hevc444_lossless,
             },
             progress,
         )
     };
     if let Some(relay) = relay {
-        eprintln!("jwm-remote: outbound relay mode; no desktop listener");
         if !options.allow_input {
             eprintln!("jwm-remote: input control is disabled (view-only host)");
         }
-        return accept_relay_sessions(relay, &key, &shutdown, options.once, progress, serve);
+        let admission = HostAdmission::new(options.once);
+        if let Some(address) = options.listen.lan() {
+            let key = Arc::new(key);
+            let serve = Arc::new(serve);
+            return thread::scope(|scope| {
+                let lan_serve = serve.clone();
+                let lan = scope.spawn(|| {
+                    let _stop = StopHostOnDrop(&shutdown);
+                    accept_companion(address, &key, &shutdown, &admission, lan_serve)
+                });
+                let _stop = StopHostOnDrop(&shutdown);
+                let relayed =
+                    accept_relay_sessions(relay, &key, &shutdown, &admission, progress, |peer| {
+                        serve(peer)
+                    });
+                shutdown.store(true, Ordering::Release);
+                let local = lan
+                    .join()
+                    .map_err(|_| io::Error::other("LAN host worker panicked"))?;
+                relayed.and(local)
+            });
+        }
+        eprintln!("jwm-remote: outbound relay mode; no desktop listener");
+        return accept_relay_sessions(relay, &key, &shutdown, &admission, progress, serve);
     }
     let listen = options.listen.tcp_address();
     let listener = bind_listener(listen).map_err(|error| listener_bind_error(listen, error))?;
@@ -3311,7 +3350,69 @@ pub fn run_host_with_progress(
         eprintln!("jwm-remote: input control is disabled (view-only host)");
     }
 
-    accept_connections(&listener, Arc::new(key), &shutdown, options.once, serve)
+    accept_connections(
+        &listener,
+        Arc::new(key),
+        &shutdown,
+        HostAdmission::new(options.once),
+        None,
+        serve,
+    )
+}
+
+struct StopHostOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopHostOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+// A laptop can start away from its home network. Never widen the selected
+// address to a wildcard. Keep relay sharing available while waiting for it.
+fn accept_companion<S>(
+    address: std::net::SocketAddrV4,
+    key: &Arc<Vec<u8>>,
+    shutdown: &Arc<AtomicBool>,
+    admission: &Arc<HostAdmission>,
+    serve: Arc<S>,
+) -> RemoteResult<()>
+where
+    S: Fn(AuthenticatedPeer) -> RemoteResult<()> + Send + Sync + 'static,
+{
+    let mut warned = false;
+    while !shutdown.load(Ordering::Acquire) {
+        let listener = super::lan::Network::for_source(*address.ip())
+            .and_then(|_| Ok(TcpListener::bind(address)?));
+        match listener {
+            Ok(listener) => {
+                listener.set_nonblocking(true)?;
+                eprintln!("jwm-remote: private LAN and relay enabled; listening on {address}");
+                return accept_connections(
+                    &listener,
+                    key.clone(),
+                    shutdown,
+                    admission.clone(),
+                    Some(*address.ip()),
+                    move |peer| serve(peer),
+                );
+            }
+            Err(error) if !warned => {
+                eprintln!(
+                    "jwm-remote: private LAN not available ({error}); keeping relay, retrying LAN"
+                );
+                warned = true;
+            }
+            Err(_) => {}
+        }
+        for _ in 0..30 {
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(())
 }
 
 /// One outbound registration is consumed by one pairing. The relay has no
@@ -3321,11 +3422,10 @@ fn accept_relay_sessions(
     mut relay: super::relay::Access<'_>,
     key: &[u8],
     shutdown: &AtomicBool,
-    once: bool,
+    admission: &HostAdmission,
     progress: fn(ShareProgress),
     serve: impl Fn(AuthenticatedPeer) -> RemoteResult<()>,
 ) -> RemoteResult<()> {
-    let active = Arc::new(AtomicU8::new(VIEWER_IDLE));
     while let Some(stream) = relay.next_host_stream(shutdown, progress)? {
         progress(ShareProgress::Verifying);
         let peer = match authenticate_peer_with_timeout(
@@ -3343,10 +3443,12 @@ fn accept_relay_sessions(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let slot = ViewerSlot::claim(&active)
-            .ok_or_else(|| io::Error::other("host admission disabled"))?;
+        let Some(slot) = admission.claim() else {
+            admission.refuse(peer, "relay viewer");
+            continue;
+        };
         let outcome = run_admitted_session(slot, || serve(peer));
-        if once || active.load(Ordering::Acquire) == VIEWER_POISONED {
+        if admission.once || admission.active.load(Ordering::Acquire) == VIEWER_POISONED {
             return outcome;
         }
         if let Err(error) = outcome {
@@ -3405,6 +3507,44 @@ fn stop_when_stdin_closes(shutdown: Arc<AtomicBool>) -> io::Result<()> {
 const VIEWER_IDLE: u8 = 0;
 const VIEWER_ACTIVE: u8 = 1;
 const VIEWER_POISONED: u8 = 2;
+
+// Both listeners share one admission decision. An untrusted handshake never
+// consumes --once, even if it races a valid connection on the other route.
+struct HostAdmission {
+    active: Arc<AtomicU8>,
+    once: bool,
+    used: AtomicBool,
+}
+
+impl HostAdmission {
+    fn new(once: bool) -> Arc<Self> {
+        Arc::new(Self {
+            active: Arc::new(AtomicU8::new(VIEWER_IDLE)),
+            once,
+            used: AtomicBool::new(false),
+        })
+    }
+
+    fn claim(&self) -> Option<ViewerSlot> {
+        let slot = ViewerSlot::claim(&self.active)?;
+        if self.once && self.used.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(slot)
+    }
+
+    fn refuse(&self, mut peer: AuthenticatedPeer, name: &str) {
+        let close = admission_refusal(self.active.load(Ordering::Acquire));
+        let refused = peer
+            .writer
+            .write_message(MessageKind::SessionClose, &close.encode())
+            .and_then(|()| peer.writer.flush());
+        match refused {
+            Ok(()) => eprintln!("jwm-remote: refused {name}: {}", close.reason),
+            Err(error) => eprintln!("jwm-remote: refused {name}: {error}"),
+        }
+    }
+}
 
 struct ViewerSlot(Arc<AtomicU8>);
 
@@ -3507,14 +3647,15 @@ fn accept_connections<S>(
     listener: &TcpListener,
     key: Arc<Vec<u8>>,
     shutdown: &Arc<AtomicBool>,
-    once: bool,
+    admission: Arc<HostAdmission>,
+    lan: Option<std::net::Ipv4Addr>,
     serve: S,
 ) -> RemoteResult<()>
 where
     S: Fn(AuthenticatedPeer) -> RemoteResult<()> + Send + Sync + 'static,
 {
     let serve = Arc::new(serve);
-    let session_active = Arc::new(AtomicU8::new(VIEWER_IDLE));
+    let once = admission.once;
     let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (finished_tx, finished_rx) = std::sync::mpsc::channel::<RemoteResult<()>>();
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
@@ -3555,6 +3696,11 @@ where
             }
             Err(error) => break Err(error.into()),
         };
+        if let Some(ip) = lan
+            && !super::lan::Network::for_source(ip).is_ok_and(|net| net.allows(peer))
+        {
+            continue;
+        }
         eprintln!("jwm-remote: connection from {peer}");
         // Accepted sockets inherit the listener's non-blocking mode on some
         // platforms; every handshake below relies on blocking reads.
@@ -3562,13 +3708,14 @@ where
             eprintln!("jwm-remote: dropped {peer}: {error}");
             continue;
         }
-        let Some(admission) = PendingHandshake::admit(&pending) else {
+        let Some(permit) = PendingHandshake::admit(&pending) else {
             eprintln!("jwm-remote: dropped {peer}: too many unauthenticated connections");
             continue;
         };
         let worker_key = Arc::clone(&key);
         let worker_serve = Arc::clone(&serve);
-        let worker_slot = Arc::clone(&session_active);
+        let worker_slot = Arc::clone(&admission);
+        let worker_shutdown = shutdown.clone();
         // Only --once consumes a completed session result. A persistent host
         // must drop each outcome after logging it rather than retain every
         // session (and its error payload) in an unread, unbounded queue.
@@ -3577,27 +3724,19 @@ where
             .name("jwm-remote-session".into())
             .spawn(move || {
                 let authenticated = authenticate_peer(stream, &worker_key);
-                drop(admission);
-                let mut peer_session = match authenticated {
+                drop(permit);
+                let peer_session = match authenticated {
                     Ok(peer_session) => peer_session,
                     Err(error) => {
                         eprintln!("jwm-remote: {peer} was not admitted: {error}");
                         return;
                     }
                 };
-                let Some(slot) = ViewerSlot::claim(&worker_slot) else {
-                    let close = admission_refusal(worker_slot.load(Ordering::Acquire));
-                    let reason = &close.reason;
-                    let refused = peer_session
-                        .writer
-                        .write_message(MessageKind::SessionClose, &close.encode())
-                        .and_then(|()| peer_session.writer.flush());
-                    match refused {
-                        Ok(()) => {
-                            eprintln!("jwm-remote: refused {peer}: {reason}")
-                        }
-                        Err(error) => eprintln!("jwm-remote: refused {peer}: {error}"),
-                    }
+                if worker_shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(slot) = worker_slot.claim() else {
+                    worker_slot.refuse(peer_session, &peer.to_string());
                     return;
                 };
                 let outcome = run_admitted_session(slot, || worker_serve(peer_session));
@@ -3759,6 +3898,7 @@ fn serve_authenticated(
             allow_h264,
             allow_hevc444,
             hevc444_lossless: false,
+            allow_audio: false,
         },
         |_| {},
     )
@@ -3776,6 +3916,7 @@ fn serve_authenticated_with_video_policy(
         allow_h264,
         allow_hevc444,
         hevc444_lossless,
+        allow_audio,
     } = video;
     let AuthenticatedPeer {
         accepted_at,
@@ -3864,6 +4005,7 @@ fn serve_authenticated_with_video_policy(
         capture.set_encoded_bounds(width, height);
     }
     let mut negotiated_stream = hello.stream;
+    negotiated_stream.audio &= allow_audio;
     let desktop = matches!(&capture, HostCapture::Desktop(_));
     let offered = hello.stream.codec;
     negotiated_stream.frame_limits = frame_limits;
@@ -4356,6 +4498,15 @@ fn serve_authenticated_with_video_policy(
         }
 
         let writer: SharedWriter = Arc::new(Mutex::new(writer));
+        let sound = if negotiated_stream.audio {
+            Some(send_desktop_audio(
+                writer.clone(),
+                running.clone(),
+                credits.clone(),
+            )?)
+        } else {
+            None
+        };
         let input_writer = Arc::clone(&writer);
         let input_running = Arc::clone(&running);
         let input_stop = Arc::clone(&first_stop);
@@ -4415,6 +4566,7 @@ fn serve_authenticated_with_video_policy(
         );
         running.store(false, Ordering::Release);
         let _ = control.shutdown(Shutdown::Both);
+        drop(sound);
         // This bounds post-stream cleanup only. Synchronous capture and the
         // sender/outer connection joins have separate, potentially unbounded work.
         let result = cleanup_host_session(
@@ -4802,6 +4954,80 @@ fn decline_legacy_session<W: std::io::Write>(writer: &mut SessionWriter<W>, reas
 /// than opening a second one. The lock is held for exactly one record, and
 /// clipboard records are rare and tiny.
 type SharedWriter = Arc<Mutex<SessionWriter<DeadlineWriter<TcpStream>>>>;
+
+struct SoundWorker {
+    running: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for SoundWorker {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+// Wait for the first actual presentation before opening a monitor. Keep
+// audio lossy under contention so a congested video sender owns its deadline.
+fn send_desktop_audio(
+    writer: SharedWriter,
+    running: Arc<AtomicBool>,
+    credits: Arc<FrameCredits>,
+) -> io::Result<SoundWorker> {
+    let guard = running.clone();
+    let thread = thread::Builder::new()
+        .name("jwm-remote-sound".to_owned())
+        .spawn(move || {
+            let active = || running.load(Ordering::Acquire);
+            while active() && credits.state.lock().unwrap().last_acked.is_none() {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if !active() {
+                return;
+            }
+            let Ok(mut source) = super::audio::Monitor::start() else {
+                eprintln!("jwm-remote: desktop sound unavailable; check parec");
+                return;
+            };
+            let mut block = [0; super::audio::BLOCK];
+            let mut started = false;
+            while active() {
+                if source.read(active, &mut block).is_err() {
+                    if active() {
+                        eprintln!("jwm-remote: desktop sound monitor stopped");
+                    }
+                    break;
+                }
+                if !active() {
+                    break;
+                }
+                let Ok(mut writer) = writer.try_lock() else {
+                    continue;
+                };
+                if write_session_record(
+                    &mut writer,
+                    MessageKind::Audio,
+                    &block,
+                    Duration::from_millis(600),
+                )
+                .is_err()
+                {
+                    running.store(false, Ordering::Release);
+                    break;
+                }
+                if !started {
+                    eprintln!("jwm-remote: sending desktop sound");
+                    started = true;
+                }
+            }
+        })?;
+    Ok(SoundWorker {
+        running: guard,
+        thread: Some(thread),
+    })
+}
 
 fn send_resize_result(writer: &SharedWriter, result: ResizeResult) -> RemoteResult<()> {
     write_session_record(
@@ -7964,6 +8190,7 @@ fn receive_input_scoped(
                 MessageKind::Hello
                 | MessageKind::HelloAck
                 | MessageKind::Frame
+                | MessageKind::Audio
                 | MessageKind::CursorShape
                 | MessageKind::CursorPosition
                 | MessageKind::WaylandPopupStatus
@@ -13205,7 +13432,8 @@ mod tests {
                     &listener,
                     Arc::new(KEY.to_vec()),
                     &loop_shutdown,
-                    once,
+                    HostAdmission::new(once),
+                    None,
                     serve,
                 )
             });

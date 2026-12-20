@@ -33,6 +33,13 @@ pub(crate) enum Action {
     AddBrowser { id: String },
     /// List the browser IDs shown in phone connection details.
     Browsers { id: String },
+    /// Replace optional grants for one control browser. Omit all flags to revoke extras.
+    SetPermissions {
+        id: String,
+        browser: String,
+        #[command(flatten)]
+        permissions: super::permissions::Permissions,
+    },
     /// Revoke one browser while keeping other browsers connected.
     RevokeBrowser { id: String, browser: String },
     /// Show the selected phone, permission and service status.
@@ -326,11 +333,25 @@ pub(crate) fn run(action: Action) -> RemoteResult<()> {
         Action::Browsers { id } => {
             for b in saved(&id)?.browsers()? {
                 println!(
-                    "{}  {}",
-                    b.id(),
-                    if b.control { "Control" } else { "View only" }
+                    "{}  {}  {}",
+                    b.display_name(),
+                    if b.control { "Control" } else { "View only" },
+                    b.permissions.summary()
                 );
             }
+            Ok(())
+        }
+        Action::SetPermissions {
+            id,
+            browser,
+            permissions,
+        } => {
+            saved(&id)?.set_permissions(&browser, permissions, None)?;
+            println!(
+                "{} · {}. Reconnect this browser to continue.",
+                browser,
+                permissions.summary()
+            );
             Ok(())
         }
         Action::RevokeBrowser { id, browser } => {

@@ -627,16 +627,33 @@ pub fn run_client_with_hardware(options: ClientOptions, hardware_h264: bool) -> 
     run_client_with_video_codec(options, preferred)
 }
 
+/// Session-only media preferences. Existing video-only callers never opt
+/// into remote sound, including during protocol or hardware retries.
+#[derive(Clone, Copy)]
+pub struct ClientMedia {
+    pub codec: FrameCodec,
+    pub audio: bool,
+}
+
+impl From<FrameCodec> for ClientMedia {
+    fn from(codec: FrameCodec) -> Self {
+        Self {
+            codec,
+            audio: false,
+        }
+    }
+}
+
 pub(super) fn run_client_with_video_codec(
     options: ClientOptions,
     preferred: FrameCodec,
 ) -> RemoteResult<()> {
-    run_client_attempt(options, preferred, None, None)
+    run_client_attempt(options, preferred.into(), None, None)
 }
 
 fn run_client_attempt(
     options: ClientOptions,
-    preferred: FrameCodec,
+    preferred: ClientMedia,
     toggle: Option<&ConnectToggle>,
     window: Option<&mut Option<Viewer>>,
 ) -> RemoteResult<()> {
@@ -687,7 +704,7 @@ pub fn run_client_reconnecting_with_hardware(
 pub fn run_client_reconnecting_with_video_codec(
     options: ClientOptions,
     attempts: u8,
-    preferred: FrameCodec,
+    preferred: impl Into<ClientMedia>,
 ) -> RemoteResult<()> {
     reconnect_client(options, attempts, preferred, None, false)
 }
@@ -696,7 +713,7 @@ pub fn run_client_reconnecting_with_video_codec(
 pub fn run_client_toggling_with_video_codec(
     options: ClientOptions,
     attempts: u8,
-    preferred: FrameCodec,
+    preferred: impl Into<ClientMedia>,
     next_source: bool,
 ) -> RemoteResult<()> {
     if options.viewer_backend != ViewerBackend::X11 {
@@ -718,10 +735,11 @@ pub fn run_client_toggling_with_video_codec(
 pub(super) fn reconnect_client(
     options: ClientOptions,
     attempts: u8,
-    mut preferred: FrameCodec,
+    preferred: impl Into<ClientMedia>,
     toggle: Option<&ConnectToggle>,
     retain_x11_window: bool,
 ) -> RemoteResult<()> {
+    let mut preferred = preferred.into();
     if (options.follow_source_size
         || options.resize_source.is_some()
         || options.wayland_keyboard
@@ -771,7 +789,7 @@ pub(super) fn reconnect_client(
                             && failure.cause.is::<LegacyVideoProfileRefused>()
                     })
             }) {
-                preferred = FrameCodec::JpegTiles;
+                preferred.codec = FrameCodec::JpegTiles;
                 eprintln!("jwm-remote: host requires the JPEG stream profile; retrying with JPEG");
                 return run_client_attempt(
                     options.clone(),
@@ -1230,7 +1248,7 @@ fn requested_video_codec(options: &ClientOptions, preferred: FrameCodec) -> Fram
 
 fn run_client_session(
     options: ClientOptions,
-    preferred: FrameCodec,
+    preferred: ClientMedia,
     stage: &mut ClientStage,
     toggle: Option<&ConnectToggle>,
     mut recovery_window: Option<&mut Option<Viewer>>,
@@ -1320,7 +1338,7 @@ fn run_client_session(
     if let Some(viewer) = restored {
         initial_viewport = viewer.viewport();
     }
-    let requested_codec = requested_video_codec(&options, preferred);
+    let requested_codec = requested_video_codec(&options, preferred.codec);
     if toggle.is_some_and(ConnectToggle::close_requested) {
         return Ok(());
     }
@@ -1330,7 +1348,23 @@ fn run_client_session(
         ClientStage::Connect
     };
     eprintln!("jwm-remote: connecting to {}", options.peer_label);
-    let stream = connect_with_timeout(options.address.tcp_address(), CONNECT_TIMEOUT)?;
+    // Re-evaluate the selected LAN on every permitted connection attempt.
+    // Only transport reachability can trigger this fallback. Once the peer
+    // starts authentication, the usual terminal failure rules apply.
+    let local = options.address.lan().and_then(super::lan::try_connect);
+    let (stream, relay) = if let Some(stream) = local {
+        eprintln!("jwm-remote: LAN connected; verifying desktop identity");
+        *stage = ClientStage::Connect;
+        (stream, None)
+    } else {
+        if options.address.lan().is_some() {
+            eprintln!("jwm-remote: LAN unreachable; using relay");
+        }
+        (
+            connect_with_timeout(options.address.tcp_address(), CONNECT_TIMEOUT)?,
+            relay,
+        )
+    };
     if let Some(toggle) = toggle
         && !toggle.watch_startup(&stream)?
     {
@@ -1392,7 +1426,10 @@ fn run_client_session(
                 viewport_policy.initial(initial_viewport),
                 request_cursor_plane,
                 options.frame_limits,
-                requested_codec,
+                ClientMedia {
+                    codec: requested_codec,
+                    audio: preferred.audio,
+                },
                 handshake_timeout,
             )
         },
@@ -1530,6 +1567,17 @@ fn run_client_session(
     initial_state.scroll_copy = hello.stream.scroll_copy;
     initial_state.static_lossless = hello.stream.static_lossless;
     initial_state.frame_codec = hello.stream.codec;
+    if hello.stream.audio {
+        initial_state.audio = Some(Mutex::new(
+            super::audio::Player::start()
+                .map_err(|error| {
+                    eprintln!("jwm-remote: playback unavailable; check paplay ({error})");
+                })
+                .ok(),
+        ));
+    } else if preferred.audio {
+        eprintln!("jwm-remote: desktop did not allow system sound");
+    }
     initial_state.telemetry.video_feedback =
         application_profile == ApplicationProfile::VideoFeedback;
     initial_state.resize.get_mut().unwrap().requested = options.resize_source;
@@ -2310,7 +2358,7 @@ fn negotiate_session(
     initial_viewport: Option<(u16, u16)>,
     request_cursor_plane: bool,
     frame_limits: super::messages::FrameLimits,
-    requested_codec: FrameCodec,
+    requested_media: impl Into<ClientMedia>,
     negotiation_timeout: Duration,
 ) -> RemoteResult<(
     SessionReader<TcpStream>,
@@ -2319,6 +2367,10 @@ fn negotiate_session(
     u128,
     ApplicationProfile,
 )> {
+    let ClientMedia {
+        codec: requested_codec,
+        audio,
+    } = requested_media.into();
     frame_limits.validate()?;
     let requested_policy = clipboard_policy::requested(
         request_clipboard,
@@ -2355,6 +2407,7 @@ fn negotiate_session(
         MessageKind::Hello,
         &ClientHello {
             stream: super::messages::StreamCapabilities {
+                audio,
                 window_resize: request_window_resize,
                 wayland_keyboard: request_wayland_keyboard,
                 wayland_pointer: request_wayland_pointer,
@@ -2412,6 +2465,9 @@ fn negotiate_session(
             return Err(ConfirmedReleaseUnavailable { gestures }.into());
         }
         return Err(invalid_data("host did not confirm the requested input mode").into());
+    }
+    if hello.stream.audio && !audio {
+        return Err(invalid_data("host enabled unrequested desktop audio").into());
     }
     requested_codec.confirm(hello.stream.codec)?;
     validate_server_frame_limits(&hello, frame_limits)?;
@@ -6628,6 +6684,7 @@ pub(crate) fn with_resumable_control_ack_barrier<T>(
 }
 
 struct ReceiveState {
+    audio: Option<Mutex<Option<super::audio::Player>>>,
     #[cfg(all(test, feature = "remote-wayland", feature = "backend-wayland-udev"))]
     resumable_ack_barrier: Option<ResumableAckBarrier>,
     #[cfg(all(test, feature = "remote-wayland", feature = "backend-wayland-udev"))]
@@ -6669,6 +6726,23 @@ struct ReceiveState {
 }
 
 impl ReceiveState {
+    fn play_audio(&self, block: &[u8]) -> RemoteResult<()> {
+        let Some(player) = &self.audio else {
+            return Err(invalid_data("audio was not negotiated").into());
+        };
+        if block.len() != super::audio::BLOCK {
+            return Err(invalid_data("invalid audio block length").into());
+        }
+        let mut player = player.lock().unwrap();
+        if let Some(output) = player.as_mut()
+            && output.play(block).is_err()
+        {
+            *player = None;
+            eprintln!("jwm-remote: local sound output stopped");
+        }
+        Ok(())
+    }
+
     /// Source transitions rebuild all canvas/reference state while retaining
     /// only the immutable negotiated codec permission.
     fn new_tile_decoder(&self) -> RemoteResult<TileDecoder> {
@@ -6684,6 +6758,7 @@ impl ReceiveState {
 
     fn new() -> Self {
         Self {
+            audio: None,
             #[cfg(all(test, feature = "remote-wayland", feature = "backend-wayland-udev"))]
             resumable_test_driver: RESUMABLE_TEST_DRIVER.with(|slot| slot.borrow().clone()),
             #[cfg(all(test, feature = "remote-wayland", feature = "backend-wayland-udev"))]
@@ -7311,6 +7386,11 @@ fn receive_with_read_ahead(
                             VIDEO_FRAME_IDLE_TIMEOUT,
                         )?;
                         match kind {
+                            MessageKind::Audio => {
+                                reader_state.play_audio(&read_payload)?;
+                                retention.observe(&mut read_payload);
+                                continue;
+                            }
                             MessageKind::Close | MessageKind::SessionClose => {
                                 return Err(PeerClosed::decode(kind, &read_payload)?.into());
                             }
@@ -7702,6 +7782,7 @@ fn receive_frame_records(
                 receive_cursor(&state, kind, &payload)?;
                 completion.signal()?;
             }
+            MessageKind::Audio => state.play_audio(&payload)?,
             MessageKind::FrameAck => {
                 return Err(invalid_data("host sent an unexpected frame acknowledgement").into());
             }

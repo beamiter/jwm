@@ -126,6 +126,10 @@ JWM X11 desktop with a live lock monitor before registering the relay.
 It retries after relay loss and returns to standby after unlock or login.
 There is no enrollment PIN or window while idle. The desktop shows a stop
 strip during access. Disconnecting from the phone keeps automatic access on.
+Idle automatic access releases the X11 capture slot for native desktop
+viewers. End the native session before connecting a phone. A busy screen
+keeps the browser paired. Disconnect all browsers and close invitations to
+let another desktop viewer take over.
 Click **Turn off** in the strip or **Ctrl+P → Turn off phone access…** in
 the Hub to disable automatic access and retain the pairing. Forgetting the
 phone also revokes automatic access. Disable it before using an external
@@ -147,9 +151,10 @@ Internet. Continue with [pairing](#pair-the-phone).
 
 ### Phone relay
 
-Use this mode for mobile data or a different Wi-Fi network. Update the
-server and desktop to builds with phone relay support. The desktop only
-connects outbound. It opens no local listener and never falls back to LAN.
+Use this mode for mobile data or a different Wi-Fi network. Both ends
+need phone relay support. Existing phone ports can carry the upgraded
+browser assets and streams without a relay upgrade. The desktop connects
+outbound by default. Local video acceleration requires an explicit grant.
 
 1. Generate `relay.key` once with `jwm-remote keygen --output relay.key`, or
    reuse your existing relay key. Transfer it securely between the desktop
@@ -292,7 +297,7 @@ display selections, expiry and disconnect. They share the desktop pointer
 and keyboard focus. During a drag, only its owner can send input.
 A browser added while viewing only cannot gain control on a later share.
 
-Match the browser ID in the phone's session details with **Ctrl+P →
+Match the browser ID under **设备** in the phone's tools with **Ctrl+P →
 Manage browsers** to revoke one browser. The terminal equivalents for a
 saved route are below. The first command requires an active share and
 displays both codes on the desktop. Replace the example ID with the one listed.
@@ -388,11 +393,24 @@ application interprets Ctrl+A, Ctrl+C, Ctrl+V, Ctrl+Z and Ctrl+F. In a
 terminal Ctrl+C can interrupt a command. Copy and paste use the desktop
 clipboard only.
 
-Session details show the route, permissions, resolution, time left, most
-recent frame request duration and total JPEG bytes received. The duration
-includes desktop processing and transfer. The byte counter excludes
-protocol overhead. The browser confirms each successfully decoded image.
-Active polling targets a 110 ms period including transfer and decoding,
+Session details show the route, permissions, resolution and time left.
+Expand **连接详情** to see a recent request round trip, total JPEG and
+H.264 bytes, decoded frames per second and recent video bitrate. These
+counters exclude audio, file transfers and protocol overhead. The request
+time includes processing and transport but does not measure input to display.
+
+The first frame is always a JPEG. At the original zoom level, compatible
+browsers then use WebCodecs and an H.264 stream over the same TLS route.
+The host limits unacknowledged pictures by frame count and byte budget.
+Decode feedback selects 12, 24, 30 or 60 fps targets at 480, 1400, 3800 or
+6000 kbps. When a picture arrives in multiple reads, the browser can
+estimate delivery capacity from real video bytes. A low rate holds back
+upgrades even when the current stream is smooth. A still desktop sends
+heartbeats. Two simultaneous streams are allowed. A busy
+worker, unsupported decoder or failed stream leaves JPEG polling available.
+**流畅视频** switches streaming on or off for this session.
+
+Active JPEG polling targets a 110 ms period including transfer and decoding,
 with at least 20 ms between a completed frame and the next request.
 After ten unchanged confirmations the browser waits 350 ms between requests.
 A new image or acknowledged input restores active polling.
@@ -418,9 +436,47 @@ show **高清** once the sharper image arrives. If a detail request fails,
 the browser recovers with an overview and retries detail after 30 seconds.
 Other browsers can continue using their own zoom level and resolution.
 
-There is no clipboard sync, file transfer, audio, or Wayland desktop access
-in this mode. Detection of
-the built-in JWM lock screen or monitor unlock prompt stops the session.
+Use the four-corner button for fullscreen. If the browser declines, only
+the toolbar is hidden. In a remembered session open **设备** to save links
+to other desktops or see home screen installation instructions. Only a
+clean HTTPS bookmark ending in `/connect` is accepted. A shortcut launches
+the current bookmark. A standalone web app with separate storage will
+need **Add browser** once. Installation and the offline retry page depend
+on browser support and certificate trust. No desktop data is cached.
+
+### Optional browser permissions
+
+The desktop owner selects a paired browser under **Ctrl+D → Permissions…**.
+Match the ID shown under **设备**. All extras default off and require
+control. Saving changes disconnects that browser's active control session.
+The CLI replaces the entire set in one command. For example, run
+`jwm-remote phone-access set-permissions home BROWSER --allow-files --allow-clipboard`
+or omit the flags to remove all extras. A temporary share accepts the same
+flags with `phone --allow-input`.
+
+- **传输** sends text explicitly in either direction (32 KiB). It never
+  auto-pastes. File uploads go into `JWM Remote/Inbox` under the desktop's
+  Downloads directory. Downloads come only from `JWM Remote/Outbox`.
+  The limit is 64 MiB per file. Each session can publish up to 64 files
+  and upload up to 256 MiB, including data sent before cancellation.
+  Keep the transfer tab open. A name collision cannot overwrite a file.
+- **会话 → 电脑声音** requires `--allow-audio` and a PulseAudio-compatible
+  output monitor with `parec`. System output includes other apps and calls.
+  One listener at a time. Playback stops when the page is hidden.
+- **设备** can wake a registered computer on this desktop's LAN with
+  `--allow-wake`. Use **Ctrl+D → Add a wake target…** or
+  `jwm-remote wake add office --mac 02:00:00:00:00:01 --source 192.168.1.50`.
+  Substitute the actual target MAC and the sender's private interface.
+  The sender must stay awake. A successful send does not prove a boot.
+- `--direct-ip 192.168.1.50` allows an optional WebRTC data channel on
+  that LAN. The phone upgrades video, feedback and input only while
+  streaming, after joining over HTTPS. Losing the path returns to the
+  original route with a fresh frame, without replaying input. Authentication,
+  clipboard, files, wake and sound stay on HTTPS. No public UDP mapping,
+  external STUN service or TURN server is needed.
+
+Phone sharing requires X11. Detection of the built-in JWM lock screen
+or monitor unlock prompt stops the session.
 Losing a previously observed JWM IPC connection also ends sharing. Stop
 manually before using a third-party X11 locker, which may be invisible to
 JWM. Only manual shares can run without JWM IPC on a standalone X server.
@@ -429,7 +485,7 @@ To check pairing, permissions, changed frames and XTEST events on isolated
 Xvfb displays, run `python3 -B scripts/test-remote-phone.py target/debug/jwm-remote`
 with Xvfb, x11-utils, xmessage and xdotool available. Run
 `python3 -B scripts/test-remote-phone-pairing.py target/debug/jwm-remote`
-with ImageMagick, Python Playwright, Chromium, Pillow and zxing-cpp to scan
+with ImageMagick, xclip, OpenSSL, Python Playwright, Chromium, Pillow and zxing-cpp to scan
 two actual desktop QR codes and check browser restart and revocation.
 To also exercise automatic access and native shortcuts, run the test under
 a private PID namespace so the helper discovers only the test WM. The
@@ -454,6 +510,30 @@ With Playwright and Chromium installed, run
 `node scripts/test-remote-phone-browser.cjs` to check touch layouts,
 data saving and recovery against a simulated desktop.
 
+On Linux with Python 3.12+, python-xlib, Playwright Chromium, iproute2,
+nftables and unprivileged user namespaces, run the following against a
+release build. The network tests use private namespaces. The sound test
+also needs PipeWire, WirePlumber, Pulse utilities, D-Bus and FFmpeg.
+
+```bash
+bin=target/release/jwm-remote
+unshare --user --map-root-user --pid --fork --mount-proc \
+  python3 -B scripts/test-remote-phone-stream.py "$bin" --netns --direct --slow-start
+unshare --user --map-root-user --pid --fork --mount-proc \
+  python3 -B scripts/test-remote-phone-stream.py "$bin" --netns --bandwidth --latency-samples 10
+unshare --user --map-root-user --pid --fork --mount-proc \
+  python3 -B scripts/test-remote-phone-extras.py "$bin" --test-wake
+python3 -B scripts/test-remote-audio.py "$bin" --phone
+```
+
+The stream test counts decoded frames and browser animation intervals with
+a new picture separately. With `--latency-samples`, each tap moves the actual
+X11 pointer across the desktop. The test measures from browser pointer-down
+to the first animation callback showing the changed X11 marker in the video
+canvas. This includes input, capture, encoding, transport and decoding.
+Physical touchscreen and display scanout delays are outside the measurement.
+The bandwidth test uses synthetic traffic shaping on a private link.
+
 ## Internet relay
 
 For browser access, use the [phone relay](#phone-relay) setup above.
@@ -462,7 +542,7 @@ The steps below connect two JWM desktops.
 When the computers are on different networks, both can make outbound TCP
 connections to a server you operate. This works even if neither desktop
 has a public IP address. Only the server needs a reachable port. The host
-opens no listening socket and neither desktop needs port forwarding.
+opens no listening socket by default and neither desktop needs port forwarding.
 All session traffic travels through the relay, so choose a server with
 enough bandwidth and low latency to both endpoints.
 
@@ -484,6 +564,20 @@ including `libxkbcommon`. A minimal helper build is
 
 With an existing relay, use a unique ID for each new desktop. You can
 keep the server running and the desktop key stays on the two computers.
+
+If the controller has idle automatic phone access, choose **Ctrl+J →
+Quick invite…**. Keep the dialog open and send the code privately.
+On the new computer copy the full code, open Remote Control, press
+**Ctrl+V**, verify the ID and controller, then choose **Join**. The
+shortcut also works in **Devices** and **Set up a computer**. Canceling
+before confirmation leaves the code available until expiry. The code
+contains a one-use credential and a public certificate. Anyone holding
+the unclaimed code can receive the keys for up to two minutes. Esc
+cancels a pending code. No new sharing starts without a separate choice.
+The CLI equivalents are `invite ID --quick` and `enroll` (paste at the
+prompt). Disconnect active phone sessions first or use an encrypted file.
+
+For an encrypted file, follow these steps.
 
 1. On the trusted controller, open Remote Control and press **Ctrl+J**.
    Choose **Invite a new desktop…**, supply the relay address and private
@@ -523,6 +617,38 @@ The host controls the actual grant. To use the older secret line format,
 omit `--output` and pass the result privately to `jwm-remote enroll`.
 To move access to a different **controller**, use **Back up one connection…**
 under **Ctrl+J** or [back up all saved connections](#move-to-another-controller).
+
+### Desktop devices and connection options
+
+**Ctrl+D** lists saved computers, paired browsers and registered wake
+targets. Choose a computer there or press **F2** on its row in the hub.
+On the desktop being shared, select **Desktop access → Customize…**
+to grant clipboard content and direction, sound or a private LAN listener.
+Both peers must opt into clipboard transfers. File copies require the
+files mode and a permitted direction on both ends.
+
+To try LAN first, enable **LAN + relay** on the host. Save its private
+IPv4 address under **F2 → Network route → Prefer LAN…** on the viewer.
+An unreachable LAN falls back to the relay. The same desktop key is
+required on both paths. A failed authentication is terminal. A connected
+session stays on its current route. **Connect with options…** can request
+sound or up to two reconnect attempts for that session. An eligible retry
+after cleanup checks the routes again. A one-session host stops on disconnect.
+
+```bash
+# On the desktop
+jwm-remote host --relay office --lan-listen 192.168.1.50 --allow-audio
+# On the viewer
+jwm-remote connect --relay office --prefer-lan 192.168.1.50 --audio --reconnect-attempts 2
+```
+
+Sound requires a current X11 desktop host with `parec` and a viewer
+with `paplay`. The output monitor includes sounds from other applications.
+The optional Hello flag 0x10 negotiates 20 ms blocks of 24 kHz mono
+signed 16-bit little-endian PCM (record kind 55) after first frame
+confirmation. With sound off the legacy Hello is unchanged. Older hosts
+can reject an explicit sound request. Viewer audio and reconnect consent
+are never saved in a profile. Private LAN preferences stay local on restore.
 
 ### Set up two independent keys
 
@@ -1470,6 +1596,11 @@ add this stable path. An existing source-installed helper is replaced only
 with explicit `--replace`, backed up, and restored by final uninstall.
 Rolling back to a release without the helper leaves the managed symlink
 inactive until a release containing it becomes current again.
+
+The default build includes `remote-direct`, which enables the optional
+phone WebRTC path in addition to `remote-x11`. Browser video uses bundled
+OpenH264, independent of the desktop hardware video feature. Install
+NASM before building on x86 for the optimized codec.
 
 Slim X11 builds must keep the `remote-x11` feature. The helper still works
 with either selected JWM backend because it opens its own X11 connection:

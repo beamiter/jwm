@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Real QR, relay and persistent browser test on two private Xvfb desktops.
 
-Requires ImageMagick, xdotool, xrandr, Python playwright, pillow and zxing-cpp.
+Requires ImageMagick, xdotool, xrandr, xclip, openssl, Python playwright, pillow and zxing-cpp.
 Use playwright install chromium or set CHROMIUM_PATH. No real profile is used.
 """
 import argparse
+import base64
 from contextlib import ExitStack
+import hashlib
 from io import BytesIO
 import json
 import os
@@ -138,10 +140,22 @@ def run(binary, work, relay_binary, jwm):
         assert bookmark != other.partition('#')[0]
         browser = cleanup.enter_context(sync_playwright()).chromium
 
+        # Service worker scripts need a trusted origin. Pin only these two
+        # freshly generated loopback test certificates in the test browser.
+        public_keys = []
+        for path in (remote / 'phones').glob('*/tls-*.json'):
+            certificate = bytes(json.loads(path.read_text())['certificate'])
+            pem = subprocess.run(['openssl', 'x509', '-inform', 'DER', '-pubkey', '-noout'],
+                                 input=certificate, check=True, capture_output=True).stdout
+            spki = subprocess.run(['openssl', 'pkey', '-pubin', '-outform', 'DER'],
+                                  input=pem, check=True, capture_output=True).stdout
+            public_keys.append(base64.b64encode(hashlib.sha256(spki).digest()).decode('ascii'))
+        assert len(public_keys) == 2
+
         def phone(profile):
-            # Self-signed certificates on private loopback endpoints only.
             context = browser.launch_persistent_context(
-                work / profile, executable_path=os.getenv('CHROMIUM_PATH'), ignore_https_errors=True,
+                work / profile, executable_path=os.getenv('CHROMIUM_PATH'),
+                args=['--ignore-certificate-errors-spki-list=' + ','.join(public_keys)],
                 is_mobile=True, has_touch=True, viewport={'width': 390, 'height': 820})
             cleanup.callback(context.close)
             context.set_default_timeout(10000)
@@ -286,6 +300,98 @@ def run(binary, work, relay_binary, jwm):
             assert 'WantedBy=default.target' in unit.read_text()
             assert 'phone-access serve' in unit.read_text() and 'relay.key' not in unit.read_text()
             worker = start_worker()
+
+            # One-time desktop handoff. No long-term key goes through the
+            # clipboard and no phone session may observe the pending code.
+            new_root = work / 'new-desktop'
+            new_root.mkdir(mode=0o700)
+            new_env = displays['home'] | dict(HOME=str(new_root), XDG_CONFIG_HOME=str(new_root / 'config'),
+                                               XDG_RUNTIME_DIR=str(new_root), XDG_STATE_HOME=str(new_root / 'state'))
+
+            def quick(name):
+                proc = spawn(name, ['invite', name, '--quick', '--relay', endpoint], session)
+                token = wait_for('private one-use code', lambda: re.search(
+                    r'(?m)^jwmjoin1-[a-zA-Z0-9_-]+$', (work / name).read_text()), proc, worker)[0]
+                return proc, token
+
+            def reject(token):
+                result = subprocess.run([binary, 'enroll'], env=new_env, input=token + '\n',
+                                        capture_output=True, timeout=9, text=True)
+                assert result.returncode != 0 and token not in result.stderr
+
+            # Run the controller's actual invitation flow as well as the
+            # receiving desktop's clipboard flow. Never print the code.
+            picker = spawn('invite-picker', ['pick'], session)
+            dialog('Remote Control')
+            xdo('key', 'ctrl+d')
+            dialog('Devices')
+            xdo('type', 'quick invite')
+            xdo('key', 'Return')
+            dialog('New desktop ID · e.g. office-pc')
+            xdo('type', 'temporary')
+            xdo('key', 'Return')
+            for title in ('Connection name on this computer', 'How to connect'):
+                dialog(title)
+                xdo('key', 'Return')
+            dialog('Copy a single-use invitation?')
+            xdo('key', 'Tab', 'Return')
+            dialog('Invitation copied')
+            def copied():
+                result = subprocess.run(['xclip', '-selection', 'clipboard', '-o'], env=session,
+                                        capture_output=True, timeout=3, text=True)
+                if result.returncode == 0 and re.fullmatch('jwmjoin1-[a-zA-Z0-9_-]+', result.stdout):
+                    return result.stdout
+            clipboard_code = wait_for('clipboard invitation', copied, worker, picker)
+            targets = subprocess.check_output(['xclip', '-selection', 'clipboard', '-o', '-target', 'TARGETS'],
+                                              env=session, text=True, timeout=3).splitlines()
+            assert 'x-kde-passwordManagerHint' in targets and 'SAVE_TARGETS' not in targets
+            assert subprocess.check_output(['xclip', '-selection', 'clipboard', '-o',
+                                            '-target', 'x-kde-passwordManagerHint'], env=session,
+                                           text=True, timeout=3) == 'secret'
+            assert clipboard_code not in (work / 'invite-picker').read_text() + (work / 'background').read_text()
+            xdo('key', 'Escape')
+            dialog('Remote Control')
+            xdo('key', 'Escape')
+            assert picker.wait(timeout=6) == 0
+            reject(clipboard_code)
+            cancelled, stale = quick('cancelled')
+            stop(cancelled)
+            reject(stale)
+            sender, token = quick('joined')
+            raw = base64.urlsafe_b64decode(token.split('-', 1)[1] + '===')
+            assert key.read_bytes().strip() not in raw
+            # A tampered public certificate must fail before claiming.
+            changed = 'jwmjoin1-' + base64.urlsafe_b64encode(raw[:-1] + bytes([raw[-1] ^ 1])).decode().rstrip('=')
+            reject(changed)
+            assert sender.poll() is None
+            clip = subprocess.Popen(['xclip', '-selection', 'clipboard', '-quiet', '-i'], env=new_env,
+                                    stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            cleanup.callback(stop, clip)
+            clip.stdin.write(token.encode())
+            clip.stdin.close()
+            joining = spawn('join-picker', ['pick'], new_env)
+            def new_window(title, *keys):
+                wait_for(title, lambda: subprocess.run(['xdotool', 'search', '--onlyvisible', '--name',
+                         '^' + re.escape(title) + '$'], env=new_env, capture_output=True).returncode == 0,
+                         joining, worker)
+                subprocess.run(['xdotool', 'key', *keys], env=new_env, check=True, timeout=4)
+            for shortcut, title in [('ctrl+j', 'Set up a computer'), ('ctrl+d', 'Devices')]:
+                new_window('Remote Control', shortcut)
+                new_window(title, 'ctrl+v')
+                new_window('Join from clipboard?', 'Return')  # Cancel must not consume the code
+                assert sender.poll() is None and not (new_root / 'config/jwm/remote/desktop.key').exists()
+            new_window('Remote Control', 'ctrl+v')
+            new_window('Join from clipboard?', 'Tab', 'Return')
+            new_window('Desktop joined', 'Return')
+            new_window('Remote Control', 'Escape')
+            assert joining.wait(timeout=6) == 0 and sender.wait(timeout=6) == 0
+            joined = new_root / 'config/jwm/remote'
+            assert (joined / 'relay.key').read_bytes() == key.read_bytes()
+            assert (joined / 'desktop.key').read_bytes() == (remote / 'hosts/joined.key').read_bytes()
+            assert not (new_root / 'config/systemd/user/jwm-remote-host.service').exists()
+            reject(token)
+            assert token not in (work / 'join-picker').read_text() + (work / 'background').read_text()
+            print('Quick desktop Ctrl+V, pinned TLS, consent, cancellation and single use passed.')
             profile = phone('first')
             tab = profile.pages[0]
             def post_input(grant, action):
@@ -293,6 +399,17 @@ def run(binary, work, relay_binary, jwm):
                     method: 'POST', headers: {'Content-Type': 'application/json',
                         'Authorization': 'Bearer ' + token}, body: JSON.stringify(action)
                 })).status""", [grant if isinstance(grant, str) else grant.value.json()['token'], action])
+
+            def file_request(page, grant, action, expected):
+                result = page.evaluate("""async ([token, action]) => {
+                    const response = await fetch('/files', {
+                        method: 'POST', headers: {'Content-Type': 'application/json',
+                            'Authorization': 'Bearer ' + token}, body: JSON.stringify(action)
+                    });
+                    return [response.status, response.status === 200 ? await response.json() : null];
+                }""", [grant.value.json()['token'], action])
+                assert result[0] == expected, (action['op'], result[0], expected)
+                return result[1]
 
             def query(name):
                 with socket.socket(socket.AF_UNIX) as peer:
@@ -306,9 +423,37 @@ def run(binary, work, relay_binary, jwm):
                     tab.tap(f'#jwm-keys [data-action="{action}"]')
                 assert sent.value.status == 204, (action, sent.value.status)
 
-            with tab.expect_response('**/pair') as grant:
+            def capturing():
+                state = subprocess.check_output(['xprop', '-root', '_JWM_REMOTE_CAPTURE_OWNER'],
+                                                env=session, text=True, timeout=4)
+                return 'window id #' in state
+
+            # Use the actual keys just handed off. An idle phone service
+            # must leave the sole X11 capture slot to a native relay viewer.
+            wait_for('no idle capture after invitation', lambda: not capturing(), worker)
+            route = ['--relay', 'joined@' + endpoint, '--relay-key-file', key]
+            native = spawn('native-host', ['host', '--once', '--capture-source', 'root',
+                           '--key-file', joined / 'desktop.key', *route], session)
+            wait_for('native host', lambda: 'registered at relay' in (work / 'native-host').read_text(),
+                     native, worker)
+            viewer = ['connect', '--view-only', '--jpeg', '--toggle', '--key-file', remote / 'hosts/joined.key',
+                      *route]
+            controller = spawn('native-viewer', viewer, displays['home'])
+            wait_for('native relay viewer', lambda: 'connected; view-only' in (work / 'native-viewer').read_text(),
+                     controller, native, worker)
+            assert capturing()
+            with tab.expect_response('**/pair') as busy:
                 tab.goto(bookmark)
+            assert busy.value.status == 409
+            tab.wait_for_selector('#pair-error:text("正在共享屏幕")')
+            assert tab.is_hidden('#remote') and not strip() and controller.poll() is None
+            subprocess.run([binary, *viewer], env=displays['home'], timeout=8, check=True, capture_output=True)
+            assert controller.wait(timeout=8) == 0 and native.wait(timeout=8) == 0
+            wait_for('native capture closed', lambda: not capturing(), worker)
+            with tab.expect_response('**/pair') as grant:
+                tab.tap('#connect')
             connected(tab, 'office', 'view')
+            assert capturing()
             assert tab.is_hidden('#jwm-toggle') and grant.value.json().get('jwm_shortcuts') is None
             assert post_input(grant, dict(type='jwm', action='app_launcher')) == 403
             assert '自动连接' in tab.text_content('#device-hint')
@@ -317,6 +462,8 @@ def run(binary, work, relay_binary, jwm):
             tab.tap('#disconnect')
             assert listener.recv(128) == b'STATUS=Waiting for phone'
             wait_for('no window while idle', lambda: not strip(), worker)
+            wait_for('phone capture closed', lambda: not capturing(), worker)
+            print('Native relay viewer, busy response, phone handoff and idle capture release passed.')
             tab.tap('#connect')
             connected(tab, 'office', 'view')
             assert listener.recv(128) == b'STATUS=Phone connected'
@@ -366,6 +513,8 @@ def run(binary, work, relay_binary, jwm):
             tab.wait_for_selector('#recovery-message:text("添加浏览器")')
             assert post_input(grant, dict(type='key', key='Enter')) == 423
             xdo('key', 'Escape')
+            wait_for('closed browser QR', lambda: not xdo('search', '--onlyvisible', '--name', '^Add browser$'),
+                     wm, worker)
             connected(tab, 'office', 'control')
             another = phone('second')
             peer = another.pages[0]
@@ -395,6 +544,12 @@ def run(binary, work, relay_binary, jwm):
             added = other_grant.value.json()['browser_id']
             retired = other_grant.value.json()['token']
             assert added != original and added in cli('browsers', 'office')
+            # Two active streams must leave relay capacity for API requests.
+            if tab.evaluate("""async () => typeof VideoDecoder !== 'undefined' &&
+                (await VideoDecoder.isConfigSupported({ codec: 'avc1.42C02A' })).supported"""):
+                tab.wait_for_selector('#video:visible')
+                peer.wait_for_selector('#video:visible')
+                assert tab.is_visible('#video')
             # Keep both profiles active. A fresh request from the overview
             # must not borrow the other browser's last high-detail JPEG.
             peer.tap('#zoom')
@@ -422,6 +577,8 @@ def run(binary, work, relay_binary, jwm):
             stop(wm)
             assert worker.wait(timeout=7) != 0  # systemd retries on lost lock monitoring
             assert settings.exists()
+            cli('set-permissions', 'office', added, '--allow-clipboard', '--allow-files')
+            assert 'Text' in cli('browsers', 'office')
             tab.goto('about:blank')
             ipc.unlink(missing_ok=True)
             # Simulate the login manager starting the helper before unlock.
@@ -442,8 +599,10 @@ def run(binary, work, relay_binary, jwm):
             wait_for('private JWM restart', ipc.is_socket, wm)
             assert listener.recv(128) == b'STATUS=Connecting to relay'
             assert listener.recv(128) == b'STATUS=Waiting for phone'
-            tab.goto(bookmark)
+            with tab.expect_response('**/pair') as first_grant:
+                tab.goto(bookmark)
             connected(tab, 'office', 'control')
+            assert not any(first_grant.value.json()['services'].values())
             assert listener.recv(128) == b'STATUS=Phone connected'
             another = phone('second')
             peer = another.pages[0]
@@ -451,14 +610,41 @@ def run(binary, work, relay_binary, jwm):
                 peer.goto(bookmark)
             connected(peer, 'office', 'control')
             assert added in peer.text_content('#device-hint')
+            services = other_grant.value.json()['services']
+            assert services['clipboard'] and services['files'] and sum(services.values()) == 2
+            file_request(tab, first_grant, dict(op='list'), 403)
+            # Leave a complete but unpublished upload pending until local
+            # revocation. Neither a rename nor another phone can publish it.
+            pending = file_request(peer, other_grant, dict(op='begin', name='pending.txt', size=2), 200)
+            file_request(peer, other_grant, dict(op='append', id=pending['id'], offset=0, data='b2s='), 204)
+            inbox = work / 'Downloads/JWM Remote/Inbox'
+            assert len(list(inbox.iterdir())) == 1 and not (inbox / 'pending.txt').exists()
+            finish = dict(op='finish', id=pending['id'])
+            file_request(tab, first_grant, finish, 403)
             picker = spawn('revoke-picker', ['pick'], session)
             dialog('Remote Control')
+            xdo('key', 'ctrl+d')
+            dialog('Devices')
+            xdo('type', added)
+            xdo('key', 'Return')
+            dialog('Manage browser')
+            xdo('type', 'rename')
+            xdo('key', 'Return')
+            dialog('Rename browser')
+            xdo('type', 'work-mobile')
+            xdo('key', 'Return')
+            dialog('Remote Control')
+            assert 'work-mobile' in cli('browsers', 'office')
+            assert post_input(other_grant, dict(type='move', x=.2, y=.5)) == 204
             xdo('key', 'ctrl+p')
             dialog('Phone connection')
             xdo('type', 'manage browsers office')
             xdo('key', 'Return')
             dialog('Paired browsers')
-            xdo('type', added)
+            xdo('type', 'work-mobile')
+            xdo('key', 'Return')
+            dialog('Manage browser')
+            xdo('type', 'revoke')
             xdo('key', 'Return')
             dialog('Revoke browser?')
             xdo('key', 'Tab')
@@ -471,11 +657,44 @@ def run(binary, work, relay_binary, jwm):
             assert added not in cli('browsers', 'office')
             cli('revoke-browser', 'office', original, ok=False)  # last needs route-wide consent
             assert post_input(other_grant, dict(type='move', x=.8, y=.5)) == 401
+            file_request(peer, other_grant, finish, 401)
+            wait_for('pending upload cleanup', lambda: not list(inbox.iterdir()), wm, worker)
+            assert post_input(first_grant, dict(type='move', x=.3, y=.5)) == 204
             peer.goto(bookmark)
             peer.wait_for_selector('#pair-error:text("未获授权")')
             another.close()
-            tab.reload()
+            picker = spawn('grant-picker', ['pick'], session)
+            dialog('Remote Control')
+            xdo('key', 'ctrl+d')
+            dialog('Devices')
+            xdo('type', original)
+            xdo('key', 'Return')
+            dialog('Manage browser')
+            xdo('key', 'Return')
+            dialog('Browser permissions')
+            xdo('key', 'Return')  # Clipboard
+            for confirm in (False, True):
+                dialog('Browser permissions')
+                xdo('key', 'End', 'Up', 'Return')
+                dialog('Change browser permissions?')
+                if confirm:
+                    xdo('key', 'Tab')
+                xdo('key', 'Return')
+                if not confirm:
+                    assert 'Text' not in cli('browsers', 'office')
+                    assert post_input(first_grant, dict(type='move', x=.4, y=.5)) == 204
+            dialog('Remote Control')
+            xdo('key', 'Escape')
+            assert picker.wait(timeout=6) == 0
+            assert 'Text' in cli('browsers', 'office')
+            tab.wait_for_selector('body[data-state="ended"] #connect:enabled')
+            assert post_input(first_grant, dict(type='move', x=.4, y=.5)) == 401
+            with tab.expect_response('**/pair') as changed:
+                tab.tap('#connect')
             connected(tab, 'office', 'control')
+            services = changed.value.json()['services']
+            assert services['clipboard'] and sum(services.values()) == 1
+            print('Device manager permission confirmation, invalidation and reauthorization passed.')
             print('Multi-browser QR, privacy pause, parallel control, restart and individual revocation passed.')
             cli('disable')
             assert worker.wait(timeout=6) == 0
@@ -498,6 +717,50 @@ def run(binary, work, relay_binary, jwm):
         assert page.evaluate('localStorage.length + sessionStorage.length') == 0
         page.tap('#connect')
         connected(page, 'office', 'control')
+        # A home shortcut may launch only the clean bookmark. No invitation
+        # or cached desktop data belongs in the manifest or service worker.
+        assert page.get_attribute('link[rel=manifest]', 'href') == '/app.webmanifest'
+        manifest = page.evaluate('fetch("/app.webmanifest").then(r => r.json())')
+        assert manifest['id'] == manifest['start_url'] == '/connect'
+        assert manifest['display'] == 'standalone'
+        for icon in manifest['icons']:
+            asset = page.evaluate("""async src => {
+                const r = await fetch(src);
+                const bitmap = await createImageBitmap(await r.blob());
+                return [r.headers.get('Cache-Control'), bitmap.width, bitmap.height];
+            }""", icon['src'])
+            assert asset[0] == 'no-store'
+            dimensions = asset[1:]
+            assert icon['sizes'] == f'{dimensions[0]}x{dimensions[1]}'
+        scope = page.evaluate("""Promise.race([
+            navigator.serviceWorker.ready.then(worker => worker.scope),
+            new Promise(resolve => setTimeout(() => resolve('unavailable'), 5000))])""")
+        if scope != bookmark:
+            raise AssertionError(page.evaluate('navigator.serviceWorker.register("/offline.js", {scope: "/connect"}).catch(e => e.message)'))
+        assert page.evaluate('caches.keys()') == []
+        page.tap('#focus-mode')
+        page.wait_for_selector('#remote[data-focus]')
+        wait_for('immersive mode', lambda: page.evaluate(
+            '!document.fullscreenEnabled || document.fullscreenElement?.id === "remote"'), office)
+        page.tap('#focus-mode')
+        page.wait_for_selector('#remote:not([data-focus])')
+        page.tap('#details')
+        page.tap('[aria-controls="devices-panel"]')
+        assert page.is_visible('#home-install summary')
+        page.tap('#add-device summary')
+        page.fill('#device-name', 'Home')
+        home_bookmark = other.partition('#')[0]
+        for bad in (home_bookmark + '#pair=not-a-secret', home_bookmark + '?pin=123', bookmark):
+            page.fill('#device-url', bad)
+            page.tap('#save-device')
+            assert page.evaluate('localStorage.length') == 0
+        page.fill('#device-url', home_bookmark)
+        page.tap('#save-device')
+        assert page.get_attribute('#device-list a', 'href') == home_bookmark
+        assert page.evaluate('localStorage.length') == 1
+        page.tap('#device-list button')
+        assert page.evaluate('localStorage.length') == 0
+        page.tap('#close-info')
         # Send a real IME commit through the remembered relay. Exercise
         # the full character limit across multiple X11 mapping batches.
         page.tap('#keyboard')
@@ -538,6 +801,16 @@ def run(binary, work, relay_binary, jwm):
         page.reload()
         connected(page, 'office', 'control')
         assert page.is_hidden('#bookmark-hint')
+        page.tap('#disconnect')
+        first.set_offline(True)
+        page.goto(bookmark)
+        page.get_by_text('电脑暂时离线', exact=True).wait_for()
+        assert page.locator('#screen').count() == 0
+        first.set_offline(False)
+        page.tap('a[href="/connect"]')
+        connected(page, 'office', 'control')
+        assert page.evaluate('caches.keys()') == []
+        print('PWA start URL, icons, fullscreen, offline retry, saved links and data isolation passed.')
         page.tap('#disconnect')
         page.tap('#connect')
         connected(page, 'office', 'control')

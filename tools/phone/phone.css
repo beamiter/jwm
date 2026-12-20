@@ -294,8 +294,9 @@ body:not([data-state="connected"]) #display-picker { display: none; }
 #preedit::before { content: "选词"; margin-right: .55rem; font-size: .8rem; color: var(--accent); }
 #notice { top: .75rem; max-width: calc(100% - 7rem); text-align: center; overflow-wrap: anywhere; }
 #stage { grid-row: 2; position: relative; background: #081117; overflow: hidden; }
-body:not([data-state="connected"]) #screen { visibility: hidden; }
-#surface, #screen {
+body:not([data-state="connected"]) :is(#screen, #video) { visibility: hidden; }
+#video { pointer-events: none; background: #081117; }
+#surface, #screen, #video {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -425,7 +426,51 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
   background: var(--surface);
   padding-block: .5rem;
   margin-right: -.5rem;
+  z-index: 1;
 }
+#session-panel { display: contents; }
+#session-tabs {
+  display: flex;
+  gap: .25rem;
+  border-radius: .9rem;
+  padding: .25rem;
+  background: var(--wash);
+  margin-bottom: .75rem;
+  grid-column: 1 / -1;
+}
+#session-tabs button { flex: 1; background: transparent; border: 0; color: var(--dim); }
+#session-tabs [aria-pressed="true"], .tool-actions button:first-child {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.tool-panel { grid-column: 1 / -1; display: grid; gap: .875rem; min-width: 0; }
+.tool-panel > div { min-width: 0; background: var(--control); padding: .875rem; border: 1px solid var(--line); border-radius: 1rem; }
+.tool-panel h3 { font-size: 1rem; margin: 0 0 .45rem; overflow-wrap: anywhere; }
+.tool-panel input, .tool-panel textarea, #session-info .tool-panel input {
+  width: 100%; height: auto; font-size: 1rem; padding: .5rem; resize: vertical;
+}
+.tool-panel p, .tool-panel a, .tool-panel button { overflow-wrap: anywhere; }
+.tool-actions { display: flex; flex-wrap: wrap; gap: .4rem; margin: .6rem 0; }
+.tool-actions button { flex: 1 1 auto; font-size: .875rem; padding-inline: .5rem; }
+.tool-panel p:empty { display: none; }
+#session-info .tool-panel [role="status"], #save-file { color: var(--accent); }
+#transfer-message:not(:empty) {
+  position: sticky;
+  bottom: 0;
+  background: var(--surface);
+  padding-block: .5rem;
+  border-top: 1px solid var(--line);
+}
+#outbox button { justify-content: space-between; width: 100%; font-size: .875rem; margin-top: .25rem; }
+#file-progress { display: flex; gap: .75rem; align-items: center; }
+#file-progress progress { flex: 1; min-width: 0; accent-color: var(--accent); }
+#save-file { display: block; padding-block: .75rem; }
+#add-device input, #add-device button, #wake-list { margin-top: .5rem; width: 100%; }
+.device-row { display: flex; align-items: center; gap: .4rem; margin-top: .5rem; }
+.device-row a { flex: 1; padding-block: .5rem; text-decoration: none; color: var(--accent); font-weight: 650; min-width: 0; overflow-wrap: anywhere; }
+.device-row a small { display: block; color: var(--dim); font-size: .82rem; font-weight: 400; }
+.device-row button { color: var(--danger); padding-inline: .5rem; }
+#saved-device-list:not(:empty) { border-top: 1px solid var(--line); margin-top: .75rem; }
 #info-title { margin: 0; font-size: 1.2rem; }
 #session-info dl {
   display: grid;
@@ -440,7 +485,8 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
 #session-info dt { color: var(--dim); font-size: .8rem; }
 #session-info dd { margin: .125rem 0 0; font-size: .95rem; font-weight: 650; }
 #session-info p, #session-info small { color: var(--dim); font-size: .85rem; line-height: 1.65; }
-#session-info #device-hint { color: var(--accent); overflow-wrap: anywhere; margin-bottom: .5rem; }
+#session-info #device-hint { color: var(--accent); overflow-wrap: anywhere; margin-bottom: .375rem; }
+#quality-summary { float: right; color: var(--accent); font-size: .85rem; font-variant-numeric: tabular-nums; }
 #session-info label {
   cursor: pointer;
   padding-block: .875rem;
@@ -466,6 +512,11 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
     column-gap: 1.25rem;
   }
   #session-info header { grid-column: 1 / -1; }
+  #transfer-panel:has(#clipboard-tools:not([hidden])):has(#file-tools:not([hidden])) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+  #transfer-panel > p { grid-column: 1 / -1; }
   #session-info label { margin-top: 0; padding-top: .25rem; border-top: 0; }
 }
 @media (max-height: 38rem) {

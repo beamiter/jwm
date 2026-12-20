@@ -15,12 +15,17 @@ use super::x11_capture::{
 use super::x11_input::{InputArea, InputEvent, InputInjector};
 use image::codecs::jpeg::JpegEncoder;
 use serde::Deserialize;
+use std::sync::Arc;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt as _, GetKeyboardMappingReply, KeyButMask, Window};
 use x11rb::rust_connection::RustConnection;
 use xkbcommon::xkb::keysyms;
 
+mod clipboard;
 mod unicode;
+mod video;
+pub use clipboard::PhoneClipboard;
+pub use video::{PhoneVideo, VideoPreset};
 
 const MAX_WIDTH: u16 = 1280;
 const MAX_HEIGHT: u16 = 960;
@@ -168,6 +173,9 @@ pub struct PhoneDesktop {
     source: Option<(u16, u16)>,
     previous: Option<CapturedFrame>,
     views: PhoneViews,
+    jpeg_dirty: bool,
+    revision: u64,
+    video: Option<Arc<image::RgbImage>>,
     scaler: CpuScaler,
 }
 
@@ -211,6 +219,9 @@ impl PhoneDesktop {
             source: None,
             previous: None,
             views: PhoneViews::Overview { save_data: false },
+            jpeg_dirty: false,
+            revision: 0,
+            video: None,
             scaler: CpuScaler::default(),
         })
     }
@@ -234,57 +245,91 @@ impl PhoneDesktop {
         Ok(self.frames(PhoneViews::Overview { save_data })?.overview)
     }
 
-    /// Changing bounds invalidates the XDamage gate even on a still desktop.
-    /// No browser-supplied pixel size or rectangle reaches the X11 backend.
-    pub fn frames(&mut self, views: PhoneViews) -> RemoteResult<PhoneFrames> {
+    // Both encoders use the same XDamage gate, cursor, capture area and
+    // geometry check. No browser-supplied rectangle reaches X11.
+    fn capture(&mut self, views: PhoneViews) -> RemoteResult<Option<CapturedFrame>> {
         let bounds = if views.has_detail() {
             (DETAIL_WIDTH, DETAIL_HEIGHT)
         } else {
             (MAX_WIDTH, MAX_HEIGHT)
         };
         self.capture.set_encoded_bounds(bounds.0, bounds.1);
-        let fresh = match self.capture.frame()? {
-            CaptureOutcome::Frame(frame) => Some(frame),
-            CaptureOutcome::NoChange => None,
-            CaptureOutcome::RetainedProofBlocked => return Ok(PhoneFrames::default()),
-        };
-        let recycler = self.capture.image_recycler();
-        let refresh = views.needs_refresh(self.views);
-        let Some(frame) = fresh else {
-            // A second browser can join a static high-detail stream. Encode
-            // its overview without another readback or a desktop change.
-            if refresh
-                && views.has_detail() == self.views.has_detail()
-                && let Some(previous) = &self.previous
-            {
-                let frames = encode_views(&previous.image, views, &mut self.scaler)?;
-                self.views = views;
-                return Ok(frames);
-            }
-            return Ok(PhoneFrames::default());
+        let CaptureOutcome::Frame(frame) = self.capture.frame()? else {
+            return Ok(None);
         };
         let size = (frame.source_width, frame.source_height);
-        // The phone sends normalized points without a source epoch. Never
-        // reinterpret in-flight gestures on a replacement desktop geometry.
+        // Never reinterpret in-flight gestures on a replacement desktop.
         if self.source.is_some_and(|previous| previous != size) {
             self.release()?;
             return Err("desktop size changed, restart phone sharing".into());
         }
+        self.source = Some(size);
+        Ok(Some(frame))
+    }
+
+    /// Hand off a bounded RGB snapshot to the client's encoder thread. Never
+    /// leave an X11 handle or capture allocation owned by a slow connection.
+    pub fn video_frame(
+        &mut self,
+        views: PhoneViews,
+        since: u64,
+        sample: bool,
+    ) -> RemoteResult<Option<(u64, Arc<image::RgbImage>)>> {
+        if sample && let Some(frame) = self.capture(views)? {
+            let recycler = self.capture.image_recycler();
+            if let Some(image) = changed_frame(&mut self.previous, frame, &recycler, |image| {
+                Ok(Arc::new(image.clone()))
+            })? {
+                self.video = Some(image);
+                self.jpeg_dirty = true;
+                self.revision += 1;
+            }
+        }
+        if since == self.revision {
+            return Ok(None);
+        }
+        if self.video.is_none()
+            && let Some(previous) = &self.previous
+        {
+            self.video = Some(Arc::new(previous.image.clone()));
+        }
+        Ok(self.video.clone().map(|frame| (self.revision, frame)))
+    }
+
+    /// Changing bounds invalidates the XDamage gate even on a still desktop.
+    pub fn frames(&mut self, views: PhoneViews) -> RemoteResult<PhoneFrames> {
+        let fresh = self.capture(views)?;
+        let recycler = self.capture.image_recycler();
+        let refresh = self.jpeg_dirty || views.needs_refresh(self.views);
+        let Some(frame) = fresh else {
+            // A second browser can join a static high-detail stream. Encode
+            // its overview without another readback or a desktop change.
+            if refresh
+                && let Some(image) = self
+                    .video
+                    .as_deref()
+                    .or_else(|| self.previous.as_ref().map(|p| &p.image))
+            {
+                let frames = encode_views(image, views, &mut self.scaler)?;
+                self.views = views;
+                self.jpeg_dirty = false;
+                return Ok(frames);
+            }
+            return Ok(PhoneFrames::default());
+        };
         if refresh && let Some(old) = self.previous.take() {
             recycler.recycle_image(old.image);
         }
-        let frames = encode_changed_frame(
-            &mut self.previous,
-            frame,
-            &recycler,
-            views,
-            &mut self.scaler,
-        )?;
-        if frames.overview.is_some() || frames.detail.is_some() {
+        let frames = changed_frame(&mut self.previous, frame, &recycler, |image| {
+            encode_views(image, views, &mut self.scaler)
+        })?;
+        if frames.is_some() {
             self.views = views;
+            self.jpeg_dirty = false;
+            self.revision += 1;
+            self.video = None;
         }
-        self.source = Some(size);
-        Ok(frames)
+        Ok(frames.unwrap_or_default())
     }
 
     /// Recheck the session before continuing a multi-batch text operation.
@@ -373,21 +418,20 @@ fn encode_views(
 // A forced XDamage refresh or a display without damage tracking can yield
 // the same pixels again. Compare the final, cursor-composited RGB image
 // before JPEG compression. The session still handles delivery and retries.
-fn encode_changed_frame(
+fn changed_frame<T>(
     previous: &mut Option<CapturedFrame>,
     frame: CapturedFrame,
     recycler: &CaptureImageRecycler,
-    views: PhoneViews,
-    scaler: &mut CpuScaler,
-) -> RemoteResult<PhoneFrames> {
+    render: impl FnOnce(&image::RgbImage) -> RemoteResult<T>,
+) -> RemoteResult<Option<T>> {
     if previous
         .as_ref()
         .is_some_and(|old| old.geometry_epoch == frame.geometry_epoch && old.image == frame.image)
     {
         recycler.recycle_image(frame.image);
-        return Ok(PhoneFrames::default());
+        return Ok(None);
     }
-    let frames = encode_views(&frame.image, views, scaler)?;
+    let frames = render(&frame.image)?;
     // Move the new baseline into place, returning the previous allocation
     // to capture. A scaled image may still own a full-size staging buffer.
     // In that case forget the old baseline too, so A → B → A sends both changes.
@@ -399,7 +443,7 @@ fn encode_changed_frame(
     } else {
         recycler.recycle_image(frame.image);
     }
-    Ok(frames)
+    Ok(Some(frames))
 }
 
 impl Control {
@@ -822,14 +866,16 @@ mod tests {
         recycler: &CaptureImageRecycler,
         save_data: bool,
     ) -> RemoteResult<Option<Vec<u8>>> {
-        Ok(encode_changed_frame(
-            previous,
-            frame,
-            recycler,
-            PhoneViews::Overview { save_data },
-            &mut CpuScaler::default(),
-        )?
-        .overview)
+        changed_frame(previous, frame, recycler, |image| {
+            encode_jpeg(
+                image,
+                if save_data {
+                    PhoneQuality::DataSaver
+                } else {
+                    PhoneQuality::Standard
+                },
+            )
+        })
     }
 
     #[test]

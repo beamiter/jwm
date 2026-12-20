@@ -25,7 +25,9 @@ pub type RemoteResult<T> = Result<T, RemoteError>;
 
 #[cfg(feature = "remote-h264")]
 mod adaptive_video;
+pub mod audio;
 pub mod capabilities;
+pub mod child;
 pub mod client;
 mod client_decode_queue;
 pub mod clipboard_files;
@@ -58,6 +60,7 @@ mod host_capture;
 pub mod key;
 #[cfg(feature = "remote-wayland")]
 mod keyboard_keymap;
+pub mod lan;
 pub mod messages;
 mod pacing;
 pub mod peer_history;

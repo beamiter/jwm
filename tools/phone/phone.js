@@ -4,6 +4,9 @@
   const byId = id => document.getElementById(id);
   const remote = byId("remote");
   const screen = byId("screen");
+  const video = byId("video");
+  const live = byId("live");
+  const sound = byId("sound");
   const outerStage = byId("stage");
   const stage = byId("picture");
   const surface = byId("surface");
@@ -31,13 +34,27 @@
   const retry = byId("retry");
   let session = null;
   let pageVersion = 0;
+  const standalone = () => navigator.standalone || matchMedia("(display-mode: standalone)").matches;
+  let installPrompt;
+  window.addEventListener("beforeinstallprompt", event => {
+    event.preventDefault();
+    installPrompt = event;
+    byId("install").hidden = false;
+  });
+  byId("install").addEventListener("click", async () => {
+    const prompt = installPrompt;
+    installPrompt = null;
+    byId("install").hidden = true;
+    if (prompt) await prompt.prompt().catch(() => {});
+  });
+  window.addEventListener("appinstalled", () => { byId("home-install").hidden = true; });
 
   function wantsDetail(owner) {
     return owner.zoomDetail && !saveData.checked && (factor > 1 || !!owner.monitor)
       && performance.now() >= owner.detailRetry;
   }
 
-  async function post(path, owner, data, detail = false) {
+  async function post(path, owner, data, detail = false, signal) {
     const headers = { "Content-Type": "application/json" };
     if (owner) headers.Authorization = "Bearer " + owner.token;
     if (owner?.layout && (path === "/frame" || (path === "/input" && owner.monitor && data.type !== "release"))) {
@@ -46,6 +63,9 @@
     // Confirm only an image we decoded. Zero requests a full image after
     // reconnect, visibility changes or a missing revision.
     const controller = new AbortController();
+    const cancel = () => controller.abort();
+    if (signal?.aborted) cancel();
+    signal?.addEventListener("abort", cancel, { once: true });
     if (path === "/frame") {
       headers["X-JWM-Frame"] = (owner.ready && owner.frameId) || "0";
       if (saveData.checked) headers["X-JWM-Data-Saver"] = "1";
@@ -68,6 +88,7 @@
       }
       return { code: 200, data: await response.json() };
     } finally {
+      signal?.removeEventListener("abort", cancel);
       if (path === "/frame") owner.frameRequest = null;
       clearTimeout(timer);
     }
@@ -106,9 +127,11 @@
   function end(message, disconnect = false) {
     const owner = session;
     if (!owner) return;
+    stopSound(owner);
     setDraft(null);
     session = null;
     owner.frameRequest?.abort();
+    clearPictures(owner);
     clearTimeout(owner.timer);
     clearTimeout(owner.bookmarkTimer);
     byId("bookmark-hint").hidden = true;
@@ -126,8 +149,6 @@
     zoom.disabled = true;
     owner.queue.length = 0;
     typing.blur();
-    screen.removeAttribute("src");
-    if (owner.url) URL.revokeObjectURL(owner.url);
     finished(message);
     if (owner.remembered) {
       savedPage(message, owner.remembered);
@@ -157,6 +178,15 @@
     byId("controls").hidden = !allowed;
     byId("typing-help").hidden = !allowed;
     setupShortcuts(allowed ? session.shortcuts : null);
+    const names = { clipboard: "剪贴板", files: "文件", audio: "电脑声音", wake: "唤醒", direct: "局域网直连" };
+    const extras = Object.keys(names).filter(key => allowed && session.services[key]).map(key => names[key]);
+    byId("service-list").textContent = !allowed ? "仅查看" : extras.length
+      ? "已允许 · " + extras.join("、") : "可控制 · 未开启传输、声音、唤醒或局域网直连";
+    const hint = byId("permission-hint");
+    hint.hidden = !allowed || !session.browserId;
+    if (!hint.hidden) {
+      hint.textContent = "在电脑按 Alt+R → Ctrl+D，选此浏览器 → Permissions 修改权限。保存后重连。";
+    }
     updateDisplayHint();
     if (!allowed) {
       setDraft(null);
@@ -179,8 +209,235 @@
     byId("remaining").textContent = two(Math.floor(seconds / 60)) + ":" + two(seconds % 60);
     byId("frame-time").textContent = session.ready ? session.requestMs + " ms" : "—";
     byId("frame-bytes").textContent = imageSize(session.imageBytes);
+    const stats = session.stats;
+    byId("video-rate").textContent = stats ? (stats.fps ? stats.fps + " FPS" : "画面静止")
+      : session.detail ? "高清" : saveData.checked ? "省流量" : session.streaming ? "连接中" : "静帧";
+    byId("video-bitrate").textContent = stats ? stats.kbps + " kbps" : "—";
+    byId("quality-summary").textContent = [session.video && byId("video-rate").textContent,
+      byId("frame-time").textContent].filter(Boolean).join(" · ");
     if (seconds) session.clock = setTimeout(countdown, 1000);
   }
+
+  let clearTransfer, tabVersion = 0;
+  const tabs = [...byId("session-tabs").querySelectorAll("button")];
+  function closeTools() {
+    tabVersion++;
+    clearTransfer?.();
+    clearTransfer = null;
+  }
+
+  function stopSound(owner, message = "播放系统输出，切到后台自动关闭") {
+    if (owner?.audio) {
+      owner.audio.abort();
+      owner.audio = null;
+    }
+    sound.checked = false;
+    byId("sound-hint").textContent = message;
+  }
+
+  sound.addEventListener("change", async () => {
+    const owner = session;
+    if (!sound.checked || !owner?.ready || !owner.services.audio) return stopSound(owner);
+    const controller = owner.audio = new AbortController();
+    const { signal } = controller;
+    let timer;
+    const watch = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (owner.audio === controller) stopSound(owner, "声音中断，可重新开启");
+      }, 4500);
+    };
+    try {
+      // Start Web Audio inside the user gesture, before any network await.
+      const Context = window.AudioContext || window.webkitAudioContext;
+      const ctx = new Context({ latencyHint: "interactive" });
+      signal.addEventListener("abort", () => ctx.close().catch(() => {}), { once: true });
+      byId("sound-hint").textContent = "正在连接电脑声音…";
+      watch();
+      await ctx.resume();
+      const response = await fetch("/audio", {
+        method: "POST", mode: "same-origin", credentials: "omit", redirect: "error", cache: "no-store",
+        headers: { Authorization: "Bearer " + owner.token, "Content-Type": "application/json" }, signal,
+      });
+      if (signal.aborted) return;
+      if (response.status === 429) return stopSound(owner, "其他浏览器正在播放，稍后再试");
+      if (response.status !== 200) throw new Error();
+      const reader = response.body.getReader();
+      byId("sound-hint").textContent = "正在播放系统输出";
+      let next = 0, pending = null;
+      while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (signal.aborted) return;
+        if (done) throw new Error();
+        watch();
+        // Fetch chunks need not end on a 16-bit sample boundary.
+        const bytes = new Uint8Array(value.length + (pending == null ? 0 : 1));
+        if (pending != null) bytes[0] = pending;
+        bytes.set(value, pending == null ? 0 : 1);
+        pending = bytes.length % 2 ? bytes[bytes.length - 1] : null;
+        const count = bytes.length >> 1;
+        const now = ctx.currentTime;
+        if (!count || next - now > .18) continue;
+        const samples = new DataView(bytes.buffer);
+        const buffer = ctx.createBuffer(1, Math.min(2880, count), 24000);
+        const mono = buffer.getChannelData(0);
+        for (let i = 0; i < mono.length; i++) {
+          mono[i] = samples.getInt16(2 * (count - mono.length + i), true) / 32768;
+        }
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(ctx.destination);
+        if (next < now) next = now + .06;
+        source.start(next);
+        next += buffer.duration;
+      }
+    } catch {
+      if (owner.audio === controller) stopSound(owner, "无法播放，请检查电脑的音频输出和 parec");
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+  async function selectTab(selected) {
+    closeTools();
+    const version = tabVersion;
+    for (const button of tabs) {
+      const active = selected === button;
+      button.setAttribute("aria-pressed", String(active));
+      byId(button.getAttribute("aria-controls")).hidden = !active;
+    }
+    info.scrollTop = 0;
+    const owner = session;
+    if (!owner || selected !== byId("transfer-tab")) return;
+    const { files, clipboard } = owner.services;
+    byId("file-tools").hidden = !files;
+    byId("clipboard-tools").hidden = !clipboard;
+    const hint = byId("transfer-hint");
+    hint.textContent = files && clipboard ? "" : owner.browserId && owner.control
+      ? "在电脑按 Alt+R → Ctrl+D → " + owner.browserId + " → Permissions 开通所需功能，保存后重连。"
+      : "传输需要电脑端先为可控制的浏览器授权。";
+    if (!files && !clipboard) return;
+    try {
+      const { mount } = await import("/transfer.js");
+      if (version !== tabVersion || session !== owner || !info.open || !owner.ready) return;
+      clearTransfer = mount((path, data, signal) => post(path, owner, data, false, signal), imageSize);
+    } catch {
+      if (version === tabVersion) hint.textContent = "加载失败，请检查网络再打开传输。";
+    }
+  }
+  for (const button of tabs) button.addEventListener("click", () => selectTab(button));
+
+  // Browsers isolate pairing keys by origin. Save only explicitly added
+  // public bookmark addresses, never QR fragments, queries or credentials.
+  const devicesKey = "jwm-remote-links-v1";
+  function bookmark(value) {
+    if (typeof value !== "string" || value.length > 300 || /[?#@\\\s]/.test(value)) return null;
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:" || !/^\/connect\/?$/.test(url.pathname)
+          || url.origin === location.origin || url.username || url.password) return null;
+      return url.origin + "/connect";
+    } catch { return null; }
+  }
+  function savedDevices() {
+    try {
+      const entries = JSON.parse(localStorage.getItem(devicesKey) || "[]");
+      return entries.filter(d => d && typeof d.name === "string" && d.name.length <= 40 &&
+        d.link && bookmark(d.link) === d.link).slice(0, 24);
+    } catch { return []; }
+  }
+  function writeDevices(entries) {
+    try {
+      if (entries.length) localStorage.setItem(devicesKey, JSON.stringify(entries));
+      else localStorage.removeItem(devicesKey);
+      showDevices();
+      return true;
+    } catch {
+      byId("device-message").textContent = "无法保存，请允许网站存储或退出无痕模式。";
+      return false;
+    }
+  }
+  function showDevices() {
+    const saved = savedDevices();
+    for (const container of [byId("device-list"), byId("saved-device-list")]) {
+      container.replaceChildren();
+      for (const device of saved) {
+        const row = document.createElement("div");
+        row.className = "device-row";
+        const link = document.createElement("a");
+        link.href = device.link;
+        link.rel = "noreferrer noopener";
+        link.textContent = device.name;
+        const origin = document.createElement("small");
+        origin.textContent = new URL(device.link).host;
+        link.append(origin);
+        row.append(link);
+        if (container.id === "device-list") {
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.textContent = "移除";
+          remove.setAttribute("aria-label", "移除 " + device.name);
+          remove.onclick = () => {
+            if (writeDevices(savedDevices().filter(d => d.link !== device.link))) {
+              byId("device-message").textContent = "已移除链接。若要撤销配对，请在电脑上管理浏览器。";
+            }
+          };
+          row.append(remove);
+        }
+        container.append(row);
+      }
+    }
+  }
+  byId("save-device").addEventListener("click", () => {
+    const name = byId("device-name").value.trim();
+    const link = bookmark(byId("device-url").value.trim());
+    const message = byId("device-message");
+    byId("device-url").value = "";
+    if (!name || !link) {
+      message.textContent = "请填名称和另一台电脑的 HTTPS 远控链接，结尾为 /connect，不含配对码。";
+      return;
+    }
+    const rest = savedDevices().filter(d => d.link !== link);
+    if (rest.length >= 24) { message.textContent = "最多 24 台，请先移除一台。"; return; }
+    if (writeDevices([{ name, link }, ...rest])) {
+      byId("device-name").value = "";
+      byId("add-device").open = false;
+      message.textContent = "已保存，点电脑名称即可打开。";
+    }
+  });
+  showDevices();
+  window.addEventListener("storage", event => { if (event.key === devicesKey) showDevices(); });
+
+  async function wakeComputer(id) {
+    const owner = session;
+    if (!owner?.services.wake || !owner.ready) return;
+    const target = byId("wake-targets");
+    const message = byId("wake-message");
+    const list = byId("wake-list");
+    target.replaceChildren();
+    list.disabled = true;
+    message.textContent = "正在请求…";
+    try {
+      const { code, data } = await post("/wake", owner, id ? { op: "send", id } : { op: "list" });
+      if (owner !== session) return;
+      if (code === 429) { message.textContent = "请等 5 秒再试"; return; }
+      if (code === 204 && id) {
+        message.textContent = id + " 的唤醒包已发出，请稍后检查是否上线。";
+        return;
+      }
+      if (code !== 200 || !Array.isArray(data?.targets)) throw new Error();
+      for (const name of data.targets) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = "唤醒 " + name;
+        button.onclick = () => wakeComputer(name);
+        target.append(button);
+      }
+      message.textContent = data.targets.length ? "" : "请先在电脑端 Remote Control → Wake a computer 添加设备。";
+    } catch {
+      if (owner === session) message.textContent = "操作未确认，请核对电脑的局域网和唤醒设置。";
+    } finally { list.disabled = false; }
+  }
+  byId("wake-list").addEventListener("click", () => wakeComputer());
 
   byId("details").addEventListener("click", () => {
     if (!session) return;
@@ -189,10 +446,14 @@
     linkAddress.hidden = true;
     linkMessage.textContent = "在其他浏览器中打开同一链接，首次使用需要配对。";
     info.showModal();
+    selectTab(tabs[0]);
     countdown();
   });
   byId("close-info").addEventListener("click", () => info.close());
-  info.addEventListener("close", () => clearTimeout(session?.clock));
+  info.addEventListener("close", () => {
+    closeTools();
+    clearTimeout(session?.clock);
+  });
   byId("copy-link").addEventListener("click", async () => {
     const owner = session;
     if (!owner?.remembered) return;
@@ -345,6 +606,7 @@
       });
       if (version !== pageVersion) return;
       if (code >= 500) throw new Error();
+      if (code === 423) return savedPage("电脑正在邀请新设备，请在邀请结束后重新连接。");
       if (code !== 200 || !/^[a-f0-9]{64}$/.test(data?.machine) ||
           !/^jwm-phone-v1:[a-f0-9]{64}:[a-f0-9]{64}$/.test(data.challenge) ||
           !data.challenge.startsWith("jwm-phone-v1:" + data.machine + ":")) {
@@ -396,6 +658,8 @@
       }
       const result = await post("/pair", null, proof);
       if (version !== pageVersion) return;
+      if (result.code === 409) return savedPage("电脑正在共享屏幕，请在其他远控会话结束后重新连接。配对已保留。");
+      if (result.code === 423) return savedPage("电脑正在邀请新设备，请在邀请结束后重新连接。");
       if (result.code >= 500) throw new Error();
       forgetInvitation();
       if (result.code !== 200 || !result.data?.token || !result.data.remembered) {
@@ -423,7 +687,19 @@
 
   function connected(data, showBookmark = false) {
     browserLink.hidden = !data.remembered;
+    byId("home-install").hidden = !data.remembered || !!standalone();
+    byId("connected-name").textContent = data.remembered || "临时连接";
+    byId("browser-id").textContent = data.remembered ? "" : "本次连接不会保存配对";
     if (data.remembered) {
+      const installStatus = byId("install-status");
+      const unavailable = "此浏览器未启用离线重试页。请收藏当前链接，联网后即可打开。";
+      installStatus.textContent = unavailable;
+      if ("serviceWorker" in navigator && location.pathname === "/connect") {
+        navigator.serviceWorker.register("/offline.js", { scope: "/connect", updateViaCache: "none" })
+          .then(() => navigator.serviceWorker.ready)
+          .then(() => { installStatus.textContent = "离线重试页已就绪，不会缓存桌面画面。"; })
+          .catch(() => { installStatus.textContent = unavailable; });
+      }
       document.title = data.remembered + " · JWM Remote";
       byId("device-hint").hidden = false;
       const browser = data.browser_id ? " · 浏览器 " + data.browser_id : "";
@@ -438,11 +714,24 @@
       textLimit: data.text_limit === 128 ? 128 : 32,
       unicode: data.unicode_input === true,
       zoomDetail: data.zoom_detail === true, detailRetry: 0,
+      video: data.video === "avc1.42C02A" && typeof VideoDecoder !== "undefined" &&
+        typeof EncodedVideoChunk !== "undefined" && typeof ReadableStream !== "undefined" && data.video,
+      videoRetry: 0, videoFailures: 0, directRetry: 0, baseRoute: data.relayed ? "公网中继" : "直连",
+      services: data.allow_input ? data.services || {} : {}, browserId: data.browser_id,
       until: Date.now() + data.session_seconds * 1000,
     };
-    byId("route").textContent = data.relayed ? "公网中继" : "直连";
+    byId("route").textContent = session.baseRoute;
     byId("idle-hint").textContent = `${data.idle_seconds} 秒未收到手机请求将自动断开。`;
     saveData.checked = false;
+    live.checked = !!session.video;
+    live.disabled = false;
+    sound.closest("label").hidden = !session.services.audio;
+    byId("wake-tools").hidden = !session.services.wake;
+    byId("wake-message").textContent = "";
+    byId("wake-targets").replaceChildren();
+    stopSound(session);
+    live.closest("label").hidden = byId("video-stats").hidden =
+      byId("video-bandwidth").hidden = !session.video;
     updateDisplays();
     permissions(data.allow_input === true);
     ready(false);
@@ -526,12 +815,13 @@
         interrupt();
       }
       screen.src = url;
+      video.hidden = true;
       if (owner.url) URL.revokeObjectURL(owner.url);
       owner.url = url;
       owner.detail = detail;
       byId("detail-quality").hidden = !detail;
+      byId("resolution").textContent = `${image.width} × ${image.height}`;
       if (resized) {
-        byId("resolution").textContent = `${image.width} × ${image.height}`;
         owner.width = image.width;
         owner.height = image.height;
         if (!qualityChange) {
@@ -557,6 +847,7 @@
 
   function wake(owner) {
     if (!owner.ready || document.hidden) return;
+    if (owner.streaming && !wantsVideo(owner)) owner.frameRequest?.abort();
     owner.unchanged = 0;
     const delay = activeWait(owner);
     if (!saveData.checked && !owner.polling && owner.due > performance.now() + delay) {
@@ -564,12 +855,68 @@
     }
   }
 
-  saveData.addEventListener("change", () => {
-    if (session && !saveData.checked) {
-      session.detailRetry = 0;
-      wake(session);
+  function wantsVideo(owner) {
+    return owner.video && owner.ready && !owner.detail && !wantsDetail(owner)
+      && !owner.monitor && factor === 1 && live.checked && !saveData.checked
+      && performance.now() >= owner.videoRetry;
+  }
+
+  function changeQuality() {
+    if (!session) return;
+    live.disabled = saveData.checked;
+    session.detailRetry = session.videoRetry = session.videoFailures = 0;
+    wake(session);
+    if (!session.polling) schedule(session, 0);
+  }
+  live.addEventListener("change", changeQuality);
+  saveData.addEventListener("change", changeQuality);
+
+  // Start only after a normal authorized JPEG. When leaving video force a
+  // fresh JPEG even if its revision matches the last pre-video picture.
+  async function stream(owner, current) {
+    const controller = new AbortController();
+    owner.frameRequest = controller;
+    owner.streaming = true;
+    owner.directFailed = false;
+    owner.frameId = null;
+    try {
+      const { play } = await import("/media.js");
+      if (!current() || controller.signal.aborted) return;
+      const code = await play(owner, video, controller, current, data => post("/feedback", owner, data));
+      if (!current()) return;
+      if (code === 415) {
+        owner.video = false;
+        live.checked = false;
+        live.closest("label").hidden = byId("video-stats").hidden = byId("video-bandwidth").hidden = true;
+        return;
+      }
+      if (code === 401) return expired();
+      if (code === 409 && owner.layout) return switchDisplay(null, true);
+      if (code === 423) return recover();
+      throw new Error("video unavailable");
+    } catch {
+      if (current() && wantsVideo(owner)) {
+        const now = performance.now();
+        if (owner.directFailed) {
+          owner.directRetry = now + 60000;
+          owner.videoRetry = 0;
+        } else {
+          // A transient busy worker or a lost initial request shouldn't
+          // cost a whole interaction. Space out repeated failures on JPEG.
+          if (!video.hidden && now - owner.frameStart >= 5000) owner.videoFailures = 0;
+          owner.videoRetry = now + [900, 2000, 5000, 15000][Math.min(3, owner.videoFailures++)];
+        }
+        // Stop sending input until a fresh frame confirms the connection.
+        if (!video.hidden) recover();
+      }
+    } finally {
+      owner.streaming = false;
+      delete video.dataset.target;
+      delete video.dataset.fps;
+      if (session === owner) byId("route").textContent = owner.baseRoute;
+      owner.stats = owner.frameRequest = null;
     }
-  });
+  }
 
   // Only one frame request or decode at a time. Never replay input on reconnect.
   async function poll(owner) {
@@ -582,6 +929,11 @@
     const detail = wantsDetail(owner);
     try {
       const start = owner.frameStart = performance.now();
+      if (wantsVideo(owner)) {
+        await stream(owner, current);
+        backoff = 0;
+        return;
+      }
       const { code, data, frameId } = await post("/frame", owner, undefined, detail);
       if (!current()) return;
       if (code === 401) return expired();
@@ -727,7 +1079,9 @@
           if (owner === session && owner.generation === generation && owner.ready) showInputWait(owner);
         }, 450);
       }
-      const { code } = await post("/input", owner, action).catch(() => ({ code: 0 }));
+      const local = owner.directInput;
+      const request = local ? local(action) : post("/input", owner, action);
+      const { code } = await request.catch(() => ({ code: 0 }));
       clearTimeout(delay);
       if (session !== owner) return;
       if (code === 401) return expired();
@@ -756,7 +1110,8 @@
         switchDisplay(null, true);
       } else if (code === 204) {
         if (action.type !== "release") wake(owner);
-      } else if (!code || code >= 500) {
+      } else if (!code || code === 410 || code >= 500) {
+        if (local) owner.directRetry = performance.now() + 60000;
         recover();
       } else {
         interrupt();
@@ -797,7 +1152,17 @@
     }
   }
 
+  function clearPictures(owner) {
+    video.hidden = true;
+    video.width = video.height = 0;
+    screen.removeAttribute("src");
+    if (owner.url) URL.revokeObjectURL(owner.url);
+    owner.url = owner.frameId = null;
+  }
+
   function pause() {
+    stopSound(session);
+    if (info.open) info.close();
     if (session.sending) session.uncertain = true;
     ready(false);
     saveInterruptedLine();
@@ -806,6 +1171,7 @@
     session.generation++;
     session.unchanged = 0;
     session.frameRequest?.abort();
+    clearPictures(session);
     interrupt();
     typing.blur();
   }
@@ -917,13 +1283,24 @@
     if (gesture || dragArmed) interrupt();
     typing.blur();
     remote.toggleAttribute("data-focus", enabled);
+    if (!enabled && document.fullscreenElement === remote) document.exitFullscreen().catch(() => {});
     fitSurface();
     focusMode.title = enabled ? "展开工具栏" : "收起工具栏";
     focusMode.setAttribute("aria-label", focusMode.title);
     mark.hidden = true;
   }
   focusMode.addEventListener("click", () => {
-    if (session?.ready) setFocusMode(!remote.hasAttribute("data-focus"));
+    if (!session?.ready) return;
+    const enter = !remote.hasAttribute("data-focus");
+    setFocusMode(enter);
+    // Hide the controls even on phones without the element fullscreen API.
+    if (enter && document.fullscreenEnabled && !standalone()) {
+      remote.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+    }
+  });
+  document.addEventListener("fullscreenchange", () => {
+    if (!document.fullscreenElement && remote.hasAttribute("data-focus")) setFocusMode(false);
+    if (session) fitSurface();
   });
   window.addEventListener("keydown", event => {
     if (event.key === "Escape" && remote.hasAttribute("data-focus")) setFocusMode(false);
@@ -1882,6 +2259,12 @@
     });
     invitation = /^#pair=([a-f0-9]{64})$/.exec(location.hash)?.[1];
     if (location.hash || location.pathname !== "/connect") history.replaceState(null, "", "/connect");
+    // A temporary PIN page is never an install target. Drop the QR fragment
+    // before advertising a clean, reusable start URL to the browser.
+    const manifest = document.createElement("link");
+    manifest.rel = "manifest";
+    manifest.href = "/app.webmanifest";
+    document.head.append(manifest);
     if (invitation) invitationTimer = setTimeout(() => {
       forgetInvitation();
       if (!session && !byId("connect").disabled) savedPage("请扫描电脑上的新二维码。");

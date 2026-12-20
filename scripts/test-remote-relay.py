@@ -7,12 +7,14 @@ import os
 import re
 import runpy
 import secrets
+import select
 import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -262,6 +264,66 @@ def check_phone_reload(binary, mappings, key, server, relay, command, log):
     probe('--phone-id')
 
 
+def check_companion(binary, source, display, route, start, command, log, relay, wrong):
+    """Switch a real viewer from a private LAN transport to a waiting relay."""
+    with socket.socket() as reserve:
+        reserve.bind(('127.0.0.1', 0))
+        lan = reserve.getsockname()
+    addr = f'{lan[0]}:{lan[1]}'
+    host = start('dual', 'host', '--display', source, '--capture-source', 'root',
+                 '--lan-listen', addr, *route())
+    wait_for('private LAN listener', lambda: 'listening on ' + addr in log('dual'), host, relay)
+    wait_for('companion relay', lambda: 'registered at relay' in log('dual'), host, relay)
+    options = ['connect', '--view-only', '--display', display, '--jpeg']
+    failed = command(binary, *options, '--prefer-lan', addr, *route(key=wrong), check=False)
+    require(failed.returncode and 'LAN connected' in failed.stderr and 'using relay' not in failed.stderr,
+            'authentication error triggered a fallback')
+    command(binary, 'profile', 'save', 'local-first', '--', 'connect', '--prefer-lan', addr, *route())
+    saved = json.loads(command(binary, 'profile', 'show', 'local-first').stdout)
+    require(saved['connection']['prefer_lan'] == addr, 'lost the local route')
+    # A one-shot TCP hop lets us cut only the direct path without killing
+    # the desktop, modifying firewall rules or dropping the relay.
+    with socket.socket() as bridge:
+        bridge.bind(('127.0.0.1', 0))
+        bridge.listen()
+        bridge.settimeout(8)
+        endpoint = f'127.0.0.1:{bridge.getsockname()[1]}'
+        toggle = [*options, '--toggle', '--prefer-lan', endpoint, '--reconnect-attempts', '2', *route()]
+        viewer = start('switched', *toggle)
+        downstream, _ = bridge.accept()
+        bridge.close()
+        with downstream, socket.create_connection(lan, timeout=4) as upstream:
+            cut = threading.Event()
+
+            def forward():
+                while not cut.is_set():
+                    for peer in select.select([upstream, downstream], [], [], .05)[0]:
+                        data = peer.recv(65536)
+                        if not data:
+                            return
+                        (upstream if peer is downstream else downstream).sendall(data)
+
+            copier = threading.Thread(target=forward, daemon=True)
+            copier.start()
+            try:
+                wait_for('LAN playback', lambda: 'connected; view-only' in log('switched'), viewer, host, relay)
+                other = command(binary, *options, *route(), check=False)
+                require(other.returncode and 'another viewer is already connected' in other.stderr, other.stderr)
+                wait_for('relay after busy viewer', lambda: log('dual').count('registered at relay') >= 2,
+                         viewer, host, relay)
+            finally:
+                cut.set()
+                copier.join(timeout=2)
+    wait_for('automatic switch to relay', lambda: log('switched').count('connected; view-only') == 2,
+             viewer, host, relay)
+    require('LAN unreachable; using relay' in log('switched'), log('switched'))
+    command(binary, *toggle)
+    require(viewer.wait(timeout=8) == 0, 'switched viewer did not stop cleanly')
+    host.terminate()
+    require(host.wait(timeout=6) == 0, 'dual listener did not stop')
+    print('LAN preference, credential failure, shared admission and mid-session relay recovery passed.')
+
+
 def run(binary, directory, *, nat=False, external_relay=None, relay_key_file=None, require_public=False):
     env = {k: v for k, v in os.environ.items()
            if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'WAYLAND_SOCKET')
@@ -419,6 +481,8 @@ def run(binary, directory, *, nat=False, external_relay=None, relay_key_file=Non
             check_traffic()
         standby.terminate()
         require(standby.wait(timeout=5) == 0, 'waiting host did not shut down cleanly')
+        if not nat:
+            check_companion(binary, source, display, route, start, command, log, relay, wrong)
         for path in directory.glob('*.stderr'):
             for key in (desktop, relay_key, wrong):
                 require(key.read_bytes().strip() not in path.read_bytes(), 'key material in logs')

@@ -5,6 +5,9 @@ use super::{
     device::{Device, Proof},
     http::Request,
     lock::LockGuard,
+    media::{Receipt, Subscription},
+    permissions::Permissions,
+    services::Services,
     shortcuts::{self, NativeInput},
 };
 use jwm::remote::{
@@ -16,7 +19,7 @@ use jwm::remote::{
     },
 };
 use serde::Deserialize;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -31,6 +34,13 @@ pub(super) enum Reply {
     Status(u16),
     Json(Vec<u8>),
     Jpeg(u32, Arc<Vec<u8>>),
+    Stream(Arc<Subscription>),
+    #[cfg(feature = "remote-direct")]
+    Direct(Arc<Subscription>, std::net::Ipv4Addr, Vec<u8>),
+    Pixels(u64, Arc<image::RgbImage>),
+    Service(Arc<Services>, String, Vec<u8>),
+    Audio(Arc<Services>, Arc<()>),
+    Claim(std::os::unix::net::UnixStream),
 }
 
 #[derive(Default)]
@@ -213,6 +223,54 @@ struct Client {
     checked_layout: Instant,
     received_frame: bool,
     quality: PhoneQuality,
+    video: Weak<Subscription>,
+    #[cfg(feature = "remote-direct")]
+    probe: Weak<Subscription>,
+    permissions: Permissions,
+    services: Arc<Services>,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.services.revoke();
+    }
+}
+
+// X11Capture owns the screen-wide capture inhibitor. An idle automatic
+// phone service must not prevent a native viewer using this same screen.
+// Acquire before displaying secrets or issuing grants, never on a public
+// GET, challenge, or failed proof. Keep the approved monitor across opens.
+pub(super) struct Desktop {
+    monitor: Option<String>,
+    allow_input: bool,
+    current: Option<PhoneDesktop>,
+}
+
+impl Desktop {
+    pub(super) fn new(monitor: Option<String>, allow_input: bool) -> Self {
+        Self {
+            monitor,
+            allow_input,
+            current: None,
+        }
+    }
+
+    pub(super) fn acquire(&mut self) -> RemoteResult<()> {
+        if self.current.is_none() {
+            self.current = Some(PhoneDesktop::connect(
+                None,
+                self.monitor.as_deref(),
+                self.allow_input,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn active(&mut self) -> RemoteResult<&mut PhoneDesktop> {
+        self.current
+            .as_mut()
+            .ok_or_else(|| "No active phone capture.".into())
+    }
 }
 
 pub(super) struct Session {
@@ -222,22 +280,23 @@ pub(super) struct Session {
     drag: Option<(Option<String>, Instant)>,
     device: Option<Device>,
     checked_device: Instant,
-    allow_input: bool,
+    temporary_permissions: Permissions,
     jwm_shortcuts: bool,
     relayed: bool,
     window: Option<PhoneWindow>,
-    desktop: PhoneDesktop,
+    desktop: Desktop,
     guard: LockGuard,
     last_lock_check: Instant,
     last_capture: Option<Instant>,
+    last_video: Option<Instant>,
+    audio: Weak<()>,
     cached: FrameCache,
 }
 
 impl Session {
     pub(super) fn new(
         pin: String,
-        allow_input: bool,
-        desktop: PhoneDesktop,
+        desktop: Desktop,
         guard: LockGuard,
         window: Option<PhoneWindow>,
         relayed: bool,
@@ -253,8 +312,8 @@ impl Session {
             grant,
             device,
             checked_device: now,
-            allow_input,
-            jwm_shortcuts: allow_input && guard.supports_shortcuts(),
+            temporary_permissions: Permissions::default(),
+            jwm_shortcuts: desktop.allow_input && guard.supports_shortcuts(),
             window,
             relayed,
             desktop,
@@ -264,13 +323,35 @@ impl Session {
             clients: vec![],
             invitation: None,
             last_capture: None,
+            last_video: None,
+            audio: Weak::new(),
             cached: FrameCache::default(),
         }
     }
 
+    pub(super) fn temporary_permissions(mut self, permissions: Permissions) -> Self {
+        self.temporary_permissions = permissions;
+        self
+    }
+
     fn release(&mut self) -> RemoteResult<()> {
         self.drag = None;
-        self.desktop.release()
+        if let Some(desktop) = &mut self.desktop.current {
+            desktop.release()?;
+        }
+        Ok(())
+    }
+
+    fn standby(&mut self) {
+        if self.clients.is_empty()
+            && self.invitation.is_none()
+            && self.automatic().is_some()
+            && self.desktop.current.take().is_some()
+        {
+            self.cached = FrameCache::default();
+            self.last_capture = None;
+            self.last_video = None;
+        }
     }
 
     fn remove_client(&mut self, index: usize) -> RemoteResult<()> {
@@ -290,6 +371,7 @@ impl Session {
         if self.clients.is_empty() {
             if self.automatic().is_some() {
                 self.window = None;
+                self.standby();
                 super::access::status("Waiting for phone");
             }
             if self.device.is_none() {
@@ -325,7 +407,15 @@ impl Session {
             }
         } else if requested {
             self.check_lock()?;
+            if self.desktop.acquire().is_err() {
+                self.device.as_mut().unwrap().refuse_invite();
+                return Ok(());
+            }
             self.release()?;
+            for client in &mut self.clients {
+                client.services.revoke();
+                client.services = Services::new(client.permissions);
+            }
             let device = self.device.as_mut().unwrap();
             if let Some(url) = device.invite() {
                 let mut window = PhoneWindow::new(
@@ -334,7 +424,7 @@ impl Session {
                         device.code().ok_or("Missing browser code")?,
                     ),
                     &device.fingerprint,
-                    self.allow_input,
+                    self.desktop.allow_input,
                     Some(&device.name),
                     false,
                 )?;
@@ -373,7 +463,10 @@ impl Session {
                         self.device
                             .as_ref()
                             .and_then(|d| d.member(id))
-                            .is_none_or(|m| client.control && !m.control)
+                            .is_none_or(|m| {
+                                client.control
+                                    && (!m.control || client.permissions != m.permissions)
+                            })
                     })
             {
                 self.disconnect(index)?;
@@ -390,9 +483,24 @@ impl Session {
             self.release()?;
         }
         if now.duration_since(self.last_lock_check) >= LOCK_POLL {
-            self.check_lock()?;
+            if self.clients.is_empty() && self.invitation.is_none() && self.automatic().is_some() {
+                self.guard.check_standby()?;
+                self.last_lock_check = Instant::now();
+            } else {
+                self.check_lock()?;
+            }
         }
-        self.invitations(now)?;
+        let mut joining = false;
+        if let Some(gate) = self.device.as_mut().and_then(|d| d.join.as_mut()) {
+            gate.poll(self.clients.is_empty() && self.invitation.is_none(), || {
+                self.desktop.acquire().is_ok()
+            })?;
+            joining = gate.occupied();
+        }
+        if !joining {
+            self.invitations(now)?;
+            self.standby();
+        }
         // All capture and XTEST requests go through this check on the same
         // thread. Closing the window takes precedence over queued requests.
         if let Some(window) = &mut self.window {
@@ -402,11 +510,11 @@ impl Session {
                 .map(|c| c.grant.progress(now))
                 .max_by_key(|(_, seconds, _)| *seconds)
                 .unwrap_or_else(|| self.grant.progress(now));
-            let control = self.allow_input
+            let control = self.desktop.allow_input
                 && (self.clients.is_empty() || self.clients.iter().any(|c| c.control));
             window.phone_clients(self.clients.len(), control);
             if !window.poll(paired, seconds, attempts)? {
-                self.desktop.release()?;
+                self.release()?;
                 if let Some(grant) = self.automatic() {
                     super::access::disable(grant, true)?;
                 }
@@ -424,6 +532,26 @@ impl Session {
 
     pub(super) fn handle(&mut self, request: Request) -> RemoteResult<Reply> {
         let now = Instant::now();
+        if request.path == "/join" {
+            let Some(claim) = self
+                .device
+                .as_mut()
+                .and_then(|d| d.join.as_mut())
+                .and_then(|gate| gate.claim(request.bearer.as_deref()))
+            else {
+                return Ok(Reply::Status(401));
+            };
+            self.check_lock()?;
+            return Ok(Reply::Claim(claim));
+        }
+        if self
+            .device
+            .as_ref()
+            .and_then(|d| d.join.as_ref())
+            .is_some_and(|g| g.occupied())
+        {
+            return Ok(Reply::Status(423));
+        }
         if request.path == "/challenge" {
             let Some(device) = &mut self.device else {
                 return Ok(Reply::Status(404));
@@ -444,7 +572,7 @@ impl Session {
                     self.device = None;
                     (
                         None,
-                        self.allow_input,
+                        self.desktop.allow_input,
                         std::mem::replace(&mut self.grant, Grant::Standby),
                     )
                 }
@@ -460,7 +588,8 @@ impl Session {
                         }
                         return Ok(Reply::Status(401));
                     }
-                    let control = self.allow_input && device.member(&id).is_some_and(|m| m.control);
+                    let control =
+                        self.desktop.allow_input && device.member(&id).is_some_and(|m| m.control);
                     if device.ticket().is_none() {
                         self.close_invitation()?;
                     }
@@ -481,7 +610,25 @@ impl Session {
             let Grant::Paired { token, .. } = &grant else {
                 unreachable!()
             };
-            let layout = self.desktop.layout();
+            if let Err(error) = self.desktop.acquire() {
+                // A saved browser stays paired when a desktop viewer owns
+                // the screen. Do not disturb the native viewer or the relay.
+                let busy = error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists);
+                return Ok(Reply::Status(if busy { 409 } else { 503 }));
+            }
+            let layout = self.desktop.active()?.layout();
+            let permissions = match (&browser, control) {
+                (_, false) => Permissions::default(),
+                (Some(id), true) => self
+                    .device
+                    .as_ref()
+                    .and_then(|d| d.member(id))
+                    .map(|m| m.permissions)
+                    .unwrap_or_default(),
+                (None, true) => self.temporary_permissions,
+            };
             let info = serde_json::json!({
                 "token": token, "browser_id": browser, "allow_input": control, "relayed": self.relayed,
                 "session_seconds": SESSION_LIMIT.as_secs(), "idle_seconds": IDLE.as_secs(),
@@ -491,6 +638,8 @@ impl Session {
                 "text_limit": MAX_PHONE_TEXT_CHARS,
                 "unicode_input": control,
                 "zoom_detail": true,
+                "video": "avc1.42C02A",
+                "services": permissions.advertised(),
                 "layout": layout,
             });
             self.clients.push(Client {
@@ -501,6 +650,11 @@ impl Session {
                 checked_layout: now,
                 received_frame: false,
                 quality: PhoneQuality::Standard,
+                video: Weak::new(),
+                #[cfg(feature = "remote-direct")]
+                probe: Weak::new(),
+                permissions,
+                services: Services::new(permissions),
             });
             // A lock could have appeared since the last periodic check.
             // Do not hand out the bearer or restore focus over a lock screen.
@@ -512,7 +666,7 @@ impl Session {
             {
                 self.window = Some(PhoneWindow::automatic_phone(
                     &device.name,
-                    self.allow_input,
+                    self.desktop.allow_input,
                 )?);
                 super::access::status("Phone connected");
             }
@@ -531,6 +685,78 @@ impl Session {
         else {
             return Ok(Reply::Status(401));
         };
+        self.handle_client(index, request, now)
+    }
+
+    // The local path is tied to one HTTPS-authorized offer. No token, target
+    // address or general HTTP request is accepted over the data channel.
+    #[cfg(feature = "remote-direct")]
+    pub(super) fn channel(
+        &mut self,
+        sub: &Arc<Subscription>,
+        op: super::direct::Operation,
+    ) -> RemoteResult<Reply> {
+        use super::direct::Operation;
+        if self.invitation.is_some() {
+            return Ok(Reply::Status(423));
+        }
+        let current = Arc::downgrade(sub);
+        let start = matches!(op, Operation::Start);
+        let Some(index) = self.clients.iter().position(|c| {
+            if start {
+                c.probe.ptr_eq(&current)
+            } else {
+                c.video.ptr_eq(&current)
+            }
+        }) else {
+            return Ok(Reply::Status(410));
+        };
+        let client = &mut self.clients[index];
+        let now = Instant::now();
+        if client.grant.expired(now)
+            || !client.control
+            || !client.received_frame
+            || client.permissions.direct.is_none()
+        {
+            return Ok(Reply::Status(401));
+        }
+        let Grant::Paired { last, .. } = &mut client.grant else {
+            return Ok(Reply::Status(401));
+        };
+        *last = now;
+        let (path, body) = match op {
+            Operation::Start => {
+                client.probe = Weak::new();
+                client.video = current;
+                client.quality = PhoneQuality::Standard;
+                return Ok(Reply::Status(204));
+            }
+            Operation::Input(body) => ("/input", body),
+            Operation::Feedback(body) => ("/feedback", body),
+        };
+        self.handle_client(
+            index,
+            Request {
+                method: "POST".into(),
+                path: path.into(),
+                bearer: None,
+                frame_id: None,
+                save_data: false,
+                detail: false,
+                check_layout: sub.check_layout,
+                body,
+                keep_alive: false,
+            },
+            now,
+        )
+    }
+
+    fn handle_client(
+        &mut self,
+        index: usize,
+        request: Request,
+        now: Instant,
+    ) -> RemoteResult<Reply> {
         // Never capture the local QR or let remote input operate the dialog.
         if self.invitation.is_some() && request.path != "/disconnect" {
             return Ok(Reply::Status(423));
@@ -542,36 +768,27 @@ impl Session {
         // Clients opting into local crops must discard a stale layout.
         // Check promptly on view switches and cropped input, at most once
         // a second during passive viewing. Repeated 409s cover lost replies.
-        if request.check_layout {
-            if client.layout.is_none() {
-                return Ok(Reply::Status(409));
-            }
-            let interval = if request.frame_id == Some(0) || request.path == "/input" {
-                Duration::from_millis(100)
-            } else {
-                Duration::from_secs(1)
-            };
-            if now.duration_since(client.checked_layout) >= interval {
-                client.checked_layout = now;
-                if self.desktop.layout() != client.layout {
-                    client.layout = None;
-                    if self
-                        .drag
-                        .as_ref()
-                        .is_some_and(|(owner, _)| *owner == client.browser)
-                    {
-                        self.release()?;
-                    }
-                    return Ok(Reply::Status(409));
-                }
-            }
+        if request.check_layout
+            && !self.layout_valid(
+                index,
+                now,
+                request.frame_id == Some(0) || request.path == "/input",
+            )?
+        {
+            return Ok(Reply::Status(409));
         }
+        let client = &mut self.clients[index];
         match request.path.as_str() {
             "/disconnect" => {
                 self.disconnect(index)?;
                 Ok(Reply::Status(204))
             }
             "/frame" => {
+                client.video = Weak::new();
+                #[cfg(feature = "remote-direct")]
+                {
+                    client.probe = Weak::new();
+                }
                 client.quality = if request.detail {
                     PhoneQuality::Detail
                 } else if request.save_data {
@@ -584,6 +801,62 @@ impl Session {
                     self.clients[index].received_frame = true;
                 }
                 Ok(reply)
+            }
+            #[cfg(feature = "remote-direct")]
+            "/direct" => {
+                let Some(ip) = client.permissions.direct else {
+                    return Ok(Reply::Status(403));
+                };
+                if !client.control || !client.received_frame || client.video.upgrade().is_none() {
+                    return Ok(Reply::Status(403));
+                }
+                if client.probe.upgrade().is_some() {
+                    return Ok(Reply::Status(429));
+                }
+                let sub = Subscription::new(request.check_layout);
+                client.probe = Arc::downgrade(&sub);
+                Ok(Reply::Direct(sub, ip, request.body))
+            }
+            "/stream" => {
+                if !client.received_frame {
+                    return Ok(Reply::Status(422));
+                }
+                let subscription = Subscription::new(request.check_layout);
+                #[cfg(feature = "remote-direct")]
+                {
+                    client.probe = Weak::new();
+                }
+                client.video = Arc::downgrade(&subscription);
+                client.quality = PhoneQuality::Standard;
+                Ok(Reply::Stream(subscription))
+            }
+            "/feedback" => {
+                let Ok(receipt) = serde_json::from_slice::<Receipt>(&request.body) else {
+                    return Ok(Reply::Status(400));
+                };
+                let accepted = client.video.upgrade().is_some_and(|s| s.feedback(receipt));
+                Ok(Reply::Status(if accepted { 204 } else { 409 }))
+            }
+            "/audio" => {
+                if !client.permissions.audio || !client.control || !client.received_frame {
+                    return Ok(Reply::Status(403));
+                }
+                let services = client.services.clone();
+                if self.audio.upgrade().is_some() {
+                    return Ok(Reply::Status(429));
+                }
+                self.check_lock()?;
+                let slot = Arc::new(());
+                self.audio = Arc::downgrade(&slot);
+                Ok(Reply::Audio(services, slot))
+            }
+            "/clipboard" | "/files" | "/wake" => {
+                if !client.control || !client.received_frame {
+                    return Ok(Reply::Status(403));
+                }
+                let services = client.services.clone();
+                self.check_lock()?;
+                Ok(Reply::Service(services, request.path, request.body))
             }
             "/input" => {
                 if !client.received_frame {
@@ -612,7 +885,7 @@ impl Session {
                 }
                 self.check_lock()?;
                 let mut unlocked = Ok(());
-                let result = self.desktop.input(input, || {
+                let result = self.desktop.active()?.input(input, || {
                     unlocked = self.guard.check();
                     unlocked.is_ok()
                 });
@@ -627,6 +900,63 @@ impl Session {
         }
     }
 
+    fn layout_valid(&mut self, index: usize, now: Instant, urgent: bool) -> RemoteResult<bool> {
+        let client = &mut self.clients[index];
+        if client.layout.is_none() {
+            return Ok(false);
+        }
+        let interval = Duration::from_millis(if urgent { 100 } else { 1000 });
+        if now.duration_since(client.checked_layout) >= interval {
+            client.checked_layout = now;
+            if self.desktop.active()?.layout() != client.layout {
+                client.layout = None;
+                if self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|(owner, _)| *owner == client.browser)
+                {
+                    self.release()?;
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    // Called only by the owner after active(). An internal timer is never
+    // browser activity. A real receipt or input must refresh the idle lease.
+    pub(super) fn video(
+        &mut self,
+        subscription: &Arc<Subscription>,
+        since: u64,
+    ) -> RemoteResult<Reply> {
+        let current = Arc::downgrade(subscription);
+        let Some(index) = self.clients.iter().position(|c| c.video.ptr_eq(&current)) else {
+            return Ok(Reply::Status(401));
+        };
+        if self.invitation.is_some() {
+            return Ok(Reply::Status(423));
+        }
+        let now = Instant::now();
+        if subscription.check_layout && !self.layout_valid(index, now, false)? {
+            return Ok(Reply::Status(409));
+        }
+        let sample = self
+            .last_video
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(15));
+        if sample {
+            self.check_lock()?;
+            self.last_video = Some(now);
+        }
+        let views = PhoneViews::requested_by(self.clients.iter().map(|client| client.quality));
+        Ok(
+            match self.desktop.active()?.video_frame(views, since, sample)? {
+                Some((revision, image)) => Reply::Pixels(revision, image),
+                None => Reply::Status(204),
+            },
+        )
+    }
+
     fn native_input(&mut self, body: &[u8]) -> RemoteResult<Reply> {
         let Ok(NativeInput::Jwm { action }) = serde_json::from_slice(body) else {
             return Ok(Reply::Status(400));
@@ -637,7 +967,7 @@ impl Session {
         if !self.jwm_shortcuts
             || self.last_capture.is_none()
             || self.cached.revision == 0
-            || self.desktop.prepare_shortcut().is_err()
+            || self.desktop.active()?.prepare_shortcut().is_err()
         {
             return Ok(Reply::Status(422));
         }
@@ -659,7 +989,7 @@ impl Session {
             self.check_lock()?;
             self.last_capture = Some(now);
             let views = PhoneViews::requested_by(self.clients.iter().map(|client| client.quality));
-            frames = self.desktop.frames(views)?;
+            frames = self.desktop.active()?.frames(views)?;
         }
         Ok(self.cached.reply(now, frames, detail, confirmed))
     }

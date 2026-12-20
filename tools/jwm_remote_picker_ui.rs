@@ -56,10 +56,21 @@ pub fn choose(title: &str, rows: &[String]) -> RemoteResult<Option<usize>> {
 }
 
 pub fn choose_at(title: &str, rows: &[String], selected: usize) -> RemoteResult<Option<usize>> {
+    choose_with_shortcuts(title, rows, selected, vec![])
+}
+
+/// Use the same Ctrl bindings in the Hub and in nested device lists.
+pub fn choose_with_shortcuts(
+    title: &str,
+    rows: &[String],
+    selected: usize,
+    shortcuts: Vec<(usize, u8, &'static str)>,
+) -> RemoteResult<Option<usize>> {
     if rows.is_empty() {
         return Ok(None);
     }
     let mut dialog = choices(title, rows, selected, false)?;
+    dialog.shortcuts = shortcuts;
     match dialog.run(&[])? {
         Answer::Choice(index) => Ok(Some(index)),
         _ => Ok(None),

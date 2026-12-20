@@ -2,23 +2,31 @@
 //! Only the local user chooses the display and input permissions.
 pub(super) mod access;
 mod device;
+#[cfg(feature = "remote-direct")]
+mod direct;
+mod files;
 mod http;
+pub(crate) mod join;
 pub(crate) mod lock;
+mod media;
+mod permissions;
+mod services;
 mod session;
 mod setup;
 mod shortcuts;
 mod transport;
+pub(crate) mod wake;
 
 use super::{RelayArgs, picker_ui::PhoneWindow};
 use clap::Args;
+use jwm::remote::RemoteResult;
 use jwm::remote::relay::{Endpoint, PhoneRelay};
 use jwm::remote::relay_setup::{current_remote_dir, relay_key_path};
-use jwm::remote::{RemoteResult, phone_desktop::PhoneDesktop};
 use nix::net::if_::InterfaceFlags;
 use qrcode::{QrCode, render::unicode::Dense1x2};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject};
-pub(super) use setup::share_dialog;
+pub(super) use setup::{PairedBrowser, share_dialog};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
@@ -67,6 +75,10 @@ pub(super) struct PhoneArgs {
     /// Grant pointer and keyboard control. Omit for view-only.
     #[arg(long)]
     allow_input: bool,
+    /// Optional services for a temporary control session. For remembered
+    /// browsers use phone-access set-permissions.
+    #[command(flatten)]
+    permissions: permissions::Permissions,
     /// Share only this active RandR monitor (default: entire X11 desktop).
     #[arg(long, value_name = "NAME")]
     monitor: Option<String>,
@@ -215,6 +227,12 @@ fn server_config(
 }
 
 pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
+    if !args.permissions.empty() {
+        if args.remember || args.forget || !args.allow_input {
+            return Err("Extra services require --allow-input for a temporary session. For saved browsers use phone-access set-permissions.".into());
+        }
+        args.permissions.check()?;
+    }
     if args.gui
         && args.remember
         && let Some(access) = access::read()?
@@ -257,10 +275,16 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
     } else {
         lock::LockGuard::detect()?
     };
-    let desktop = PhoneDesktop::connect(None, args.monitor.as_deref(), args.allow_input)?;
+    let mut desktop = session::Desktop::new(args.monitor.clone(), args.allow_input);
+    if !automatic {
+        desktop.acquire()?;
+    }
     let mut device = None;
     let (incoming, config, fingerprint, authority, loopback) = if args.relay.relay.is_some() {
-        let Endpoint::Relay { target, key_file } = args.relay.endpoint(None)? else {
+        let Endpoint::Relay {
+            target, key_file, ..
+        } = args.relay.endpoint(None)?
+        else {
             return Err("missing phone relay target".into());
         };
         let host = match &args.public_host {
@@ -331,15 +355,8 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
         let device = device
             .filter(|d| d.access.is_some())
             .ok_or("Missing saved phone access")?;
-        let session = session::Session::new(
-            String::new(),
-            args.allow_input,
-            desktop,
-            guard,
-            None,
-            true,
-            Some(device),
-        );
+        let session =
+            session::Session::new(String::new(), desktop, guard, None, true, Some(device));
         access::status("Waiting for phone");
         return transport::serve(incoming, config, &authority, session);
     }
@@ -372,15 +389,8 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
         None
     };
     drop(qr);
-    let session = session::Session::new(
-        pin,
-        args.allow_input,
-        desktop,
-        guard,
-        window,
-        relayed,
-        device,
-    );
+    let session = session::Session::new(pin, desktop, guard, window, relayed, device)
+        .temporary_permissions(args.permissions);
     transport::serve(incoming, config, &authority, session)
 }
 

@@ -123,10 +123,14 @@ impl Candidate {
             if let Connection::Relay {
                 target,
                 relay_key_file,
+                prefer_lan,
                 ..
             } = &profile.connection
             {
                 relay = Some((target.clone(), relay_key_file.clone()));
+                if prefer_lan.is_some() {
+                    detail.push_str(" · LAN first");
+                }
             }
             if profile.viewer.view_only {
                 detail.push_str(" · View only");
@@ -325,6 +329,12 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
         );
         let phone = rows.len();
         rows.push("Share with phone…  |  Use trusted Wi-Fi or an Internet relay".to_owned());
+        let wake = rows.len();
+        rows.push("Wake a computer…  |  Send or set up Wake-on-LAN".to_owned());
+        let join = rows.len();
+        rows.push("Join from clipboard   Ctrl+V  |  Single-use computer invitation".to_owned());
+        let devices = rows.len();
+        rows.push("Devices   Ctrl+D  |  Manage computers, browsers and wake targets".to_owned());
         let restore = rows.len();
         rows.push(
             "Restore connections…  |  Set up this computer from an encrypted backup".to_owned(),
@@ -365,7 +375,11 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
                     .unwrap_or(StreamQuality::High)
             })
             .collect();
-        let mut shortcuts = vec![(restore, b'r', "Restore   Ctrl+R")];
+        let mut shortcuts = vec![
+            (devices, b'd', "Devices   Ctrl+D"),
+            (join, b'v', "Join   Ctrl+V"),
+            (restore, b'r', "Restore   Ctrl+R"),
+        ];
         if let Some(backup) = backup {
             shortcuts.push((backup, b'b', "Back up   Ctrl+B"));
         }
@@ -410,6 +424,18 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
         };
         let result = match selection {
             Selection::Open(index) if index == add => add_connection(&directory, &entries),
+            Selection::Open(index) if index == wake => super::phone::wake::dialog(),
+            Selection::Open(index) if index == join || index == devices => {
+                let result = if index == join {
+                    super::relay_cli::join_clipboard()
+                } else {
+                    manage_devices(&directory, &entries, now)
+                };
+                if !super::phone::can_return_to_hub() {
+                    return Ok(());
+                }
+                result
+            }
             Selection::Open(index) if index == phone => {
                 let result = super::phone::share_dialog();
                 if !super::phone::can_return_to_hub() {
@@ -479,11 +505,82 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
     }
 }
 
+fn manage_devices(directory: &Path, entries: &[Candidate], now: u64) -> RemoteResult<()> {
+    use super::phone::{PairedBrowser, wake};
+    let saved: Vec<_> = entries
+        .iter()
+        .filter_map(|c| {
+            let (name, profile) = c.saved.as_ref()?;
+            Some((name, profile, c.computer(now)))
+        })
+        .collect();
+    let mut rows: Vec<_> = saved
+        .iter()
+        .map(|(name, _, computer)| format!("Computer · {name}  |  {}", computer.detail))
+        .collect();
+    let first_browser = rows.len();
+    let browsers = PairedBrowser::all();
+    if let Ok(list) = &browsers {
+        rows.extend(list.iter().map(PairedBrowser::row));
+    } else {
+        rows.push("Browsers unavailable  |  See details".into());
+    }
+    let first_wake = rows.len();
+    let targets = wake::targets();
+    if let Ok(list) = &targets {
+        rows.extend(
+            list.iter()
+                .map(|(id, ip)| format!("Wake · {id}  |  Via {ip}")),
+        );
+    } else {
+        rows.push("Wake targets unavailable  |  See details".into());
+    }
+    let actions = rows.len();
+    rows.extend([
+        "Quick invite…  |  Copy a two-minute code for a new desktop".to_owned(),
+        "Join from clipboard…   Ctrl+V  |  Use a single-use invitation".to_owned(),
+        "Add connection…   Ctrl+N  |  Save a computer".to_owned(),
+        "Phone connection…   Ctrl+P  |  Pair a browser or change automatic access".to_owned(),
+        "Add a wake target…  |  Register a computer on this LAN".to_owned(),
+    ]);
+    let Some(index) = picker_ui::choose_with_shortcuts(
+        "Devices",
+        &rows,
+        0,
+        vec![
+            (actions + 1, b'v', "Join   Ctrl+V"),
+            (actions + 2, b'n', "+ Add   Ctrl+N"),
+            (actions + 3, b'p', "Phone   Ctrl+P"),
+        ],
+    )?
+    else {
+        return Ok(());
+    };
+    if index < first_browser {
+        let (name, profile, computer) = saved.into_iter().nth(index).unwrap();
+        return manage(directory, name, profile, computer);
+    }
+    if index < first_wake {
+        return browsers?[index - first_browser].manage();
+    }
+    if index < actions {
+        return wake::manage(&targets?[index - first_wake].0);
+    }
+    match index - actions {
+        0 => super::relay_cli::quick_invite(directory),
+        1 => super::relay_cli::join_clipboard(),
+        2 => add_connection(directory, entries),
+        3 => super::phone::share_dialog(),
+        _ => wake::add_dialog(),
+    }
+}
+
 fn quick_guide() -> RemoteResult<()> {
     picker_ui::notice(
         "Remote Control guide",
         "\
 Ctrl+J   Set up a computer, invite another desktop or move connections.\n\
+Ctrl+D   Manage computers, browsers and wake targets.    Ctrl+V   Join by code.\n\
 Ctrl+P   Share with a phone. Choose permissions before scanning the QR code.\n\
 Ctrl+N   Add a known ID, SSH destination, LAN address or relay route.\n\
 Ctrl+B   Back up saved relay connections.    Ctrl+R   Restore a backup.\n\n\
@@ -594,21 +691,35 @@ fn manage(
     } else {
         "Control requested"
     };
-    let clipboard = if original.viewer.clipboard {
-        "Clipboard on"
-    } else {
-        "Clipboard off"
+    let mut copies = crate::access_ui::Clipboard {
+        enabled: original.viewer.clipboard,
+        mode: original.viewer.clipboard_mode,
+        direction: original.viewer.clipboard_direction,
     };
-    let actions = [
-        format!("Connection details  |  {access} · {clipboard}"),
+    let clipboard = copies.summary();
+    let mut actions = vec![
+        format!("Connection details  |  {access} · {}", target.label()),
         "Rename connection…  |  Change its local name only".into(),
         if computer.is_relay {
             "Check connection…  |  Verify this relay ID and local key permissions".into()
         } else {
             "Check connection…  |  Test this address without opening a desktop".into()
         },
-        "Remove from Saved…  |  Keep desktop keys and history".into(),
+        format!("Clipboard…  |  {clipboard}"),
     ];
+    if let Connection::Relay { prefer_lan, .. } = &original.connection {
+        let route = prefer_lan.map_or_else(
+            || "Relay only".into(),
+            |a| format!("Prefer {a} · Relay fallback"),
+        );
+        actions.push(format!("Network route…  |  {route}"));
+    }
+    let options = (!matches!(original.connection, Connection::Ssh { .. })).then_some(actions.len());
+    if options.is_some() {
+        actions
+            .push("Connect with options…  |  Sound or automatic recovery for this session".into());
+    }
+    actions.push("Remove from Saved…  |  Keep desktop keys and history".into());
     let Some(choice) = picker_ui::choose(&format!("Options · {name}"), &actions)? else {
         return Ok(());
     };
@@ -633,6 +744,73 @@ fn manage(
         2 => {
             unchanged_profile(directory, name, original)?;
             return check_connection(original, computer);
+        }
+        3 => {
+            let mut profile = original.clone();
+            if !copies.choose(original.viewer.clipboard_file_limit > 0)? {
+                return Ok(());
+            }
+            profile.viewer.clipboard = copies.enabled;
+            profile.viewer.clipboard_mode = copies.mode;
+            profile.viewer.clipboard_direction = copies.direction;
+            if profile == *original {
+                return Ok(());
+            }
+            return confirm_change(
+                directory,
+                name,
+                original,
+                profile,
+                "Change clipboard sharing?",
+                &format!(
+                    "{}\nApplies on the next connection. The desktop must also allow this. Copied contents may be shared automatically.",
+                    copies.summary()
+                ),
+            );
+        }
+        4 if computer.is_relay => return change_route(directory, name, original),
+        index if Some(index) == options => {
+            let rows = [
+                "Sound  |  Listen to desktop output if allowed".to_owned(),
+                "Automatic recovery  |  Retry up to twice after transport loss".to_owned(),
+                "Sound + automatic recovery  |  Both, for this session only".to_owned(),
+            ];
+            let Some(mode) = picker_ui::choose("Connection options", &rows)? else {
+                return Ok(());
+            };
+            let sound = if mode == 1 {
+                "Sound off"
+            } else {
+                "Request system sound including calls. Requires a recent host."
+            };
+            let recovery = if mode == 0 {
+                "Recovery off"
+            } else {
+                "Retry twice after transport loss and clean teardown. Each attempt checks the routes and authenticates again."
+            };
+            if picker_ui::confirm_action(
+                "Connect with options?",
+                &format!(
+                    "{name} · {access} · {clipboard}\n{sound}\n{recovery}\nThese options apply to this session only."
+                ),
+                "Connect",
+            )? {
+                unchanged_profile(directory, name, original)?;
+                let mut command = picker_command(original)?;
+                if let Command::Connect {
+                    reconnect_attempts,
+                    audio,
+                    ..
+                } = &mut command
+                {
+                    if mode != 0 {
+                        *reconnect_attempts = 2;
+                    }
+                    *audio = mode != 1;
+                    return run(command);
+                }
+            }
+            return Ok(());
         }
         _ => {
             if !picker_ui::confirm_action(
@@ -661,6 +839,62 @@ fn manage(
         None => store.remove(name)?,
     }
     Ok(())
+}
+
+fn confirm_change(
+    directory: &Path,
+    name: &str,
+    original: &Profile,
+    updated: Profile,
+    title: &str,
+    detail: &str,
+) -> RemoteResult<()> {
+    let updated = validated_profile(updated)?;
+    if updated != *original
+        && picker_ui::confirm_action(title, &format!("{name}\n{detail}"), "Save")?
+    {
+        unchanged_profile(directory, name, original)?.save(name, &updated, true)?;
+    }
+    Ok(())
+}
+
+fn change_route(directory: &Path, name: &str, original: &Profile) -> RemoteResult<()> {
+    let mut updated = original.clone();
+    let Connection::Relay { prefer_lan, .. } = &mut updated.connection else {
+        return Ok(());
+    };
+    let choices = [
+        "Relay only  |  Never try a local address".into(),
+        "Prefer LAN…  |  Use the relay when the desktop LAN is unreachable".into(),
+    ];
+    let Some(index) =
+        picker_ui::choose_at("Network route", &choices, usize::from(prefer_lan.is_some()))?
+    else {
+        return Ok(());
+    };
+    let detail = if index == 1 {
+        let current = prefer_lan.map(|a| a.to_string()).unwrap_or_default();
+        let Some(address) = picker_ui::prompt("Private desktop IPv4 address or IP:port", &current)?
+        else {
+            return Ok(());
+        };
+        let endpoint = jwm::remote::lan::address(address.trim())?;
+        *prefer_lan = Some(endpoint);
+        format!(
+            "Try {endpoint} on this LAN before the relay.\nEnable LAN + relay on the desktop. Both routes require its usual desktop key."
+        )
+    } else {
+        *prefer_lan = None;
+        "Use the relay only.".to_owned()
+    };
+    confirm_change(
+        directory,
+        name,
+        original,
+        updated,
+        "Change network route?",
+        &detail,
+    )
 }
 
 fn check_connection(profile: &Profile, computer: Computer) -> RemoteResult<()> {
@@ -811,6 +1045,7 @@ fn local_profile(dir: &Path, id: &str, quality: StreamQuality) -> RemoteResult<P
         target,
         relay_key_file: relay,
         key_file: Some(desktop),
+        prefer_lan: None,
     };
     profile.viewer.quality = quality;
     validated_profile(profile)
@@ -1114,6 +1349,7 @@ mod tests {
             target,
             key_file,
             relay_key_file,
+            ..
         } = &saved.connection
         else {
             panic!("expected relay connection")

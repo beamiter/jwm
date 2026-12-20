@@ -187,6 +187,8 @@ pub enum MessageKind {
     WaylandPopupRevokeAck = 52,
     WaylandResumableControl = 53,
     WaylandControlPrepare = 54,
+    /// One negotiated 20 ms mono desktop-output block. Host to viewer only.
+    Audio = 55,
 }
 
 impl TryFrom<u8> for MessageKind {
@@ -246,6 +248,7 @@ impl TryFrom<u8> for MessageKind {
             52 => Ok(Self::WaylandPopupRevokeAck),
             53 => Ok(Self::WaylandResumableControl),
             54 => Ok(Self::WaylandControlPrepare),
+            55 => Ok(Self::Audio),
             21 => Ok(Self::ClipboardRestrict),
             22 => Ok(Self::ClipboardRestricted),
             other => Err(ProtocolError::UnknownMessageKind(other)),
@@ -850,11 +853,12 @@ mod tests {
             (52, MessageKind::WaylandPopupRevokeAck),
             (53, MessageKind::WaylandResumableControl),
             (54, MessageKind::WaylandControlPrepare),
+            (55, MessageKind::Audio),
         ] {
             assert_eq!(MessageKind::try_from(tag).unwrap(), kind);
             assert_eq!(u8::from(kind), tag);
         }
-        for tag in (0..=u8::MAX).filter(|tag| !(1..=54).contains(tag)) {
+        for tag in (0..=u8::MAX).filter(|tag| !(1..=55).contains(tag)) {
             assert!(
                 matches!(MessageKind::try_from(tag), Err(ProtocolError::UnknownMessageKind(rejected)) if rejected == tag),
                 "unallocated application message kind {tag} must be rejected"
