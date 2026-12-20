@@ -118,6 +118,9 @@ else:
     text=fixture.edit_setting(config.read_text(),"status_bar","show_bar","false")
     text=fixture.edit_setting(text,"desktop_shell","enabled","false",required=False)
     text=fixture.edit_setting(text,"behavior","compositor","true")
+    # Read-only CPU / memory / network labels poll real runner state every
+    # two seconds. Disable only those unrelated dynamic labels in this profile.
+    text=fixture.edit_setting(text,"behavior","resource_rows","false")
     text=fixture.edit_setting(text,"appearance","ui_theme",json.dumps(args.optics_theme))
     text=fixture.edit_setting(text,"animation","enabled","false")
     config.write_text("# retained personal configuration note\n"+text)
@@ -234,6 +237,7 @@ else:
         time.sleep(.5)
         expected_env=tomllib.loads(config.read_text())
         assert expected_env["animation"]["enabled"] is False
+        assert expected_env["behavior"]["resource_rows"] is False
         for cycle in range(2):
             if cycle:
                 mode_frame("local")
