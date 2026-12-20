@@ -3112,7 +3112,19 @@ impl<C: CompositorConnection> Compositor<C> {
         // after it — otherwise the glass would show an undimmed desktop inside
         // a dimmed one. Forced rather than lazy for the same reason.
         if !overlay.locked && !solid {
-            self.capture_glass_backdrop(ui);
+            eprintln!("GLASS_PANEL_RECT {x:.3} {y:.3} {panel_w:.3} {panel_h:.3}");
+            // Diagnostic only: the private fixture arms this after proving
+            // settled post-scrim material and an isolated corner paint.
+            let staged = std::env::var_os("JWM_GLASS_DIAG_REUSE_MARKER")
+                .is_some_and(|path| std::path::Path::new(&path).exists());
+            if staged
+                && let Some((_, cached)) = self.glass_backdrop_cache.as_ref()
+            {
+                self.glass_backdrop = Some(*cached);
+                eprintln!("GLASS_CASE_REUSE");
+            } else {
+                self.capture_glass_backdrop(ui);
+            }
         }
 
         unsafe {
