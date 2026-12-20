@@ -1641,6 +1641,9 @@ impl<C: CompositorConnection> Compositor<C> {
         ]);
         let plan = roi::plan(footprint, screen, &sizes, material.refraction)?;
         let texture = self.blur_passes_with_roi(None, levels, Some(&plan))?;
+        if std::env::var_os("JWM_PRIVATE_ROI_ADMISSION").is_some() {
+            eprintln!("GLASS_PRODUCT_LOCAL_BOUND {footprint:?}");
+        }
         log::trace!(target: "x11_glass_roi", "scoped Control Center blur: {footprint:?}");
         Some(PanelGlassBackdrop {
             texture,
@@ -3252,6 +3255,16 @@ impl<C: CompositorConnection> Compositor<C> {
                     })
                 })
         };
+        if std::env::var_os("JWM_PRIVATE_ROI_ADMISSION").is_some() {
+            eprintln!(
+                "GLASS_PRODUCT_ADMISSION center={} lock={} solid={} side={} window={} full={} osd={} shade={} recording={} switches={} sliders={} screen={}x{} bounds={:?} levels={:?} allocated={} scene={}",
+                overlay.control_center, overlay.locked, solid, overlay.side_preview.is_some(),
+                overlay.window_preview.is_some(), self.glass_backdrop.is_some(), !self.osd_slot.is_empty(),
+                !self.monitor_shades.is_empty(), self.recording_active, switches_fit(), sliders_fit(),
+                self.screen_w, self.screen_h, bounds, ui.glass.map(|p| p.blur_levels),
+                self.blur_fbos.len(), self.scene_fbo.is_some(),
+            );
+        }
         let scoped_glass = if overlay.control_center
             && !overlay.locked
             && !solid
