@@ -4400,3 +4400,85 @@ fn native_knowledge_reopens_exact_document_from_a_cold_process() {
     println!("KNOWLEDGE_COLD phase={phase} pid={}", std::process::id());
     window.destroy();
 }
+
+#[test]
+#[ignore = "requires distinct processes on private X11 with Poppler"]
+fn diagnostic_native_knowledge_pdf_cold_page() {
+    const PDF: &[u8] = include_bytes!("../../../jwm_pdf/tests/fixtures/layout.pdf");
+    let isolated = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(isolated.starts_with(std::env::temp_dir()));
+    let source = isolated.join("knowledge-cold-pdf-source");
+    let phase = std::env::var("JWM_KNOWLEDGE_COLD_PHASE").unwrap();
+    assert!(matches!(phase.as_str(), "save" | "restore"));
+    let initial = phase == "save";
+    let launch = if initial {
+        assert!(session::load().is_none());
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("Reference.PDF"), PDF).unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("PDF cold page workspace").unwrap();
+        text_workspace::attach_root(&mut store, space, &source).unwrap();
+        source.clone()
+    } else {
+        let saved = session::load().expect("save phase persisted the session");
+        assert!(saved.show_collected && saved.document_id.is_some());
+        assert_eq!(saved.pdf_page, Some(2), "saved PDF page before launching");
+        let other = isolated.join("unrelated-browser-location");
+        fs::create_dir_all(&other).unwrap();
+        other
+    };
+    gtk::init().unwrap();
+    gtk::Settings::default().unwrap().set_property("gtk-enable-animations", false);
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeColdPdfDiagnostic")
+        .flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(&app, &launch, &launch, &[], &crate::copy_ui::CopyBuffer::default());
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    let pdf_panel = named("jwm-knowledge-pdf");
+    let page: gtk::Label = named("jwm-knowledge-pdf-page").downcast().unwrap();
+    let picture: gtk::Picture = named("jwm-knowledge-pdf-picture").downcast().unwrap();
+    let pdf_text: gtk::TextView = named("jwm-knowledge-pdf-text").downcast().unwrap();
+    let next: gtk::Button = named("jwm-knowledge-pdf-next").downcast().unwrap();
+    let mode: gtk::ToggleButton = named("jwm-knowledge-mode-collected").downcast().unwrap();
+    if initial {
+        let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+        let list = find(widget, &|list: &gtk::ListView| {
+            list.model().and_downcast::<gtk::MultiSelection>().is_some_and(|sel|
+                sel.model().and_downcast::<crate::row_model::FileRowModel>().is_some())
+        }).unwrap();
+        let selection = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+        let title = crate::browser_title(source.as_os_str());
+        until(|| selection.n_items()==1 && window.title().as_deref()==Some(title.as_str()), "the exact PDF is listed in Files");
+        assert!(selection.select_item(0,true));
+        action("win.knowledge-add-file");
+        until(|| add.is_mapped() && add.is_sensitive(),"can add the single selected PDF");
+        add.emit_clicked();
+        until(|| page.text()=="1 / 3" && picture.paintable().is_some() && next.is_sensitive(), "first PDF page appears");
+        next.emit_clicked();
+    } else {
+        action("win.knowledge");
+    }
+    until(|| {
+        let b=pdf_text.buffer();
+        pdf_panel.is_mapped() && picture.paintable().is_some() && page.text()=="2 / 3"
+            && b.text(&b.start_iter(),&b.end_iter(),false)=="Rotated evidence"
+    }, "the exact second PDF page texture and text appear");
+    assert!(mode.is_active());
+    let saved = session::load().expect("the PDF selection is persisted");
+    let space = SpaceId::from_raw(saved.space_id.unwrap());
+    assert_eq!(saved.pdf_page,Some(2),"persisted page after exact texture");
+    let store = Store::from_environment().unwrap();
+    let docs=store.documents(space,None).unwrap();
+    assert_eq!(docs.len(),1);
+    assert_eq!(docs[0].path,source.join("Reference.PDF"));
+    assert_eq!(saved.document_id.as_deref(),Some(docs[0].id.as_str()));
+    let roots=store.roots(space).unwrap();
+    assert_eq!(roots.len(),1);
+    assert_eq!(roots[0].path,source);
+    println!("KNOWLEDGE_PDF_COLD phase={phase} page=2 pid={}",std::process::id());
+    window.destroy();
+}
