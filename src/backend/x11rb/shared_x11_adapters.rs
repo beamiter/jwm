@@ -371,6 +371,57 @@ where
     }
 
     fn clear_window_damage(&self, damage_id: u32) -> Result<(), String> {
+        if std::env::var_os("JWM_DIAG_GLASS_DAMAGE_PARTS").is_some()
+            && let Ok(parts) = self.generate_id()
+            && self.xfixes_create_region(parts, &[]).is_ok()
+        {
+            let start = std::time::Instant::now();
+            let subtract = self.damage_subtract(damage_id, 0u32, parts);
+            if let Ok(cookie) = subtract {
+                let result = cookie.check();
+                if result.is_ok() {
+                    let fetched = self
+                        .xfixes_fetch_region(parts)
+                        .map_err(|e| e.to_string())
+                        .and_then(|cookie| cookie.reply().map_err(|e| e.to_string()));
+                    match fetched {
+                        Ok(reply) => {
+                            let bounds = reply.extents;
+                            let entries = (reply.rectangles.len() <= 64).then(|| {
+                                reply
+                                    .rectangles
+                                    .iter()
+                                    .map(|r| {
+                                        [
+                                            i32::from(r.x),
+                                            i32::from(r.y),
+                                            i32::from(r.width),
+                                            i32::from(r.height),
+                                        ]
+                                    })
+                                    .collect::<Vec<_>>()
+                            });
+                            eprintln!(
+                                "GLASS_NATIVE_DAMAGE_PARTS id={} count={} rect={},{},{},{} us={} parts={entries:?}",
+                                damage_id,
+                                reply.rectangles.len(),
+                                bounds.x,
+                                bounds.y,
+                                bounds.width,
+                                bounds.height,
+                                start.elapsed().as_micros()
+                            );
+                        }
+                        Err(error) => eprintln!("GLASS_NATIVE_DAMAGE_PARTS_FETCH_FAILED {error}"),
+                    }
+                }
+                let _ = self.xfixes_destroy_region(parts);
+                // After checking a sent subtract, never send a second clear:
+                // it might consume a newer paint that arrived while fetching.
+                return result.map_err(|e| format!("damage_subtract with parts: {e}"));
+            }
+            let _ = self.xfixes_destroy_region(parts);
+        }
         self.damage_subtract(damage_id, 0u32, 0u32)
             .map(|_| ())
             .map_err(|e| format!("damage_subtract: {e}"))
