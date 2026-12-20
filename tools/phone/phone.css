@@ -217,7 +217,7 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
 body:not([data-state="connected"]) #display-picker { display: none; }
 #display-hint { overflow-wrap: anywhere; margin-bottom: .5rem; }
 #pointer-mode, #view-mode { color: var(--accent); padding-inline: .5rem; font-size: .8rem; }
-#pointer-mode { gap: .3rem; margin-left: .25rem; }
+#pointer-mode { gap: .3rem; margin-left: .25rem; min-width: 44px; }
 #pointer-mode .icon { width: 1.1rem; }
 #pointer-mode[aria-pressed="true"] { background: var(--soft); border-color: var(--accent); }
 #pad-drag { width: 44px; padding-inline: .1rem; font-size: .8rem; }
