@@ -1,0 +1,31 @@
+name: Files Knowledge cold restore on native Wayland
+on:
+  push:
+    branches: [diag/files-knowledge-cold-wayland-dec21]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      RUSTUP_TOOLCHAIN: '1.92.0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - run: |
+          git diff --exit-code 0f6d4106ffcb2413030be3ed3b367721827859a2 HEAD -- crates/jwm_files/src
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth weston
+      - run: |
+          cargo test --locked --no-run
+          bash -n tests/diag-knowledge-cold-wayland.sh
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+            bash tests/diag-knowledge-cold-wayland.sh
+        working-directory: crates/jwm_files
