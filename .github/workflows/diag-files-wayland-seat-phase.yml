@@ -1,0 +1,39 @@
+name: Repeat full native Wayland smoke on master product with independent seats
+on:
+  push:
+    branches: [diag/files-wayland-seat-stock-dec21]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.92.0
+      - name: Install same Linux GUI dependencies as the existing Files workflow
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev weston xvfb xauth xdotool xclip x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils dbus-x11 ffmpeg poppler-utils qpdf
+      - name: Compile GTK and run every stock Wayland smoke assertion
+        working-directory: crates/jwm_files
+        run: |
+          set -euo pipefail
+          bash -n tests/wayland-smoke.sh
+          cargo test --locked --no-run
+          for pass in 1 2; do
+            log="$RUNNER_TEMP/files-wayland-receipt-$pass.log"
+            bash tests/wayland-smoke.sh | tee "$log"
+            grep -Fx 'Private Weston compositor deliberately renewed before independent tab tests' "$log"
+            grep -F 'test tab_transfer_acceptance::native_moves_never_displayed_guarded_tabs_and_refuses_replacements ... ok' "$log"
+            grep -F 'test tabs::tests::native_reorders_tabs_and_closes_inactive_without_reloading_view ... ok' "$log"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: files-wayland-seat-phases
+          path: ${{ runner.temp }}/files-wayland-receipt-*.log
