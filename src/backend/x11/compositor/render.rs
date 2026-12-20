@@ -1596,6 +1596,68 @@ impl<C: CompositorConnection> Compositor<C> {
         }
     }
 
+    // Private diagnostic only. The actual card still uses the full owned cache.
+    // Both executions read the same default back buffer after this frame's scrim.
+    fn diag_witness_glass_roi(&self, palette: &UiPalette, bounds: [f32; 4]) {
+        use super::diag_frame_glass_roi as roi;
+        let [x, y, w, h] = bounds;
+        let Some(glass) = palette.glass else { return };
+        let Some((cache_fbo, cache_texture)) = self.glass_backdrop_cache else { return };
+        let Some((scene_fbo, _)) = self.scene_fbo else { return };
+        if self.glass_backdrop != Some(cache_texture) || self.blur_fbos.is_empty() {
+            return;
+        }
+        let screen = [self.screen_w, self.screen_h];
+        let levels = (glass.blur_levels as usize).clamp(1, self.blur_fbos.len());
+        let sizes: Vec<_> = self.blur_fbos[..levels].iter().map(|f| [f.w, f.h]).collect();
+        let bounds = roi::Rect([
+            x.floor().max(0.0) as u32,
+            y.floor().max(0.0) as u32,
+            (x + w).ceil().min(screen[0] as f32) as u32,
+            (y + h).ceil().min(screen[1] as f32) as u32,
+        ]);
+        let Some(plan) = roi::plan(bounds, screen, &sizes, glass.refraction) else { return };
+        let [x, y, right, top] = plan.copy.0.map(|n| n as i32);
+        let bytes = ((right - x) as usize) * ((top - y) as usize) * 4;
+        let mut full = vec![0; bytes];
+        let mut limited = vec![0; bytes];
+        unsafe {
+            let scissor = self.gl.is_enabled(glow::SCISSOR_TEST);
+            if scissor { self.gl.disable(glow::SCISSOR_TEST); }
+            let read = |fbo, pixels: &mut [u8]| {
+                self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+                self.gl.read_pixels(
+                    x, y, right - x, top - y, glow::RGBA, glow::UNSIGNED_INT_2_10_10_10_REV,
+                    glow::PixelPackData::Slice(Some(pixels)),
+                );
+            };
+            read(cache_fbo, &mut full);
+            // Eliminate accidental reuse of stock intermediates outside the ROI.
+            for fbo in std::iter::once(scene_fbo).chain(self.blur_fbos[..levels].iter().map(|v| v.fbo)) {
+                self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo));
+                self.gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.977, 0.022, 0.911, 0.333]);
+            }
+            let blurred = self.diag_blur_passes_from_fbo(None, levels, Some(&plan));
+            read(self.blur_fbos[0].fbo, &mut limited);
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            if scissor { self.gl.enable(glow::SCISSOR_TEST); }
+            let error = self.gl.get_error();
+            let mismatch = full.chunks_exact(4).zip(limited.chunks_exact(4))
+                .filter(|(a, b)| a != b).count();
+            let sum_area = |rect: roi::Rect| {
+                let [x0, y0, x1, y1] = rect.0;
+                (x1 - x0) as u64 * (y1 - y0) as u64
+            };
+            eprintln!(
+                "GLASS_ROI_SHADOW frame={}x{} panel={:?} levels={} texels={} differences={} gl_error={} scene={}/{} unique_reference={}",
+                screen[0], screen[1], bounds.0, levels, bytes / 4, mismatch, error,
+                sum_area(plan.down[0]), u64::from(screen[0]) * u64::from(screen[1]),
+                full.chunks_exact(4).any(|v| v != &full[..4]),
+            );
+            assert_eq!(blurred, Some(self.blur_fbos[0].texture));
+        }
+    }
+
     /// Copy a blurred frame into the owned backdrop cache and return the
     /// texture the panels should sample.
     ///
@@ -3113,6 +3175,9 @@ impl<C: CompositorConnection> Compositor<C> {
         // a dimmed one. Forced rather than lazy for the same reason.
         if !overlay.locked && !solid {
             self.capture_glass_backdrop(ui);
+            if std::env::var_os("JWM_PRIVATE_GLASS_ROI_SHADOW").is_some() {
+                self.diag_witness_glass_roi(ui, [x, y, panel_w, panel_h]);
+            }
         }
 
         unsafe {
