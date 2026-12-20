@@ -455,6 +455,11 @@ impl<C: CompositorConnection> Compositor<C> {
     }
 
     pub(crate) fn push_toast(&mut self, toast: crate::backend::api::ToastNotification) {
+        // Diagnostic control only: ask for a current scene before the first
+        // new toast borrows a backdrop baked by the preceding panel pass.
+        if self.system_ui.as_ref().is_some_and(|overlay| overlay.control_center && !overlay.locked) {
+            self.invalidate_glass_backdrop();
+        }
         let removed = self.toast_stack.push(toast, std::time::Instant::now());
         self.free_toast_textures(&removed);
         self.needs_render = true;
