@@ -3112,6 +3112,7 @@ impl<C: CompositorConnection> Compositor<C> {
         // after it — otherwise the glass would show an undimmed desktop inside
         // a dimmed one. Forced rather than lazy for the same reason.
         if !overlay.locked && !solid {
+            eprintln!("GLASS_PANEL_RECT {x:.3} {y:.3} {panel_w:.3} {panel_h:.3}");
             self.capture_glass_backdrop(ui);
         }
 
