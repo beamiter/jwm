@@ -21,6 +21,10 @@ use std::{
 pub(crate) const VISIBLE_LIMIT: usize = 128;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 256;
+// Keep more normal and small thumbnails without spending the extra slots on
+// larger requests. The existing byte limit still applies to every raster.
+const SMALL_CACHE_EDGE: u32 = 56;
+const SMALL_CACHE_ENTRIES: usize = 512;
 
 /// Opt-in process aggregates; cache and mailbox peaks are per loader, not sums.
 /// Decoder successes can still fail final route/version checks or be discarded
@@ -122,7 +126,7 @@ pub(crate) fn diagnostics_snapshot() -> Option<DiagnosticsSnapshot> {
         max_cache_entries_per_loader: value!(max_cache_entries_per_loader),
         max_cache_bytes_per_loader: value!(max_cache_bytes_per_loader),
         visible_limit: VISIBLE_LIMIT as u64,
-        cache_entry_limit: CACHE_ENTRIES as u64,
+        cache_entry_limit: SMALL_CACHE_ENTRIES as u64,
         cache_byte_limit: CACHE_BYTES as u64,
     })
 }
@@ -387,7 +391,7 @@ struct Cache {
 impl Default for Cache {
     fn default() -> Self {
         Self {
-            entries: ByteCache::new(CACHE_BYTES, CACHE_ENTRIES),
+            entries: ByteCache::new(CACHE_BYTES, SMALL_CACHE_ENTRIES),
             diagnostics: None,
         }
     }
@@ -412,6 +416,11 @@ impl Cache {
                 && entry.target.path == target.path
                 && entry.target.name == target.name)
         });
+        if target.size > SMALL_CACHE_EDGE {
+            while self.entries.len() >= CACHE_ENTRIES {
+                self.entries.remove(0);
+            }
+        }
         self.entries.insert(
             Cached {
                 target,
@@ -855,6 +864,7 @@ mod tests {
         let mut cache = Cache::default();
         for index in 0..300 {
             let mut target = request.target();
+            target.size = 256;
             target.name = format!("image-{index}.png").into();
             cache.insert(
                 target,
@@ -877,5 +887,60 @@ mod tests {
                 .sum::<usize>()
         );
         assert!(cache.get(&request.target(), source.version()).is_none());
+    }
+
+    #[test]
+    fn small_rasters_keep_recent_tiles_within_the_entry_limit() {
+        let fixture = Fixture::new();
+        let request = fixture.request(1);
+        let source = request
+            .parent
+            .open_preview_source(
+                &request.path,
+                &request.name,
+                request.identity,
+                &Cancellation::default(),
+            )
+            .unwrap();
+        let target = |index| {
+            let mut item = request.target();
+            item.name = format!("tile-{index}.png").into();
+            item.size = SMALL_CACHE_EDGE;
+            item
+        };
+        let raster = Raster {
+            width: 56,
+            height: 42,
+            rgba: vec![0; 56 * 42 * 4].into(),
+        };
+        let mut cache = Cache::default();
+        for index in 0..SMALL_CACHE_ENTRIES {
+            cache.insert(target(index), source.version(), raster.clone());
+        }
+        assert_eq!(cache.entries.bytes(), SMALL_CACHE_ENTRIES * 56 * 42 * 4);
+        assert!(cache.get(&target(0), source.version()).is_some());
+        cache.insert(target(SMALL_CACHE_ENTRIES), source.version(), raster);
+        assert_eq!(cache.entries.len(), SMALL_CACHE_ENTRIES);
+        assert!(cache.get(&target(1), source.version()).is_none());
+        assert!(cache.get(&target(0), source.version()).is_some());
+
+        let mut large = target(SMALL_CACHE_ENTRIES + 1);
+        large.size = 120;
+        cache.insert(
+            large.clone(),
+            source.version(),
+            Raster {
+                width: 120,
+                height: 90,
+                rgba: vec![0; 120 * 90 * 4].into(),
+            },
+        );
+        assert_eq!(cache.entries.len(), CACHE_ENTRIES);
+        assert_eq!(
+            cache.entries.bytes(),
+            (CACHE_ENTRIES - 1) * 56 * 42 * 4 + 120 * 90 * 4
+        );
+        assert!(cache.get(&large, source.version()).is_some());
+        assert!(cache.get(&target(0), source.version()).is_some());
     }
 }
