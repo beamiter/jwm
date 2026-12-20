@@ -17,6 +17,7 @@ GUIDES = (
     'docs/remote-relay-server.zh-CN.md', 'docs/remote-control.md',
     'docs/images/remote-onboarding-menu.png', 'docs/images/remote-onboarding-joined.png',
     'docs/images/remote-phone-details.png', 'docs/images/remote-phone-hub.png',
+    'docs/images/remote-phone-landscape.png', 'docs/images/remote-phone-pad.png',
     'docs/images/remote-phone-pair.png', 'docs/images/remote-phone-zoom.png',
     'docs/third-party/jpeg-encoder/LICENSE-IJG', 'docs/third-party/jpeg-encoder/LICENSE-MIT',
 )
