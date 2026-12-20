@@ -3111,8 +3111,43 @@ impl<C: CompositorConnection> Compositor<C> {
         // The scrim is part of what the panel covers, so the backdrop is taken
         // after it — otherwise the glass would show an undimmed desktop inside
         // a dimmed one. Forced rather than lazy for the same reason.
+        if std::env::var_os("JWM_GLASS_DIAG_REUSE_MARKER").is_some() && (overlay.locked || solid) {
+            eprintln!(
+                "GLASS_CAPTURE_SCOPE skipped solid={solid} locked={}",
+                overlay.locked
+            );
+        }
         if !overlay.locked && !solid {
-            self.capture_glass_backdrop(ui);
+            eprintln!("GLASS_PANEL_RECT {x:.3} {y:.3} {panel_w:.3} {panel_h:.3}");
+            // Diagnostic only: the private fixture arms this after proving
+            // settled post-scrim material and an isolated corner paint.
+            let staged = std::env::var_os("JWM_GLASS_DIAG_REUSE_MARKER")
+                .is_some_and(|path| std::path::Path::new(&path).exists());
+            if staged && let Some((_, cached)) = self.glass_backdrop_cache.as_ref() {
+                self.glass_backdrop = Some(*cached);
+                eprintln!("GLASS_CASE_REUSE");
+            } else {
+                self.capture_glass_backdrop(ui);
+                if std::env::var_os("JWM_GLASS_DIAG_REUSE_MARKER").is_some() {
+                    let owned = self
+                        .glass_backdrop_cache
+                        .as_ref()
+                        .is_some_and(|(_, tex)| self.glass_backdrop == Some(*tex));
+                    let n = ui.glass.map_or(0, |glass| {
+                        (glass.blur_levels as usize).min(self.blur_fbos.len())
+                    });
+                    let sizes = self.blur_fbos[..n]
+                        .iter()
+                        .map(|level| (level.w, level.h))
+                        .collect::<Vec<_>>();
+                    let scrim = UiPalette::faded(ui.scrim, content_a);
+                    eprintln!(
+                        "GLASS_CAPTURE_PROVENANCE owned={owned} full={}x{} levels={sizes:?} \
+                        panel={x:.4},{y:.4},{panel_w:.4},{panel_h:.4} scrim={scrim:?}",
+                        self.screen_w, self.screen_h,
+                    );
+                }
+            }
         }
 
         unsafe {
