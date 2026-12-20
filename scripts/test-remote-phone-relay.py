@@ -169,13 +169,34 @@ def run(binary, work, netns):
                 if token:
                     headers['Authorization'] = f'Bearer {token}'
                 body = json.dumps(data).encode() if data is not None else None
-                with (nullcontext(reuse) if reuse else connection()) as conn:
-                    conn.request('GET' if path == '/' else 'POST', path, body, headers)
-                    with conn.getresponse() as response:
-                        require(response.status == status, f'{path}: expected {status}, got {response.status}')
-                        if path == '/frame' and status == 200:
-                            require(response.getheader('X-JWM-Frame') == '1', 'unexpected static image revision')
-                        return response.read()
+                try:
+                    with (nullcontext(reuse) if reuse else connection()) as conn:
+                        conn.request('GET' if path == '/' else 'POST', path, body, headers)
+                        with conn.getresponse() as response:
+                            require(response.status == status, f'{path}: expected {status}, got {response.status}')
+                            if path == '/frame' and status == 200:
+                                require(response.getheader('X-JWM-Frame') == '1', 'unexpected static image revision')
+                            return response.read()
+                except Exception as error:
+                    # Only release type/known categorical signatures to CI,
+                    # not process logs, room parameters, endpoint, PIN or tokens.
+                    fixed_signatures = (
+                        'Phone sharing ended.', 'phone listener stopped',
+                        'Connection refused', 'Connection reset',
+                        'relay authentication failed', 'another desktop is already using',
+                        'Broken pipe', 'Control Center', 'idle timeout', 'timed out',
+                        'failed to read', 'failed to connect', 'GLX', 'display unavailable',
+                    )
+                    def buckets(file):
+                        text = file.read_text(errors='replace')
+                        return [tag for tag in fixed_signatures if tag.casefold() in text.casefold()]
+                    receipt = dict(mode=mode, path=path, expected=status,
+                                   phase=type(error).__name__, reused=reuse is not None,
+                                   host_poll=host.poll(), relay_poll=service.poll(),
+                                   x11_poll=server.poll(), host_flags=buckets(host_log),
+                                   relay_flags=buckets(log))
+                    print('PHONE_RELAY_FAILURE_RECEIPT', json.dumps(receipt), flush=True)
+                    raise
 
             require(b'/phone.js' in request('/', 200), 'phone page missing')
             request('/frame', 401)
