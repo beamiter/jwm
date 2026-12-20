@@ -292,6 +292,15 @@ The browser sends up to 32 printable ASCII characters per request and
 keeps shortcuts in order. The host checks the entire run against the
 current layout before sending any of it to the focused window.
 
+On a verified JWM X11 desktop with control enabled, tap **JWM** for
+50 native actions grouped by common tasks, windows, workspaces, layouts
+and monitors. **常用 → 启动器** opens the launcher and brings back the
+keyboard, arrow keys, Enter and Esc. **工作区** lets you jump between
+workspaces 1–9. **分屏** can change focus or move a window to another
+monitor. Use **切屏** at the top to change only the phone's view.
+The host maps each action ID to a fixed JWM command and arguments.
+Custom desktop key bindings do not affect these buttons.
+
 Tap **更多** to reach Home, End, Page Up, Page Down, Delete and five
 shortcuts on the desktop. **返回** restores the usual keys. The focused
 application interprets Ctrl+A, Ctrl+C, Ctrl+V, Ctrl+Z and Ctrl+F. In a
@@ -332,9 +341,10 @@ with Xvfb, x11-utils, xmessage and xdotool available. Run
 `python3 -B scripts/test-remote-phone-pairing.py target/debug/jwm-remote`
 with ImageMagick, Python Playwright, Chromium, Pillow and zxing-cpp to scan
 two actual desktop QR codes and check browser restart and revocation.
-To also exercise automatic access, run the test under a private PID
-namespace so the helper discovers only the test WM. The test substitutes
-a local systemctl fixture and starts the actual worker on Xvfb.
+To also exercise automatic access and native shortcuts, run the test under
+a private PID namespace so the helper discovers only the test WM. The
+test substitutes a local systemctl fixture and starts the actual worker
+on Xvfb. The launcher test uses software GLX.
 
 ```bash
 unshare --user --map-current-user --pid --fork --mount-proc \

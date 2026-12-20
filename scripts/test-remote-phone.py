@@ -119,6 +119,7 @@ def run(binary, work, control):
         session = json.loads(request('/pair', 200, {'pin': pin}))
         token = session['token']
         require(session.get('layout') is None, 'single screen produced a monitor selector')
+        require(session.get('jwm_shortcuts') is None, 'standalone X11 advertised native JWM commands')
         require(isinstance(token, str) and token and session['allow_input'] is control, 'wrong session grant')
         require(session['relayed'] is False and session['session_seconds'] == 1800
                 and session['idle_seconds'] == 90, 'incorrect direct connection details')
@@ -131,6 +132,7 @@ def run(binary, work, control):
 
         initial, revision = wait_for('first JPEG', frame, host, server)
         require(revision == '1', 'missing initial JPEG revision')
+        request('/input', 422 if control else 403, {'type': 'jwm', 'action': 'app_launcher'}, token=token)
         request('/input', 403, tap, token=token, source='https://example.invalid')
         if not control:
             request('/input', 403, tap, token=token)

@@ -460,9 +460,30 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: var(--key-gap);
 }
-.keys button, #more-keys { min-height: 2.9rem; padding: .15rem; border-radius: .65rem; }
-#more-keys { background: var(--soft); color: var(--accent); border-color: transparent; }
-#more-keys[aria-expanded="true"] { border-color: currentColor; }
+.keys button, #key-switches button { min-height: 2.9rem; padding: .15rem; border-radius: .65rem; }
+#key-switches { display: grid; gap: var(--key-gap); }
+#key-switches button { background: var(--soft); color: var(--accent); border-color: transparent; }
+#key-switches #jwm-toggle { background: var(--accent); color: var(--on-accent); font-size: .82rem; }
+#key-switches [aria-expanded="true"] { border-color: currentColor; }
+#jwm-groups {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: var(--key-gap);
+  margin-bottom: var(--key-gap);
+}
+#jwm-groups button { background: transparent; padding: 0; border-color: transparent; color: var(--dim); }
+#jwm-groups [aria-pressed="true"] { background: var(--soft); color: var(--accent); border-color: currentColor; }
+#jwm-keys button {
+  flex-direction: column;
+  padding-inline: 0;
+  white-space: nowrap;
+  font-size: .8rem;
+  line-height: 1.2;
+  gap: .15rem;
+}
+#jwm-keys .icon { color: var(--accent); width: 1.2rem; height: 1.2rem; }
+#jwm-keys .tag-number { font-size: 1.1rem; font-variant-numeric: tabular-nums; }
 #extra-keys button { flex-direction: column; gap: .15rem; line-height: 1.2; }
 #extra-keys small { font-size: .68rem; color: var(--dim); font-weight: 500; }
 [data-key="ArrowLeft"] svg { transform: rotate(180deg); }
@@ -483,12 +504,17 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
 @media (min-width: 35rem) {
   #controls { --key-gap: clamp(.25rem, 1vw - .1rem, .45rem); width: min(100%, 57rem); grid-template-columns: minmax(0, 1fr) 9%; }
   .keys { grid-template-columns: repeat(10, minmax(0, 1fr)); }
+  #controls[data-jwm] { grid-template-columns: minmax(0, 1fr) max(92px, 16%); }
+  #key-switches { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+}
+@media (min-width: 35rem) and (max-width: 38rem) {
+  #controls[data-jwm] { --key-gap: 2px; padding-inline: .2rem; }
 }
 @media (max-height: 28rem) {
   .toolbar { padding-block: 0; }
   .gestures { display: none; }
   #controls { padding-block: .3rem; }
-  .keys button, #more-keys { min-height: 44px; }
+  .keys button, #key-switches button { min-height: 44px; }
 }
 @media (max-width: 28rem), (max-height: 28rem) {
   #controls { --key-gap: .25rem; }
@@ -532,8 +558,9 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
   [data-layout][data-pad] .toolbar { flex-wrap: wrap; }
   [data-layout][data-pad] #display-picker { order: 1; width: 100%; }
 }
-@media (max-width: 19rem) {
+@media (max-width: 19.5rem) {
   #controls { padding-inline: .15rem; --key-gap: .125rem; grid-template-columns: minmax(0, 1fr) 44px; }
+  [data-state="connected"] #status { font-size: 0; }
 }
 #remote[data-typing] .gestures { display: none; }
 #remote[data-typing] .toolbar, #remote[data-typing] #controls { grid-column: 1 / -1; }
@@ -543,7 +570,7 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
 /* A landscape soft keyboard can leave less height than the toolbar and
    both key rows. Measure the visible region even if the page did not resize. */
 @container typing (min-width: 368px) and (max-height: 220px) {
-  #remote[data-typing] #controls {
+  #remote[data-typing] #controls, #remote[data-typing] #controls[data-jwm] {
     grid-column: 2;
     grid-row: 2;
     align-self: center;
@@ -556,6 +583,7 @@ body:not([data-state="connected"]) #screen { visibility: hidden; }
     overscroll-behavior: contain;
   }
   .keys { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  .keys button, #more-keys { min-height: 44px; }
+  #key-switches { grid-auto-flow: row; }
+  .keys button, #key-switches button { min-height: 44px; }
   #notice { max-width: calc(100% - .5rem); }
 }

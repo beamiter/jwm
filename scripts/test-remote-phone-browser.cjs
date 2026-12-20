@@ -49,7 +49,7 @@ async function mockDesktop(page, control) {
       if (request.postDataJSON().pin !== '01234567') return route.fulfill({ status: 401 });
       return route.fulfill({ json: {
         token: 'test-grant', allow_input: control, relayed: control, session_seconds: 1800, idle_seconds: 90,
-        layout: host.layout,
+        layout: host.layout, jwm_shortcuts: host.shortcuts,
       } });
     }
     assert.equal(auth, 'Bearer test-grant');
@@ -211,6 +211,7 @@ async function checkGestures(page, host, control) {
 }
 
 async function checkShortcutKeys(page, host, control) {
+  assert.equal(await page.isVisible('#jwm-toggle'), false);
   assert.equal(await page.isVisible('#more-keys'), control);
   if (!control) return;
   const expected = ['Home', 'End', 'PageUp', 'PageDown', 'Delete',
@@ -817,12 +818,55 @@ async function checkDisplays(browser) {
   console.log('Phone browser passed multi-display selection, crop coordinates and drag release');
 }
 
+async function checkNativeKeys(browser) {
+  const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 568 } });
+  const host = await mockDesktop(page, true);
+  const items = [
+    { id: 'app_launcher', label: '启动器' }, { id: 'window_switcher', label: '切窗口' },
+    { id: 'toggle_expose', label: '总览' }, { id: 'show_desktop', label: '桌面' },
+    { id: 'clipboard_picker', label: '剪贴板' }, { id: 'prev_tag', label: '上一区' },
+    { id: 'next_tag', label: '下一区' }, { id: 'control_center', label: '控制台' },
+    { id: 'notification_center', label: '通知' }, { id: 'calendar', label: '日历' },
+  ];
+  host.shortcuts = [
+    { title: '常用', items }, { title: '窗口', items: [] },
+    { title: '工作区', items: [{ id: 'tag2', label: '2' }] },
+    { title: '布局', items: [] }, { title: '分屏', items: [] },
+  ];
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected] #screen').waitFor();
+  await page.tap('#jwm-toggle');
+  assert.equal(await page.isVisible('#basic-keys'), false);
+  assert.equal(await page.locator('#jwm-keys button').count(), 10);
+  for (const [width, height] of [[280, 568], [320, 568], [390, 844], [560, 320], [568, 320], [609, 320], [844, 390]]) {
+    await page.setViewportSize({ width, height });
+    await checkLayout(page);
+    assert.equal(await page.locator('#jwm-keys button').first().evaluate(b => b.offsetHeight),
+      await page.locator('#jwm-toggle').evaluate(b => b.offsetHeight));
+  }
+  await Promise.all([page.waitForResponse('**/input'), page.tap('[data-action="app_launcher"]')]);
+  assert.equal(await page.isVisible('#basic-keys'), true);
+  await page.tap('#jwm-toggle');
+  await page.tap('#jwm-groups button:text("工作区")');
+  await Promise.all([page.waitForResponse('**/input'), page.tap('[data-action="tag2"]')]);
+  assert.equal(await page.isVisible('#jwm-keys'), true);
+  await page.tap('#more-keys');
+  assert.equal(await page.isVisible('#extra-keys'), true);
+  assert.equal(await page.isVisible('#jwm-keys'), false);
+  assert.deepEqual(host.inputs, [{ type: 'jwm', action: 'app_launcher' }, { type: 'jwm', action: 'tag2' }]);
+  await page.close();
+  console.log('Phone browser passed JWM shortcut groups, touch targets and return to keyboard');
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
     for (const control of [false, true]) await exercise(browser, control);
     await checkPairFallback(browser);
     await checkDisplays(browser);
+    await checkNativeKeys(browser);
   } finally {
     await browser.close();
   }

@@ -5,6 +5,7 @@ use super::{
     device::{Device, Proof},
     http::Request,
     lock::LockGuard,
+    shortcuts::{self, NativeInput},
 };
 use jwm::remote::{
     RemoteResult,
@@ -177,6 +178,7 @@ pub(super) struct Session {
     device: Option<Device>,
     checked_device: Instant,
     allow_input: bool,
+    jwm_shortcuts: bool,
     relayed: bool,
     window: Option<PhoneWindow>,
     desktop: PhoneDesktop,
@@ -210,6 +212,7 @@ impl Session {
             device,
             checked_device: now,
             allow_input,
+            jwm_shortcuts: allow_input && guard.supports_shortcuts(),
             window,
             relayed,
             desktop,
@@ -333,11 +336,13 @@ impl Session {
             };
             self.layout = self.desktop.layout();
             self.checked_layout = now;
+            self.last_capture = None;
             let info = serde_json::json!({
                 "token": token, "allow_input": self.allow_input, "relayed": self.relayed,
                 "session_seconds": SESSION_LIMIT.as_secs(), "idle_seconds": IDLE.as_secs(),
                 "remembered": self.device.as_ref().map(|d| d.name.as_str()),
                 "automatic": self.automatic().is_some(),
+                "jwm_shortcuts": self.jwm_shortcuts.then_some(shortcuts::GROUPS),
                 "layout": self.layout,
             });
             // A lock could have appeared since the last periodic check.
@@ -398,7 +403,7 @@ impl Session {
             "/frame" => self.frame(now, request.frame_id, request.save_data),
             "/input" => {
                 let Ok(input) = serde_json::from_slice::<PhoneInput>(&request.body) else {
-                    return Ok(Reply::Status(400));
+                    return self.native_input(&request.body);
                 };
                 self.check_lock()?;
                 if self.desktop.input(input).is_err() {
@@ -410,6 +415,29 @@ impl Session {
             }
             _ => Ok(Reply::Status(404)),
         }
+    }
+
+    fn native_input(&mut self, body: &[u8]) -> RemoteResult<Reply> {
+        let Ok(NativeInput::Jwm { action }) = serde_json::from_slice(body) else {
+            return Ok(Reply::Status(400));
+        };
+        let Some(shortcut) = shortcuts::find(&action) else {
+            return Ok(Reply::Status(422));
+        };
+        if !self.jwm_shortcuts
+            || self.last_capture.is_none()
+            || self.cached.jpeg.is_none()
+            || self.desktop.prepare_shortcut().is_err()
+        {
+            return Ok(Reply::Status(422));
+        }
+        self.last_input = None;
+        self.check_lock()?;
+        Ok(Reply::Status(if self.guard.shortcut(shortcut)? {
+            204
+        } else {
+            422
+        }))
     }
 
     fn frame(

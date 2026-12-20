@@ -56,11 +56,14 @@ tools/jwm_remote.rs         separate trusted-LAN X11 helper
 5. Backend implementations may depend on `core` and compositor-common code,
    but must not call JWM feature modules directly. Events cross the boundary
    through the backend event-handler interfaces.
-6. `remote` is an out-of-process X11 client, not part of local IPC. Its only
-   narrow compositor coupling is an X11 capture-owner lease observed by both
-   backends to inhibit fullscreen unredirect while the Composite overlay is
-   being read. Network messages must remain a closed screen/input protocol and
-   must never forward arbitrary `jwm-tool` commands into the compositor.
+6. `remote` is an out-of-process X11 client. Both backends observe its
+   capture-owner lease to inhibit fullscreen unredirect while the Composite
+   overlay is being read. The phone helper checks lock state over local IPC.
+   On a verified JWM desktop, authorized phone input can select a shortcut
+   from the host's fixed catalog over that same connection. The host owns
+   all command names and arguments. Network messages must remain a closed
+   screen/input protocol and must never forward arbitrary `jwm-tool`
+   commands into the compositor.
 
 ## Shared UI components
 

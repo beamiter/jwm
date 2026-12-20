@@ -6,6 +6,7 @@ mod http;
 pub(crate) mod lock;
 mod session;
 mod setup;
+mod shortcuts;
 mod transport;
 
 use super::{RelayArgs, picker_ui::PhoneWindow};

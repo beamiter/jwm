@@ -194,6 +194,7 @@ def run(binary, work, relay_binary, jwm):
                            'if [ "$2" = enable ] && [ -f "$HOME/deny" ]; then exit 1; fi\n')
             ctl.chmod(0o700)
             session = displays['office'] | dict(PATH=str(fake) + ':' + env['PATH'],
+                                               LIBGL_ALWAYS_SOFTWARE='1', JWM_COMPOSITOR_API='glx',
                                                DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(work / 'absent'))
             ipc = work / 'jwm-ipc.sock'
             settings = remote / 'phone-access.json'
@@ -278,8 +279,29 @@ def run(binary, work, relay_binary, jwm):
             worker = start_worker()
             profile = phone('first')
             tab = profile.pages[0]
-            tab.goto(bookmark)
+            def post_input(grant, action):
+                return tab.evaluate("""async ([token, action]) => (await fetch('/input', {
+                    method: 'POST', headers: {'Content-Type': 'application/json',
+                        'Authorization': 'Bearer ' + token}, body: JSON.stringify(action)
+                })).status""", [grant.value.json()['token'], action])
+
+            def query(name):
+                with socket.socket(socket.AF_UNIX) as peer:
+                    peer.settimeout(2)
+                    peer.connect(str(ipc))
+                    peer.sendall(json.dumps({'query': name}).encode() + b'\n')
+                    return json.loads(peer.makefile('rb').readline())['data']
+
+            def shortcut(action):
+                with tab.expect_response('**/input') as sent:
+                    tab.tap(f'#jwm-keys [data-action="{action}"]')
+                assert sent.value.status == 204, (action, sent.value.status)
+
+            with tab.expect_response('**/pair') as grant:
+                tab.goto(bookmark)
             connected(tab, 'office', 'view')
+            assert tab.is_hidden('#jwm-toggle') and grant.value.json().get('jwm_shortcuts') is None
+            assert post_input(grant, dict(type='jwm', action='app_launcher')) == 403
             assert '自动连接' in tab.text_content('#device-hint')
             assert listener.recv(128) == b'STATUS=Phone connected'
             wait_for('visible stop button', strip, worker)
@@ -296,9 +318,36 @@ def run(binary, work, relay_binary, jwm):
             tab.goto('about:blank')
             cli('enable', 'office', '--allow-input')
             worker = start_worker()
-            tab.goto(bookmark)
+            with tab.expect_response('**/pair') as grant:
+                tab.goto(bookmark)
             connected(tab, 'office', 'control')
             assert listener.recv(128) == b'STATUS=Phone connected'
+            assert post_input(grant, dict(type='jwm', action='unknown')) == 422
+            assert post_input(grant, dict(type='jwm', action='tag1', args=4)) == 400
+            xdo('keydown', 'Control_L')
+            try:
+                assert post_input(grant, dict(type='jwm', action='app_launcher')) == 422
+                assert not query('get_system_ui')['active']
+            finally:
+                xdo('keyup', 'Control_L')
+            tab.tap('#jwm-toggle')
+            assert tab.locator('#jwm-groups button').count() == 5
+            shortcut('app_launcher')
+            wait_for('native launcher', lambda: query('get_system_ui')['kind'] == 'launcher', wm, worker)
+            tab.tap('[data-key="Escape"]')
+            wait_for('close launcher', lambda: not query('get_system_ui')['active'], wm, worker)
+            tab.tap('#jwm-toggle')
+            tab.get_by_role('button', name='工作区', exact=True).tap()
+            for tag in [2, 1]:
+                shortcut(f'tag{tag}')
+                wait_for(f'workspace {tag}', lambda: xdo('get_desktop') == str(tag - 1), wm, worker)
+            tab.get_by_role('button', name='布局', exact=True).tap()
+            for layout in ['grid', 'monocle', 'float', 'scrolling', 'centered_master',
+                           'three_col', 'bstack', 'tile']:
+                shortcut(layout)
+                current = query('get_layout')['layout']
+                assert current == f'LayoutEnum("{layout.replace("_", "")}")', (layout, current)
+            print('JWM launcher, Escape, workspaces, tiling and shortcut permissions passed.')
             stop(wm)
             assert worker.wait(timeout=7) != 0  # systemd retries on lost lock monitoring
             assert settings.exists()

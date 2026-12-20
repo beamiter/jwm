@@ -171,6 +171,8 @@
         </div>
         <p class="gestures" id="gesture-hint"><span id="finger-hint">轻点左键 · 长按右键 · 单指拖动</span> · <span class="fit-hint">双指滚动或缩放</span><span class="zoom-hint">双指平移或缩放</span></p>
         <p class="gestures" id="shortcut-hint" hidden>按键发送到电脑当前窗口 · 使用电脑剪贴板</p>
+        <div id="jwm-groups" role="group" aria-label="JWM 快捷键分类" hidden></div>
+        <div id="jwm-keys" class="keys" role="group" aria-label="JWM 快捷键" hidden></div>
         <div class="keys" id="basic-keys" role="group" aria-label="远程快捷键">
           <button type="button" data-key="Escape">Esc</button>
           <button type="button" data-key="Tab">Tab</button>
@@ -216,7 +218,10 @@
           <button type="button" data-key="Ctrl+Z">撤销<small>Ctrl+Z</small></button>
           <button type="button" data-key="Ctrl+F">查找<small>Ctrl+F</small></button>
         </div>
-        <button type="button" id="more-keys" aria-controls="extra-keys" aria-expanded="false">更多</button>
+        <div id="key-switches">
+          <button type="button" id="jwm-toggle" aria-label="JWM 快捷键" aria-controls="jwm-groups jwm-keys" aria-expanded="false" hidden>JWM</button>
+          <button type="button" id="more-keys" aria-controls="extra-keys" aria-expanded="false">更多</button>
+        </div>
         <input id="typing" type="text" aria-label="向电脑输入英文、数字和符号" tabindex="-1"
                autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
       </div>
@@ -252,6 +257,7 @@
             <input type="checkbox" id="save-data" aria-describedby="save-hint" autocomplete="off">
           </label>
           <h3>手势提示</h3>
+          <p id="jwm-help" hidden>点底部 JWM 可启动应用、切换窗口、工作区或调整布局。“分屏”操作电脑上的窗口和屏幕焦点。只想换个屏幕看，请用顶部的切屏按钮。</p>
           <p id="view-help">双指捏合缩放，单指拖动平移。轻点顶部倍率还原画面。仅查看时，触摸不会操作电脑。</p>
           <p id="control-help">轻点左键，长按右键，单指拖动。双指捏合缩放，轻点顶部倍率还原。双指上下滑动可滚动电脑内容，放大后双指平移画面。</p>
           <p id="trackpad-help" hidden>滑动瞄准，轻点左键，长按右键。点顶部“拖动”，再单指滑动可从准星处拖拽，抬手松开。双指上下滑动滚动，放大后双指平移。竖屏下也可用鼠标按键。点“触控板”切回直触。</p>

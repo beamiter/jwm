@@ -204,6 +204,18 @@ impl PhoneDesktop {
         result
     }
 
+    /// Apply the same input safeguards to a native window-manager action
+    /// as to a keystroke. Never carry a drag across a focus or tag change.
+    pub fn prepare_shortcut(&mut self) -> RemoteResult<()> {
+        self.release()?;
+        let control = self.control.as_ref().ok_or("phone sharing is view-only")?;
+        let size = self
+            .source
+            .ok_or("wait for a desktop frame before sending input")?;
+        control.check_modifiers()?;
+        control.check_area(size, self.capture.input_area())
+    }
+
     /// Call when the browser disconnects, is suspended or its input lease expires.
     pub fn release(&mut self) -> RemoteResult<()> {
         if let Some(control) = &mut self.control
@@ -271,7 +283,13 @@ impl Control {
             }
             other => pointer_events(other, size)?,
         };
-        // Recheck immediately before XTEST, even when no frame is due. A
+        self.check_area(size, area)?;
+        self.injector.inject_batch(&events, area)?;
+        Ok(())
+    }
+
+    fn check_area(&self, size: (u16, u16), area: InputArea) -> RemoteResult<()> {
+        // Recheck immediately before input, even when no frame is due. A
         // monitor may have moved without changing the root's overall size.
         let geometry = self.metadata.get_geometry(self.root)?.reply()?;
         let current = resolve_capture_area(
@@ -290,7 +308,6 @@ impl Control {
         if (current.x, current.y) != area.origin || (current.width, current.height) != size {
             return Err("shared display changed, restart phone sharing".into());
         }
-        self.injector.inject_batch(&events, area)?;
         Ok(())
     }
 

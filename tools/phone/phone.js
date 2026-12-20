@@ -141,6 +141,7 @@
     pointerMode.disabled = trackpad.disabled = !allowed || !session.ready;
     setTrackpad(false);
     byId("controls").hidden = !allowed;
+    setupShortcuts(allowed ? session.shortcuts : null);
     updateDisplayHint();
     if (!allowed) typing.blur();
   }
@@ -346,7 +347,7 @@
     session = {
       remembered: data.remembered, automatic: data.automatic, token: data.token, queue: [], failures: 0, generation: 0,
       imageBytes: 0, unchanged: 0, showBookmark,
-      layout: monitorLayout(data.layout), monitor: null,
+      layout: monitorLayout(data.layout), monitor: null, shortcuts: data.jwm_shortcuts,
       until: Date.now() + data.session_seconds * 1000,
     };
     byId("route").textContent = data.relayed ? "公网中继" : "直连";
@@ -581,7 +582,7 @@
         recover();
       } else {
         interrupt();
-        notice(code === 422 ? "暂不支持此操作" : "输入未送达");
+        notice(action.type === "jwm" ? "JWM 当前无法执行此操作" : code === 422 ? "暂不支持此操作" : "输入未送达");
       }
     }
     owner.sending = false;
@@ -1010,18 +1011,134 @@
     });
   }
 
+  // Only render actions advertised by this host. Icon paths are local and
+  // labels are text. IPC command names and parameters stay on the desktop.
+  const jwmIcons = {
+    app_launcher: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 17h6m-3-3v6",
+    window_switcher: "M3 4h13v10H3zM8 17v3h13V10h-2",
+    toggle_expose: "M3 4h10v9H3zM16 4h5v9h-5zM3 16h6v4H3zM12 16h9v4h-9z",
+    show_desktop: "M3 4h18v13H3zM8 21h8m-4-4v4",
+    clipboard_picker: "M8 5H5v16h14V5h-3M9 3h6v4H9zM8 12h8m-8 4h6",
+    prev_tag: "M11 6l-6 6 6 6M19 6l-6 6 6 6",
+    next_tag: "M5 6l6 6-6 6m8-12 6 6-6 6",
+    control_center: "M3 7h3m5 0h10M3 17h10m5 0h3M6 5h5v4H6zM13 15h5v4h-5z",
+    notification_center: "M5 10a7 7 0 0 1 14 0v4l2 3H3l2-3zM10 20q2 2 4 0",
+    calendar: "M3 5h18v16H3zM7 3v4m10-4v4M3 10h18M8 15h2m4 0h2",
+    prev_window: "M3 5h18v14H3zM15 12H9m3-3-3 3 3 3",
+    next_window: "M3 5h18v14H3zM9 12h6m-3-3 3 3-3 3",
+    togglemaximize: "M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5",
+    minimize: "M5 20h14M12 4v11m-5-5 5 5 5-5",
+    restore_preview: "M5 20h14M12 15V4m-5 5 5-5 5 5",
+    togglefloating: "M3 7V4h4m10 0h4v3M3 17v3h4m10 0h4v-3M7 8h10v8H7z",
+    zoom: "M3 4h18v16H3zM15 4v16m0-8h6M6 8h6V6m0 2v3",
+    togglesticky: "M8 3h8l-1 7 4 4H5l4-4zM12 14v7",
+    togglepip: "M3 4h18v16H3zM12 11h6v6h-6z",
+    togglebar: "M3 4h18v16H3zM3 9h18M6 6.5h2",
+    tile: "M3 4h18v16H3zM13 4v16m0-8h8",
+    grid: "M3 4h18v16H3zM3 12h18M12 4v16",
+    monocle: "M3 4h18v16H3zM3 8h18",
+    float: "M3 4h12v10H3zM9 14v6h12V10h-6",
+    scrolling: "M2 5h3v14H2m20 0h-3V5h3M8 5h8v14H8z",
+    centered_master: "M3 4h18v16H3zM8 4v16m8-16v16M3 12h5m8 0h5",
+    three_col: "M3 4h18v16H3zM9 4v16m6-16v16",
+    bstack: "M3 4h18v16H3zM3 14h18m-9 0v6",
+    lastlayout: "M4 5v6h6M4 11a8 8 0 1 1 2 7",
+    layout_picker: "M3 5h6v6H3zM13 5h8M13 10h8M3 16h18m-18 4h18",
+    prev_monitor: "M3 3h18v14H3zM8 21h8m-4-4v4M15 10H9l3-3m-3 3 3 3",
+    next_monitor: "M3 3h18v14H3zM8 21h8m-4-4v4M9 10h6l-3-3m3 3-3 3",
+    send_prev: "M9 7V4h12v16H9v-3m6-5H3l4-4m-4 4 4 4",
+    send_next: "M15 7V4H3v16h12v-3m-6-5h12l-4-4m4 4-4 4",
+    monitor_layout: "M2 4h12v12H2zM17 7h5v9h-5zM5 20h6m-3-4v4",
+    left: "M3 4h18v16H3zM12 4v16M7 8v8",
+    right: "M3 4h18v16H3zM12 4v16M17 8v8",
+    "top-left": "M3 4h18v16H3zM12 4v8H3M6 8h3",
+    "top-right": "M3 4h18v16H3zM12 4v8h9m-6-4h3",
+    reset_layout_size: "M3 4h18v16H3zM12 4v16M6 12h3m6 0h3",
+    toggle_tags_overview: "M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v5H3zM14 15h7v5h-7z",
+  };
   const moreKeys = byId("more-keys");
-  moreKeys.addEventListener("click", () => {
-    if (!canControl()) return;
-    typing.blur();
-    const extra = byId("extra-keys").hidden;
-    byId("basic-keys").hidden = extra;
-    byId("extra-keys").hidden = !extra;
-    byId("shortcut-hint").hidden = !extra;
-    byId("gesture-hint").hidden = extra;
+  const jwmToggle = byId("jwm-toggle");
+  const jwmKeys = byId("jwm-keys");
+  const jwmGroups = byId("jwm-groups");
+
+  function keyPage(page) {
+    const extra = page === "extra";
+    const native = page === "jwm";
+    byId("basic-keys").hidden = byId("gesture-hint").hidden = native || extra;
+    byId("extra-keys").hidden = byId("shortcut-hint").hidden = !extra;
+    jwmKeys.hidden = jwmGroups.hidden = !native;
     moreKeys.textContent = extra ? "返回" : "更多";
     moreKeys.setAttribute("aria-expanded", String(extra));
-  });
+    jwmToggle.textContent = native ? "返回" : "JWM";
+    jwmToggle.setAttribute("aria-label", native ? "返回基础按键" : "JWM 快捷键");
+    jwmToggle.setAttribute("aria-expanded", String(native));
+  }
+
+  function selectKeyPage(page) {
+    if (!canControl()) return;
+    if (gesture || dragArmed) interrupt();
+    typing.blur();
+    keyPage(page);
+  }
+  moreKeys.addEventListener("click", () => selectKeyPage(byId("extra-keys").hidden ? "extra" : "basic"));
+  jwmToggle.addEventListener("click", () => selectKeyPage(jwmKeys.hidden ? "jwm" : "basic"));
+
+  function showGroup(group, selected) {
+    for (const tab of jwmGroups.children) tab.setAttribute("aria-pressed", String(tab === selected));
+    jwmKeys.setAttribute("aria-label", "JWM · " + group.title);
+    jwmKeys.replaceChildren();
+    for (const { id, label } of group.items) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.action = id;
+      button.disabled = !session.ready;
+      if (/^tag[1-9]$/.test(id)) {
+        button.className = "tag-number";
+        button.setAttribute("aria-label", "工作区 " + label);
+      } else if (typeof jwmIcons[id] === "string") {
+        const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        const path = document.createElementNS(icon.namespaceURI, "path");
+        icon.setAttribute("class", "icon");
+        icon.setAttribute("viewBox", "0 0 24 24");
+        icon.setAttribute("aria-hidden", "true");
+        path.setAttribute("d", jwmIcons[id]);
+        icon.append(path);
+        button.append(icon);
+      }
+      button.append(label);
+      button.addEventListener("click", () => {
+        if (!canControl()) return;
+        if (gesture || dragArmed) interrupt();
+        send({ type: "jwm", action: id });
+        // Leave the arrows, keyboard, Esc and Enter ready for the open panel.
+        if (["app_launcher", "window_switcher", "clipboard_picker", "control_center",
+          "notification_center", "calendar", "layout_picker", "monitor_layout",
+          "toggle_expose", "toggle_tags_overview", "restore_preview"].includes(id)) keyPage("basic");
+      });
+      jwmKeys.append(button);
+    }
+  }
+
+  function setupShortcuts(groups) {
+    keyPage("basic");
+    jwmKeys.replaceChildren();
+    jwmGroups.replaceChildren();
+    const available = Array.isArray(groups) && groups.length > 0;
+    jwmToggle.hidden = byId("jwm-help").hidden = !available;
+    byId("controls").toggleAttribute("data-jwm", available);
+    if (!available) return;
+    for (const group of groups) {
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.textContent = group.title;
+      tab.setAttribute("aria-controls", "jwm-keys");
+      tab.addEventListener("click", () => {
+        if (canControl()) showGroup(group, tab);
+      });
+      jwmGroups.append(tab);
+    }
+    showGroup(groups[0], jwmGroups.firstElementChild);
+  }
   const key = value => send({ type: "key", key: value });
   for (const button of document.querySelectorAll("[data-key]")) {
     button.addEventListener("pointerdown", event => {
