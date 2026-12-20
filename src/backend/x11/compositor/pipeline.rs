@@ -327,6 +327,15 @@ impl<C: CompositorConnection> Compositor<C> {
         source_fbo: Option<glow::Framebuffer>,
         max_levels: usize,
     ) -> Option<glow::Texture> {
+        self.diag_blur_passes_from_fbo(source_fbo, max_levels, None)
+    }
+
+    pub(super) fn diag_blur_passes_from_fbo(
+        &self,
+        source_fbo: Option<glow::Framebuffer>,
+        max_levels: usize,
+        roi: Option<&super::diag_frame_glass_roi::Plan>,
+    ) -> Option<glow::Texture> {
         let (scene_fbo, scene_tex) = self.scene_fbo.as_ref()?;
         if self.blur_fbos.is_empty() {
             return None;
@@ -340,6 +349,20 @@ impl<C: CompositorConnection> Compositor<C> {
             let blend_enabled = self.gl.is_enabled(glow::BLEND);
             if blend_enabled {
                 self.gl.disable(glow::BLEND);
+            }
+
+            let previous_scissor = self.gl.is_enabled(glow::SCISSOR_TEST);
+            let mut scissor_box = [0; 4];
+            if roi.is_some() {
+                self.gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor_box);
+                self.gl.enable(glow::SCISSOR_TEST);
+            }
+            let clip = |rect: super::diag_frame_glass_roi::Rect| {
+                let [x, y, right, top] = rect.0.map(|n| n as i32);
+                self.gl.scissor(x, y, right - x, top - y);
+            };
+            if let Some(roi) = roi {
+                clip(roi.down[0]);
             }
 
             // Copy current framebuffer to scene FBO
@@ -369,7 +392,10 @@ impl<C: CompositorConnection> Compositor<C> {
             let mut src_w = self.screen_w;
             let mut src_h = self.screen_h;
 
-            for level in &self.blur_fbos[..levels] {
+            for (index, level) in self.blur_fbos[..levels].iter().enumerate() {
+                if let Some(roi) = roi {
+                    clip(roi.down[index + 1]);
+                }
                 self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(level.fbo));
                 self.gl.viewport(0, 0, level.w as i32, level.h as i32);
 
@@ -408,6 +434,9 @@ impl<C: CompositorConnection> Compositor<C> {
 
             // Upsample from smallest to largest (reverse order, stopping before the last)
             for i in (0..levels - 1).rev() {
+                if let Some(roi) = roi {
+                    clip(roi.up[i + 1].expect("validated ROI includes all upsample passes"));
+                }
                 let target = &self.blur_fbos[i];
                 let source_tex = if i + 1 < self.blur_fbos.len() {
                     self.blur_fbos[i + 1].texture
@@ -443,6 +472,14 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.gl.active_texture(glow::TEXTURE0);
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(source_tex));
                 self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+
+            if roi.is_some() {
+                let [x, y, width, height] = scissor_box;
+                self.gl.scissor(x, y, width, height);
+                if !previous_scissor {
+                    self.gl.disable(glow::SCISSOR_TEST);
+                }
             }
 
             // Bind back to default framebuffer
