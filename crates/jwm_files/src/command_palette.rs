@@ -388,6 +388,14 @@ const STATIC_COMMANDS: &[StaticCommand] = &[
         action: "win.knowledge-history",
     },
     StaticCommand {
+        title: "知识库：打开或收起 AI 研究工作台（多轮对话与引用）",
+        category: "知识库",
+        icon: "system-search-symbolic",
+        shortcut: Some("Alt+A"),
+        keywords: "knowledge ai chat assistant notebooklm research rag 知识库 研究 助手 问答 对话",
+        action: "win.knowledge-ai-panel",
+    },
+    StaticCommand {
         title: "知识库：打开知识图谱（双链与标签关系）",
         category: "知识库",
         icon: "network-workgroup-symbolic",

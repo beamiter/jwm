@@ -1,21 +1,33 @@
 //! Incoming links in current-space Markdown, resolved against verified files.
 
 use super::{Result, RootState, TextHit, TextIndex, TextIndexError, check_active};
-use crate::store::{ReferenceTargets, SpaceId, Store};
+use crate::{
+    graph::extract_title_wikilinks_with_ranges,
+    store::{ReferenceTargets, SpaceId, Store},
+};
 use jwm_content_index::{
-    REFERENCE_TARGET_LIMIT, ReferenceKind, ReferenceSearchHit, SEARCH_RESULT_LIMIT,
+    Kind, REFERENCE_TARGET_LIMIT, ReferenceKind, ReferenceSearchHit, SEARCH_RESULT_LIMIT,
 };
 use jwm_file_core::{Cancellation, PreviewError};
 use jwm_markdown::references;
-use std::{collections::BTreeMap, ops::Range, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    path::PathBuf,
+};
+
+#[derive(Clone, Debug)]
+enum BacklinkSource {
+    Catalog { kind: ReferenceKind, id: String },
+    TitleWikilink { normalized_target: String },
+}
 
 #[derive(Clone, Debug)]
 pub struct Backlink {
     hit: TextHit,
     document: String,
     authorization: i64,
-    kind: ReferenceKind,
-    id: String,
+    source: BacklinkSource,
     range: Range<usize>,
 }
 
@@ -117,8 +129,7 @@ impl TextIndex {
                         hit: TextHit::from_catalog(space, root.clone(), hit),
                         document: document.to_owned(),
                         authorization,
-                        kind,
-                        id,
+                        source: BacklinkSource::Catalog { kind, id },
                         range,
                     };
                     let key = (backlink.path(), backlink.range.start, backlink.range.end);
@@ -126,6 +137,80 @@ impl TextIndex {
                     if matched.len() > SEARCH_RESULT_LIMIT {
                         matched.pop_last();
                         page.has_more = true;
+                    }
+                }
+            }
+        }
+        // Also resolve human-readable `[[Title]]` / `[[Stem]]` wikilinks across
+        // indexed Markdown notes in this space so Graph and Backlinks agree.
+        let (target_path, wiki_keys) = target_wikilink_keys(store, space, document);
+        if !wiki_keys.is_empty() && matched.len() < SEARCH_RESULT_LIMIT {
+            for generation in &generations {
+                if generation.state != RootState::Indexed {
+                    continue;
+                }
+                let root = &generation.root;
+                let catalog = self
+                    .existing_catalog(root)?
+                    .ok_or(TextIndexError::CursorExpired)?;
+                let scope = generation
+                    .scope
+                    .as_ref()
+                    .ok_or(TextIndexError::CursorExpired)?;
+                let mut seen_candidates = BTreeSet::new();
+                for key_term in &wiki_keys {
+                    check_active(cancel)?;
+                    let needle = format!("\"[[{key_term}\"");
+                    let Some(hits) = catalog.search_research_scope_page_with_tags(
+                        scope,
+                        &needle,
+                        Some(Kind::Note),
+                        &[],
+                        None,
+                        64,
+                    )?
+                    else {
+                        continue;
+                    };
+                    for hit in hits.hits {
+                        if !hit.is_markdown() {
+                            continue;
+                        }
+                        let candidate = TextHit::from_catalog(space, root.clone(), hit);
+                        let candidate_path = candidate.path();
+                        if target_path.as_ref() == Some(&candidate_path)
+                            || !seen_candidates.insert(candidate_path.clone())
+                        {
+                            continue;
+                        }
+                        let Ok(verified) = self.confirm(store, space, &candidate, cancel) else {
+                            continue;
+                        };
+                        let Ok(note) = verified.read_text(cancel) else {
+                            continue;
+                        };
+                        for link in extract_title_wikilinks_with_ranges(&note.text) {
+                            let norm = link.target.trim().to_lowercase();
+                            if !wiki_keys.contains(&norm) {
+                                continue;
+                            }
+                            let backlink = Backlink {
+                                hit: candidate.clone(),
+                                document: document.to_owned(),
+                                authorization,
+                                source: BacklinkSource::TitleWikilink {
+                                    normalized_target: norm,
+                                },
+                                range: link.range,
+                            };
+                            let dedup_key =
+                                (backlink.path(), backlink.range.start, backlink.range.end);
+                            matched.entry(dedup_key).or_insert(backlink);
+                            if matched.len() > SEARCH_RESULT_LIMIT {
+                                matched.pop_last();
+                                page.has_more = true;
+                            }
+                        }
                     }
                 }
             }
@@ -162,11 +247,21 @@ impl TextIndex {
             if store.root_authorization(space)?.0 != backlink.authorization {
                 return Err(TextIndexError::HitExpired);
             }
-            if !store
-                .reference_targets(space, document)?
-                .is_some_and(|targets| has_target(&targets, backlink.kind, &backlink.id))
-            {
-                return Err(TextIndexError::HitExpired);
+            match &backlink.source {
+                BacklinkSource::Catalog { kind, id } => {
+                    if !store
+                        .reference_targets(space, document)?
+                        .is_some_and(|targets| has_target(&targets, *kind, id))
+                    {
+                        return Err(TextIndexError::HitExpired);
+                    }
+                }
+                BacklinkSource::TitleWikilink { normalized_target } => {
+                    let (_, keys) = target_wikilink_keys(store, space, document);
+                    if !keys.contains(normalized_target) {
+                        return Err(TextIndexError::HitExpired);
+                    }
+                }
             }
             Ok(())
         };
@@ -176,11 +271,24 @@ impl TextIndex {
             PreviewError::Cancelled => TextIndexError::Cancelled,
             _ => TextIndexError::HitExpired,
         })?;
-        if !references::links(&note.text).iter().any(|reference| {
-            reference.kind == backlink.kind
-                && reference.id == backlink.id
-                && reference.range == backlink.range
-        }) {
+        let still_present = match &backlink.source {
+            BacklinkSource::Catalog { kind, id } => {
+                references::links(&note.text).iter().any(|reference| {
+                    reference.kind == *kind
+                        && reference.id == id.as_str()
+                        && reference.range == backlink.range
+                })
+            }
+            BacklinkSource::TitleWikilink { normalized_target } => {
+                extract_title_wikilinks_with_ranges(&note.text)
+                    .iter()
+                    .any(|link| {
+                        link.target.trim().to_lowercase() == *normalized_target
+                            && link.range == backlink.range
+                    })
+            }
+        };
+        if !still_present {
             return Err(TextIndexError::HitExpired);
         }
         confirm()?;
@@ -195,6 +303,44 @@ fn has_target(targets: &ReferenceTargets, kind: ReferenceKind, id: &str) -> bool
         ReferenceKind::Note => targets.notes_id.as_deref() == Some(id),
         ReferenceKind::Excerpt => targets.excerpts.iter().any(|excerpt| excerpt == id),
     }
+}
+
+fn target_wikilink_keys(
+    store: &Store,
+    space: SpaceId,
+    document: &str,
+) -> (Option<PathBuf>, BTreeSet<String>) {
+    let mut keys = BTreeSet::new();
+    let Ok(docs) = store.documents(space, None) else {
+        return (None, keys);
+    };
+    let Some(doc) = docs.into_iter().find(|d| d.id == document) else {
+        return (None, keys);
+    };
+    if let Some(stem) = doc.path.file_stem().and_then(|s| s.to_str()) {
+        let norm = stem.trim().to_lowercase();
+        if !norm.is_empty() && norm.len() <= 160 {
+            keys.insert(norm);
+        }
+    }
+    if doc
+        .path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+        && let Ok(meta) = std::fs::metadata(&doc.path)
+        && meta.is_file()
+        && meta.len() <= 512 * 1024
+        && let Ok(text) = std::fs::read_to_string(&doc.path)
+    {
+        let outline = jwm_markdown::source_outline::from_markdown(&text);
+        if let Some(first) = outline.headings.first() {
+            let norm = first.title.trim().to_lowercase();
+            if !norm.is_empty() && norm.len() <= 160 {
+                keys.insert(norm);
+            }
+        }
+    }
+    (Some(doc.path), keys)
 }
 
 fn context(text: &str, range: Range<usize>) -> BacklinkContext {

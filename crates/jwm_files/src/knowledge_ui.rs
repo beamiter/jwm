@@ -23,6 +23,7 @@ use std::{
 };
 
 mod ai_config;
+mod ai_panel;
 mod asset_marks;
 mod auto_attach;
 mod backlinks;
@@ -165,6 +166,7 @@ pub(super) struct View {
     source_browser: source_browser::Pane,
     unified_sources: Rc<unified_sources::Pane>,
     layout: Rc<layout::Layout>,
+    ai_panel: Rc<ai_panel::Pane>,
     search: search::Pane,
     smart_collections: smart_collections::Pane,
     source_views: gtk::Button,
@@ -198,6 +200,7 @@ pub(super) struct View {
     rebuilding: Cell<bool>,
     catalog: RefCell<Catalog>,
     open: RefCell<Option<Arc<OpenText>>>,
+    pending_jump_range: RefCell<Option<std::ops::Range<usize>>>,
     saved_excerpts: RefCell<Vec<SavedExcerpt>>,
     folder_chooser: RefCell<Option<gtk::FileChooserNative>>,
 }
@@ -258,6 +261,13 @@ impl View {
 
         let tools_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         tools_group.add_css_class("jwm-knowledge-toolbar-group");
+        let ai_panel_button = gtk::Button::with_label("AI 研究");
+        ai_panel_button.set_widget_name("jwm-knowledge-ai-panel-open");
+        ai_panel_button.set_tooltip_text(Some(
+            "打开或收起右侧停靠式 AI 研究工作台（多轮持久化会话与可点击引用，Alt+A）",
+        ));
+        crate::browser_chrome::accessible_text(&ai_panel_button, "AI 研究工作台", None);
+        ai_panel_button.set_action_name(Some("win.knowledge-ai-panel"));
         let graph_button = gtk::Button::from_icon_name("emblem-shared-symbolic");
         graph_button.set_widget_name("jwm-knowledge-graph-open");
         graph_button.set_tooltip_text(Some(
@@ -267,11 +277,12 @@ impl View {
         graph_button.set_action_name(Some("win.knowledge-graph"));
         let ai_button = gtk::Button::from_icon_name("preferences-system-symbolic");
         ai_button.set_widget_name("jwm-knowledge-ai-settings-open");
-        ai_button.set_tooltip_text(Some("扫描并配置本机 Ollama 生成模型与语义向量模型"));
+        ai_button.set_tooltip_text(Some("配置本机 Ollama 或 OpenAI 兼容模型与语义向量模型"));
         crate::browser_chrome::accessible_text(&ai_button, "AI 模型设置", None);
         ai_button.set_action_name(Some("win.knowledge-ai-settings"));
         let web_links = web_links::button();
         let history = history::button();
+        tools_group.append(&ai_panel_button);
         tools_group.append(&graph_button);
         tools_group.append(&ai_button);
         tools_group.append(&history);
@@ -572,7 +583,13 @@ impl View {
             &source_pages,
         );
         let unified_sources = unified_sources::Pane::new(window, locations, &source_pages);
-        panel.append(layout.widget());
+        let ai_panel = ai_panel::Pane::new();
+        let workspace_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        workspace_row.set_hexpand(true);
+        workspace_row.set_vexpand(true);
+        workspace_row.append(layout.widget());
+        workspace_row.append(ai_panel.widget());
+        panel.append(&workspace_row);
         let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
         status.set_widget_name("jwm-knowledge-status");
         status.add_css_class("jwm-knowledge-status-bar");
@@ -609,6 +626,7 @@ impl View {
             source_browser,
             unified_sources,
             layout,
+            ai_panel: ai_panel.clone(),
             search,
             smart_collections,
             source_views,
@@ -642,9 +660,11 @@ impl View {
             rebuilding: Cell::new(false),
             catalog: RefCell::default(),
             open: RefCell::default(),
+            pending_jump_range: RefCell::default(),
             saved_excerpts: RefCell::default(),
             folder_chooser: RefCell::default(),
         });
+        view.ai_panel.bind_view(Rc::downgrade(&view));
         view.connect(window, &panel, files.selection);
         view.draft.connect(&view);
         view.search.connect(&view);
@@ -694,7 +714,9 @@ impl View {
             let Some(view) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if key == gtk::gdk::Key::Escape && view.layout.exit_zen_mode() {
+            if key == gtk::gdk::Key::Escape
+                && (view.ai_panel.close_if_open() || view.layout.exit_zen_mode())
+            {
                 return glib::Propagation::Stop;
             }
             if key == gtk::gdk::Key::F9 && modifiers.is_empty() {
@@ -729,6 +751,10 @@ impl View {
                     }
                     gtk::gdk::Key::m | gtk::gdk::Key::M => {
                         view.set_browse_mode(!view.search.is_browse_active());
+                        return glib::Propagation::Stop;
+                    }
+                    gtk::gdk::Key::a | gtk::gdk::Key::A => {
+                        view.ai_panel.toggle();
                         return glib::Propagation::Stop;
                     }
                     gtk::gdk::Key::g | gtk::gdk::Key::G => {
@@ -1557,6 +1583,22 @@ impl View {
         self.rebuilding.set(false);
         self.unified_sources.render_locations(self, state);
         self.set_backlink_scope(state);
+        self.ai_panel.set_space(state.space);
+        {
+            let titles: Vec<String> = self
+                .catalog
+                .borrow()
+                .documents
+                .iter()
+                .filter_map(|doc| {
+                    doc.path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_owned)
+                })
+                .collect();
+            self.text_reader.set_wikilink_candidates(titles);
+        }
         self.sync_live_index(state);
         self.search.sync_semantic_scope(&state.query, state.space);
         self.sync_controls();
@@ -2038,6 +2080,10 @@ impl View {
         }) else {
             return;
         };
+        if self.text_reader.has_unsaved_edits() {
+            self.status
+                .set_text("提示：上一个文档存在未保存的编辑改动（已切换文档）。");
+        }
         self.cancel();
         self.clear_reader();
         self.layout.set_document(state.document.is_some());
@@ -2083,10 +2129,24 @@ impl View {
                 view.show_excerpts(excerpts);
                 match open {
                     Ok(open) => {
+                        let pending = view.pending_jump_range.take();
                         view.display_document(open);
-                        view.status.set_text("");
+                        if let Some(range) = pending
+                            && let Some(source) = view.open.borrow().clone()
+                        {
+                            view.highlight_byte_range(
+                                source.text(),
+                                range,
+                                "已定位到引用原文位置。",
+                            );
+                        } else {
+                            view.status.set_text("");
+                        }
                     }
-                    Err(message) => view.status.set_text(&message),
+                    Err(message) => {
+                        view.pending_jump_range.take();
+                        view.status.set_text(&message);
+                    }
                 }
                 if restore_search
                     && let Some(state) = view.current().filter(|state| state.query.submitted)
@@ -2376,10 +2436,44 @@ impl View {
             .collect()
     }
 
+    pub(super) fn active_ai_scope_targets(&self) -> (Option<PathBuf>, Option<CollectionId>) {
+        let Some(state) = self.current() else {
+            return (None, None);
+        };
+        let doc_path = state
+            .document
+            .as_deref()
+            .and_then(|id| self.document_path(id))
+            .or_else(|| self.open.borrow().as_ref().map(|o| o.path().to_path_buf()));
+        (doc_path, state.collection)
+    }
+
+    pub(super) fn refresh_after_note_created(self: &Rc<Self>, root: PathBuf, full_path: PathBuf) {
+        if let Some(state) = self.current() {
+            self.refresh(state);
+        }
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(view) = weak.upgrade() {
+                view.open_local_path_at(Some(root), full_path, None, None);
+            }
+        });
+    }
+
     pub(super) fn open_local_path_in_reader(
         self: &Rc<Self>,
         root_hint: Option<PathBuf>,
         path: PathBuf,
+    ) {
+        self.open_local_path_at(root_hint, path, None, None);
+    }
+
+    pub(super) fn open_local_path_at(
+        self: &Rc<Self>,
+        root_hint: Option<PathBuf>,
+        path: PathBuf,
+        pdf_page: Option<u32>,
+        byte_range: Option<std::ops::Range<usize>>,
     ) {
         let collected = self
             .catalog
@@ -2390,9 +2484,17 @@ impl View {
             .map(|doc| doc.id.clone());
         if let Some(document_id) = collected {
             self.set_browse_mode(false);
+            self.pending_jump_range.replace(byte_range);
+            if let Some(page) = pdf_page {
+                self.update(|state| {
+                    state.document = Some(document_id.clone());
+                    state.pdf_page = Some(page.max(1));
+                });
+            }
             self.open_document(Some(document_id), false);
             return;
         }
+        self.pending_jump_range.take();
         let root = root_hint.or_else(|| {
             self.catalog
                 .borrow()
@@ -2490,6 +2592,7 @@ impl View {
                 view.history.emit_clicked();
             }
         });
+        bind("knowledge-ai-panel", |view| view.ai_panel.toggle());
         bind("knowledge-graph", graph::open);
         bind("knowledge-ai-settings", |view| {
             if let Some(parent) = view.reader.root().and_downcast::<gtk::Window>() {
@@ -2531,6 +2634,10 @@ impl View {
         let Some(range) = range.as_range() else {
             return;
         };
+        self.highlight_byte_range(text, range, status);
+    }
+
+    fn highlight_byte_range(&self, text: &str, range: std::ops::Range<usize>, status: &str) {
         let (Some(before), Some(selection)) = (text.get(..range.start), text.get(range)) else {
             return;
         };
@@ -2693,6 +2800,10 @@ fn build_knowledge_view_menu() -> gtk::MenuButton {
     menu.append_section(None, &layout_section);
 
     let tools_section = gio::Menu::new();
+    tools_section.append(
+        Some("AI 研究工作台（Alt+A）"),
+        Some("win.knowledge-ai-panel"),
+    );
     tools_section.append(Some("知识图谱（Alt+G）"), Some("win.knowledge-graph"));
     tools_section.append(
         Some("本地 AI 与 Ollama 模型设置…"),

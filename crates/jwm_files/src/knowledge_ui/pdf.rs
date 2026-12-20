@@ -4,7 +4,7 @@ use super::{
     Job, QUOTE_TAG, SavedExcerpt, View, add_quote_tag, display_path, error_text, selected_range,
     unavailable,
 };
-use gtk4::{self as gtk, gdk, gdk_pixbuf, prelude::*};
+use gtk4::{self as gtk, gdk, gdk_pixbuf, glib, prelude::*};
 use jwm_knowledge::{
     anchors::{AnchorUnavailable, SourceUnavailable},
     markdown,
@@ -38,13 +38,17 @@ pub(super) struct Pane {
     picture: gtk::Picture,
     overlay: gtk::DrawingArea,
     highlight_boxes: Rc<RefCell<Option<Highlight>>>,
+    saved_page_boxes: Rc<RefCell<Vec<PdfRect>>>,
     zoom: Cell<f64>,
+    rendered_dimension: Cell<u32>,
     text: gtk::TextView,
     no_text: gtk::Label,
     find: gtk::Entry,
+    find_prev: gtk::Button,
     find_next: gtk::Button,
     find_from: Cell<usize>,
-    shown: RefCell<Option<Arc<OpenPdfPage>>>,
+    shown: Rc<RefCell<Option<Arc<OpenPdfPage>>>>,
+    panel: gtk::Box,
 }
 
 struct Highlight {
@@ -112,9 +116,27 @@ impl Pane {
         let overlay = gtk::DrawingArea::builder().can_target(false).build();
         overlay.set_widget_name("jwm-knowledge-pdf-highlight");
         let highlight_boxes = Rc::new(RefCell::new(None::<Highlight>));
+        let saved_page_boxes = Rc::new(RefCell::new(Vec::<PdfRect>::new()));
+        let shown_for_draw: Rc<RefCell<Option<Arc<OpenPdfPage>>>> = Rc::new(RefCell::new(None));
         overlay.set_draw_func({
             let boxes = highlight_boxes.clone();
+            let saved = saved_page_boxes.clone();
+            let shown_ref = shown_for_draw.clone();
             move |_, cairo, width, height| {
+                let saved_rects = saved.borrow();
+                if !saved_rects.is_empty()
+                    && let Some(page) = shown_ref.borrow().as_ref()
+                {
+                    let passive = Highlight {
+                        points: page.size().points(),
+                        pixels: (
+                            f64::from(page.rendered().width),
+                            f64::from(page.rendered().height),
+                        ),
+                        boxes: saved_rects.clone(),
+                    };
+                    passive.draw_with_rgba(cairo, width, height, (0.95, 0.72, 0.10, 0.22));
+                }
                 if let Some(highlight) = boxes.borrow().as_ref() {
                     highlight.draw(cairo, width, height);
                 }
@@ -133,16 +155,22 @@ impl Pane {
 
         let extracted = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let find = gtk::Entry::builder()
-            .placeholder_text("查找本页文本")
+            .placeholder_text("整本 PDF 查找（不区分大小写，Ctrl+F）")
             .hexpand(true)
             .width_chars(10)
             .build();
         find.set_widget_name("jwm-knowledge-pdf-find");
+        let find_prev = gtk::Button::from_icon_name("go-up-symbolic");
+        find_prev.set_widget_name("jwm-knowledge-pdf-find-prev");
+        find_prev.set_tooltip_text(Some("上一处匹配（支持跨页）"));
+        crate::browser_chrome::accessible_text(&find_prev, "上一处 PDF 匹配", None);
         let find_next = gtk::Button::with_label("查找下一处");
         find_next.set_widget_name("jwm-knowledge-pdf-find-next");
+        find_next.set_tooltip_text(Some("下一处匹配（本页无更多匹配时自动跨页查找）"));
         let find_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         find_bar.add_css_class("linked");
         find_bar.append(&find);
+        find_bar.append(&find_prev);
         find_bar.append(&find_next);
         extracted.append(&find_bar);
         let no_text = gtk::Label::new(Some("此页没有可选文本。"));
@@ -191,13 +219,17 @@ impl Pane {
             picture,
             overlay,
             highlight_boxes,
+            saved_page_boxes,
             zoom: Cell::new(PDF_ZOOM_MIN),
+            rendered_dimension: Cell::new(RENDER_DIMENSION),
             text,
             no_text,
             find,
+            find_prev,
             find_next,
             find_from: Cell::new(0),
-            shown: RefCell::new(None),
+            shown: shown_for_draw,
+            panel,
         }
     }
 
@@ -237,8 +269,34 @@ impl Pane {
         self.zoom_in.connect_clicked(move |_| {
             if let Some(view) = weak.upgrade() {
                 view.pdf.adjust_zoom(PDF_ZOOM_STEP);
+                view.maybe_rerender_pdf_for_zoom();
             }
         });
+        let keys = gtk::EventControllerKey::new();
+        let weak = Rc::downgrade(view);
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let Some(view) = weak.upgrade().filter(|v| v.is_pdf()) else {
+                return glib::Propagation::Proceed;
+            };
+            if modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                && matches!(key, gdk::Key::f | gdk::Key::F)
+            {
+                view.pdf.find.grab_focus();
+                return glib::Propagation::Stop;
+            }
+            if modifiers.is_empty() {
+                if key == gdk::Key::Page_Down {
+                    view.turn_pdf_page(true);
+                    return glib::Propagation::Stop;
+                }
+                if key == gdk::Key::Page_Up {
+                    view.turn_pdf_page(false);
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        self.panel.add_controller(keys);
         let weak = Rc::downgrade(view);
         self.reload.connect_clicked(move |_| {
             if let Some(view) = weak
@@ -265,13 +323,19 @@ impl Pane {
         let weak = Rc::downgrade(view);
         self.find.connect_activate(move |_| {
             if let Some(view) = weak.upgrade() {
-                view.find_in_pdf();
+                view.find_in_pdf(false);
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.find_prev.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.find_in_pdf(true);
             }
         });
         let weak = Rc::downgrade(view);
         self.find_next.connect_clicked(move |_| {
             if let Some(view) = weak.upgrade() {
-                view.find_in_pdf();
+                view.find_in_pdf(false);
             }
         });
     }
@@ -304,9 +368,10 @@ impl Pane {
             && shown
                 .as_ref()
                 .is_some_and(|page| !page.text().trim().is_empty());
+        let has_query = has_text && !self.find.text().trim().is_empty();
         self.find.set_sensitive(has_text);
-        self.find_next
-            .set_sensitive(has_text && !self.find.text().trim().is_empty());
+        self.find_prev.set_sensitive(has_query);
+        self.find_next.set_sensitive(has_query);
     }
 
     pub(super) fn has_selection(&self) -> bool {
@@ -374,6 +439,7 @@ impl Pane {
         self.no_text.set_visible(false);
         self.find_from.set(0);
         self.highlight_boxes.take();
+        self.saved_page_boxes.borrow_mut().clear();
         self.overlay.queue_draw();
     }
 
@@ -435,13 +501,23 @@ impl Pane {
 
 impl Highlight {
     fn draw(&self, cairo: &gtk::cairo::Context, width: i32, height: i32) {
+        self.draw_with_rgba(cairo, width, height, (0.95, 0.72, 0.10, 0.40));
+    }
+
+    fn draw_with_rgba(
+        &self,
+        cairo: &gtk::cairo::Context,
+        width: i32,
+        height: i32,
+        rgba: (f64, f64, f64, f64),
+    ) {
         let (width, height) = (f64::from(width), f64::from(height));
         let scale = (width / self.pixels.0).min(height / self.pixels.1);
         let fit = (self.pixels.0 * scale, self.pixels.1 * scale);
         let origin = ((width - fit.0) / 2.0, (height - fit.1) / 2.0);
         let x_scale = fit.0 / self.points.0;
         let y_scale = fit.1 / self.points.1;
-        cairo.set_source_rgba(0.95, 0.72, 0.10, 0.40);
+        cairo.set_source_rgba(rgba.0, rgba.1, rgba.2, rgba.3);
         for bounds in &self.boxes {
             let (left, top, right, bottom) = bounds.points();
             cairo.rectangle(
@@ -572,6 +648,7 @@ impl View {
                 self.reader_stack.set_visible_child_name("pdf");
                 self.title.set_text(&title);
                 self.update(|state| state.pdf_page = Some(number));
+                self.sync_pdf_saved_highlights();
                 self.status.set_text("");
             }
             Err(failure) => {
@@ -579,6 +656,24 @@ impl View {
                 self.status.set_text(&failure);
             }
         }
+    }
+
+    fn sync_pdf_saved_highlights(&self) {
+        let Some(page) = self.pdf.shown.borrow().clone() else {
+            self.pdf.saved_page_boxes.borrow_mut().clear();
+            return;
+        };
+        let target_index = page.page_number().saturating_sub(1);
+        let mut rects = Vec::new();
+        for item in self.saved_excerpts.borrow().iter() {
+            if let SavedExcerpt::Pdf(excerpt) = item
+                && excerpt.anchor.page_index() == target_index
+            {
+                rects.extend_from_slice(excerpt.anchor.rectangles());
+            }
+        }
+        self.pdf.saved_page_boxes.replace(rects);
+        self.pdf.overlay.queue_draw();
     }
 
     pub(super) fn capture_pdf(self: &Rc<Self>, space: SpaceId) {
@@ -625,6 +720,7 @@ impl View {
 
     pub(super) fn show_pdf_excerpts(&self, excerpts: Vec<PdfExcerpt>) {
         self.show_saved_excerpts(excerpts.into_iter().map(SavedExcerpt::Pdf).collect());
+        self.sync_pdf_saved_highlights();
     }
 
     pub(super) fn reopen_pdf(self: &Rc<Self>, excerpt: PdfExcerpt) {
@@ -707,12 +803,46 @@ impl View {
         }
     }
 
-    fn find_in_pdf(&self) {
+    fn maybe_rerender_pdf_for_zoom(self: &Rc<Self>) {
+        if self.pending.borrow().is_some() || !self.is_pdf() {
+            return;
+        }
+        let target_dim = ((f64::from(RENDER_DIMENSION) * self.pdf.zoom.get()).round() as u32)
+            .clamp(RENDER_DIMENSION, jwm_pdf::MAX_RENDER_DIMENSION);
+        if target_dim <= self.pdf.rendered_dimension.get() + 120 {
+            return;
+        }
+        let Some(page) = self.pdf.shown.borrow().clone() else {
+            return;
+        };
+        let opened = page.document().clone();
+        let page_no = page.page_number();
+        let Some(hold) = self.hold(opened.path()) else {
+            return;
+        };
+        self.pdf.rendered_dimension.set(target_dim);
+        self.run(
+            Job::Read,
+            Some(hold),
+            move |mut store, cancel| {
+                Ok(pdf_workspace::read_page(
+                    &mut store, &opened, page_no, target_dim, &cancel,
+                ))
+            },
+            |view, result| {
+                if let Ok(page) = result {
+                    view.display_pdf_page(page);
+                }
+            },
+        );
+    }
+
+    fn find_in_pdf(self: &Rc<Self>, backwards: bool) {
         if self.pending.borrow().is_some() || !self.is_pdf() || self.current().is_none() {
             return;
         }
         let query = self.pdf.find.text();
-        let query = query.trim();
+        let query = query.trim().to_owned();
         let Some(page) = self
             .pdf
             .shown
@@ -723,26 +853,129 @@ impl View {
             return;
         };
         let text = page.text();
-        let after = self.pdf.find_from.get();
-        let start = text
-            .get(after..)
-            .and_then(|text| text.find(query))
-            .map(|start| after + start)
-            .or_else(|| text.find(query));
-        let Some(start) = start else {
-            self.status.set_text("本页未找到所查文本。");
+        let matches = find_all_case_insensitive(text, &query);
+        if !matches.is_empty() {
+            let cursor = self.pdf.find_from.get();
+            let chosen = if backwards {
+                matches
+                    .iter()
+                    .rposition(|r| r.end < cursor)
+                    .map(|idx| (idx, matches[idx].clone()))
+            } else {
+                matches
+                    .iter()
+                    .position(|r| r.start >= cursor)
+                    .map(|idx| (idx, matches[idx].clone()))
+            };
+            if let Some((idx, range)) = chosen {
+                self.pdf
+                    .find_from
+                    .set(if backwards { range.start } else { range.end });
+                let boxes = page
+                    .words()
+                    .iter()
+                    .filter(|word| word.range.start < range.end && word.range.end > range.start)
+                    .map(|word| word.bounds)
+                    .collect();
+                self.pdf.highlight(&page, range, boxes);
+                if matches.len() == 1 {
+                    self.status.set_text("已定位本页匹配文本。");
+                } else {
+                    self.status.set_text(&format!(
+                        "已定位本页匹配文本（{}/{}）。",
+                        idx + 1,
+                        matches.len()
+                    ));
+                }
+                return;
+            }
+        }
+        // Cross-page whole-PDF search when no further match on current page
+        let opened = page.document().clone();
+        let total_pages = opened.page_count();
+        let current_page = page.page_number();
+        if total_pages <= 1 {
+            if let Some(first) = matches.first() {
+                self.pdf.find_from.set(first.end);
+                let boxes = page
+                    .words()
+                    .iter()
+                    .filter(|word| word.range.start < first.end && word.range.end > first.start)
+                    .map(|word| word.bounds)
+                    .collect();
+                self.pdf.highlight(&page, first.clone(), boxes);
+                self.status
+                    .set_text(&format!("已回到本页第 1/{} 处匹配。", matches.len()));
+            } else {
+                self.status.set_text("整本 PDF 未找到所查文本。");
+            }
+            return;
+        }
+        let Some(hold) = self.hold(opened.path()) else {
             return;
         };
-        let end = start + query.len();
-        self.pdf.find_from.set(end);
-        let boxes = page
-            .words()
-            .iter()
-            .filter(|word| word.range.start < end && word.range.end > start)
-            .map(|word| word.bounds)
-            .collect();
-        self.pdf.highlight(&page, start..end, boxes);
-        self.status.set_text("已定位本页匹配文本。");
+        let render_dim = self.pdf.rendered_dimension.get().max(RENDER_DIMENSION);
+        let needle = query.clone();
+        self.status.set_text("正在整本 PDF 中跨页查找…");
+        self.run(
+            Job::Read,
+            Some(hold),
+            move |mut store, cancel| {
+                let order: Vec<u32> = if backwards {
+                    (1..current_page)
+                        .rev()
+                        .chain((current_page + 1..=total_pages).rev())
+                        .collect()
+                } else {
+                    (current_page + 1..=total_pages)
+                        .chain(1..current_page)
+                        .collect()
+                };
+                let is_cancelled = || cancel.check().is_err();
+                let Ok(file) = std::fs::File::open(opened.path()) else {
+                    return Ok(None);
+                };
+                let Ok(pdf_doc) = jwm_pdf::PdfDocument::open(file, &is_cancelled) else {
+                    return Ok(None);
+                };
+                for target_page in order {
+                    if cancel.check().is_err() {
+                        return Ok(None);
+                    }
+                    let Ok(extracted) = pdf_doc.extract_page(target_page, &is_cancelled) else {
+                        continue;
+                    };
+                    let hits = find_all_case_insensitive(&extracted.text, &needle);
+                    if let Some(chosen) = if backwards { hits.last() } else { hits.first() } {
+                        let loaded = pdf_workspace::read_page(
+                            &mut store,
+                            &opened,
+                            target_page,
+                            render_dim,
+                            &cancel,
+                        )
+                        .map_err(error)?;
+                        return Ok(Some((loaded, chosen.clone(), hits.len())));
+                    }
+                }
+                Ok(None)
+            },
+            move |view, found| {
+                if let Some((loaded, range, count)) = found {
+                    let page_no = loaded.page_number();
+                    view.display_pdf_page(loaded);
+                    view.pdf
+                        .find_from
+                        .set(if backwards { range.start } else { range.end });
+                    view.highlight_pdf_evidence(range);
+                    view.status.set_text(&format!(
+                        "已跳转至第 {page_no} 页（该页共 {count} 处匹配）。"
+                    ));
+                } else {
+                    view.status.set_text("整本 PDF 未找到所查文本。");
+                }
+            },
+        );
     }
 
     pub(super) fn highlight_pdf_evidence(&self, range: Range<usize>) -> bool {
@@ -766,6 +999,45 @@ impl View {
 pub(super) fn supports(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+}
+
+fn find_all_case_insensitive(haystack: &str, needle: &str) -> Vec<Range<usize>> {
+    if needle.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+    let hay_indexed: Vec<(usize, char)> = haystack
+        .char_indices()
+        .flat_map(|(byte_idx, ch)| ch.to_lowercase().map(move |lower| (byte_idx, lower)))
+        .collect();
+    if hay_indexed.len() < needle_chars.len() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let mut i = 0usize;
+    let limit = hay_indexed.len() - needle_chars.len();
+    while i <= limit {
+        let matched = needle_chars
+            .iter()
+            .enumerate()
+            .all(|(j, &want)| hay_indexed[i + j].1 == want);
+        if matched {
+            let start = hay_indexed[i].0;
+            let last_byte = hay_indexed[i + needle_chars.len() - 1].0;
+            let end = haystack[last_byte..]
+                .chars()
+                .next()
+                .map_or(haystack.len(), |ch| last_byte + ch.len_utf8());
+            matches.push(start..end);
+            i += needle_chars.len();
+        } else {
+            i += 1;
+        }
+    }
+    matches
 }
 
 pub(super) fn error(failure: PdfWorkspaceError) -> String {

@@ -434,18 +434,21 @@ pub(super) fn question_terms(text: &str) -> Option<Vec<String>> {
             continue;
         }
         let characters = word.chars().collect::<Vec<_>>();
-        if characters.len() < 3 {
+        let has_han = characters
+            .iter()
+            .any(|ch| ('\u{3400}'..='\u{9fff}').contains(ch));
+        if (!has_han && characters.len() < 3) || (has_han && characters.len() < 2) {
             continue;
         }
-        let parts = if chinese
-            && characters
-                .iter()
-                .any(|ch| ('\u{3400}'..='\u{9fff}').contains(ch))
-        {
-            characters
-                .windows(3)
-                .map(|chars| chars.iter().collect::<String>())
-                .collect()
+        let parts = if chinese && has_han {
+            if characters.len() == 2 {
+                vec![word.to_owned()]
+            } else {
+                characters
+                    .windows(3)
+                    .map(|chars| chars.iter().collect::<String>())
+                    .collect()
+            }
         } else {
             vec![word.to_owned()]
         };

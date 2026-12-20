@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_GRAPH_NODES: usize = 256;
+const MAX_GRAPH_NODES: usize = 1024;
 const MAX_NOTE_READ_BYTES: u64 = 512 * 1024;
 const LAYOUT_ITERATIONS: usize = 80;
 
@@ -30,6 +30,7 @@ pub struct GraphNode {
     pub tags: Vec<String>,
     pub incoming: usize,
     pub outgoing: usize,
+    pub cluster: usize,
     pub x: f64,
     pub y: f64,
 }
@@ -46,15 +47,26 @@ pub struct GraphEdge {
 pub struct KnowledgeGraph {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    pub broken_links: Vec<(usize, String)>,
 }
 
 impl KnowledgeGraph {
+    /// Count nodes that have neither incoming nor outgoing edges.
+    pub fn orphan_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|n| n.incoming == 0 && n.outgoing == 0)
+            .count()
+    }
+
     /// Build a space-scoped knowledge graph from collected documents, reading
-    /// Markdown sources safely up to a bounded size to extract `[[id:...]]`,
-    /// excerpt links, and `[[Title]]` wikilinks.
+    /// each Markdown source once up to a bounded size to extract titles, tags,
+    /// `[[id:...]]`, excerpt links, and `[[Title]]` wikilinks.
     pub fn build(store: &Store, space: SpaceId, cancel: &Cancellation) -> Result<Self, StoreError> {
         let docs = store.documents(space, None)?;
-        let mut nodes = Vec::with_capacity(docs.len().min(MAX_GRAPH_NODES));
+        let cap = docs.len().min(MAX_GRAPH_NODES);
+        let mut nodes = Vec::with_capacity(cap);
+        let mut cached_texts: Vec<Option<String>> = Vec::with_capacity(cap);
         let mut id_to_index = HashMap::<String, usize>::new();
         let mut title_lookup = HashMap::<String, Vec<usize>>::new();
         let mut stem_lookup = HashMap::<String, Vec<usize>>::new();
@@ -65,8 +77,21 @@ impl KnowledgeGraph {
                 return Ok(Self::default());
             }
             let idx = nodes.len();
-            let title = derive_title(&doc);
-            let tags = store.document_tags(space, &doc.id).unwrap_or_default();
+            let text = is_markdown_path(&doc.path)
+                .then(|| read_bounded_utf8(&doc.path))
+                .flatten();
+            let title = derive_title_from_text(&doc, text.as_deref());
+            let mut tags = store.document_tags(space, &doc.id).unwrap_or_default();
+            if let Some(body) = text.as_deref() {
+                for tag in jwm_markdown::metadata::tags(body) {
+                    if !tags
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&tag))
+                    {
+                        tags.push(tag);
+                    }
+                }
+            }
             id_to_index.insert(doc.id.clone(), idx);
             title_lookup
                 .entry(normalize_key(&title))
@@ -88,6 +113,7 @@ impl KnowledgeGraph {
                     excerpt_to_doc.insert(excerpt.id, idx);
                 }
             }
+            cached_texts.push(text);
             nodes.push(GraphNode {
                 document_id: doc.id,
                 title,
@@ -95,6 +121,7 @@ impl KnowledgeGraph {
                 tags,
                 incoming: 0,
                 outgoing: 0,
+                cluster: 0,
                 x: 0.0,
                 y: 0.0,
             });
@@ -103,6 +130,7 @@ impl KnowledgeGraph {
         let mut direct_edges = BTreeSet::<(usize, usize, EdgeKind)>::new();
         let mut edge_labels = HashMap::<(usize, usize, EdgeKind), Option<String>>::new();
         let mut tag_groups = BTreeMap::<String, Vec<usize>>::new();
+        let mut broken_links = Vec::<(usize, String)>::new();
 
         for (from, node) in nodes.iter().enumerate() {
             if cancel.check().is_err() {
@@ -111,14 +139,11 @@ impl KnowledgeGraph {
             for tag in &node.tags {
                 tag_groups.entry(normalize_key(tag)).or_default().push(from);
             }
-            if !is_markdown_path(&node.path) {
-                continue;
-            }
-            let Some(text) = read_bounded_utf8(&node.path) else {
+            let Some(text) = cached_texts[from].as_deref() else {
                 continue;
             };
             // 1. Explicit `[[id:...]]` note references and excerpt citations.
-            for link in references::links(&text) {
+            for link in references::links(text) {
                 let target = match link.kind {
                     references::Kind::Note => id_to_index.get(link.id).copied(),
                     references::Kind::Excerpt => excerpt_to_doc.get(link.id).copied(),
@@ -132,28 +157,22 @@ impl KnowledgeGraph {
                 }
             }
             // 2. Human-readable `[[Note Title]]` / `[[Note Title|Alias]]` wikilinks.
-            for wiki in extract_title_wikilinks(&text) {
+            for wiki in extract_title_wikilinks(text) {
                 let norm = normalize_key(&wiki.target);
                 let resolved = title_lookup
                     .get(&norm)
                     .or_else(|| stem_lookup.get(&norm))
                     .filter(|candidates| candidates.len() == 1)
                     .map(|candidates| candidates[0]);
-                if let Some(to) = resolved
-                    && to != from
-                    && !direct_edges.contains(&(from, to, EdgeKind::ExplicitLink))
-                {
-                    let key = (from, to, EdgeKind::Wikilink);
-                    direct_edges.insert(key);
-                    edge_labels.entry(key).or_insert_with(|| wiki.alias.clone());
+                if let Some(to) = resolved {
+                    if to != from && !direct_edges.contains(&(from, to, EdgeKind::ExplicitLink)) {
+                        let key = (from, to, EdgeKind::Wikilink);
+                        direct_edges.insert(key);
+                        edge_labels.entry(key).or_insert_with(|| wiki.alias.clone());
+                    }
+                } else if broken_links.len() < 256 {
+                    broken_links.push((from, wiki.target));
                 }
-            }
-            // Also index authored Markdown `#tags` from frontmatter/metadata when available.
-            for tag in jwm_markdown::metadata::tags(&text) {
-                tag_groups
-                    .entry(normalize_key(&tag))
-                    .or_default()
-                    .push(from);
             }
         }
 
@@ -201,9 +220,50 @@ impl KnowledgeGraph {
             nodes[edge.to].incoming += 1;
         }
 
-        let mut graph = Self { nodes, edges };
+        let mut graph = Self {
+            nodes,
+            edges,
+            broken_links,
+        };
+        graph.assign_clusters();
         graph.compute_layout();
         Ok(graph)
+    }
+
+    fn assign_clusters(&mut self) {
+        let n = self.nodes.len();
+        if n == 0 {
+            return;
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for edge in &self.edges {
+            adj[edge.from].push(edge.to);
+            adj[edge.to].push(edge.from);
+        }
+        let mut visited = vec![false; n];
+        let mut cluster_id = 0usize;
+        let mut stack = Vec::new();
+        for start in 0..n {
+            if visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            if adj[start].is_empty() {
+                self.nodes[start].cluster = 0;
+                continue;
+            }
+            cluster_id += 1;
+            stack.push(start);
+            while let Some(u) = stack.pop() {
+                self.nodes[u].cluster = cluster_id;
+                for &v in &adj[u] {
+                    if !visited[v] {
+                        visited[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+        }
     }
 
     /// Extract the 1-hop neighborhood subgraph around a specific document ID.
@@ -246,7 +306,12 @@ impl KnowledgeGraph {
                 });
             }
         }
-        let mut sub = Self { nodes, edges };
+        let mut sub = Self {
+            nodes,
+            edges,
+            broken_links: Vec::new(),
+        };
+        sub.assign_clusters();
         sub.compute_layout();
         if let Some(&new_center) = remap.get(&center) {
             // Pin the center node cleanly at the origin for local-graph readability.
@@ -352,26 +417,42 @@ pub struct TitleWikilink {
     pub alias: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocatedTitleWikilink {
+    pub target: String,
+    pub alias: Option<String>,
+    /// UTF-8 byte range of the full `[[...]]` expression in `source`.
+    pub range: std::ops::Range<usize>,
+}
+
 /// Extract human-readable `[[Title]]`, `[[Title|Alias]]`, or `[[Title#Heading]]`
-/// wikilinks while ignoring fenced code blocks, inline code spans, and
-/// explicit `[[id:...]]` links.
-pub fn extract_title_wikilinks(source: &str) -> Vec<TitleWikilink> {
+/// wikilinks along with their UTF-8 byte ranges in `source`.
+pub fn extract_title_wikilinks_with_ranges(source: &str) -> Vec<LocatedTitleWikilink> {
     let mut results = Vec::new();
     let mut in_fence: Option<char> = None;
-    for line in source.lines() {
+    let mut line_offset = 0usize;
+    for raw_line in source.split_inclusive('\n') {
+        let line = raw_line
+            .strip_suffix('\n')
+            .unwrap_or(raw_line)
+            .strip_suffix('\r')
+            .unwrap_or_else(|| raw_line.strip_suffix('\n').unwrap_or(raw_line));
         let trimmed = line.trim_start();
         if let Some(fence) = in_fence {
             if trimmed.starts_with(&fence.to_string().repeat(3)) {
                 in_fence = None;
             }
+            line_offset += raw_line.len();
             continue;
         }
         if trimmed.starts_with("```") {
             in_fence = Some('`');
+            line_offset += raw_line.len();
             continue;
         }
         if trimmed.starts_with("~~~") {
             in_fence = Some('~');
+            line_offset += raw_line.len();
             continue;
         }
         let bytes = line.as_bytes();
@@ -405,9 +486,10 @@ pub fn extract_title_wikilinks(source: &str) -> Vec<TitleWikilink> {
                             .map_or(target_part, |(t, _)| t)
                             .trim();
                         if !target.is_empty() && target.len() <= 160 {
-                            results.push(TitleWikilink {
+                            results.push(LocatedTitleWikilink {
                                 target: target.to_owned(),
                                 alias,
+                                range: (line_offset + i)..(line_offset + start + rel_end + 2),
                             });
                         }
                     }
@@ -417,15 +499,27 @@ pub fn extract_title_wikilinks(source: &str) -> Vec<TitleWikilink> {
             }
             i += 1;
         }
+        line_offset += raw_line.len();
     }
     results
 }
 
-fn derive_title(doc: &Document) -> String {
-    if is_markdown_path(&doc.path)
-        && let Some(text) = read_bounded_utf8(&doc.path)
-    {
-        let outline = jwm_markdown::source_outline::from_markdown(&text);
+/// Extract human-readable `[[Title]]`, `[[Title|Alias]]`, or `[[Title#Heading]]`
+/// wikilinks while ignoring fenced code blocks, inline code spans, and
+/// explicit `[[id:...]]` links.
+pub fn extract_title_wikilinks(source: &str) -> Vec<TitleWikilink> {
+    extract_title_wikilinks_with_ranges(source)
+        .into_iter()
+        .map(|link| TitleWikilink {
+            target: link.target,
+            alias: link.alias,
+        })
+        .collect()
+}
+
+fn derive_title_from_text(doc: &Document, text: Option<&str>) -> String {
+    if let Some(text) = text {
+        let outline = jwm_markdown::source_outline::from_markdown(text);
         if let Some(first) = outline.headings.first()
             && !first.title.is_empty()
         {
