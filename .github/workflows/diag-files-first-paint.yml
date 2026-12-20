@@ -1,0 +1,62 @@
+name: Files deferred Knowledge native behavior gates
+on:
+  push:
+    branches: [diag/files-first-paint-stock-dec20]
+permissions:
+  contents: read
+jobs:
+  knowledge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: 'always'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install GTK and private display dependencies
+        run: |
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth dbus-x11 xdotool python3-pil weston poppler-utils
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Build isolated deferred Knowledge candidate
+        working-directory: crates/jwm_files
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1)" = "159e093ba864b77ca51989536885017b8616cee3"
+          test "$(git diff --name-only HEAD^1 HEAD | wc -l)" -eq 7
+          git log -1 --format='Diagnostic %H; parents %P; tree %T'
+          rustc -V
+          pkg-config --modversion gtk4
+          findmnt -n -o FSTYPE -T "${TMPDIR:-/tmp}"
+          cargo test --locked --release --no-run
+      - name: Verify the original native Knowledge behavior under the deferred candidate
+        working-directory: crates/jwm_files
+        run: |
+          set -euo pipefail
+          failed=0
+          for target in \
+            knowledge_ui::tests::native_knowledge_first_use_from_view_adds_only_confirmed_directory \
+            knowledge_ui::tests::native_knowledge_first_use_combines_confirmed_source_and_index \
+            knowledge_ui::tests::native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt \
+            knowledge_ui::tests::layout_tests::native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize \
+            knowledge_ui::tests::native_anchor_window_reopens_exact_text_and_pdf_without_fallback; do
+            profile="$(mktemp -d /tmp/jwm-files-knowledge.XXXXXX)"
+            log="$RUNNER_TEMP/files-knowledge-${target##*::}.log"
+            printf 'Native Knowledge gate %s\n' "$target"
+            if ! env -u TMPDIR XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache" \
+              GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+              cargo test --locked --release "$target" -- --ignored --exact --nocapture 2>&1 | tee "$log"; then
+              failed=1
+            elif ! grep -F '1 passed; 0 failed; 0 ignored' "$log"; then
+              failed=1
+            fi
+            rm -rf -- "$profile"
+          done
+          test "$failed" -eq 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-deferred-knowledge-regressions
+          path: ${{ runner.temp }}/files-knowledge-*.log
+          if-no-files-found: warn
