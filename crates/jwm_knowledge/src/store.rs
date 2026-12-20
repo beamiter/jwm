@@ -106,6 +106,16 @@ type Result<T> = std::result::Result<T, StoreError>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SpaceId(i64);
 
+impl SpaceId {
+    pub const fn as_i64(self) -> i64 {
+        self.0
+    }
+
+    pub const fn from_raw(id: i64) -> Self {
+        Self(id)
+    }
+}
+
 #[cfg(feature = "semantic-index")]
 impl SpaceId {
     pub(crate) fn cache_key(self) -> [u8; 8] {
@@ -115,6 +125,16 @@ impl SpaceId {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CollectionId(i64);
+
+impl CollectionId {
+    pub const fn as_i64(self) -> i64 {
+        self.0
+    }
+
+    pub const fn from_raw(id: i64) -> Self {
+        Self(id)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VersionId(i64);
@@ -487,6 +507,32 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Rename an existing knowledge space; fails cleanly if the target name is taken.
+    pub fn rename_space(&self, space: SpaceId, name: &str) -> Result<bool> {
+        let name = label(name)?;
+        let changed = self.0.execute(
+            "UPDATE spaces SET name = ? WHERE id = ?",
+            params![name, space.0],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Delete a knowledge space and its space-scoped memberships, excerpts, tags, and AI threads.
+    pub fn delete_space(&mut self, space: SpaceId) -> Result<bool> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM memberships WHERE space_id = ?", [space.0])?;
+        tx.execute("DELETE FROM collections WHERE space_id = ?", [space.0])?;
+        tx.execute("DELETE FROM excerpts WHERE space_id = ?", [space.0])?;
+        tx.execute("DELETE FROM note_creations WHERE space_id = ?", [space.0])?;
+        tx.execute("DELETE FROM space_documents WHERE space_id = ?", [space.0])?;
+        tx.execute("DELETE FROM space_roots WHERE space_id = ?", [space.0])?;
+        let changed = tx.execute("DELETE FROM spaces WHERE id = ?", [space.0])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
     pub fn create_collection(&self, space: SpaceId, name: &str) -> Result<CollectionId> {
         let name = label(name)?;
         self.0.execute(
@@ -498,6 +544,79 @@ impl Store {
             params![space.0, name],
             |row| row.get(0).map(CollectionId),
         )?)
+    }
+
+    /// Rename a collection inside `space`.
+    pub fn rename_collection(
+        &self,
+        space: SpaceId,
+        collection: CollectionId,
+        name: &str,
+    ) -> Result<bool> {
+        let name = label(name)?;
+        let changed = self.0.execute(
+            "UPDATE collections SET name = ? WHERE id = ? AND space_id = ?",
+            params![name, collection.0, space.0],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Delete a collection inside `space` (collected documents remain in the space).
+    pub fn delete_collection(&mut self, space: SpaceId, collection: CollectionId) -> Result<bool> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM memberships WHERE space_id = ? AND collection_id = ?",
+            params![space.0, collection.0],
+        )?;
+        let changed = tx.execute(
+            "DELETE FROM collections WHERE id = ? AND space_id = ?",
+            params![collection.0, space.0],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Return all tags used in `space` (saved document tags + authored Markdown tags)
+    /// sorted by descending document count then alphabetically.
+    pub fn space_tag_counts(&self, space: SpaceId) -> Result<Vec<(String, usize)>> {
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        let mut stmt = self.0.prepare(
+            "SELECT tag, COUNT(DISTINCT document_id)
+             FROM document_tags
+             WHERE space_id = ?
+             GROUP BY tag",
+        )?;
+        let rows = stmt.query_map([space.0], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)? as usize))
+        })?;
+        for row in rows {
+            let (tag, count) = row?;
+            *counts.entry(tag).or_insert(0) += count;
+        }
+        // Also collect authored tags from collected Markdown notes (bounded)
+        if let Ok(docs) = self.documents(space, None) {
+            for doc in docs.into_iter().take(512) {
+                if !doc.path.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown")
+                }) {
+                    continue;
+                }
+                if let Ok(meta) = fs::metadata(&doc.path)
+                    && meta.is_file()
+                    && meta.len() <= 512 * 1024
+                    && let Ok(text) = fs::read_to_string(&doc.path)
+                {
+                    for tag in jwm_markdown::metadata::tags(&text) {
+                        *counts.entry(tag).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(list)
     }
 
     pub fn collections(&self, space: SpaceId) -> Result<Vec<(CollectionId, String)>> {

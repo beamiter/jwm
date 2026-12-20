@@ -52,12 +52,14 @@ mod pdf;
 mod recent_sources;
 mod remote_sources;
 mod search;
+mod session;
 mod smart_collections;
 mod source_browser;
 mod source_views;
 mod text_reader;
 mod unified_sources;
 mod web_links;
+mod workspace_manage;
 
 const QUOTE_TAG: &str = "jwm-knowledge-quote";
 
@@ -429,6 +431,7 @@ impl View {
         let documents = gtk::ListBox::new();
         documents.set_widget_name("jwm-knowledge-documents");
         documents.add_css_class("jwm-knowledge-list");
+        install_documents_context_menu(&documents);
         documents.set_activate_on_single_click(false);
         let empty_docs = gtk::Box::new(gtk::Orientation::Vertical, 10);
         empty_docs.add_css_class("jwm-knowledge-empty");
@@ -755,6 +758,14 @@ impl View {
                     }
                     gtk::gdk::Key::a | gtk::gdk::Key::A => {
                         view.ai_panel.toggle();
+                        return glib::Propagation::Stop;
+                    }
+                    gtk::gdk::Key::d | gtk::gdk::Key::D => {
+                        view.open_or_create_daily_note();
+                        return glib::Propagation::Stop;
+                    }
+                    gtk::gdk::Key::t | gtk::gdk::Key::T => {
+                        workspace_manage::open_tag_browser(&view);
                         return glib::Propagation::Stop;
                     }
                     gtk::gdk::Key::g | gtk::gdk::Key::G => {
@@ -1222,6 +1233,18 @@ impl View {
             }
             let tab = browser.tabs.active_mut();
             tab.knowledge.active = active;
+            if active
+                && intake.is_none()
+                && tab.knowledge.space.is_none()
+                && let Some(saved) = session::load()
+            {
+                self.text_reader.restore_prose_scale(saved.prose_scale);
+                tab.knowledge.space = saved.space_id.map(SpaceId::from_raw);
+                tab.knowledge.collection = saved.collection_id.map(CollectionId::from_raw);
+                tab.knowledge.show_collected = saved.show_collected;
+                tab.knowledge.document = saved.document_id;
+                tab.knowledge.pdf_page = saved.pdf_page;
+            }
             if let Some(intake) = intake {
                 // Explicit intake already determines the active source.
                 // Returning to this tab must restore its reader, not run a
@@ -1584,6 +1607,7 @@ impl View {
         self.unified_sources.render_locations(self, state);
         self.set_backlink_scope(state);
         self.ai_panel.set_space(state.space);
+        self.persist_knowledge_session(state);
         {
             let titles: Vec<String> = self
                 .catalog
@@ -2436,6 +2460,32 @@ impl View {
             .collect()
     }
 
+    pub(super) fn run_tag_search(self: &Rc<Self>, tag: &str) {
+        let query = if tag.contains(char::is_whitespace) {
+            format!("tag:\"{tag}\"")
+        } else {
+            format!("tag:{tag}")
+        };
+        self.set_browse_mode(false);
+        self.search.set_query_text(&query);
+        self.submit_search();
+    }
+
+    fn persist_knowledge_session(&self, state: &TabState) {
+        if state.space.is_none() {
+            return;
+        }
+        let snap = session::KnowledgeSession::from_state(
+            state.space,
+            state.collection,
+            state.show_collected,
+            state.document.clone(),
+            state.pdf_page,
+            self.text_reader.prose_scale(),
+        );
+        session::save(&snap);
+    }
+
     pub(super) fn active_ai_scope_targets(&self) -> (Option<PathBuf>, Option<CollectionId>) {
         let Some(state) = self.current() else {
             return (None, None);
@@ -2593,6 +2643,30 @@ impl View {
             }
         });
         bind("knowledge-ai-panel", |view| view.ai_panel.toggle());
+        bind("knowledge-daily-note", |view| {
+            view.open_or_create_daily_note();
+        });
+        bind("knowledge-tag-browser", workspace_manage::open_tag_browser);
+        bind(
+            "knowledge-unlinked-mentions",
+            workspace_manage::open_unlinked_mentions,
+        );
+        bind(
+            "knowledge-rename-space",
+            workspace_manage::rename_current_space,
+        );
+        bind(
+            "knowledge-delete-space",
+            workspace_manage::delete_current_space,
+        );
+        bind(
+            "knowledge-rename-collection",
+            workspace_manage::rename_current_collection,
+        );
+        bind(
+            "knowledge-delete-collection",
+            workspace_manage::delete_current_collection,
+        );
         bind("knowledge-graph", graph::open);
         bind("knowledge-ai-settings", |view| {
             if let Some(parent) = view.reader.root().and_downcast::<gtk::Window>() {
@@ -2773,6 +2847,50 @@ fn add_quote_tag(buffer: &gtk::TextBuffer) {
     buffer.tag_table().add(&quote_tag);
 }
 
+fn install_documents_context_menu(documents: &gtk::ListBox) {
+    let menu = gio::Menu::new();
+    let doc_section = gio::Menu::new();
+    doc_section.append(
+        Some("查看未链接提及…"),
+        Some("win.knowledge-unlinked-mentions"),
+    );
+    doc_section.append(
+        Some("打开空间标签浏览器（Alt+T）"),
+        Some("win.knowledge-tag-browser"),
+    );
+    doc_section.append(Some("打开知识图谱（Alt+G）"), Some("win.knowledge-graph"));
+    doc_section.append(
+        Some("在 AI 研究工作台中提问（Alt+A）"),
+        Some("win.knowledge-ai-panel"),
+    );
+    menu.append_section(None, &doc_section);
+
+    let popover = jwm_content_ui::menu::from_model(Some(&menu));
+    popover.set_parent(documents);
+    popover.set_has_arrow(false);
+
+    let click = gtk::GestureClick::builder().button(3).build();
+    let list_weak = documents.downgrade();
+    let pop_weak = popover.downgrade();
+    click.connect_pressed(move |_, _, x, y| {
+        let (Some(list), Some(pop)) = (list_weak.upgrade(), pop_weak.upgrade()) else {
+            return;
+        };
+        if let Some(row) = list.row_at_y(y as i32) {
+            list.select_row(Some(&row));
+        }
+        pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        pop.popup();
+    });
+    documents.add_controller(click);
+    let pop_cleanup = popover.downgrade();
+    documents.connect_destroy(move |_| {
+        if let Some(pop) = pop_cleanup.upgrade() {
+            pop.unparent();
+        }
+    });
+}
+
 fn build_knowledge_view_menu() -> gtk::MenuButton {
     let container = gtk::Box::new(gtk::Orientation::Vertical, 6);
     container.set_margin_top(6);
@@ -2804,6 +2922,15 @@ fn build_knowledge_view_menu() -> gtk::MenuButton {
         Some("AI 研究工作台（Alt+A）"),
         Some("win.knowledge-ai-panel"),
     );
+    tools_section.append(
+        Some("今日笔记 Daily Note（Alt+D）"),
+        Some("win.knowledge-daily-note"),
+    );
+    tools_section.append(
+        Some("空间标签浏览器（Alt+T）"),
+        Some("win.knowledge-tag-browser"),
+    );
+    tools_section.append(Some("未链接提及…"), Some("win.knowledge-unlinked-mentions"));
     tools_section.append(Some("知识图谱（Alt+G）"), Some("win.knowledge-graph"));
     tools_section.append(
         Some("本地 AI 与 Ollama 模型设置…"),
@@ -2815,6 +2942,19 @@ fn build_knowledge_view_menu() -> gtk::MenuButton {
     );
     tools_section.append(Some("快捷键一览（F1）"), Some("win.show-shortcuts"));
     menu.append_section(None, &tools_section);
+
+    let manage_section = gio::Menu::new();
+    manage_section.append(Some("重命名当前空间…"), Some("win.knowledge-rename-space"));
+    manage_section.append(Some("删除当前空间…"), Some("win.knowledge-delete-space"));
+    manage_section.append(
+        Some("重命名当前集合…"),
+        Some("win.knowledge-rename-collection"),
+    );
+    manage_section.append(
+        Some("删除当前集合…"),
+        Some("win.knowledge-delete-collection"),
+    );
+    menu.append_section(Some("空间与集合管理"), &manage_section);
 
     let popover = jwm_content_ui::menu::from_model(Some(&menu));
     assert!(popover.add_child(&container, "kb-appearance"));

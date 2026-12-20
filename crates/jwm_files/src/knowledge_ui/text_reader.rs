@@ -404,6 +404,14 @@ impl Pane {
         pane
     }
 
+    pub(super) fn prose_scale(&self) -> i8 {
+        self.prose_scale.get()
+    }
+
+    pub(super) fn restore_prose_scale(&self, scale: i8) {
+        self.set_prose_scale(scale);
+    }
+
     pub(super) fn set_wikilink_candidates(&self, titles: Vec<String>) {
         self.wikilink_candidates.replace(titles);
     }

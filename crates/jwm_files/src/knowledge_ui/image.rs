@@ -112,6 +112,7 @@ pub(super) struct Pane {
     canvas: gtk::Overlay,
     scroll: gtk::ScrolledWindow,
     whole: gtk::Button,
+    copy_image: gtk::Button,
     reload: gtk::Button,
     zoom_in: gtk::Button,
     zoom_out: gtk::Button,
@@ -179,6 +180,9 @@ impl Pane {
         scroll.set_widget_name("jwm-knowledge-image-scroll");
         let whole = gtk::Button::with_label("选择整图");
         whole.set_widget_name("jwm-knowledge-image-whole");
+        let copy_image = gtk::Button::with_label("复制图片");
+        copy_image.set_widget_name("jwm-knowledge-image-copy");
+        copy_image.set_tooltip_text(Some("将当前已验证的图片复制到系统剪贴板"));
         let reload = gtk::Button::with_label("重新读取图片");
         reload.set_widget_name("jwm-knowledge-image-reload");
         let zoom_out = zoom_button(
@@ -203,6 +207,7 @@ impl Pane {
         zoom_tools.append(&zoom_in);
         let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         tools.append(&whole);
+        tools.append(&copy_image);
         tools.append(&reload);
         tools.append(&zoom_tools);
         let page = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -216,6 +221,7 @@ impl Pane {
             canvas,
             scroll,
             whole,
+            copy_image,
             reload,
             zoom_in,
             zoom_out,
@@ -234,6 +240,35 @@ impl Pane {
                 view.sync_controls();
             }
         });
+        let weak = Rc::downgrade(view);
+        self.copy_image.connect_clicked(move |btn| {
+            if let Some(view) = weak.upgrade()
+                && let Some(paintable) = view.image.picture.paintable()
+                && let Ok(texture) = paintable.downcast::<gdk::Texture>()
+            {
+                btn.clipboard().set_texture(&texture);
+                view.status.set_text("已将当前图片复制到剪贴板。");
+            }
+        });
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let weak = Rc::downgrade(view);
+        wheel.connect_scroll(move |controller, _, dy| {
+            let state = controller.current_event_state();
+            if !state.contains(gdk::ModifierType::CONTROL_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(view) = weak.upgrade().filter(|view| view.image.can_select(view)) {
+                view.image.change_zoom(if dy < 0.0 {
+                    ZoomAction::In
+                } else {
+                    ZoomAction::Out
+                });
+                view.sync_controls();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        self.scroll.add_controller(wheel);
         let weak = Rc::downgrade(view);
         self.reload.connect_clicked(move |_| {
             if let Some(view) = weak
@@ -325,6 +360,7 @@ impl Pane {
     pub(super) fn sync_controls(&self, ready: bool) {
         let image_ready = ready && self.display.borrow().opened.is_some();
         self.whole.set_sensitive(image_ready);
+        self.copy_image.set_sensitive(image_ready);
         self.reload.set_sensitive(ready);
         let zoom = self.zoom.get();
         let can_enlarge = image_ready
