@@ -117,6 +117,9 @@
     finished(message);
     if (owner.remembered) {
       savedPage(message, owner.remembered);
+      if (owner.automatic) {
+        document.querySelector(".privacy").textContent = "自动连接需要电脑已登录 JWM 且未锁屏。请使用原来配对的浏览器。";
+      }
       recovery.hidden = true;
     }
     if (disconnect) post("/disconnect", owner).catch(() => {});
@@ -336,10 +339,12 @@
     if (data.remembered) {
       document.title = data.remembered + " · JWM Remote";
       byId("device-hint").hidden = false;
-      byId("device-hint").textContent = "已配对 " + data.remembered + "。收藏此页，下次直接打开即可连接。";
+      byId("device-hint").textContent = "已配对 " + data.remembered + (data.automatic
+        ? "。已开启自动连接，电脑锁屏时暂停。"
+        : "。收藏此页，下次直接打开即可连接。");
     }
     session = {
-      remembered: data.remembered, token: data.token, queue: [], failures: 0, generation: 0,
+      remembered: data.remembered, automatic: data.automatic, token: data.token, queue: [], failures: 0, generation: 0,
       imageBytes: 0, unchanged: 0, showBookmark,
       layout: monitorLayout(data.layout), monitor: null,
       until: Date.now() + data.session_seconds * 1000,

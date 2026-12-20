@@ -248,6 +248,11 @@ struct Cli {
 enum Command {
     /// Share this X11 desktop with one phone browser over HTTPS.
     Phone(phone::PhoneArgs),
+    /// Let one already paired browser reconnect after JWM X11 login.
+    PhoneAccess {
+        #[command(subcommand)]
+        action: phone::access::Action,
+    },
     /// Run a headless, authenticated rendezvous for two outbound connections.
     ///
     /// Give this server only the relay access key. Keep the separate desktop
@@ -973,6 +978,7 @@ fn main() -> std::process::ExitCode {
 fn diagnostic_command(command: &Command) -> &'static str {
     match command {
         Command::Phone(_) => "phone",
+        Command::PhoneAccess { .. } => "phone_access",
         Command::Relay { .. } => "relay",
         Command::Host { .. } => "host",
         Command::Connect { .. } => "connect",
@@ -1670,6 +1676,7 @@ fn run(command: Command) -> RemoteResult<()> {
 fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult<()> {
     match command {
         Command::Phone(args) => phone::run(args),
+        Command::PhoneAccess { action } => phone::access::run(action),
         Command::Relay {
             listen,
             relay_key_file,

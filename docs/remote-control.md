@@ -70,7 +70,8 @@ export PATH="/usr/local/lib/jwm/current/bin:$PATH"
 
 ## Phone browser
 
-Run one foreground session on the JWM X11 desktop. Both X11RB and XCB
+Start a foreground share on JWM X11 or [enable automatic access](#automatic-phone-access)
+for an already paired browser. Both X11RB and XCB
 use the same capture and XTEST paths. The browser page is embedded in
 `jwm-remote` with the `remote-x11` feature and needs no external assets.
 
@@ -101,6 +102,33 @@ For a trusted certificate or a custom address, use the commands below and add
 `--gui` to show the pairing details in the window only. The flag leaves
 the network and permissions unchanged. By itself, `jwm-remote phone --gui`
 is loopback-only.
+
+### Automatic phone access
+
+After pairing via **Internet relay** with the default relay key and generated
+TLS identity, stop the foreground share. Open **Remote Control → Ctrl+P**,
+choose **Always allow** beside the saved ID, choose permissions and confirm
+**Enable**. The browser keeps using its existing HTTPS bookmark. Each user
+can enable one saved browser. The display is fixed to the saved scope and
+a view-only pairing cannot gain control.
+
+The equivalent commands use your saved ID. Omit `--allow-input` for view only.
+
+```bash
+jwm-remote phone-access enable home --allow-input
+jwm-remote phone-access status
+jwm-remote phone-access disable
+```
+
+The systemd user unit `jwm-remote-phone.service` waits for one unlocked
+JWM X11 desktop with a live lock monitor before registering the relay.
+It retries after relay loss and returns to standby after unlock or login.
+There is no enrollment PIN or window while idle. The desktop shows a stop
+strip during access. Disconnecting from the phone keeps automatic access on.
+Click **Turn off** in the strip or **Ctrl+P → Turn off phone access…** in
+the Hub to disable automatic access and retain the pairing. Forgetting the
+phone also revokes automatic access. Disable it before using an external
+screen locker that JWM cannot monitor.
 
 ### Phone on a trusted LAN
 
@@ -296,7 +324,7 @@ file transfer, audio, or Wayland desktop access in this mode. Detection of
 the built-in JWM lock screen or monitor unlock prompt stops the session.
 Losing a previously observed JWM IPC connection also ends sharing. Stop
 manually before using a third-party X11 locker, which may be invisible to
-JWM. The host does not require JWM IPC on a standalone X server.
+JWM. Only manual shares can run without JWM IPC on a standalone X server.
 
 To check pairing, permissions, changed frames and XTEST events on isolated
 Xvfb displays, run `python3 -B scripts/test-remote-phone.py target/debug/jwm-remote`
@@ -304,6 +332,14 @@ with Xvfb, x11-utils, xmessage and xdotool available. Run
 `python3 -B scripts/test-remote-phone-pairing.py target/debug/jwm-remote`
 with ImageMagick, Python Playwright, Chromium, Pillow and zxing-cpp to scan
 two actual desktop QR codes and check browser restart and revocation.
+To also exercise automatic access, run the test under a private PID
+namespace so the helper discovers only the test WM. The test substitutes
+a local systemctl fixture and starts the actual worker on Xvfb.
+
+```bash
+unshare --user --map-current-user --pid --fork --mount-proc \
+  python3 -B scripts/test-remote-phone-pairing.py target/debug/jwm-remote --jwm target/debug/jwm
+```
 
 Run `python3 -B scripts/test-remote-phone-hub.py target/debug/jwm-remote`
 to exercise the graphical setup and shutdown on a private X11 display.

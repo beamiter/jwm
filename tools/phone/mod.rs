@@ -1,5 +1,6 @@
-//! Foreground phone sharing. A relay host can opt into a single remembered
+//! Foreground phone sharing and opt-in access for a single remembered
 //! browser. Only the local user chooses the display and input permissions.
+pub(super) mod access;
 mod device;
 mod http;
 pub(crate) mod lock;
@@ -213,10 +214,25 @@ fn server_config(
 }
 
 pub(super) fn run(args: PhoneArgs) -> RemoteResult<()> {
-    run_share(args, false)
+    if args.gui
+        && args.remember
+        && let Some(access) = access::read()?
+        && let Endpoint::Relay { target, .. } = args.relay.endpoint(None)?
+        && target.as_str() == access.target
+    {
+        lock::LockGuard::require_jwm()?;
+        return setup::manage(&access);
+    }
+    run_share(args, Start::Manual)
 }
 
-fn run_share(args: PhoneArgs, resume: bool) -> RemoteResult<()> {
+enum Start {
+    Manual,
+    Reopen,
+    Automatic(access::Access),
+}
+
+fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
     if args.forget {
         let Endpoint::Relay { target, .. } = args.relay.endpoint(None)? else {
             return Err("select a phone relay to forget".into());
@@ -233,7 +249,12 @@ fn run_share(args: PhoneArgs, resume: bool) -> RemoteResult<()> {
     {
         return Err("phone sharing requires an X11 session, not Xwayland".into());
     }
-    let mut guard = lock::LockGuard::detect()?;
+    let automatic = matches!(start, Start::Automatic(_));
+    let mut guard = if automatic {
+        lock::LockGuard::require_jwm()?
+    } else {
+        lock::LockGuard::detect()?
+    };
     let desktop = PhoneDesktop::connect(None, args.monitor.as_deref(), args.allow_input)?;
     let mut device = None;
     let (incoming, config, fingerprint, authority, loopback) = if args.relay.relay.is_some() {
@@ -266,10 +287,12 @@ fn run_share(args: PhoneArgs, resume: bool) -> RemoteResult<()> {
                 args.monitor.clone(),
                 args.allow_input,
             )?;
-            if resume && !paired.trusted() {
+            if !matches!(start, Start::Manual) && !paired.trusted() {
                 return Err("The saved pairing or relay address changed. Select Internet relay to scan a new QR.".into());
             }
-            if args.cert.is_none() && key_file == relay_key_path(&current_remote_dir()?) {
+            if let Start::Automatic(access) = start {
+                paired.use_access(access)?;
+            } else if args.cert.is_none() && key_file == relay_key_path(&current_remote_dir()?) {
                 paired.remember_route(&target, &host, relay.port());
             }
             device = Some(paired);
@@ -298,6 +321,24 @@ fn run_share(args: PhoneArgs, resume: bool) -> RemoteResult<()> {
     // Capture setup or relay registration may have taken several round trips.
     // Verify again before revealing the invitation or changing keyboard focus.
     guard.check()?;
+    if automatic {
+        // No enrollment path, PIN, or desktop window while waiting. The
+        // session creates its stop strip before issuing a browser token.
+        let device = device
+            .filter(|d| d.access.is_some())
+            .ok_or("Missing saved phone access")?;
+        let session = session::Session::new(
+            String::new(),
+            args.allow_input,
+            desktop,
+            guard,
+            None,
+            true,
+            Some(device),
+        );
+        access::status("Waiting for phone");
+        return transport::serve(incoming, config, &authority, session);
+    }
     let url = if args.remember {
         format!("https://{authority}/connect")
     } else {

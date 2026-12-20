@@ -635,7 +635,7 @@ pub(super) fn run_autostart(action: AutostartAction) -> RemoteResult<()> {
     }
 }
 
-fn write_unit(unit: &Path, text: &str, replace: bool) -> io::Result<()> {
+pub(super) fn write_unit(unit: &Path, text: &str, replace: bool) -> io::Result<()> {
     use std::io::Write;
     let parent = unit
         .parent()
@@ -751,7 +751,7 @@ fn autostart_host_args(
     Ok(args)
 }
 
-fn unit_path() -> io::Result<PathBuf> {
+pub(super) fn unit_path() -> io::Result<PathBuf> {
     // jwm/remote -> jwm -> config root
     let dir = current_remote_dir()?;
     let root = dir
@@ -762,7 +762,7 @@ fn unit_path() -> io::Result<PathBuf> {
 }
 
 /// Quote one word for a systemd ExecStart line.
-fn systemd_quote(word: &str) -> String {
+pub(super) fn systemd_quote(word: &str) -> String {
     let mut quoted = String::with_capacity(word.len() + 2);
     quoted.push('"');
     for character in word.chars() {
@@ -810,7 +810,7 @@ fn unit_text(executable: &Path, host_args: &[String]) -> String {
     )
 }
 
-fn systemctl(args: &[&str]) -> io::Result<()> {
+pub(super) fn systemctl(args: &[&str]) -> io::Result<()> {
     let status = Process::new("systemctl")
         .arg("--user")
         .args(args)

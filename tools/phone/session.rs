@@ -227,12 +227,20 @@ impl Session {
         self.desktop.release()?;
         self.last_input = None;
         self.layout = None;
+        if self.automatic().is_some() {
+            self.window = None;
+            super::access::status("Waiting for phone");
+        }
         self.grant = if self.device.as_ref().is_some_and(Device::trusted) {
             Grant::Standby
         } else {
             Grant::Closed
         };
         Ok(())
+    }
+
+    fn automatic(&self) -> Option<&super::access::Access> {
+        self.device.as_ref()?.access.as_ref()
     }
 
     pub(super) fn active(&mut self) -> RemoteResult<bool> {
@@ -270,7 +278,13 @@ impl Session {
         // thread. Closing the window takes precedence over queued requests.
         if let Some(window) = &mut self.window {
             let (paired, seconds, attempts) = self.grant.progress(now);
-            return window.poll(paired, seconds, attempts);
+            if !window.poll(paired, seconds, attempts)? {
+                self.desktop.release()?;
+                if let Some(grant) = self.automatic() {
+                    super::access::disable(grant, true)?;
+                }
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -323,12 +337,23 @@ impl Session {
                 "token": token, "allow_input": self.allow_input, "relayed": self.relayed,
                 "session_seconds": SESSION_LIMIT.as_secs(), "idle_seconds": IDLE.as_secs(),
                 "remembered": self.device.as_ref().map(|d| d.name.as_str()),
+                "automatic": self.automatic().is_some(),
                 "layout": self.layout,
             });
             // A lock could have appeared since the last periodic check.
             // Do not hand out the bearer or restore focus over a lock screen.
             self.check_lock()?;
             // Retire the invitation before the browser can fetch any pixels.
+            if self.window.is_none()
+                && let Some(device) = &self.device
+                && device.access.is_some()
+            {
+                self.window = Some(PhoneWindow::automatic_phone(
+                    &device.name,
+                    self.allow_input,
+                )?);
+                super::access::status("Phone connected");
+            }
             if self.window.is_none() {
                 eprintln!("Phone paired. Ctrl+C stops sharing.");
             } else if !self.active()? {
