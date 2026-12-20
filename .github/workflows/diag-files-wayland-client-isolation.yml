@@ -1,0 +1,60 @@
+name: Files native Wayland client isolation
+on:
+  push:
+    branches: [diag/files-wayland-client-isolation-dec21]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: master
+            rev: 791c9c771b8e45149b424c5375139cc2d5334ed1
+          - variant: integration
+            rev: 611e6b48166f3997b0cbe734c65f9c4919fde459
+    env:
+      RUSTUP_TOOLCHAIN: '1.92.0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.rev }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - run: |
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            xvfb xauth xdotool xclip x11-utils xterm xfonts-base xdg-terminal-exec xdg-utils \
+            python3-pil desktop-file-utils libglib2.0-bin e2fsprogs poppler-utils qpdf ffmpeg weston
+          dpkg-query -W libgtk-4-1 weston xdg-desktop-portal-gtk
+      - name: Run existing native main scenario in paired fresh sessions
+        working-directory: crates/jwm_files
+        shell: bash
+        run: |
+          cargo test --locked --no-run
+          case_script=$(mktemp)
+          trap 'rm -f -- "$case_script"' EXIT
+          # Original Weston backend, private X server, same initial client and fixture;
+          # omit all subsequent scenarios so late compositor failure cannot mask this result.
+          awk '1; /^printf .*compositor configured a native surface/{exit}' tests/wayland-smoke.sh > "$case_script"
+          failures=0
+          for pair in 1 2 3; do
+            for profile in original private-bus; do
+              printf 'WAYLAND_CLIENT_START variant=%s pair=%s profile=%s\n' '${{ matrix.variant }}' "$pair" "$profile"
+              status=0
+              if [[ "$profile" == original ]]; then
+                env -u DBUS_SESSION_BUS_ADDRESS -u AT_SPI_BUS_ADDRESS bash "$case_script" || status=$?
+              else
+                env -u DBUS_SESSION_BUS_ADDRESS -u AT_SPI_BUS_ADDRESS dbus-run-session -- bash "$case_script" || status=$?
+              fi
+              printf 'WAYLAND_CLIENT_END variant=%s pair=%s profile=%s exit=%s\n' '${{ matrix.variant }}' "$pair" "$profile" "$status"
+              if [[ "$status" != 0 ]]; then failures=$((failures+1)); fi
+            done
+          done
+          test "$failures" -eq 0
