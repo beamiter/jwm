@@ -10,7 +10,10 @@ use super::{
 use jwm::remote::{
     RemoteResult,
     key::generate_session_key,
-    phone_desktop::{MAX_PHONE_TEXT_CHARS, PhoneDesktop, PhoneInput, PhoneLayout},
+    phone_desktop::{
+        MAX_PHONE_TEXT_CHARS, PhoneDesktop, PhoneFrames, PhoneInput, PhoneLayout, PhoneQuality,
+        PhoneViews,
+    },
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -32,40 +35,69 @@ pub(super) enum Reply {
 
 #[derive(Default)]
 struct FrameCache {
+    revision: u32,
+    overview: Option<CachedJpeg>,
+    detail: Option<CachedJpeg>,
+}
+
+struct CachedJpeg {
     id: u32,
     last_sent: Option<Instant>,
-    jpeg: Option<Arc<Vec<u8>>>,
+    jpeg: Arc<Vec<u8>>,
 }
 
 impl FrameCache {
-    fn reply(&mut self, now: Instant, jpeg: Option<Vec<u8>>, confirmed: Option<u32>) -> Reply {
-        let changed = if let Some(image) = jpeg
-            && self.jpeg.as_deref() != Some(&image)
-        {
-            // A remembered host may serve many sessions. Zero requests a full image.
-            self.id = self.id.wrapping_add(1).max(1);
-            self.jpeg = Some(Arc::new(image));
-            true
-        } else {
-            false
+    fn update(slot: &mut Option<CachedJpeg>, revision: &mut u32, image: Option<Vec<u8>>) {
+        let Some(image) = image else {
+            // The desktop changed while nobody was watching this rendition.
+            *slot = None;
+            return;
         };
-        let Some(current) = &self.jpeg else {
+        if slot.as_ref().is_some_and(|old| *old.jpeg == image) {
+            return;
+        }
+        // Both views share one sequence. An overview confirmation must never
+        // suppress a sharper JPEG, even on a completely static desktop.
+        *revision = revision.wrapping_add(1).max(1);
+        *slot = Some(CachedJpeg {
+            id: *revision,
+            last_sent: None,
+            jpeg: Arc::new(image),
+        });
+    }
+
+    fn reply(
+        &mut self,
+        now: Instant,
+        frames: PhoneFrames,
+        detail: bool,
+        confirmed: Option<u32>,
+    ) -> Reply {
+        if frames.overview.is_some() || frames.detail.is_some() {
+            Self::update(&mut self.overview, &mut self.revision, frames.overview);
+            Self::update(&mut self.detail, &mut self.revision, frames.detail);
+        }
+        let current = if detail {
+            &mut self.detail
+        } else {
+            &mut self.overview
+        };
+        let Some(current) = current else {
             return Reply::Status(204);
         };
-        // New phones acknowledge only a decoded image. A missed response,
-        // tab resume or explicit retry can recover the latest JPEG at once.
-        // Keep the periodic resend for clients without frame confirmations.
+        // New phones acknowledge only a decoded image. Keep the periodic
+        // resend for clients without frame confirmations.
         let resend = match confirmed {
-            Some(id) => id != self.id,
-            None => self
+            Some(id) => id != current.id,
+            None => current
                 .last_sent
                 .is_none_or(|sent| now.duration_since(sent) >= Duration::from_secs(3)),
         };
-        if !changed && !resend {
+        if current.last_sent.is_some() && !resend {
             return Reply::Status(204);
         }
-        self.last_sent = Some(now);
-        Reply::Jpeg(self.id, current.clone())
+        current.last_sent = Some(now);
+        Reply::Jpeg(current.id, current.jpeg.clone())
     }
 }
 
@@ -180,7 +212,7 @@ struct Client {
     layout: Option<PhoneLayout>,
     checked_layout: Instant,
     received_frame: bool,
-    save_data: bool,
+    quality: PhoneQuality,
 }
 
 pub(super) struct Session {
@@ -458,6 +490,7 @@ impl Session {
                 "jwm_shortcuts": (control && self.jwm_shortcuts).then_some(shortcuts::GROUPS),
                 "text_limit": MAX_PHONE_TEXT_CHARS,
                 "unicode_input": control,
+                "zoom_detail": true,
                 "layout": layout,
             });
             self.clients.push(Client {
@@ -467,7 +500,7 @@ impl Session {
                 layout,
                 checked_layout: now,
                 received_frame: false,
-                save_data: false,
+                quality: PhoneQuality::Standard,
             });
             // A lock could have appeared since the last periodic check.
             // Do not hand out the bearer or restore focus over a lock screen.
@@ -539,9 +572,14 @@ impl Session {
                 Ok(Reply::Status(204))
             }
             "/frame" => {
-                client.save_data = request.save_data;
-                let compact = self.clients.iter().all(|c| c.save_data);
-                let reply = self.frame(now, request.frame_id, compact)?;
+                client.quality = if request.detail {
+                    PhoneQuality::Detail
+                } else if request.save_data {
+                    PhoneQuality::DataSaver
+                } else {
+                    PhoneQuality::Standard
+                };
+                let reply = self.frame(now, request.frame_id, request.detail)?;
                 if matches!(reply, Reply::Jpeg(..)) {
                     self.clients[index].received_frame = true;
                 }
@@ -598,7 +636,7 @@ impl Session {
         };
         if !self.jwm_shortcuts
             || self.last_capture.is_none()
-            || self.cached.jpeg.is_none()
+            || self.cached.revision == 0
             || self.desktop.prepare_shortcut().is_err()
         {
             return Ok(Reply::Status(422));
@@ -612,24 +650,18 @@ impl Session {
         }))
     }
 
-    fn frame(
-        &mut self,
-        now: Instant,
-        confirmed: Option<u32>,
-        save_data: bool,
-    ) -> RemoteResult<Reply> {
+    fn frame(&mut self, now: Instant, confirmed: Option<u32>, detail: bool) -> RemoteResult<Reply> {
+        let mut frames = PhoneFrames::default();
         if self
             .last_capture
-            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(75))
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(75))
         {
-            // A second browser can reuse this capture without waiting for
-            // the first one to stop polling or changing its frame revision.
-            return Ok(self.cached.reply(now, None, confirmed));
+            self.check_lock()?;
+            self.last_capture = Some(now);
+            let views = PhoneViews::requested_by(self.clients.iter().map(|client| client.quality));
+            frames = self.desktop.frames(views)?;
         }
-        self.check_lock()?;
-        self.last_capture = Some(now);
-        let jpeg = self.desktop.frame_with_data_saver(save_data)?;
-        Ok(self.cached.reply(now, jpeg, confirmed))
+        Ok(self.cached.reply(now, frames, detail, confirmed))
     }
 }
 
@@ -642,33 +674,72 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_secs(4);
         let mut cache = FrameCache::default();
-        assert!(matches!(
-            cache.reply(now, None, Some(0)),
-            Reply::Status(204)
-        ));
-        let Reply::Jpeg(1, first) = cache.reply(now, Some(vec![1]), Some(0)) else {
+        let mut overview = |now, overview, confirmed| {
+            cache.reply(
+                now,
+                PhoneFrames {
+                    overview,
+                    detail: None,
+                },
+                false,
+                confirmed,
+            )
+        };
+        assert!(matches!(overview(now, None, Some(0)), Reply::Status(204)));
+        let Reply::Jpeg(1, first) = overview(now, Some(vec![1]), Some(0)) else {
             panic!("initial JPEG missing");
         };
-        assert!(matches!(cache.reply(now, None, None), Reply::Status(204)));
+        assert!(matches!(overview(now, None, None), Reply::Status(204)));
         assert!(matches!(
-            cache.reply(later, Some(vec![1]), Some(1)),
+            overview(later, Some(vec![1]), Some(1)),
             Reply::Status(204)
         ));
-        assert!(matches!(cache.reply(later, None, None), Reply::Jpeg(1, _)));
-        let Reply::Jpeg(1, resent) = cache.reply(later, None, Some(0)) else {
+        assert!(matches!(overview(later, None, None), Reply::Jpeg(1, _)));
+        let Reply::Jpeg(1, resent) = overview(later, None, Some(0)) else {
             panic!("resumed phone did not receive a full image");
         };
         assert!(Arc::ptr_eq(&first, &resent));
         assert!(matches!(
-            cache.reply(later, Some(vec![2]), Some(1)),
+            overview(later, Some(vec![2]), Some(1)),
             Reply::Jpeg(2, _)
         ));
+        assert!(matches!(overview(later, None, Some(1)), Reply::Jpeg(2, _)));
+        assert!(matches!(overview(later, None, Some(2)), Reply::Status(204)));
+    }
+
+    #[test]
+    fn zoom_and_overview_never_share_confirmations_or_stale_pixels() {
+        let mut cache = FrameCache::default();
+        let now = Instant::now();
+        let both = PhoneFrames {
+            overview: Some(vec![1]),
+            detail: Some(vec![2]),
+        };
+        let Reply::Jpeg(1, _) = cache.reply(now, both, false, Some(0)) else {
+            panic!()
+        };
+        let Reply::Jpeg(2, sharp) = cache.reply(now, PhoneFrames::default(), true, Some(1)) else {
+            panic!()
+        };
+        assert_eq!(*sharp, vec![2]);
         assert!(matches!(
-            cache.reply(later, None, Some(1)),
-            Reply::Jpeg(2, _)
+            cache.reply(now, PhoneFrames::default(), true, Some(2)),
+            Reply::Status(204)
         ));
         assert!(matches!(
-            cache.reply(later, None, Some(2)),
+            cache.reply(now, PhoneFrames::default(), false, Some(2)),
+            Reply::Jpeg(1, _)
+        ));
+        let only = PhoneFrames {
+            overview: Some(vec![3]),
+            detail: None,
+        };
+        assert!(matches!(
+            cache.reply(now, only, false, Some(1)),
+            Reply::Jpeg(3, _)
+        ));
+        assert!(matches!(
+            cache.reply(now, PhoneFrames::default(), true, Some(0)),
             Reply::Status(204)
         ));
     }

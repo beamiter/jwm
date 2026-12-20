@@ -32,7 +32,12 @@
   let session = null;
   let pageVersion = 0;
 
-  async function post(path, owner, data) {
+  function wantsDetail(owner) {
+    return owner.zoomDetail && !saveData.checked && (factor > 1 || !!owner.monitor)
+      && performance.now() >= owner.detailRetry;
+  }
+
+  async function post(path, owner, data, detail = false) {
     const headers = { "Content-Type": "application/json" };
     if (owner) headers.Authorization = "Bearer " + owner.token;
     if (owner?.layout && (path === "/frame" || (path === "/input" && owner.monitor && data.type !== "release"))) {
@@ -44,6 +49,7 @@
     if (path === "/frame") {
       headers["X-JWM-Frame"] = (owner.ready && owner.frameId) || "0";
       if (saveData.checked) headers["X-JWM-Data-Saver"] = "1";
+      else if (detail) headers["X-JWM-Detail"] = "1";
       owner.frameRequest = controller;
     }
     const timer = setTimeout(() => controller.abort(), 5000);
@@ -431,6 +437,7 @@
       layout: monitorLayout(data.layout), monitor: null, shortcuts: data.jwm_shortcuts,
       textLimit: data.text_limit === 128 ? 128 : 32,
       unicode: data.unicode_input === true,
+      zoomDetail: data.zoom_detail === true, detailRetry: 0,
       until: Date.now() + data.session_seconds * 1000,
     };
     byId("route").textContent = data.relayed ? "公网中继" : "直连";
@@ -503,7 +510,7 @@
     }
   });
 
-  async function display(owner, blob, current) {
+  async function display(owner, blob, current, detail) {
     const image = new Image();
     const url = URL.createObjectURL(blob);
     try {
@@ -511,18 +518,27 @@
       await image.decode();
       if (!current()) return;
       const resized = owner.width !== image.width || owner.height !== image.height;
-      if (owner.url && resized && owner.layout) return switchDisplay(null, true);
-      if (owner.url && resized) interrupt();
+      // Only a negotiated rendition change is allowed to resize the JPEG
+      // during a gesture. Source geometry remains guarded on the host.
+      const qualityChange = owner.url && owner.zoomDetail && owner.detail !== detail;
+      if (owner.url && resized && !qualityChange) {
+        if (owner.layout) return switchDisplay(null, true);
+        interrupt();
+      }
       screen.src = url;
       if (owner.url) URL.revokeObjectURL(owner.url);
       owner.url = url;
-      owner.width = image.width;
-      owner.height = image.height;
+      owner.detail = detail;
+      byId("detail-quality").hidden = !detail;
       if (resized) {
-        owner.lastTarget = null;
-        fitSurface();
         byId("resolution").textContent = `${image.width} × ${image.height}`;
-        refitZoom();
+        owner.width = image.width;
+        owner.height = image.height;
+        if (!qualityChange) {
+          owner.lastTarget = null;
+          fitSurface();
+          refitZoom();
+        }
       }
     } finally {
       if (owner.url !== url) URL.revokeObjectURL(url);
@@ -549,7 +565,10 @@
   }
 
   saveData.addEventListener("change", () => {
-    if (session && !saveData.checked) wake(session);
+    if (session && !saveData.checked) {
+      session.detailRetry = 0;
+      wake(session);
+    }
   });
 
   // Only one frame request or decode at a time. Never replay input on reconnect.
@@ -560,9 +579,10 @@
     const generation = owner.generation;
     const current = () => session === owner && generation === owner.generation && !document.hidden;
     let backoff;
+    const detail = wantsDetail(owner);
     try {
       const start = owner.frameStart = performance.now();
-      const { code, data, frameId } = await post("/frame", owner);
+      const { code, data, frameId } = await post("/frame", owner, undefined, detail);
       if (!current()) return;
       if (code === 401) return expired();
       if (code === 423) {
@@ -578,7 +598,7 @@
       owner.requestMs = Math.round(performance.now() - start);
       if (code === 200) {
         owner.imageBytes += data.size;
-        await display(owner, data, current);
+        await display(owner, data, current, detail);
       } else if (code !== 204) throw new Error();
       if (!current()) return;
       if (code === 200) owner.frameId = frameId;
@@ -610,6 +630,9 @@
       }
     } catch {
       if (!current()) return;
+      // If a large transfer fails, retry at the ordinary size. Keep the
+      // zoom and the usual fresh-frame requirement before resuming input.
+      if (detail) owner.detailRetry = performance.now() + 30000;
       if (++owner.failures >= 12) return end("连接已中断，请检查电脑端服务", true);
       recover();
       backoff = Math.min(3000, 400 * owner.failures);
@@ -845,13 +868,13 @@
     const selected = session?.monitor;
     viewport.toggleAttribute("data-crop", !!selected);
     if (!selected) {
-      viewport.style.width = viewport.style.height = "";
+      viewport.style.width = viewport.style.height = factor === 1 ? "" : factor * 100 + "%";
       screen.style.width = screen.style.height = screen.style.left = screen.style.top = "";
       return;
     }
     const { x, y, width, height } = selected;
     const view = stage.getBoundingClientRect();
-    const scale = Math.min(view.width / width, view.height / height);
+    const scale = factor * Math.min(view.width / width, view.height / height);
     viewport.style.width = width * scale + "px";
     viewport.style.height = height * scale + "px";
     screen.style.width = session.layout.width / width * 100 + "%";
@@ -927,13 +950,14 @@
       panX = Math.max(-maxX, Math.min(maxX, x));
       panY = Math.max(-maxY, Math.min(maxY, y));
       viewCenter = { x: .5 - panX / (area.width * scale), y: .5 - panY / (area.height * scale) };
-      viewport.style.transform = `translate(${panX}px, ${panY}px) scale(${next})`;
+      viewport.style.transform = `translate(${panX}px, ${panY}px)`;
     } else {
       panX = panY = 0;
       viewCenter = null;
       viewport.style.transform = "";
     }
-    if (enabled !== (factor > 1)) {
+    const toggle = enabled !== (factor > 1);
+    if (toggle) {
       document.body.toggleAttribute("data-zoomed", enabled);
       zoom.setAttribute("aria-pressed", String(enabled));
       zoom.title = enabled ? "还原画面" : "放大画面";
@@ -943,8 +967,13 @@
       magnification.textContent = percent;
       zoom.setAttribute("aria-label", enabled ? `${percent}，还原画面` : zoom.title);
     }
+    const changed = next !== factor;
     factor = next;
+    // Lay out the image at its final size. A scaled compositor layer can
+    // keep the original low-resolution raster even after a sharper decode.
+    if (changed) fitDisplay();
     if (cursor) moveAim();
+    if (toggle && session?.zoomDetail && !session.monitor) wake(session);
   }
 
   // Keep the focus in monitor coordinates when a rotation or the keyboard

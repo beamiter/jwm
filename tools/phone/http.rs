@@ -13,6 +13,7 @@ pub(super) struct Request {
     // Last JPEG actually decoded by this phone. Zero requests a full image.
     pub(super) frame_id: Option<u32>,
     pub(super) save_data: bool,
+    pub(super) detail: bool,
     pub(super) check_layout: bool,
     pub(super) body: Vec<u8>,
     pub(super) keep_alive: bool,
@@ -215,6 +216,11 @@ fn parse_request(
         Some(b"1") if path == "/frame" => true,
         _ => return Err(400),
     };
+    let detail = match header("X-JWM-Detail") {
+        None => false,
+        Some(b"1") if path == "/frame" && !save_data => true,
+        _ => return Err(400),
+    };
     let check_layout = match header("X-JWM-Layout") {
         None => false,
         Some(b"1") if matches!(path, "/frame" | "/input") => true,
@@ -234,6 +240,7 @@ fn parse_request(
         bearer,
         frame_id,
         save_data,
+        detail,
         check_layout,
         body,
         // WebKit can use a separate connection for each asset and the first
@@ -341,6 +348,18 @@ mod tests {
         );
         assert_eq!(parse(&post("/frame", "", "")).unwrap().frame_id, None);
         assert_eq!(parse(&post("/disconnect", header, "")).err(), Some(400));
+    }
+
+    #[test]
+    fn detail_is_bounded_to_frames_and_excludes_data_saving() {
+        let header = "X-JWM-Detail: 1\r\n";
+        assert!(parse(&post("/frame", header, "")).unwrap().detail);
+        assert!(!parse(&post("/frame", "", "")).unwrap().detail);
+        assert_eq!(parse(&post("/input", header, "{}")).err(), Some(400));
+        for value in ["0", "2", "1\r\nX-JWM-Data-Saver: 1", "1\r\nX-JWM-Detail: 1"] {
+            let header = format!("X-JWM-Detail: {value}\r\n");
+            assert_eq!(parse(&post("/frame", &header, "")).err(), Some(400));
+        }
     }
 
     #[test]

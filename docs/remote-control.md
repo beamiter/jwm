@@ -396,8 +396,9 @@ Active polling targets a 110 ms period including transfer and decoding,
 with at least 20 ms between a completed frame and the next request.
 After ten unchanged confirmations the browser waits 350 ms between requests.
 A new image or acknowledged input restores active polling.
-**省流量模式** increases JPEG compression and keeps a 500 ms interval even
-during input. Turning it off restores normal quality on a fresh frame.
+**省流量模式** keeps this browser on the overview and waits 500 ms between
+requests even during input. When all overview viewers use this setting,
+the host also increases JPEG compression.
 
 The page hides the frame and pauses input when the browser goes into the
 background. During a brief interruption the page retries automatically.
@@ -409,8 +410,16 @@ end after 90 seconds without authenticated requests or 30 minutes after
 connection. Remembered shares return to standby. A four-second input timeout releases a held drag even while frames
 are still being requested.
 
-The browser receives JPEG snapshots up to 1280 × 960. There is no clipboard sync,
-file transfer, audio, or Wayland desktop access in this mode. Detection of
+The browser requests JPEG snapshots up to 1280 × 960 for the overview.
+Zooming in or selecting a monitor automatically requests a sharper JPEG
+up to 2560 × 1920. Both limits apply to the entire authorized capture,
+preserve its aspect ratio and never enlarge the original. Session details
+show **高清** once the sharper image arrives. If a detail request fails,
+the browser recovers with an overview and retries detail after 30 seconds.
+Other browsers can continue using their own zoom level and resolution.
+
+There is no clipboard sync, file transfer, audio, or Wayland desktop access
+in this mode. Detection of
 the built-in JWM lock screen or monitor unlock prompt stops the session.
 Losing a previously observed JWM IPC connection also ends sharing. Stop
 manually before using a third-party X11 locker, which may be invisible to

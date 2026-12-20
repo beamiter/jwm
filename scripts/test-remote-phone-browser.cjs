@@ -36,6 +36,13 @@ async function mockDesktop(page, control) {
     const revision = request.headers()['x-jwm-frame'];
     const saving = request.headers()['x-jwm-data-saver'];
     const layout = request.headers()['x-jwm-layout'];
+    const detail = request.headers()['x-jwm-detail'];
+    if (detail !== undefined) {
+      assert.equal(detail, '1');
+      assert.equal(url.pathname, '/frame');
+      assert.equal(saving, undefined);
+      assert(host.detailImage, 'Only request detail from a capable host');
+    }
     if (layout != null) {
       assert.equal(layout, '1');
       assert(host.layout?.schema_version === 1 && ['/frame', '/input'].includes(url.pathname));
@@ -49,7 +56,8 @@ async function mockDesktop(page, control) {
       if (request.postDataJSON().pin !== '01234567') return route.fulfill({ status: 401 });
       return route.fulfill({ json: {
         token: 'test-grant', allow_input: control, relayed: control, session_seconds: 1800, idle_seconds: 90,
-        remembered: host.remembered, layout: host.layout, jwm_shortcuts: host.shortcuts, text_limit: host.textLimit, unicode_input: host.unicode,
+        remembered: host.remembered, layout: host.layout, jwm_shortcuts: host.shortcuts,
+        text_limit: host.textLimit, unicode_input: host.unicode, zoom_detail: !!host.detailImage,
       } });
     }
     assert.equal(auth, 'Bearer test-grant');
@@ -60,7 +68,7 @@ async function mockDesktop(page, control) {
         if (host.holdFrame) await host.holdFrame;
         if (host.frame === 'offline') return route.abort('connectionreset');
         if (host.frame !== 'unchanged') {
-          const body = host.frame === 'corrupt' ? 'broken' : Buffer.from(jpeg, 'base64');
+          const body = host.frame === 'corrupt' ? 'broken' : Buffer.from(detail ? host.detailImage : jpeg, 'base64');
           host.frame = 'unchanged';
           const headers = host.revision ? { 'X-JWM-Frame': host.revision } : {};
           return route.fulfill({ contentType: 'image/jpeg', body, headers });
@@ -983,6 +991,56 @@ async function checkSharedLink(browser) {
   console.log('Shared bookmark, browser code, clipboard fallback and key reuse passed');
 }
 
+async function checkZoomDetail(browser) {
+  const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 844, height: 390 } });
+  page.setDefaultTimeout(5000);
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 10000);
+  const host = await mockDesktop(page, true);
+  host.detailImage = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 2560;
+    canvas.height = 1600;
+    return canvas.toDataURL('image/jpeg').split(',')[1];
+  });
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected]').waitFor();
+  const next = async (ms, detail) => {
+    host.frame = 'image';
+    host.revision = String(Number(host.revision) + 1);
+    const [frame] = await Promise.all([page.waitForResponse('**/frame'), page.clock.fastForward(ms)]);
+    assert.equal(frame.request().headers()['x-jwm-detail'], detail ? '1' : undefined);
+    await page.locator('#retry:enabled').waitFor({ state: 'attached' });
+    assert.equal(await page.innerText('#resolution'), detail ? '2560 × 1600' : '1280 × 800');
+    assert.equal(await page.locator('#detail-quality').evaluate(e => e.hidden), !detail);
+  };
+  await page.tap('#pointer-mode');
+  await page.tap('#zoom');
+  const box = () => page.locator('#viewport').boundingBox();
+  const aim = () => page.locator('#aim').boundingBox();
+  const before = [await box(), await aim()];
+  await next(110, true);
+  assert.deepEqual([await box(), await aim()], before);
+  assert.equal(await page.innerText('#magnification'), '250%');
+  // On a slow connection the first failed HD fetch must keep the zoom,
+  // recover with a fresh overview, then try detail again after 30 seconds.
+  host.frame = 'offline';
+  await page.clock.fastForward(110);
+  await page.locator('body[data-state=retrying] #retry:enabled').waitFor();
+  await next(400, false);
+  assert.deepEqual([await box(), await aim()], before);
+  await next(30001, true);
+  assert.deepEqual([await box(), await aim()], before);
+  await page.tap('#zoom');
+  await next(110, false);
+  assert.deepEqual(host.inputs, []);
+  await page.close();
+  console.log('Zoom detail, stable crosshair, slow-link fallback and return to overview passed');
+}
+
 async function checkDisplays(browser) {
   const page = await browser.newPage({
     isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 }, serviceWorkers: 'block',
@@ -1425,6 +1483,7 @@ async function checkNativeKeys(browser) {
     for (const control of [false, true]) await exercise(browser, control);
     await checkPairFallback(browser);
     await checkSharedLink(browser);
+    await checkZoomDetail(browser);
     await checkDisplays(browser);
     await checkNativeKeys(browser);
   } finally {

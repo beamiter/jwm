@@ -52,13 +52,16 @@ def run(binary, work, relay_binary, jwm):
             r'relay listening on (127\.0\.0\.1:\d+)', (work / 'relay').read_text()), relay)[1]
         displays, servers = {}, {}
         for name in ('office', 'home'):
-            server, display = launch()
+            # The office desktop must exceed the overview limit. Its two
+            # monitors still have the same normalized positions in both views.
+            width, height = (1280, 1600) if name == 'office' else (640, 800)
+            server, display = launch(geometry=f'{width * 2}x{height}x24')
             cleanup.callback(stop, server)
             servers[name] = server
             displays[name] = env | {'DISPLAY': display}
-            for label, x, output in [('LEFT', 0, 'screen'), ('RIGHT', 640, 'none')]:
+            for label, x, output in [('LEFT', 0, 'screen'), ('RIGHT', width, 'none')]:
                 assert server.poll() is None
-                subprocess.run(['xrandr', '--setmonitor', label, f'640/170x800/210+{x}+0', output],
+                subprocess.run(['xrandr', '--setmonitor', label, f'{width}/170x{height}/210+{x}+0', output],
                                env=displays[name], timeout=5, check=True, capture_output=True)
 
         def share(name, control=False):
@@ -168,6 +171,12 @@ def run(binary, work, relay_binary, jwm):
                     db.close();
                 };
             })''')
+
+        def resolution(page, width, height):
+            page.wait_for_function("""([w, h]) => {
+                const image = document.getElementById('screen');
+                return image.complete && image.naturalWidth === w && image.naturalHeight === h;
+            }""", arg=[width, height])
 
         def display(page, value):
             page.select_option('#display', value)
@@ -386,10 +395,17 @@ def run(binary, work, relay_binary, jwm):
             added = other_grant.value.json()['browser_id']
             retired = other_grant.value.json()['token']
             assert added != original and added in cli('browsers', 'office')
+            # Keep both profiles active. A fresh request from the overview
+            # must not borrow the other browser's last high-detail JPEG.
+            peer.tap('#zoom')
+            resolution(peer, 2560, 1600)
+            resolution(tab, 1280, 800)
             assert post_input(grant, dict(type='down', x=.2, y=.5)) == 204
             assert post_input(other_grant, dict(type='release')) == 429
             assert post_input(grant, dict(type='up', x=.2, y=.5)) == 204
             assert post_input(other_grant, dict(type='move', x=.8, y=.5)) == 204
+            resolution(tab, 1280, 800)
+            resolution(peer, 2560, 1600)
             peer.tap('#disconnect')
             assert post_input(grant, dict(type='move', x=.2, y=.5)) == 204
             peer.goto(bookmark)
@@ -496,14 +512,29 @@ def run(binary, work, relay_binary, jwm):
         assert page.is_hidden('#preedit')
         ime.detach()
         page.tap('#keyboard')
-        for index, expected in [('0', 320), ('1', 960)]:
+        resolution(page, 1280, 800)
+        page.tap('#zoom')
+        resolution(page, 2560, 1600)
+        page.tap('#details')
+        assert page.is_visible('#detail-quality')
+        page.tap('#save-data')
+        resolution(page, 1280, 800)
+        assert page.inner_text('#magnification') == '250%'
+        page.tap('#save-data')
+        resolution(page, 2560, 1600)
+        page.tap('#close-info')
+        page.tap('#zoom')
+        resolution(page, 1280, 800)
+        for index, expected in [('0', 640), ('1', 1920)]:
             x, y = display(page, index)
+            resolution(page, 2560, 1600)
             with page.expect_response('**/input') as reply:
                 page.touchscreen.tap(x, y)
             assert reply.value.status == 204
             actual_x, actual_y = pointer()
-            assert abs(actual_x - expected) <= 2 and abs(actual_y - 400) <= 2
+            assert abs(actual_x - expected) <= 2 and abs(actual_y - 800) <= 3
         display(page, 'all')
+        resolution(page, 1280, 800)
         page.reload()
         connected(page, 'office', 'control')
         assert page.is_hidden('#bookmark-hint')

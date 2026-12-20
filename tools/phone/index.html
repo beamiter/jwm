@@ -275,7 +275,7 @@
           <dl>
             <div><dt>连接方式</dt><dd id="route"></dd></div>
             <div><dt>操作权限</dt><dd id="access"></dd></div>
-            <div><dt>画面尺寸</dt><dd id="resolution">等待画面</dd></div>
+            <div><dt>画面尺寸<span id="detail-quality" hidden> · 高清</span></dt><dd id="resolution">等待画面</dd></div>
             <div><dt>剩余时间</dt><dd id="remaining" role="timer"></dd></div>
             <div><dt>画面请求耗时</dt><dd id="frame-time">—</dd></div>
             <div><dt>累计图像数据</dt><dd id="frame-bytes">0 B</dd></div>
@@ -295,7 +295,7 @@
             <input type="checkbox" id="trackpad" aria-describedby="trackpad-hint" autocomplete="off" disabled>
           </label>
           <label for="save-data">
-            <span>省流量模式<small id="save-hint">降低刷新频率并压缩图片，仅本次有效</small></span>
+            <span>省流量模式<small id="save-hint">降低刷新频率，放大时也使用普通分辨率，仅本次有效</small></span>
             <input type="checkbox" id="save-data" aria-describedby="save-hint" autocomplete="off">
           </label>
           <details>
