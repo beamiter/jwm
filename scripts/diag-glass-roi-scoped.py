@@ -64,6 +64,36 @@ def main():
     reuse_marker = private/"runtime"/"private-optics-reuse"
     scope_marker = private/"runtime"/"local-panel-glass"
     env["JWM_PRIVATE_GLASS_ROI_SCOPED"] = str(scope_marker)
+    backlight = private/"backlight-percent"
+    backlight.write_text("43")
+    fakebin=private/"fakebin"
+    fakebin.mkdir()
+    helper=fakebin/"brightnessctl"
+    helper.write_text("""#!/usr/bin/env python3
+import os,sys
+from pathlib import Path
+p=Path(os.environ["PRIVATE_GLASS_BACKLIGHT_PERCENT"])
+args=sys.argv[1:]
+if "-m" in args:
+    v=p.read_text()
+    print(f"private-fixture,backlight,{v},{v}%,100")
+elif "set" in args:
+    raw=args[args.index("set")+1]
+    if not raw.endswith("%") or not raw[:-1].isdigit():
+        raise SystemExit(f"unexpected isolated brightness value: {raw}")
+    v=int(raw[:-1])
+    if not 0<=v<=100:
+        raise SystemExit("brightness out of range")
+    p.write_text(str(v))
+    with Path(os.environ["PRIVATE_GLASS_BACKLIGHT_WRITES"]).open("a") as out:
+        print(v,file=out)
+else:
+    raise SystemExit("unexpected private brightness helper command")
+""")
+    helper.chmod(0o700)
+    env["PRIVATE_GLASS_BACKLIGHT_PERCENT"]=str(backlight)
+    env["PRIVATE_GLASS_BACKLIGHT_WRITES"]=str(out/"backlight-writes.log")
+    env["PATH"]=str(fakebin)+os.pathsep+env["PATH"]
     if args.font_dir:
         from xml.sax.saxutils import escape
         fontconfig=private/"fontconfig.xml"
@@ -79,6 +109,7 @@ def main():
     text=fixture.edit_setting(text,"desktop_shell","enabled","false",required=False)
     text=fixture.edit_setting(text,"behavior","compositor","true")
     text=fixture.edit_setting(text,"appearance","ui_theme",json.dumps(args.optics_theme))
+    text=fixture.edit_setting(text,"animation","enabled","false")
     config.write_text("# retained personal configuration note\n"+text)
     config.chmod(0o600)
     path=private/"runtime/jwm-ipc.sock"
@@ -181,18 +212,36 @@ def main():
                 wait(lambda: last(mode) and last(mode)[0]>n, f"actual {mode} frame", timeout=8)
             return last(mode)[1]
         def snap(label):
+            time.sleep(.23)
             file=out/(label+".png")
             subprocess.run(["import","-window","root",str(file)],env=env,check=True,timeout=5)
             return Image.open(file).convert("RGB")
         pairs=[]
+        scope_marker.unlink(missing_ok=True)
+        key("alt+F10")
+        wait(lambda:query("get_system_ui").get("kind")=="control_center","private Control Center")
+        time.sleep(.5)
+        expected_env=tomllib.loads(config.read_text())
+        assert expected_env["animation"]["enabled"] is False
         for cycle in range(2):
-            scope_marker.unlink(missing_ok=True)
-            key("alt+F10")
-            wait(lambda:query("get_system_ui").get("kind")=="control_center","private Control Center")
-            time.sleep(.8)
             if cycle:
-                key("Down")
-                time.sleep(.45)
+                mode_frame("local")
+                slider = wait(lambda: next((value for kind,value in reversed(lens_re.findall(textlog()))
+                                                   if kind=="slider"),None), "private simulated slider drawn")
+                x,y,w,h = json.loads(slider)
+                a,b=round(x+w*.5),round(y+h*.5)
+                assert 0<a<a+34<paint.get_geometry().width+400 and 0<b<780, slider
+                def xd(*args):
+                    subprocess.run(["xdotool",*args],env=env,check=True,timeout=5)
+                xd("mousemove","--sync",str(a),str(b),"mousedown","1")
+                try:
+                    xd("mousemove","--sync",str(a+34),str(b))
+                finally:
+                    xd("mouseup","1")
+                wait(lambda:int(backlight.read_text())>43, "drag changed private simulated backlight")
+                assert int(backlight.read_text()) in [int(v) for v in (out/"backlight-writes.log").read_text().split()]
+                xd("mousemove","--sync","1000","770")
+                time.sleep(.6)
             for _ in range(4):
                 mode_frame("stock")
             # Interleave identical final backdrop and actual visible rendered
@@ -210,8 +259,8 @@ def main():
             print("GLASS_SCOPED_SCREEN_PAIR",json.dumps(pairs[-1]),flush=True)
             assert same_as_first is None, pairs[-1]
             assert bounds is None, pairs[-1]
-            key("Escape")
-            wait(lambda:not query("get_system_ui").get("active"),"regular Escape closes Control Center")
+        key("Escape")
+        wait(lambda:not query("get_system_ui").get("active"),"regular Escape closes Control Center")
         lenses=lens_re.findall(textlog())
         counts={name:sum(1 for row in lenses if row[0]==name) for name in ("card","switch","slider")}
         assert counts["card"]>=4 and counts["switch"] and counts["slider"], counts
