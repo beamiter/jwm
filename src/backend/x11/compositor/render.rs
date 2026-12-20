@@ -28,6 +28,13 @@ use glow::HasContext;
 type GlScissor = (i32, i32, i32, i32);
 
 #[derive(Clone, Copy)]
+struct PanelGlassBackdrop {
+    texture: glow::Texture,
+    quad: [f32; 4],
+    refraction: f32,
+}
+
+#[derive(Clone, Copy)]
 struct MinimizedRenderSource {
     texture: glow::Texture,
     has_alpha: bool,
@@ -1596,6 +1603,90 @@ impl<C: CompositorConnection> Compositor<C> {
         }
     }
 
+    /// Recompute only this card's current-frame footprints. Never advertise
+    /// scratch storage as the full shared backdrop, even within this frame.
+    fn panel_glass_backdrop(
+        &self,
+        palette: &UiPalette,
+        bounds: [f32; 4],
+    ) -> Option<PanelGlassBackdrop> {
+        use super::glass_roi as roi;
+        let material = palette.glass?;
+        let screen = [self.screen_w, self.screen_h];
+        let [x, y, w, h] = bounds;
+        if !bounds.into_iter().all(f32::is_finite)
+            || x < 0.0
+            || y < 0.0
+            || x + w > screen[0] as f32
+            || y + h > screen[1] as f32
+        {
+            return None;
+        }
+        if self.blur_fbos.len() < 3 {
+            return None;
+        }
+        let levels = (material.blur_levels as usize).min(self.blur_fbos.len());
+        if levels != 3 {
+            return None;
+        }
+        let sizes = std::array::from_fn::<_, 3, _>(|i| {
+            let level = &self.blur_fbos[i];
+            [level.w, level.h]
+        });
+        let footprint = roi::Rect([
+            x.floor() as u32,
+            y.floor() as u32,
+            (x + w).ceil() as u32,
+            (y + h).ceil() as u32,
+        ]);
+        let plan = roi::plan(footprint, screen, &sizes, material.refraction)?;
+        let texture = self.blur_passes_with_roi(None, levels, Some(&plan))?;
+        log::trace!(target: "x11_glass_roi", "scoped Control Center blur: {footprint:?}");
+        Some(PanelGlassBackdrop {
+            texture,
+            quad: bounds,
+            refraction: material.refraction,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fill_panel_material(
+        &self,
+        local: Option<PanelGlassBackdrop>,
+        proj: &[f32; 16],
+        palette: &UiPalette,
+        rect: [f32; 4],
+        radii: [f32; 2],
+        tint: [f32; 4],
+        alpha: f32,
+    ) {
+        let [x, y, w, h] = rect;
+        let [radius, radius_top] = radii;
+        let local = local.filter(|local| {
+            super::glass_roi::contains(local.quad, rect)
+                && palette.glass.is_some_and(|m| m.refraction <= local.refraction)
+        });
+        if let (Some(local), Some(material)) = (local, palette.glass) {
+            let surface = palette.readable_surface_fill(tint, false, true);
+            unsafe {
+                self.glass_fill_rounded(
+                    proj, x, y, w, h, radius, radius_top, surface, alpha, &material, false,
+                    Some(local.texture),
+                );
+                self.gl.use_program(Some(self.border_program));
+                self.gl.uniform_matrix_4_f32_slice(
+                    self.border_uniforms.projection.as_ref(),
+                    false,
+                    proj,
+                );
+            }
+        } else {
+            unsafe {
+                self.ui_fill_island(proj, palette, x, y, w, h, radius, radius_top, tint, alpha);
+            }
+        }
+    }
+
     /// Copy a blurred frame into the owned backdrop cache and return the
     /// texture the panels should sample.
     ///
@@ -1676,8 +1767,9 @@ impl<C: CompositorConnection> Compositor<C> {
         alpha: f32,
         params: &crate::backend::compositor_common::ui_theme::GlassParams,
         bar_frost: bool,
+        scoped_backdrop: Option<glow::Texture>,
     ) {
-        let Some(backdrop) = self.glass_backdrop else {
+        let Some(backdrop) = scoped_backdrop.or(self.glass_backdrop) else {
             return;
         };
         unsafe {
@@ -1773,7 +1865,7 @@ impl<C: CompositorConnection> Compositor<C> {
             let drew_glass = match palette.glass {
                 Some(params) if self.glass_backdrop.is_some() => {
                     self.glass_fill_rounded(
-                        proj, x, y, w, h, r, r_top, surface, alpha, &params, false,
+                        proj, x, y, w, h, r, r_top, surface, alpha, &params, false, None,
                     );
                     true
                 }
@@ -3111,7 +3203,60 @@ impl<C: CompositorConnection> Compositor<C> {
         // The scrim is part of what the panel covers, so the backdrop is taken
         // after it — otherwise the glass would show an undimmed desktop inside
         // a dimmed one. Forced rather than lazy for the same reason.
-        if !overlay.locked && !solid {
+        let bounds = [x, y, panel_w, panel_h];
+        let layout = panel::contents_scrolled(
+            bounds,
+            &raw_sizes,
+            overlay.items.len(),
+            overlay.selected,
+            overlay.scroll.map(|s| panel::Scroll {
+                first: s.first,
+                visible: s.visible,
+                total: s.total,
+            }),
+            overlay.list_viewport,
+        )
+        .with_scroll_drag_t(overlay.scroll_drag_t);
+        let in_panel = |rect| super::glass_roi::contains(bounds, rect);
+        // The switch thumb stays in its checked track. A slider's thumb is
+        // clamped between the endpoint quads; those use the actual pressed
+        // size, and the lens bends no further than the card's material.
+        let switches_fit = || {
+            overlay.switches.iter().all(|switch| {
+                layout
+                    .toggle_switch_glass(bounds, *switch)
+                    .is_none_or(|geom| in_panel(geom.track))
+            })
+        };
+        let sliders_fit = || {
+            [overlay.brightness_rail, overlay.volume_rail]
+                .into_iter()
+                .flatten()
+                .all(|rail| {
+                    [0.0, 1.0].into_iter().all(|level| {
+                        layout
+                            .control_glass_at_level(bounds, rail, level, motion_enabled)
+                            .is_none_or(|geom| in_panel(geom.thumb))
+                    })
+                })
+        };
+        let scoped_glass = if overlay.control_center
+            && !overlay.locked
+            && !solid
+            && overlay.side_preview.is_none()
+            && overlay.window_preview.is_none()
+            && self.glass_backdrop.is_none()
+            && self.osd_slot.is_empty()
+            && self.monitor_shades.is_empty()
+            && !self.recording_active
+            && switches_fit()
+            && sliders_fit()
+        {
+            self.panel_glass_backdrop(ui, bounds)
+        } else {
+            None
+        };
+        if !overlay.locked && !solid && scoped_glass.is_none() {
             self.capture_glass_backdrop(ui);
         }
 
@@ -3163,24 +3308,13 @@ impl<C: CompositorConnection> Compositor<C> {
                 );
                 self.sysui_fill_island(x, y, panel_w, panel_h, radius, radius_top, panel_fill);
             } else {
-                self.ui_fill_island(
-                    proj, ui, x, y, panel_w, panel_h, radius, radius_top, panel_fill, 1.0,
+                self.fill_panel_material(
+                    scoped_glass, proj, ui, [x, y, panel_w, panel_h],
+                    [radius, radius_top], panel_fill, 1.0,
                 );
             }
 
-            let layout = panel::contents_scrolled(
-                [x, y, panel_w, panel_h],
-                &raw_sizes,
-                overlay.items.len(),
-                overlay.selected,
-                overlay.scroll.map(|s| panel::Scroll {
-                    first: s.first,
-                    visible: s.visible,
-                    total: s.total,
-                }),
-                overlay.list_viewport,
-            )
-            .with_scroll_drag_t(overlay.scroll_drag_t);
+
             let hover_row = self
                 .system_ui_hovered
                 .filter(|row| overlay.selected != Some(*row));
@@ -3416,7 +3550,8 @@ impl<C: CompositorConnection> Compositor<C> {
             let mut switch_seen = [false; 3];
             if !overlay.locked {
                 let now = std::time::Instant::now();
-                let use_glass_thumb = !solid && ui.glass.is_some() && self.glass_backdrop.is_some();
+                let use_glass_thumb = !solid && ui.glass.is_some()
+                    && (self.glass_backdrop.is_some() || scoped_glass.is_some());
                 for switch in &overlay.switches {
                     let slot = usize::from(switch.slot);
                     if slot >= self.system_ui_switches.len() {
@@ -3456,16 +3591,9 @@ impl<C: CompositorConnection> Compositor<C> {
                     if use_glass_thumb
                         && let Some(lens) = ui.control_lens(size, if moving { 1.0 } else { 0.0 })
                     {
-                        self.ui_fill_surface(
-                            proj,
-                            &lens,
-                            knob_x,
-                            sy + 2.0,
-                            size,
-                            size,
-                            size * 0.5,
-                            ui.panel,
-                            content_a * 0.58,
+                        self.fill_panel_material(
+                            scoped_glass, proj, &lens, [knob_x, sy + 2.0, size, size],
+                            [size * 0.5; 2], ui.panel, content_a * 0.58,
                         );
                         self.gl.use_program(Some(self.border_program));
                         self.gl.uniform_matrix_4_f32_slice(
@@ -3576,7 +3704,8 @@ impl<C: CompositorConnection> Compositor<C> {
             // elevated circular thumb. Keyboard/wheel steps spring smoothly,
             // while pointer dragging tracks without lag.
             let now = std::time::Instant::now();
-            let use_glass_controls = !solid && ui.glass.is_some() && self.glass_backdrop.is_some();
+            let use_glass_controls = !solid && ui.glass.is_some()
+                && (self.glass_backdrop.is_some() || scoped_glass.is_some());
             let mut controls = [None, None];
             for (index, rail) in [overlay.brightness_rail, overlay.volume_rail]
                 .into_iter()
@@ -3639,7 +3768,10 @@ impl<C: CompositorConnection> Compositor<C> {
                 }
                 let [gx, gy, gw, gh] = geom.thumb;
                 if let Some(lens) = lens {
-                    self.ui_fill_surface(proj, lens, gx, gy, gw, gh, gh * 0.5, ui.chip, content_a);
+                    self.fill_panel_material(
+                        scoped_glass, proj, lens, [gx, gy, gw, gh],
+                        [gh * 0.5; 2], ui.chip, content_a,
+                    );
                 } else {
                     self.sysui_fill_rounded(
                         gx,
@@ -7797,7 +7929,7 @@ impl<C: CompositorConnection> Compositor<C> {
                                             * (bw / 460.0).min(bh / 261.0);
                                         self.glass_fill_rounded(
                                             &proj, bx, by, bw, bh, corner, corner, [0.0; 4], fade,
-                                            &params, false,
+                                            &params, false, None,
                                         );
                                     } else {
                                         // Bar optics, not panel optics: a shallower
@@ -7829,6 +7961,7 @@ impl<C: CompositorConnection> Compositor<C> {
                                             fade,
                                             &params,
                                             true,
+                                            None,
                                         );
                                     }
                                     self.glass_backdrop = previous_backdrop;
