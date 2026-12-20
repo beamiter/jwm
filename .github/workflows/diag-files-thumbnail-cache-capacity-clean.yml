@@ -25,7 +25,7 @@ jobs:
         working-directory: crates/jwm_files
         shell: bash
         run: |
-          git diff --exit-code 0b5c0204eb402b57c457ba9cd85c127021f63d97 HEAD -- src/thumbnail_loader.rs
+          test "$(git rev-parse HEAD:crates/jwm_files/src/thumbnail_loader.rs)" = 'b4e3e905c2045fb42358aeacfa40bda76abff621'
           cargo test --locked thumbnail_loader::tests:: -- --nocapture
           cargo test --locked --no-run
           profile=$(mktemp -d)
