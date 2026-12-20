@@ -264,8 +264,8 @@ fn exchange(
         stream.sock.deadline = Instant::now() + IO_LIMIT;
         let request = match request {
             Ok(request) => request,
-            Err(status) => {
-                http::respond(&mut stream, status, "text/plain", &[], false, None)?;
+            Err(rejection) => {
+                rejection.respond(&mut stream)?;
                 break;
             }
         };
