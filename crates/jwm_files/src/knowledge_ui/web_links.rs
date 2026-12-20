@@ -19,8 +19,10 @@ struct DialogFields {
 }
 
 pub(super) fn button() -> gtk::Button {
-    let button = gtk::Button::with_label("网页链接…");
+    let button = gtk::Button::from_icon_name("insert-link-symbolic");
     button.set_widget_name("jwm-knowledge-web-links");
+    button.set_tooltip_text(Some("网页链接"));
+    crate::browser_chrome::accessible_text(&button, "网页链接", None);
     button.set_sensitive(false);
     button
 }
