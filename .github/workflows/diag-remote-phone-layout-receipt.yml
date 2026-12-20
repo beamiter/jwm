@@ -1,0 +1,63 @@
+name: Observe private relay listener lifetime around connection refusal
+on:
+  push:
+    branches: [diag/remote-phone-narrow-receipt-dec20]
+permissions:
+  contents: read
+jobs:
+  ab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Set up build and X11 fixture
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev xvfb xauth \
+            libudev-dev libinput-dev libx11-dev libx11-xcb-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxfixes-dev libxi-dev libxrender-dev libgl1-mesa-dev libxxf86vm-dev \
+            libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev xcompmgr dbus-x11 x11-utils x11-xserver-utils xdotool python3-xlib
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Build exact baseline and clean compatibility candidate
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/stock" 'be86631afe58d949084133f2b1576f72b6f3cabe'
+          test "$(git rev-parse HEAD^1)" = 'f8f4b185f22a6677da0c9537132b097062790073'
+          ln -s "$PWD" "$RUNNER_TEMP/candidate"
+          # Separate artifacts: Cargo may reuse fingerprints across two
+          # worktrees when the checkout's files predate the first build.
+          for variant in stock candidate; do
+            (
+              cd "$RUNNER_TEMP/$variant"
+              export CARGO_TARGET_DIR="$RUNNER_TEMP/relay-target-$variant"
+              git rev-parse HEAD
+              cargo build --locked --no-default-features --features remote-x11,backend-x11rb --bin jwm-remote
+              cp "$CARGO_TARGET_DIR/debug/jwm-remote" "$RUNNER_TEMP/remote-$variant"
+            )
+          done
+          if cmp -s "$RUNNER_TEMP/remote-stock" "$RUNNER_TEMP/remote-candidate"; then
+            echo "A/B must use distinct binaries"; exit 1
+          fi
+          if grep -aFq "PHONE_SLOT_TRACE at=" "$RUNNER_TEMP/remote-stock"; then
+            echo "stock unexpectedly includes diagnostics"; exit 1
+          fi
+          grep -aFq "PHONE_SLOT_TRACE at=" "$RUNNER_TEMP/remote-candidate"
+          sha256sum "$RUNNER_TEMP/remote-stock" "$RUNNER_TEMP/remote-candidate"
+      - name: Compare the unchanged native relay gate alternately
+        run: |
+          set -euo pipefail
+          faults=0
+          export JWM_DIAG_PHONE_SLOT=1
+          for variant in stock candidate candidate stock; do
+            if python3 -B scripts/test-remote-phone-relay.py "$RUNNER_TEMP/remote-$variant"; then
+              echo "PHONE_RELAY_AB variant=$variant result=pass"
+            else
+              echo "PHONE_RELAY_AB variant=$variant result=fail"
+              faults=$((faults+1))
+            fi
+          done
+          test "$faults" -eq 0

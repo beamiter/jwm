@@ -87,20 +87,31 @@ async function mockDesktop(page, control) {
 }
 
 async function checkLayout(page) {
-  const overflow = await page.evaluate(width => {
-    const clipped = [...document.querySelectorAll('.toolbar button, #controls button, #typing-edit button')].filter(button => {
-      if (!button.getClientRects().length) return false;
+  const receipt = await page.evaluate(width => {
+    const clipped = [...document.querySelectorAll('.toolbar button, #controls button, #typing-edit button')].flatMap(button => {
+      if (!button.getClientRects().length) return [];
       const box = button.getBoundingClientRect();
-      // The pressed-state transform momentarily shrinks the painted button.
-      return button.offsetWidth < 44 || button.offsetHeight < 44
+      const fails = button.offsetWidth < 44 || button.offsetHeight < 44
         || box.left < 0 || box.right > width || box.bottom > innerHeight
         || button.scrollWidth > button.clientWidth;
+      if (!fails) return [];
+      const css = getComputedStyle(button);
+      return [{
+        id: button.id, action: button.dataset.action, text: button.textContent.trim(),
+        size: [button.offsetWidth, button.offsetHeight], intrinsic: [button.scrollWidth, button.clientWidth],
+        box: [box.left, box.top, box.right, box.bottom],
+        css: [css.minWidth, css.width, css.paddingInlineStart, css.paddingInlineEnd],
+        parent: button.parentElement.id || button.parentElement.className,
+      }];
     });
-    // Mobile Chromium can silently widen the layout viewport and scale down
-    // the whole page, including every 44 px touch target.
-    return visualViewport.scale !== 1 || innerWidth !== width
-      || document.documentElement.scrollWidth > width || clipped.length > 0;
+    const root = document.documentElement;
+    return { width, height: innerHeight, scale: visualViewport.scale, actual: innerWidth,
+      rootScroll: root.scrollWidth, clipped,
+      mode: [root.dataset.layout, root.dataset.pad, root.dataset.tools] };
   }, page.viewportSize().width);
+  const overflow = receipt.scale !== 1 || receipt.actual !== receipt.width
+    || receipt.rootScroll > receipt.width || receipt.clipped.length > 0;
+  console.log('PHONE_LAYOUT_RECEIPT', JSON.stringify(receipt));
   assert.equal(overflow, false, 'Phone controls must fit and keep their touch targets');
 }
 
