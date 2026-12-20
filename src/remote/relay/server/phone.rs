@@ -3,9 +3,11 @@
 //! terminates TLS, verifies the PIN and grants desktop access.
 
 use super::*;
+use std::sync::{Condvar, Mutex};
 
 // Leave room for replacement sockets while previous exchanges drain.
 const MAX_SLOTS: usize = 8;
+const HANDOFF_LIMIT: Duration = Duration::from_millis(125);
 type SessionId = [u8; 16];
 
 mod routes;
@@ -22,6 +24,59 @@ struct Port {
 struct Session {
     tag: SessionId,
     listener: TcpListener,
+    replacement: Mutex<Replacement>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct Replacement {
+    waiting: usize,
+    confirmed: u8,
+    handoff: bool,
+}
+
+impl Replacement {
+    fn can_hold(&self) -> bool {
+        self.confirmed == 2 && self.waiting == 0 && !self.handoff
+    }
+}
+
+struct WaitingSlot<'a>(&'a Session);
+
+impl Drop for WaitingSlot<'_> {
+    fn drop(&mut self) {
+        self.0.replacement.lock().unwrap().waiting -= 1;
+    }
+}
+
+impl Session {
+    fn waiting(&self) -> WaitingSlot<'_> {
+        let mut state = self.replacement.lock().unwrap();
+        state.waiting += 1;
+        state.confirmed = (state.confirmed + 1).min(2);
+        self.ready.notify_one();
+        WaitingSlot(self)
+    }
+
+    fn hold_during_handoff(&self, shutdown: &AtomicBool) {
+        let mut state = self.replacement.lock().unwrap();
+        // A one-shot HTTPS doctor only confirms one slot and has no replacement.
+        // Release its route normally, including when another doctor starts next.
+        if !state.can_hold() || shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        // The one completed slot keeps the original listener alive only until
+        // a same-session replacement can accept, or this tight bound expires.
+        // The old slot never accepts a second browser and other slots retire.
+        state.handoff = true;
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(state, HANDOFF_LIMIT, |s| {
+                s.waiting == 0 && !shutdown.load(Ordering::Acquire)
+            })
+            .unwrap();
+        state.handoff = false;
+    }
 }
 
 impl Port {
@@ -56,7 +111,12 @@ impl Port {
         listener.set_nonblocking(true).map_err(|_| BUSY)?;
         // Retain the assigned port even across brief gaps when using :0.
         self.address = listener.local_addr().map_err(|_| BUSY)?;
-        let session = Arc::new(Session { tag, listener });
+        let session = Arc::new(Session {
+            tag,
+            listener,
+            replacement: Mutex::default(),
+            ready: Condvar::new(),
+        });
         self.active = Arc::downgrade(&session);
         Ok(session)
     }
@@ -107,6 +167,7 @@ pub(super) fn register(
     let mut status = WAITING.to_vec();
     status.extend_from_slice(&listener.local_addr()?.port().to_be_bytes());
     host.send(MessageKind::HelloAck, &status)?;
+    let mut waiting = Some(session.waiting());
 
     let mut heartbeat = Instant::now();
     while !shutdown.load(Ordering::Acquire) {
@@ -136,9 +197,12 @@ pub(super) fn register(
             }
             Err(error) => return Err(error.into()),
         };
+        drop(waiting.take());
         browser.set_nodelay(true)?;
         host.send(MessageKind::HelloAck, PAIRED)?;
-        forward(host.into_stream()?, browser, shutdown)?;
+        let forwarded = forward(host.into_stream()?, browser, shutdown);
+        session.hold_during_handoff(shutdown);
+        forwarded?;
         break;
     }
     Ok(())
@@ -147,6 +211,25 @@ pub(super) fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_only_holds_a_drained_slot_pool() {
+        let mut route = Port::new("127.0.0.1:0".parse().unwrap(), "phone").unwrap();
+        let session = route.claim([1; 16]).unwrap();
+
+        drop(session.waiting());
+        assert!(!session.replacement.lock().unwrap().can_hold());
+
+        let spare = session.waiting();
+        let current = session.waiting();
+        drop(current);
+        assert!(!session.replacement.lock().unwrap().can_hold());
+        drop(spare);
+        let mut state = session.replacement.lock().unwrap();
+        assert!(state.can_hold());
+        state.handoff = true;
+        assert!(!state.can_hold());
+    }
 
     #[test]
     fn phone_machines_must_have_distinct_ids_and_listeners() {
