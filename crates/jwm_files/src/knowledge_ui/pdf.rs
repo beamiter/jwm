@@ -647,7 +647,18 @@ impl View {
             Ok(()) => {
                 self.reader_stack.set_visible_child_name("pdf");
                 self.title.set_text(&title);
-                self.update(|state| state.pdf_page = Some(number));
+                if let Some(state) = self
+                    .update(|state| state.pdf_page = Some(number))
+                    .filter(|state| {
+                        state.show_collected
+                            && state
+                                .document
+                                .as_deref()
+                                .is_some_and(|id| self.pdf.displays_document(id))
+                    })
+                {
+                    self.persist_knowledge_session(&state);
+                }
                 self.sync_pdf_saved_highlights();
                 self.status.set_text("");
             }
