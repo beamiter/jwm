@@ -455,6 +455,14 @@ impl<C: CompositorConnection> Compositor<C> {
     }
 
     pub(crate) fn push_toast(&mut self, toast: crate::backend::api::ToastNotification) {
+        if self.glass_backdrop.is_none()
+            && self.system_ui.as_ref().is_some_and(|overlay| overlay.control_center && !overlay.locked)
+        {
+            // Diagnostics only: invalidate the whole composited frame on the
+            // first notification; do not make a client repaint to do it.
+            self.force_full_redraw();
+            eprintln!("GLASS_PRIVATE_TOAST_FORCED_REPAIR");
+        }
         let removed = self.toast_stack.push(toast, std::time::Instant::now());
         self.free_toast_textures(&removed);
         self.needs_render = true;
