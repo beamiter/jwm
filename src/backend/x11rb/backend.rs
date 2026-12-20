@@ -4008,9 +4008,23 @@ mod event_source {
                 XEvent::Expose(e) => Some(BackendEvent::Expose {
                     window: self.ids.intern(e.window),
                 }),
-                XEvent::DamageNotify(e) => Some(BackendEvent::DamageNotify {
-                    drawable: self.ids.intern(e.drawable),
-                }),
+                XEvent::DamageNotify(e) => {
+                    eprintln!(
+                        "GLASS_XDAMAGE id={} area={},{},{},{} geometry={},{},{},{}",
+                        e.drawable,
+                        e.area.x,
+                        e.area.y,
+                        e.area.width,
+                        e.area.height,
+                        e.geometry.x,
+                        e.geometry.y,
+                        e.geometry.width,
+                        e.geometry.height
+                    );
+                    Some(BackendEvent::DamageNotify {
+                        drawable: self.ids.intern(e.drawable),
+                    })
+                }
                 XEvent::PresentCompleteNotify(e) => Some(BackendEvent::PresentComplete {
                     window: self.ids.intern(e.window),
                     serial: e.serial,
