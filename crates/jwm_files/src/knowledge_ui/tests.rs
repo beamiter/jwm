@@ -749,7 +749,7 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
         find(window.upcast_ref(), &|widget: &T| {
             widget.widget_name() == name
         })
-        .unwrap()
+        .unwrap_or_else(|| panic!("missing {name} in anchor window"))
     }
 
     fn text(reader: &gtk::TextView) -> String {
@@ -898,7 +898,12 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
     assert_eq!(excerpts.selected_row().unwrap().index(), 1);
     assert_eq!(text(&reader), body);
     highlighted(&reader, body, text_offset, quote);
-    assert!(!named::<gtk::Box>(&files, "jwm-files-knowledge").is_mapped());
+    assert!(
+        find(files.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == "jwm-files-knowledge"
+        }).is_none(),
+        "opening an anchor must not construct the unrelated Files window's Knowledge panel"
+    );
     linked.destroy();
 
     let (_, source_key) = store
@@ -1948,12 +1953,6 @@ fn native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt() {
         .unwrap()
     };
     let named = |name| find(root, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
-    let panel = named("jwm-files-knowledge");
-    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
-    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
-    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
-    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
-    let collections: gtk::ComboBoxText = named("jwm-knowledge-collections").downcast().unwrap();
     let file_list = find(root, &|list: &gtk::ListView| {
         list.model()
             .and_downcast::<gtk::MultiSelection>()
@@ -1975,7 +1974,14 @@ fn native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt() {
     );
     assert!(file_selection.select_item(0, true));
 
+    assert!(find(root, &|widget: &gtk::Widget| widget.widget_name() == "jwm-files-knowledge").is_none());
     action("win.knowledge-add-root");
+    let panel = named("jwm-files-knowledge");
+    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    let collections: gtk::ComboBoxText = named("jwm-knowledge-collections").downcast().unwrap();
     until(
         || panel.is_mapped(),
         "the source intake switches to Knowledge",
@@ -4291,4 +4297,83 @@ fn native_knowledge_auto_attaches_current_path_and_loads_previews() {
     );
     git_window.close();
     fs::remove_dir_all(fixture).unwrap();
+}
+
+
+#[test]
+#[ignore = "only in the owned Xvfb/Weston keyboard test display"]
+fn native_deferred_knowledge_alt_k_keeps_the_same_files_window() {
+    let display = std::env::var("JWM_FILES_DIAG_KEYBOARD_DISPLAY").unwrap();
+    let fixture = PathBuf::from(std::env::var_os("JWM_FILES_DIAG_KEYBOARD_FIXTURE").unwrap());
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(fixture.starts_with(std::env::temp_dir()) && data.starts_with(&fixture));
+    let folder = fixture.join("ordinary-files");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("Keyboard evidence.txt"), "Synthetic owner text").unwrap();
+    gtk::init().unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.DeferredKnowledgeKeys")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(&app, &folder, &folder, &[], &crate::copy_ui::CopyBuffer::default());
+    let original = app.active_window().unwrap();
+    let window = original.clone().downcast::<gtk::ApplicationWindow>().unwrap();
+    let root = window.upcast_ref::<gtk::Widget>();
+    let panel = || find(root, &|widget: &gtk::Widget| widget.widget_name() == "jwm-files-knowledge");
+    let row = || find(root, &|label: &gtk::Label| label.label().as_str() == "Keyboard evidence.txt" && label.is_mapped());
+    let actions = || {
+        let mut names = window.list_actions().into_iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let before = actions();
+    let initial = window.lookup_action("toggle-knowledge").unwrap();
+    let parameter = window.lookup_action("knowledge-open-doc").unwrap().parameter_type().unwrap();
+    assert_eq!(parameter.as_str(), "s");
+
+    let xd = |args: &[&str]| {
+        let output = std::process::Command::new("xdotool").args(args)
+            .env("DISPLAY", &display).output().unwrap();
+        assert!(output.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    until(|| row().is_some(), "the ordinary window drew a real file row before any Knowledge action");
+    assert!(panel().is_none());
+    let target = std::env::var("JWM_FILES_DIAG_WESTON_WINDOW").unwrap_or_else(|_| {
+        let title = window.title().unwrap();
+        let ids = xd(&["search", "--onlyvisible", "--name", "^JWM Files.*ordinary-files$"]);
+        let id = ids.trim();
+        assert!(!title.is_empty() && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+        id.to_string()
+    });
+    assert!(target.bytes().all(|b| b.is_ascii_digit()));
+    xd(&["windowfocus", "--sync", &target]);
+    let capture = |filename: &str| {
+        let output = std::process::Command::new("/usr/bin/python3")
+            .args(["-c", "from PIL import ImageGrab; import sys; ImageGrab.grab(xdisplay=sys.argv[1]).save(sys.argv[2])"])
+            .arg(&display).arg(fixture.join(filename)).output().unwrap();
+        assert!(output.status.success(), "screenshot: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    capture("01-files-before.png");
+
+    xd(&["key", "--clearmodifiers", "alt+k"]);
+    until(|| panel().is_some_and(|p| p.is_mapped()), "first Alt+K presents Knowledge");
+    assert!(row().is_none());
+    let built = panel().unwrap();
+    assert_ne!(window.lookup_action("toggle-knowledge").unwrap(), initial);
+    assert_eq!(actions(), before, "the full action surface must remain available");
+    assert_eq!(window.lookup_action("knowledge-open-doc").unwrap().parameter_type().unwrap().as_str(), "s");
+    capture("02-first-knowledge.png");
+
+    xd(&["key", "--clearmodifiers", "alt+k"]);
+    until(|| row().is_some() && !built.is_mapped(), "second Alt+K restores the exact Files listing");
+    assert_eq!(app.active_window().as_ref(), Some(&original));
+    capture("03-returned-files.png");
+    xd(&["key", "--clearmodifiers", "alt+k"]);
+    until(|| built.is_mapped(), "third Alt+K reuses the original Knowledge view");
+    assert_eq!(panel().as_ref(), Some(&built));
+    assert_eq!(actions(), before);
+    println!("FILES_DEFERRED_KEYBOARD first_alt_k=true files_restored=true same_panel=true action_names_unchanged=true");
+    original.destroy();
 }
