@@ -1426,10 +1426,12 @@ impl SearchPanel {
                 ui.controls();
                 return;
             };
-            // Keep the modal search panel and its selection until the destination scan commits.
-            if let Some(window) = ui.window.upgrade() {
-                window.set_sensitive(false);
-            }
+            // Keep the modal panel and its result selection until the scan commits.
+            let Some(window) = ui.window.upgrade() else {
+                ui.revealing.set(false);
+                return;
+            };
+            let resume = suspend_for_reveal(&window);
             (ui.reveal_in_folder)(
                 parent,
                 RevealRequest {
@@ -1448,7 +1450,7 @@ impl SearchPanel {
                             let Some(window) = ui.window.upgrade() else {
                                 return;
                             };
-                            window.set_sensitive(true);
+                            resume(&window);
                             match outcome {
                                 Ok(()) => {
                                     ui.info.set_text(&ui.page_status());
@@ -1472,6 +1474,43 @@ impl SearchPanel {
                 },
             );
         });
+    }
+}
+
+/// Deliver focus-out while GTK can still dispatch it to the query's GtkText.
+/// Disabling the whole panel first leaves its text cursor active during the scan.
+fn suspend_for_reveal(window: &gtk::Window) -> impl FnOnce(&gtk::Window) + use<> {
+    let previous = gtk::prelude::GtkWindowExt::focus(window).map(|focus| {
+        let selection = focus.downcast_ref::<gtk::Text>().map(|text| {
+            let cursor = text.position();
+            let anchor = text
+                .selection_bounds()
+                .map_or(cursor, |(a, b)| if a == cursor { b } else { a });
+            (anchor, cursor)
+        });
+        (focus.downgrade(), selection)
+    });
+    gtk::prelude::GtkWindowExt::set_focus(window, None::<&gtk::Widget>);
+    window.set_sensitive(false);
+    move |window| {
+        window.set_sensitive(true);
+        if gtk::prelude::GtkWindowExt::focus(window).is_none()
+            && let Some((weak, selection)) = previous
+            && let Some(focus) = weak.upgrade()
+            && focus.is_ancestor(window)
+            && focus.is_visible()
+            && focus.is_sensitive()
+        {
+            if let Some((anchor, cursor)) = selection
+                && let Some(text) = focus.downcast_ref::<gtk::Text>()
+            {
+                if text.grab_focus_without_selecting() {
+                    text.select_region(anchor, cursor);
+                }
+            } else {
+                focus.grab_focus();
+            }
+        }
     }
 }
 

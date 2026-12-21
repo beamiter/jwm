@@ -1334,7 +1334,10 @@ Select **复制完整路径** to copy the path as text, or as a lossless local
 file URI for names unsuitable for single-line UTF-8. For a regular file or
 folder, **在所在目录中显示** or **Ctrl+Enter** opens its containing folder
 in a new Files tab and selects the original entry. Use **Ctrl+Shift+F** to
-return to the retained search panel. Files checks the root, parent, entry type
+return to the retained search panel. A reveal from the keyboard keeps the
+selected row ready for navigation. If the query field had focus when the
+folder opened, it retains the selected text and caret position as well.
+Files checks the root, parent, entry type
 and identity against the selected search generation before opening or revealing
 the result. If the item was removed or replaced, refresh the search and select
 the current result.
