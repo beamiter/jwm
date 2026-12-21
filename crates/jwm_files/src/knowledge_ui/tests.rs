@@ -4292,3 +4292,111 @@ fn native_knowledge_auto_attaches_current_path_and_loads_previews() {
     git_window.close();
     fs::remove_dir_all(fixture).unwrap();
 }
+
+#[test]
+#[ignore = "requires two separate processes using the same private XDG profile"]
+fn native_knowledge_reopens_exact_document_from_a_cold_process() {
+    let isolated = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(isolated.starts_with(std::env::temp_dir()));
+    let phase = std::env::var("JWM_KNOWLEDGE_COLD_PHASE").unwrap();
+    assert!(matches!(
+        phase.as_str(),
+        "save" | "restore" | "restore-other"
+    ));
+    let initial = phase == "save";
+    let source = isolated.join("knowledge-cold-source");
+    let expected = "# Exact checkpoint\n\n唯一的恢复证据。\n";
+    if initial {
+        assert!(session::load().is_none());
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a-control.md"), "A separate control file").unwrap();
+        fs::write(source.join("b-evidence.md"), expected).unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Cold session workspace").unwrap();
+        text_workspace::attach_root(&mut store, space, &source).unwrap();
+        for relative in ["a-control.md", "b-evidence.md"] {
+            text_workspace::register_text(
+                &mut store,
+                space,
+                &source,
+                Path::new(relative),
+                &Cancellation::default(),
+            )
+            .unwrap();
+        }
+    }
+    let previous = session::load();
+    if !initial {
+        let saved = previous.as_ref().unwrap();
+        assert!(saved.space_id.is_some() && saved.show_collected && saved.document_id.is_some());
+    }
+
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeColdSessionAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let launch_path = if phase == "restore-other" {
+        let other = isolated.join("unrelated-files-folder");
+        fs::create_dir_all(&other).unwrap();
+        other
+    } else {
+        source.clone()
+    };
+    crate::open_window(
+        &app,
+        &launch_path,
+        &launch_path,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let named = |name| {
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let collected: gtk::ToggleButton = named("jwm-knowledge-mode-collected").downcast().unwrap();
+    let list: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    if initial {
+        until(
+            || collected.is_mapped() && collected.is_sensitive(),
+            "private Knowledge workspace opens",
+        );
+        collected.set_active(true);
+        until(
+            || list.row_at_index(1).is_some(),
+            "both documents are listed",
+        );
+        list.select_row(list.row_at_index(1).as_ref());
+    }
+    until(
+        || {
+            let buffer = reader.buffer();
+            reader.is_mapped()
+                && buffer.text(&buffer.start_iter(), &buffer.end_iter(), false) == expected
+        },
+        "the exact second document is visible",
+    );
+    assert!(collected.is_active());
+    let saved = session::load().expect("the opened document is persisted");
+    assert!(saved.document_id.is_some() && saved.show_collected);
+    if let Some(previous) = previous {
+        assert_eq!(saved, previous);
+    }
+    let store = Store::from_environment().unwrap();
+    let roots = store
+        .roots(SpaceId::from_raw(saved.space_id.unwrap()))
+        .unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].path, source);
+    println!("KNOWLEDGE_COLD phase={phase} pid={}", std::process::id());
+    window.destroy();
+}

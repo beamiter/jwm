@@ -200,6 +200,7 @@ pub(super) struct View {
     epoch: Cell<u64>,
     pending: RefCell<Option<Pending>>,
     rebuilding: Cell<bool>,
+    session_writer: RefCell<session::SessionWriter>,
     catalog: RefCell<Catalog>,
     open: RefCell<Option<Arc<OpenText>>>,
     pending_jump_range: RefCell<Option<std::ops::Range<usize>>>,
@@ -661,6 +662,7 @@ impl View {
             epoch: Cell::new(0),
             pending: RefCell::new(None),
             rebuilding: Cell::new(false),
+            session_writer: RefCell::default(),
             catalog: RefCell::default(),
             open: RefCell::default(),
             pending_jump_range: RefCell::default(),
@@ -1239,6 +1241,17 @@ impl View {
                 && let Some(saved) = session::load()
             {
                 self.text_reader.restore_prose_scale(saved.prose_scale);
+                if saved.space_id.is_some()
+                    && saved.show_collected
+                    && saved.document_id.is_some()
+                    && tab.remote.is_none()
+                {
+                    // Resume the explicit collected reader through the catalog.
+                    // Initial Files auto-attach would clear the restored selection;
+                    // a later navigation still has a different target.
+                    tab.knowledge.synced_location =
+                        Some(auto_attach::SyncedLocation::Local(tab.path.clone()));
+                }
                 tab.knowledge.space = saved.space_id.map(SpaceId::from_raw);
                 tab.knowledge.collection = saved.collection_id.map(CollectionId::from_raw);
                 tab.knowledge.show_collected = saved.show_collected;
@@ -2154,7 +2167,16 @@ impl View {
                 match open {
                     Ok(open) => {
                         let pending = view.pending_jump_range.take();
+                        let opened_id = open.document_id().to_owned();
                         view.display_document(open);
+                        // Opening from the catalog does not redraw it. Save
+                        // only the successfully resolved current document.
+                        if let Some(state) = view
+                            .current()
+                            .filter(|state| state.document.as_deref() == Some(opened_id.as_str()))
+                        {
+                            view.persist_knowledge_session(&state);
+                        }
                         if let Some(range) = pending
                             && let Some(source) = view.open.borrow().clone()
                         {
@@ -2483,7 +2505,7 @@ impl View {
             state.pdf_page,
             self.text_reader.prose_scale(),
         );
-        session::save(&snap);
+        self.session_writer.borrow_mut().save(snap);
     }
 
     pub(super) fn active_ai_scope_targets(&self) -> (Option<PathBuf>, Option<CollectionId>) {
