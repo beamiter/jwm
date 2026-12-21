@@ -424,7 +424,26 @@ exit 0
         accept('Sharing options', 'Down')
         accept('Share clipboard', 'End')
         accept('Clipboard direction', 'Down')
-        accept('Sharing options', 'End', 'Up')
+        # The sound toggle closes and recreates a dialog with the same title.
+        # XIDs can be reused; wait for destruction rather than a different ID.
+        old = int(dialog('Sharing options'))
+        observer = xdisplay.Display(current['DISPLAY'])
+        try:
+            window = observer.create_resource_object('window', old)
+            window.change_attributes(event_mask=X.StructureNotifyMask)
+            observer.sync()
+
+            def old_dialog_destroyed():
+                while observer.pending_events():
+                    event = observer.next_event()
+                    if event.type == X.DestroyNotify and event.window.id == old:
+                        return True
+                return False
+
+            send('key', 'End', 'Up', 'Return')
+            wait('original Sharing options window was destroyed', old_dialog_destroyed)
+        finally:
+            observer.close()
         accept('Sharing options', 'End')
         accept('Enable automatic sharing?', 'Tab')
         accept('Automatic sharing enabled')
