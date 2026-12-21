@@ -424,7 +424,28 @@ exit 0
         accept('Sharing options', 'Down')
         accept('Share clipboard', 'End')
         accept('Clipboard direction', 'Down')
-        accept('Sharing options', 'End', 'Up')
+        if os.environ.get('JWM_DIAG_FRESH_SHARING_DIALOG') == '1':
+            old = int(dialog('Sharing options'))
+            observer = xdisplay.Display(current['DISPLAY'])
+            try:
+                window = observer.create_resource_object('window', old)
+                window.change_attributes(event_mask=X.StructureNotifyMask)
+                observer.sync()
+
+                def old_dialog_destroyed():
+                    while observer.pending_events():
+                        event = observer.next_event()
+                        if event.type == X.DestroyNotify and event.window.id == old:
+                            return True
+                    return False
+
+                send('key', 'End', 'Up', 'Return')
+                wait('original Sharing options window was destroyed', old_dialog_destroyed)
+                print(f'SHARING_DIALOG_DIAG DestroyNotify before next action xid={old}', flush=True)
+            finally:
+                observer.close()
+        else:
+            accept('Sharing options', 'End', 'Up')
         accept('Sharing options', 'End')
         accept('Enable automatic sharing?', 'Tab')
         accept('Automatic sharing enabled')
