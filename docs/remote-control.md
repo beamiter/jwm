@@ -1646,14 +1646,16 @@ and checks the current keymaps again. An upgraded host accepts a saved
 alternate offer even if both machines now use the same stock PC map.
 The desktop layout and saved profile stay unchanged.
 
-The earlier whole-map digest failed on real desktops with identical layouts.
-Tools that type text through XTEST bind spare keycodes to the characters they
-need — one desktop had 17 unused keycodes bound to CJK characters left over
-from an automation — and the core table can widen as a side effect, so the
-digests never matched and keyboard control silently fell back to pointer-only.
-The per-key comparison tolerates both. Columns past the first four are not
-compared, because their meaning depends on the table width; a layout that
-differs only in AltGr (third-level) symbols is therefore not detected.
+Text entry tools can leave different characters on the same spare keycode
+on both desktops. JWM treats a non-modifier row marked with a Unicode
+keysym followed by `F35 UEEEE F35` as unbound. That slot is excluded from
+negotiation and input forwarding. Ordinary Unicode bindings still have to
+match. This works with older hosts because the viewer omits the temporary
+bindings from its offer.
+
+The core table can also widen after a spare key is bound. Columns past the
+first four are skipped because their meaning depends on the table width.
+A layout difference confined to AltGr (third-level) symbols can go undetected.
 
 When keys do differ, the host terminal names them:
 

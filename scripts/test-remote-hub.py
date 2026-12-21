@@ -52,8 +52,14 @@ def run(binary, work, screenshots, jwm):
         # A spare key is bound only on the viewer at connection time.
         desktop.change_keyboard_mapping(210, [(0, 0)])
         screen.change_keyboard_mapping(210, [(ord('x'), ord('X'))])
-        desktop.sync()
-        screen.sync()
+        # Typing tools leave private Unicode bindings in unused keycodes.
+        # Both peers use the same spare with different transient characters.
+        transient_code = 222
+        for server, symbol in ((desktop, 0x01004e2d), (screen, 0x01006587)):
+            row = (symbol, 0xffe0, 0x0100eeee, 0xffe0)
+            server.change_keyboard_mapping(transient_code, [row])
+            mapped = tuple(server.get_keyboard_mapping(transient_code, 1)[0])
+            assert mapped[:4] == row, mapped
 
         def cmd(*args):
             return subprocess.run(args, env=env, capture_output=True, check=True,
@@ -399,8 +405,11 @@ def run(binary, work, screenshots, jwm):
                  '320', '200', 'click', '1')
             wait_for('viewer input grab', lambda: '; grabbed -' in send('getwindowname', viewer),
                      picker, host)
+            xtest.fake_input(screen, X.KeyPress, transient_code)
+            screen.sync()
             send('keydown', 'Shift_L', 'keydown', 'a')
             wait_for('remote Shift+A', lambda: held(50) and held(38), picker, host)
+            assert not held(transient_code)
             if repaint:
                 # Fitting the initial window must not look like a subsequent
                 # resize that invalidates input on the next desktop frame.
@@ -410,6 +419,8 @@ def run(binary, work, screenshots, jwm):
                 wait_for('desktop redraw', lambda: blue_minus_red() < -50, picker, host)
                 assert held(50) and held(38)
                 assert '; grabbed -' in send('getwindowname', viewer)
+            xtest.fake_input(screen, X.KeyRelease, transient_code)
+            screen.sync()
             send('keyup', 'a', 'keyup', 'Shift_L')
             wait_for('remote key releases', lambda: not held(38) and not held(50), picker, host)
 
