@@ -69,6 +69,99 @@ class ReportTests(unittest.TestCase):
         self.path.write_text('\n'.join(json.dumps(v) for v in values), encoding='utf-8')
         return m.read_windows(self.path)
 
+    def test_stage_maxima_distinguish_old_windows_and_evicted_outliers(self):
+        old, first, last = window(5, 15), window(500, 1), window(2, 2)
+        first['stages']['capture_ms']['quantiles'].update(p99_ms=4, window_max_ms=900)
+        last['stages']['capture_ms']['quantiles'].update(window_max_ms=2)
+        report = m.summarize(*self.read([old, first, last]), 'terminal', 'max')
+        stage = report['stages']['capture_ms']
+        self.assertEqual(stage['max_reported_window_recent_p99_ms'], 15)
+        self.assertEqual(stage['max_reported_window_max_ms'], 900)
+        self.assertEqual(stage['windows_with_max_ms'], 2)
+        self.assertIsNone(stage['whole_run_percentiles'])
+        self.assertNotIn('windows_with_max_ms', report['stages']['jpeg_ms'])
+        self.assertNotIn('tail_diagnostics', report)
+
+        session = 'f' * 32
+        old, new = viewer_window(session, 4, 8), viewer_window(session, 2, 3)
+        for key in ('sender_ack_queue_ms', 'sender_ack_write_ms'):
+            new['stages'][key] = copy.deepcopy(new['stages']['decode_ms'])
+            new['stages'][key]['quantiles'].update(p99_ms=10, window_max_ms=130)
+        new['stages']['decode_queue_ms']['quantiles']['window_max_ms'] = None
+        self.read([window(), old, new])
+        report = m.summarize_viewer(m.read_viewer_windows(self.path), [])
+        for key in ('sender_ack_queue_ms', 'sender_ack_write_ms'):
+            stage = report['stages'][key]
+            self.assertEqual(stage['observations'], 2)
+            self.assertEqual(stage['max_reported_window_recent_p99_ms'], 10)
+            self.assertEqual(stage['max_reported_window_max_ms'], 130)
+        self.assertNotIn('tail_diagnostics', report)
+
+    def test_stage_maximum_validation(self):
+        record = window()
+        for maximum in (None, True, float('inf'), -1, 3.9):
+            record['stages']['capture_ms']['quantiles']['window_max_ms'] = maximum
+            with self.subTest(maximum=maximum), self.assertRaises(ValueError):
+                self.read([record])
+        viewer = viewer_window('f' * 32, 1, 1)
+        viewer['stages']['decode_queue_ms']['quantiles']['window_max_ms'] = 0
+        self.read([viewer, window()])
+        with self.assertRaises(ValueError):
+            m.read_viewer_windows(self.path)
+
+    def test_tail_diagnostics_are_bounded_endpoint_local_and_allowlisted(self):
+        session = 'c' * 32
+        frame = dict(source_epoch=0, geometry_epoch=2, sequence=42, secret='PRIVATE')
+        ack = dict(frame, retired=1, bytes=45, capture_start_to_ack_ms=100, send_to_ack_ms=90)
+        pending = dict(frame, bytes=45, age_ms=200)
+        hosts = [window(), dict(window(), slowest_ack=None, oldest_pending_frame=None),
+                 dict(window(), slowest_ack=ack, backpressure_skipped=5, max_outstanding=2),
+                 dict(window(), slowest_ack=dict(ack, capture_start_to_ack_ms=300, send_to_ack_ms=20),
+                      oldest_pending_frame=pending)]
+        gap = dict(frame, previous_sequence=40, gap_ms=400, decode_ms=5,
+                   presentation_queue_ms=2, presentation_completion_ms=1)
+        viewers = [dict(viewer_window(session, 1, 5), longest_presentation_gap=gap),
+                   dict(viewer_window(session, 1, 6), longest_presentation_gap=dict(gap, gap_ms=50))]
+        loaded, ignored = self.read([*hosts, *viewers])
+        report = m.summarize(loaded, ignored, 'terminal', 'tails')
+        tails = report['tail_diagnostics']
+        self.assertEqual(tails['slowest_ack']['reported_windows'], 3)
+        self.assertEqual(tails['slowest_ack']['observed_windows'], 2)
+        worst = tails['slowest_ack']['worst']
+        self.assertEqual(worst['window_number'], 3)
+        self.assertEqual(worst['send_to_ack_ms'], 90)
+        self.assertEqual(worst['capture_start_to_ack_ms'], 100)
+        self.assertEqual(worst['window_counts']['backpressure_skipped'], 5)
+        self.assertEqual(worst['window_counts']['max_outstanding'], 2)
+        self.assertEqual(tails['oldest_pending_frame']['worst']['age_ms'], 200)
+        empty = m.summarize(loaded[:2], 0, 'terminal', 'empty')['tail_diagnostics']
+        self.assertIsNone(empty['slowest_ack']['worst'])
+        viewer = m.summarize_viewer(m.read_viewer_windows(self.path), loaded)
+        worst = viewer['tail_diagnostics']['longest_presentation_gap']['worst']
+        self.assertEqual(worst['window_number'], 1)
+        self.assertEqual(worst['gap_ms'], 400)
+        self.assertEqual(worst['presentation_queue_ms'], 2)
+        self.assertNotIn('PRIVATE', json.dumps([report, viewer]))
+        self.assertNotIn(session, json.dumps([report, viewer]))
+
+    def test_invalid_tail_rows_rejected_even_when_not_the_slowest(self):
+        with self.assertRaises(ValueError):
+            self.read([dict(window(), outstanding='PRIVATE')])
+        frame = dict(source_epoch=1, geometry_epoch=1, sequence=2)
+        ack = dict(frame, retired=1, bytes=45, capture_start_to_ack_ms=100, send_to_ack_ms=20)
+        for invalid in ([], {}, dict(ack, retired=0), dict(ack, bytes=False),
+                        dict(ack, source_epoch=2**64), dict(ack, capture_start_to_ack_ms=5)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                m.summarize(*self.read([dict(window(), slowest_ack=ack),
+                                        dict(window(), slowest_ack=invalid)]), 'browser', 'bad')
+        with self.assertRaises(ValueError):
+            pending = dict(frame, bytes=1, age_ms=float('nan'))
+            m.summarize(*self.read([dict(window(), oldest_pending_frame=pending)]), 'browser', 'bad')
+        gap = dict(frame, previous_sequence=2, gap_ms=20, decode_ms=4,
+                   presentation_queue_ms=2, presentation_completion_ms=1)
+        with self.assertRaises(ValueError):
+            m.summarize_viewer([dict(viewer_window('a' * 32, 1, 1), longest_presentation_gap=gap)], [])
+
     def test_paired_viewer_windows_preserve_counts_and_unmeasured_stages(self):
         session_id = 'a' * 32
         host = window()

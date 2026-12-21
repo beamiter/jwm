@@ -58,7 +58,7 @@ async function mockDesktop(page, control) {
       return route.fulfill({ json: {
         token: 'test-grant', allow_input: control, relayed: control, session_seconds: 1800, idle_seconds: 90,
         remembered: host.remembered, layout: host.layout, jwm_shortcuts: host.shortcuts,
-        text_limit: host.textLimit, unicode_input: host.unicode, zoom_detail: !!host.detailImage,
+        text_limit: host.textLimit, unicode_input: host.unicode, zoom_detail: !!host.detailImage, video: host.video,
       } });
     }
     assert.equal(auth, 'Bearer test-grant');
@@ -837,6 +837,106 @@ async function checkMediaRecords(page) {
   });
 }
 
+async function checkVideoProgress(browser) {
+  const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(5000);
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 10000);
+  const host = await mockDesktop(page, true);
+  host.video = 'avc1.42C02A';
+  await page.goto(origin);
+  await page.evaluate(() => {
+    // WebCodecs can dequeue a picture before delivering its output. Hold
+    // every picture after the first one, even as heartbeats keep arriving.
+    window.receipts = [];
+    window.closedFrames = [];
+    window.EncodedVideoChunk = class {
+      constructor({ timestamp }) { this.timestamp = timestamp; }
+    };
+    window.VideoDecoder = class {
+      static async isConfigSupported() { return { supported: true }; }
+      constructor({ output }) {
+        this.decodeQueueSize = 0;
+        window.paint = timestamp => output(Object.assign(document.createElement('canvas'), {
+          timestamp, displayWidth: 300, displayHeight: 150, close() { closedFrames.push(timestamp); },
+        }));
+      }
+      configure() {}
+      decode({ timestamp }) { if (timestamp === 1) paint(timestamp); }
+      close() { this.state = 'closed'; }
+    };
+    const post = window.fetch;
+    window.fetch = async (url, options) => {
+      if (url === '/feedback') {
+        receipts.push(JSON.parse(options.body));
+        return new Response(null, { status: 204 });
+      }
+      if (url !== '/stream') return post(url, options);
+      return new Response(new ReadableStream({
+        start(stream) {
+          options.signal.addEventListener('abort', () => stream.error(new Error('aborted')));
+          let sequence = 0;
+          window.packet = kind => {
+            const data = new Uint8Array(kind ? 25 : 24);
+            const header = new DataView(data.buffer);
+            header.setUint32(0, data.length - 24);
+            header.setUint32(4, 123);
+            header.setUint32(8, ++sequence);
+            header.setUint32(12, performance.now());
+            header.setUint16(16, kind);
+            stream.enqueue(data);
+          };
+          packet(1);
+        },
+      }));
+    };
+  });
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected] #screen').waitFor();
+  await page.clock.runFor(110);
+  await page.locator('#video:visible').waitFor();
+  const advance = ms => page.clock.runFor(ms);
+  const heartbeat = () => page.evaluate(() => packet(0));
+  const sequences = () => page.evaluate(() => receipts.map(r => r.sequence));
+  // An idle desktop needs no decoded pictures, even across multiple deadlines.
+  for (let i = 0; i < 8; i++) {
+    await advance(450);
+    await heartbeat();
+  }
+  await advance(100);
+  assert.deepEqual(await sequences(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  await page.evaluate(() => { packet(2); packet(2); });
+  for (let i = 0; i < 3; i++) {
+    await advance(450);
+    await heartbeat();
+  }
+  await advance(100);
+  assert.equal((await sequences()).at(-1), 9, 'Heartbeat cannot acknowledge an unpainted picture');
+  await page.evaluate(() => paint(10));
+  await advance(100);
+  assert.equal((await sequences()).at(-1), 10);
+  assert.equal(await page.evaluate(() => receipts.at(-1).queue), 1);
+  // Drawing 10 late must not restart the deadline for 11. A JPEG 204
+  // response cannot confirm a fresh picture or re-enable controls.
+  const [stale] = await Promise.all([page.waitForResponse('**/frame'), advance(200)]);
+  assert.equal(stale.status(), 204);
+  await page.locator('body[data-state=retrying] #recovery').waitFor();
+  await page.evaluate(() => paint(11));
+  assert.deepEqual(await page.evaluate(() => closedFrames), [1, 10, 11]);
+  assert.equal(await page.isVisible('#video'), false);
+  assert.equal(await page.isDisabled('#keyboard'), true);
+  assert.deepEqual(host.confirmations, ['0', '0']);
+  host.frame = 'image';
+  await advance(120);
+  await page.locator('body[data-state=connected] #screen').waitFor();
+  assert.equal(await page.isEnabled('#keyboard'), true);
+  assert.deepEqual(host.inputs, []);
+  await page.close();
+  console.log('Phone video passed idle heartbeats, stalled decode, late output and fresh JPEG recovery');
+}
+
 async function exercise(browser, control) {
   const page = await browser.newPage({
     isMobile: true, hasTouch: true, locale: 'zh-CN', colorScheme: control ? 'dark' : 'light',
@@ -1526,6 +1626,7 @@ async function checkNativeKeys(browser) {
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
+    await checkVideoProgress(browser);
     for (const control of [false, true]) await exercise(browser, control);
     await checkPairFallback(browser);
     await checkSharedLink(browser);

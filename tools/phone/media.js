@@ -2,6 +2,7 @@
 // headers and coalesced frames are both common on mobile networks.
 const HEADER = 24;
 const MAX_UNIT = 4 * 1024 * 1024;
+const MAX_LAG_MS = 1700;
 
 export async function* records(reader) {
   let packet = new Uint8Array(HEADER);
@@ -127,10 +128,23 @@ async function render(owner, canvas, controller, current, config, feedback, firs
   let timer, paintTimer, receiptTimer, sending = false, decoded = 0, stream = 0, frames = 0;
   let delay = 0, fastest = Infinity, at = performance.now(), bytes = 0;
   const rates = [];
+  // decodeQueueSize can reach zero as soon as the codec accepts work.
+  // Track every submitted picture through paint, in baseline H.264 order.
+  const pending = [];
   const live = () => current() && !signal.aborted;
   const timeout = () => {
     clearTimeout(timer);
     timer = setTimeout(() => controller.abort(), 3900);
+  };
+  // A still desktop can send heartbeats indefinitely. Once a picture is
+  // due, neither heartbeats nor another output may extend its deadline.
+  const watchPaint = () => {
+    clearTimeout(paintTimer);
+    if (pending.length) {
+      const remaining = pending[0].deadline - performance.now();
+      if (remaining <= 0) return controller.abort();
+      paintTimer = setTimeout(() => controller.abort(), Math.ceil(remaining));
+    }
   };
   // Acknowledge only painted frames. Never let a burst of receipts starve
   // gestures for an HTTP connection. Heartbeats also renew an idle stream.
@@ -146,7 +160,7 @@ async function render(owner, canvas, controller, current, config, feedback, firs
       const speeds = rates.filter(sample => sent - sample.at < 1800)
         .map(sample => sample.kbps).sort((a, b) => a - b);
       const rate = speeds[Math.floor(speeds.length / 2)] || 0;
-      const { code } = await feedback({ stream, sequence, delay, queue: decoder.decodeQueueSize, rate });
+      const { code } = await feedback({ stream, sequence, delay, queue: pending.length, rate });
       if (!live()) return;
       if (code === 401 || code === 423 || code === 410 || (reader && !code)) return controller.abort();
       if (code === 204) owner.requestMs = Math.round(performance.now() - sent);
@@ -164,6 +178,8 @@ async function render(owner, canvas, controller, current, config, feedback, firs
     output(frame) {
       try {
         if (!live()) return;
+        if (pending[0]?.sequence !== frame.timestamp) return controller.abort();
+        if (!firstPaint && performance.now() >= pending[0].deadline) return controller.abort();
         const w = frame.displayWidth, h = frame.displayHeight;
         if (!w || !h || w > 1280 || h > 960) return controller.abort();
         if (canvas.width !== w || canvas.height !== h) {
@@ -174,10 +190,11 @@ async function render(owner, canvas, controller, current, config, feedback, firs
         ctx.drawImage(frame, 0, 0);
         canvas.hidden = false;
         if (firstPaint) {
-          clearTimeout(paintTimer);
           firstPaint();
           firstPaint = null;
         }
+        pending.shift();
+        watchPaint();
         decoded = frame.timestamp;
         frames++;
         scheduleReceipt();
@@ -213,18 +230,20 @@ async function render(owner, canvas, controller, current, config, feedback, firs
       fastest = Math.min(difference, fastest);
       delay = Math.round(difference - fastest);
       if (kind === 0) {
-        if (!firstPaint && !decoder.decodeQueueSize) {
+        if (!firstPaint && !pending.length) {
           decoded = sequence;
           scheduleReceipt();
         }
       } else {
-        if (decoder.decodeQueueSize >= 10 || delay > 1700) throw new Error("decoder behind");
+        if (pending.length >= 10 || delay > MAX_LAG_MS) throw new Error("decoder behind");
         if (data.length >= 2048 && transferMs > 0) {
           rates.push({ at: now, kbps: Math.round(data.length * 8 / Math.max(1, transferMs)) });
           if (rates.length > 5) rates.shift();
         }
         owner.imageBytes += data.length;
         bytes += data.length;
+        pending.push({ sequence, deadline: now + MAX_LAG_MS });
+        if (!firstPaint && pending.length === 1) watchPaint();
         decoder.decode(new EncodedVideoChunk({ type: kind === 1 ? "key" : "delta", timestamp: sequence, data }));
       }
       const elapsed = now - at;

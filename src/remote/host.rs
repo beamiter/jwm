@@ -1001,6 +1001,7 @@ struct HostTelemetryWindow {
     scroll_copy_frames: u64,
     bytes: u64,
     drawn_acks: u64,
+    slowest_ack: Option<AckObservation>,
     drawn_bytes: u64,
     retired: u64,
     viewer_superseded: u64,
@@ -1388,6 +1389,13 @@ impl HostTelemetry {
 
     fn record_ack(&self, ack: AckObservation) {
         self.update(|window| {
+            if self.stats_json
+                && window
+                    .slowest_ack
+                    .is_none_or(|old| old.send_to_ack < ack.send_to_ack)
+            {
+                window.slowest_ack = Some(ack);
+            }
             window.drawn_acks = window.drawn_acks.saturating_add(1);
             window.drawn_bytes = window.drawn_bytes.saturating_add(ack.bytes);
             window.retired = window.retired.saturating_add(ack.retired);
@@ -1600,6 +1608,7 @@ struct InFlightFrame {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct AckObservation {
+    sequence: u64,
     purpose: FramePurpose,
     source_epoch: u64,
     geometry_epoch: u64,
@@ -2145,6 +2154,7 @@ impl FrameCredits {
         state.last_acked = Some(sequence);
         state.last_acked_epoch = Some(target.source_epoch);
         let observation = AckObservation {
+            sequence,
             purpose: target.purpose,
             source_epoch: target.source_epoch,
             geometry_epoch: target.geometry_epoch,
@@ -2181,12 +2191,25 @@ impl FrameCredits {
         self.available.notify_all();
     }
 
+    #[cfg(test)]
     fn outstanding(&self) -> u64 {
+        self.snapshot_at(Instant::now()).outstanding
+    }
+
+    // Snapshot under one credit lock, after releasing the window lock. A
+    // pending reservation may still be in write_frame_record at this point.
+    fn snapshot_at(&self, now: Instant) -> CreditSnapshot {
         let state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
-        outstanding_frames(&state)
+        CreditSnapshot {
+            outstanding: outstanding_frames(&state),
+            oldest: state
+                .in_flight
+                .front()
+                .map(|frame| (*frame, now.saturating_duration_since(frame.sent_at))),
+        }
     }
 
     #[cfg(feature = "remote-h264")]
@@ -2209,6 +2232,12 @@ impl FrameCredits {
         state.closed = true;
         self.available.notify_all();
     }
+}
+
+#[derive(Default)]
+struct CreditSnapshot {
+    outstanding: u64,
+    oldest: Option<(InFlightFrame, Duration)>,
 }
 
 fn outstanding_frames(state: &FrameCreditState) -> u64 {
@@ -7480,8 +7509,7 @@ fn report_host_if_due(
     now: Instant,
 ) -> Option<HostTelemetryWindow> {
     let snapshot = telemetry.take_due_at(now)?;
-    let outstanding = credits.outstanding();
-    print_host_telemetry(snapshot, outstanding, telemetry.stats_json);
+    print_host_telemetry(snapshot, credits.snapshot_at(now), telemetry.stats_json);
     Some(snapshot.window)
 }
 
@@ -7508,11 +7536,13 @@ fn report_host_final(telemetry: &HostTelemetry, credits: &FrameCredits, now: Ins
     let Some(snapshot) = telemetry.take_final_at(now) else {
         return;
     };
-    let outstanding = credits.outstanding();
-    print_host_telemetry(snapshot, outstanding, telemetry.stats_json);
+    print_host_telemetry(snapshot, credits.snapshot_at(now), telemetry.stats_json);
 }
 
-fn host_telemetry_json(snapshot: HostTelemetrySnapshot, outstanding: u64) -> serde_json::Value {
+fn host_telemetry_json(
+    snapshot: HostTelemetrySnapshot,
+    credits: CreditSnapshot,
+) -> serde_json::Value {
     let w = snapshot.window;
     let mut report = serde_json::json!({
         "type": "jwm_remote_host_stats", "schema_version": 1,
@@ -7530,7 +7560,7 @@ fn host_telemetry_json(snapshot: HostTelemetrySnapshot, outstanding: u64) -> ser
         "jpeg_atlases": w.jpeg_encoded, "png_atlases": w.png_encoded, "h264_frames": w.h264_encoded, "hevc444_frames": w.hevc444_encoded,
         "legacy_stage_aliases": {"atlas_pack_and_jpeg_ms": "atlas_pack_and_codec_ms; historical name includes all codecs and empty-frame encode work"},
         "drawn_acks": w.drawn_acks, "viewer_superseded": w.viewer_superseded,
-        "outstanding": outstanding, "max_outstanding": w.max_outstanding,
+        "outstanding": credits.outstanding, "max_outstanding": w.max_outstanding,
         "quantile_policy": QUANTILE_POLICY,
         "stages": {
             "capture_ms": {"mean": average_millis(w.capture_elapsed, w.captured), "quantiles": w.capture_samples.json()},
@@ -7551,6 +7581,23 @@ fn host_telemetry_json(snapshot: HostTelemetrySnapshot, outstanding: u64) -> ser
             "send_to_ack_ms": {"mean": average_millis(w.send_to_ack, w.drawn_acks), "quantiles": w.send_to_ack_samples.json()}
         }
     });
+    report["slowest_ack"] = serde_json::json!(w.slowest_ack.map(|ack| serde_json::json!({
+        "source_epoch": ack.source_epoch,
+        "geometry_epoch": ack.geometry_epoch,
+        "sequence": ack.sequence,
+        "bytes": ack.bytes,
+        "retired": ack.retired,
+        "capture_start_to_ack_ms": ack.capture_to_ack.as_secs_f64() * 1000.0,
+        "send_to_ack_ms": ack.send_to_ack.as_secs_f64() * 1000.0,
+    })));
+    report["oldest_pending_frame"] =
+        serde_json::json!(credits.oldest.map(|(frame, age)| serde_json::json!({
+            "source_epoch": frame.source_epoch,
+            "geometry_epoch": frame.geometry_epoch,
+            "sequence": frame.sequence,
+            "bytes": frame.bytes,
+            "age_ms": age.as_secs_f64() * 1000.0,
+        })));
     if let Some(x11_capture) = &w.x11_capture {
         report["x11_capture"] = x11_capture.json();
     }
@@ -7580,9 +7627,14 @@ fn host_telemetry_json(snapshot: HostTelemetrySnapshot, outstanding: u64) -> ser
     report
 }
 
-fn print_host_telemetry(snapshot: HostTelemetrySnapshot, outstanding: u64, stats_json: bool) {
+fn print_host_telemetry(
+    snapshot: HostTelemetrySnapshot,
+    credits: CreditSnapshot,
+    stats_json: bool,
+) {
+    let outstanding = credits.outstanding;
     if stats_json {
-        eprintln!("{}", host_telemetry_json(snapshot, outstanding));
+        eprintln!("{}", host_telemetry_json(snapshot, credits));
         return;
     }
     let window = snapshot.window;
@@ -14171,6 +14223,7 @@ mod tests {
         quality_epoch: u64,
     ) -> AckObservation {
         AckObservation {
+            sequence: 0,
             purpose: FramePurpose::Video,
             source_epoch: 1,
             geometry_epoch: 0,
@@ -14583,7 +14636,7 @@ mod tests {
             assert_eq!(window.write_elapsed, Duration::from_millis(5));
             assert_eq!(window.writer_wait_samples.count(), 1);
             assert_eq!(window.socket_write_samples.count(), 1);
-            let json = host_telemetry_json(snapshot, 0);
+            let json = host_telemetry_json(snapshot, CreditSnapshot::default());
             assert_eq!(json["stages"]["writer_wait_ms"]["mean"], 2.0);
             assert_eq!(json["stages"]["socket_write_ms"]["mean"], 3.0);
             assert!(
@@ -14682,7 +14735,7 @@ mod tests {
             png: Some(Duration::from_millis(12)),
         });
         let snapshot = telemetry.take_due_at(base + TELEMETRY_INTERVAL).unwrap();
-        let json = host_telemetry_json(snapshot, 0);
+        let json = host_telemetry_json(snapshot, CreditSnapshot::default());
         assert_eq!(json["jpeg_atlases"], 1);
         assert_eq!(json["png_atlases"], 1);
         assert_eq!(json["stages"]["jpeg_ms"]["mean"], 4.0);
@@ -14699,7 +14752,7 @@ mod tests {
             telemetry
                 .take_due_at(base + TELEMETRY_INTERVAL * 2)
                 .unwrap(),
-            0,
+            CreditSnapshot::default(),
         );
         assert_eq!(only_png["jpeg_atlases"], 0);
         assert_eq!(only_png["png_atlases"], 1);
@@ -14738,7 +14791,7 @@ mod tests {
             }),
         );
         let snapshot = telemetry.take_due_at(base + TELEMETRY_INTERVAL).unwrap();
-        let json = host_telemetry_json(snapshot, 1);
+        let json = host_telemetry_json(snapshot, CreditSnapshot::default());
         let parsed: serde_json::Value = serde_json::from_str(&json.to_string()).unwrap();
         assert_eq!(parsed["type"], "jwm_remote_host_stats");
         assert_eq!(parsed["backpressure_skipped"], 1);
@@ -14787,7 +14840,7 @@ mod tests {
             png: None,
         });
         let snapshot = telemetry.take_due_at(base + TELEMETRY_INTERVAL).unwrap();
-        let report = host_telemetry_json(snapshot, 0);
+        let report = host_telemetry_json(snapshot, CreditSnapshot::default());
         assert_eq!(report["h264_frames"], 1);
         assert_eq!(report["jpeg_atlases"], 1);
         assert_eq!(report["stages"]["h264_ms"]["mean"], 5.0);
@@ -14824,7 +14877,7 @@ mod tests {
         });
         telemetry.record_scheduled();
         let snapshot = telemetry.take_due_at(base + TELEMETRY_INTERVAL).unwrap();
-        let report = host_telemetry_json(snapshot, 0);
+        let report = host_telemetry_json(snapshot, CreditSnapshot::default());
         let capture = &report["x11_capture"];
         assert_eq!(capture["damage_notifications"], 5);
         assert_eq!(capture["forced_refreshes"], 1);
@@ -14979,6 +15032,48 @@ mod tests {
         assert_eq!(ack_window.capture_to_ack, Duration::from_millis(5_998));
         assert_eq!(ack_window.send_to_ack, Duration::from_millis(5_997));
         assert_eq!(credits.outstanding(), 0);
+    }
+
+    #[test]
+    fn ack_tail_distinguishes_pending_cumulative_and_abandoned_frames() {
+        let base = Instant::now();
+        let mut telemetry = HostTelemetry::new_at(base);
+        telemetry.stats_json = true;
+        let credits = FrameCredits::new();
+        let at = |ms| base + Duration::from_millis(ms);
+        for sequence in 0..2 {
+            credits
+                .mark_sent_scoped(sequence, base, at(10 + sequence), 100, 70, 0, 7, 3)
+                .unwrap();
+        }
+        let now = base + TELEMETRY_INTERVAL;
+        let first = host_telemetry_json(
+            telemetry.take_due_at(now).unwrap(),
+            credits.snapshot_at(now),
+        );
+        assert_eq!(first["outstanding"], 2);
+        assert_eq!(first["oldest_pending_frame"]["sequence"], 0);
+        assert_eq!(first["oldest_pending_frame"]["age_ms"], 4990.0);
+        assert!(first["slowest_ack"].is_null());
+        telemetry.record_ack(credits.acknowledge_at(1, at(5511)).unwrap().unwrap());
+        credits.mark_sent(2, at(5600), at(5601), 20, 70, 0).unwrap();
+        telemetry.record_ack(credits.acknowledge_at(2, at(5610)).unwrap().unwrap());
+        credits.mark_sent(3, at(5700), at(5701), 20, 70, 0).unwrap();
+        credits.abandon_source();
+        let now = base + TELEMETRY_INTERVAL * 2;
+        let second = host_telemetry_json(
+            telemetry.take_due_at(now).unwrap(),
+            credits.snapshot_at(now),
+        );
+        assert_eq!(second["outstanding"], 0);
+        assert!(second["oldest_pending_frame"].is_null());
+        assert_eq!(second["slowest_ack"]["sequence"], 1);
+        assert_eq!(second["slowest_ack"]["source_epoch"], 7);
+        assert_eq!(second["slowest_ack"]["geometry_epoch"], 3);
+        assert_eq!(second["slowest_ack"]["retired"], 2);
+        assert_eq!(second["slowest_ack"]["send_to_ack_ms"], 5500.0);
+        let next = telemetry.take_due_at(now + TELEMETRY_INTERVAL).unwrap();
+        assert!(next.window.slowest_ack.is_none());
     }
 
     #[test]

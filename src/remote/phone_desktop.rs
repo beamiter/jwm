@@ -277,10 +277,12 @@ impl PhoneDesktop {
     ) -> RemoteResult<Option<(u64, Arc<image::RgbImage>)>> {
         if sample && let Some(frame) = self.capture(views)? {
             let recycler = self.capture.image_recycler();
-            if let Some(image) = changed_frame(&mut self.previous, frame, &recycler, |image| {
-                Ok(Arc::new(image.clone()))
-            })? {
-                self.video = Some(image);
+            if changed_frame(&mut self.previous, frame, &recycler, |image| {
+                update_video_snapshot(&mut self.video, image);
+                Ok(())
+            })?
+            .is_some()
+            {
                 self.jpeg_dirty = true;
                 self.revision += 1;
             }
@@ -370,6 +372,19 @@ impl PhoneDesktop {
             control.injector.release_all()?;
         }
         Ok(())
+    }
+}
+
+// The encoder can keep reading an older revision. Reuse the session's private
+// copy only when no reader holds it, and avoid geometric Vec growth when a
+// higher-detail capture exceeds its capacity. The capture recycler stays separate.
+fn update_video_snapshot(slot: &mut Option<Arc<image::RgbImage>>, image: &image::RgbImage) {
+    if let Some(previous) = slot.as_mut().and_then(Arc::get_mut)
+        && previous.as_raw().capacity() >= image.as_raw().len()
+    {
+        previous.clone_from(image);
+    } else {
+        *slot = Some(Arc::new(image.clone()));
     }
 }
 
@@ -876,6 +891,34 @@ mod tests {
                 },
             )
         })
+    }
+
+    #[test]
+    fn video_snapshot_reuses_exclusive_pixels_and_preserves_busy_encoders() {
+        let mut slot = None;
+        let first = image::RgbImage::from_pixel(80, 60, image::Rgb([1, 2, 3]));
+        update_video_snapshot(&mut slot, &first);
+        let allocation = slot.as_ref().unwrap().as_raw().as_ptr();
+        let next = image::RgbImage::from_pixel(80, 60, image::Rgb([3, 4, 5]));
+        update_video_snapshot(&mut slot, &next);
+        assert_eq!(slot.as_ref().unwrap().as_raw().as_ptr(), allocation);
+        assert_eq!(slot.as_deref(), Some(&next));
+
+        let busy = Arc::clone(slot.as_ref().unwrap());
+        update_video_snapshot(&mut slot, &first);
+        assert_eq!(*busy, next);
+        assert_eq!(slot.as_deref(), Some(&first));
+        let larger = image::RgbImage::new(100, 60);
+        update_video_snapshot(&mut slot, &larger);
+        assert_eq!(slot.as_deref(), Some(&larger));
+        assert_eq!(
+            slot.as_ref().unwrap().as_raw().capacity(),
+            larger.as_raw().len()
+        );
+        let smaller = image::RgbImage::new(40, 30);
+        update_video_snapshot(&mut slot, &smaller);
+        assert_eq!(slot.as_deref(), Some(&smaller));
+        assert_eq!(*busy, next);
     }
 
     #[test]
