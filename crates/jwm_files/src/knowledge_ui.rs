@@ -218,6 +218,10 @@ impl View {
         browser: &Shared,
         files: FileWidgets<'_>,
     ) -> Rc<Self> {
+        #[cfg(test)]
+        let diagnostic_start = std::env::var_os("JWM_DIAG_KNOWLEDGE_SPLIT")
+            .is_some()
+            .then(std::time::Instant::now);
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         panel.set_widget_name("jwm-files-knowledge");
         panel.add_css_class("jwm-knowledge");
@@ -601,6 +605,8 @@ impl View {
         status.set_widget_name("jwm-knowledge-status");
         status.add_css_class("jwm-knowledge-status-bar");
         panel.append(&status);
+        #[cfg(test)]
+        let diagnostic_widgets = diagnostic_start.map(|start| start.elapsed());
         modes.add_named(&panel, Some("knowledge"));
         let view = Rc::new(Self {
             browser: Rc::downgrade(browser),
@@ -672,6 +678,8 @@ impl View {
             saved_excerpts: RefCell::default(),
             folder_chooser: RefCell::default(),
         });
+        #[cfg(test)]
+        let diagnostic_state = diagnostic_start.map(|start| start.elapsed());
         view.ai_panel.bind_view(Rc::downgrade(&view));
         view.connect(window, &panel, files.selection);
         view.draft.connect(&view);
@@ -697,6 +705,18 @@ impl View {
         metadata::connect(&view);
         view.backlinks.connect(&view);
         view.excerpt_clipboard.connect(&view);
+        #[cfg(test)]
+        if let (Some(start), Some(widgets), Some(state)) =
+            (diagnostic_start, diagnostic_widgets, diagnostic_state)
+        {
+            eprintln!(
+                "KNOWLEDGE_INSTALL widgets_ms={:.3} add_state_ms={:.3} connect_ms={:.3} total_ms={:.3}",
+                widgets.as_secs_f64() * 1000.,
+                (state - widgets).as_secs_f64() * 1000.,
+                (start.elapsed() - state).as_secs_f64() * 1000.,
+                start.elapsed().as_secs_f64() * 1000.,
+            );
+        }
         view
     }
 
