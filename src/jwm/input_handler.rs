@@ -2349,7 +2349,7 @@ impl Jwm {
         {
             if backend.set_clipboard_text(&result) {
                 self.record_clipboard(&result);
-                log::info!("Launcher: copied {result}");
+                log::info!("Launcher: copied calculation result");
             } else {
                 log::warn!("Launcher: this backend cannot set the clipboard");
             }
@@ -3505,6 +3505,18 @@ impl Jwm {
                 return Ok(());
             }
             if self.features.system_ui.is_notification_center() {
+                if keysym == keys::KEY_m {
+                    // Search already consumed printable input. A replacement
+                    // may have changed the sender since the last panel sync.
+                    if !repeat && clean_state.is_empty() && !self.system_ui_dirty {
+                        self.features.system_ui.toggle_notification_sender(
+                            &mut self.features.notifications,
+                            crate::jwm::features::notifications::now_unix_ms(),
+                        );
+                    }
+                    self.sync_system_ui(backend);
+                    return Ok(());
+                }
                 self.handle_notification_center_key(backend, keysym);
                 return Ok(());
             }
@@ -4616,10 +4628,16 @@ impl Jwm {
                     notification_id,
                     action_key,
                 } => {
-                    // Invoking closes the record (freedesktop order:
-                    // ActionInvoked, then NotificationClosed); the compositor
-                    // already dismissed the card itself.
-                    if press == ToastPress::Activate {
+                    // A muted replacement updates the history while the old
+                    // card can still be on screen. Even a reused action key
+                    // cannot authorize that unseen update from the old card.
+                    if press == ToastPress::Activate
+                        && self
+                            .features
+                            .notifications
+                            .get(notification_id)
+                            .is_some_and(|record| !record.suppressed)
+                    {
                         self.dispatch_notification_action(backend, notification_id, &action_key);
                     }
                     self.features.capture.swallow_next_button_release();
@@ -6209,6 +6227,7 @@ mod tests {
         osd_log: std::sync::Arc<Mutex<Vec<(crate::backend::api::OsdKind, u8)>>>,
         /// Every toast pushed past the DND gate, in order (titles only).
         toast_log: std::sync::Arc<Mutex<Vec<String>>>,
+        toast_click: Option<crate::backend::api::ToastClick>,
         /// The expose grid the session last published, entry ids in order
         /// (empty while expose is off), and the highlighted entry.
         expose_windows: Vec<WindowId>,
@@ -6237,6 +6256,7 @@ mod tests {
                 color_allocator: DummyColorAllocator,
                 osd_log: std::sync::Arc::new(Mutex::new(Vec::new())),
                 toast_log: std::sync::Arc::new(Mutex::new(Vec::new())),
+                toast_click: None,
                 expose_windows: Vec::new(),
                 expose_size: None,
                 expose_selected: None,
@@ -6284,6 +6304,12 @@ mod tests {
                 .lock()
                 .expect("toast log lock")
                 .push(toast.title);
+        }
+
+        fn compositor_click_toast(&mut self, _x: f32, _y: f32) -> crate::backend::api::ToastClick {
+            self.toast_click
+                .take()
+                .unwrap_or(crate::backend::api::ToastClick::Miss)
         }
 
         fn compositor_set_expose_mode(
@@ -6824,6 +6850,69 @@ mod tests {
         assert!(jwm.features.system_ui.is_notification_center());
         jwm.dismiss_system_ui_from_pointer(&mut backend);
         assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn notification_sender_mute_respects_search_selection_repeats_and_unseen_updates() {
+        use crate::jwm::features::{SystemUiState, notifications::NotificationRequest};
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let id = jwm.features.notifications.push(
+            &NotificationRequest {
+                app: "Mail".into(),
+                summary: "New message".into(),
+                ..Default::default()
+            },
+            1_000,
+            false,
+        );
+        jwm.features.system_ui =
+            SystemUiState::notification_center(&jwm.features.notifications, 1_000);
+        let mut press = |jwm: &mut Jwm, key, mods, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, mods, repeat);
+        };
+        let none = Mods::empty();
+        jwm.mark_system_ui_dirty();
+        press(&mut jwm, keys::KEY_m, none, false);
+        press(&mut jwm, keys::KEY_m, Mods::CONTROL, false);
+        assert!(
+            jwm.features
+                .system_ui
+                .overlay_parts()
+                .hint
+                .contains("m mute 1h")
+        );
+        press(&mut jwm, keys::KEY_m, none, false);
+        press(&mut jwm, keys::KEY_m, none, true);
+        let muted = jwm.features.system_ui.overlay_parts();
+        assert!(muted.items[0].contains("[quiet until "));
+        assert!(muted.hint.contains("m unmute"));
+        press(&mut jwm, keys::KEY_slash, none, false);
+        press(&mut jwm, keys::KEY_m, none, false);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("m"));
+        assert!(
+            !jwm.features
+                .system_ui
+                .overlay_parts()
+                .hint
+                .contains("unmute")
+        );
+        press(&mut jwm, keys::KEY_Escape, none, false);
+        assert!(
+            jwm.features
+                .system_ui
+                .overlay_parts()
+                .hint
+                .contains("m unmute")
+        );
+        press(&mut jwm, keys::KEY_m, none, false);
+        let restored = jwm.features.system_ui.overlay_parts();
+        assert!(restored.hint.contains("m mute 1h"));
+        assert!(!restored.items[0].contains("[quiet until "));
+        assert_eq!(
+            jwm.features.system_ui.selected_notification(),
+            Some((id, None))
+        );
+        assert!(!jwm.features.notifications.get(id).unwrap().suppressed);
     }
 
     #[test]
@@ -9627,6 +9716,59 @@ mod tests {
                 "echo unsafe".into(),
             ])
         );
+    }
+
+    #[test]
+    fn a_stale_toast_cannot_invoke_a_muted_replacement_even_with_the_same_action_key() {
+        use crate::backend::api::{HitTarget, NotificationAction, ToastClick};
+        use crate::core::controller::PointerPressDisposition;
+        use crate::jwm::features::notifications::{NotificationRequest, now_unix_ms};
+
+        for (sender_mute, dnd) in [(true, false), (false, true), (false, false)] {
+            let (mut jwm, mut backend, _) = repeat_dispatch_fixture();
+            jwm.do_not_disturb = false;
+            let mut request = NotificationRequest {
+                app: "Messenger".into(),
+                summary: "First".into(),
+                actions: vec![NotificationAction {
+                    key: "open".into(),
+                    label: "Open".into(),
+                }],
+                ..Default::default()
+            };
+            let id = jwm.post_notification(&mut backend, &request, 0);
+            if sender_mute {
+                let center = &mut jwm.features.notifications;
+                let now = now_unix_ms();
+                let shown = center.sender_mute(center.get(id).unwrap(), now).unwrap();
+                center.toggle_sender_mute(id, &shown, now).unwrap();
+            }
+            jwm.do_not_disturb = dnd;
+            request.replaces_id = id;
+            request.summary = "Second".into();
+            assert_eq!(jwm.post_notification(&mut backend, &request, 0), id);
+            jwm.do_not_disturb = false;
+            backend.toast_click = Some(ToastClick::Action {
+                notification_id: id,
+                action_key: "open".into(),
+            });
+            let press = jwm
+                .on_button_press_internal(
+                    &mut backend,
+                    HitTarget::Background { output: None },
+                    0,
+                    1,
+                    0,
+                )
+                .unwrap();
+            assert!(matches!(press, PointerPressDisposition::Consumed));
+            assert!(jwm.features.capture.take_swallowed_button_release());
+            if sender_mute || dnd {
+                assert!(jwm.features.notifications.get(id).unwrap().suppressed);
+                assert!(jwm.dispatch_notification_action(&mut backend, id, "open"));
+            }
+            assert!(jwm.features.notifications.get(id).is_none());
+        }
     }
 
     #[test]

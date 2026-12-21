@@ -114,17 +114,14 @@ mv "$HOME/args.tmp" "$HOME/args"
     key("Return")
     wait(lambda: not panel(), "clipboard selection")
 
-    def selection_owned():
+    def selection_owned(expected):
         # The panel closes when the offer is queued. The clipboard worker
         # still needs to claim the X selection before xclip can read it.
         result = subprocess.run(["xclip", "-selection", "clipboard", "-out"],
                                 env=env, capture_output=True, timeout=5)
-        if result.returncode:
-            return False
-        assert result.stdout == original.encode()
-        return True
+        return result.returncode == 0 and result.stdout == expected.encode()
 
-    wait(selection_owned, "clipboard ownership")
+    wait(lambda: selection_owned(original), "clipboard ownership")
     wait(lambda: copies()[0]["pinned"], "pin survived copy")
     key("ctrl+alt+v")
     wait(lambda: panel() == "clipboard_picker", "reopened clipboard")
@@ -157,8 +154,34 @@ mv "$HOME/args.tmp" "$HOME/args"
     key("ctrl+u")
     key("ctrl+p")
     wait(lambda: not copies()[0]["pinned"], "unpin")
+    # The guide appears beyond the link's IPC preview. Newer prose
+    # mentioning the same word must not receive the pin.
+    link = "https://example.test/" + "x" * 90 + "/Guide"
+    FIXTURE.command(ipc, "clipboard_record", {"text": link})
+    FIXTURE.command(ipc, "clipboard_record", {"text": "Guide notes"})
+    type_text("type:link guide")
+    key("ctrl+p")
+    wait(lambda: len(copies()) == 3 and copies()[1]["pinned"], "pin matching web link")
+    assert "Guide" not in copies()[1]["preview"] and not copies()[0]["pinned"]
+    assert run("xclip", "-selection", "clipboard", "-out") == original.encode()
     key("Escape")
     wait(lambda: not panel(), "close clipboard")
+
+    # Hours and miles are incompatible. Completing the unit as minutes
+    # previews a value, and only the next Enter may replace the clipboard.
+    history = [entry["preview"] for entry in copies()]
+    key("alt+r")
+    wait(lambda: panel() == "launcher", "conversion launcher")
+    type_text("=2 h to mi")
+    key("Return")
+    assert panel() == "launcher" and selection_owned(original)
+    type_text("n")
+    assert selection_owned(original)
+    assert [entry["preview"] for entry in copies()] == history
+    key("Return")
+    wait(lambda: not panel(), "accepted conversion")
+    wait(lambda: selection_owned("120"), "numeric conversion without the unit")
+    assert copies()[0]["preview"] == "120"
 
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
@@ -218,6 +241,37 @@ mv "$HOME/args.tmp" "$HOME/args"
     wait(lambda: panel() == "notification_center", "leave notification search")
     if panel():
         key("Escape")
+    wait(lambda: not panel(), "closed notification center")
+
+    def post(app, urgency=1):
+        return FIXTURE.command(ipc, "notify", {
+            "app": app, "title": "Build status", "urgency": urgency
+        })["data"]["id"]
+
+    def suppressed(identifier):
+        rows = FIXTURE.query(ipc, "get_notifications")["notifications"]
+        return next(row["suppressed"] for row in rows if row["id"] == identifier)
+
+    # Mute one sender without affecting urgent notices, other senders or
+    # access to the full history. Reopening on a muted row allows undo.
+    first = post("Builder")
+    key("alt+F11")
+    wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == first,
+         "select sender")
+    key("m")
+    key("Escape")
+    wait(lambda: not panel(), "muted sender")
+    assert not suppressed(post("Builder", 2))
+    assert not suppressed(post("Calendar"))
+    quiet = post("Builder")
+    assert suppressed(quiet)
+    key("alt+F11")
+    wait(lambda: FIXTURE.query(ipc, "get_notifications")["selected_id"] == quiet,
+         "select muted sender")
+    key("m")
+    key("Escape")
+    wait(lambda: not panel(), "unmuted sender")
+    assert not suppressed(post("Builder"))
     key("ctrl+alt+shift+m")
     wait(lambda: panel() == "music_player", "music library")
     # Wait for an actual launch to establish that the catalog is populated.
@@ -252,7 +306,7 @@ def main():
             children = FIXTURE.Children()
             try:
                 run_case(args.jwm, backend, Path(tmp), children)
-                print(f"PASS {backend} clipboard, notification replacement and media queue")
+                print(f"PASS {backend} clipboard, launcher conversion, notification replacement and media queue")
             except Exception:
                 log = Path(tmp) / "jwm.log"
                 if log.exists():

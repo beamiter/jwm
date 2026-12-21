@@ -6,6 +6,8 @@
 //! over usage counts, one over the query itself — so both live here, pure and
 //! tested, rather than tangled into the panel that draws them.
 
+mod conversion;
+
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -358,6 +360,11 @@ const MAX_EXPRESSION_CHARS: usize = 256;
 #[must_use]
 pub fn evaluate(query: &str) -> Option<f64> {
     let trimmed = query.trim().trim_start_matches(['=', '＝']).trim();
+    evaluate_quantity(trimmed, true)
+}
+
+// A unit supplies the intent that a bare number alone would lack.
+fn evaluate_quantity(trimmed: &str, require_operator: bool) -> Option<f64> {
     if trimmed.is_empty() || trimmed.chars().nth(MAX_EXPRESSION_CHARS).is_some() {
         return None;
     }
@@ -365,12 +372,19 @@ pub fn evaluate(query: &str) -> Option<f64> {
     // Inspect parsed operators so aliases agree with the tokenizer and a
     // sign inside a scientific literal does not turn a lone number into an
     // expression.
-    if !tokens.iter().any(|token| {
-        matches!(
-            token,
-            Token::Plus | Token::Minus | Token::Star | Token::Slash | Token::Percent | Token::Caret
-        )
-    }) {
+    if require_operator
+        && !tokens.iter().any(|token| {
+            matches!(
+                token,
+                Token::Plus
+                    | Token::Minus
+                    | Token::Star
+                    | Token::Slash
+                    | Token::Percent
+                    | Token::Caret
+            )
+        })
+    {
         return None;
     }
     let mut parser = Parser { tokens, at: 0 };
@@ -390,15 +404,35 @@ pub fn format_result(value: f64) -> String {
     }
     // Fixed decimal places erase small nonzero answers. Scientific notation
     // preserves their magnitude while still hiding floating point noise.
-    if value != 0.0 && value.abs() < 1e-10 {
-        let scientific = format!("{value:.10e}");
+    format_decimal(value, 10, value != 0.0 && value.abs() < 1e-10)
+}
+
+/// Conversions can span many orders of magnitude. Use 14 significant digits
+/// so a byte in GiB keeps its precision and whole inches lose roundoff noise.
+pub(super) fn format_conversion(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    if !(1e-6..1e15).contains(&value.abs()) {
+        return format_decimal(value, 13, true);
+    }
+    let decimals = (13 - value.abs().log10().floor() as i32).max(0) as usize;
+    format_decimal(value, decimals, false)
+}
+
+fn format_decimal(value: f64, decimals: usize, scientific: bool) -> String {
+    if scientific {
+        let scientific = format!("{value:.decimals$e}");
         let (mantissa, exponent) = scientific.split_once('e').expect("scientific notation");
         return format!(
             "{}e{exponent}",
             mantissa.trim_end_matches('0').trim_end_matches('.')
         );
     }
-    let rounded = format!("{value:.10}");
+    let rounded = format!("{value:.decimals$}");
+    if decimals == 0 {
+        return rounded;
+    }
     let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
     trimmed.to_string()
 }
@@ -697,6 +731,13 @@ pub enum LauncherRow {
 pub enum QueryMode {
     /// Arithmetic: the answer replaces the list.
     Answer(f64),
+    /// Display the target unit but copy only the number.
+    Conversion {
+        value: f64,
+        unit: &'static str,
+    },
+    /// No command or search target while editing an explicit calculation.
+    CalculatorHint(&'static str),
     /// Explicit application search, including names that resemble expressions.
     Apps(String),
     /// A leading slash or named window scope, optionally with field filters.
@@ -728,6 +769,9 @@ pub fn parse_query(query: &str) -> QueryMode {
     }
     if let Some(value) = evaluate(query) {
         return QueryMode::Answer(value);
+    }
+    if let Some(response) = conversion::parse(trimmed) {
+        return response;
     }
     match query.trim_start().strip_prefix(WINDOWS_PREFIX) {
         Some(rest) => QueryMode::Windows(rest.trim().to_lowercase()),
@@ -982,7 +1026,11 @@ pub fn rank_rows(
     windows: &[WindowEntry],
 ) -> Vec<LauncherRow> {
     let (needle, want_apps, want_windows) = match mode {
-        QueryMode::Answer(_) | QueryMode::Scenes(_) | QueryMode::Sessions(_) => return Vec::new(),
+        QueryMode::Answer(_)
+        | QueryMode::Conversion { .. }
+        | QueryMode::CalculatorHint(_)
+        | QueryMode::Scenes(_)
+        | QueryMode::Sessions(_) => return Vec::new(),
         QueryMode::Apps(needle) => (needle.as_str(), true, false),
         // A bare slash asks for the caller's exact MRU order.
         QueryMode::Windows(needle) | QueryMode::Restore(needle) if needle.is_empty() => {
@@ -1318,21 +1366,21 @@ enum Token {
     Close,
 }
 
+// Normalize IME width and pasted symbols only inside the calculator.
+// Searches keep the original query, including its original character widths.
+fn math_char(ch: char) -> char {
+    match ch {
+        '！'..='～' => char::from_u32(u32::from(ch) - 0xfee0).unwrap_or(ch),
+        '×' => '*',
+        '÷' => '/',
+        '−' => '-',
+        _ => ch,
+    }
+}
+
 fn tokenize(text: &str) -> Option<Vec<Token>> {
     let mut tokens = Vec::new();
-    // Normalize IME full-width forms and common pasted math symbols only
-    // within the calculator. An invalid expression still falls back to search
-    // with the original query, including its original character widths.
-    let bytes: Vec<char> = text
-        .chars()
-        .map(|ch| match ch {
-            '！'..='～' => char::from_u32(u32::from(ch) - 0xfee0).unwrap_or(ch),
-            '×' => '*',
-            '÷' => '/',
-            '−' => '-',
-            _ => ch,
-        })
-        .collect();
+    let bytes: Vec<char> = text.chars().map(math_char).collect();
     let mut at = 0;
     while at < bytes.len() {
         let ch = bytes[at];

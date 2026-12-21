@@ -654,6 +654,8 @@ impl ListKind {
 pub enum RowData {
     Notification {
         id: u32,
+        /// Exact sender and current action shown when the row was built.
+        sender: Option<super::notifications::SenderMute>,
         /// The buttons the sender offered, in its order.
         actions: Vec<crate::jwm::features::notifications::NotificationAction>,
         /// Which of them Return would invoke. Per row rather than per panel,
@@ -2347,11 +2349,17 @@ impl SystemUiState {
             .filter(|record| super::notifications::matches_search(record, &terms))
             .map(|record| {
                 row_icons.push(notification_row_icon(&record.app));
+                let sender = center.sender_mute(record, now_unix_ms);
                 ListRow {
                     key: record.id.to_string(),
-                    text: crate::jwm::features::notifications::panel_row_plain(record, now_unix_ms),
+                    text: super::notifications::panel_row_plain(
+                        record,
+                        now_unix_ms,
+                        sender.as_ref(),
+                    ),
                     data: RowData::Notification {
                         id: record.id,
+                        sender,
                         cursor: crate::jwm::features::notifications::default_action_index(
                             &record.actions,
                         ),
@@ -2455,6 +2463,7 @@ impl SystemUiState {
                     id,
                     actions,
                     cursor,
+                    ..
                 },
             ..
         }) = self.selected_notification_row()
@@ -2471,6 +2480,33 @@ impl SystemUiState {
         *self = next;
     }
 
+    pub(crate) fn toggle_notification_sender(
+        &mut self,
+        center: &mut super::notifications::NotificationCenter,
+        now_ms: u64,
+    ) {
+        if !self.is_list(ListKind::Notifications) {
+            return;
+        }
+        let Some(ListRow {
+            data:
+                RowData::Notification {
+                    id,
+                    sender: Some(sender),
+                    ..
+                },
+            ..
+        }) = self.selected_notification_row()
+        else {
+            return;
+        };
+        let result = center.toggle_sender_mute(*id, sender, now_ms);
+        self.refresh_notification_center(center, now_ms);
+        if let Err(message) = result {
+            self.set_list_message(ListKind::Notifications, message);
+        }
+    }
+
     /// The selected notification: its identifier and the action under its
     /// cursor, if it offered any.
     pub fn selected_notification(&self) -> Option<(u32, Option<String>)> {
@@ -2479,6 +2515,7 @@ impl SystemUiState {
                 id,
                 actions,
                 cursor,
+                ..
             } => Some((*id, actions.get(*cursor).map(|action| action.key.clone()))),
             _ => None,
         }
@@ -2672,10 +2709,10 @@ impl SystemUiState {
         let filter = crate::jwm::features::clipboard::ClipboardQuery::parse(query);
         let mut rows = Vec::new();
         let mut row_icons = Vec::new();
-        for (index, id, pinned, entry) in history
-            .picker_entries()
-            .filter(|(_, _, pinned, entry)| filter.matches(entry, *pinned))
-        {
+        for (index, id, pinned, entry) in history.picker_entries() {
+            let Some(text) = filter.picker_row(entry, index, pinned) else {
+                continue;
+            };
             let icon = match entry {
                 ClipboardEntry::Png { bytes, .. } if !bytes.is_empty() => {
                     let key = memory_icon_key(bytes);
@@ -2687,7 +2724,7 @@ impl SystemUiState {
             row_icons.push(icon);
             rows.push(ListRow {
                 key: id.to_string(),
-                text: crate::jwm::features::clipboard::picker_row_with_pin(entry, index, pinned),
+                text,
                 data: RowData::Clipboard { index },
             });
         }
@@ -2918,7 +2955,7 @@ impl SystemUiState {
             Self::ListPanel {
                 kind: ListKind::Clipboard,
                 ..
-            } => "Search clipboard history · is:pinned  type:image",
+            } => "Search clipboard · type:link  is:multiline  is:pinned  type:image",
             Self::ListPanel {
                 kind: ListKind::NotificationSearch,
                 ..
@@ -5079,9 +5116,7 @@ impl SystemUiState {
                 matches, inline, ..
             } => {
                 if let Some(response) = inline {
-                    return (visual_row == 0
-                        && !matches!(response, LauncherInline::CommandHint(_)))
-                    .then_some(0);
+                    return (visual_row == 0 && response.actionable()).then_some(0);
                 }
                 if matches.is_empty() {
                     return None;
@@ -5200,6 +5235,7 @@ impl SystemUiState {
             id,
             actions,
             cursor,
+            ..
         } = &self.selected_notification_row()?.data
         else {
             return None;
@@ -5652,7 +5688,7 @@ impl SystemUiState {
     pub fn computed_result(&self) -> Option<&str> {
         match self {
             Self::Launcher {
-                inline: Some(LauncherInline::Answer(result)),
+                inline: Some(LauncherInline::Answer(result) | LauncherInline::Conversion(result, _)),
                 ..
             } => Some(result),
             _ => None,
@@ -6365,7 +6401,8 @@ impl SystemUiState {
                         format!("Ctrl+Enter  {limit} max · Filter or press Enter for one file")
                     } else if kind.notifications() && prompt.is_none() {
                         let searching = *kind == ListKind::NotificationSearch;
-                        match rows.get(*selected).map(|row| &row.data) {
+                        let selected_row = rows.get(*selected).map(|row| &row.data);
+                        let mut hint = match selected_row {
                             None if searching && !rows.is_empty() => "Up/Down select a result   Esc end search   Ctrl+U clear filter",
                             None if searching => "Esc end search   Ctrl+U clear filter",
                             None => "Esc  close",
@@ -6377,7 +6414,14 @@ impl SystemUiState {
                                 }
                             }
                             _ => kind.hint(None),
-                        }.to_string()
+                        }.to_string();
+                        if !searching
+                            && let Some(RowData::Notification { sender: Some(sender), .. }) = selected_row
+                        {
+                            hint.push_str("  ");
+                            hint.push_str(sender.hint());
+                        }
+                        hint
                     } else {
                         kind.hint(prompt.as_ref()).to_string()
                     },
@@ -7707,6 +7751,7 @@ mod tests {
                 text: format!("Notice {id}"),
                 data: RowData::Notification {
                     id,
+                    sender: None,
                     cursor: 0,
                     actions: vec![NotificationAction {
                         key: "open".into(),
@@ -9042,6 +9087,7 @@ mod tests {
             text: format!("notification {id}"),
             data: RowData::Notification {
                 id,
+                sender: None,
                 actions,
                 cursor: 0,
             },
@@ -9105,6 +9151,7 @@ mod tests {
                 text: format!("notification {id}"),
                 data: RowData::Notification {
                     id,
+                    sender: None,
                     actions: vec![NotificationAction {
                         key: "open".into(),
                         label: "Open".into(),
@@ -9200,6 +9247,30 @@ mod tests {
         assert_eq!(panel.selected_clipboard(), Some(0));
         panel.move_selection(1);
         assert_eq!(panel.selected_clipboard(), Some(2));
+    }
+
+    #[test]
+    fn clipboard_link_search_shows_the_matching_tail_and_preserves_copy_identity() {
+        let first = format!("https://example.com/{}/Guide-Alpha", "x".repeat(90));
+        let second = format!("https://example.com/{}/Guide-Beta", "x".repeat(90));
+        let mut history = clipboard_history(&[&first, "Guide other", &second]);
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        assert!(panel.search_prompt().unwrap().contains("type:link"));
+        for ch in "类型：链接 guide".chars() {
+            panel.push_clipboard_query(ch, &history);
+        }
+        let rows = panel.overlay_parts().items;
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("Guide-Beta"));
+        assert!(rows[1].contains("Guide-Alpha"));
+        panel.move_selection(1);
+        assert_eq!(panel.selected_clipboard(), Some(2));
+        history.record("another item", 4);
+        panel.refresh_clipboard(&history);
+        assert_eq!(panel.selected_clipboard(), Some(3));
+        panel.clear_clipboard_query(&history);
+        assert_eq!(panel.selected_clipboard(), Some(3));
+        assert!(panel.overlay_parts().items[3].contains("https://example.com/"));
     }
 
     #[test]
@@ -12330,6 +12401,7 @@ Keywords=action-only;
             text: format!("notification {id}"),
             data: RowData::Notification {
                 id,
+                sender: None,
                 actions,
                 cursor: 0,
             },
@@ -12430,6 +12502,7 @@ Keywords=action-only;
             text: format!("notification {id}"),
             data: RowData::Notification {
                 id,
+                sender: None,
                 actions: vec![
                     NotificationAction {
                         key: "default".into(),
@@ -12859,6 +12932,52 @@ Keywords=action-only;
             state.push_char(ch);
         }
         assert!(state.overlay_parts().items[0].contains("No matching windows"));
+    }
+
+    #[test]
+    fn launcher_conversions_copy_only_the_number_and_invalid_hints_have_no_target() {
+        let mut state =
+            launcher_with_windows(&[("=2", false)], &[test_window("=2 h to min", "clock")], "");
+        for ch in "=2 h to min".chars() {
+            state.push_char(ch);
+        }
+        let parts = state.overlay_parts();
+        assert_eq!(parts.items, ["=  120 min"]);
+        assert_eq!(parts.selected, Some(0));
+        assert_eq!(state.select_visible_row(0), Some(false));
+        assert_eq!(state.visible_row_target(1), None);
+        assert_eq!(state.computed_result(), Some("120"));
+        assert!(state.selected_launch().is_none());
+        assert!(state.selected_window().is_none());
+        assert!(state.launcher_command().is_none());
+
+        state.backspace();
+        state.set_launcher_entries(Arc::from([]));
+        let parts = state.overlay_parts();
+        assert_eq!(parts.selected, None);
+        assert!(parts.items[0].contains("compatible units"));
+        assert_eq!(state.select_visible_row(0), None);
+        assert!(state.computed_result().is_none());
+        assert!(state.launcher_command().is_none());
+        assert!(state.selected_window().is_none());
+        state.push_char('n');
+        assert_eq!(state.computed_result(), Some("120"));
+    }
+
+    #[test]
+    fn launcher_conversion_display_and_copy_share_the_same_precision() {
+        for (query, number, unit) in [
+            ("149 B to TB", "1.49e-10", "TB"),
+            ("1 B to GiB", "9.3132257461548e-10", "GiB"),
+            ("1000 mi to in", "63360000", "in"),
+        ] {
+            let mut state = launcher_with(&[], "");
+            for ch in query.chars() {
+                state.push_char(ch);
+            }
+            assert_eq!(state.computed_result(), Some(number), "{query}");
+            assert_eq!(state.overlay_parts().items, [format!("=  {number} {unit}")]);
+        }
     }
 
     #[test]
