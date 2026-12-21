@@ -93,6 +93,36 @@ DRM validation still requires a native session and capture of a known surface,
 including occlusion, lock and unmap races. Neither compilation nor a synthetic
 nested display is evidence that physical-display capture has passed.
 
+### Reproducing concurrent remote sessions
+
+On Linux with headless EGL and GL, run the following from the repository root.
+
+```sh
+scripts/test-remote-concurrency.py --workers 2 --rounds 3
+```
+
+Each worker runs a separate copy of the JWM library test binary. This makes
+sessions overlap even when the offscreen GL fixture serializes access within a
+process. The runner builds with the locked dependencies by default. Pass
+`--binary /path/to/jwm-libtest` to reuse a build. For CPU contention, prefix
+the command with `taskset -c 0` if CPU 0 is available in your process affinity
+mask. The runner fails if any worker times out or any of its six tests is
+missing, skipped or fails. Its output contains test names and aggregate counts.
+
+The cases exercise TCP pointer permissions, an out-of-order frame ACK, combined
+typing and scrolling, blinking content alongside static text, 800×600 lossless
+repair with a subsequent click, and a popup click during refresh. Use these
+results to assess independent local sessions. They do not measure multi-user
+access to a shared window, Internet latency or physical display timing.
+
+The host reads the drawn-frame ACK before accepting the corresponding request.
+It checks the source epoch, geometry epoch and frame sequence at receive time
+and checks live presentation state again after dequeuing the command. A later
+ACK cannot authorize an earlier request. Resuming a paused lease and starting
+a fresh pointer interaction also require that the host has marked that frame
+Ready. Keys and ongoing drags retain their original scope. The native serial,
+revocation and expiry checks still apply during dispatch.
+
 ## Optional keyboard-only lease (experimental)
 
 This separate capability requires both local `host --wayland-select --once

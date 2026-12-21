@@ -28,7 +28,7 @@ fn fence(server: &mut Server, client: &mut Client) -> Vec<Event> {
             return all;
         }
         assert!(Instant::now() < deadline);
-        thread::yield_now();
+        thread::sleep(Duration::from_millis(1));
     }
 }
 fn direct_popup_resources(
@@ -277,7 +277,9 @@ impl PopupHarness {
                     assert!(!stopping.load(Ordering::Acquire) && Instant::now() < deadline);
                     match listener.accept() {
                         Ok((s, _)) => break s,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::yield_now(),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1))
+                        }
                         Err(e) => return Err(e.into()),
                     }
                 };
@@ -323,12 +325,14 @@ impl PopupHarness {
                 &native.state,
                 native.state.image_capture_pending.as_ref().unwrap(),
             );
-            match selected.try_recv() {
+            // The worker needs this thread to service Wayland requests.
+            // Wake on selection or return to dispatch without spinning.
+            match selected.recv_timeout(Duration::from_millis(1)) {
                 Ok(()) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     panic!("popup host selection failed: {:?}", host_done.try_recv())
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             assert!(Instant::now() < deadline, "popup source selection deadline");
         }
@@ -617,6 +621,24 @@ impl PopupHarness {
             self.last_presented = Some(seq);
         }
     }
+    #[cold]
+    fn progress(&self, start: Instant) -> String {
+        // A failing worker may still own an observer. Diagnostics must
+        // neither block on it nor expose the input or the captured pixels.
+        let host = self.popup_host_lifetime.try_lock().ok().and_then(|s| *s);
+        format!(
+            "elapsed={:?} host_sequence={:?} capture_age={:?} acked={:?} committed_and_drawn={:?} presented={:?} ready={:?} pending_feedback={}",
+            start.elapsed(),
+            host.and_then(|s| s.current_sequence),
+            host.and_then(|s| s.current_captured_at)
+                .map(|t| t.elapsed()),
+            host.map(|s| s.current_acked),
+            self.frames.try_lock().ok().map(|s| *s),
+            self.last_presented,
+            self.ready.try_lock().ok().map(|s| *s),
+            self.feedback.len(),
+        )
+    }
     fn wait(
         &mut self,
         gl: &mut HeadlessSmithayGles,
@@ -624,16 +646,27 @@ impl PopupHarness {
         display: Option<(bool, bool)>,
         mut done: impl FnMut(&Self) -> bool,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(5);
         loop {
+            // tick pumps the native timers with a 1 ms blocking dispatch.
             self.tick(gl, display);
-            if let Ok(result) = self.client_done.try_recv() {
-                panic!("{label}: client ended: {result:?}");
+            match self.client_done.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
+                result => panic!(
+                    "{label}: client ended: {result:?}; {}",
+                    self.progress(start)
+                ),
             }
-            if let Ok(result) = self.host_done.try_recv() {
-                panic!("{label}: host ended: {result:?}");
+            match self.host_done.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
+                result => panic!("{label}: host ended: {result:?}; {}", self.progress(start)),
             }
-            assert!(Instant::now() < deadline, "{label}: deadline");
+            assert!(
+                Instant::now() < deadline,
+                "{label}: deadline; {}",
+                self.progress(start)
+            );
             if done(self) {
                 break;
             }
@@ -1082,6 +1115,7 @@ fn raw_peer(
         x11_keymap::KeymapTable,
     };
     let mut socket = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
+    socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(3)))?;
     let (receive, send) = client_handshake(&mut socket, &KEY, [0x43; 32])?.into_client();
@@ -1138,7 +1172,7 @@ fn raw_peer(
                         Instant::now() < bound_deadline,
                         "real private pointer must be bound before raw claim"
                     );
-                    thread::yield_now();
+                    thread::sleep(Duration::from_millis(1));
                 }
                 match case {
                     RawCase::FutureAck => {
