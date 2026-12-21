@@ -529,6 +529,20 @@ mod virtual_keyboard_regressions {
         keyboard
             .set_keymap_from_string(&mut server.state, map.clone())
             .unwrap();
+        // Compare the loaded form. libxkbcommon 1.7 can normalize long XF86
+        // key names when parsing the text passed to set_keymap_from_string.
+        let loaded = xkb::Keymap::new_from_string(
+            &context,
+            map,
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .unwrap();
+        // The physical Y key (evdev 21) produces z on the German layout.
+        assert_eq!(
+            xkb::State::new(&loaded).key_get_utf8(xkb::Keycode::new(21 + 8)),
+            "z"
+        );
         key(&mut ime.client, vk, 21, true);
         key(&mut ime.client, vk, 21, false);
         server.roundtrip();
@@ -536,7 +550,7 @@ mod virtual_keyboard_regressions {
         let actual = keyboard.with_xkb_state(&mut server.state, |ctx| {
             ctx.xkb().lock().unwrap().keymap_as_string()
         });
-        assert_eq!(actual, map);
+        assert_eq!(actual, loaded.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1));
         // A physical shortcut filter still runs, and can intercept the key.
         let mut filtered = false;
         server.state.keyboard_input_for_popup(
