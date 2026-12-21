@@ -159,12 +159,31 @@ and 1024 objects. Stored objects are retained for history and external links.
 | F5 | Refresh the notebook list, or reload a clean external file from disk |
 | Enter / Shift+Enter in find, F3 / Shift+F3 | Next / previous document match (wraps) |
 | Escape | Close document find and return to the selected source match |
+| Ctrl+G | Jump to a source line or to a line and column |
 | Ctrl+Shift+O | Search the current document's Markdown headings and jump to the source |
 | Ctrl+Shift+P | Toggle Markdown split preview |
 | F6 | Switch focus between the source and visible Markdown preview |
 | Ctrl+Backspace / Ctrl+Delete | Delete the previous / next word (or the selection) |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
 | Ctrl+W | Close, checking unsaved changes |
+
+### Go to line
+
+Press **Ctrl+G** in a notebook note or external document. You can also open
+the command palette with **Ctrl+K** and search for **行号** or **goto**.
+Enter `12` to reach the start of line 12, or `12:3` for the third column.
+Full-width input such as `１２：３` works too. Paste one position at a time.
+The field ignores surrounding whitespace and rejects embedded line breaks.
+Press Enter or click the highlighted destination to move the caret in the
+source editor.
+
+Positions start at one and include unsaved changes. Soft wraps do not add
+lines. Each CR, LF or CRLF starts a new line. A tab, a letter with a combining
+accent or a joined emoji each counts as one column. You can move to the end
+of a line, including column one on an empty line. For an invalid address,
+the panel shows a correction and keeps the field open. Escape preserves your
+original focus and selection. Jumping leaves the document and undo history
+intact.
 
 ### Document outline
 

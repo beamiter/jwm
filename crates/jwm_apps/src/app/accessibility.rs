@@ -192,6 +192,14 @@ impl Semantics {
                     });
                     if field {
                         node.set_value(query.value);
+                        if let Some(Dialog::Palette(view)) = &app.dialog
+                            && let super::palette::Catalog::LineJump(jump) = &view.catalog
+                        {
+                            node.set_description(jump.status.as_str());
+                            if jump.target.is_none() && !query.value.trim().is_empty() {
+                                node.set_invalid(accesskit::Invalid::True);
+                            }
+                        }
                         focus = *id;
                     }
                     if let Some(hit) = hit {
@@ -451,6 +459,48 @@ mod tests {
     use super::*;
     use gio::prelude::FileExt;
     use std::fs;
+
+    #[test]
+    fn line_jump_exposes_invalid_input_and_an_actionable_destination() {
+        let mut app = App::new(true, Vec::new()).unwrap();
+        let Document::Notes(n) = &mut app.document else {
+            panic!()
+        };
+        n.editor = crate::editor::Editor::new("a\n文档".into());
+        app.action(Action::GoToLine);
+        app.ime("2:4".into(), true);
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 720, 480).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        app.draw(&cr, 720., 480., false);
+        let mut semantics = Semantics::default();
+        let tree = semantics.update(&app, 1.);
+        let field = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+        assert_eq!(field.1.invalid(), Some(accesskit::Invalid::True));
+        assert_eq!(
+            field.1.description(),
+            Some("列号超出范围，第 2 行最后可用的列号是 3")
+        );
+        app.active_editor().unwrap().select_all();
+        app.ime("２：２".into(), true);
+        app.draw(&cr, 720., 480., false);
+        let tree = semantics.update(&app, 1.);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(id, node)| *id == tree.focus && node.invalid().is_none())
+        );
+        let &(row, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("第 2 行 · 第 2 列 · 共 2 行"))
+            .unwrap();
+        assert!(semantics.action(&mut app, request(row, Request::Click)));
+        let Document::Notes(n) = &app.document else {
+            panic!()
+        };
+        assert_eq!(n.editor.cursor, "a\n文".len());
+        assert!(!semantics.action(&mut app, request(row, Request::Click)));
+    }
 
     #[test]
     fn viewer_palette_exposes_scoped_controls_and_rejects_stale_hits() {
