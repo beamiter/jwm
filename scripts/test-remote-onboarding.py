@@ -99,14 +99,14 @@ exit 0
             time.sleep(.07)
         raise TimeoutError(description)
 
-    def dialog(title):
+    def dialog(title, *, after=None):
         def found():
             assert picker.poll() is None, 'picker unexpectedly exited'
             try:
                 if title == 'Desktop sharing':
                     return send('search', '--onlyvisible', '--name', '^Desktop sharing( - |$)')
                 window = send('getwindowfocus', '-f')
-                return window if send('getwindowname', window) == title else None
+                return window if window != after and send('getwindowname', window) == title else None
             except subprocess.CalledProcessError:
                 return None
 
@@ -132,9 +132,10 @@ exit 0
         send('type', '--delay', '9', '--file', '-', value=value)
         send('key', 'Return')
 
-    def accept(title, *actions):
-        dialog(title)
+    def accept(title, *actions, after=None):
+        window = dialog(title, after=after)
         send('key', *actions, 'Return')
+        return window
 
     def setup(*actions):
         dialog('Remote Control')
@@ -424,8 +425,10 @@ exit 0
         accept('Sharing options', 'Down')
         accept('Share clipboard', 'End')
         accept('Clipboard direction', 'Down')
-        accept('Sharing options', 'End', 'Up')
-        accept('Sharing options', 'End')
+        previous = accept('Sharing options', 'End', 'Up')
+        fresh = os.environ.get('JWM_DIAG_FRESH_SHARING_DIALOG') == '1'
+        current_options = accept('Sharing options', 'End', after=previous if fresh else None)
+        print(f'SHARING_DIALOG_DIAG fresh={fresh} old={previous} new={current_options}', flush=True)
         accept('Enable automatic sharing?', 'Tab')
         accept('Automatic sharing enabled')
         settings = unit.read_text()
