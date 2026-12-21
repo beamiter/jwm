@@ -185,6 +185,33 @@ fn native_large_source_interactions() {
     filter.set_text("");
     super::tests::wait(|| list.row_at_index(0).is_some());
     assert!(!prev.is_sensitive());
+    let locations = find("jwm-knowledge-locations").downcast::<gtk::ComboBoxText>().unwrap();
+    assert_eq!(locations.active_id().as_deref(), Some("local"));
+    assert!(locations.is_sensitive() && filter.is_mapped());
+    assert!(locations.set_active_id(Some("all")));
+    let all = find("jwm-knowledge-unified-query").downcast::<gtk::Entry>().unwrap();
+    let hits = find("jwm-knowledge-unified-list").downcast::<gtk::ListBox>().unwrap();
+    super::tests::wait(|| all.is_mapped() && !filter.is_mapped());
+    all.set_text("report-0123.txt");
+    all.emit_by_name::<()>("activate", &[]);
+    super::tests::wait(|| {
+        let mut titles = Vec::new();
+        let mut next = 0;
+        while let Some(row) = hits.row_at_index(next) {
+            if let Some(title) = super::tests::named(row.upcast_ref(), "jwm-knowledge-unified-file-name")
+                .and_then(|w| w.downcast::<gtk::Label>().ok())
+            {
+                titles.push(title.text());
+            }
+            next += 1;
+        }
+        titles.len() == 1 && titles[0].as_str() == "report-0123.txt"
+    });
+    assert!(locations.set_active_id(Some("local")));
+    super::tests::wait(|| filter.is_mapped() && !all.is_mapped() && list.row_at_index(0).is_some());
+    assert!(filter.text().is_empty());
+    eprintln!("KNOWLEDGE_LOCATION_CONTRACT local_to_all=true exact_match=true local_return=true");
+
     filter.set_text(&query);
     gtk::prelude::WidgetExt::activate_action(&window, "win.files-mode", None).unwrap();
     super::tests::wait(|| !filter.is_mapped());
