@@ -51,6 +51,8 @@ struct Record {
     kind: MessageKind,
     payload: Vec<u8>,
     queued_at: Instant,
+    // Set only for a validated, single absolute X11 pointer position.
+    motion_scope: Option<(u64, u64)>,
 }
 
 impl Record {
@@ -59,6 +61,7 @@ impl Record {
             kind,
             payload,
             queued_at: Instant::now(),
+            motion_scope: None,
         }
     }
 }
@@ -238,9 +241,24 @@ impl Queue {
         // while preserving subsequent edges in this batch. A record already
         // being written finishes before this fence on the single writer.
         let mut fenced_payload = Vec::new();
+        let mut motion_scope = None;
         let payload = if kind == MessageKind::InputBatch {
             let (source, geometry, events) = decode_source_input(payload)?;
             self.input_scope = Some((source, geometry));
+            // Polling already collapses motion runs within each viewer pass.
+            // Under backpressure, continue only the immediately adjacent run
+            // across passes. Never skip a control record, edge or scope change.
+            if matches!(events.as_slice(), [InputEvent::Pointer { .. }]) {
+                motion_scope = Some((source, geometry));
+                if let Some(tail) = self.control.back_mut()
+                    && tail.motion_scope == motion_scope
+                {
+                    // Same fixed-size encoding. Retain the original queue age
+                    // so sustained replacement cannot hide a blocked writer.
+                    tail.payload.copy_from_slice(payload);
+                    return Ok(());
+                }
+            }
             if let Some(index) = events.iter().rposition(|e| *e == InputEvent::ReleaseAll) {
                 self.control.retain(|r| r.kind != MessageKind::InputBatch);
                 self.control_bytes = self.control.iter().map(|r| r.payload.len()).sum();
@@ -291,7 +309,9 @@ impl Queue {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "remote send queue overloaded; ending session to preserve input and clipboard ordering").into());
         }
         *bytes += payload.len();
-        queue.push_back(Record::new(kind, payload.to_vec()));
+        let mut record = Record::new(kind, payload.to_vec());
+        record.motion_scope = motion_scope;
+        queue.push_back(record);
         Ok(())
     }
 
@@ -1006,6 +1026,64 @@ mod tests {
     }
 
     #[test]
+    fn queued_motion_preserves_scope_edges_age_and_reserved_release() {
+        let mut queue = Queue::default();
+        let motion = |x| InputEvent::Pointer { x, y: 2 };
+        let mut bytes = Vec::new();
+        let mut push = |q: &mut Queue, source, geometry, events: &[InputEvent]| {
+            encode_source_input_into(source, geometry, events, &mut bytes).unwrap();
+            q.push(MessageKind::InputBatch, &bytes).unwrap();
+        };
+        push(&mut queue, 1, 1, &[motion(1)]);
+        let started = queue.control[0].queued_at;
+        let allocation = queue.control[0].payload.as_ptr();
+        let size = queue.control_bytes;
+        for x in 2..=1000 {
+            push(&mut queue, 1, 1, &[motion(x)]);
+        }
+        assert_eq!(queue.control.len(), 1);
+        assert_eq!(queue.control_bytes, size);
+        assert_eq!(queue.control[0].payload.as_ptr(), allocation);
+        assert_eq!(queue.control[0].queued_at, started);
+
+        let edge = InputEvent::Button {
+            button: 1,
+            pressed: true,
+        };
+        push(&mut queue, 1, 1, &[edge, motion(2)]);
+        push(&mut queue, 1, 1, &[motion(3)]);
+        push(&mut queue, 1, 2, &[motion(4)]);
+        push(&mut queue, 2, 2, &[motion(5)]);
+        queue.push(MessageKind::Viewport, &[1; 4]).unwrap();
+        push(&mut queue, 2, 2, &[motion(6)]);
+        for (source, geometry, events) in [
+            (1, 1, vec![motion(1000)]),
+            (1, 1, vec![edge, motion(2)]),
+            (1, 1, vec![motion(3)]),
+            (1, 2, vec![motion(4)]),
+            (2, 2, vec![motion(5)]),
+        ] {
+            assert_eq!(
+                decode_source_input(&queue.pop().unwrap().payload).unwrap(),
+                (source, geometry, events)
+            );
+        }
+        assert_eq!(queue.pop().unwrap().kind, MessageKind::Viewport);
+        assert_eq!(queue.control_bytes, size);
+        push(&mut queue, 2, 2, &[InputEvent::ReleaseAll, motion(7)]);
+        push(&mut queue, 2, 2, &[motion(8)]);
+        assert_eq!(
+            test_decode_input(&queue.pop().unwrap().payload).unwrap(),
+            [InputEvent::ReleaseAll, motion(7)]
+        );
+        assert_eq!(
+            test_decode_input(&queue.pop().unwrap().payload).unwrap(),
+            [motion(8)]
+        );
+        assert_eq!(queue.control_bytes, 0);
+    }
+
+    #[test]
     fn control_overtakes_bulk_but_input_edges_stay_fifo() {
         let mut q = Queue::default();
         q.push(MessageKind::Clipboard, b"bulk").unwrap();
@@ -1203,10 +1281,14 @@ mod tests {
         assert!(reader.read_message().is_err());
     }
 
-    #[test]
-    fn blocked_writer_does_not_block_ingress_and_close_fences_wire_input() {
+    fn blocked_sender() -> (
+        Sender,
+        mpsc::SyncSender<()>,
+        super::super::protocol::SessionReader<TcpStream>,
+    ) {
         use super::super::protocol::SessionReader;
         use std::net::TcpListener;
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (peer, _) = listener.accept().unwrap();
@@ -1228,6 +1310,48 @@ mod tests {
         .unwrap();
         sender.write_message(MessageKind::Heartbeat, &[]).unwrap();
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        (sender, gate_tx, SessionReader::new(peer, key))
+    }
+
+    #[test]
+    fn blocked_writer_sends_latest_drag_position_before_button_release() {
+        let (mut sender, gate_tx, mut reader) = blocked_sender();
+        let button = |pressed| InputEvent::Button { button: 1, pressed };
+        let motion = |x| InputEvent::Pointer { x, y: 11 };
+        let mut bytes = Vec::new();
+        let mut send = |event| {
+            test_encode_input(&[event], &mut bytes).unwrap();
+            sender
+                .write_message(MessageKind::InputBatch, &bytes)
+                .unwrap();
+        };
+        send(button(true));
+        for x in 0..=1000 {
+            send(motion(x));
+        }
+        send(button(false));
+        send(motion(22));
+        assert_eq!(sender.shared.0.lock().unwrap().control.len(), 4);
+        gate_tx.send(()).unwrap();
+        assert_eq!(reader.read_message().unwrap().0, MessageKind::Heartbeat);
+        for event in [button(true), motion(1000), button(false), motion(22)] {
+            let (kind, payload) = reader.read_message().unwrap();
+            assert_eq!(kind, MessageKind::InputBatch);
+            assert_eq!(test_decode_input(&payload).unwrap(), [event]);
+        }
+        sender.close().unwrap();
+        let (kind, payload) = reader.read_message().unwrap();
+        assert_eq!(kind, MessageKind::InputBatch);
+        assert_eq!(
+            test_decode_input(&payload).unwrap(),
+            [InputEvent::ReleaseAll]
+        );
+        assert_eq!(reader.read_message().unwrap().0, MessageKind::Close);
+    }
+
+    #[test]
+    fn blocked_writer_does_not_block_ingress_and_close_fences_wire_input() {
+        let (mut sender, gate_tx, mut reader) = blocked_sender();
         // The worker cannot progress until explicitly released. All foreground
         // operations below must still return and preserve bounded queue state.
         let started = Instant::now();
@@ -1254,7 +1378,6 @@ mod tests {
         gate_tx.send(()).unwrap();
         sender.done.recv_timeout(Duration::from_secs(2)).unwrap();
         sender.worker.take().unwrap().join().unwrap();
-        let mut reader = SessionReader::new(peer, key);
         assert_eq!(reader.read_message().unwrap().0, MessageKind::Heartbeat);
         let (kind, payload) = reader.read_message().unwrap();
         assert_eq!(kind, MessageKind::InputBatch);

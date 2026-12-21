@@ -412,6 +412,34 @@ async function checkTrackpad(page, host, control) {
   await touch('touchStart', pinch(100));
   await touch('touchMove', pinch(40));
   await touch('touchEnd');
+  // A slow first motion must not cost a second round trip for a queued
+  // motion to the exact position of the following trackpad click.
+  const blocked = host.inputs.length;
+  let acknowledge;
+  host.holdInput = new Promise(resolve => { acknowledge = resolve; });
+  await touch('touchStart', [[cx, cy]]);
+  await Promise.all([page.waitForRequest('**/input'), touch('touchMove', [[cx - 16, cy]])]);
+  await touch('touchMove', [[cx - 36, cy]]);
+  await touch('touchEnd');
+  await page.touchscreen.tap(cx, cy);
+  // A key between a move and a same-position click keeps both.
+  await touch('touchStart', [[cx, cy]]);
+  await touch('touchMove', [[cx + 12, cy]]);
+  await touch('touchEnd');
+  await page.tap('#more-keys');
+  await page.tap('#basic-keys [data-key="Enter"]');
+  await page.tap('#more-keys');
+  await touch('touchStart', [[cx, cy]]);
+  await page.clock.runFor(600);
+  await touch('touchEnd');
+  const clicked = page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().type === 'right');
+  acknowledge();
+  await clicked;
+  host.holdInput = null;
+  const sent = host.inputs.slice(blocked);
+  assert.deepEqual(sent.map(a => a.type), ['move', 'tap', 'move', 'key', 'right']);
+  assert(Math.abs(sent[0].x - sent[1].x - 20 / width) < .005);
+  assert.deepEqual(sent[4], { ...sent[2], type: 'right' });
   await toggle();
   assert.equal(await page.isVisible('#aim'), false);
   const direct = await input(() => page.touchscreen.tap(cx, cy));
@@ -837,7 +865,7 @@ async function checkMediaRecords(page) {
   });
 }
 
-async function checkVideoProgress(browser) {
+async function mockVideoPage(browser) {
   const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
   page.setDefaultTimeout(5000);
   const start = Date.UTC(2026, 0, 1);
@@ -847,8 +875,8 @@ async function checkVideoProgress(browser) {
   host.video = 'avc1.42C02A';
   await page.goto(origin);
   await page.evaluate(() => {
-    // WebCodecs can dequeue a picture before delivering its output. Hold
-    // every picture after the first one, even as heartbeats keep arriving.
+    // WebCodecs can dequeue a picture before delivering its output. Tests
+    // can hold pictures after the first one or delay the receipt response.
     window.receipts = [];
     window.closedFrames = [];
     window.EncodedVideoChunk = class {
@@ -863,19 +891,23 @@ async function checkVideoProgress(browser) {
         }));
       }
       configure() {}
-      decode({ timestamp }) { if (timestamp === 1) paint(timestamp); }
+      decode({ timestamp }) { if (timestamp === 1 || window.autoPaint) paint(timestamp); }
       close() { this.state = 'closed'; }
     };
     const post = window.fetch;
     window.fetch = async (url, options) => {
       if (url === '/feedback') {
         receipts.push(JSON.parse(options.body));
+        if (window.holdFeedback) await new Promise((resolve, reject) => {
+          window.finishFeedback = failed => failed ? reject(new Error('lost receipt')) : resolve();
+        });
         return new Response(null, { status: 204 });
       }
       if (url !== '/stream') return post(url, options);
       return new Response(new ReadableStream({
         start(stream) {
           options.signal.addEventListener('abort', () => stream.error(new Error('aborted')));
+          window.closeVideo = () => stream.close();
           let sequence = 0;
           window.packet = kind => {
             const data = new Uint8Array(kind ? 25 : 24);
@@ -897,6 +929,44 @@ async function checkVideoProgress(browser) {
   await page.locator('body[data-state=connected] #screen').waitFor();
   await page.clock.runFor(110);
   await page.locator('#video:visible').waitFor();
+  return { page, host };
+}
+
+async function checkVideoReceiptPacing(browser) {
+  const { page } = await mockVideoPage(browser);
+  const advance = ms => page.clock.runFor(ms);
+  const sequences = () => page.evaluate(() => receipts.map(r => r.sequence));
+  await advance(100);
+  await page.evaluate(() => { window.autoPaint = window.holdFeedback = true; packet(2); });
+  await advance(80);
+  assert.deepEqual(await sequences(), [1], 'Sparse pictures still get a full batching interval');
+  await advance(10);
+  await page.evaluate(() => { packet(2); packet(2); });
+  await advance(200);
+  assert.deepEqual(await sequences(), [1, 2], 'Only one request may be in flight');
+  await page.evaluate(() => finishFeedback(false));
+  await advance(5);
+  assert.deepEqual(await sequences(), [1, 2, 4], 'An overdue batch sends the latest draw promptly');
+  await page.evaluate(() => packet(2));
+  await advance(40);
+  await page.evaluate(() => finishFeedback(true));
+  await advance(35);
+  assert.deepEqual(await sequences(), [1, 2, 4], 'A failed reply cannot trigger a burst');
+  await advance(15);
+  assert.deepEqual(await sequences(), [1, 2, 4, 5], 'Only the remainder of the interval is due');
+  await page.evaluate(() => packet(2));
+  await advance(200);
+  await page.evaluate(() => closeVideo());
+  await page.locator('body[data-state=retrying] #recovery').waitFor();
+  await page.evaluate(() => finishFeedback(false));
+  await advance(100);
+  assert.deepEqual(await sequences(), [1, 2, 4, 5], 'A closed stream cannot resume feedback');
+  await page.close();
+  console.log('Phone video passed coalesced receipts, slow and missing replies, and stream cleanup');
+}
+
+async function checkVideoProgress(browser) {
+  const { page, host } = await mockVideoPage(browser);
   const advance = ms => page.clock.runFor(ms);
   const heartbeat = () => page.evaluate(() => packet(0));
   const sequences = () => page.evaluate(() => receipts.map(r => r.sequence));
@@ -1249,10 +1319,28 @@ async function checkDisplays(browser) {
   }
   await tap();
   await page.tap('#pointer-mode');
-  // Switch in the middle of a drag. A fresh JPEG must arrive before any
-  // further input, and lifting the original finger must not click or move.
   const client = await page.context().newCDPSession(page);
   const touch = (type, points) => client.send('Input.dispatchTouchEvent', { type, touchPoints: points });
+  // If a drag finishes while down is in flight, up carries the final
+  // motion on the same monitor. A subsequent tap remains a separate edge.
+  const drag = host.inputs.length;
+  let acknowledge;
+  host.holdInput = new Promise(resolve => { acknowledge = resolve; });
+  await touch('touchStart', [{ x, y }]);
+  await Promise.all([page.waitForRequest('**/input'), touch('touchMove', [{ x: x + 24, y }])]);
+  await touch('touchMove', [{ x: x + 52, y }]);
+  await touch('touchEnd', []);
+  await page.touchscreen.tap(x, y);
+  const clicked = input('tap');
+  acknowledge();
+  await clicked;
+  host.holdInput = null;
+  const sent = host.inputs.slice(drag);
+  assert.deepEqual(sent.map(a => a.type), ['down', 'up', 'tap']);
+  assert(Math.abs(sent[1].x - (1120 + 1439 * (.5 + 52 / box.width)) / 2559) < .002);
+  assert.equal(sent[1].y, sent[0].y);
+  // Switch in the middle of a drag. A fresh JPEG must arrive before any
+  // further input, and lifting the original finger must not click or move.
   const before = host.inputs.length;
   await touch('touchStart', [{ x, y }]);
   await Promise.all([input('move'), touch('touchMove', [{ x: x + 24, y }])]);
@@ -1626,6 +1714,7 @@ async function checkNativeKeys(browser) {
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
+    await checkVideoReceiptPacing(browser);
     await checkVideoProgress(browser);
     for (const control of [false, true]) await exercise(browser, control);
     await checkPairFallback(browser);

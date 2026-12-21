@@ -336,9 +336,12 @@ the last eight seconds.
 To drag, place the crosshair, tap **拖动**, then slide one finger.
 When zoomed in, continue sliding near the edge to pan the view with
 the crosshair. The view stops as soon as your finger stops moving.
-Lifting the finger releases the button. When the host has shared the
-whole desktop, choose a monitor to focus its part of the image. A single
-monitor grant keeps the other displays private.
+Lifting the finger releases the button. If an unsent move immediately
+precedes a click or drag release at the same point, the browser sends
+the final position with that action in one request. Other inputs keep
+their order. When the host has shared the whole desktop, choose a monitor
+to focus its part of the image. A single monitor grant keeps the other
+displays private.
 
 Focus a desktop text field, open the phone keyboard and use the phone's
 Chinese input method. Pick a candidate on the phone. Only the confirmed
@@ -408,6 +411,12 @@ estimate delivery capacity from real video bytes. A low rate holds back
 upgrades even when the current stream is smooth. A still desktop sends
 heartbeats. Each receipt covers only pictures already drawn. A heartbeat
 can advance a receipt while the decoder has no outstanding pictures.
+The browser batches receipts for 85 ms from the first new draw, even
+when the previous reply is still pending. Only one request can be in
+flight. A stream that polls just before the shared 15 ms capture interval
+expires can use a newer cached image immediately or retry once at the
+deadline. The retry checks frame and byte limits again.
+
 After the first video draw, a picture still waiting for output 1.7 seconds
 after submission triggers recovery even if heartbeats continue. The browser
 pauses input until a fresh image arrives. Two simultaneous streams are
@@ -536,8 +545,18 @@ a new picture separately. With `--latency-samples`, each tap moves the actual
 X11 pointer across the desktop. The test measures from browser pointer-down
 to the first animation callback showing the changed X11 marker in the video
 canvas. This includes input, capture, encoding, transport and decoding.
-Physical touchscreen and display scanout delays are outside the measurement.
-The bandwidth test uses synthetic traffic shaping on a private link.
+The marker is isolated from the animation. Each sample requires a fresh
+draw and a successful input reply, which can arrive in either order.
+The `jwm_phone_tap` JSON lines report release, send, reply and visibility
+offsets in milliseconds on the same browser clock. Physical touchscreen
+and display scanout delays are outside the measurement.
+
+Use `--feedback-delay-ms 150` to hold each video receipt for 150 ms during
+the relay frame rate and tap measurements. Input and video delivery proceed
+normally. This isolates the effect of delayed acknowledgements on the
+stream's budget. The bandwidth test uses synthetic traffic shaping on a
+private link. See `docs/benchmarks/remote-interaction/` in the source tree
+for paired examples.
 
 ## Internet relay
 
@@ -3285,7 +3304,10 @@ Each viewer pass consumes at most 256 queued X11 events before forwarding the
 collected input. Continuous motion/Expose traffic therefore cannot indefinitely
 postpone that send. Adjacent motion events still coalesce, but key, button,
 wheel and ReleaseAll edges keep their order, including across pass boundaries.
-Input is flushed before deferred Expose/resize rendering; if a new frame is
+When a write stalls, consecutive unsent batches containing just one absolute
+pointer position each collapse to the latest point for the same source and
+geometry epoch. Queue age still refers to the first pending move.
+Input is flushed before deferred Expose/resize rendering. If a new frame is
 ready, its draw absorbs that repaint instead of first drawing the old frame.
 Rendering still runs on the viewer's main thread, so a slow native draw can
 still delay the next input pass; no claim of measured end-to-end mouse latency

@@ -1,0 +1,4 @@
+run,scheduled_delay_ms,deadline_s,last_target_fps,last_reported_fps,frames_drawn
+B1,150,15,12,10,203
+B4,150,15,30,30,274
+A1,0,15,,,

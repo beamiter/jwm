@@ -13,7 +13,7 @@ use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGTERM},
     flag,
 };
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsFd;
 use std::sync::{
@@ -437,7 +437,10 @@ fn exchange(
                     stream_audio(&mut stream, grant)?;
                     break;
                 }
-                Reply::Pixels(..) | Reply::Service(..) | Reply::Claim(..) => {
+                Reply::Pixels(..)
+                | Reply::VideoDeferred(_)
+                | Reply::Service(..)
+                | Reply::Claim(..) => {
                     return Err("unexpected phone reply".into());
                 }
             }
@@ -456,9 +459,33 @@ fn send_chunk(
     bytes: &[u8],
 ) -> io::Result<()> {
     stream.sock.deadline = Instant::now() + IO_LIMIT;
-    write!(stream, "{:x}\r\n", bytes.len())?;
-    stream.write_all(bytes)?;
-    stream.write_all(b"\r\n")?;
+    // StreamOwned uses the default scalar fallback for write_vectored. The
+    // borrowed rustls Stream can frame the header, body and CRLF together.
+    // Keep the explicit flush boundary for every bandwidth probe segment.
+    write_chunk(
+        &mut rustls::Stream::new(&mut stream.conn, &mut stream.sock),
+        bytes,
+    )
+}
+
+fn write_chunk(stream: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    let mut header = [0; 2 * size_of::<usize>() + 2];
+    let mut prefix = io::Cursor::new(&mut header[..]);
+    write!(prefix, "{:x}\r\n", bytes.len())?;
+    let len = prefix.position() as usize;
+    let mut parts = &mut [
+        IoSlice::new(&header[..len]),
+        IoSlice::new(bytes),
+        IoSlice::new(b"\r\n"),
+    ][..];
+    while !parts.is_empty() {
+        match stream.write_vectored(parts) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut parts, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
     stream.flush()
 }
 
@@ -508,4 +535,73 @@ fn stream_video(
     }
     stream.write_all(b"0\r\n\r\n")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct ChunkSink {
+        bytes: Vec<u8>,
+        calls: usize,
+        flushed: usize,
+        interrupt: bool,
+        limit: usize,
+    }
+
+    impl Write for ChunkSink {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("expected vectored chunk");
+        }
+
+        fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+            self.calls += 1;
+            if std::mem::take(&mut self.interrupt) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let mut remaining = self.limit;
+            for part in parts {
+                let n = part.len().min(remaining);
+                self.bytes.extend_from_slice(&part[..n]);
+                remaining -= n;
+            }
+            Ok(self.limit - remaining)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushed += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn media_chunk_groups_framing_and_resumes_short_writes() {
+        let body = [0x88; 257];
+        let expected = [b"101\r\n".as_slice(), &body, b"\r\n"].concat();
+        for limit in [1, 4, 5, 6, 260, 262, 263, 264] {
+            let mut sink = ChunkSink {
+                limit,
+                interrupt: limit < expected.len(),
+                ..Default::default()
+            };
+            write_chunk(&mut sink, &body).unwrap();
+            assert_eq!(sink.bytes, expected);
+            assert_eq!(
+                sink.calls,
+                expected.len().div_ceil(limit) + usize::from(limit < expected.len())
+            );
+            assert_eq!(sink.flushed, 1);
+        }
+    }
+
+    #[test]
+    fn media_chunk_stops_on_zero_progress() {
+        let mut sink = ChunkSink::default();
+        assert_eq!(
+            write_chunk(&mut sink, b"x").unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert_eq!((sink.calls, sink.flushed), (1, 0));
+    }
 }

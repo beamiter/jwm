@@ -38,6 +38,7 @@ pub(super) enum Reply {
     #[cfg(feature = "remote-direct")]
     Direct(Arc<Subscription>, std::net::Ipv4Addr, Vec<u8>),
     Pixels(u64, Arc<image::RgbImage>),
+    VideoDeferred(Instant),
     Service(Arc<Services>, String, Vec<u8>),
     Audio(Arc<Services>, Arc<()>),
     Claim(std::os::unix::net::UnixStream),
@@ -941,9 +942,11 @@ impl Session {
         if subscription.check_layout && !self.layout_valid(index, now, false)? {
             return Ok(Reply::Status(409));
         }
-        let sample = self
+        let deferred_until = self
             .last_video
-            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(15));
+            .map(|t| t + Duration::from_millis(15))
+            .filter(|&due| now < due);
+        let sample = deferred_until.is_none();
         if sample {
             self.check_lock()?;
             self.last_video = Some(now);
@@ -952,7 +955,7 @@ impl Session {
         Ok(
             match self.desktop.active()?.video_frame(views, since, sample)? {
                 Some((revision, image)) => Reply::Pixels(revision, image),
-                None => Reply::Status(204),
+                None => deferred_until.map_or(Reply::Status(204), Reply::VideoDeferred),
             },
         )
     }

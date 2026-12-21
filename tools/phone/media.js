@@ -3,6 +3,7 @@
 const HEADER = 24;
 const MAX_UNIT = 4 * 1024 * 1024;
 const MAX_LAG_MS = 1700;
+const RECEIPT_INTERVAL_MS = 85;
 
 export async function* records(reader) {
   let packet = new Uint8Array(HEADER);
@@ -125,7 +126,7 @@ async function render(owner, canvas, controller, current, config, feedback, firs
   const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
   if (!ctx) throw new Error("no canvas");
   const signal = controller.signal;
-  let timer, paintTimer, receiptTimer, sending = false, decoded = 0, stream = 0, frames = 0;
+  let timer, paintTimer, receiptTimer, receiptDue, sending = false, decoded = 0, stream = 0, frames = 0;
   let delay = 0, fastest = Infinity, at = performance.now(), bytes = 0;
   const rates = [];
   // decodeQueueSize can reach zero as soon as the codec accepts work.
@@ -150,6 +151,7 @@ async function render(owner, canvas, controller, current, config, feedback, firs
   // gestures for an HTTP connection. Heartbeats also renew an idle stream.
   const confirm = async () => {
     receiptTimer = null;
+    receiptDue = null;
     if (sending || !live() || !decoded) return;
     sending = true;
     const sequence = decoded;
@@ -172,7 +174,12 @@ async function render(owner, canvas, controller, current, config, feedback, firs
     }
   };
   const scheduleReceipt = () => {
-    if (!receiptTimer && !sending) receiptTimer = setTimeout(confirm, 85);
+    // Batch from the first new draw even if the previous reply is pending.
+    // Overlap the wait with that round trip, without concurrent requests.
+    if (receiptTimer != null) return;
+    const now = performance.now();
+    receiptDue ??= now + RECEIPT_INTERVAL_MS;
+    if (!sending) receiptTimer = setTimeout(confirm, Math.max(0, Math.ceil(receiptDue - now)));
   };
   const decoder = new VideoDecoder({
     output(frame) {
