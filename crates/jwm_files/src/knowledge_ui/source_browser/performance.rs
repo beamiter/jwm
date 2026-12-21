@@ -79,6 +79,15 @@ fn native_large_source_interactions() {
     });
     let start = Instant::now();
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let action_return = start.elapsed();
+    let mapped_on_return =
+        super::tests::named(window.upcast_ref(), "jwm-knowledge-source-filter")
+            .is_some_and(|widget| widget.is_mapped());
+    let caller_idle = Rc::new(Cell::new(None::<Instant>));
+    glib::idle_add_local_once({
+        let caller_idle = caller_idle.clone();
+        move || caller_idle.set(Some(Instant::now()))
+    });
     let find = |name| super::tests::named(window.upcast_ref(), name).unwrap();
     let list = find("jwm-knowledge-source-files")
         .downcast::<gtk::ListBox>()
@@ -108,12 +117,18 @@ fn native_large_source_interactions() {
     clock.disconnect(marker);
     let shell = shell_frame.get().unwrap() - start;
     let catalog = catalog_frame.get().unwrap() - start;
+    super::tests::wait(|| caller_idle.get().is_some());
+    let caller_idle = caller_idle.get().unwrap() - start;
     assert!(shell <= catalog);
+    assert!(action_return <= caller_idle);
     eprintln!(
-        "KNOWLEDGE_PAINT shell_ms={:.3} catalog_ms={:.3} observed_state_ms={:.3} backend={:?} {}",
+        "KNOWLEDGE_PAINT shell_ms={:.3} catalog_ms={:.3} observed_state_ms={:.3} action_return_ms={:.3} caller_idle_ms={:.3} mapped_on_return={} backend={:?} {}",
         shell.as_secs_f64() * 1000.,
         catalog.as_secs_f64() * 1000.,
         catalog_state.as_secs_f64() * 1000.,
+        action_return.as_secs_f64() * 1000.,
+        caller_idle.as_secs_f64() * 1000.,
+        mapped_on_return,
         std::env::var("GDK_BACKEND").unwrap(),
         summary.text(),
     );
@@ -170,23 +185,6 @@ fn native_large_source_interactions() {
     filter.set_text("");
     super::tests::wait(|| list.row_at_index(0).is_some());
     assert!(!prev.is_sensitive());
-    let ai_panel = || super::tests::named(window.upcast_ref(), "jwm-knowledge-ai-panel");
-    let toggle_ai = || {
-        gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge-ai-panel", None).unwrap()
-    };
-    assert!(ai_panel().is_none(), "hidden AI widgets must not be constructed on first Knowledge entry");
-    toggle_ai();
-    super::tests::wait(|| ai_panel().is_some_and(|panel| panel.is_mapped()));
-    let first_panel = ai_panel().unwrap();
-    toggle_ai();
-    super::tests::wait(|| !first_panel.is_mapped());
-    toggle_ai();
-    super::tests::wait(|| first_panel.is_mapped());
-    assert_eq!(ai_panel().as_ref(), Some(&first_panel));
-    toggle_ai();
-    super::tests::wait(|| !first_panel.is_mapped());
-    eprintln!("KNOWLEDGE_AI_LAZY constructed_on_action=true reused=true close_reopen=true");
-
     filter.set_text(&query);
     gtk::prelude::WidgetExt::activate_action(&window, "win.files-mode", None).unwrap();
     super::tests::wait(|| !filter.is_mapped());

@@ -1,4 +1,4 @@
-name: Files Knowledge lazy research pane three-arm release pilot
+name: Files Knowledge action-return matched release diagnostic
 on:
   push:
     branches: [diag/files-knowledge-bench-entry-dec22]
@@ -24,11 +24,10 @@ jobs:
           toolchain: '1.92.0'
       - name: Install GTK4 Files and private display dependencies
         run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth xdotool python3-pil poppler-utils qpdf dbus-x11 sway
-      - name: Build three exact arms with the identical test-only paint observer
+      - name: Build both exact arms with the identical test-only paint observer
         env:
           STOCK: '4b0553bfb12ddfff42cfd06dde8cdfce4a02b0d1'
-          ORIGINAL: '34e2bad7ef639f37d319589843cebeb95fc7f99c'
-          LAZY: '87f70f379d86fb215133844e9b6e21982900eef0'
+          CANDIDATE: '34e2bad7ef639f37d319589843cebeb95fc7f99c'
         shell: bash
         run: |
           set -euo pipefail
@@ -36,17 +35,13 @@ jobs:
           mkdir -p "$area"
           probe=crates/jwm_files/src/knowledge_ui/source_browser/performance.rs
           export CARGO_TARGET_DIR="$RUNNER_TEMP/knowledge-release-target"
-          git show "cc603c9d9bcc0f6a0fec3ccf07e8c5e83d868fb3:$probe" > "$area/paint.rs"
-          printf 'KNOWLEDGE_PAINT_PILOT_SHA stock=%s original=%s lazy=%s probe=%s\n' "$STOCK" "$ORIGINAL" "$LAZY" "$(git hash-object "$area/paint.rs")"
-          for arm in stock original lazy; do
-            case "$arm" in
-              stock) head=$STOCK ;;
-              original) head=$ORIGINAL ;;
-              lazy) head=$LAZY ;;
-            esac
+          printf 'KNOWLEDGE_PAINT_PILOT_SHA stock=%s candidate=%s probe=%s\n' "$STOCK" "$CANDIDATE" "$(git hash-object "$probe")"
+          for arm in stock candidate; do
+            head=$STOCK
+            if [ "$arm" = candidate ]; then head=$CANDIDATE; fi
             git worktree add --detach "$area/$arm" "$head"
             test "$(git -C "$area/$arm" rev-parse HEAD)" = "$head"
-            install -m 0644 "$area/paint.rs" "$area/$arm/$probe"
+            install -m 0644 "$probe" "$area/$arm/$probe"
             test "$(git -C "$area/$arm" diff --name-only)" = "$probe"
             (
               cd "$area/$arm/crates/jwm_files"
@@ -83,7 +78,7 @@ jobs:
           PY
           trial=0
           invalid=0
-          for arm in stock original lazy lazy original stock original lazy stock stock lazy original lazy stock original original stock lazy; do
+          for arm in stock candidate candidate stock stock candidate candidate stock; do
             trial=$((trial + 1))
             export XDG_DATA_HOME="$work/$trial/data" XDG_STATE_HOME="$work/$trial/state"
             export XDG_CONFIG_HOME="$work/$trial/config" XDG_CACHE_HOME="$work/$trial/cache"
