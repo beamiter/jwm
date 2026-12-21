@@ -37,6 +37,46 @@ fn native_large_source_interactions() {
         &crate::copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
+    use std::{cell::Cell, rc::Rc};
+    super::tests::wait(|| window.is_mapped() && window.frame_clock().is_some());
+    let clock = window.frame_clock().unwrap();
+    let ordinary = Rc::new(Cell::new(false));
+    let ordinary_handler = clock.connect_after_paint({
+        let ordinary = ordinary.clone();
+        move |_| ordinary.set(true)
+    });
+    // Request only the *unmeasured* baseline frame. The actual toggle and
+    // catalog publication must schedule their own visible frames.
+    window.queue_draw();
+    super::tests::wait(|| ordinary.get());
+    clock.disconnect(ordinary_handler);
+
+    let shell_frame = Rc::new(Cell::new(None::<Instant>));
+    let catalog_frame = Rc::new(Cell::new(None::<Instant>));
+    let marker = clock.connect_after_paint({
+        let window = window.clone();
+        let shell_frame = shell_frame.clone();
+        let catalog_frame = catalog_frame.clone();
+        move |_| {
+            let named = |name| super::tests::named(window.upcast_ref(), name);
+            if shell_frame.get().is_none()
+                && named("jwm-knowledge-source-filter").is_some_and(|w| w.is_mapped())
+            {
+                shell_frame.set(Some(Instant::now()));
+            }
+            if catalog_frame.get().is_none()
+                && named("jwm-knowledge-source-files")
+                    .and_then(|w| w.downcast::<gtk::ListBox>().ok())
+                    .is_some_and(|list| {
+                        list.is_mapped() && list.row_at_index(PAGE_SIZE as i32 - 1).is_some()
+                    })
+                && named("jwm-knowledge-source-next-page")
+                    .is_some_and(|w| w.is_mapped() && w.is_sensitive())
+            {
+                catalog_frame.set(Some(Instant::now()));
+            }
+        }
+    });
     let start = Instant::now();
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let find = |name| super::tests::named(window.upcast_ref(), name).unwrap();
@@ -63,7 +103,20 @@ fn native_large_source_interactions() {
         .downcast::<gtk::Button>()
         .unwrap();
     super::tests::wait(|| list.row_at_index(PAGE_SIZE as i32 - 1).is_some() && next.is_sensitive());
-    eprintln!("catalog {:?} {}", start.elapsed(), summary.text());
+    let catalog_state = start.elapsed();
+    super::tests::wait(|| shell_frame.get().is_some() && catalog_frame.get().is_some());
+    clock.disconnect(marker);
+    let shell = shell_frame.get().unwrap() - start;
+    let catalog = catalog_frame.get().unwrap() - start;
+    assert!(shell <= catalog);
+    eprintln!(
+        "KNOWLEDGE_PAINT shell_ms={:.3} catalog_ms={:.3} observed_state_ms={:.3} backend={:?} {}",
+        shell.as_secs_f64() * 1000.,
+        catalog.as_secs_f64() * 1000.,
+        catalog_state.as_secs_f64() * 1000.,
+        std::env::var("GDK_BACKEND").unwrap(),
+        summary.text(),
+    );
 
     // Measure the synchronous GTK handler separately from preview I/O.
     let measure = |label: &str, action: &mut dyn FnMut()| {
