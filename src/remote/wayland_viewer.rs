@@ -200,28 +200,10 @@ fn upload_xrgb(
     let layout = encoded
         .and_then(|encoded| damage::Layout::new(encoded, (width, height)))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid upload image size"))?;
-    let (iw, ih) = (u64::from(image.width()), u64::from(image.height()));
-    let (dw, dh) = (u32::from(layout.content.0), u32::from(layout.content.1));
-    let (ox, oy) = (u32::from(layout.offset.0), u32::from(layout.offset.1));
     for first_y in (0..usize::from(height)).step_by(rows_per_chunk) {
         let rows = rows_per_chunk.min(usize::from(height) - first_y);
         let chunk = &mut scratch[..rows * row_bytes];
-        chunk.fill(0);
-        for local_y in 0..rows {
-            let y = (first_y + local_y) as u32;
-            if y < oy || y >= oy + dh {
-                continue;
-            }
-            let sy = ((u64::from(y - oy) * ih) / u64::from(dh)) as u32;
-            for x in 0..dw {
-                let sx = ((u64::from(x) * iw) / u64::from(dw)) as u32;
-                let rgb = image.get_pixel(sx, sy).0;
-                let pixel =
-                    (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
-                let at = local_y * row_bytes + ((x + ox) * 4) as usize;
-                chunk[at..at + 4].copy_from_slice(&pixel.to_ne_bytes());
-            }
-        }
+        layout.pack_rows(image.as_raw(), 0, first_y, width, chunk);
         writer.write_all(chunk)?;
     }
     Ok(())

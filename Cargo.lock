@@ -2803,6 +2803,7 @@ dependencies = [
  "jpeg-encoder",
  "jwm_eva_core",
  "jwm_ipc_transport",
+ "jwm_remote_pixels",
  "lazy_static",
  "libc 0.2.191",
  "libloading",
@@ -2953,6 +2954,13 @@ name = "jwm_ipc_transport"
 version = "0.1.0"
 dependencies = [
  "libc 0.2.191",
+]
+
+[[package]]
+name = "jwm_remote_pixels"
+version = "0.1.0"
+dependencies = [
+ "image",
 ]
 
 [[package]]

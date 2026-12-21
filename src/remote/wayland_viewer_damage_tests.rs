@@ -121,6 +121,48 @@ fn every_small_pixel_patch_matches_complete_upload_at_odd_scaling_boundaries() {
 }
 
 #[test]
+fn unscaled_chunks_and_clipped_patches_preserve_black_bars_and_untouched_bytes() {
+    let source = (37, 11);
+    let rgb = pixels(source);
+    let image = image::RgbImage::from_raw(37, 11, rgb.clone()).unwrap();
+    for destination in [source, (42, 11), (37, 16)] {
+        let (width, height) = destination;
+        let expected = reference(&rgb, source, destination);
+        let stride = usize::from(width) * 4;
+        let mut scratch = vec![0xa5; stride * 3 + 1];
+        let mut full = Vec::new();
+        super::super::upload_xrgb(&mut full, &image, width, height, &mut scratch).unwrap();
+        assert_eq!(full, expected);
+        // Exercise both contiguous rows and narrow patches, including spans
+        // wholly in the left margin and spans crossing into the image.
+        for (x, y, w, h) in [
+            (0, 1, width, height - 1),
+            (1, 0, width - 2, height),
+            (0, 0, 2, 3),
+        ] {
+            let mut patched = Cursor::new(vec![0xdd; expected.len()]);
+            scratch.fill(0xa5);
+            upload_regions(
+                &mut patched,
+                &rgb,
+                source,
+                destination,
+                &regions((x, y, w, h)),
+                &mut scratch,
+            )
+            .unwrap();
+            let mut want = vec![0xdd; expected.len()];
+            for row in y..y + h {
+                let at = usize::from(row) * stride + usize::from(x) * 4;
+                let end = at + usize::from(w) * 4;
+                want[at..end].copy_from_slice(&expected[at..end]);
+            }
+            assert_eq!(patched.into_inner(), want);
+        }
+    }
+}
+
+#[test]
 fn sparse_updates_write_only_spans_and_keepalive_writes_nothing() {
     let size = (100, 80);
     let rgb = pixels(size);

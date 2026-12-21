@@ -5450,16 +5450,7 @@ fn write_bgrx32_pixels(rgb: &RgbImage, destination: &mut [u8]) -> RemoteResult<b
     Ok(true)
 }
 
-fn pack_bgrx32(source: &[u8], destination: &mut [u8]) {
-    debug_assert_eq!(source.len() % 3, 0);
-    debug_assert_eq!(destination.len(), source.len() / 3 * 4);
-    for (rgb, bgrx) in source.chunks_exact(3).zip(destination.chunks_exact_mut(4)) {
-        bgrx[0] = rgb[2];
-        bgrx[1] = rgb[1];
-        bgrx[2] = rgb[0];
-        bgrx[3] = 0;
-    }
-}
+use jwm_remote_pixels::rgb_to_bgrx as pack_bgrx32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Letterbox {

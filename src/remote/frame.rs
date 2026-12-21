@@ -3,9 +3,14 @@
 use super::RemoteResult;
 use super::protocol::MAX_PAYLOAD_LEN;
 use super::x11_capture::CapturedFrame;
-use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
-use image::{ColorType, DynamicImage, ExtendedColorType, ImageDecoder, Limits, RgbImage};
-use std::io::{self, Cursor, Write};
+use image::codecs::jpeg::JpegDecoder;
+use image::{ColorType, DynamicImage, ImageDecoder, Limits, RgbImage};
+#[cfg(test)]
+use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+pub(crate) use jwm_remote_pixels::BoundedPayloadWriter;
+#[cfg(test)]
+use std::io::Write;
+use std::io::{self, Cursor};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 const FRAME_HEADER_LEN: usize = 16;
@@ -27,35 +32,6 @@ pub(crate) type SharedDecodeBufferPool = Arc<Mutex<DecodeBufferPool>>;
 
 pub(crate) fn new_decode_buffer_pool() -> SharedDecodeBufferPool {
     Arc::new(Mutex::new(DecodeBufferPool::default()))
-}
-
-pub(crate) struct BoundedPayloadWriter<'a> {
-    payload: &'a mut Vec<u8>,
-    max_len: usize,
-}
-
-impl<'a> BoundedPayloadWriter<'a> {
-    pub(crate) fn new(payload: &'a mut Vec<u8>, max_len: usize) -> Self {
-        Self { payload, max_len }
-    }
-}
-
-impl Write for BoundedPayloadWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let remaining = self.max_len.saturating_sub(self.payload.len());
-        if bytes.len() > remaining {
-            return Err(invalid_data(format!(
-                "encoded JPEG frame exceeds protocol limit of {} bytes",
-                self.max_len
-            )));
-        }
-        self.payload.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn encode_reserve_hint(raw_len: usize) -> usize {
@@ -609,18 +585,11 @@ pub fn encode_frame_into(
         payload.extend_from_slice(&frame.source_height.to_be_bytes());
         payload.extend_from_slice(&encoded_width.to_be_bytes());
         payload.extend_from_slice(&encoded_height.to_be_bytes());
-        JpegEncoder::new_with_quality(
-            BoundedPayloadWriter {
-                payload,
-                max_len: MAX_PAYLOAD_LEN,
-            },
-            quality.clamp(1, 100),
-        )
-        .encode(
+        BoundedPayloadWriter::new(payload, MAX_PAYLOAD_LEN).encode_rgb8(
             frame.image.as_raw(),
             frame.image.width(),
             frame.image.height(),
-            ExtendedColorType::Rgb8,
+            quality.clamp(1, 100),
         )?;
 
         if payload.len() > MAX_PAYLOAD_LEN {
@@ -1207,10 +1176,7 @@ mod tests {
     #[test]
     fn bounded_payload_writer_never_appends_a_partial_over_limit_chunk() {
         let mut payload = b"head".to_vec();
-        let mut writer = BoundedPayloadWriter {
-            payload: &mut payload,
-            max_len: 6,
-        };
+        let mut writer = BoundedPayloadWriter::new(&mut payload, 6);
         assert!(writer.write(b"jpeg").is_err());
         assert_eq!(payload, b"head");
     }
