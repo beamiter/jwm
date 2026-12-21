@@ -5674,8 +5674,7 @@ mod wayland_acceptance {
                 .find_map(|i| controllers.item(i)?.downcast::<gtk::DragSource>().ok())
         };
         let drag_source = drag_controller(&handle).expect("native drag source on the handle");
-        let start_drag = |label: &gtk::Label, drag_source: &gtk::DragSource| {
-            let (sx, sy) = widget_center(&from, label);
+        let start_drag_at = |label: &gtk::Label, drag_source: &gtk::DragSource, sx: i32, sy: i32| {
             move_in("source", sx, sy);
             pump_for(60);
             xd(&["mousedown", "1"]);
@@ -5713,6 +5712,10 @@ mod wayland_acceptance {
                 }
                 std::panic::resume_unwind(payload);
             }
+        };
+        let start_drag = |label: &gtk::Label, drag_source: &gtk::DragSource| {
+            let (sx, sy) = widget_center(&from, label);
+            start_drag_at(label, drag_source, sx, sy);
         };
         let finish_hover_at =
             |destination: &gtk::Label, highlight: &gtk::Widget, drag_source: &gtk::DragSource| {
@@ -6365,7 +6368,13 @@ mod wayland_acceptance {
                     ))
                 };
                 until(|| background().is_some(), "target list exposes blank space");
-                start_drag(&file, &controller);
+                // Aim at the same visible file icon as the preceding real drag.
+                let icon = file.parent().unwrap().first_child().unwrap();
+                let bounds = icon.compute_bounds(&from).unwrap();
+                let (tx, ty) = from.surface_transform();
+                let x = ((bounds.x() + bounds.width() / 2.) as f64 - tx).round() as i32;
+                let y = ((bounds.y() + bounds.height() / 2.) as f64 - ty).round() as i32;
+                start_drag_at(&file, &controller, x, y);
                 let (x, y) = background().unwrap();
                 move_in("target", x, y);
                 pump_for(120);
