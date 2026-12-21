@@ -30,6 +30,7 @@ mod backlinks;
 mod batch_sources;
 mod code;
 mod content_passage;
+mod deferred;
 mod draft;
 mod excerpt_clipboard;
 mod federated_sources;
@@ -60,6 +61,8 @@ mod text_reader;
 mod unified_sources;
 mod web_links;
 mod workspace_manage;
+
+pub(super) use deferred::DeferredView;
 
 const QUOTE_TAG: &str = "jwm-knowledge-quote";
 
