@@ -167,6 +167,173 @@ pub(super) struct Pane {
     preview_hit: RefCell<Option<model::Hit>>,
 }
 
+fn active_grants(view: &View, state: &TabState) -> Option<Grants> {
+    let catalog = view.catalog.borrow();
+    state
+        .space
+        .filter(|space| catalog.spaces.iter().any(|(id, _)| id == space))
+        .map(|space| Grants {
+            space,
+            local: catalog.roots.clone(),
+            sftp: catalog.remote_roots.clone(),
+        })
+}
+
+fn granted_location(grants: &Grants, location: &Location) -> bool {
+    match location {
+        Location::Local | Location::All => true,
+        Location::Sftp(uri) => grants.sftp.contains(uri) && RemoteLocation::parse(uri).is_some_and(|result| result.is_ok()),
+    }
+}
+
+// Keep Local and the visible location chooser available without eagerly
+// constructing the All/SFTP views for windows that only browse local files.
+pub(super) struct DeferredPane {
+    parent: glib::WeakRef<gtk::ApplicationWindow>,
+    pages: glib::WeakRef<gtk::Stack>,
+    locations: gtk::ComboBoxText,
+    rebuilding: Cell<bool>,
+    pane: OnceCell<Rc<Pane>>,
+}
+
+impl DeferredPane {
+    pub(super) fn new(
+        window: &gtk::ApplicationWindow,
+        locations: gtk::ComboBoxText,
+        pages: &gtk::Stack,
+    ) -> Rc<Self> {
+        limit_location_width(&locations);
+        Rc::new(Self {
+            parent: window.downgrade(),
+            pages: pages.downgrade(),
+            locations,
+            rebuilding: Cell::new(false),
+            pane: OnceCell::new(),
+        })
+    }
+
+    fn ensure(&self, view: &Rc<View>) -> Option<&Rc<Pane>> {
+        if let Some(pane) = self.pane.get() {
+            return Some(pane);
+        }
+        let parent = self.parent.upgrade()?;
+        let pages = self.pages.upgrade()?;
+        Some(self.pane.get_or_init(|| {
+            let pane = Pane::new(&parent, self.locations.clone(), &pages);
+            pane.connect(view);
+            pane
+        }))
+    }
+
+    pub(super) fn connect(self: &Rc<Self>, view: &Rc<View>) {
+        let weak = Rc::downgrade(self);
+        let view = Rc::downgrade(view);
+        self.locations.connect_changed(move |control| {
+            let (Some(deferred), Some(view)) = (weak.upgrade(), view.upgrade()) else {
+                return;
+            };
+            if deferred.rebuilding.get() || deferred.pane.get().is_some_and(|pane| pane.rebuilding.get()) {
+                return;
+            }
+            let Some(id) = control.active_id() else {
+                return;
+            };
+            let location = match id.as_str() {
+                "local" => Location::Local,
+                "all" => Location::All,
+                uri => Location::Sftp(uri.to_owned()),
+            };
+            let Some(current) = view.current() else {
+                return;
+            };
+            if location != Location::Local
+                && !active_grants(&view, &current)
+                    .is_some_and(|grants| granted_location(&grants, &location))
+            {
+                return;
+            }
+            let was_built = deferred.pane.get().is_some();
+            let pane = if was_built || location != Location::Local {
+                deferred.ensure(&view)
+            } else {
+                None
+            };
+            let Some(state) = view.update(|state| {
+                state.location = location;
+                state.ssh_folder = None;
+            }) else {
+                return;
+            };
+            if let Some(pane) = pane {
+                if was_built {
+                    pane.apply_location(&view, &state);
+                } else {
+                    pane.render_locations(&view, &state);
+                }
+            } else {
+                view.layout.show_sources_page("local");
+            }
+            view.layout.hide_source_sidebar();
+            if state.location == Location::Local && state.shows_source_files() {
+                view.refresh_source_browser();
+            }
+        });
+    }
+
+    pub(super) fn render_locations(&self, view: &Rc<View>, state: &TabState) {
+        let existing = self.pane.get();
+        if let Some(pane) = existing {
+            pane.render_locations(view, state);
+            return;
+        }
+        let grants = active_grants(view, state);
+        if state.location != Location::Local
+            && grants.as_ref().is_some_and(|g| granted_location(g, &state.location))
+            && let Some(pane) = self.ensure(view)
+        {
+            pane.render_locations(view, state);
+            return;
+        }
+        self.rebuilding.set(true);
+        self.locations.remove_all();
+        self.locations.append(Some("local"), "本地来源");
+        self.locations.append(Some("all"), "全部位置");
+        if let Some(grants) = grants.as_ref() {
+            for uri in &grants.sftp {
+                if let Some(Ok(root)) = RemoteLocation::parse(uri) {
+                    self.locations.append(Some(uri), &model::Source::Sftp(root).label());
+                }
+            }
+        }
+        self.locations.set_sensitive(grants.is_some());
+        self.locations.set_active_id(Some("local"));
+        self.rebuilding.set(false);
+        view.layout.show_sources_page("local");
+    }
+
+    pub(super) fn refresh(&self) {
+        if let Some(pane) = self.pane.get() {
+            pane.refresh();
+        }
+    }
+
+    pub(super) fn invalidate(&self) {
+        if let Some(pane) = self.pane.get() {
+            pane.invalidate();
+        }
+    }
+
+    pub(super) fn stop(&self) {
+        if let Some(pane) = self.pane.get() {
+            pane.stop();
+        }
+    }
+
+    pub(super) fn focus_query(&self, page: Option<&str>) -> bool {
+        self.pane.get().is_some_and(|pane| pane.focus_query(page))
+    }
+}
+
 impl Pane {
     pub(super) fn new(
         window: &gtk::ApplicationWindow,
@@ -451,34 +618,6 @@ impl Pane {
         let _ = self.remote_preview.set(embedded_preview);
 
         let weak = Rc::downgrade(self);
-        self.locations.connect_changed(move |control| {
-            let Some(pane) = weak.upgrade().filter(|pane| !pane.rebuilding.get()) else {
-                return;
-            };
-            let Some(view) = pane.view.borrow().upgrade() else {
-                return;
-            };
-            let Some(id) = control.active_id() else {
-                return;
-            };
-            let location = match id.as_str() {
-                "local" => Location::Local,
-                "all" => Location::All,
-                uri => Location::Sftp(uri.to_owned()),
-            };
-            let Some(state) = view.update(|state| {
-                state.location = location;
-                state.ssh_folder = None;
-            }) else {
-                return;
-            };
-            pane.apply_location(&view, &state);
-            view.layout.hide_source_sidebar();
-            if state.location == Location::Local && state.shows_source_files() {
-                view.refresh_source_browser();
-            }
-        });
-        let weak = Rc::downgrade(self);
         self.submit.connect_clicked(move |_| {
             if let Some(pane) = weak.upgrade() {
                 pane.submit();
@@ -582,16 +721,7 @@ impl Pane {
     }
 
     pub(super) fn render_locations(self: &Rc<Self>, view: &Rc<View>, state: &TabState) {
-        let catalog = view.catalog.borrow();
-        let grants = state
-            .space
-            .filter(|space| catalog.spaces.iter().any(|(id, _)| id == space))
-            .map(|space| Grants {
-                space,
-                local: catalog.roots.clone(),
-                sftp: catalog.remote_roots.clone(),
-            });
-        drop(catalog);
+        let grants = active_grants(view, state);
         if self.grants.borrow().as_ref() != grants.as_ref() {
             self.invalidate();
             if let Some(grants) = &grants

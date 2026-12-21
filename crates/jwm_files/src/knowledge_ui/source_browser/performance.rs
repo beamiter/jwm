@@ -37,6 +37,57 @@ fn native_large_source_interactions() {
         &crate::copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
+    use std::{cell::Cell, rc::Rc};
+    super::tests::wait(|| window.is_mapped() && window.frame_clock().is_some());
+    let clock = window.frame_clock().unwrap();
+    let ordinary = Rc::new(Cell::new(false));
+    let ordinary_handler = clock.connect_after_paint({
+        let ordinary = ordinary.clone();
+        move |_| ordinary.set(true)
+    });
+    // Request only the *unmeasured* baseline frame. The actual toggle and
+    // catalog publication must schedule their own visible frames.
+    window.queue_draw();
+    super::tests::wait(|| ordinary.get());
+    clock.disconnect(ordinary_handler);
+
+    let shell_frame = Rc::new(Cell::new(None::<Instant>));
+    let catalog_frame = Rc::new(Cell::new(None::<Instant>));
+    let marker = clock.connect_after_paint({
+        let window = window.clone();
+        let shell_frame = shell_frame.clone();
+        let catalog_frame = catalog_frame.clone();
+        move |_| {
+            let named = |name| super::tests::named(window.upcast_ref(), name);
+            if shell_frame.get().is_none()
+                && named("jwm-knowledge-source-filter").is_some_and(|w| w.is_mapped())
+            {
+                shell_frame.set(Some(Instant::now()));
+            }
+            if catalog_frame.get().is_none()
+                && named("jwm-knowledge-source-files")
+                    .and_then(|w| w.downcast::<gtk::ListBox>().ok())
+                    .is_some_and(|list| {
+                        list.is_mapped() && list.row_at_index(PAGE_SIZE as i32 - 1).is_some()
+                    })
+                && named("jwm-knowledge-source-next-page")
+                    .is_some_and(|w| w.is_mapped() && w.is_sensitive())
+            {
+                catalog_frame.set(Some(Instant::now()));
+            }
+        }
+    });
+    let start = Instant::now();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let action_return = start.elapsed();
+    let mapped_on_return =
+        super::tests::named(window.upcast_ref(), "jwm-knowledge-source-filter")
+            .is_some_and(|widget| widget.is_mapped());
+    let caller_idle = Rc::new(Cell::new(None::<Instant>));
+    glib::idle_add_local_once({
+        let caller_idle = caller_idle.clone();
+        move || caller_idle.set(Some(Instant::now()))
+    });
     let find = |name| super::tests::named(window.upcast_ref(), name).unwrap();
     let list = find("jwm-knowledge-source-files")
         .downcast::<gtk::ListBox>()
@@ -60,10 +111,27 @@ fn native_large_source_interactions() {
         .unwrap()
         .downcast::<gtk::Button>()
         .unwrap();
-    let start = Instant::now();
-    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     super::tests::wait(|| list.row_at_index(PAGE_SIZE as i32 - 1).is_some() && next.is_sensitive());
-    eprintln!("catalog {:?} {}", start.elapsed(), summary.text());
+    let catalog_state = start.elapsed();
+    super::tests::wait(|| shell_frame.get().is_some() && catalog_frame.get().is_some());
+    clock.disconnect(marker);
+    let shell = shell_frame.get().unwrap() - start;
+    let catalog = catalog_frame.get().unwrap() - start;
+    super::tests::wait(|| caller_idle.get().is_some());
+    let caller_idle = caller_idle.get().unwrap() - start;
+    assert!(shell <= catalog);
+    assert!(action_return <= caller_idle);
+    eprintln!(
+        "KNOWLEDGE_PAINT shell_ms={:.3} catalog_ms={:.3} observed_state_ms={:.3} action_return_ms={:.3} caller_idle_ms={:.3} mapped_on_return={} backend={:?} {}",
+        shell.as_secs_f64() * 1000.,
+        catalog.as_secs_f64() * 1000.,
+        catalog_state.as_secs_f64() * 1000.,
+        action_return.as_secs_f64() * 1000.,
+        caller_idle.as_secs_f64() * 1000.,
+        mapped_on_return,
+        std::env::var("GDK_BACKEND").unwrap(),
+        summary.text(),
+    );
 
     // Measure the synchronous GTK handler separately from preview I/O.
     let measure = |label: &str, action: &mut dyn FnMut()| {
@@ -117,6 +185,34 @@ fn native_large_source_interactions() {
     filter.set_text("");
     super::tests::wait(|| list.row_at_index(0).is_some());
     assert!(!prev.is_sensitive());
+    let locations = find("jwm-knowledge-locations").downcast::<gtk::ComboBoxText>().unwrap();
+    assert_eq!(locations.active_id().as_deref(), Some("local"));
+    assert!(locations.is_sensitive() && filter.is_mapped());
+    assert!(super::tests::named(window.upcast_ref(), "jwm-knowledge-unified-query").is_none());
+    assert!(locations.set_active_id(Some("all")));
+    let all = find("jwm-knowledge-unified-query").downcast::<gtk::Entry>().unwrap();
+    let hits = find("jwm-knowledge-unified-list").downcast::<gtk::ListBox>().unwrap();
+    super::tests::wait(|| all.is_mapped() && !filter.is_mapped());
+    all.set_text("report-0123.txt");
+    all.emit_by_name::<()>("activate", &[]);
+    super::tests::wait(|| {
+        let mut titles = Vec::new();
+        let mut next = 0;
+        while let Some(row) = hits.row_at_index(next) {
+            if let Some(title) = super::tests::named(row.upcast_ref(), "jwm-knowledge-unified-file-name")
+                .and_then(|w| w.downcast::<gtk::Label>().ok())
+            {
+                titles.push(title.text());
+            }
+            next += 1;
+        }
+        titles.len() == 1 && titles[0].as_str() == "report-0123.txt"
+    });
+    assert!(locations.set_active_id(Some("local")));
+    super::tests::wait(|| filter.is_mapped() && !all.is_mapped() && list.row_at_index(0).is_some());
+    assert!(filter.text().is_empty());
+    eprintln!("KNOWLEDGE_LOCATION_CONTRACT local_to_all=true exact_match=true local_return=true");
+
     filter.set_text(&query);
     gtk::prelude::WidgetExt::activate_action(&window, "win.files-mode", None).unwrap();
     super::tests::wait(|| !filter.is_mapped());

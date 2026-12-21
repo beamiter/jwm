@@ -166,7 +166,7 @@ pub(super) struct View {
     empty_docs_label: gtk::Label,
     empty_docs_browse: gtk::Button,
     source_browser: source_browser::Pane,
-    unified_sources: Rc<unified_sources::Pane>,
+    unified_sources: Rc<unified_sources::DeferredPane>,
     layout: Rc<layout::Layout>,
     ai_panel: Rc<ai_panel::Pane>,
     search: search::Pane,
@@ -586,7 +586,7 @@ impl View {
             source_browser.mount_reader(&reader_column),
             &source_pages,
         );
-        let unified_sources = unified_sources::Pane::new(window, locations, &source_pages);
+        let unified_sources = unified_sources::DeferredPane::new(window, locations, &source_pages);
         let ai_panel = ai_panel::Pane::new();
         let workspace_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         workspace_row.set_hexpand(true);
