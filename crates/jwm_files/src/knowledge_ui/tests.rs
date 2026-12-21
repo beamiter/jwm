@@ -298,6 +298,7 @@ fn native_markdown_reader_navigates_headings_and_finds_original_text() {
     );
     let window = app.active_window().unwrap();
     let widget = window.upcast_ref::<gtk::Widget>();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
     let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
     let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
@@ -306,7 +307,6 @@ fn native_markdown_reader_navigates_headings_and_finds_original_text() {
     let previous: gtk::Button = named("jwm-knowledge-text-previous").downcast().unwrap();
     let capture: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
     let result: gtk::Label = named("jwm-knowledge-text-find-status").downcast().unwrap();
-    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     until(
         || documents.row_at_index(1).is_some(),
         "collected Markdown and TXT are visible",
@@ -749,7 +749,7 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
         find(window.upcast_ref(), &|widget: &T| {
             widget.widget_name() == name
         })
-        .unwrap()
+        .unwrap_or_else(|| panic!("missing {name} in anchor window"))
     }
 
     fn text(reader: &gtk::TextView) -> String {
@@ -898,7 +898,13 @@ fn native_anchor_window_reopens_exact_text_and_pdf_without_fallback() {
     assert_eq!(excerpts.selected_row().unwrap().index(), 1);
     assert_eq!(text(&reader), body);
     highlighted(&reader, body, text_offset, quote);
-    assert!(!named::<gtk::Box>(&files, "jwm-files-knowledge").is_mapped());
+    assert!(
+        find(files.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == "jwm-files-knowledge"
+        })
+        .is_none(),
+        "opening an anchor must not construct the unrelated Files window's Knowledge panel"
+    );
     linked.destroy();
 
     let (_, source_key) = store
@@ -1165,6 +1171,7 @@ fn native_contextual_backlinks_verify_and_highlight_citing_note() {
     let window = app.active_window().unwrap();
     let widget = window.upcast_ref::<gtk::Widget>();
     let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    action("win.knowledge");
     let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
     let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
     let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
@@ -1184,7 +1191,6 @@ fn native_contextual_backlinks_verify_and_highlight_citing_note() {
     let activate_hit =
         || hits.emit_by_name::<()>("row-activated", &[&hits.row_at_index(0).unwrap()]);
 
-    action("win.knowledge");
     until(
         || documents.row_at_index(1).is_some() && documents.is_sensitive(),
         "the space shows its two collected sources",
@@ -1548,6 +1554,7 @@ fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
     );
     let window = app.active_window().unwrap();
     let widget = window.upcast_ref::<gtk::Widget>();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
     let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
     let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
@@ -1568,7 +1575,6 @@ fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
     };
     clipboard.set_text("untouched");
 
-    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     until(
         || documents.row_at_index(1).is_some() && documents.is_sensitive(),
         "both registered documents appear",
@@ -1658,6 +1664,7 @@ fn native_knowledge_creates_and_hands_off_a_markdown_note() {
         &crate::copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let named = |name| {
         find(window.upcast_ref(), &|widget: &gtk::Widget| {
             widget.widget_name() == name
@@ -1670,7 +1677,6 @@ fn native_knowledge_creates_and_hands_off_a_markdown_note() {
     let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
     let notes: gtk::Button = named("jwm-knowledge-edit-notes").downcast().unwrap();
     let vim: gtk::Button = named("jwm-knowledge-edit-vim").downcast().unwrap();
-    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     until(|| spaces.active().is_some(), "knowledge spaces loaded");
     spaces.set_active(Some(
         store
@@ -1796,6 +1802,7 @@ os.rename(location + ".new", location)
     );
     let window = app.active_window().unwrap();
     let root = window.upcast_ref::<gtk::Widget>();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let named = |name| find(root, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
     let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
     let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
@@ -1836,7 +1843,6 @@ os.rename(location + ".new", location)
         fs::remove_file(&receipt).unwrap();
     };
 
-    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     until(
         || documents.row_at_index(0).is_some() && documents.is_sensitive(),
         "registered note appears in the knowledge catalog",
@@ -1948,12 +1954,6 @@ fn native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt() {
         .unwrap()
     };
     let named = |name| find(root, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
-    let panel = named("jwm-files-knowledge");
-    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
-    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
-    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
-    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
-    let collections: gtk::ComboBoxText = named("jwm-knowledge-collections").downcast().unwrap();
     let file_list = find(root, &|list: &gtk::ListView| {
         list.model()
             .and_downcast::<gtk::MultiSelection>()
@@ -1975,7 +1975,40 @@ fn native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt() {
     );
     assert!(file_selection.select_item(0, true));
 
+    assert!(
+        find(root, &|widget: &gtk::Widget| {
+            widget.widget_name() == "jwm-files-knowledge"
+        })
+        .is_none()
+    );
+    let map = window.downcast_ref::<gtk::ApplicationWindow>().unwrap();
+    let actions = || {
+        map.list_actions()
+            .into_iter()
+            .map(|name| (name.clone(), map.lookup_action(&name).unwrap()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = actions();
     action("win.knowledge-add-root");
+    let after = actions();
+    assert!(before.keys().eq(after.keys()));
+    for (name, action) in before {
+        assert_eq!(
+            action.parameter_type(),
+            after[&name].parameter_type(),
+            "{name}"
+        );
+        assert_eq!(action.is_enabled(), after[&name].is_enabled(), "{name}");
+        if super::deferred::is_knowledge_action(name.as_str()) {
+            assert_ne!(action, after[&name], "unreplaced Knowledge action: {name}");
+        }
+    }
+    let panel = named("jwm-files-knowledge");
+    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    let collections: gtk::ComboBoxText = named("jwm-knowledge-collections").downcast().unwrap();
     until(
         || panel.is_mapped(),
         "the source intake switches to Knowledge",
@@ -2187,6 +2220,7 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
     let widget = window.upcast_ref::<gtk::Widget>();
     let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
     let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    action("win.knowledge");
     let panel = named("jwm-files-knowledge");
     let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
     let collections: gtk::ComboBoxText = named("jwm-knowledge-collections").downcast().unwrap();
@@ -2207,7 +2241,6 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
             .to_string()
     };
 
-    action("win.knowledge");
     until(
         || spaces.active_text().as_deref() == Some(space_name.as_str()),
         "the research space",
@@ -2599,6 +2632,7 @@ fn native_inbox_filters_references_and_smart_collections_rerun_searches() {
         &crate::copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let named = |name| {
         find(window.upcast_ref(), &|widget: &gtk::Widget| {
             widget.widget_name() == name
@@ -2615,7 +2649,6 @@ fn native_inbox_filters_references_and_smart_collections_rerun_searches() {
     };
     let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
     let inbox: gtk::ToggleButton = named("jwm-knowledge-inbox").downcast().unwrap();
-    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     until(
         || inbox.is_sensitive() && documents.row_at_index(1).is_some(),
         "all references are visible",
@@ -2737,25 +2770,6 @@ fn native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt() {
     let widget = window.upcast_ref::<gtk::Widget>();
     let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
     let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
-    let panel = named("jwm-files-knowledge");
-    let pdf_panel = named("jwm-knowledge-pdf");
-    let picture: gtk::Picture = named("jwm-knowledge-pdf-picture").downcast().unwrap();
-    let page_label: gtk::Label = named("jwm-knowledge-pdf-page").downcast().unwrap();
-    let previous: gtk::Button = named("jwm-knowledge-pdf-previous").downcast().unwrap();
-    let next: gtk::Button = named("jwm-knowledge-pdf-next").downcast().unwrap();
-    let pdf_text: gtk::TextView = named("jwm-knowledge-pdf-text").downcast().unwrap();
-    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
-    let find_text: gtk::Entry = named("jwm-knowledge-pdf-find").downcast().unwrap();
-    let no_text: gtk::Label = named("jwm-knowledge-pdf-no-text").downcast().unwrap();
-    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
-    let save: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
-    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
-    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
-    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
-    let comment = find(widget, &|entry: &gtk::Entry| {
-        entry.placeholder_text().as_deref() == Some("摘录评论（可选）")
-    })
-    .unwrap();
     let file_list = find(widget, &|list: &gtk::ListView| {
         list.model()
             .and_downcast::<gtk::MultiSelection>()
@@ -2781,6 +2795,25 @@ fn native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt() {
     );
     assert!(file_selection.select_item(0, true));
     action("win.knowledge-add-file");
+    let panel = named("jwm-files-knowledge");
+    let pdf_panel = named("jwm-knowledge-pdf");
+    let picture: gtk::Picture = named("jwm-knowledge-pdf-picture").downcast().unwrap();
+    let page_label: gtk::Label = named("jwm-knowledge-pdf-page").downcast().unwrap();
+    let previous: gtk::Button = named("jwm-knowledge-pdf-previous").downcast().unwrap();
+    let next: gtk::Button = named("jwm-knowledge-pdf-next").downcast().unwrap();
+    let pdf_text: gtk::TextView = named("jwm-knowledge-pdf-text").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    let find_text: gtk::Entry = named("jwm-knowledge-pdf-find").downcast().unwrap();
+    let no_text: gtk::Label = named("jwm-knowledge-pdf-no-text").downcast().unwrap();
+    let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+    let save: gtk::Button = named("jwm-knowledge-capture").downcast().unwrap();
+    let excerpts: gtk::ListBox = named("jwm-knowledge-excerpts").downcast().unwrap();
+    let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+    let comment = find(widget, &|entry: &gtk::Entry| {
+        entry.placeholder_text().as_deref() == Some("摘录评论（可选）")
+    })
+    .unwrap();
     until(
         || panel.is_mapped() && add.is_visible() && add.is_sensitive(),
         "PDF collected through its native file selection",
@@ -3198,12 +3231,12 @@ fn native_knowledge_source_browser_keyboard_create_and_root_removal() {
     let named = |name| find(widget, &|child: &gtk::Widget| child.widget_name() == name).unwrap();
     let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
 
-    let panel = named("jwm-files-knowledge");
     let kb_button: gtk::Button = named("jwm-files-knowledge-button").downcast().unwrap();
     assert!(kb_button.is_visible());
 
     // Toggle into Knowledge mode via win.toggle-knowledge (Alt+K).
     action("win.toggle-knowledge");
+    let panel = named("jwm-files-knowledge");
     let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
     let space_name: gtk::Entry = named("jwm-knowledge-space-name").downcast().unwrap();
     let collection_name: gtk::Entry = named("jwm-knowledge-collection-name").downcast().unwrap();
@@ -4355,6 +4388,7 @@ fn native_knowledge_reopens_exact_document_from_a_cold_process() {
         &crate::copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let named = |name| {
         find(window.upcast_ref(), &|widget: &gtk::Widget| {
             widget.widget_name() == name
@@ -4364,7 +4398,6 @@ fn native_knowledge_reopens_exact_document_from_a_cold_process() {
     let collected: gtk::ToggleButton = named("jwm-knowledge-mode-collected").downcast().unwrap();
     let list: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
     let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
-    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     if initial {
         until(
             || collected.is_mapped() && collected.is_sensitive(),
@@ -4447,14 +4480,7 @@ fn native_knowledge_reopens_exact_pdf_page_from_a_cold_process() {
     let widget = window.upcast_ref::<gtk::Widget>();
     let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
     let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
-    let pdf_panel = named("jwm-knowledge-pdf");
-    let page: gtk::Label = named("jwm-knowledge-pdf-page").downcast().unwrap();
-    let picture: gtk::Picture = named("jwm-knowledge-pdf-picture").downcast().unwrap();
-    let pdf_text: gtk::TextView = named("jwm-knowledge-pdf-text").downcast().unwrap();
-    let next: gtk::Button = named("jwm-knowledge-pdf-next").downcast().unwrap();
-    let mode: gtk::ToggleButton = named("jwm-knowledge-mode-collected").downcast().unwrap();
     if initial {
-        let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
         let list = find(widget, &|list: &gtk::ListView| {
             list.model()
                 .and_downcast::<gtk::MultiSelection>()
@@ -4473,6 +4499,17 @@ fn native_knowledge_reopens_exact_pdf_page_from_a_cold_process() {
         );
         assert!(selection.select_item(0, true));
         action("win.knowledge-add-file");
+    } else {
+        action("win.knowledge");
+    }
+    let pdf_panel = named("jwm-knowledge-pdf");
+    let page: gtk::Label = named("jwm-knowledge-pdf-page").downcast().unwrap();
+    let picture: gtk::Picture = named("jwm-knowledge-pdf-picture").downcast().unwrap();
+    let pdf_text: gtk::TextView = named("jwm-knowledge-pdf-text").downcast().unwrap();
+    let next: gtk::Button = named("jwm-knowledge-pdf-next").downcast().unwrap();
+    let mode: gtk::ToggleButton = named("jwm-knowledge-mode-collected").downcast().unwrap();
+    if initial {
+        let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
         until(
             || add.is_mapped() && add.is_sensitive(),
             "can add the single selected PDF",
@@ -4496,8 +4533,6 @@ fn native_knowledge_reopens_exact_pdf_page_from_a_cold_process() {
             "the collected PDF's first page appears",
         );
         next.emit_clicked();
-    } else {
-        action("win.knowledge");
     }
     until(
         || {

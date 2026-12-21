@@ -44,6 +44,13 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
         &crate::copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
+    assert!(
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == "jwm-files-knowledge"
+        })
+        .is_none()
+    );
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let named = |name| {
         find(window.upcast_ref(), &|widget: &gtk::Widget| {
             widget.widget_name() == name
@@ -67,7 +74,6 @@ fn native_narrow_knowledge_keeps_selection_and_scroll_on_window_resize() {
         .and_downcast::<gtk::ScrolledWindow>()
         .unwrap()
         .vadjustment();
-    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     until(
         || collected.is_mapped() && collected.is_sensitive(),
         "the source browser is ready",
