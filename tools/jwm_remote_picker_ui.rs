@@ -322,7 +322,7 @@ impl<'a> Dialog<'a> {
         if message.len() > 24 * 1024 {
             return Err(invalid("Remote prompt exceeds 24 KiB").into());
         }
-        let (conn, screen_index) = x11rb::connect(None)?;
+        let (conn, screen_index) = xbar_core::x11_connection::connect(None)?;
         let screen = &conn.setup().roots[screen_index];
         let monitor = placement_monitor(
             &conn,
