@@ -1017,7 +1017,25 @@
   function send(action) {
     if (!canControl()) return;
     const queue = session.queue;
-    if (action.type === "move" && queue.at(-1)?.type === "move") queue.pop();
+    const clickTarget = ["tap", "double", "right"].includes(action.type) ? action : null;
+    if (session.monitor && action.x != null) {
+      // The host continues to receive normalized points on the same
+      // authorized root. Include both edges of the selected monitor.
+      const { x, y, width, height } = session.monitor;
+      action = {
+        ...action,
+        x: (x + action.x * (width - 1)) / (session.layout.width - 1),
+        y: (y + action.y * (height - 1)) / (session.layout.height - 1),
+      };
+    }
+    // The host injects the destination before every click and drag end.
+    // Fold only the immediately preceding unsent move to that exact point
+    // into the same request. Compare after mapping both points to the root.
+    const previous = queue.at(-1);
+    if (previous?.type === "move") {
+      const samePoint = previous.x === action.x && previous.y === action.y;
+      if (action.type === "move" || (samePoint && (clickTarget || action.type === "up"))) queue.pop();
+    }
     // Reserve room for one complete paste. Keep the action backlog bounded
     // separately so a slow link cannot collect hundreds of special keys.
     const tail = queue.at(-1);
@@ -1033,17 +1051,7 @@
       tail.text += action.text;
       return true;
     }
-    if (["tap", "double", "right"].includes(action.type)) showTarget(action);
-    if (session.monitor && action.x != null) {
-      // The host continues to receive normalized points on the same
-      // authorized root. Include both edges of the selected monitor.
-      const { x, y, width, height } = session.monitor;
-      action = {
-        ...action,
-        x: (x + action.x * (width - 1)) / (session.layout.width - 1),
-        y: (y + action.y * (height - 1)) / (session.layout.height - 1),
-      };
-    }
+    if (clickTarget) showTarget(clickTarget);
     queue.push(action);
     if (!inputWait.hidden) showInputWait(session);
     drain(session);

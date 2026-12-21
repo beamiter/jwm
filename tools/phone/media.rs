@@ -223,6 +223,7 @@ pub(super) struct Video {
     start: Instant,
     last_packet: Option<Instant>,
     pub(super) next: Instant,
+    retry_capture: bool,
     pub(super) finished: bool,
 }
 
@@ -238,6 +239,7 @@ impl Video {
             start,
             last_packet: None,
             next: start,
+            retry_capture: false,
             finished: false,
         }
     }
@@ -246,7 +248,14 @@ impl Video {
         &mut self,
         sample: impl FnOnce(&Arc<Subscription>, u64) -> RemoteResult<Reply>,
     ) -> RemoteResult<Option<Vec<u8>>> {
-        let now = Instant::now();
+        self.poll_at(Instant::now(), sample)
+    }
+
+    fn poll_at(
+        &mut self,
+        now: Instant,
+        sample: impl FnOnce(&Arc<Subscription>, u64) -> RemoteResult<Reply>,
+    ) -> RemoteResult<Option<Vec<u8>>> {
         if self.finished || now < self.next {
             return Ok(None);
         }
@@ -266,6 +275,7 @@ impl Video {
             budget.preset
         };
         self.next = now + Duration::from_secs_f64(1.0 / f64::from(preset.fps()));
+        let retrying = std::mem::take(&mut self.retry_capture);
         let mut kind = 0u16;
         let mut data = Vec::new();
         match sample(&self.subscription, self.revision)? {
@@ -284,6 +294,15 @@ impl Video {
                     kind = if key { 1 } else { 2 };
                     self.revision = revision;
                     data = bytes;
+                }
+            }
+            Reply::VideoDeferred(due) => {
+                // Dispatch jitter can put a poll just inside the shared 15 ms
+                // capture interval. Wait on the subscriber thread, at most
+                // once per frame even when another subscriber wins the race.
+                if !retrying && due > now && due < self.next {
+                    self.next = due;
+                    self.retry_capture = true;
                 }
             }
             Reply::Status(204) => {}
@@ -329,6 +348,56 @@ impl Video {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_capture_retries_once_at_the_deadline_without_spending_credit() {
+        let mut video = Video::new(Subscription::new(false));
+        video.subscription.budget.lock().unwrap().preset = VideoPreset::Smooth;
+        let now = video.start;
+        video.last_packet = Some(now);
+        let due = now + Duration::from_millis(2);
+        let deferred = |_: &Arc<Subscription>, _| Ok(Reply::VideoDeferred(due));
+        assert!(video.poll_at(now, deferred).unwrap().is_none());
+        assert_eq!(video.next, due);
+        assert!(
+            video
+                .poll_at(now, |_, _| panic!("early capture"))
+                .unwrap()
+                .is_none()
+        );
+
+        // A second client sampled just before this retry. Avoid a tight loop.
+        assert!(
+            video
+                .poll_at(due, |_, _| Ok(Reply::VideoDeferred(
+                    due + Duration::from_millis(1)
+                )))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(video.next, due + Duration::from_secs_f64(1.0 / 60.0));
+        assert!(video.subscription.budget.lock().unwrap().pending.is_empty());
+
+        // A deferred sample must not suppress an idle stream heartbeat.
+        let idle = now + HEARTBEAT;
+        let next = idle + Duration::from_millis(3);
+        let heartbeat = video
+            .poll_at(idle, |_, _| Ok(Reply::VideoDeferred(next)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(heartbeat.len(), HEADER);
+        assert_eq!(video.next, next);
+        let mut budget = video.subscription.budget.lock().unwrap();
+        assert_eq!(budget.pending.len(), 1);
+        budget.pending[0].size = MAX_UNCONFIRMED_BYTES;
+        drop(budget);
+        assert!(
+            video
+                .poll_at(next, |_, _| panic!("no credit"))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn only_a_real_outstanding_receipt_returns_credit() {
