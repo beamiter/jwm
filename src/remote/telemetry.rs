@@ -9,10 +9,13 @@ pub(super) const QUANTILE_POLICY: &str =
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct TimingDistribution {
+    /// Number of recent observations used for the percentiles, at most 128.
     pub samples: usize,
     pub p50_ms: Option<f64>,
     pub p95_ms: Option<f64>,
     pub p99_ms: Option<f64>,
+    /// Maximum over the entire reporting window, including older observations.
+    pub window_max_ms: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -20,16 +23,17 @@ pub struct StageTiming {
     /// Mean over all observations in this window, in milliseconds.
     pub mean: Option<f64>,
     pub observations: u64,
-    /// Quantiles over the most recent 128 observations in this window.
+    /// Recent percentiles and the maximum for the entire window.
     pub quantiles: TimingDistribution,
 }
 
-/// Exact nearest-rank quantiles of the most recent observations in a window.
+/// Keep the peak even after a long stall falls out of the percentile sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct StageSamples {
     micros: [u64; 128],
     count: usize,
     next: usize,
+    window_max_micros: u64,
 }
 
 impl Default for StageSamples {
@@ -38,6 +42,7 @@ impl Default for StageSamples {
             micros: [0; 128],
             count: 0,
             next: 0,
+            window_max_micros: 0,
         }
     }
 }
@@ -49,7 +54,9 @@ impl StageSamples {
     }
 
     pub(super) fn record(&mut self, elapsed: Duration) {
-        self.micros[self.next] = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+        let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+        self.micros[self.next] = micros;
+        self.window_max_micros = self.window_max_micros.max(micros);
         self.next = (self.next + 1) % self.micros.len();
         self.count = (self.count + 1).min(self.micros.len());
     }
@@ -70,6 +77,7 @@ impl StageSamples {
             p50_ms: percentile(50),
             p95_ms: percentile(95),
             p99_ms: percentile(99),
+            window_max_ms: (self.count != 0).then_some(self.window_max_micros as f64 / 1000.0),
         }
     }
 }
@@ -203,6 +211,36 @@ impl NativeStageStats {
             .collect();
         (!stages.is_empty()).then_some(serde_json::Value::Object(stages))
     }
+}
+
+#[test]
+fn window_peak_survives_percentile_ring_wrap() {
+    let mut stats = StageStats::default();
+    stats.record(Duration::from_micros(1_685_960));
+    for _ in 0..128 {
+        stats.record(Duration::from_millis(1));
+    }
+    let report = stats.snapshot();
+    assert_eq!(report.observations, 129);
+    assert_eq!(report.quantiles.samples, 128);
+    assert_eq!(report.quantiles.p99_ms, Some(1.0));
+    assert_eq!(report.quantiles.window_max_ms, Some(1685.96));
+    assert_eq!(stats.json()["quantiles"]["window_max_ms"], 1685.96);
+}
+
+#[test]
+fn window_peak_resets_and_distinguishes_empty_from_zero() {
+    let mut samples = StageSamples::default();
+    samples.record(Duration::from_millis(1));
+    samples.record(Duration::from_millis(5));
+    let previous = std::mem::take(&mut samples);
+    assert_eq!(previous.json()["window_max_ms"], 5.0);
+    assert_eq!(
+        samples.json().get("window_max_ms"),
+        Some(&serde_json::Value::Null)
+    );
+    samples.record(Duration::ZERO);
+    assert_eq!(samples.json()["window_max_ms"], 0.0);
 }
 
 #[cfg(all(test, feature = "remote-h264"))]

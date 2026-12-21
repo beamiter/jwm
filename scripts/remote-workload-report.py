@@ -50,7 +50,19 @@ X11_PREPARATION_STAGES = ('x11_cpu_prepare_ms', 'x11_presenter_submit_ms')
 X11_PREPARATION_COUNTS = ('scheduled', 'prepared', 'submitted', 'fallbacks', 'stale')
 OPTIONAL_VIEWER_STAGES = (NATIVE_VIEWER_STAGE, 'frame_header_wait_ms',
                           'frame_body_receive_ms', 'frame_authentication_ms',
+                          'sender_ack_queue_ms', 'sender_ack_write_ms',
                           DIRECT_MAP_STAGE, *X11_PREPARATION_STAGES)
+# The first duration is the ranking key. Only these numeric fields may be
+# copied from a frame into a report, even if later builds emit extra data.
+HOST_TAILS = {
+    'slowest_ack': (('send_to_ack_ms', 'capture_start_to_ack_ms'), ('retired', 'bytes')),
+    'oldest_pending_frame': (('age_ms',), ('bytes',)),
+}
+HOST_TAIL_COUNTERS = ('sent', 'drawn_acks', 'backpressure_skipped', 'outstanding', 'max_outstanding')
+VIEWER_TAILS = {
+    'longest_presentation_gap': (('gap_ms', 'decode_ms', 'presentation_queue_ms',
+                                  'presentation_completion_ms'), ('previous_sequence',)),
+}
 NATIVE_RENDER_STAGES = (
     'va_surface_wait_ms', 'va_frame_export_ms', 'rgb_target_allocation_ms',
     'egl_prepare_and_submit_ms', 'egl_fence_wait_ms',
@@ -126,6 +138,11 @@ def stage_quantile_count(item, stage, nullable_mean=False):
             number(value, stage + '.quantile')
         if values != sorted(values):
             raise ValueError('quantiles out of order')
+    if 'window_max_ms' in quantiles:
+        maximum = quantiles['window_max_ms']
+        if (not count and maximum is not None) or (
+                count and number(maximum, stage + '.window_max_ms') < values[-1]):
+            raise ValueError('window maximum inconsistent with quantiles')
     return count
 
 
@@ -237,7 +254,7 @@ def read_windows(path):
             continue
         for field in COUNTERS:
             number(value.get(field), field, integer=True)
-        for field in OPTIONAL_COUNTERS:
+        for field in (*OPTIONAL_COUNTERS, 'outstanding', 'max_outstanding'):
             if field in value:
                 number(value[field], field, integer=True)
         if 'x11_capture' in value:
@@ -348,6 +365,56 @@ def read_viewer_windows(path):
     return windows
 
 
+def summarize_tails(windows, fields, counters):
+    tails = {}
+    for name, (durations, counts) in fields.items():
+        identifiers = ('source_epoch', 'geometry_epoch', 'sequence', *counts)
+        rank_by = durations[0]
+        reported = observed = 0
+        worst = None
+        for index, window in enumerate(windows, 1):
+            if name not in window:
+                continue
+            reported += 1
+            row = window[name]
+            if row is None:
+                continue
+            if not isinstance(row, dict):
+                raise ValueError('invalid ' + name)
+            observed += 1
+            for key in identifiers:
+                value = number(row.get(key), name + '.' + key, integer=True)
+                if value >= 2**64 or (key in ('bytes', 'retired') and not value):
+                    raise ValueError('invalid ' + name + '.' + key)
+            for key in durations:
+                number(row.get(key), name + '.' + key)
+            if name == 'slowest_ack' and row['send_to_ack_ms'] > row['capture_start_to_ack_ms']:
+                raise ValueError('invalid ACK timing order')
+            if name == 'longest_presentation_gap' and row['previous_sequence'] >= row['sequence']:
+                raise ValueError('invalid presentation sequence order')
+            if worst is None or row[rank_by] > worst[rank_by]:
+                worst = {key: row[key] for key in (*identifiers, *durations)}
+                worst['window_number'] = index
+                worst['window_seconds'] = window['window_seconds']
+                worst['window_counts'] = {key: window[key] for key in counters if key in window}
+        if reported:
+            tails[name] = dict(reported_windows=reported, observed_windows=observed, worst=worst)
+    return tails
+
+
+def summarize_quantiles(reported):
+    observed = [item['quantiles'] for item in reported if item['quantiles']['samples']]
+    result = {
+        'max_reported_window_recent_p95_ms': max((q['p95_ms'] for q in observed), default=None),
+        'max_reported_window_recent_p99_ms': max((q['p99_ms'] for q in observed), default=None),
+        'whole_run_percentiles': None,
+    }
+    maxima = [q['window_max_ms'] for q in observed if 'window_max_ms' in q]
+    if maxima:
+        result.update(windows_with_max_ms=len(maxima), max_reported_window_max_ms=max(maxima))
+    return result
+
+
 def summarize_observations(reported):
     observed = [item for item in reported if item['observations'] > 0]
     count = sum(item['observations'] for item in observed)
@@ -358,9 +425,7 @@ def summarize_observations(reported):
                                            for item in observed) if count else None),
         'mean_denominator': 'observations',
         'window_means_range_ms': [min(means), max(means)] if means else None,
-        'max_reported_window_recent_p95_ms': max(
-            (item['quantiles']['p95_ms'] for item in observed), default=None),
-        'whole_run_percentiles': None,
+        **summarize_quantiles(observed),
     }
 
 
@@ -396,6 +461,8 @@ def summarize_viewer(windows, host):
         'stages': {stage: summarize_observations(window['stages'][stage] for window in windows)
                    for stage in VIEWER_STAGES},
     }
+    if tails := summarize_tails(windows, VIEWER_TAILS, VIEWER_COUNTERS):
+        summary['tail_diagnostics'] = tails
     native_windows = [window for window in windows if 'native_presented' in window]
     if native_windows:
         summary['native_presentation'] = {
@@ -547,8 +614,6 @@ def summarize(windows, ignored, workload, run_id):
             continue
         means = [w['stages'][stage]['mean'] for w in applicable
                  if w['stages'][stage]['quantiles']['samples'] > 0]
-        q95 = [w['stages'][stage]['quantiles']['p95_ms'] for w in applicable
-               if w['stages'][stage]['quantiles']['samples'] > 0]
         counter = COUNTS.get(stage) or OPTIONAL_STAGES.get(stage)
         count = totals[counter] if counter else None
         stages[stage] = {
@@ -556,8 +621,7 @@ def summarize(windows, ignored, workload, run_id):
                                            if count else None),
             'mean_denominator': counter,
             'window_means_range_ms': [min(means), max(means)] if means else None,
-            'max_reported_window_recent_p95_ms': max(q95) if q95 else None,
-            'whole_run_percentiles': None,
+            **summarize_quantiles(w['stages'][stage] for w in applicable),
         }
     report = {
         'schema_version': 1, 'kind': 'jwm_remote_workload_report',
@@ -573,11 +637,14 @@ def summarize(windows, ignored, workload, run_id):
         'limitations': [
             'ACK timing is not physical key-to-photon latency or network RTT.',
             'Recent per-window quantiles cannot reconstruct whole-run percentiles.',
+            'Window numbers are local to each endpoint. Presentation gaps can include idle time.',
             'Stages overlap and have different denominators; do not add their means.',
             'Mode, GPU synchronization and readback subdivision require separate capture traces.',
             'No competitor ranking, hardware target or end-to-end acceptance is inferred.',
         ],
     }
+    if tails := summarize_tails(windows, HOST_TAILS, HOST_TAIL_COUNTERS):
+        report['tail_diagnostics'] = tails
     if counter_windows:
         report['counter_windows'] = counter_windows
     if (x11_capture := summarize_x11_capture(windows)) is not None:

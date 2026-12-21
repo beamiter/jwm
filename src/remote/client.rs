@@ -5062,6 +5062,7 @@ struct ClientTelemetryWindow {
     decode_queue_records: usize,
     decode_queue_bytes: usize,
     last_frame: Option<super::engine::ViewerFrameScope>,
+    longest_presentation_gap: Option<PresentationGap>,
     last_viewport_revision: Option<u64>,
     last_presentation_path: Option<&'static str>,
     native_presented: u64,
@@ -5189,6 +5190,8 @@ impl HardwareRgbStats {
 struct ViewerSendStats {
     control_wait: super::telemetry::StageStats,
     input_wait: super::telemetry::StageStats,
+    ack_wait: super::telemetry::StageStats,
+    ack_write: super::telemetry::StageStats,
     bulk_wait: super::telemetry::StageStats,
     control_write: super::telemetry::StageStats,
     bulk_write: super::telemetry::StageStats,
@@ -5224,6 +5227,10 @@ impl ViewerSendStats {
         ) {
             self.input_wait.record(timing.queue_wait);
         }
+        if kind == MessageKind::FrameAck {
+            self.ack_wait.record(timing.queue_wait);
+            self.ack_write.record(timing.write_elapsed);
+        }
         self.oldest_queued.record(timing.oldest_queued);
         self.control_records = self.control_records.max(timing.control_records);
         self.bulk_records = self.bulk_records.max(timing.bulk_records);
@@ -5252,13 +5259,46 @@ impl ClientTelemetryWindow {
     }
 }
 
+// Keep one completion across reporting boundaries. A gap includes idle time
+// and any superseded frames, so it does not by itself establish a stall.
+#[derive(Default)]
+struct PresentationHistory {
+    awaiting: Option<(u64, Instant)>,
+    previous: Option<(DrawnScope, Instant)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PresentationGap {
+    scope: DrawnScope,
+    previous_sequence: u64,
+    gap: Duration,
+    decode: Duration,
+    queue: Duration,
+    completion: Duration,
+}
+
+impl PresentationGap {
+    fn json(self) -> serde_json::Value {
+        serde_json::json!({
+            "source_epoch": self.scope.source_epoch,
+            "geometry_epoch": self.scope.geometry_epoch,
+            "sequence": self.scope.frame_sequence,
+            "previous_sequence": self.previous_sequence,
+            "gap_ms": self.gap.as_secs_f64() * 1000.0,
+            "decode_ms": self.decode.as_secs_f64() * 1000.0,
+            "presentation_queue_ms": self.queue.as_secs_f64() * 1000.0,
+            "presentation_completion_ms": self.completion.as_secs_f64() * 1000.0,
+        })
+    }
+}
+
 #[derive(Default)]
 struct ClientTelemetry {
     detailed: bool,
     video_feedback: bool,
     window: Mutex<ClientTelemetryWindow>,
     last_cursor: Mutex<Option<(u64, Instant)>>,
-    awaiting_presentation: Mutex<Option<(u64, Instant)>>,
+    presentation: Mutex<PresentationHistory>,
 }
 
 impl ClientTelemetry {
@@ -5345,7 +5385,10 @@ impl ClientTelemetry {
 
     fn expect_first_frame(&self, epoch: u64, now: Instant) {
         if self.detailed {
-            *self.awaiting_presentation.lock().unwrap() = Some((epoch, now));
+            *self.presentation.lock().unwrap() = PresentationHistory {
+                awaiting: Some((epoch, now)),
+                previous: None,
+            };
         }
     }
 
@@ -5353,8 +5396,38 @@ impl ClientTelemetry {
         if !self.detailed {
             return;
         }
-        let mut awaiting = self.awaiting_presentation.lock().unwrap();
+        let mut history = self.presentation.lock().unwrap();
         let mut window = self.lock_window();
+        let scope = DrawnScope {
+            source_epoch: timing.source_epoch,
+            geometry_epoch: timing.geometry_epoch,
+            frame_sequence: timing.sequence,
+        };
+        let current = (timing.purpose == FramePurpose::Video).then_some((scope, finished));
+        if let Some((previous, end)) = history.previous
+            && current.is_some()
+            && previous.source_epoch == scope.source_epoch
+            && previous.geometry_epoch == scope.geometry_epoch
+            && previous.frame_sequence < scope.frame_sequence
+        {
+            let gap = finished.saturating_duration_since(end);
+            if window
+                .longest_presentation_gap
+                .is_none_or(|old| old.gap < gap)
+            {
+                window.longest_presentation_gap = Some(PresentationGap {
+                    scope,
+                    previous_sequence: previous.frame_sequence,
+                    gap,
+                    decode: timing.decode_elapsed,
+                    queue: timing
+                        .draw_started
+                        .saturating_duration_since(timing.ready_at),
+                    completion: finished.saturating_duration_since(timing.draw_started),
+                });
+            }
+        }
+        history.previous = current;
         window.last_viewport_revision = Some(timing.viewport_revision);
         window.last_presentation_path = Some(timing.presentation_path);
         if matches!(
@@ -5363,7 +5436,7 @@ impl ClientTelemetry {
         ) {
             window.native_presented = window.native_presented.saturating_add(1);
         }
-        if let Some((epoch, started)) = *awaiting
+        if let Some((epoch, started)) = history.awaiting
             && epoch == timing.source_epoch
         {
             let elapsed = finished.saturating_duration_since(started);
@@ -5372,7 +5445,7 @@ impl ClientTelemetry {
             } else {
                 window.source_switch_presentation.record(elapsed);
             }
-            *awaiting = None;
+            history.awaiting = None;
         }
     }
 
@@ -5579,6 +5652,7 @@ impl ClientTelemetryReport {
             "final": final_report,
             "received": window.received, "decoded": window.decoded, "replaced": window.replaced,
             "drawn": window.drawn, "acked": window.acked, "last_frame": window.last_frame,
+            "longest_presentation_gap": window.longest_presentation_gap.map(PresentationGap::json),
             "last_viewport_revision": window.last_viewport_revision,
             "last_presentation_path": window.last_presentation_path,
             "native_presented": window.native_presented,
@@ -5624,6 +5698,8 @@ impl ClientTelemetryReport {
                 "frame_authentication_ms": window.frame_authentication.json(),
                 "sender_control_queue_ms": window.sender.control_wait.json(),
                 "sender_input_queue_ms": window.sender.input_wait.json(),
+                "sender_ack_queue_ms": window.sender.ack_wait.json(),
+                "sender_ack_write_ms": window.sender.ack_write.json(),
                 "sender_bulk_queue_ms": window.sender.bulk_wait.json(),
                 "sender_control_write_ms": window.sender.control_write.json(),
                 "sender_bulk_write_ms": window.sender.bulk_write.json(),
@@ -10580,6 +10656,86 @@ pub(super) mod tests {
         assert_eq!(kind, MessageKind::FrameAck);
         assert_eq!(decode_source_frame_ack(&payload).unwrap().1, 42);
         assert!(reader.read_message().is_err());
+    }
+
+    #[test]
+    fn presentation_gap_crosses_windows_but_never_crosses_scope_or_repair() {
+        let telemetry = ClientTelemetry {
+            detailed: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let present = |sequence, source_epoch, geometry_epoch, purpose, ms| {
+            let finished = start + Duration::from_millis(ms);
+            telemetry.record_presented_scope(
+                &PendingFrameTiming {
+                    purpose,
+                    source_size: (1, 1),
+                    viewport_revision: 0,
+                    source_epoch,
+                    geometry_epoch,
+                    sequence,
+                    ready_at: finished - Duration::from_millis(6),
+                    decode_elapsed: Duration::from_millis(2),
+                    draw_started: finished - Duration::from_millis(4),
+                    presentation_path: "rgb",
+                },
+                finished,
+            );
+        };
+        present(10, 1, 1, FramePurpose::Video, 100);
+        assert!(telemetry.take_window().longest_presentation_gap.is_none());
+        present(12, 1, 1, FramePurpose::Video, 400);
+        present(13, 1, 1, FramePurpose::Video, 425);
+        present(14, 1, 2, FramePurpose::Video, 900);
+        present(15, 2, 2, FramePurpose::Video, 1500);
+        present(16, 2, 2, FramePurpose::VisualRepair, 2500);
+        present(17, 2, 2, FramePurpose::Video, 3800);
+        for kind in [
+            MessageKind::InputBatch,
+            MessageKind::FrameAck,
+            MessageKind::Clipboard,
+        ] {
+            telemetry.record_send(
+                kind,
+                super::super::sender::SendTiming {
+                    queue_wait: Duration::from_millis(3),
+                    write_elapsed: Duration::from_millis(1),
+                    control_records: 1,
+                    bulk_records: 0,
+                    control_bytes: 42,
+                    bulk_bytes: 0,
+                    oldest_queued: Duration::from_millis(3),
+                },
+            );
+        }
+        let json = ClientTelemetryReport {
+            window: telemetry.take_window(),
+            elapsed: TELEMETRY_INTERVAL,
+        }
+        .json(
+            ViewerTelemetryContext {
+                correlation_id: 1,
+                backend: ViewerBackend::X11,
+                negotiated_codec: FrameCodec::JpegTiles,
+                limits: Default::default(),
+                input_mode: "view-only",
+            },
+            false,
+        );
+        assert_eq!(
+            json["longest_presentation_gap"],
+            serde_json::json!({
+                "source_epoch": 1, "geometry_epoch": 1, "previous_sequence": 10, "sequence": 12,
+                "gap_ms": 300.0, "decode_ms": 2.0, "presentation_queue_ms": 2.0,
+                "presentation_completion_ms": 4.0,
+            })
+        );
+        assert_eq!(json["stages"]["sender_control_queue_ms"]["observations"], 2);
+        assert_eq!(json["stages"]["sender_ack_queue_ms"]["observations"], 1);
+        assert_eq!(json["stages"]["sender_ack_queue_ms"]["mean"], 3.0);
+        assert_eq!(json["stages"]["sender_ack_write_ms"]["mean"], 1.0);
+        assert!(telemetry.take_window().longest_presentation_gap.is_none());
     }
 
     #[test]

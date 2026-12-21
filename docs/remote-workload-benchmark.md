@@ -155,9 +155,20 @@ Report interpretation:
   waiting for preparation and submission. The preparation counts can cross
   window boundaries.
 - Stage quantiles cover the **most recent 128 observations per stage per window**.
-  `max_reported_window_recent_p95_ms` is the largest such window p95, not a
-  whole-run p95. Whole-run percentiles remain null. Archive raw observations if
-  a later instrumentation version supports exact run-level percentiles.
+  `max_reported_window_recent_p95_ms` and `max_reported_window_recent_p99_ms`
+  are the highest individual window percentiles. Whole-run percentiles remain
+  null. `max_reported_window_max_ms` includes the peak across all observations
+  in instrumented windows. `windows_with_max_ms` counts nonempty windows
+  that supplied a peak. Older logs can lack these measurements.
+- Host `tail_diagnostics` ranks `slowest_ack` by send-to-ACK duration and
+  `oldest_pending_frame` by age when sampled. Viewer
+  `viewer.tail_diagnostics.longest_presentation_gap` ranks completion gaps.
+  Each entry counts windows reporting the field and windows with a sample.
+  Its `worst` record includes the frame identifiers and local window counts.
+  Compare session, source epoch, geometry epoch and sequence across endpoints.
+  Window numbers start at one independently on each end. The largest events
+  may involve different frames. Check for a stationary source before treating
+  a large gap as a freeze. See [timing definitions](remote-control.md#machine-readable-pipeline-timings).
 - Stages overlap and have different denominators. Do not sum their means.
   Capture-start-to-ACK includes capture and viewer drawing; send-to-ACK also
   includes viewer work. Neither is network RTT or physical input-to-display.

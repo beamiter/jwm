@@ -227,7 +227,12 @@ pub(super) enum Pressure {
 }
 
 impl Observation {
-    fn pressure(&self, frame_period_ms: f64, viewer_can_restore_size: bool) -> Option<Pressure> {
+    fn pressure(
+        &self,
+        frame_period_ms: f64,
+        viewer_can_restore_size: bool,
+        at_fps_floor: bool,
+    ) -> Option<Pressure> {
         if self.captured < 12 || self.sent < 12 {
             return None;
         }
@@ -261,12 +266,24 @@ impl Observation {
                 .max(viewer.queue_ms)
                 .max(viewer.presentation_ms)
         });
-        if viewer_peak.is_some_and(|peak| peak > frame_period_ms * 0.7) {
+        let credit_pressure = self.credit_wait_ms > frame_period_ms * 0.55
+            || self.backpressure_skips > self.captured / 4;
+        // At the FPS floor a viewer decision would sacrifice spatial detail.
+        // A busy decoder may still keep pace at this lower rate. Require an
+        // over-budget decode or corroborating backpressure in *each* window,
+        // so a slow presentation cannot prime the next resize.
+        let viewer_pressure = if at_fps_floor {
+            self.viewer.is_some_and(|viewer| {
+                viewer.decode_ms >= frame_period_ms
+                    || (viewer.decode_ms > frame_period_ms * 0.7 && credit_pressure)
+            })
+        } else {
+            viewer_peak.is_some_and(|peak| peak > frame_period_ms * 0.7)
+        };
+        if viewer_pressure {
             return Some(Pressure::Viewer);
         }
-        if self.credit_wait_ms > frame_period_ms * 0.55
-            || self.backpressure_skips > self.captured / 4
-        {
+        if credit_pressure {
             return Some(Pressure::Credit);
         }
         (host_has_headroom
@@ -330,8 +347,11 @@ impl Governor {
             return None;
         }
         let period_ms = 1000.0 / f64::from(self.rate.fps);
-        let pressure =
-            observation.pressure(period_ms, self.resolution > self.host_resolution_floor);
+        let pressure = observation.pressure(
+            period_ms,
+            self.resolution > self.host_resolution_floor,
+            self.rate.fps <= self.policy.fps_floor(),
+        );
         self.windows = if self.previous == pressure {
             self.windows.saturating_add(1)
         } else {
@@ -377,15 +397,12 @@ impl Governor {
             {
                 self.lower_fps();
                 let host_pressure = matches!(pressure, Pressure::Capture | Pressure::Encode);
-                let decode_pressure = pressure == Pressure::Viewer
-                    && observation
-                        .viewer
-                        .is_some_and(|viewer| viewer.decode_ms > period_ms * 0.7);
                 if self.rate == old_rate
                     && self.policy != Policy::Text
                     && let Some(next) =
                         resolution_base.and_then(|base| self.resolution.smaller(base))
-                    && (host_pressure || (decode_pressure && next <= self.viewer_resolution_floor))
+                    && (host_pressure
+                        || (pressure == Pressure::Viewer && next <= self.viewer_resolution_floor))
                 {
                     self.resolution = next;
                     if host_pressure {
@@ -556,11 +573,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn viewer_decode_recovery_can_restore_size_while_cpu_upscale_is_slow() {
-        let mut governor = Governor::new(Policy::Motion, 24);
-        let base = Some((1280, 800));
-        let viewer = |decode_ms, presentation_ms| Observation {
+    fn viewer(decode_ms: f64, presentation_ms: f64) -> Observation {
+        Observation {
             feedback_expected: true,
             viewer: Some(ViewerLoad {
                 samples: 60,
@@ -569,7 +583,53 @@ mod tests {
                 presentation_ms,
             }),
             ..observation(2.0, 1.0)
-        };
+        }
+    }
+
+    #[test]
+    fn viewer_that_keeps_up_after_rate_reduction_retains_detail() {
+        let mut governor = Governor::new(Policy::Motion, 30);
+        let base = Some((960, 640));
+        // Mean decode timings from the Blender NVENC ABBA trial 02. After
+        // dropping to 24 FPS, decode fits the 41.67 ms period and skips stop.
+        let actions = [3.76, 3.70, 34.84, 37.49, 37.19, 37.14, 37.08, 37.19]
+            .into_iter()
+            .filter_map(|decode| governor.observe(viewer(decode, 1.6), base))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actions,
+            [(Pressure::Viewer, Decision::Rate(Rate::fixed(24)))]
+        );
+    }
+
+    #[test]
+    fn viewer_resize_requires_consecutive_decode_overload_at_the_fps_floor() {
+        let base = Some((1280, 800));
+        let expected = Some((
+            Pressure::Viewer,
+            Decision::Resolution(Resolution::ThreeQuarters),
+        ));
+        for (decode, wait, skips) in [(42.0, 0.0, 0), (37.0, 24.0, 0), (37.0, 0.0, 16)] {
+            let mut governor = Governor::new(Policy::Motion, 24);
+            let overloaded = || Observation {
+                credit_wait_ms: wait,
+                backpressure_skips: skips,
+                ..viewer(decode, 1.6)
+            };
+            for _ in 0..4 {
+                assert!(governor.observe(viewer(4.0, 50.0), base).is_none());
+            }
+            assert!(governor.observe(overloaded(), base).is_none());
+            assert!(governor.observe(viewer(37.0, 1.6), base).is_none());
+            assert!(governor.observe(overloaded(), base).is_none());
+            assert_eq!(governor.observe(overloaded(), base), expected);
+        }
+    }
+
+    #[test]
+    fn viewer_decode_recovery_can_restore_size_while_cpu_upscale_is_slow() {
+        let mut governor = Governor::new(Policy::Motion, 24);
+        let base = Some((1280, 800));
         let down = (0..8)
             .filter_map(|_| governor.observe(viewer(50.0, 5.0), base))
             .collect::<Vec<_>>();
@@ -619,18 +679,8 @@ mod tests {
     fn slow_presentation_cannot_reduce_size_or_undo_a_host_reduction() {
         let mut governor = Governor::new(Policy::Motion, 24);
         let base = Some((1280, 800));
-        let slow_presentation = || Observation {
-            feedback_expected: true,
-            viewer: Some(ViewerLoad {
-                samples: 60,
-                decode_ms: 4.0,
-                queue_ms: 2.0,
-                presentation_ms: 42.0,
-            }),
-            ..observation(2.0, 1.0)
-        };
         for _ in 0..10 {
-            assert!(governor.observe(slow_presentation(), base).is_none());
+            assert!(governor.observe(viewer(4.0, 42.0), base).is_none());
         }
         assert!(governor.observe(observation(45.0, 1.0), base).is_none());
         assert_eq!(
@@ -641,7 +691,7 @@ mod tests {
             ))
         );
         for _ in 0..10 {
-            assert!(governor.observe(slow_presentation(), base).is_none());
+            assert!(governor.observe(viewer(4.0, 42.0), base).is_none());
         }
     }
 

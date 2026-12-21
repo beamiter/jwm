@@ -8,6 +8,8 @@
 //! the right filter for a pure reduction, needs no floating point, and splits
 //! into two passes. Large frames use a persistent bounded worker pool; small
 //! frames stay serial. Neither path creates threads or scratch per frame.
+//! Exact 1/2, 2/3 and 3/4 reductions fuse both passes within small blocks,
+//! bypassing the intermediate frame and cached weight tables.
 
 use image::RgbImage;
 use rayon::prelude::*;
@@ -109,7 +111,7 @@ impl CpuScaler {
         width: u32,
         height: u32,
         mut output: Vec<u8>,
-        allow_half_fast: bool,
+        allow_fast: bool,
     ) -> RgbImage {
         let dimensions = (image.width(), image.height(), width, height);
         let (source_width, source_height) = (image.width() as usize, image.height() as usize);
@@ -141,22 +143,34 @@ impl CpuScaler {
             .as_ref()
             .map_or(1, rayon::ThreadPool::current_num_threads);
         let pool = self.pool.as_ref().filter(|_| parallel);
-        if allow_half_fast && source_width == width * 2 && source_height == height * 2 {
+        // Independent source blocks of 2x2, 3x3 or 4x4 produce 1x1, 2x2 or
+        // 3x3 pixels. Keep each complete block on one worker, even when the
+        // task split would otherwise land in the middle of a block.
+        let block = (1..=3).find(|&n| {
+            source_width * n == width * (n + 1) && source_height * n == height * (n + 1)
+        });
+        if allow_fast && let Some(block) = block {
             let stride = width * 3;
             output.resize(height * stride, 0);
+            let scale = |source: &[u8], target: &mut [u8]| match block {
+                1 => shrink_half(source, target, stride),
+                2 => shrink_block::<3, 2>(source, target, stride),
+                3 => shrink_block::<4, 3>(source, target, stride),
+                _ => unreachable!(),
+            };
             if let Some(pool) = pool {
-                let rows_per_chunk = height.div_ceil(workers);
+                let groups = (height / block).div_ceil(workers);
                 pool.install(|| {
                     output
-                        .par_chunks_mut(rows_per_chunk * stride)
+                        .par_chunks_mut(groups * block * stride)
                         .enumerate()
                         .for_each(|(chunk, target)| {
-                            let start = chunk * rows_per_chunk * stride * 4;
-                            shrink_half(&image.as_raw()[start..], target, stride);
+                            let start = chunk * groups * (block + 1) * source_width * 3;
+                            scale(&image.as_raw()[start..], target);
                         });
                 });
             } else {
-                shrink_half(image.as_raw(), &mut output, stride);
+                scale(image.as_raw(), &mut output);
             }
             return RgbImage::from_raw(width as u32, height as u32, output)
                 .expect("output buffer matches its dimensions");
@@ -235,14 +249,61 @@ fn shrink_half(source: &[u8], output: &mut [u8], stride: usize) {
     {
         let (top, bottom) = rows.split_at(stride * 2);
         for ((pixel, top), bottom) in destination
-            .chunks_exact_mut(3)
-            .zip(top.chunks_exact(6))
-            .zip(bottom.chunks_exact(6))
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(top.as_chunks::<6>().0)
+            .zip(bottom.as_chunks::<6>().0)
         {
             for channel in 0..3 {
                 let first = rounded_mean(top[channel], top[channel + 3]);
                 let second = rounded_mean(bottom[channel], bottom[channel + 3]);
                 pixel[channel] = rounded_mean(first, second);
+            }
+        }
+    }
+}
+
+// In each S -> S-1 group, output i covers (S-1-i)/S of sample i and
+// (i+1)/S of its neighbour. Quarters are exact in Q16. Thirds have no
+// half-integer ties and Q16 truncation shifts a channel by at most 255/65536,
+// well below the 1/6 needed to change rounding. As with shrink_half, round
+// after each axis to match the general two-pass filter byte for byte.
+#[inline]
+fn blend<const S: usize>(i: usize, a: u8, b: u8) -> u8 {
+    let right = (i + 1) as u16;
+    let left = S as u16 - right;
+    ((left * u16::from(a) + right * u16::from(b) + S as u16 / 2) / S as u16) as u8
+}
+
+fn shrink_block<const S: usize, const D: usize>(source: &[u8], output: &mut [u8], stride: usize) {
+    debug_assert_eq!(S, D + 1);
+    // Group consecutive RGB pixels within each scanline. The exact ratio
+    // guarantees both dimensions are divisible by their block sizes.
+    let source = source.as_chunks::<3>().0.as_chunks::<S>().0;
+    let output = output.as_chunks_mut::<3>().0.as_chunks_mut::<D>().0;
+    let blocks = stride / (3 * D);
+    for (src, dst) in source
+        .chunks_exact(blocks * S)
+        .zip(output.chunks_exact_mut(blocks * D))
+    {
+        for b in 0..blocks {
+            let mut rows = [[[0; 3]; D]; S];
+            for (r, horizontal) in rows.iter_mut().enumerate() {
+                let input = &src[r * blocks + b];
+                for (x, pixel) in horizontal.iter_mut().enumerate() {
+                    for c in 0..3 {
+                        pixel[c] = blend::<S>(x, input[x][c], input[x + 1][c]);
+                    }
+                }
+            }
+            for y in 0..D {
+                let output = &mut dst[y * blocks + b];
+                for (x, pixel) in output.iter_mut().enumerate() {
+                    for c in 0..3 {
+                        pixel[c] = blend::<S>(y, rows[y][x][c], rows[y + 1][x][c]);
+                    }
+                }
             }
         }
     }
@@ -292,7 +353,7 @@ fn area_downscale(image: &RgbImage, width: u32, height: u32) -> RgbImage {
 }
 
 fn shrink_row(row: &[u8], out_row: &mut [u8], columns: &Spans) {
-    for (output, pixel) in out_row.chunks_exact_mut(3).enumerate() {
+    for (output, pixel) in out_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
         let (start, weights) = columns.of(output);
         let mut sums = [ONE / 2; 3];
         for (k, &weight) in weights.iter().enumerate() {
@@ -389,7 +450,7 @@ mod tests {
         assert!(fallback.pool.is_none());
     }
 
-    fn half_test_source(width: u32, height: u32) -> RgbImage {
+    fn test_source(width: u32, height: u32) -> RgbImage {
         RgbImage::from_fn(width, height, |x, y| {
             Rgb([
                 (x.wrapping_mul(31) ^ y) as u8,
@@ -400,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_half_fast_path_matches_two_pass_pixels_and_geometry_changes() {
+    fn fast_paths_match_two_pass_pixels_across_geometry_changes() {
         let mut baseline = CpuScaler::default();
         let mut candidate = CpuScaler::default();
         for (w, h, out_w, out_h) in [
@@ -410,9 +471,13 @@ mod tests {
             (130, 130, 65, 64),
             (1920, 1080, 960, 540),
             (38, 14, 19, 7),
+            (15, 12, 10, 9),  // different ratio on each axis
+            (17, 16, 12, 12), // rounded target
+            (16, 16, 12, 12),
+            (17, 16, 12, 12),
             (130, 130, 65, 64),
         ] {
-            let source = half_test_source(w, h);
+            let source = test_source(w, h);
             assert_eq!(
                 candidate.scale_into(&source, out_w, out_h, Vec::new()),
                 baseline.scale_with_policy(&source, out_w, out_h, Vec::new(), false)
@@ -429,38 +494,119 @@ mod tests {
     }
 
     #[test]
+    fn fractional_blends_match_fixed_point_for_all_channel_pairs() {
+        fn check<const S: usize>() {
+            let spans = Spans::new(S, S - 1);
+            for phase in 0..S - 1 {
+                let (start, weights) = spans.of(phase);
+                assert_eq!(start, phase);
+                for a in 0..=u8::MAX {
+                    for b in 0..=u8::MAX {
+                        let sum = ONE / 2 + weights[0] * u32::from(a) + weights[1] * u32::from(b);
+                        assert_eq!(blend::<S>(phase, a, b), (sum >> 16) as u8);
+                    }
+                }
+            }
+        }
+        check::<3>();
+        check::<4>();
+    }
+
+    #[test]
+    fn fractional_blocks_match_two_pass_without_frame_scratch() {
+        let mut baseline = serial_scaler();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let mut candidate = CpuScaler {
+            pool: Some(pool),
+            ..serial_scaler()
+        };
+        let mut buffer = Vec::new();
+        for (w, h, out_w, out_h) in [
+            (3, 3, 2, 2),
+            (4, 4, 3, 3),
+            (39, 21, 26, 14),
+            (68, 32, 51, 24),
+            // Uneven number of groups per worker, with a shorter final chunk.
+            (1026, 516, 684, 344),
+            (1024, 520, 768, 390),
+        ] {
+            let source = test_source(w, h);
+            let scaled = candidate.scale_into(&source, out_w, out_h, buffer);
+            assert_eq!(
+                scaled,
+                baseline.scale_with_policy(&source, out_w, out_h, Vec::new(), false)
+            );
+            assert!(candidate.spans.is_none());
+            assert!(candidate.narrow.is_empty());
+            assert!(candidate.accumulator.is_empty());
+            buffer = scaled.into_raw();
+        }
+    }
+
+    #[test]
     #[ignore = "release CPU stage benchmark; exact pixel comparison on paired samples"]
     fn benchmark_half_scaler_same_input_pairs() {
+        for (w, h, label) in [(640, 360, "small"), (3840, 2160, "uhd")] {
+            benchmark_pairs(
+                w,
+                h,
+                w / 2,
+                h / 2,
+                &format!("remote-half-scaling case={label}"),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "release CPU stage benchmark; exact pixel comparison on paired samples"]
+    fn benchmark_fractional_scaler_same_input_pairs() {
+        for (w, h, out_w, out_h) in [
+            (1920, 1080, 1280, 720),
+            (2560, 1440, 1920, 1080),
+            (3840, 2160, 2880, 1620),
+        ] {
+            benchmark_pairs(
+                w,
+                h,
+                out_w,
+                out_h,
+                &format!("remote-fractional-scaling target={out_w}x{out_h}"),
+            );
+        }
+    }
+
+    fn benchmark_pairs(w: u32, h: u32, out_w: u32, out_h: u32, label: &str) {
         use std::{hint::black_box, time::Instant};
 
-        for (w, h, label) in [(640, 360, "small"), (3840, 2160, "uhd")] {
-            let source = half_test_source(w, h);
-            let mut scalers = [CpuScaler::default(), CpuScaler::default()];
-            let mut output = [Vec::new(), Vec::new()];
-            for iteration in 0..36 {
-                let mut ns = [0; 2];
-                for index in [iteration % 2, (iteration + 1) % 2] {
-                    let buffer = std::mem::take(&mut output[index]);
-                    let start = Instant::now();
-                    let next = scalers[index].scale_with_policy(
-                        black_box(&source),
-                        w / 2,
-                        h / 2,
-                        buffer,
-                        index == 1,
-                    );
-                    ns[index] = start.elapsed().as_nanos();
-                    output[index] = black_box(next).into_raw();
-                }
-                assert_eq!(output[0], output[1]);
-                if iteration >= 4 {
-                    println!(
-                        "remote-half-scaling case={label} source={w}x{h} pair={} baseline_ns={} candidate_ns={}",
-                        iteration - 4,
-                        ns[0],
-                        ns[1]
-                    );
-                }
+        let source = test_source(w, h);
+        let mut scalers = [CpuScaler::default(), CpuScaler::default()];
+        let mut output = [Vec::new(), Vec::new()];
+        for iteration in 0..36 {
+            let mut ns = [0; 2];
+            for index in [iteration % 2, (iteration + 1) % 2] {
+                let buffer = std::mem::take(&mut output[index]);
+                let start = Instant::now();
+                let next = scalers[index].scale_with_policy(
+                    black_box(&source),
+                    out_w,
+                    out_h,
+                    buffer,
+                    index == 1,
+                );
+                ns[index] = start.elapsed().as_nanos();
+                output[index] = black_box(next).into_raw();
+            }
+            assert_eq!(output[0], output[1]);
+            if iteration >= 4 {
+                println!(
+                    "{label} source={w}x{h} pair={} baseline_ns={} candidate_ns={}",
+                    iteration - 4,
+                    ns[0],
+                    ns[1]
+                );
             }
         }
     }

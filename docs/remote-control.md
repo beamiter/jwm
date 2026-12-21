@@ -406,8 +406,13 @@ Decode feedback selects 12, 24, 30 or 60 fps targets at 480, 1400, 3800 or
 6000 kbps. When a picture arrives in multiple reads, the browser can
 estimate delivery capacity from real video bytes. A low rate holds back
 upgrades even when the current stream is smooth. A still desktop sends
-heartbeats. Two simultaneous streams are allowed. A busy
-worker, unsupported decoder or failed stream leaves JPEG polling available.
+heartbeats. Each receipt covers only pictures already drawn. A heartbeat
+can advance a receipt while the decoder has no outstanding pictures.
+After the first video draw, a picture still waiting for output 1.7 seconds
+after submission triggers recovery even if heartbeats continue. The browser
+pauses input until a fresh image arrives. Two simultaneous streams are
+allowed. A busy worker, unsupported decoder or failed stream leaves JPEG
+polling available.
 **流畅视频** switches streaming on or off for this session.
 
 Active JPEG polling targets a 110 ms period including transfer and decoding,
@@ -2695,6 +2700,31 @@ sequence to correlate records. Stage times use the recording process's
 monotonic clock. A host's `last_sent_frame` and a viewer's `last_frame` identify
 the last emitted and decoded frame in each window.
 
+To investigate a long pause, inspect these optional schema-1 fields.
+Each stores at most one observation per window. An empty observation is
+`null`.
+
+- Host `oldest_pending_frame` reports the oldest outstanding display credit
+  at sampling time. Its `age_ms` starts at credit reservation, so the frame
+  may still be in a socket write. The credit snapshot follows the counter
+  snapshot and can reflect concurrent progress.
+- Host `slowest_ack` identifies the drawn frame with the longest
+  `send_to_ack_ms` among ACKs received in this window. `retired` includes
+  any earlier frames covered by that cumulative ACK. Times and bytes
+  describe only the drawn frame.
+- Viewer `longest_presentation_gap` measures time between consecutive
+  video completions in the same source and geometry, including across
+  window boundaries. A repair or proof interrupts the pair. Its decode,
+  queue and completion durations belong to the later frame. The gap can
+  include an idle desktop, skipped frames and network delays.
+- Viewer `sender_ack_queue_ms` and `sender_ack_write_ms` isolate frame
+  acknowledgements within the existing control stages.
+
+Stage `quantiles.window_max_ms` tracks the full window, including peaks that
+have left the 128-sample percentile buffer. Use the
+[workload report](remote-workload-benchmark.md) to find these observations
+across a run.
+
 Viewer decode timing ends when a complete image is ready. Presentation queue
 timing ends at submission, and completion timing covers submission through
 the backend's ACK condition. The first presentation stage measures from the
@@ -2781,7 +2811,12 @@ includes the time to consume its event.
   apply to both axes after the host, viewer and decode limits. A reduced tier
   needs a long axis of at least 320 pixels and a short axis of at least 180.
   Sustained capture, encode or measured decode pressure can reduce the size
-  after FPS reaches the policy floor. Recovery restores bitrate, then size,
+  after FPS reaches the policy floor. A viewer-driven reduction needs two
+  consecutive windows with mean decode time at least one frame period, or
+  above 70% of that period with backpressure in the same window. Backpressure
+  means mean credit wait exceeds 55% of a period or skipped captures exceed
+  one quarter of completed captures. A decoder that keeps pace at the lower
+  FPS can therefore retain fine detail. Recovery restores bitrate, then size,
   then FPS. If decode recovers and viewer scaling remains slow, the host can
   restore a decode-driven size tier while keeping the slower FPS. An authorized
   source change or a new viewer bound starts at full size within the active
@@ -3195,6 +3230,12 @@ The pixmap uses MIT-SHM 1.2 for readback when available. If staging fails,
 including when the selected area exceeds the 64 MiB pixmap budget, the host
 falls back to direct core `GetImage`. `--scaling cpu` selects that direct path
 explicitly. Both paths scale on the CPU when needed.
+
+For exact 1/2, 2/3 or 3/4 reductions on both axes, the CPU area filter
+processes independent pixel blocks without writing an intermediate image.
+The filter preserves the horizontal and vertical rounding of the general
+two-pass path. Rounded dimensions and unequal ratios use the general path.
+See the [paired CPU measurements](benchmarks/remote-stream-quality/README.md#cpu-area-filter).
 
 On the viewer, `--scaling auto` uses CPU upscaling on NVIDIA screens. Viewer
 SHM uploads and the cursor renderer are still available. `--scaling gpu`
