@@ -97,6 +97,12 @@ pub(super) struct Identity {
     pub expires: SystemTime,
 }
 
+pub(super) fn certificate(phone: &SavedPhone) -> RemoteResult<Vec<u8>> {
+    let path = directory(&phone.target)?.join(format!("tls-{}.json", digest(&phone.host)));
+    let identity = read::<Identity>(&path)?.ok_or("Missing saved phone certificate.")?;
+    Ok(identity.certificate)
+}
+
 // Retain the same fingerprint across explicit starts. Renewal changes the
 // machine fingerprint, so the owner must scan again to grant access.
 pub(super) fn identity(
@@ -169,11 +175,33 @@ struct Pairing {
 pub(super) struct Browser {
     public_key: Vec<u8>,
     pub control: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(
+        default,
+        skip_serializing_if = "super::permissions::Permissions::empty"
+    )]
+    pub permissions: super::permissions::Permissions,
 }
 
 impl Browser {
     pub fn id(&self) -> String {
         digest(&self.public_key)[..10].to_owned()
+    }
+
+    fn valid_label(label: &str) -> bool {
+        label.chars().count() <= 32
+            && label
+                .chars()
+                .all(|c| c.is_alphanumeric() || " ._-".contains(c))
+    }
+
+    pub fn display_name(&self) -> String {
+        if self.label.is_empty() {
+            self.id()
+        } else {
+            format!("{} · {}", self.label, self.id())
+        }
     }
 }
 
@@ -198,6 +226,8 @@ impl Pairing {
             vec![Browser {
                 public_key: self.public_key.clone(),
                 control: self.control,
+                label: String::new(),
+                permissions: Default::default(),
             }]
         })
     }
@@ -210,6 +240,8 @@ impl Pairing {
             && members.iter().all(|member| {
                 member.public_key.len() == 65
                     && (!member.control || self.control)
+                    && Browser::valid_label(&member.label)
+                    && member.permissions.valid(member.control)
                     && ids.insert(member.id())
             })
     }
@@ -234,6 +266,7 @@ struct RouteHint {
     machine: String,
 }
 
+#[derive(Clone)]
 pub(super) struct SavedPhone {
     pub target: RelayTarget,
     pub host: String,
@@ -278,7 +311,9 @@ impl SavedPhone {
             // Keep the Hub from grabbing focus over the QR. The host drops
             // this connection when the invitation closes, even on lock.
             stream.set_read_timeout(Some(Duration::from_secs(130)))?;
-            let _ = stream.read(&mut [0])?;
+            if stream.read(&mut [0])? != 0 {
+                return Err("The display is busy or unavailable. End other desktop sharing before showing a QR code.".into());
+            }
         }
         Ok(true)
     }
@@ -295,6 +330,59 @@ impl SavedPhone {
         let _lock = lock_pairing(&dir)?;
         let path = dir.join("paired.json");
         revoke_member(&path, &self.binding, id)
+    }
+
+    fn update_member(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut Browser) -> RemoteResult<()>,
+    ) -> RemoteResult<()> {
+        let dir = directory(&self.target)?;
+        let _lock = lock_pairing(&dir)?;
+        let path = dir.join("paired.json");
+        let mut pairing = Pairing::matching(&path, &self.binding)?.ok_or("Pairing changed.")?;
+        let mut members = pairing.members();
+        let member = members
+            .iter_mut()
+            .find(|m| m.id() == id)
+            .ok_or("Browser not found.")?;
+        edit(member)?;
+        pairing.browsers = Some(members);
+        save(&path, &pairing, true)
+    }
+
+    pub fn rename(&self, original: &Browser, label: &str) -> RemoteResult<()> {
+        if !Browser::valid_label(label) {
+            return Err(
+                "Use up to 32 letters, numbers, spaces, dots, dashes or underscores.".into(),
+            );
+        }
+        self.update_member(&original.id(), |member| {
+            if member.label != original.label {
+                return Err("Browser name changed. Reopen Devices.".into());
+            }
+            member.label = label.to_owned();
+            Ok(())
+        })
+    }
+
+    pub fn set_permissions(
+        &self,
+        id: &str,
+        permissions: super::permissions::Permissions,
+        expected: Option<&Browser>,
+    ) -> RemoteResult<()> {
+        self.update_member(id, |member| {
+            if expected.is_some_and(|previous| previous != member) {
+                return Err("Browser settings changed. Reopen Devices.".into());
+            }
+            if !permissions.valid(member.control) {
+                return Err("This browser does not have permission to control the desktop.".into());
+            }
+            permissions.check()?;
+            member.permissions = permissions;
+            Ok(())
+        })
     }
 
     pub fn bookmark(&self) -> String {
@@ -417,6 +505,7 @@ pub(super) struct Device {
     control: bool,
     route: Option<RouteHint>,
     pub access: Option<super::access::Access>,
+    pub join: Option<super::join::Gate>,
 }
 
 impl Device {
@@ -463,6 +552,7 @@ impl Device {
             control,
             route: None,
             access: None,
+            join: None,
         })
     }
 
@@ -505,6 +595,7 @@ impl Device {
         if !self.trusted() || self.scope.binding()? != access.binding || !access.current()? {
             return Err("Phone pairing changed. Enable phone access again.".into());
         }
+        self.join = Some(super::join::Gate::bind(&access.binding)?);
         self.access = Some(access);
         Ok(())
     }
@@ -578,6 +669,12 @@ impl Device {
         self.requester = None;
     }
 
+    pub fn refuse_invite(&mut self) {
+        if let Some(mut stream) = self.requester.take() {
+            let _ = stream.write_all(&[1]);
+        }
+    }
+
     pub fn challenge(&mut self, now: Instant) -> serde_json::Value {
         if self.challenges.len() == MAX_CHALLENGES {
             self.challenges.pop_front();
@@ -608,6 +705,8 @@ impl Device {
         let browser = Browser {
             public_key: proof.public_key,
             control: self.control,
+            label: String::new(),
+            permissions: Default::default(),
         };
         let id = browser.id();
         let enrolling = proof.invitation.is_some() || proof.browser_code.is_some();

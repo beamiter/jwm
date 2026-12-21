@@ -10,7 +10,7 @@ use jwm::remote::client::{
 use jwm::remote::clipboard_files::{parse_size, staging_root};
 use jwm::remote::clipboard_policy::{ClipboardDirection, ClipboardMode};
 use jwm::remote::clipboard_staging_budget::{self, Status as StagingBudgetStatus};
-use jwm::remote::host::{HostOptions, run_host_with_progress};
+use jwm::remote::host::{HostOptions, run_host_with_media};
 use jwm::remote::key::{KeySource, generate_key_file};
 use jwm::remote::messages::{FrameCodec, FrameLimits};
 use jwm::remote::profiles::{Connection, Profile, Store, Viewer};
@@ -36,6 +36,8 @@ use jwm::remote::x11_viewer::DEFAULT_ESCAPE_KEY;
 use jwm::remote::{RemoteResult, messages::APPLICATION_VERSION, protocol::TRANSPORT_VERSION};
 use std::path::{Path, PathBuf};
 
+#[path = "jwm_remote_access_ui.rs"]
+mod access_ui;
 #[path = "jwm_remote_askpass.rs"]
 mod askpass;
 #[path = "jwm_remote_backup.rs"]
@@ -102,7 +104,11 @@ impl RelayArgs {
             Some(path) => path.clone(),
             None => relay_key_path(&current_remote_dir()?),
         };
-        Ok(Endpoint::Relay { target, key_file })
+        Ok(Endpoint::Relay {
+            target,
+            key_file,
+            lan: None,
+        })
     }
 }
 
@@ -252,6 +258,11 @@ enum Command {
     PhoneAccess {
         #[command(subcommand)]
         action: phone::access::Action,
+    },
+    /// Register and wake computers through this desktop's private LAN.
+    Wake {
+        #[command(subcommand)]
+        action: phone::wake::Action,
     },
     /// Run a headless, authenticated rendezvous for two outbound connections.
     ///
@@ -412,6 +423,14 @@ enum Command {
             value_parser = normalize_listen_address
         )]
         listen: String,
+
+        /// Also accept authenticated viewers on this private IPv4 LAN, with the same desktop key.
+        #[arg(long, requires = "relay", conflicts_with = "listen", value_name = "IP[:PORT]", value_parser = jwm::remote::lan::address)]
+        lan_listen: Option<std::net::SocketAddrV4>,
+
+        /// Offer all system output (including calls) when the viewer requests audio. Requires parec.
+        #[arg(long, conflicts_with_all = ["window", "wayland_select"])]
+        allow_audio: bool,
 
         #[command(flatten)]
         relay: RelayArgs,
@@ -762,6 +781,14 @@ enum Command {
         #[arg(value_name = "HOST[:PORT]", value_parser = normalize_address, required_unless_present = "relay", conflicts_with = "relay")]
         address: Option<String>,
 
+        /// Prefer this private desktop IP when on its LAN. Unreachable addresses fall back to --relay.
+        #[arg(long, requires = "relay", conflicts_with = "address", value_name = "IP[:PORT]", value_parser = jwm::remote::lan::address)]
+        prefer_lan: Option<std::net::SocketAddrV4>,
+
+        /// Request desktop sound for this session. Requires a compatible host with --allow-audio and local paplay.
+        #[arg(long, conflicts_with_all = ["wayland_keyboard", "wayland_pointer", "wayland_control", "wayland_text_stdin", "wayland_popup_pointer", "static_lossless", "resize_source", "follow_source_size"])]
+        audio: bool,
+
         #[command(flatten)]
         relay: RelayArgs,
 
@@ -979,6 +1006,7 @@ fn diagnostic_command(command: &Command) -> &'static str {
     match command {
         Command::Phone(_) => "phone",
         Command::PhoneAccess { .. } => "phone_access",
+        Command::Wake { .. } => "wake",
         Command::Relay { .. } => "relay",
         Command::Host { .. } => "host",
         Command::Connect { .. } => "connect",
@@ -1061,6 +1089,8 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             viewer_wayland_display,
             reconnect_attempts,
             address,
+            prefer_lan,
+            audio,
             relay,
             jpeg,
             toggle,
@@ -1092,6 +1122,12 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             frame_limits,
             scaling,
         } => {
+            if audio {
+                return Err(profile_error(
+                    "request sound for this connection only; profiles do not store --audio",
+                )
+                .into());
+            }
             if stats_json {
                 return Err(profile_error("profiles do not store --stats-json").into());
             }
@@ -1157,11 +1193,12 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
                 )
                 .into());
             }
-            let connection = match relay.endpoint(address)? {
+            let connection = match relay.endpoint(address)?.with_lan(prefer_lan)? {
                 Endpoint::Direct(address) => Connection::Connect { address, key_file },
                 Endpoint::Relay {
                     target,
                     key_file: relay_key_file,
+                    lan,
                 } => {
                     if !relay_key_file.is_absolute() {
                         return Err(profile_error("saved relay key paths must be absolute").into());
@@ -1170,6 +1207,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
                         target,
                         relay_key_file,
                         key_file,
+                        prefer_lan: lan,
                     }
                 }
             };
@@ -1322,6 +1360,7 @@ fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
             target,
             relay_key_file,
             key_file,
+            prefer_lan,
         } => {
             args.extend([
                 "connect".to_owned(),
@@ -1330,6 +1369,9 @@ fn command_from_profile(profile: &Profile) -> RemoteResult<Command> {
             ]);
             add_key(&mut args, "--relay-key-file", Some(relay_key_file))?;
             add_key(&mut args, "--key-file", key_file.as_deref())?;
+            if let Some(address) = prefer_lan {
+                args.extend(["--prefer-lan".into(), address.to_string()]);
+            }
         }
         Connection::Ssh {
             destination,
@@ -1677,6 +1719,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
     match command {
         Command::Phone(args) => phone::run(args),
         Command::PhoneAccess { action } => phone::access::run(action),
+        Command::Wake { action } => phone::wake::run(action),
         Command::Relay {
             listen,
             relay_key_file,
@@ -1793,6 +1836,8 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
         ),
         Command::Host {
             listen,
+            lan_listen,
+            allow_audio,
             relay,
             key_file,
             key_stdin,
@@ -1881,10 +1926,10 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             } else {
                 shares.areas(&capture_area)?
             };
-            run_host_with_progress(
+            run_host_with_media(
                 HostOptions {
                     max_control_duration: max_wayland_control_duration.unwrap_or_default(),
-                    listen: relay.endpoint(Some(listen))?,
+                    listen: relay.endpoint(Some(listen))?.with_lan(lan_listen)?,
                     key,
                     display,
                     fps,
@@ -1924,6 +1969,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
                 },
                 allow_h264 || automatic_video,
                 allow_hevc444 || (automatic_video && !allow_h264),
+                allow_audio,
                 if foreground_status {
                     child::report_progress
                 } else {
@@ -1996,6 +2042,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
         }
         command @ Command::Connect {
             jpeg,
+            audio,
             toggle,
             next_source,
             ..
@@ -2006,6 +2053,10 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
                 FrameCodec::JpegTiles
             } else {
                 FrameCodec::Hevc444
+            };
+            let preferred = jwm::remote::client::ClientMedia {
+                codec: preferred,
+                audio,
             };
             with_outbound_history(history_target, || {
                 if toggle {
@@ -2342,7 +2393,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_routes_accept_default_keys_and_never_open_a_desktop_listener() {
+    fn relay_routes_accept_default_keys_and_default_to_no_desktop_listener() {
         let route = [
             "--relay",
             "home@relay.example.org",
@@ -2373,6 +2424,8 @@ mod tests {
                     listen,
                     relay,
                     allow_lan,
+                    lan_listen,
+                    allow_audio,
                     allow_input,
                     allow_clipboard,
                     ..
@@ -2380,8 +2433,11 @@ mod tests {
                 else {
                     unreachable!();
                 };
-                assert!(!allow_lan && !allow_input && !allow_clipboard);
-                let Endpoint::Relay { target, key_file } = relay.endpoint(Some(listen)).unwrap()
+                assert!(!allow_lan && !allow_input && !allow_clipboard && !allow_audio);
+                assert_eq!(lan_listen, None);
+                let Endpoint::Relay {
+                    target, key_file, ..
+                } = relay.endpoint(Some(listen)).unwrap()
                 else {
                     panic!("an omitted access key must not select the direct listener");
                 };
@@ -2465,6 +2521,75 @@ mod tests {
             .unwrap()
             .remove("relay_key_file");
         assert!(Profile::decode(&serde_json::to_vec(&stored).unwrap()).is_err());
+    }
+
+    #[test]
+    fn private_preferences_are_persisted_but_recovery_and_audio_are_not() {
+        let route = [
+            "jwm-remote",
+            "connect",
+            "--relay",
+            "office@relay.example.org",
+            "--key-file",
+            "/keys/desktop",
+            "--relay-key-file",
+            "/keys/access",
+            "--prefer-lan",
+            "192.168.9.4:49000",
+        ];
+        let command = |extra: &[&str]| {
+            Cli::try_parse_from(route.into_iter().chain(extra.iter().copied()))
+                .unwrap()
+                .command
+        };
+        let profile = profile_from_command(command(&[])).unwrap();
+        let saved = serde_json::to_value(&profile).unwrap();
+        assert_eq!(saved["connection"]["prefer_lan"], "192.168.9.4:49000");
+        let restored =
+            validated_profile(Profile::decode(&serde_json::to_vec(&saved).unwrap()).unwrap())
+                .unwrap();
+        let (options, attempts) =
+            connect_options(command_from_profile(&restored).unwrap()).unwrap();
+        assert_eq!(attempts, 0);
+        assert_eq!(
+            options.address.lan(),
+            Some("192.168.9.4:49000".parse().unwrap())
+        );
+        assert_eq!(
+            options.address.history_target(),
+            "relay:office@relay.example.org:48221"
+        );
+        for extra in [&["--audio"][..], &["--reconnect-attempts", "2"]] {
+            assert!(profile_from_command(command(extra)).is_err());
+        }
+        for args in [
+            "host --lan-listen 192.168.9.3",
+            "host --listen 127.0.0.1 --lan-listen 192.168.9.3",
+            "host --relay office --lan-listen 0.0.0.0",
+            "host --relay office --lan-listen 203.0.113.1",
+            "connect 192.168.1.1 --prefer-lan 192.168.9.3",
+            "connect --relay office --prefer-lan relay.example.org",
+            "host --window 123 --allow-audio",
+            "host --wayland-select --once --allow-audio",
+            "connect 127.0.0.1 --wayland-keyboard --audio",
+        ] {
+            assert!(
+                Cli::try_parse_from(["jwm-remote"].into_iter().chain(args.split_whitespace()))
+                    .is_err(),
+                "{args}"
+            );
+        }
+        let command = Cli::try_parse_from([
+            "jwm-remote",
+            "connect",
+            "--relay",
+            "office@192.168.9.4:49000",
+            "--prefer-lan",
+            "192.168.9.4:49000",
+        ])
+        .unwrap()
+        .command;
+        assert!(connect_options(command).is_err());
     }
 
     #[test]
@@ -5684,6 +5809,8 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
         viewer_wayland_display,
         reconnect_attempts,
         address,
+        prefer_lan,
+        audio: _,
         relay,
         jpeg: _,
         toggle,
@@ -5740,7 +5867,7 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
         viewer_wayland_display.as_deref(),
     )?;
     let key = relay.desktop_key(key_file, Role::Viewer)?;
-    let address = relay.endpoint(address)?;
+    let address = relay.endpoint(address)?.with_lan(prefer_lan)?;
     Ok((
         ClientOptions {
             quality,

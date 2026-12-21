@@ -68,6 +68,7 @@ impl Layout {
         let viewport = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::External)
             .vscrollbar_policy(gtk::PolicyType::Never)
+            .hexpand(true)
             .vexpand(true)
             .child(&split)
             .build();

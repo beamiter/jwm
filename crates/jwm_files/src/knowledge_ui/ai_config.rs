@@ -4,7 +4,10 @@ use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_content_ui::forms::{self, Tone};
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
-    answer::{LocalOllamaGenerator, discover_local_models},
+    answer::{
+        LocalOllamaGenerator, OpenAiCompatGenerator, SynthesisBackend, discover_local_models,
+        discover_openai_models,
+    },
     semantic_index::{LocalOllama, OLLAMA_MODEL},
 };
 use serde::{Deserialize, Serialize};
@@ -20,10 +23,22 @@ use std::{
 const DEFAULT_PORT: u16 = 11434;
 const DEFAULT_EMBED_DIMS: usize = 256;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AiProviderKind {
+    #[default]
+    Ollama,
+    OpenAiCompat,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct KnowledgeAiConfig {
     #[serde(default = "default_port")]
     pub port: u16,
+    #[serde(default)]
+    pub provider: AiProviderKind,
+    #[serde(default)]
+    pub flexible_ollama_digest: bool,
     #[serde(default)]
     pub generation_model: Option<String>,
     #[serde(default)]
@@ -36,6 +51,12 @@ pub(super) struct KnowledgeAiConfig {
     pub embedding_dimensions: usize,
     #[serde(default)]
     pub default_synthesis: bool,
+    #[serde(default)]
+    pub openai_base_url: Option<String>,
+    #[serde(default)]
+    pub openai_model: Option<String>,
+    #[serde(default)]
+    pub openai_api_key: Option<String>,
 }
 
 fn default_port() -> u16 {
@@ -50,12 +71,17 @@ impl Default for KnowledgeAiConfig {
     fn default() -> Self {
         Self {
             port: DEFAULT_PORT,
+            provider: AiProviderKind::Ollama,
+            flexible_ollama_digest: false,
             generation_model: None,
             generation_digest: None,
             embedding_model: None,
             embedding_digest: None,
             embedding_dimensions: DEFAULT_EMBED_DIMS,
             default_synthesis: false,
+            openai_base_url: None,
+            openai_model: None,
+            openai_api_key: None,
         }
     }
 }
@@ -119,10 +145,30 @@ pub(super) fn effective_generator() -> Option<LocalOllamaGenerator> {
         return LocalOllamaGenerator::new(port, &model, &digest);
     }
     let cfg = load();
-    let (Some(model), Some(digest)) = (cfg.generation_model, cfg.generation_digest) else {
-        return None;
-    };
-    LocalOllamaGenerator::new(cfg.port, &model, &digest)
+    let model = cfg.generation_model.as_deref()?;
+    if cfg.flexible_ollama_digest {
+        return LocalOllamaGenerator::new_flexible(cfg.port, model);
+    }
+    let digest = cfg.generation_digest.as_deref()?;
+    LocalOllamaGenerator::new(cfg.port, model, digest)
+}
+
+/// Resolve the active synthesis backend (defaulting to loopback Ollama, or
+/// user-configured OpenAI-compatible local/custom endpoint when explicitly chosen).
+pub(super) fn effective_synthesis_backend() -> Option<SynthesisBackend> {
+    if std::env::var("JWM_ANSWER_OLLAMA_MODEL").is_ok() {
+        return effective_generator().map(SynthesisBackend::Ollama);
+    }
+    let cfg = load();
+    match cfg.provider {
+        AiProviderKind::Ollama => effective_generator().map(SynthesisBackend::Ollama),
+        AiProviderKind::OpenAiCompat => {
+            let url = cfg.openai_base_url.as_deref()?;
+            let model = cfg.openai_model.as_deref()?;
+            OpenAiCompatGenerator::new(url, model, cfg.openai_api_key.as_deref())
+                .map(SynthesisBackend::OpenAiCompat)
+        }
+    }
 }
 
 /// Resolve the local Ollama embedding provider from user settings (falling back
@@ -155,11 +201,90 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
         &dialog,
         "preferences-system-symbolic",
         "本地 AI 与模型",
-        "仅连接本机 127.0.0.1 上已关闭云端处理的 Ollama。文件路径和正文均保留在本机。",
+        "默认仅连接本机 127.0.0.1 已禁用云端的 Ollama；也可显式切换到 OpenAI 兼容端点（如 llama.cpp / vLLM / LM Studio）。",
     );
     let root = &form.root;
     let scan_revision = Rc::new(Cell::new(0u64));
     let scanning = Rc::new(Cell::new(false));
+
+    // Provider switcher (Ollama local-first vs OpenAI-compatible)
+    let provider_ollama = gtk::ToggleButton::with_label("本机 Ollama（默认）");
+    provider_ollama.set_widget_name("jwm-knowledge-ai-provider-ollama");
+    let provider_openai = gtk::ToggleButton::with_label("OpenAI 兼容端点");
+    provider_openai.set_widget_name("jwm-knowledge-ai-provider-openai");
+    let provider_group = forms::segments(&[&provider_ollama, &provider_openai]);
+    if current.provider == AiProviderKind::OpenAiCompat {
+        provider_openai.set_active(true);
+    } else {
+        provider_ollama.set_active(true);
+    }
+    form.field_row("推理服务协议", &provider_group, &provider_ollama);
+
+    // Flexible digest toggle for Ollama
+    let flexible_check = gtk::CheckButton::with_label(
+        "允许本机 Ollama 按模型名匹配（更新量化版本后无需重新锁定摘要）",
+    );
+    flexible_check.set_widget_name("jwm-knowledge-ai-flexible-digest");
+    flexible_check.set_active(current.flexible_ollama_digest);
+    root.append(&flexible_check);
+
+    // Optional OpenAI-compatible section
+    let openai_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    openai_box.set_visible(current.provider == AiProviderKind::OpenAiCompat);
+    let openai_url_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let openai_url = gtk::Entry::builder()
+        .placeholder_text("http://127.0.0.1:8080/v1")
+        .text(current.openai_base_url.as_deref().unwrap_or(""))
+        .hexpand(true)
+        .build();
+    openai_url.set_widget_name("jwm-knowledge-ai-openai-url");
+    let openai_scan = gtk::Button::with_label("获取模型列表");
+    openai_url_row.append(&openai_url);
+    openai_url_row.append(&openai_scan);
+    openai_box.append(
+        &gtk::Label::builder()
+            .label("OpenAI 兼容 Base URL")
+            .xalign(0.0)
+            .build(),
+    );
+    openai_box.append(&openai_url_row);
+
+    let openai_model = gtk::Entry::builder()
+        .placeholder_text("模型名（如 qwen2.5:14b / llama-3.3-70b / gpt-4o-mini）")
+        .text(current.openai_model.as_deref().unwrap_or(""))
+        .build();
+    openai_model.set_widget_name("jwm-knowledge-ai-openai-model");
+    openai_box.append(
+        &gtk::Label::builder()
+            .label("兼容端点模型名")
+            .xalign(0.0)
+            .build(),
+    );
+    openai_box.append(&openai_model);
+
+    let openai_key = gtk::PasswordEntry::builder()
+        .placeholder_text("API Key（本地服务可留空）")
+        .show_peek_icon(true)
+        .build();
+    openai_key.set_text(current.openai_api_key.as_deref().unwrap_or(""));
+    openai_key.set_widget_name("jwm-knowledge-ai-openai-key");
+    openai_box.append(
+        &gtk::Label::builder()
+            .label("API Key（可选）")
+            .xalign(0.0)
+            .build(),
+    );
+    openai_box.append(&openai_key);
+    root.append(&openai_box);
+
+    {
+        let openai_box = openai_box.downgrade();
+        provider_openai.connect_toggled(move |btn| {
+            if let Some(box_ref) = openai_box.upgrade() {
+                box_ref.set_visible(btn.is_active());
+            }
+        });
+    }
 
     // Port & discover row
     let port_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -398,6 +523,11 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
         let gen_combo = gen_combo.downgrade();
         let emb_combo = emb_combo.downgrade();
         let strict_btn = strict_btn.downgrade();
+        let provider_ollama_reset = provider_ollama.downgrade();
+        let flexible_reset = flexible_check.downgrade();
+        let openai_url_reset = openai_url.downgrade();
+        let openai_model_reset = openai_model.downgrade();
+        let openai_key_reset = openai_key.downgrade();
         let status = status.downgrade();
         let revision = scan_revision.clone();
         reset.connect_clicked(move |_| {
@@ -414,6 +544,21 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
             if let Some(btn) = strict_btn.upgrade() {
                 btn.set_active(true);
             }
+            if let Some(btn) = provider_ollama_reset.upgrade() {
+                btn.set_active(true);
+            }
+            if let Some(chk) = flexible_reset.upgrade() {
+                chk.set_active(false);
+            }
+            if let Some(e) = openai_url_reset.upgrade() {
+                e.set_text("");
+            }
+            if let Some(e) = openai_model_reset.upgrade() {
+                e.set_text("");
+            }
+            if let Some(e) = openai_key_reset.upgrade() {
+                e.set_text("");
+            }
             if let Some(status) = status.upgrade() {
                 forms::set_feedback(
                     &status,
@@ -423,12 +568,87 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
             }
         });
     }
+    // Scan OpenAI-compatible /v1/models
+    {
+        let url_entry = openai_url.downgrade();
+        let key_entry = openai_key.downgrade();
+        let model_entry = openai_model.downgrade();
+        let status = status.downgrade();
+        let cancel = cancel.clone();
+        openai_scan.connect_clicked(move |button| {
+            let (Some(url_entry), Some(key_entry), Some(status)) =
+                (url_entry.upgrade(), key_entry.upgrade(), status.upgrade())
+            else {
+                return;
+            };
+            let url = url_entry.text().to_string();
+            let key = key_entry.text().to_string();
+            button.set_sensitive(false);
+            forms::set_feedback(&status, Tone::Info, "正在查询兼容端点 /models…");
+            let btn = button.downgrade();
+            let model_entry = model_entry.clone();
+            let status_weak = status.downgrade();
+            let worker_cancel = cancel.clone();
+            let done_cancel = cancel.clone();
+            glib::spawn_future_local(async move {
+                let res = gio::spawn_blocking(move || {
+                    discover_openai_models(
+                        &url,
+                        (!key.trim().is_empty()).then_some(key.as_str()),
+                        &worker_cancel,
+                    )
+                })
+                .await;
+                if done_cancel.check().is_err() {
+                    return;
+                }
+                if let Some(btn) = btn.upgrade() {
+                    btn.set_sensitive(true);
+                }
+                let Some(status) = status_weak.upgrade() else {
+                    return;
+                };
+                match res {
+                    Ok(Ok(models)) => {
+                        if let Some(first) = models.first()
+                            && let Some(entry) = model_entry.upgrade()
+                            && entry.text().trim().is_empty()
+                        {
+                            entry.set_text(first);
+                        }
+                        let preview = models
+                            .iter()
+                            .take(4)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        forms::set_feedback(
+                            &status,
+                            Tone::Info,
+                            &format!("发现 {} 个可用模型：{}", models.len(), preview),
+                        );
+                    }
+                    Ok(Err(err)) => forms::set_feedback(
+                        &status,
+                        Tone::Error,
+                        &format!("查询兼容端点失败：{err}"),
+                    ),
+                    Err(_) => forms::set_feedback(&status, Tone::Error, "查询兼容端点异常中断。"),
+                }
+            });
+        });
+    }
     {
         let weak_dialog = dialog.downgrade();
         let port_entry = port_entry.downgrade();
         let gen_combo = gen_combo.downgrade();
         let emb_combo = emb_combo.downgrade();
         let synth_btn = synth_btn.downgrade();
+        let provider_openai_save = provider_openai.downgrade();
+        let flexible_save = flexible_check.downgrade();
+        let openai_url_save = openai_url.downgrade();
+        let openai_model_save = openai_model.downgrade();
+        let openai_key_save = openai_key.downgrade();
         let status = status.downgrade();
         save_btn.connect_clicked(move |_| {
             let (Some(port_entry), Some(gen_combo), Some(emb_combo), Some(synth_btn), Some(status)) = (
@@ -445,18 +665,64 @@ pub(super) fn open_dialog(parent: &gtk::Window) {
                 port_entry.grab_focus();
                 return;
             };
+            let provider = if provider_openai_save
+                .upgrade()
+                .is_some_and(|b| b.is_active())
+            {
+                AiProviderKind::OpenAiCompat
+            } else {
+                AiProviderKind::Ollama
+            };
+            let flexible_ollama_digest = flexible_save
+                .upgrade()
+                .is_some_and(|c| c.is_active());
+            let openai_base_url = openai_url_save
+                .upgrade()
+                .map(|e| e.text().trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let openai_model = openai_model_save
+                .upgrade()
+                .map(|e| e.text().trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let openai_api_key = openai_key_save
+                .upgrade()
+                .map(|e| e.text().trim().to_owned())
+                .filter(|s| !s.is_empty());
+            if provider == AiProviderKind::OpenAiCompat {
+                let valid = openai_base_url
+                    .as_deref()
+                    .and_then(|u| {
+                        openai_model
+                            .as_deref()
+                            .and_then(|m| OpenAiCompatGenerator::new(u, m, openai_api_key.as_deref()))
+                    })
+                    .is_some();
+                if !valid {
+                    forms::set_feedback(
+                        &status,
+                        Tone::Error,
+                        "请填写有效的 http(s):// Base URL 和模型名称。",
+                    );
+                    return;
+                }
+            }
             let (generation_model, generation_digest) =
                 split_model_id(gen_combo.active_id().as_deref());
             let (embedding_model, embedding_digest) =
                 split_model_id(emb_combo.active_id().as_deref());
             let next = KnowledgeAiConfig {
                 port,
+                provider,
+                flexible_ollama_digest,
                 generation_model,
                 generation_digest,
                 embedding_model,
                 embedding_digest,
                 embedding_dimensions: DEFAULT_EMBED_DIMS,
                 default_synthesis: synth_btn.is_active(),
+                openai_base_url,
+                openai_model,
+                openai_api_key,
             };
             match save(&next) {
                 Ok(()) => {
@@ -561,12 +827,17 @@ mod tests {
         let path = dir.join("knowledge-ai.json");
         let cfg = KnowledgeAiConfig {
             port: 11435,
+            provider: AiProviderKind::Ollama,
+            flexible_ollama_digest: true,
             generation_model: Some("qwen3:8b".into()),
             generation_digest: Some("a".repeat(64)),
             embedding_model: Some(OLLAMA_MODEL.into()),
             embedding_digest: Some(jwm_knowledge::semantic_index::OLLAMA_MODEL_DIGEST.into()),
             embedding_dimensions: 256,
             default_synthesis: true,
+            openai_base_url: Some("http://127.0.0.1:8080/v1".into()),
+            openai_model: Some("qwen2.5:14b".into()),
+            openai_api_key: None,
         };
         save_to(&path, &cfg).unwrap();
         assert_eq!(load_from(&path), cfg);

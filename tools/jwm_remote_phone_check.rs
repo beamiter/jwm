@@ -24,7 +24,10 @@ pub(super) fn run(
     if args.relay.is_none() {
         return Err("select a phone ID: jwm-remote doctor --phone --relay ID[@HOST[:PORT]]".into());
     }
-    let Endpoint::Relay { target, key_file } = args.endpoint(None)? else {
+    let Endpoint::Relay {
+        target, key_file, ..
+    } = args.endpoint(None)?
+    else {
         unreachable!()
     };
     let host = match public_host {

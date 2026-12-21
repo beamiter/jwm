@@ -662,6 +662,11 @@ impl Drop for ClipboardReceiptGuard {
 }
 #[allow(dead_code)]
 impl ClipboardReceiptGuard {
+    pub(crate) fn tracked() -> (Self, ClipboardReceipt) {
+        let receipt = ClipboardReceipt::pending();
+        (Self(receipt.clone()), receipt)
+    }
+
     pub(crate) fn owned(&self) {
         self.0.complete(true);
     }
@@ -677,11 +682,8 @@ pub(crate) enum ClipboardOffer {
 #[allow(dead_code)]
 impl ClipboardOffer {
     pub(crate) fn tracked(offer: Self) -> (Self, ClipboardReceipt) {
-        let receipt = ClipboardReceipt::pending();
-        (
-            Self::Tracked(Box::new(offer), ClipboardReceiptGuard(receipt.clone())),
-            receipt,
-        )
+        let (guard, receipt) = ClipboardReceiptGuard::tracked();
+        (Self::Tracked(Box::new(offer), guard), receipt)
     }
     pub(crate) fn split_receipt(self) -> (Self, Option<ClipboardReceiptGuard>) {
         match self {
@@ -741,11 +743,8 @@ impl ClipboardImageSender {
 /// offer it alongside the text, and every clipboard manager that respects
 /// privacy checks for it. Honoring it is the difference between a history
 /// and a password leak.
-const SECRET_HINTS: [&str; 3] = [
-    "x-kde-passwordManagerHint",
-    "application/x-secret",
-    "x-secret",
-];
+pub(crate) const PASSWORD_MANAGER_HINT: &str = "x-kde-passwordManagerHint";
+const SECRET_HINTS: [&str; 3] = [PASSWORD_MANAGER_HINT, "application/x-secret", "x-secret"];
 
 /// Whether an offer is marked as a secret and must not be recorded.
 ///

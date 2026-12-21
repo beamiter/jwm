@@ -2,9 +2,11 @@
 //! authorize a request or access the display.
 use super::{
     http::{self, Request},
+    media::{Subscription, Video, segments},
+    services::Services,
     session::{Reply, Session},
 };
-use jwm::remote::{RemoteResult, relay::PhoneRelay};
+use jwm::remote::{RemoteResult, audio, relay::PhoneRelay};
 use nix::poll::{PollFd, PollFlags, poll};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use signal_hook::{
@@ -56,9 +58,23 @@ impl Drop for ShareSignals {
     }
 }
 
+pub(super) enum Action {
+    Api(Request),
+    Capture(Arc<Subscription>, u64),
+    #[cfg(feature = "remote-direct")]
+    Channel(Arc<Subscription>, super::direct::Operation),
+}
+
 struct Exchange {
-    request: Request,
+    request: Action,
     reply: mpsc::Sender<Reply>,
+}
+
+fn dispatch_one(send: &mpsc::Sender<Exchange>, request: Action) -> RemoteResult<Reply> {
+    let (reply, received) = mpsc::channel();
+    send.send(Exchange { request, reply })
+        .map_err(|_| "phone sharing ended")?;
+    Ok(received.recv()?)
 }
 
 pub(super) enum Incoming {
@@ -118,22 +134,33 @@ pub(super) fn serve(
     let stop = AtomicBool::new(false);
     let failure = OnceLock::new();
     let reusable = AtomicUsize::new(0);
+    let media = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        // Each worker owns at most one request. The relay limits simultaneous
-        // pending registrations from the same source address to four.
+        // PhoneRelay serializes registrations. Leave two of the relay's
+        // eight slots for draining exchanges. Two video streams and two
+        // warm API connections still leave two workers for new tabs.
         let (send, receive) = mpsc::channel();
-        let workers = if relayed { 4 } else { 6 };
+        let workers = 6;
         for _ in 0..workers {
             let (source, config, send, stop) = (&incoming, &config, send.clone(), &stop);
             let failure = &failure;
             let pool = relayed.then_some(&reusable);
+            let media = &media;
             scope.spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     match source.accept(stop) {
                         Ok(Some(stream)) => {
                             // A broken browser connection must not revoke another
                             // request. Never log bytes containing credentials.
-                            let _ = exchange(stream, config.clone(), authority, &send, pool, stop);
+                            let _ = exchange(
+                                stream,
+                                config.clone(),
+                                authority,
+                                &send,
+                                pool,
+                                media,
+                                stop,
+                            );
                         }
                         Ok(None) => break,
                         Err(error) => {
@@ -169,7 +196,12 @@ fn dispatch(
                 if stop.load(Ordering::Relaxed) || exit_requested() || !session.active()? {
                     break;
                 }
-                let response = session.handle(request)?;
+                let response = match request {
+                    Action::Api(request) => session.handle(request)?,
+                    Action::Capture(subscription, since) => session.video(&subscription, since)?,
+                    #[cfg(feature = "remote-direct")]
+                    Action::Channel(sub, op) => session.channel(&sub, op)?,
+                };
                 let _ = reply.send(response);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -240,11 +272,21 @@ struct Persistent<'a>(&'a AtomicUsize);
 
 impl<'a> Persistent<'a> {
     fn acquire(pool: &'a AtomicUsize) -> Option<Self> {
-        pool.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < 2).then_some(n + 1)
-        })
-        .ok()
-        .map(|_| Self(pool))
+        let mut active = pool.load(Ordering::Relaxed);
+        loop {
+            if active >= 2 {
+                return None;
+            }
+            match pool.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(pool)),
+                Err(current) => active = current,
+            }
+        }
     }
 }
 
@@ -260,6 +302,7 @@ fn exchange(
     authority: &str,
     send: &mpsc::Sender<Exchange>,
     pool: Option<&AtomicUsize>,
+    media: &AtomicUsize,
     stop: &AtomicBool,
 ) -> RemoteResult<()> {
     use std::io::BufRead;
@@ -310,22 +353,92 @@ fn exchange(
                     "text/javascript; charset=utf-8",
                     include_bytes!("phone.js"),
                 ),
+                "/media.js" => (
+                    200,
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("media.js"),
+                ),
+                "/direct.js" => (
+                    200,
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("direct.js"),
+                ),
+                "/transfer.js" => (
+                    200,
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("transfer.js"),
+                ),
+                "/app.webmanifest" => (
+                    200,
+                    "application/manifest+json",
+                    include_bytes!("app.webmanifest"),
+                ),
+                "/offline.js" => (
+                    200,
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("offline.js"),
+                ),
+                "/icon-192.png" => (200, "image/png", include_bytes!("icon-192.png")),
+                "/icon-512.png" => (200, "image/png", include_bytes!("icon-512.png")),
                 _ => return Err("unrecognized phone asset".into()),
             }
         } else {
-            let (sender, received) = mpsc::channel();
-            send.send(Exchange {
-                request,
-                reply: sender,
-            })
-            .map_err(|_| "phone sharing ended")?;
-            reply = received.recv()?;
+            // Even two streaming clients must leave room for input and
+            // revocation. Other clients can still poll JPEG.
+            let _slot = if matches!(request.path.as_str(), "/stream" | "/direct") {
+                let Some(slot) = Persistent::acquire(media) else {
+                    http::respond(&mut stream, 429, "text/plain", &[], false, None)?;
+                    break;
+                };
+                Some(slot)
+            } else {
+                None
+            };
+            reply = match dispatch_one(send, Action::Api(request))? {
+                Reply::Service(services, path, body) => services.handle(&path, &body),
+                Reply::Claim(socket) => {
+                    let invite = super::join::collect(socket)?;
+                    if !stop.load(Ordering::Acquire) {
+                        http::respond(&mut stream, 200, "text/plain", &invite, false, None)?;
+                    }
+                    break;
+                }
+                reply => reply,
+            };
             match &reply {
                 Reply::Status(status) => (*status, "text/plain", &[]),
                 Reply::Json(data) => (200, "application/json", data),
                 Reply::Jpeg(id, data) => {
                     frame_id = Some(*id);
                     (200, "image/jpeg", data)
+                }
+                Reply::Stream(subscription) => {
+                    drop(persistent);
+                    stream_video(&mut stream, send, Video::new(subscription.clone()))?;
+                    break;
+                }
+                #[cfg(feature = "remote-direct")]
+                Reply::Direct(subscription, ip, offer) => {
+                    drop(persistent);
+                    let Ok((path, answer)) = super::direct::Path::answer(*ip, offer) else {
+                        http::respond(&mut stream, 422, "text/plain", &[], false, None)?;
+                        break;
+                    };
+                    http::respond(&mut stream, 200, "application/json", &answer, false, None)?;
+                    stream.conn.send_close_notify();
+                    stream.flush()?;
+                    drop(stream);
+                    return path.run(subscription.clone(), stop, |action| {
+                        dispatch_one(send, action)
+                    });
+                }
+                Reply::Audio(grant, _slot) => {
+                    drop(persistent);
+                    stream_audio(&mut stream, grant)?;
+                    break;
+                }
+                Reply::Pixels(..) | Reply::Service(..) | Reply::Claim(..) => {
+                    return Err("unexpected phone reply".into());
                 }
             }
         };
@@ -335,5 +448,64 @@ fn exchange(
     }
     stream.conn.send_close_notify();
     stream.flush()?;
+    Ok(())
+}
+
+fn send_chunk(
+    stream: &mut StreamOwned<ServerConnection, Socket<'_>>,
+    bytes: &[u8],
+) -> io::Result<()> {
+    stream.sock.deadline = Instant::now() + IO_LIMIT;
+    write!(stream, "{:x}\r\n", bytes.len())?;
+    stream.write_all(bytes)?;
+    stream.write_all(b"\r\n")?;
+    stream.flush()
+}
+
+fn stream_audio(
+    stream: &mut StreamOwned<ServerConnection, Socket<'_>>,
+    grant: &Services,
+) -> RemoteResult<()> {
+    let mut block = [0; audio::BLOCK];
+    let source = audio::Monitor::start().and_then(|mut source| {
+        source.read(
+            || grant.active() && !stream.sock.stop.load(Ordering::Acquire),
+            &mut block,
+        )?;
+        Ok(source)
+    });
+    let Ok(mut source) = source else {
+        http::respond(stream, 503, "text/plain", &[], false, None)?;
+        return Ok(());
+    };
+    http::start_stream(stream)?;
+    while grant.active() && !stream.sock.stop.load(Ordering::Acquire) {
+        send_chunk(stream, &block)?;
+        source.read(
+            || grant.active() && !stream.sock.stop.load(Ordering::Acquire),
+            &mut block,
+        )?;
+    }
+    stream.write_all(b"0\r\n\r\n")?;
+    Ok(())
+}
+
+fn stream_video(
+    stream: &mut StreamOwned<ServerConnection, Socket<'_>>,
+    send: &mpsc::Sender<Exchange>,
+    mut video: Video,
+) -> RemoteResult<()> {
+    http::start_stream(stream)?;
+    while !video.finished && !stream.sock.stop.load(Ordering::Acquire) {
+        std::thread::sleep(video.next.saturating_duration_since(Instant::now()));
+        if let Some(record) = video
+            .poll(|sub, revision| dispatch_one(send, Action::Capture(sub.clone(), revision)))?
+        {
+            for segment in segments(&record) {
+                send_chunk(stream, segment)?;
+            }
+        }
+    }
+    stream.write_all(b"0\r\n\r\n")?;
     Ok(())
 }

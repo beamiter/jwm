@@ -88,6 +88,8 @@ struct Atoms {
     timestamp_probe: Atom,
     clipboard_manager: Atom,
     save_targets: Atom,
+    #[cfg(feature = "remote-x11")]
+    password_hint: Atom,
     null: Atom,
     handoff_property: Atom,
     handoff_timestamp_probe: Atom,
@@ -352,6 +354,13 @@ impl RuntimeClipboardPolicy {
 #[derive(Debug)]
 pub(crate) enum RemoteServe {
     Text(String),
+    /// Confirm actual X11 ownership. Private offers also opt out of history
+    /// and are never handed off to a manager when the owner goes away.
+    TrackedText {
+        text: String,
+        private: bool,
+        receipt: ClipboardReceiptGuard,
+    },
     /// Own CLIPBOARD now with the targets of `kind`; data follows.
     Announce {
         token: u64,
@@ -376,7 +385,7 @@ pub(crate) enum RemoteServe {
 impl RemoteServe {
     fn content_bit(&self) -> u8 {
         match self {
-            Self::Text(_) => 1,
+            Self::Text(_) | Self::TrackedText { .. } => 1,
             Self::FulfilPng { .. }
             | Self::Announce {
                 kind: PendingKind::Png,
@@ -526,6 +535,8 @@ struct IncomingIncr {
 #[derive(Clone, Debug)]
 enum OfferedData {
     Text(std::sync::Arc<[u8]>),
+    #[cfg(feature = "remote-x11")]
+    PrivateText(std::sync::Arc<[u8]>),
     Png(std::sync::Arc<[u8]>),
     /// A file list in each encoding it is served as.
     #[cfg(feature = "remote-x11")]
@@ -556,7 +567,7 @@ impl OfferedData {
     #[cfg(feature = "remote-x11")]
     fn content_bit(&self) -> u8 {
         match self {
-            Self::Text(_) => 1,
+            Self::Text(_) | Self::PrivateText(_) => 1,
             Self::Png(_)
             | Self::Pending {
                 kind: PendingKind::Png,
@@ -580,14 +591,20 @@ impl OfferedData {
     }
 
     fn targets(&self, atoms: &Atoms) -> Vec<Atom> {
-        let mut targets = vec![
-            atoms.targets,
-            atoms.multiple,
-            atoms.timestamp,
-            atoms.save_targets,
-        ];
+        let mut targets = vec![atoms.targets, atoms.multiple, atoms.timestamp];
+        if self.may_save() {
+            targets.push(atoms.save_targets);
+        }
         targets.extend(self.payload_targets(atoms));
         targets
+    }
+
+    fn may_save(&self) -> bool {
+        #[cfg(feature = "remote-x11")]
+        if matches!(self, Self::PrivateText(_)) {
+            return false;
+        }
+        true
     }
 
     fn payload_for(&self, atoms: &Atoms, target: Atom) -> Option<std::sync::Arc<[u8]>> {
@@ -596,6 +613,12 @@ impl OfferedData {
             || target == atoms.text_plain;
         match self {
             Self::Text(bytes) if is_text => Some(std::sync::Arc::clone(bytes)),
+            #[cfg(feature = "remote-x11")]
+            Self::PrivateText(bytes) if is_text => Some(std::sync::Arc::clone(bytes)),
+            #[cfg(feature = "remote-x11")]
+            Self::PrivateText(_) if target == atoms.password_hint => {
+                Some(b"secret".as_slice().into())
+            }
             Self::Png(bytes) if target == atoms.image_png => Some(std::sync::Arc::clone(bytes)),
             #[cfg(feature = "remote-x11")]
             Self::Files {
@@ -620,6 +643,13 @@ impl OfferedData {
     fn payload_targets(&self, atoms: &Atoms) -> Vec<Atom> {
         match self {
             Self::Text(_) => vec![atoms.utf8_string, atoms.text_plain_utf8, atoms.text_plain],
+            #[cfg(feature = "remote-x11")]
+            Self::PrivateText(_) => vec![
+                atoms.utf8_string,
+                atoms.text_plain_utf8,
+                atoms.text_plain,
+                atoms.password_hint,
+            ],
             Self::Png(_) => vec![atoms.image_png],
             #[cfg(feature = "remote-x11")]
             Self::Files { .. }
@@ -1271,6 +1301,11 @@ impl Watcher {
             timestamp_probe: intern(&conn, "JWM_CLIPBOARD_TIMESTAMP")?,
             clipboard_manager: intern(&conn, "CLIPBOARD_MANAGER")?,
             save_targets: intern(&conn, "SAVE_TARGETS")?,
+            #[cfg(feature = "remote-x11")]
+            password_hint: intern(
+                &conn,
+                crate::backend::clipboard_offer::PASSWORD_MANAGER_HINT,
+            )?,
             null: intern(&conn, "NULL")?,
             handoff_property: intern(&conn, "JWM_CLIPBOARD_SAVE_TARGETS")?,
             handoff_timestamp_probe: intern(&conn, "JWM_CLIPBOARD_HANDOFF_TIMESTAMP")?,
@@ -1572,6 +1607,21 @@ impl Watcher {
                 data: OfferedData::Text(text.into_bytes().into()),
                 receipt: None,
             }),
+            RemoteServe::TrackedText {
+                text,
+                private,
+                receipt,
+            } => {
+                let bytes = text.into_bytes().into();
+                self.take_ownership(PendingOwnership {
+                    data: if private {
+                        OfferedData::PrivateText(bytes)
+                    } else {
+                        OfferedData::Text(bytes)
+                    },
+                    receipt: Some(receipt),
+                });
+            }
             RemoteServe::Announce { token, kind } => self.take_ownership(PendingOwnership {
                 data: OfferedData::Pending { token, kind },
                 receipt: None,
@@ -1861,6 +1911,14 @@ impl Watcher {
         }
         self.shutting_down = true;
         self.cancel_capture();
+        if self.offered.as_ref().is_some_and(|o| !o.may_save())
+            || self
+                .pending_offer
+                .as_ref()
+                .is_some_and(|o| !o.data.may_save())
+        {
+            return;
+        }
         if self.pending_offer.is_none()
             && (self.offered.is_none() || !self.is_current_owner(self.window))
         {
@@ -2637,6 +2695,9 @@ impl Watcher {
                 .is_some();
         }
         if target == self.atoms.save_targets {
+            if !offered.may_save() {
+                return false;
+            }
             return self
                 .conn
                 .change_property8(PropMode::REPLACE, requestor, property, self.atoms.null, &[])
@@ -3287,6 +3348,8 @@ mod tests {
             timestamp_probe: 6,
             clipboard_manager: 7,
             save_targets: 8,
+            #[cfg(feature = "remote-x11")]
+            password_hint: 22,
             null: 9,
             handoff_property: 10,
             handoff_timestamp_probe: 11,
@@ -3303,6 +3366,27 @@ mod tests {
             incr: 20,
             transfer: 21,
         }
+    }
+
+    #[test]
+    #[cfg(feature = "remote-x11")]
+    fn private_offers_allow_explicit_paste_but_opt_out_of_history() {
+        let atoms = policy_atoms();
+        let data = OfferedData::PrivateText(b"test".as_slice().into());
+        let offered = data.targets(&atoms);
+        assert!(offered.contains(&atoms.password_hint));
+        assert!(!offered.contains(&atoms.save_targets));
+        assert_eq!(
+            &*data.payload_for(&atoms, atoms.password_hint).unwrap(),
+            b"secret"
+        );
+        assert_eq!(
+            &*data.payload_for(&atoms, atoms.utf8_string).unwrap(),
+            b"test"
+        );
+        let normal = OfferedData::Text(b"text".as_slice().into()).targets(&atoms);
+        assert!(!normal.contains(&atoms.password_hint));
+        assert!(normal.contains(&atoms.save_targets));
     }
 
     #[test]
@@ -4087,6 +4171,51 @@ mod tests {
         drop(clipboard);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(!image_sender.send_png(vec![1, 2, 3, 4]));
+    }
+
+    #[cfg(all(feature = "backend-x11rb", feature = "remote-x11"))]
+    #[test]
+    fn private_copies_reach_neither_history_nor_remote_capture() {
+        use crate::backend::clipboard_offer::{ClipboardReceiptStatus, IsolatedXvfb};
+        use std::time::{Duration, Instant};
+        let x11 = IsolatedXvfb::acquire();
+        let display = Some(x11.name());
+        let history = Clipboard::start(display).unwrap();
+        let (reader, _keep) = RemoteClipboard::start(display, remote_test_options()).unwrap();
+        let (_, writer) = RemoteClipboard::start(
+            display,
+            RemoteClipboardOptions {
+                send: false,
+                ..remote_test_options()
+            },
+        )
+        .unwrap();
+        let (receipt, result) = ClipboardReceiptGuard::tracked();
+        assert!(writer.send(RemoteServe::TrackedText {
+            text: "private test".into(),
+            private: true,
+            receipt,
+        }));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while result.status() == ClipboardReceiptStatus::Pending && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(result.status(), ClipboardReceiptStatus::Owned);
+        assert!(matches!(
+            history.captured.recv_timeout(Duration::from_millis(250)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(reader.recv_timeout(Duration::ZERO).unwrap().is_none());
+        // Both readers are live and can observe the next ordinary copy.
+        assert!(writer.send(RemoteServe::Text("public test".into())));
+        assert!(
+            matches!(history.captured.recv_timeout(Duration::from_secs(2)).unwrap(),
+                         CapturedClipboard::Text(text) if text == "public test")
+        );
+        assert!(
+            matches!(reader.recv_timeout(Duration::from_secs(2)).unwrap(),
+                         Some(CopiedClipboard::Text(text)) if text == "public test")
+        );
     }
 
     #[cfg(all(feature = "backend-x11rb", feature = "remote-x11"))]

@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 // With DPMS off the X11 compositor may service IPC once a second.
 // Wait for an actual reply even then. Never reuse an earlier lock state.
 const TIMEOUT: Duration = Duration::from_millis(1500);
+// The idle worker has no screen, audio or input to deliver. Let a sleeping
+// desktop miss a second compositor tick without tearing down the relay.
+// Pairing and session work still perform their own short, fresh checks.
+const STANDBY_TIMEOUT: Duration = Duration::from_secs(3);
 const QUERY: &[u8] = b"{\"query\":\"get_system_ui\"}\n";
 
 pub(crate) struct LockGuard {
@@ -55,7 +59,17 @@ impl LockGuard {
     }
 
     pub(crate) fn check(&mut self) -> RemoteResult<()> {
-        let deadline = Instant::now() + TIMEOUT;
+        self.check_until(Instant::now() + TIMEOUT)
+    }
+
+    pub(super) fn check_standby(&mut self) -> RemoteResult<()> {
+        if self.reader.is_none() {
+            return Err("Missing automatic phone lock monitor".into());
+        }
+        self.check_until(Instant::now() + STANDBY_TIMEOUT)
+    }
+
+    fn check_until(&mut self, deadline: Instant) -> RemoteResult<()> {
         // Retain the same peer. A dead JWM must end sharing, never turn
         // this session into an unmonitored standalone X11 session.
         let reader = match &mut self.reader {
@@ -161,6 +175,37 @@ mod tests {
         guard.check().unwrap();
         assert!(guard.check().is_err());
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn standby_tolerates_slow_jwm_and_never_grants_an_active_session() {
+        let (client, mut wm) = UnixStream::pair().unwrap();
+        let mut guard = LockGuard {
+            reader: Some(BufReader::new(client)),
+        };
+        let peer = std::thread::spawn(move || {
+            let mut request = [0; QUERY.len()];
+            wm.read_exact(&mut request).unwrap();
+            assert_eq!(request, QUERY);
+            std::thread::sleep(TIMEOUT + Duration::from_millis(150));
+            writeln!(
+                wm,
+                r#"{{"success":true,"data":{{"active":false,"kind":null}}}}"#
+            )
+            .unwrap();
+            wm.read_exact(&mut request).unwrap();
+            assert_eq!(request, QUERY);
+            writeln!(
+                wm,
+                r#"{{"success":true,"data":{{"active":true,"kind":"monitor_lock"}}}}"#
+            )
+            .unwrap();
+        });
+        guard.check_standby().unwrap();
+        assert!(guard.check().is_err());
+        peer.join().unwrap();
+        assert!(guard.check_standby().is_err());
+        assert!(LockGuard { reader: None }.check_standby().is_err());
     }
 
     #[test]

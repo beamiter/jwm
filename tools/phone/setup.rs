@@ -1,6 +1,6 @@
 //! Start a foreground share or manage a paired phone's login service.
 //! Never open a listener or register while editing permissions.
-use super::device::SavedPhone;
+use super::device::{Browser, SavedPhone};
 use super::{DEFAULT_PORT, PhoneArgs, RelayArgs, access, lan_addresses, public_host};
 use crate::picker_ui;
 use jwm::remote::RemoteResult;
@@ -58,7 +58,7 @@ pub(crate) fn share_dialog() -> RemoteResult<()> {
     let first_manage = choices.len();
     choices.extend(saved.iter().map(|p| {
         format!(
-            "Manage browsers {}  |  List or revoke · {}",
+            "Manage browsers {}  |  Name, permissions or revoke · {}",
             p.target.id(),
             p.target.address()
         )
@@ -199,28 +199,87 @@ fn add_browser(phone: &SavedPhone) -> RemoteResult<()> {
     )
 }
 
+pub(crate) struct PairedBrowser {
+    phone: SavedPhone,
+    member: Browser,
+}
+
+impl PairedBrowser {
+    pub fn all() -> RemoteResult<Vec<Self>> {
+        let mut list = Vec::new();
+        for phone in SavedPhone::list(&current_remote_dir()?) {
+            for member in phone.browsers()? {
+                list.push(Self {
+                    phone: phone.clone(),
+                    member,
+                });
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn row(&self) -> String {
+        format!(
+            "Browser · {}  |  {} · {}",
+            self.member.display_name(),
+            self.phone.target.id(),
+            browser_access(&self.member)
+        )
+    }
+
+    pub fn manage(&self) -> RemoteResult<()> {
+        manage_member(&self.phone, &self.member)
+    }
+}
+
+fn browser_access(member: &Browser) -> String {
+    if member.control {
+        format!("Control · {}", member.permissions.summary())
+    } else {
+        "View only".into()
+    }
+}
+
 fn manage_browsers(phone: &SavedPhone) -> RemoteResult<()> {
     let members = phone.browsers()?;
     let rows = members
         .iter()
-        .map(|m| {
-            format!(
-                "{}  |  {} · Revoke…",
-                m.id(),
-                if m.control { "Control" } else { "View only" }
-            )
-        })
+        .map(|m| format!("{}  |  {} · Manage…", m.display_name(), browser_access(m)))
         .collect::<Vec<_>>();
     let Some(index) = picker_ui::choose("Paired browsers", &rows)? else {
         return Ok(());
     };
-    if members.len() == 1 {
+    manage_member(phone, &members[index])
+}
+
+fn manage_member(phone: &SavedPhone, member: &Browser) -> RemoteResult<()> {
+    let actions = [
+        format!(
+            "Permissions…  |  {} · {}",
+            member.display_name(),
+            browser_access(member)
+        ),
+        "Rename browser…  |  Save a local name for this browser".to_owned(),
+        "Revoke browser…  |  Remove access for this browser".to_owned(),
+    ];
+    match picker_ui::choose("Manage browser", &actions)? {
+        Some(0) => return super::permissions::edit(phone, member),
+        Some(1) => {
+            if let Some(label) = picker_ui::prompt("Rename browser", &member.label)? {
+                phone.rename(member, label.trim())?;
+            }
+            return Ok(());
+        }
+        Some(2) => {}
+        _ => return Ok(()),
+    }
+    if phone.browsers()?.len() == 1 {
         return picker_ui::notice(
             "Last browser",
             "Use Forget all browsers to remove the final browser and turn off automatic access.",
         );
     }
-    let id = members[index].id();
+    let id = member.id();
     if picker_ui::confirm_action(
         "Revoke browser?",
         &format!(

@@ -3,21 +3,24 @@
 use super::{Job, View, error_text, name_field, source_browser::catalog};
 use gtk4::{self as gtk, prelude::*};
 use jwm_file_core::FileIdentity;
-use jwm_knowledge::local_source;
+use jwm_knowledge::{local_source, text_workspace};
 use std::{path::Path, rc::Rc};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Kind {
     Markdown,
+    Literature,
+    Meeting,
     Canvas,
 }
 
 impl Kind {
     fn from_id(id: Option<&str>) -> Self {
-        if id == Some("canvas") {
-            Self::Canvas
-        } else {
-            Self::Markdown
+        match id {
+            Some("literature") => Self::Literature,
+            Some("meeting") => Self::Meeting,
+            Some("canvas") => Self::Canvas,
+            _ => Self::Markdown,
         }
     }
 
@@ -38,12 +41,25 @@ impl Kind {
             )
         }
     }
+
+    fn template_suffix(self, title: &str, date: &str) -> Option<String> {
+        match self {
+            Self::Literature => Some(format!(
+                "---\ntitle: \"{title}\"\ndate: {date}\ntags: [literature, research]\n---\n\n# {title}\n\n> [!NOTE] 核心问题与背景\n> \n\n## 方法与关键发现\n\n- \n\n## 关键数据与引文\n\n- \n\n## 启发与待验证问题\n\n- [ ] \n"
+            )),
+            Self::Meeting => Some(format!(
+                "---\ntitle: \"{title}\"\ndate: {date}\ntags: [meeting]\n---\n\n# {title}\n\n- 日期：{date}\n- 议题：\n\n## 讨论要点\n\n- \n\n## 决策结论\n\n- \n\n## 行动项（Action Items）\n\n- [ ] \n"
+            )),
+            Self::Markdown | Self::Canvas => None,
+        }
+    }
 }
 
 pub(super) struct Action {
     kind: gtk::ComboBoxText,
     filename: gtk::Entry,
     create: gtk::Button,
+    daily: gtk::Button,
 }
 
 impl Action {
@@ -51,6 +67,8 @@ impl Action {
         let kind = gtk::ComboBoxText::new();
         kind.set_widget_name("jwm-knowledge-draft-kind");
         kind.append(Some("markdown"), "Markdown 复盘笔记");
+        kind.append(Some("literature"), "文献精读模板");
+        kind.append(Some("meeting"), "会议纪要模板");
         kind.append(Some("canvas"), "Canvas 交互报告");
         kind.set_active_id(Some("markdown"));
         crate::browser_chrome::accessible_text(&kind, "新资料模板类型", None);
@@ -58,10 +76,15 @@ impl Action {
         let (filename, create) = name_field(column, "笔记文件名", "新建笔记");
         filename.set_widget_name("jwm-knowledge-draft-name");
         create.set_widget_name("jwm-knowledge-create-draft");
+        let daily = gtk::Button::with_label("打开今日笔记（Daily Note）");
+        daily.set_widget_name("jwm-knowledge-daily-note");
+        daily.set_tooltip_text(Some("一键创建或打开今日 YYYY-MM-DD.md 日志笔记（Alt+D）"));
+        column.append(&daily);
         Self {
             kind,
             filename,
             create,
+            daily,
         }
     }
 
@@ -70,6 +93,12 @@ impl Action {
         self.create.connect_clicked(move |_| {
             if let Some(view) = weak.upgrade() {
                 view.create_draft();
+            }
+        });
+        let weak = Rc::downgrade(view);
+        self.daily.connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.open_or_create_daily_note();
             }
         });
         let create = self.create.downgrade();
@@ -102,10 +131,94 @@ impl Action {
         self.kind.set_sensitive(enabled);
         self.filename.set_sensitive(enabled);
         self.create.set_sensitive(enabled);
+        self.daily.set_sensitive(enabled);
     }
 }
 
+fn today_iso_date() -> String {
+    gtk::glib::DateTime::now_local()
+        .ok()
+        .and_then(|dt| dt.format("%Y-%m-%d").ok())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "daily-note".to_owned())
+}
+
 impl View {
+    pub(super) fn open_or_create_daily_note(self: &Rc<Self>) {
+        let Some(state) = self.current().filter(|_| self.pending.borrow().is_none()) else {
+            return;
+        };
+        let Some(space) = state.space else { return };
+        let root = {
+            let catalog = self.catalog.borrow();
+            match (state.root.as_ref(), catalog.roots.as_slice()) {
+                (Some(path), roots) => roots.iter().find(|root| &root.path == path).cloned(),
+                (None, [root, ..]) => Some(root.clone()),
+                _ => None,
+            }
+        };
+        let Some(root) = root else {
+            self.status
+                .set_text("请先为当前空间添加一个本地来源目录，再打开今日笔记。");
+            return;
+        };
+        let date = today_iso_date();
+        let filename = format!("{date}.md");
+        let full_path = root.path.join(&filename);
+        if full_path.is_file() {
+            self.open_local_path_at(Some(root.path), full_path, None, None);
+            self.status
+                .set_text(&format!("已打开今日笔记 {filename}。"));
+            return;
+        }
+        let Some(hold) = self.hold(&root.path) else {
+            return;
+        };
+        let body = format!(
+            "---\ntitle: \"每日笔记 {date}\"\ndate: {date}\ntags: [daily]\n---\n\n# {date}\n\n## 今日重点\n\n- [ ] \n\n## 阅读摘录与思考\n\n- \n\n## 待跟进\n\n- \n"
+        );
+        let root_path = root.path.clone();
+        let filename_copy = filename.clone();
+        self.run(
+            Job::CancellableWrite,
+            Some(hold),
+            move |mut store, cancel| {
+                let document = store
+                    .create_markdown_note(space, &root, &filename, state.collection, &cancel)
+                    .map_err(error_text)?;
+                if let Ok(root_id) = local_source::root_identity(&root.path)
+                    && let Ok(live) = local_source::read_text(
+                        &root.path,
+                        root_id,
+                        Path::new(&filename),
+                        256 * 1024,
+                        &cancel,
+                    )
+                {
+                    let combined = format!("{}\n{body}", live.text.trim_end());
+                    let _ = text_workspace::save_edited_text(
+                        &mut store,
+                        space,
+                        &root,
+                        Path::new(&filename),
+                        live.version,
+                        &live.text,
+                        &combined,
+                        256 * 1024,
+                        &cancel,
+                    );
+                }
+                Ok(document)
+            },
+            move |view, document| {
+                view.status
+                    .set_text(&format!("已创建并打开今日笔记 {filename_copy}。"));
+                let _ = document;
+                view.refresh_after_note_created(root_path, full_path);
+            },
+        );
+    }
+
     fn create_draft(self: &Rc<Self>) {
         let Some(state) = self.current().filter(|_| self.pending.borrow().is_none()) else {
             return;
@@ -137,23 +250,43 @@ impl View {
         let Some(hold) = self.hold(&root.path) else {
             return;
         };
+        let date = today_iso_date();
+        let template_body = kind.template_suffix(&input, &date);
         self.run(
             Job::CancellableWrite,
             Some(hold),
             move |mut store, cancel| {
                 let document = match kind {
-                    Kind::Markdown => store.create_markdown_note(
-                        space,
-                        &root,
-                        &filename,
-                        state.collection,
-                        &cancel,
-                    ),
+                    Kind::Markdown | Kind::Literature | Kind::Meeting => store
+                        .create_markdown_note(space, &root, &filename, state.collection, &cancel),
                     Kind::Canvas => {
                         store.create_canvas_note(space, &root, &filename, state.collection, &cancel)
                     }
                 }
                 .map_err(error_text)?;
+                if let Some(body) = template_body
+                    && let Ok(root_id) = local_source::root_identity(&root.path)
+                    && let Ok(live) = local_source::read_text(
+                        &root.path,
+                        root_id,
+                        Path::new(&filename),
+                        256 * 1024,
+                        &cancel,
+                    )
+                {
+                    let combined = format!("{}\n{body}", live.text.trim_end());
+                    let _ = text_workspace::save_edited_text(
+                        &mut store,
+                        space,
+                        &root,
+                        Path::new(&filename),
+                        live.version,
+                        &live.text,
+                        &combined,
+                        256 * 1024,
+                        &cancel,
+                    );
+                }
                 let canvas = if kind == Kind::Canvas {
                     let identity = local_source::root_identity(&root.path).map_err(error_text)?;
                     if identity.key_bytes().as_slice() != root.identity {

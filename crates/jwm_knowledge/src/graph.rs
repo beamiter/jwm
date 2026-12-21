@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_GRAPH_NODES: usize = 256;
+const MAX_GRAPH_NODES: usize = 1024;
 const MAX_NOTE_READ_BYTES: u64 = 512 * 1024;
 const LAYOUT_ITERATIONS: usize = 80;
 
@@ -30,6 +30,7 @@ pub struct GraphNode {
     pub tags: Vec<String>,
     pub incoming: usize,
     pub outgoing: usize,
+    pub cluster: usize,
     pub x: f64,
     pub y: f64,
 }
@@ -46,15 +47,26 @@ pub struct GraphEdge {
 pub struct KnowledgeGraph {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    pub broken_links: Vec<(usize, String)>,
 }
 
 impl KnowledgeGraph {
+    /// Count nodes that have neither incoming nor outgoing edges.
+    pub fn orphan_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|n| n.incoming == 0 && n.outgoing == 0)
+            .count()
+    }
+
     /// Build a space-scoped knowledge graph from collected documents, reading
-    /// Markdown sources safely up to a bounded size to extract `[[id:...]]`,
-    /// excerpt links, and `[[Title]]` wikilinks.
+    /// each Markdown source once up to a bounded size to extract titles, tags,
+    /// `[[id:...]]`, excerpt links, and `[[Title]]` wikilinks.
     pub fn build(store: &Store, space: SpaceId, cancel: &Cancellation) -> Result<Self, StoreError> {
         let docs = store.documents(space, None)?;
-        let mut nodes = Vec::with_capacity(docs.len().min(MAX_GRAPH_NODES));
+        let cap = docs.len().min(MAX_GRAPH_NODES);
+        let mut nodes = Vec::with_capacity(cap);
+        let mut cached_texts: Vec<Option<String>> = Vec::with_capacity(cap);
         let mut id_to_index = HashMap::<String, usize>::new();
         let mut title_lookup = HashMap::<String, Vec<usize>>::new();
         let mut stem_lookup = HashMap::<String, Vec<usize>>::new();
@@ -65,8 +77,21 @@ impl KnowledgeGraph {
                 return Ok(Self::default());
             }
             let idx = nodes.len();
-            let title = derive_title(&doc);
-            let tags = store.document_tags(space, &doc.id).unwrap_or_default();
+            let text = is_markdown_path(&doc.path)
+                .then(|| read_bounded_utf8(&doc.path))
+                .flatten();
+            let title = derive_title_from_text(&doc, text.as_deref());
+            let mut tags = store.document_tags(space, &doc.id).unwrap_or_default();
+            if let Some(body) = text.as_deref() {
+                for tag in jwm_markdown::metadata::tags(body) {
+                    if !tags
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&tag))
+                    {
+                        tags.push(tag);
+                    }
+                }
+            }
             id_to_index.insert(doc.id.clone(), idx);
             title_lookup
                 .entry(normalize_key(&title))
@@ -88,6 +113,7 @@ impl KnowledgeGraph {
                     excerpt_to_doc.insert(excerpt.id, idx);
                 }
             }
+            cached_texts.push(text);
             nodes.push(GraphNode {
                 document_id: doc.id,
                 title,
@@ -95,6 +121,7 @@ impl KnowledgeGraph {
                 tags,
                 incoming: 0,
                 outgoing: 0,
+                cluster: 0,
                 x: 0.0,
                 y: 0.0,
             });
@@ -103,6 +130,7 @@ impl KnowledgeGraph {
         let mut direct_edges = BTreeSet::<(usize, usize, EdgeKind)>::new();
         let mut edge_labels = HashMap::<(usize, usize, EdgeKind), Option<String>>::new();
         let mut tag_groups = BTreeMap::<String, Vec<usize>>::new();
+        let mut broken_links = Vec::<(usize, String)>::new();
 
         for (from, node) in nodes.iter().enumerate() {
             if cancel.check().is_err() {
@@ -111,14 +139,11 @@ impl KnowledgeGraph {
             for tag in &node.tags {
                 tag_groups.entry(normalize_key(tag)).or_default().push(from);
             }
-            if !is_markdown_path(&node.path) {
-                continue;
-            }
-            let Some(text) = read_bounded_utf8(&node.path) else {
+            let Some(text) = cached_texts[from].as_deref() else {
                 continue;
             };
             // 1. Explicit `[[id:...]]` note references and excerpt citations.
-            for link in references::links(&text) {
+            for link in references::links(text) {
                 let target = match link.kind {
                     references::Kind::Note => id_to_index.get(link.id).copied(),
                     references::Kind::Excerpt => excerpt_to_doc.get(link.id).copied(),
@@ -132,28 +157,22 @@ impl KnowledgeGraph {
                 }
             }
             // 2. Human-readable `[[Note Title]]` / `[[Note Title|Alias]]` wikilinks.
-            for wiki in extract_title_wikilinks(&text) {
+            for wiki in extract_title_wikilinks(text) {
                 let norm = normalize_key(&wiki.target);
                 let resolved = title_lookup
                     .get(&norm)
                     .or_else(|| stem_lookup.get(&norm))
                     .filter(|candidates| candidates.len() == 1)
                     .map(|candidates| candidates[0]);
-                if let Some(to) = resolved
-                    && to != from
-                    && !direct_edges.contains(&(from, to, EdgeKind::ExplicitLink))
-                {
-                    let key = (from, to, EdgeKind::Wikilink);
-                    direct_edges.insert(key);
-                    edge_labels.entry(key).or_insert_with(|| wiki.alias.clone());
+                if let Some(to) = resolved {
+                    if to != from && !direct_edges.contains(&(from, to, EdgeKind::ExplicitLink)) {
+                        let key = (from, to, EdgeKind::Wikilink);
+                        direct_edges.insert(key);
+                        edge_labels.entry(key).or_insert_with(|| wiki.alias.clone());
+                    }
+                } else if broken_links.len() < 256 {
+                    broken_links.push((from, wiki.target));
                 }
-            }
-            // Also index authored Markdown `#tags` from frontmatter/metadata when available.
-            for tag in jwm_markdown::metadata::tags(&text) {
-                tag_groups
-                    .entry(normalize_key(&tag))
-                    .or_default()
-                    .push(from);
             }
         }
 
@@ -201,9 +220,50 @@ impl KnowledgeGraph {
             nodes[edge.to].incoming += 1;
         }
 
-        let mut graph = Self { nodes, edges };
+        let mut graph = Self {
+            nodes,
+            edges,
+            broken_links,
+        };
+        graph.assign_clusters();
         graph.compute_layout();
         Ok(graph)
+    }
+
+    fn assign_clusters(&mut self) {
+        let n = self.nodes.len();
+        if n == 0 {
+            return;
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for edge in &self.edges {
+            adj[edge.from].push(edge.to);
+            adj[edge.to].push(edge.from);
+        }
+        let mut visited = vec![false; n];
+        let mut cluster_id = 0usize;
+        let mut stack = Vec::new();
+        for start in 0..n {
+            if visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            if adj[start].is_empty() {
+                self.nodes[start].cluster = 0;
+                continue;
+            }
+            cluster_id += 1;
+            stack.push(start);
+            while let Some(u) = stack.pop() {
+                self.nodes[u].cluster = cluster_id;
+                for &v in &adj[u] {
+                    if !visited[v] {
+                        visited[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+        }
     }
 
     /// Extract the 1-hop neighborhood subgraph around a specific document ID.
@@ -246,7 +306,12 @@ impl KnowledgeGraph {
                 });
             }
         }
-        let mut sub = Self { nodes, edges };
+        let mut sub = Self {
+            nodes,
+            edges,
+            broken_links: Vec::new(),
+        };
+        sub.assign_clusters();
         sub.compute_layout();
         if let Some(&new_center) = remap.get(&center) {
             // Pin the center node cleanly at the origin for local-graph readability.
@@ -347,31 +412,155 @@ impl KnowledgeGraph {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnlinkedMention {
+    pub source_document_id: String,
+    pub source_title: String,
+    pub source_path: PathBuf,
+    pub line: usize,
+    pub snippet: String,
+    pub range: std::ops::Range<usize>,
+}
+
+/// Find collected Markdown notes in `space` that mention `document_id`'s title
+/// or filename stem in prose without already linking to it via `[[...]]`.
+pub fn find_unlinked_mentions(
+    store: &Store,
+    space: SpaceId,
+    document_id: &str,
+    cancel: &Cancellation,
+) -> Result<Vec<UnlinkedMention>, StoreError> {
+    let docs = store.documents(space, None)?;
+    let Some(target) = docs.iter().find(|d| d.id == document_id) else {
+        return Ok(Vec::new());
+    };
+    let target_text = is_markdown_path(&target.path)
+        .then(|| read_bounded_utf8(&target.path))
+        .flatten();
+    let title = derive_title_from_text(target, target_text.as_deref());
+    let mut terms = Vec::new();
+    let norm_title = title.trim().to_lowercase();
+    if norm_title.chars().count() >= 3 {
+        terms.push(norm_title);
+    }
+    if let Some(stem) = target.path.file_stem().and_then(|s| s.to_str()) {
+        let norm_stem = stem.trim().to_lowercase();
+        if norm_stem.chars().count() >= 3 && !terms.contains(&norm_stem) {
+            terms.push(norm_stem);
+        }
+    }
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut mentions = Vec::new();
+    for doc in docs.iter().take(MAX_GRAPH_NODES) {
+        if cancel.check().is_err() || mentions.len() >= 64 {
+            break;
+        }
+        if doc.id == document_id || !is_markdown_path(&doc.path) {
+            continue;
+        }
+        let Some(text) = read_bounded_utf8(&doc.path) else {
+            continue;
+        };
+        let linked_ranges: Vec<std::ops::Range<usize>> = extract_title_wikilinks_with_ranges(&text)
+            .into_iter()
+            .map(|l| l.range)
+            .chain(references::links(&text).into_iter().map(|l| l.range))
+            .collect();
+        let lower = text.to_lowercase();
+        let source_title = derive_title_from_text(doc, Some(&text));
+        for term in &terms {
+            if let Some(byte_pos) = find_unlinked_occurrence(&text, &lower, term, &linked_ranges) {
+                let end = text.floor_char_boundary((byte_pos + term.len()).min(text.len()));
+                let line = text.as_bytes()[..byte_pos]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                let ctx_start = text.ceil_char_boundary(byte_pos.saturating_sub(48));
+                let ctx_end = text.floor_char_boundary((end + 72).min(text.len()));
+                let snippet = text[ctx_start..ctx_end]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                mentions.push(UnlinkedMention {
+                    source_document_id: doc.id.clone(),
+                    source_title,
+                    source_path: doc.path.clone(),
+                    line,
+                    snippet,
+                    range: byte_pos..end,
+                });
+                break;
+            }
+        }
+    }
+    Ok(mentions)
+}
+
+fn find_unlinked_occurrence(
+    original: &str,
+    lower: &str,
+    needle: &str,
+    linked: &[std::ops::Range<usize>],
+) -> Option<usize> {
+    let mut from = 0usize;
+    while let Some(rel) = lower.get(from..)?.find(needle) {
+        let pos = from + rel;
+        let end = pos + needle.len();
+        let inside_link = linked.iter().any(|r| pos < r.end && end > r.start);
+        let on_boundary = original.is_char_boundary(pos) && original.is_char_boundary(end);
+        if !inside_link && on_boundary {
+            return Some(pos);
+        }
+        from = lower.ceil_char_boundary(pos + 1);
+    }
+    None
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TitleWikilink {
     pub target: String,
     pub alias: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocatedTitleWikilink {
+    pub target: String,
+    pub alias: Option<String>,
+    /// UTF-8 byte range of the full `[[...]]` expression in `source`.
+    pub range: std::ops::Range<usize>,
+}
+
 /// Extract human-readable `[[Title]]`, `[[Title|Alias]]`, or `[[Title#Heading]]`
-/// wikilinks while ignoring fenced code blocks, inline code spans, and
-/// explicit `[[id:...]]` links.
-pub fn extract_title_wikilinks(source: &str) -> Vec<TitleWikilink> {
+/// wikilinks along with their UTF-8 byte ranges in `source`.
+pub fn extract_title_wikilinks_with_ranges(source: &str) -> Vec<LocatedTitleWikilink> {
     let mut results = Vec::new();
     let mut in_fence: Option<char> = None;
-    for line in source.lines() {
+    let mut line_offset = 0usize;
+    for raw_line in source.split_inclusive('\n') {
+        let line = raw_line
+            .strip_suffix('\n')
+            .unwrap_or(raw_line)
+            .strip_suffix('\r')
+            .unwrap_or_else(|| raw_line.strip_suffix('\n').unwrap_or(raw_line));
         let trimmed = line.trim_start();
         if let Some(fence) = in_fence {
             if trimmed.starts_with(&fence.to_string().repeat(3)) {
                 in_fence = None;
             }
+            line_offset += raw_line.len();
             continue;
         }
         if trimmed.starts_with("```") {
             in_fence = Some('`');
+            line_offset += raw_line.len();
             continue;
         }
         if trimmed.starts_with("~~~") {
             in_fence = Some('~');
+            line_offset += raw_line.len();
             continue;
         }
         let bytes = line.as_bytes();
@@ -405,9 +594,10 @@ pub fn extract_title_wikilinks(source: &str) -> Vec<TitleWikilink> {
                             .map_or(target_part, |(t, _)| t)
                             .trim();
                         if !target.is_empty() && target.len() <= 160 {
-                            results.push(TitleWikilink {
+                            results.push(LocatedTitleWikilink {
                                 target: target.to_owned(),
                                 alias,
+                                range: (line_offset + i)..(line_offset + start + rel_end + 2),
                             });
                         }
                     }
@@ -417,15 +607,27 @@ pub fn extract_title_wikilinks(source: &str) -> Vec<TitleWikilink> {
             }
             i += 1;
         }
+        line_offset += raw_line.len();
     }
     results
 }
 
-fn derive_title(doc: &Document) -> String {
-    if is_markdown_path(&doc.path)
-        && let Some(text) = read_bounded_utf8(&doc.path)
-    {
-        let outline = jwm_markdown::source_outline::from_markdown(&text);
+/// Extract human-readable `[[Title]]`, `[[Title|Alias]]`, or `[[Title#Heading]]`
+/// wikilinks while ignoring fenced code blocks, inline code spans, and
+/// explicit `[[id:...]]` links.
+pub fn extract_title_wikilinks(source: &str) -> Vec<TitleWikilink> {
+    extract_title_wikilinks_with_ranges(source)
+        .into_iter()
+        .map(|link| TitleWikilink {
+            target: link.target,
+            alias: link.alias,
+        })
+        .collect()
+}
+
+fn derive_title_from_text(doc: &Document, text: Option<&str>) -> String {
+    if let Some(text) = text {
+        let outline = jwm_markdown::source_outline::from_markdown(text);
         if let Some(first) = outline.headings.first()
             && !first.title.is_empty()
         {
@@ -536,6 +738,34 @@ mod tests {
         assert!(local.nodes.iter().any(|n| n.document_id == doc_a));
         assert!(local.nodes.iter().any(|n| n.document_id == doc_b));
         assert!(!local.nodes.iter().any(|n| n.document_id == doc_c));
+
+        // Verify unlinked mentions discovery & space/collection management & tag counts
+        fs::write(
+            &c_path,
+            "# Gamma Notes\n\nMentions Beta Design without brackets. #Architecture\n",
+        )
+        .unwrap();
+        let mentions = find_unlinked_mentions(&store, space, &doc_b, &cancel).unwrap();
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0].source_document_id, doc_c);
+        assert_eq!(mentions[0].line, 3);
+
+        let tag_counts = store.space_tag_counts(space).unwrap();
+        assert!(
+            tag_counts
+                .iter()
+                .any(|(tag, count)| tag == "architecture" && *count == 1)
+        );
+
+        let coll = store.create_collection(space, "Initial").unwrap();
+        assert!(store.rename_collection(space, coll, "Renamed").unwrap());
+        assert_eq!(store.collections(space).unwrap()[0].1, "Renamed");
+        assert!(store.delete_collection(space, coll).unwrap());
+        assert!(store.collections(space).unwrap().is_empty());
+
+        assert!(store.rename_space(space, "Graph Renamed").unwrap());
+        assert!(store.delete_space(space).unwrap());
+        assert!(store.spaces().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

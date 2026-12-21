@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, Read, Write};
 
 const MAX_HEADERS: u64 = 8192;
-const MAX_BODY: usize = 1024;
+pub(super) const MAX_BODY: usize = 1024;
 
 // Do not derive Debug: the body can contain a pairing PIN.
 pub(super) struct Request {
@@ -13,6 +13,7 @@ pub(super) struct Request {
     // Last JPEG actually decoded by this phone. Zero requests a full image.
     pub(super) frame_id: Option<u32>,
     pub(super) save_data: bool,
+    pub(super) detail: bool,
     pub(super) check_layout: bool,
     pub(super) body: Vec<u8>,
     pub(super) keep_alive: bool,
@@ -100,8 +101,11 @@ fn parse_request(
         path => path,
     };
     let expected = match path {
-        "/" | "/connect" | "/phone.js" | "/phone.css" => "GET",
-        "/challenge" | "/pair" | "/frame" | "/input" | "/disconnect" => "POST",
+        "/" | "/connect" | "/phone.js" | "/media.js" | "/direct.js" | "/phone.css"
+        | "/app.webmanifest" | "/offline.js" | "/icon-192.png" | "/icon-512.png"
+        | "/transfer.js" => "GET",
+        "/challenge" | "/pair" | "/frame" | "/stream" | "/feedback" | "/input" | "/disconnect"
+        | "/clipboard" | "/files" | "/audio" | "/wake" | "/join" | "/direct" => "POST",
         _ => return Err(404),
     };
     if method != expected {
@@ -215,15 +219,30 @@ fn parse_request(
         Some(b"1") if path == "/frame" => true,
         _ => return Err(400),
     };
-    let check_layout = match header("X-JWM-Layout") {
+    let detail = match header("X-JWM-Detail") {
         None => false,
-        Some(b"1") if matches!(path, "/frame" | "/input") => true,
+        Some(b"1") if path == "/frame" && !save_data => true,
         _ => return Err(400),
     };
-    if length > MAX_BODY {
+    let check_layout = match header("X-JWM-Layout") {
+        None => false,
+        Some(b"1") if matches!(path, "/frame" | "/stream" | "/input" | "/direct") => true,
+        _ => return Err(400),
+    };
+    let limit = match path {
+        "/direct" => 16 * 1024,
+        "/files" | "/clipboard" => 200 * 1024, // one 128 KiB Base64 block or escaped 32 KiB text
+        _ => MAX_BODY,
+    };
+    if length > limit {
         return Err(413);
     }
-    if (length > 0) != matches!(path, "/pair" | "/input") {
+    if (length > 0)
+        != matches!(
+            path,
+            "/pair" | "/input" | "/feedback" | "/clipboard" | "/files" | "/wake" | "/direct"
+        )
+    {
         return Err(400);
     }
     let mut body = vec![0; length];
@@ -234,15 +253,31 @@ fn parse_request(
         bearer,
         frame_id,
         save_data,
+        detail,
         check_layout,
         body,
         // WebKit can use a separate connection for each asset and the first
-        // frame. Release static GETs promptly on the four-slot relay. Keep
+        // frame. Release static GETs promptly on the relay. Keep
         // API connections warm unless the client asks to close or disconnects.
         keep_alive: method == "POST"
-            && path != "/disconnect"
+            && !matches!(
+                path,
+                "/disconnect" | "/stream" | "/audio" | "/join" | "/direct"
+            )
             && header("Connection").is_none_or(|value| value.eq_ignore_ascii_case(b"keep-alive")),
     })
+}
+
+/// A stream occupies this TLS connection until the subscriber cancels or
+/// its grant expires. Each HTTP chunk may be split again by the browser.
+pub(super) fn start_stream(stream: &mut impl Write) -> io::Result<()> {
+    stream.write_all(
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\
+          Content-Type: application/octet-stream\r\nCache-Control: no-store, no-transform\r\n\
+          X-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\n\
+          Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\r\n",
+    )?;
+    stream.flush()
 }
 
 /// Returns whether another request can be served on this connection.
@@ -300,7 +335,8 @@ pub(super) fn respond(
          Cross-Origin-Opener-Policy: same-origin\r\n\
          Cross-Origin-Resource-Policy: same-origin\r\n\
          Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; \
-         img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\
+         img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\
          {extra}{content}\r\n"
     );
     stream.write_all(headers.as_bytes())?;
@@ -341,6 +377,18 @@ mod tests {
         );
         assert_eq!(parse(&post("/frame", "", "")).unwrap().frame_id, None);
         assert_eq!(parse(&post("/disconnect", header, "")).err(), Some(400));
+    }
+
+    #[test]
+    fn detail_is_bounded_to_frames_and_excludes_data_saving() {
+        let header = "X-JWM-Detail: 1\r\n";
+        assert!(parse(&post("/frame", header, "")).unwrap().detail);
+        assert!(!parse(&post("/frame", "", "")).unwrap().detail);
+        assert_eq!(parse(&post("/input", header, "{}")).err(), Some(400));
+        for value in ["0", "2", "1\r\nX-JWM-Data-Saver: 1", "1\r\nX-JWM-Detail: 1"] {
+            let header = format!("X-JWM-Detail: {value}\r\n");
+            assert_eq!(parse(&post("/frame", &header, "")).err(), Some(400));
+        }
     }
 
     #[test]

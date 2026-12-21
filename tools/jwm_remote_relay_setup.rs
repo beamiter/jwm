@@ -55,7 +55,7 @@ pub(crate) mod displays;
 
 #[path = "jwm_remote_onboarding.rs"]
 mod onboarding;
-pub(super) use onboarding::onboarding_dialog;
+pub(super) use onboarding::{join_clipboard, onboarding_dialog, quick_invite};
 
 const UNIT_NAME: &str = "jwm-remote-host.service";
 const MAX_TOKEN_LINE: usize = 1024;
@@ -73,16 +73,20 @@ pub(super) fn spawn_setup_check(
             ACTIVE.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    ACTIVE
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < 2).then_some(n + 1)
-        })
-        .map_err(|_| {
-            io::Error::new(
+    let mut active = ACTIVE.load(Ordering::Relaxed);
+    loop {
+        if active >= 2 {
+            return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Previous relay checks are still finishing. Try again shortly.",
-            )
-        })?;
+            ));
+        }
+        match ACTIVE.compare_exchange_weak(active, active + 1, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => break,
+            Err(current) => active = current,
+        }
+    }
     let slot = Slot;
     std::thread::Builder::new()
         .name("relay-setup-check".into())
@@ -105,6 +109,10 @@ pub(super) struct InviteArgs {
     /// Save a passphrase-protected invitation. Never overwrites an existing file.
     #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
+    /// Print a single-use two-minute code via this computer's idle automatic phone route.
+    /// Keep the command open until the trusted desktop runs enroll.
+    #[arg(long, conflicts_with = "output")]
+    quick: bool,
     /// Local picker name (default: ID with dots replaced by dashes).
     #[arg(long, conflicts_with = "no_profile", value_name = "NAME")]
     name: Option<String>,
@@ -159,6 +167,24 @@ pub(super) fn run_invite(args: InviteArgs) -> RemoteResult<()> {
     let dir = current_remote_dir()?;
     let directory = profile_directory(None)?;
     let plan = InvitePlan::prepare(&args, &dir)?;
+    if args.quick {
+        let mut offer = crate::phone::join::Offer::open(plan.target.id())?;
+        let invite = plan.issue(&dir, &directory, None, false)?;
+        eprintln!(
+            "Single-use desktop invitation for {}. Send privately. Keep open for up to 2 minutes.",
+            plan.target.as_str()
+        );
+        println!("{}", offer.code.as_str());
+        std::io::Write::flush(&mut io::stdout())?;
+        loop {
+            if let Some(result) = offer.poll(&invite) {
+                result?;
+                eprintln!("Invitation claimed. Check enrollment on the new desktop.");
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     let invite = match &args.output {
         Some(file) => {
             ensure_new_file(file)?;
@@ -220,6 +246,7 @@ impl InvitePlan {
                     .address
             }
             (None, Some(config)) => config.address.clone(),
+            (None, None) if args.quick => crate::phone::join::default_relay()?,
             (None, None) => {
                 return Err(invalid_input(format!(
                     "no default relay in {}. Pass --relay HOST[:PORT] once",
@@ -286,7 +313,7 @@ impl InvitePlan {
         )?;
         let store = Store::init(directory)?;
         match store.load(name) {
-            Ok(existing) if existing.connection == profile.connection => {
+            Ok(existing) if existing.same_relay_identity(&profile) => {
                 if existing.viewer != profile.viewer {
                     eprintln!("Keeping the existing permissions and viewer settings for {name}.");
                 }
@@ -394,7 +421,17 @@ fn invite_profile(
 pub(super) fn run_enroll(args: EnrollArgs) -> RemoteResult<()> {
     let invite = match &args.file {
         Some(path) => Invite::read(path, &read_secret_line("Invite passphrase: ")?)?,
-        None => read_token()?.parse::<Invite>().map_err(invalid_input)?,
+        None => {
+            let token = read_token()?;
+            if token.starts_with(crate::phone::join::PREFIX) {
+                if args.offline {
+                    return Err("A quick invitation requires an online connection.".into());
+                }
+                crate::phone::join::Ticket::parse(&token)?.redeem()?
+            } else {
+                token.parse::<Invite>().map_err(invalid_input)?
+            }
+        }
     };
     let dir = current_remote_dir()?;
     enroll(&dir, &invite, args.force)?;
@@ -492,7 +529,7 @@ fn enroll(dir: &Path, invite: &Invite, force: bool) -> RemoteResult<()> {
 
 /// One token line from stdin; hidden while typing on a terminal.
 fn read_token() -> io::Result<Zeroizing<String>> {
-    let line = read_secret_line("Paste the jwmr1- invite line: ")?;
+    let line = read_secret_line("Paste the JWM invitation: ")?;
     if line.trim().is_empty() {
         return Err(invalid_input("no invite was given on standard input"));
     }
@@ -1081,6 +1118,7 @@ mod tests {
         let key = tmp.path().join("server.key");
         install_key(&key, &[4; 32], false).unwrap();
         let args = InviteArgs {
+            quick: false,
             id: "desk.a".into(),
             relay: Some("127.0.0.1".into()),
             relay_key_file: Some(key.clone()),
@@ -1109,6 +1147,7 @@ mod tests {
         let key = tmp.path().join("relay.key");
         install_key(&key, &[4; 32], false).unwrap();
         let args = InviteArgs {
+            quick: false,
             id: "desk.a".into(),
             relay: Some("127.0.0.1".into()),
             relay_key_file: Some(key.clone()),
@@ -1128,7 +1167,20 @@ mod tests {
         assert!(load_config(&dir).unwrap().is_none());
         assert!(Store::open(&profiles).unwrap().list().unwrap().is_empty());
         let original = plan.issue(&dir, &profiles, None, true).unwrap();
+        let store = Store::open(&profiles).unwrap();
+        let mut local = store.load("desk-a").unwrap();
+        let crate::Connection::Relay { prefer_lan, .. } = &mut local.connection else {
+            panic!()
+        };
+        *prefer_lan = Some("192.168.9.4:49000".parse().unwrap());
+        store.save("desk-a", &local, true).unwrap();
+        drop(store);
         plan.view_only = false;
+        plan.issue(&dir, &profiles, None, true).unwrap();
+        assert_eq!(
+            Store::open(&profiles).unwrap().load("desk-a").unwrap(),
+            local
+        );
         assert!(plan.issue(&dir, &profiles, fail, true).is_err());
         assert!(
             Store::open(&profiles)

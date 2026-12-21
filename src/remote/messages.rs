@@ -25,8 +25,11 @@ const FLAG_KEYBOARD: u8 = 1 << 1;
 const FLAG_CLIPBOARD: u8 = 1 << 2;
 /// Copied files travel too. Only meaningful together with [`FLAG_CLIPBOARD`].
 const FLAG_CLIPBOARD_FILES: u8 = 1 << 3;
+// This extension lives in the Hello prefix. With audio off the wire format
+// is unchanged. Older hosts reject an explicit request as an unknown flag.
+const FLAG_AUDIO: u8 = 1 << 4;
 const INPUT_FLAGS: u8 = FLAG_POINTER | FLAG_KEYBOARD;
-const KNOWN_FLAGS: u8 = INPUT_FLAGS | FLAG_CLIPBOARD | FLAG_CLIPBOARD_FILES;
+const KNOWN_FLAGS: u8 = INPUT_FLAGS | FLAG_CLIPBOARD | FLAG_CLIPBOARD_FILES | FLAG_AUDIO;
 
 /// The acknowledged version selects the frame ACK layout for the whole session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +138,8 @@ impl FrameLimits {
 /// silently interpret a future codec, cursor plane or input coordinate space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamCapabilities {
+    /// Explicit desktop output only. Encoded in the enclosing Hello flags.
+    pub audio: bool,
     pub frame_limits: FrameLimits,
     pub codec: FrameCodec,
     pub cursor: CursorMode,
@@ -369,6 +374,7 @@ impl StreamCapabilities {
             wayland_scroll: payload[28] & 1 != 0,
             wayland_horizontal_scroll: payload[28] & 2 != 0,
             scroll_copy: payload[29] == 1,
+            audio: false,
             static_lossless: payload[32] == 1,
             wayland_control: payload[30] & 1 != 0,
             resumable_control: payload[30] & 2 != 0,
@@ -514,9 +520,10 @@ impl ClientHello {
         if payload.len() < CLIENT_HELLO_HEADER_LEN {
             return Err(invalid_data("client hello header is truncated").into());
         }
-        let stream = StreamCapabilities::decode(&payload[HELLO_PREFIX_LEN..SERVER_HELLO_LEN])?;
+        let mut stream = StreamCapabilities::decode(&payload[HELLO_PREFIX_LEN..SERVER_HELLO_LEN])?;
+        stream.audio = flags & FLAG_AUDIO != 0;
         profile.check_stream(stream)?;
-        validate_clipboard_flags(flags, stream)?;
+        validate_hello_flags(flags, stream)?;
         let viewport = &payload[SERVER_HELLO_LEN..CLIENT_HELLO_HEADER_LEN];
         let initial_viewport = if viewport == [0; 4] {
             None
@@ -577,9 +584,10 @@ impl ServerHello {
         if payload.len() != SERVER_HELLO_LEN {
             return Err(invalid_data("server hello has an invalid length").into());
         }
-        let stream = StreamCapabilities::decode(&payload[HELLO_PREFIX_LEN..])?;
+        let mut stream = StreamCapabilities::decode(&payload[HELLO_PREFIX_LEN..])?;
+        stream.audio = flags & FLAG_AUDIO != 0;
         profile.check_stream(stream)?;
-        validate_clipboard_flags(flags, stream)?;
+        validate_hello_flags(flags, stream)?;
         Ok((
             Self {
                 stream,
@@ -593,7 +601,18 @@ impl ServerHello {
     }
 }
 
-fn validate_clipboard_flags(flags: u8, stream: StreamCapabilities) -> RemoteResult<()> {
+fn validate_hello_flags(flags: u8, stream: StreamCapabilities) -> RemoteResult<()> {
+    if stream.audio
+        && (stream.wayland_keyboard
+            || stream.wayland_pointer
+            || stream.wayland_control
+            || stream.wayland_text
+            || stream.static_lossless
+            || stream.wayland_popup_pointer
+            || stream.window_resize)
+    {
+        return Err(invalid_data("system audio requires a desktop connection").into());
+    }
     if (stream.wayland_control
         || stream.wayland_text
         || stream.static_lossless
@@ -615,7 +634,7 @@ fn encode_hello(flags: u8, stream: StreamCapabilities) -> [u8; SERVER_HELLO_LEN]
     let mut payload = [0_u8; SERVER_HELLO_LEN];
     payload[..8].copy_from_slice(APPLICATION_MAGIC);
     payload[8..10].copy_from_slice(&APPLICATION_VERSION.to_be_bytes());
-    payload[10] = flags;
+    payload[10] = flags | if stream.audio { FLAG_AUDIO } else { 0 };
     payload[HELLO_PREFIX_LEN..].copy_from_slice(&stream.encode());
     payload
 }
@@ -1562,6 +1581,90 @@ mod tests {
             ClientHello::decode(&payload).unwrap_err().to_string(),
             "peer is not using the JWM remote protocol"
         );
+    }
+
+    #[test]
+    fn desktop_audio_is_independent_and_keeps_both_hello_layouts() {
+        for profile in [
+            ApplicationProfile::Standard,
+            ApplicationProfile::VideoFeedback,
+        ] {
+            let mut client = ClientHello {
+                stream: StreamCapabilities {
+                    codec: FrameCodec::H264,
+                    ..Default::default()
+                },
+                initial_viewport: None,
+                request_input: false,
+                request_clipboard: false,
+                request_clipboard_files: false,
+                keymap: KeymapTable::empty(),
+            };
+            let mut legacy = client.encode_with_profile(profile);
+            assert_eq!(legacy[10], 0);
+            client.stream.audio = true;
+            legacy[10] |= FLAG_AUDIO;
+            assert_eq!(client.encode_with_profile(profile), legacy);
+            assert_eq!(
+                ClientHello::decode_offer(&legacy).unwrap(),
+                (client.clone(), profile)
+            );
+            let mut server = ServerHello {
+                stream: client.stream,
+                pointer_enabled: false,
+                keyboard_enabled: false,
+                clipboard_enabled: false,
+                clipboard_files_enabled: false,
+            };
+            let payload = server.encode_with_profile(profile);
+            assert_eq!(payload[10], FLAG_AUDIO);
+            assert_eq!(
+                ServerHello::decode_response(&payload, profile).unwrap(),
+                (server, profile)
+            );
+            server.stream.audio = false;
+            let declined = server.encode_with_profile(profile);
+            assert_eq!(declined[10], 0);
+            assert_eq!(
+                ServerHello::decode_response(&declined, profile).unwrap(),
+                (server, profile)
+            );
+            for flag in [0x20, 0x40, 0x80] {
+                let mut unknown = payload;
+                unknown[10] |= flag;
+                assert!(ServerHello::decode_response(&unknown, profile).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_audio_cannot_be_enabled_by_native_window_or_control_hellos() {
+        for stream in [
+            StreamCapabilities {
+                window_resize: true,
+                ..Default::default()
+            },
+            StreamCapabilities {
+                wayland_keyboard: true,
+                ..Default::default()
+            },
+            StreamCapabilities {
+                wayland_pointer: true,
+                ..Default::default()
+            },
+            StreamCapabilities {
+                wayland_control: true,
+                ..Default::default()
+            },
+            StreamCapabilities {
+                static_lossless: true,
+                ..Default::default()
+            },
+        ] {
+            let payload = encode_hello(0, stream);
+            assert!(ServerHello::decode(&payload).is_ok());
+            assert!(ServerHello::decode(&encode_hello(FLAG_AUDIO, stream)).is_err());
+        }
     }
 
     #[test]

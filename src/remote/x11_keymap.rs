@@ -22,7 +22,7 @@ use std::fmt;
 use std::io;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::ConnectionExt as _;
-use xkbcommon::xkb::keysyms::{KEY_Alt_L, KEY_ISO_Level5_Shift, KEY_Mode_switch};
+use xkbcommon::xkb::keysyms::{KEY_Alt_L, KEY_F35, KEY_ISO_Level5_Shift, KEY_Mode_switch};
 
 const KEY_DOMAIN: &[u8] = b"jwm-remote/v2/x11-core-key";
 const MODIFIER_DOMAIN: &[u8] = b"jwm-remote/v2/x11-modifiers";
@@ -164,11 +164,25 @@ impl KeymapTable {
         modifier_keycodes: &[u8],
     ) -> Self {
         let width = usize::from(keysyms_per_keycode);
-        let keys = (0..usize::from(count))
-            .map(|index| {
+        let keys = (min_keycode..=u8::MAX)
+            .take(usize::from(count))
+            .enumerate()
+            .map(|(index, code)| {
                 let row = keysyms
                     .get(index * width..(index + 1) * width)
                     .unwrap_or_default();
+                // Text injection can leave different characters in the same
+                // spare slot on both desktops. Exclude the marked row before
+                // hashing so it is neither offered nor forwarded, even to
+                // older hosts. Keep all modifier checks strict.
+                if matches!(
+                    row,
+                    [0x0100_0100..=0x0110_ffff, KEY_F35, 0x0100_eeee, KEY_F35, ..]
+                ) && !modifier_keycodes.contains(&code)
+                    && !PC_VIRTUAL_KEYS.contains(&code)
+                {
+                    return UNBOUND;
+                }
                 key_digest(row)
             })
             .collect();
@@ -490,6 +504,55 @@ mod tests {
         let host = table(&polluted, 15, 2);
         assert_eq!(viewer.compare(&host), KeymapMatch::Compatible);
         assert_eq!(host.compare(&viewer), KeymapMatch::Compatible);
+    }
+
+    #[test]
+    fn temporary_text_slots_are_neither_offered_nor_injected() {
+        let with_text = |sym| {
+            let mut keys = us_like(15);
+            rebind(&mut keys, 15, 222, &[sym, KEY_F35, 0x0100_eeee, KEY_F35]);
+            table(&keys, 15, 2)
+        };
+        let viewer = with_text(0x0100_6ca1);
+        let host = with_text(0x0100_8fdb);
+        let mut wire = Vec::new();
+        viewer.encode_into(&mut wire);
+        let offer = KeymapTable::decode(&wire).unwrap();
+        assert_eq!(offer.key(222), None);
+        assert!(!viewer.forwards_key(222));
+        assert!(host.still_covers(&viewer));
+
+        // An older peer can still advertise the slot as an ordinary key.
+        let mut legacy = host.clone();
+        legacy.keys[222 - 8] = key_digest(&[0x0100_5c55, KEY_F35, 0x0100_eeee, KEY_F35]);
+        for (peer, local) in [(&offer, &host), (&offer, &legacy), (&legacy, &host)] {
+            let shared = peer.negotiate_host(local).unwrap();
+            assert!(shared.forwards_key(38));
+            assert!(!shared.forwards_key(222));
+        }
+    }
+
+    #[test]
+    fn ordinary_unicode_keys_and_modifiers_remain_strict() {
+        let mut keys = us_like(7);
+        rebind(&mut keys, 7, 222, &[0x0100_6ca1]);
+        let original = table(&keys, 7, 2);
+        rebind(&mut keys, 7, 222, &[0x0100_8fdb, KEY_F35, 0x0100_eeee]);
+        let changed = table(&keys, 7, 2);
+        assert_eq!(
+            original.compare(&changed),
+            KeymapMatch::KeysDiffer(vec![222])
+        );
+
+        let marked = [0x0100_6ca1, KEY_F35, 0x0100_eeee, KEY_F35];
+        rebind(&mut keys, 7, 222, &marked);
+        let temporary = table(&keys, 7, 2);
+        assert!(!temporary.still_covers(&changed));
+        rebind(&mut keys, 7, 50, &marked);
+        assert_eq!(
+            temporary.compare(&table(&keys, 7, 2)),
+            KeymapMatch::KeysDiffer(vec![50])
+        );
     }
 
     #[test]

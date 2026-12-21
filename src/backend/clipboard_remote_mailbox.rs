@@ -45,7 +45,9 @@ pub(super) fn copied_bytes(value: &CopiedClipboard) -> Option<usize> {
 }
 pub(super) fn request_bytes(value: &RemoteServe) -> Option<usize> {
     match value {
-        RemoteServe::Text(v) => (v.capacity() <= MAX_TEXT_BYTES).then_some(v.capacity()),
+        RemoteServe::Text(v) | RemoteServe::TrackedText { text: v, .. } => {
+            (v.capacity() <= MAX_TEXT_BYTES).then_some(v.capacity())
+        }
         RemoteServe::FulfilPng { png, .. } => {
             (png.capacity() <= MAX_IMAGE_BYTES).then_some(png.capacity())
         }

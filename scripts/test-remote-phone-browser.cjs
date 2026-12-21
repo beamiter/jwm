@@ -8,7 +8,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const origin = 'https://phone.invalid';
 const assets = new Map([['/', 'index.html'], ['/connect', 'index.html'],
-  ['/connect/', 'index.html'], ['/phone.css', 'phone.css'], ['/phone.js', 'phone.js']]);
+  ['/connect/', 'index.html'], ['/phone.css', 'phone.css'], ['/phone.js', 'phone.js'], ['/media.js', 'media.js'],
+  ...['app.webmanifest', 'offline.js', 'icon-192.png', 'icon-512.png'].map(asset => ['/' + asset, asset])]);
 
 async function mockDesktop(page, control) {
   // Use a genuine JPEG so that the page must decode the image before accepting input.
@@ -36,6 +37,13 @@ async function mockDesktop(page, control) {
     const revision = request.headers()['x-jwm-frame'];
     const saving = request.headers()['x-jwm-data-saver'];
     const layout = request.headers()['x-jwm-layout'];
+    const detail = request.headers()['x-jwm-detail'];
+    if (detail !== undefined) {
+      assert.equal(detail, '1');
+      assert.equal(url.pathname, '/frame');
+      assert.equal(saving, undefined);
+      assert(host.detailImage, 'Only request detail from a capable host');
+    }
     if (layout != null) {
       assert.equal(layout, '1');
       assert(host.layout?.schema_version === 1 && ['/frame', '/input'].includes(url.pathname));
@@ -49,7 +57,8 @@ async function mockDesktop(page, control) {
       if (request.postDataJSON().pin !== '01234567') return route.fulfill({ status: 401 });
       return route.fulfill({ json: {
         token: 'test-grant', allow_input: control, relayed: control, session_seconds: 1800, idle_seconds: 90,
-        remembered: host.remembered, layout: host.layout, jwm_shortcuts: host.shortcuts, text_limit: host.textLimit, unicode_input: host.unicode,
+        remembered: host.remembered, layout: host.layout, jwm_shortcuts: host.shortcuts,
+        text_limit: host.textLimit, unicode_input: host.unicode, zoom_detail: !!host.detailImage,
       } });
     }
     assert.equal(auth, 'Bearer test-grant');
@@ -60,7 +69,7 @@ async function mockDesktop(page, control) {
         if (host.holdFrame) await host.holdFrame;
         if (host.frame === 'offline') return route.abort('connectionreset');
         if (host.frame !== 'unchanged') {
-          const body = host.frame === 'corrupt' ? 'broken' : Buffer.from(jpeg, 'base64');
+          const body = host.frame === 'corrupt' ? 'broken' : Buffer.from(detail ? host.detailImage : jpeg, 'base64');
           host.frame = 'unchanged';
           const headers = host.revision ? { 'X-JWM-Frame': host.revision } : {};
           return route.fulfill({ contentType: 'image/jpeg', body, headers });
@@ -599,9 +608,12 @@ async function checkQuietDesktop(page, host) {
   }
   async function transferred() {
     await page.tap('#details');
+    assert.match(await page.innerText('#quality-summary'), /^\d+ ms$/);
+    await page.tap('#diagnostics summary');
     const total = await page.innerText('#frame-bytes');
     assert.match(total, /^[1-9]\d*\.\d KiB$/);
     assert.match(await page.innerText('#frame-time'), /^\d+ ms$/);
+    await page.tap('#diagnostics summary');
     await page.tap('#close-info');
     return parseFloat(total);
   }
@@ -784,6 +796,47 @@ async function checkMobileTools(page, host, control) {
   await page.setViewportSize({ width: 568, height: 320 });
 }
 
+async function checkMediaRecords(page) {
+  const result = await page.evaluate(async () => {
+    const { records } = await import('/media.js');
+    let ms = 0, canceled = false;
+    const header = (sequence, length) => {
+      const data = new Uint8Array(24);
+      const view = new DataView(data.buffer);
+      view.setUint32(0, length);
+      view.setUint32(8, sequence);
+      return [...data];
+    };
+    const first = header(1, 3);
+    const chunks = [
+      first.slice(0, 7), first.slice(7),
+      [10, 11], [12, ...header(2, 0), ...header(3, 1), 13],
+      header(4, 4 * 1024 * 1024 + 1),
+    ];
+    const frames = [];
+    const reader = {
+      async read() {
+        ms += 15;
+        return chunks.length ? { value: new Uint8Array(chunks.shift()) } : { done: true };
+      },
+      async cancel() { canceled = true; },
+    };
+    let error = '';
+    const original = performance.now;
+    try {
+      performance.now = () => ms;
+      for await (const { header, data, transferMs } of records(reader)) {
+        frames.push([header.getUint32(8), [...data], transferMs]);
+      }
+    } catch (e) { error = e.message; }
+    finally { performance.now = original; }
+    return { frames, canceled, error };
+  });
+  assert.deepEqual(result, {
+    frames: [[1, [10, 11, 12], 30], [2, [], 0], [3, [13], 0]], canceled: true, error: 'oversize frame',
+  });
+}
+
 async function exercise(browser, control) {
   const page = await browser.newPage({
     isMobile: true, hasTouch: true, locale: 'zh-CN', colorScheme: control ? 'dark' : 'light',
@@ -799,6 +852,7 @@ async function exercise(browser, control) {
   }
   const host = await mockDesktop(page, control);
   await page.goto(origin);
+  if (!control) await checkMediaRecords(page);
   await page.fill('#pin', '11111111');
   await page.tap('#connect');
   await page.locator('#pair-error:not(:empty)').waitFor();
@@ -817,7 +871,7 @@ async function exercise(browser, control) {
   assert.match(await page.innerText('#resolution'), /1280\s*×\s*800/);
   assert.match(await page.innerText('#remaining'), /^(30:00|29:[0-5]\d)$/);
   assert.equal(await page.isVisible('#typing-help'), false);
-  await page.tap('#session-info summary');
+  await page.tap('#gesture-help');
   assert.equal(await page.isVisible('#control-help'), control);
   assert.equal(await page.isVisible('#typing-help'), control);
   assert.equal(await page.isVisible('#view-help'), !control);
@@ -981,6 +1035,56 @@ async function checkSharedLink(browser) {
   assert.equal(calls, 3);
   await page.close();
   console.log('Shared bookmark, browser code, clipboard fallback and key reuse passed');
+}
+
+async function checkZoomDetail(browser) {
+  const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 844, height: 390 } });
+  page.setDefaultTimeout(5000);
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 10000);
+  const host = await mockDesktop(page, true);
+  host.detailImage = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 2560;
+    canvas.height = 1600;
+    return canvas.toDataURL('image/jpeg').split(',')[1];
+  });
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected]').waitFor();
+  const next = async (ms, detail) => {
+    host.frame = 'image';
+    host.revision = String(Number(host.revision) + 1);
+    const [frame] = await Promise.all([page.waitForResponse('**/frame'), page.clock.fastForward(ms)]);
+    assert.equal(frame.request().headers()['x-jwm-detail'], detail ? '1' : undefined);
+    await page.locator('#retry:enabled').waitFor({ state: 'attached' });
+    assert.equal(await page.innerText('#resolution'), detail ? '2560 × 1600' : '1280 × 800');
+    assert.equal(await page.locator('#detail-quality').evaluate(e => e.hidden), !detail);
+  };
+  await page.tap('#pointer-mode');
+  await page.tap('#zoom');
+  const box = () => page.locator('#viewport').boundingBox();
+  const aim = () => page.locator('#aim').boundingBox();
+  const before = [await box(), await aim()];
+  await next(110, true);
+  assert.deepEqual([await box(), await aim()], before);
+  assert.equal(await page.innerText('#magnification'), '250%');
+  // On a slow connection the first failed HD fetch must keep the zoom,
+  // recover with a fresh overview, then try detail again after 30 seconds.
+  host.frame = 'offline';
+  await page.clock.fastForward(110);
+  await page.locator('body[data-state=retrying] #retry:enabled').waitFor();
+  await next(400, false);
+  assert.deepEqual([await box(), await aim()], before);
+  await next(30001, true);
+  assert.deepEqual([await box(), await aim()], before);
+  await page.tap('#zoom');
+  await next(110, false);
+  assert.deepEqual(host.inputs, []);
+  await page.close();
+  console.log('Zoom detail, stable crosshair, slow-link fallback and return to overview passed');
 }
 
 async function checkDisplays(browser) {
@@ -1425,6 +1529,7 @@ async function checkNativeKeys(browser) {
     for (const control of [false, true]) await exercise(browser, control);
     await checkPairFallback(browser);
     await checkSharedLink(browser);
+    await checkZoomDetail(browser);
     await checkDisplays(browser);
     await checkNativeKeys(browser);
   } finally {

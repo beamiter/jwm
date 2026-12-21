@@ -118,14 +118,15 @@ impl RelayTarget {
     }
 }
 
-/// A direct TCP endpoint or one explicit relay route. There is no fallback
-/// between these modes, including during codec retries and reconnects.
+/// A direct TCP endpoint or an explicit relay. The latter can opt into a
+/// private companion route for the same desktop and credentials.
 #[derive(Clone, Debug)]
 pub enum Endpoint {
     Direct(String),
     Relay {
         target: RelayTarget,
         key_file: PathBuf,
+        lan: Option<std::net::SocketAddrV4>,
     },
 }
 
@@ -142,6 +143,26 @@ impl From<String> for Endpoint {
 }
 
 impl Endpoint {
+    pub fn with_lan(mut self, address: Option<std::net::SocketAddrV4>) -> RemoteResult<Self> {
+        if let Some(address) = address {
+            let Self::Relay { target, lan, .. } = &mut self else {
+                return Err("A companion LAN address requires a relay".into());
+            };
+            if target.address() == address.to_string() {
+                return Err("Use the desktop's private address, separate from the relay".into());
+            }
+            *lan = Some(super::lan::address(&address.to_string())?);
+        }
+        Ok(self)
+    }
+
+    pub fn lan(&self) -> Option<std::net::SocketAddrV4> {
+        match self {
+            Self::Relay { lan, .. } => *lan,
+            _ => None,
+        }
+    }
+
     pub(super) fn tcp_address(&self) -> &str {
         match self {
             Self::Direct(address) => address,
@@ -164,7 +185,10 @@ impl Endpoint {
     }
 
     pub(super) fn relay_access(&self, desktop_key: &[u8]) -> RemoteResult<Option<Access<'_>>> {
-        let Self::Relay { target, key_file } = self else {
+        let Self::Relay {
+            target, key_file, ..
+        } = self
+        else {
             return Ok(None);
         };
         let key = load_relay_key(key_file)?;

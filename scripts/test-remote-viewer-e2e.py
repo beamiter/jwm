@@ -11,10 +11,10 @@ import sys
 import time
 
 
-def launch(*, disable_damage=False):
+def launch(*, disable_damage=False, geometry="1280x800x24"):
     options = ["-extension", "DAMAGE"] if disable_damage else []
     child = subprocess.Popen(
-        ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-ac", "-noreset", *options],
+        ["Xvfb", "-displayfd", "1", "-screen", "0", geometry, "-nolisten", "tcp", "-ac", "-noreset", *options],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=None,
     )
     try:
