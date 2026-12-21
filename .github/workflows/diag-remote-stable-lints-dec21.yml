@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - run: |
           set -euo pipefail
           test "$(git rev-parse HEAD:tools/jwm_remote_relay_setup.rs)" = '54588be2d76eb4c4db955a81e288e0d8f5c3e4e3'
