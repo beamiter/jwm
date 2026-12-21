@@ -22,13 +22,13 @@ jobs:
           test "$(git rev-parse HEAD:tools/jwm_remote_relay_setup.rs)" = '54588be2d76eb4c4db955a81e288e0d8f5c3e4e3'
           test "$(git rev-parse HEAD:tools/phone/transport.rs)" = '14783e7b12ae462d6fc07ce076b2301ce7acd953'
           test "$(git rev-parse HEAD:tools/phone/wake.rs)" = '4c7e74b55366f2a44f25642f2cad54ebd84f4b9b'
-          test "$(git rev-parse HEAD^)" = '554cd56605946850d5fc2ff1070ff38eceb31fa5'
+          git merge-base --is-ancestor '554cd56605946850d5fc2ff1070ff38eceb31fa5' HEAD
       - name: Install native build dependencies
         run: |
           bash scripts/ci-install-deps.sh build-essential pkg-config libudev-dev libinput-dev libseat-dev libdrm-dev libgbm-dev \
             libegl1-mesa-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
             libx11-dev libx11-xcb-dev libxext-dev libxxf86vm-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxrender-dev \
-            libxcb-composite0-dev libxcb-damage0-dev libxcb-present0-dev libxcb-randr0-dev \
+            libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev libxcb-randr0-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-screensaver0-dev
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
