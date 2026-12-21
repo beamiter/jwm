@@ -5694,11 +5694,20 @@ mod wayland_acceptance {
                             f64::from(sy) + surface_y,
                             gtk::PickFlags::DEFAULT,
                         )
-                        .map(|widget| (widget.type_().name().to_string(), widget.widget_name().to_string()))
+                        .map(|widget| {
+                            (
+                                widget.type_().name().to_string(),
+                                widget.widget_name().to_string(),
+                            )
+                        })
                     };
                     eprintln!(
                         "FILES_XTEST_DIAG source={sid} target={tid} center=({sx},{sy}) slot={:?} threshold_slot={:?} label_mapped={} source_active={} target_active={} pointer={:?}",
-                        pick(sx), pick(sx + 32), label.is_mapped(), from.is_active(), to.is_active(),
+                        pick(sx),
+                        pick(sx + 32),
+                        label.is_mapped(),
+                        from.is_active(),
+                        to.is_active(),
                         xd(&["getmouselocation", "--shell"])
                     );
                 }
