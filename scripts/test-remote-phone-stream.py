@@ -6,6 +6,7 @@ browser. --min-fps is optional because CI machine speeds vary.
 """
 import argparse
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeout, sync_playwright
 
 helpers = runpy.run_path(str(Path(__file__).with_name('test-remote-phone.py')))
 launch, stop, wait_for = (helpers[k] for k in ('launch', 'stop', 'wait_for'))
@@ -23,7 +24,7 @@ launch, stop, wait_for = (helpers[k] for k in ('launch', 'stop', 'wait_for'))
 # Repaint at a higher frequency than the fastest negotiated tier. Moving
 # rects and scrolling high-contrast text exercise cursor and damage tracking.
 PAINT = """
-from Xlib import display
+from Xlib import X, display
 import sys
 import time
 d = display.Display()
@@ -34,6 +35,15 @@ root.fill_rectangle(gc, 0, 0, w, h)
 gc.change(foreground=0xffddb4)
 for y in range(18, h, 22):
     root.draw_text(gc, 28, y, 'JWM remote desktop   0123456789   ABCDEFG   ' * 4)
+if "latency" in sys.argv:
+    # query_pointer flushes earlier drawing. Keep animation outside the marker
+    # even during that intermediate readback, including when the stripe crosses.
+    radius = min(48, w//8, h//8)
+    x0, y0 = 4*w//5 - radius, 4*h//5 - radius
+    x1, y1 = x0 + 2*radius, y0 + 2*radius
+    marker = root.create_gc()
+    gc.set_clip_rectangles(0, 0, [(0, 0, w, y0), (0, y0, x0, 2*radius),
+                                 (x1, y0, w-x1, 2*radius), (0, y1, w, h-y1)], X.Unsorted)
 frame = 0
 while True:
     for color, x in [(0x143348, (frame - 1) * 9), (0x4bd4bd, frame * 9)]:
@@ -52,12 +62,92 @@ while True:
     if "latency" in sys.argv:
         # Respond only to the actual X11 pointer, never to an input ACK.
         color = 0xff2020 if root.query_pointer().root_x >= w // 2 else 0x2020ff
-        gc.change(foreground=color)
-        root.fill_rectangle(gc, 4*w//5-48, 4*h//5-48, 96, 96)
+        marker.change(foreground=color)
+        root.fill_rectangle(marker, x0, y0, 2*radius, 2*radius)
     d.flush()
     frame += 1
     time.sleep(.009)
 """
+
+
+TAP_PROBE = """
+let pending = null;
+function marker() {
+    const canvas = document.getElementById("video");
+    if (canvas.hidden || !canvas.width || !canvas.height) return 0;
+    const [r, g, b] = canvas.getContext("2d").getImageData(
+        Math.floor(canvas.width * .8), Math.floor(canvas.height * .8), 1, 1).data;
+    if (g > 100) return 0;
+    return r - b > 90 ? 1 : b - r > 90 ? -1 : 0;
+}
+window.armTap = () => {
+    const side = marker();
+    if (!side) throw new Error("Missing X11 response marker");
+    pending = {side};
+    window.tapSample = {};
+    return side > 0 ? .25 : .75;
+};
+window.addEventListener("pointerdown", () => {
+    if (pending) pending.start = performance.now();
+}, true);
+window.addEventListener("pointerup", () => {
+    if (pending?.start != null) tapSample.release_ms = performance.now() - pending.start;
+}, true);
+window.tapSent = transport => {
+    const tap = pending;
+    if (tap?.start == null || tap.sent != null) return;
+    tap.sent = performance.now();
+    tap.decoded = counters()[1];
+    tapSample.transport = transport;
+    tapSample.send_ms = tap.sent - tap.start;
+    return status => {
+        if (pending !== tap) return;
+        tapSample.status = status;
+        tapSample.reply_ms = performance.now() - tap.start;
+    };
+};
+requestAnimationFrame(function tick() {
+    if (pending?.sent != null && tapSample.visible_ms == null) {
+        const decoded = counters()[1];
+        if (decoded > pending.decoded && marker() === -pending.side) {
+            tapSample.visible_ms = performance.now() - pending.start;
+            tapSample.new_frames = decoded - pending.decoded;
+        }
+    }
+    requestAnimationFrame(tick);
+});
+"""
+
+
+def measure_taps(page, route, count):
+    # Offsets share the browser's monotonic clock. The response can arrive
+    # before or after the matching canvas update. Preserve both independently.
+    samples = []
+    for index in range(1, count + 1):
+        box = page.locator('#screen').bounding_box()
+        position = page.evaluate('armTap()')
+        page.touchscreen.tap(box['x'] + box['width'] * position, box['y'] + box['height'] / 2)
+        timed_out = False
+        try:
+            page.wait_for_function('''() => tapSample.status != null &&
+                (tapSample.status !== 204 || tapSample.visible_ms != null)''')
+        except PlaywrightTimeout:
+            timed_out = True
+        sample = page.evaluate('window.tapSample')
+        print(json.dumps(dict(type='jwm_phone_tap', route=route, sample=index,
+                              timed_out=timed_out, **sample)), flush=True)
+        if timed_out:
+            raise RuntimeError(f'{route} tap {index} timed out waiting for input or video')
+        expected = 'direct' if route == 'LAN' else 'https'
+        if (sample['status'] != 204 or sample['transport'] != expected
+                or not 0 <= sample['release_ms'] <= sample['send_ms'] <= sample['visible_ms']):
+            raise RuntimeError(f'{route} tap {index} did not produce a valid measurement')
+        samples.append(sample['visible_ms'])
+    p95 = sorted(samples)[(95 * count + 99) // 100 - 1]
+    print(f'{route}: {count} taps, pointerdown to new X11 marker in canvas '
+          f'median {statistics.median(samples):.0f} ms, p95 {p95:.0f} ms, '
+          f'max {max(samples):.0f} ms.', flush=True)
+
 
 def run(args, work):
     with ExitStack() as cleanup:
@@ -160,6 +250,7 @@ def run(args, work):
         page.add_init_script("""
         window.localInputs = [];
         window.paths = [];
+        let directReply;
         const create = RTCPeerConnection.prototype.createDataChannel;
         RTCPeerConnection.prototype.createDataChannel = function(...args) {
             const ch = create.apply(this, args);
@@ -167,12 +258,20 @@ def run(args, work):
             this.oniceconnectionstatechange = () => paths.push(this.iceConnectionState);
             const send = ch.send.bind(ch);
             ch.send = str => {
-                if (JSON.parse(str).op === "input") localInputs.push(JSON.parse(str).id);
+                const message = JSON.parse(str);
+                if (message.op === "input") {
+                    localInputs.push(message.id);
+                    directReply = window.tapSent?.("direct");
+                }
                 return send(str);
             };
             ch.addEventListener("message", e => {
-                if (typeof e.data === "string" && localInputs.includes(JSON.parse(e.data).id))
-                    window.inputStatus = JSON.parse(e.data).code;
+                if (typeof e.data !== "string") return;
+                const message = JSON.parse(e.data);
+                if (message.id === localInputs.at(-1)) {
+                    window.inputStatus = message.code;
+                    directReply?.(message.code);
+                }
             });
             return ch;
         };
@@ -193,39 +292,20 @@ def run(args, work):
         window.fetch = async (...args) => {
             if (args[0] === "/feedback" && window.ackDelay)
                 await new Promise(resolve => setTimeout(resolve, window.ackDelay));
+            if (args[0] === "/feedback" && window.feedbackTimes) {
+                feedbackTimes.push(performance.now());
+                const tier = document.querySelector("#video").dataset.target;
+                if (tier && feedbackTiers.at(-1) !== tier) feedbackTiers.push(tier);
+            }
+            const reply = args[0] === "/input" && window.tapSent?.("https");
             const response = await request(...args);
+            if (reply) reply(response.status);
             if (["/direct", "/stream", "/input"].includes(args[0])) paths.push(args[0] + ":" + response.status);
             return response;
         };
         """)
         if args.latency_samples:
-            page.add_init_script("""
-            let pending = null;
-            function marker() {
-                const canvas = document.getElementById('video');
-                const [r, , b] = canvas.getContext("2d").getImageData(
-                    Math.floor(canvas.width * .8), Math.floor(canvas.height * .8), 1, 1).data;
-                return r - b > 90 ? 1 : b - r > 90 ? -1 : 0;
-            }
-            window.armTap = () => {
-                const side = marker();
-                if (!side) throw new Error("Missing X11 response marker");
-                pending = {side, start: 0};
-                window.latency = null;
-                return side > 0 ? .25 : .75;
-            };
-            window.addEventListener("pointerdown", () => {
-                if (pending) pending.start = performance.now();
-            }, true);
-            requestAnimationFrame(function tick() {
-                const video = document.getElementById("video");
-                if (pending?.start && !video.hidden && marker() === -pending.side) {
-                    window.latency = performance.now() - pending.start;
-                    pending = null;
-                }
-                requestAnimationFrame(tick);
-            });
-            """)
+            page.add_init_script(TAP_PROBE)
 
         def tap_screen(route):
             # Measure from browser pointerdown to the first animation callback
@@ -233,15 +313,7 @@ def run(args, work):
             if not args.latency_samples:
                 page.tap('#screen')
                 return
-            samples = []
-            for _ in range(args.latency_samples):
-                box = page.locator('#screen').bounding_box()
-                position = page.evaluate('armTap()')
-                page.touchscreen.tap(box['x'] + box['width'] * position, box['y'] + box['height'] / 2)
-                page.wait_for_function('() => window.latency !== null')
-                samples.append(page.evaluate('window.latency'))
-            print(f'{route}: {len(samples)} taps, pointerdown to new X11 marker in canvas '
-                  f'median {statistics.median(samples):.0f} ms, max {max(samples):.0f} ms.', flush=True)
+            measure_taps(page, route, args.latency_samples)
 
         taps = args.latency_samples or 1
         page.goto(url)
@@ -285,10 +357,36 @@ def run(args, work):
             assert page.text_content('#route') == '公网中继'
             assert not page.evaluate('paths.includes("/input:204")')
             print('Direct video and direct input, closed local link, HTTPS recovery without input replay passed.', flush=True)
-        page.wait_for_selector('#video[data-target="60"]', timeout=15000)
-        start = page.evaluate('counters()')
+        try:
+            page.wait_for_selector('#video[data-target="60"]', timeout=15000)
+        except PlaywrightTimeout:
+            print('Relay playback state:', page.evaluate("""[
+                document.body.dataset.state, {...document.querySelector('#video').dataset},
+                window.paths, counters()]"""), flush=True)
+            raise
+        # Isolate delayed video receipts from the input and video paths.
+        # Wait for the initial in-flight batch to clear before timing.
+        if args.feedback_delay_ms:
+            page.evaluate('ms => { window.ackDelay = ms; }', args.feedback_delay_ms)
+            page.wait_for_timeout(1200)
+        start = page.evaluate("""() => {
+            window.feedbackTimes = [];
+            window.feedbackTiers = [];
+            return counters();
+        }""")
         page.wait_for_timeout(4500)
-        end = page.evaluate('counters()')
+        end, times, tiers = page.evaluate("""() => {
+            const windowStats = [counters(), feedbackTimes, feedbackTiers];
+            delete window.feedbackTimes;
+            delete window.feedbackTiers;
+            return windowStats;
+        }""")
+        if len(times) < 2:
+            raise RuntimeError('Too few video receipts to measure pacing')
+        interval = statistics.median(b - a for a, b in zip(times, times[1:]))
+        print('Observed FPS targets at receipt sends:', ' -> '.join(tiers))
+        print(f'HTTPS relay: {args.feedback_delay_ms} ms added feedback delay, '
+              f'{len(times)} receipts, median send interval {interval:.1f} ms.', flush=True)
         seconds = (end[0] - start[0]) / 1000
         decoded = (end[1] - start[1]) / seconds
         painted = (end[2] - start[2]) / seconds
@@ -297,6 +395,8 @@ def run(args, work):
         with page.expect_response('**/input') as sent:
             tap_screen('HTTPS relay')
         assert sent.value.status == 204
+        if args.feedback_delay_ms:
+            page.evaluate('window.ackDelay = 0')
         if args.bandwidth:
             for rate, fps in [('1700kbit', '24'), ('850kbit', '12'), ('20mbit', '60')]:
                 for prefix, interface in (([], 'viewer'), (host_prefix, 'desktop')):
@@ -355,7 +455,10 @@ if __name__ == '__main__':
     parser.add_argument('--geometry', default='1920x1080')
     parser.add_argument('--min-fps', type=float, default=0)
     parser.add_argument('--latency-samples', type=int, default=0, choices=range(26), metavar='0..25',
-                        help='Measure pointerdown to visible X11 response in the decoded canvas')
+                        help='Print per-tap JSON offsets from pointerdown to release, input send, '
+                             'reply and X11 marker in canvas, then median, nearest-rank p95 and max')
+    parser.add_argument('--feedback-delay-ms', type=int, default=0, choices=range(251), metavar='0..250',
+                        help='Delay only video receipts during the relay FPS and tap measurements')
     parser.add_argument('--direct', action='store_true', help='Verify an opt-in WebRTC upgrade and fallback')
     parser.add_argument('--slow-start', action='store_true',
                         help='Simulate a busy first request followed by a decoder without output')
