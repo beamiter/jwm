@@ -21,6 +21,7 @@ jobs:
       - name: Install GTK4 and private test displays
         run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth xdotool python3-pil poppler-utils qpdf dbus-x11 weston
       - name: Build and check the exact Files source
+        id: files_build
         working-directory: crates/jwm_files
         run: |
           bash ../../scripts/files-rust-preflight.sh 1.92.0 jwm_files
@@ -28,9 +29,14 @@ jobs:
       - name: Exercise original actions using the native Files window
         working-directory: crates/jwm_files
         run: |
+          root=$(mktemp -d)
+          trap 'rm -rf -- "$root"' EXIT
+          export XDG_DATA_HOME="$root/data" XDG_STATE_HOME="$root/state"
+          export XDG_CONFIG_HOME="$root/config" XDG_CACHE_HOME="$root/cache"
           export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
           dbus-run-session -- xvfb-run -a cargo test --locked knowledge_ui::tests::native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt -- --exact --ignored --nocapture
       - name: Reopen the exact Knowledge document in a clean process
+        if: always() && steps.files_build.outcome == 'success'
         working-directory: crates/jwm_files
         timeout-minutes: 2
         run: |
@@ -45,6 +51,7 @@ jobs:
               cargo test --locked knowledge_ui::tests::native_knowledge_reopens_exact_document_from_a_cold_process -- --exact --ignored --nocapture
           done
       - name: Reopen the exact Knowledge PDF page in a clean process
+        if: always() && steps.files_build.outcome == 'success'
         working-directory: crates/jwm_files
         timeout-minutes: 2
         run: |
