@@ -2496,8 +2496,15 @@ fn refresh_input_geometry<E>(
     Ok(())
 }
 
+// Keyboard and text have explicit denial replies on the capture thread.
+// Preserve those replies even if the request preceded its ACK.
+struct PendingInput<T> {
+    request: T,
+    acknowledged: bool,
+}
+
 enum KeyboardCommand {
-    Request(LeaseRequest),
+    Request(PendingInput<LeaseRequest>),
     Key(KeyboardKey),
 }
 
@@ -2514,6 +2521,59 @@ struct PointerFrame {
     scope: Option<DrawnScope>,
     announced: bool,
 }
+
+#[derive(Clone, Copy)]
+enum InputProof {
+    Frame,
+    Native,
+}
+
+impl InputProof {
+    fn presented(self, sources: &SourceControl) -> Option<DrawnScope> {
+        let state = sources.state.lock().unwrap();
+        match self {
+            Self::Frame => state.presented_frame,
+            Self::Native => state.presented_native_proof,
+        }
+    }
+
+    // The TCP reader processes ACKs and requests in wire order. Do not
+    // let an ACK received *after* a request retroactively authorize it.
+    fn check_request(self, sources: &SourceControl, scope: DrawnScope) -> RemoteResult<()> {
+        if self.presented(sources) != Some(scope) {
+            return Err(invalid_data("input request must follow its exact drawn ACK").into());
+        }
+        Ok(())
+    }
+
+    fn require_ready(sources: &SourceControl, scope: DrawnScope) -> RemoteResult<()> {
+        // An empty poll can publish Ready while a premature action is queued.
+        // The consumer also checks the native serial and expiry at use time.
+        if !sources
+            .pointer_frame
+            .lock()
+            .unwrap()
+            .is_some_and(|frame| frame.announced && frame.scope == Some(scope))
+        {
+            return Err(invalid_data("input action must follow its exact Ready").into());
+        }
+        Ok(())
+    }
+
+    // The reader publishes the ACK before enqueueing the command. Reading
+    // the proof first could pair a new command with the previous ACK. Take
+    // the command first, release its queue lock, then recheck live evidence.
+    fn poll<T>(
+        self,
+        sources: &SourceControl,
+        dequeue: impl FnOnce() -> Option<T>,
+    ) -> (Option<T>, Option<PointerFrame>, Option<DrawnScope>) {
+        let command = dequeue();
+        let frame = *sources.pointer_frame.lock().unwrap();
+        (command, frame, self.presented(sources))
+    }
+}
+
 fn pointer_expiry_waiting(
     frame: PointerFrame,
     lease_epoch: Option<u64>,
@@ -2679,7 +2739,7 @@ struct SourceControl {
     strict_frame_geometry: AtomicBool,
     text_enabled: AtomicBool,
     text_attempted: AtomicBool,
-    text_request: Mutex<Option<super::wayland_text_wire::TextCommit>>,
+    text_request: Mutex<Option<PendingInput<super::wayland_text_wire::TextCommit>>>,
     control_enabled: AtomicBool,
     managed_source_control: AtomicBool,
     control_prepare: Mutex<Option<ManagedControlPrepare>>,
@@ -5118,6 +5178,9 @@ fn process_pointer(
     if !sources.pointer_enabled.load(Ordering::Acquire) {
         return Ok(());
     }
+    let (command, tracked, drawn) = InputProof::Frame.poll(sources, || {
+        sources.pointer_queue.lock().unwrap().pop_front()
+    });
     let now = Instant::now();
     if sources.pointer_revoke.load(Ordering::Acquire)
         || capture.pointer_revoked()
@@ -5137,9 +5200,6 @@ fn process_pointer(
         stop_pointer(sources, capture, writer, state)?;
         return expiry;
     }
-    let tracked = *sources.pointer_frame.lock().unwrap();
-    let drawn = sources.state.lock().unwrap().presented_frame;
-    let command = sources.pointer_queue.lock().unwrap().pop_front();
     if let Some(command) = command {
         let command = match pointer_repair::intercept(sources, capture, writer, state, command) {
             Ok(Some(command)) => command,
@@ -5302,8 +5362,13 @@ fn process_keyboard(
         return Ok(());
     };
     let result = match command {
-        KeyboardCommand::Request(request) => {
-            let drawn = sources.state.lock().unwrap().presented_native_proof;
+        KeyboardCommand::Request(PendingInput {
+            request,
+            acknowledged,
+        }) => {
+            let drawn = acknowledged
+                .then(|| InputProof::Native.presented(sources))
+                .flatten();
             // A missing/stale presentation claim is a protocol violation, not
             // a native denial. End the session explicitly; otherwise a rejected
             // request with no recorded scope could silently stream forever.
@@ -7859,6 +7924,7 @@ fn receive_input_scoped(
                         );
                     }
                     let message = super::resumable_control::Message::decode(&payload)?;
+                    control::check_resumable_order(sources, &message)?;
                     let mut queue = sources.control_queue.lock().unwrap();
                     if queue.len() >= 32 {
                         sources.control_revoke.store(true, Ordering::Release);
@@ -7884,13 +7950,14 @@ fn receive_input_scoped(
                         .into());
                     }
                     let command = if kind == MessageKind::WaylandControlRequest {
-                        ControlCommand::Request(
-                            super::wayland_control_wire::ControlRequest::decode(&payload)?,
-                        )
+                        let request =
+                            super::wayland_control_wire::ControlRequest::decode(&payload)?;
+                        InputProof::Native.check_request(sources, request.scope)?;
+                        ControlCommand::Request(request)
                     } else {
-                        ControlCommand::Action(super::wayland_control_wire::ControlAction::decode(
-                            &payload,
-                        )?)
+                        let action = super::wayland_control_wire::ControlAction::decode(&payload)?;
+                        control::check_action_order(sources, action)?;
+                        ControlCommand::Action(action)
                     };
                     let mut queue = sources.control_queue.lock().unwrap();
                     if queue.len() >= 32 {
@@ -7918,7 +7985,11 @@ fn receive_input_scoped(
                         .into());
                     }
                     let request = super::wayland_text_wire::TextCommit::decode(&payload)?;
-                    *sources.text_request.lock().unwrap() = Some(request);
+                    let acknowledged = InputProof::Frame.presented(sources) == Some(request.scope);
+                    *sources.text_request.lock().unwrap() = Some(PendingInput {
+                        request,
+                        acknowledged,
+                    });
                     sources.notify_input()?;
                 }
                 MessageKind::WaylandControlRepairRequest
@@ -7973,7 +8044,9 @@ fn receive_input_scoped(
                         return Err(invalid_data("native pointer not negotiated or revoked").into());
                     }
                     let command = if kind == MessageKind::WaylandPointerRequest {
-                        PointerCommand::Request(PointerRequest::decode(&payload)?)
+                        let request = PointerRequest::decode(&payload)?;
+                        InputProof::Frame.check_request(sources, request.scope)?;
+                        PointerCommand::Request(request)
                     } else {
                         let action = PointerAction::decode(&payload)?;
                         if action.kind.is_scroll()
@@ -7989,6 +8062,7 @@ fn receive_input_scoped(
                             )
                             .into());
                         }
+                        InputProof::require_ready(sources, action.scope)?;
                         PointerCommand::Action(action)
                     };
                     let mut queue = sources.pointer_queue.lock().unwrap();
@@ -8044,7 +8118,12 @@ fn receive_input_scoped(
                         .into());
                     }
                     let command = if kind == MessageKind::WaylandKeyboardRequest {
-                        KeyboardCommand::Request(LeaseRequest::decode(&payload)?)
+                        let request = LeaseRequest::decode(&payload)?;
+                        KeyboardCommand::Request(PendingInput {
+                            acknowledged: InputProof::Native.presented(sources)
+                                == Some(request.scope()),
+                            request,
+                        })
                     } else {
                         KeyboardCommand::Key(KeyboardKey::decode(&payload)?)
                     };
@@ -9328,6 +9407,216 @@ mod tests {
                 .get_pixel(0, 0)[0],
             91
         );
+    }
+
+    #[test]
+    fn input_ack_published_during_poll_precedes_the_command_snapshot() {
+        use std::sync::Barrier;
+
+        for proof in [InputProof::Frame, InputProof::Native] {
+            let sources = test_source_control();
+            let scope = DrawnScope {
+                source_epoch: 1,
+                geometry_epoch: 7,
+                frame_sequence: 42,
+            };
+            *sources.pointer_frame.lock().unwrap() = Some(PointerFrame {
+                serial: 91,
+                at: Instant::now(),
+                scope: Some(scope),
+                announced: false,
+            });
+            let rendezvous = Barrier::new(2);
+            // Deterministically publish between the start of the host poll and
+            // the actual dequeue. The old order observed None with a request.
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    rendezvous.wait();
+                    sources.state.lock().unwrap().acknowledge_drawn_frame(
+                        scope,
+                        FramePurpose::NativeProof,
+                        true,
+                    );
+                    match proof {
+                        InputProof::Frame => sources
+                            .pointer_queue
+                            .lock()
+                            .unwrap()
+                            .push_back(PointerCommand::Request(PointerRequest { scope })),
+                        InputProof::Native => sources.control_queue.lock().unwrap().push_back(
+                            ControlCommand::Request(
+                                super::super::wayland_control_wire::ControlRequest {
+                                    scope,
+                                    keymap_digest: [1; 32],
+                                },
+                            ),
+                        ),
+                    }
+                    rendezvous.wait();
+                });
+                let (command, tracked, drawn) = proof.poll(&sources, || {
+                    rendezvous.wait();
+                    rendezvous.wait();
+                    match proof {
+                        InputProof::Frame => {
+                            match sources.pointer_queue.lock().unwrap().pop_front()? {
+                                PointerCommand::Request(request) => Some(request.scope),
+                                _ => None,
+                            }
+                        }
+                        InputProof::Native => {
+                            match sources.control_queue.lock().unwrap().pop_front()? {
+                                ControlCommand::Request(request) => Some(request.scope),
+                                _ => None,
+                            }
+                        }
+                    }
+                });
+                assert_eq!(command, Some(scope));
+                assert_eq!(tracked.unwrap().scope, command);
+                assert_eq!(drawn, command);
+                assert!(sources.state.try_lock().is_ok());
+                assert!(sources.pointer_frame.try_lock().is_ok());
+            });
+        }
+    }
+
+    #[test]
+    fn input_order_requires_ready_for_resume_and_fresh_pointer_edges_only() {
+        use crate::remote::resumable_control::{Binding, Kind, Message, Record};
+        use crate::remote::wayland_control_wire::{ControlAction, ControlActionKind};
+        let sources = test_source_control();
+        let scope = DrawnScope {
+            source_epoch: 1,
+            geometry_epoch: 7,
+            frame_sequence: 42,
+        };
+        let resume = Record {
+            kind: Kind::Resume,
+            binding: Binding {
+                session: 2,
+                source_epoch: 1,
+                geometry_epoch: 7,
+            },
+            generation: 2,
+            sequence: 3,
+            proof: 42,
+        };
+        let transition =
+            |record| control::check_resumable_order(&sources, &Message::Lifecycle(record));
+        let action = |kind| {
+            control::check_action_order(
+                &sources,
+                ControlAction {
+                    kind,
+                    scope,
+                    lease_epoch: 2,
+                    sequence: 4,
+                },
+            )
+        };
+        let click = ControlActionKind::ClickLeft { x: 1, y: 2 };
+        let drag = ControlActionKind::DragStart { x: 1, y: 2 };
+        transition(Record {
+            kind: Kind::Pause,
+            proof: 0,
+            ..resume
+        })
+        .unwrap();
+        action(ControlActionKind::Key {
+            code: 30,
+            pressed: false,
+        })
+        .unwrap();
+        action(ControlActionKind::DragMotion { x: 2, y: 3 }).unwrap();
+        action(ControlActionKind::DragRelease).unwrap();
+        assert!(action(click).is_err());
+        assert!(transition(resume).is_err());
+        *sources.pointer_frame.lock().unwrap() = Some(PointerFrame {
+            serial: 91,
+            at: Instant::now(),
+            scope: Some(scope),
+            announced: false,
+        });
+        sources.state.lock().unwrap().acknowledge_drawn_frame(
+            scope,
+            FramePurpose::NativeProof,
+            true,
+        );
+        assert!(transition(resume).is_err());
+        assert!(action(click).is_err());
+        assert!(action(drag).is_err());
+        sources
+            .pointer_frame
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .announced = true;
+        transition(resume).unwrap();
+        action(click).unwrap();
+        action(drag).unwrap();
+        assert!(
+            transition(Record {
+                proof: 43,
+                ..resume
+            })
+            .is_err()
+        );
+        sources.state.lock().unwrap().presented_native_proof = None;
+        assert!(transition(resume).is_err());
+    }
+
+    #[test]
+    fn input_request_needs_an_existing_ack_and_a_still_live_proof() {
+        let sources = test_source_control();
+        let scope = DrawnScope {
+            source_epoch: 1,
+            geometry_epoch: 7,
+            frame_sequence: 1,
+        };
+        let ack = |purpose| {
+            sources
+                .state
+                .lock()
+                .unwrap()
+                .acknowledge_drawn_frame(scope, purpose, true)
+        };
+        for proof in [InputProof::Frame, InputProof::Native] {
+            assert!(proof.check_request(&sources, scope).is_err());
+            ack(FramePurpose::VisualRepair);
+            assert!(proof.check_request(&sources, scope).is_err());
+        }
+        ack(FramePurpose::Video);
+        assert!(InputProof::Native.check_request(&sources, scope).is_err());
+        ack(FramePurpose::NativeProof);
+        for proof in [InputProof::Frame, InputProof::Native] {
+            proof.check_request(&sources, scope).unwrap();
+            for wrong in [
+                DrawnScope {
+                    frame_sequence: 2,
+                    ..scope
+                },
+                DrawnScope {
+                    geometry_epoch: 8,
+                    ..scope
+                },
+                DrawnScope {
+                    source_epoch: 2,
+                    ..scope
+                },
+            ] {
+                assert!(proof.check_request(&sources, wrong).is_err());
+            }
+            let (_, _, drawn) = proof.poll(&sources, || {
+                let mut state = sources.state.lock().unwrap();
+                state.presented_frame = None;
+                state.presented_native_proof = None;
+                Some(scope)
+            });
+            assert!(drawn.is_none(), "dequeue must observe invalidation");
+            ack(FramePurpose::NativeProof);
+        }
     }
 
     #[test]

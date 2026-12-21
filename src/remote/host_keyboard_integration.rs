@@ -195,6 +195,9 @@ fn peer(
 ) -> RemoteResult<()> {
     note(trace, "peer handshake");
     let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
+    // Match the viewer when a frame ACK and lease request are separate writes.
+    socket.set_nodelay(true)?;
+    assert!(socket.nodelay()?, "case={case:?} TCP_NODELAY disabled");
     socket.set_read_timeout(Some(Duration::from_secs(3)))?;
     socket.set_write_timeout(Some(Duration::from_secs(3)))?;
     let (receive, send) = client_handshake(&mut socket, &TEST_KEY, [0x25; 32])?.into_client();
@@ -238,7 +241,7 @@ fn peer(
             let pixel = frame.image().get_pixel(400, 300).0;
             assert!(
                 pixel[0] > 240 && pixel[1] < 16 && pixel[2] < 16,
-                "wrong selected source pixels: {pixel:?}"
+                "case={case:?} wrong selected source pixels"
             );
             break DrawnScope {
                 source_epoch,
@@ -286,9 +289,13 @@ fn peer(
                 events.send(PeerEvent::Denied)?;
                 return Ok(());
             }
-            other => {
-                return Err(io::Error::other(format!("unexpected lease reply: {other:?}")).into());
+            Ok((kind, _)) => {
+                return Err(io::Error::other(format!(
+                    "case={case:?} unexpected lease reply: {kind:?}"
+                ))
+                .into());
             }
+            Err(error) => return Err(error.into()),
         }
     };
     if matches!(case, Case::BadDrawnScope | Case::UnsentProof) {
@@ -296,7 +303,7 @@ fn peer(
         let _ = events.send(PeerEvent::Denied);
         return Ok(());
     }
-    assert_eq!(status.status, LeaseStatusKind::Granted);
+    assert_eq!(status.status, LeaseStatusKind::Granted, "case={case:?}");
     assert_eq!(
         (
             status.source_epoch,
@@ -529,7 +536,7 @@ fn actual_tcp_keyboard_host_requires_drawn_scope_and_cleans_only_original_recipi
                 Ok(()) => true,
                 Err(mpsc::TryRecvError::Empty) => false,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    panic!("native selection ended: {:?}", trace.lock().unwrap())
+                    panic!("case={case:?} native selection ended: {trace:?}")
                 }
             },
         );
@@ -670,8 +677,10 @@ fn actual_tcp_keyboard_host_requires_drawn_scope_and_cleans_only_original_recipi
         }
         client
             .join()
-            .expect("private protocol peer panicked")
-            .expect("private protocol peer failed");
+            .unwrap_or_else(|_| panic!("case={case:?} keyboard peer panicked; trace={trace:?}"))
+            .unwrap_or_else(|error| {
+                panic!("case={case:?} keyboard peer failed: {error}; trace={trace:?}")
+            });
         let mut ended = false;
         pump_until(
             &mut server,
@@ -686,14 +695,14 @@ fn actual_tcp_keyboard_host_requires_drawn_scope_and_cleans_only_original_recipi
                     assert_ne!(
                         result.as_ref().err().map(String::as_str),
                         Some("host worker panicked"),
-                        "host worker panicked: {:?}",
-                        trace.lock().unwrap()
+                        "case={case:?} host worker panicked: {trace:?}"
                     );
                     ended = true;
                 }
                 ended
             },
         );
-        host.join().expect("production host thread panicked");
+        host.join()
+            .unwrap_or_else(|_| panic!("case={case:?} keyboard host panicked"));
     }
 }

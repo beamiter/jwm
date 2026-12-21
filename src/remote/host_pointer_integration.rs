@@ -23,6 +23,7 @@ const TEST_KEY: [u8; 32] = [0x47; 32];
 #[derive(Clone, Copy, Debug)]
 enum Case {
     BadAck,
+    RequestBeforeAck,
     StaleScope,
     StaticTwice,
     Viewport,
@@ -207,11 +208,21 @@ fn pump_until(
 
 fn peer(address: std::net::SocketAddr, case: Case, trace: &Trace) -> RemoteResult<()> {
     let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
+    // Match the viewer when a frame ACK and lease request are separate writes.
+    socket.set_nodelay(true)?;
+    assert!(socket.nodelay()?, "case={case:?} TCP_NODELAY disabled");
     socket.set_write_timeout(Some(Duration::from_secs(3)))?;
     socket.set_read_timeout(Some(Duration::from_secs(3)))?;
     let (receive, send) = client_handshake(&mut socket, &TEST_KEY, [0x38; 32])?.into_client();
     let mut reader = SessionReader::new(socket.try_clone()?, receive);
-    let mut writer = SessionWriter::new(socket, send);
+    // Batch both records only when the first one must be rejected.
+    // A prompt denial must not break the TCP write of the second record.
+    let buffer = if matches!(case, Case::BadAck | Case::RequestBeforeAck) {
+        4096
+    } else {
+        0
+    };
+    let mut writer = SessionWriter::new(io::BufWriter::with_capacity(buffer, socket), send);
     writer.write_message(
         MessageKind::Hello,
         &ClientHello {
@@ -258,6 +269,7 @@ fn peer(address: std::net::SocketAddr, case: Case, trace: &Trace) -> RemoteResul
                 if matches!(
                     case,
                     Case::BadAck
+                        | Case::RequestBeforeAck
                         | Case::StaleScope
                         | Case::Viewport
                         | Case::UnnegotiatedScroll
@@ -295,7 +307,7 @@ fn peer(address: std::net::SocketAddr, case: Case, trace: &Trace) -> RemoteResul
                 let pixel = frame.image().get_pixel(400, 300).0;
                 assert!(
                     pixel[0] > 240 && pixel[1] < 16 && pixel[2] < 16,
-                    "wrong source pixels {pixel:?}"
+                    "case={case:?} wrong source pixels"
                 );
                 let scope = DrawnScope {
                     source_epoch,
@@ -313,6 +325,13 @@ fn peer(address: std::net::SocketAddr, case: Case, trace: &Trace) -> RemoteResul
                     first = Some(scope);
                 }
                 expected_scope = Some(scope);
+                if !requested && matches!(case, Case::RequestBeforeAck) {
+                    writer.write_message(
+                        MessageKind::WaylandPointerRequest,
+                        &PointerRequest { scope }.encode()?,
+                    )?;
+                    requested = true;
+                }
                 writer.write_message(
                     MessageKind::FrameAck,
                     &super::super::messages::encode_source_frame_ack(
@@ -328,7 +347,7 @@ fn peer(address: std::net::SocketAddr, case: Case, trace: &Trace) -> RemoteResul
                     requested = true;
                 }
                 writer.flush()?;
-                if matches!(case, Case::BadAck) {
+                if matches!(case, Case::BadAck | Case::RequestBeforeAck) {
                     negative_sent = true;
                 }
                 note(trace, format!("ACK scope={scope:?} actions={actions}"));
@@ -358,7 +377,10 @@ fn peer(address: std::net::SocketAddr, case: Case, trace: &Trace) -> RemoteResul
                 let status = PointerStatus::decode(&payload)?;
                 match status.status {
                     PointerStatusKind::Ready => {
-                        assert!(!matches!(case, Case::BadAck), "wrong ACK granted pointer");
+                        assert!(
+                            !matches!(case, Case::BadAck | Case::RequestBeforeAck),
+                            "wrong ACK order or scope granted pointer"
+                        );
                         assert_eq!(Some(status.scope), expected_scope);
                         if actions == 1 && matches!(case, Case::Viewport) {
                             writer.write_message(
@@ -433,6 +455,7 @@ fn peer(address: std::net::SocketAddr, case: Case, trace: &Trace) -> RemoteResul
                             matches!(
                                 case,
                                 Case::BadAck
+                                    | Case::RequestBeforeAck
                                     | Case::StaleScope
                                     | Case::Viewport
                                     | Case::UnnegotiatedScroll
@@ -441,7 +464,7 @@ fn peer(address: std::net::SocketAddr, case: Case, trace: &Trace) -> RemoteResul
                                     | Case::LosslessUnnegotiatedScrollLeft
                                     | Case::LosslessUnnegotiatedScrollRight
                             ),
-                            "unexpected denial {status:?}"
+                            "case={case:?} unexpected denial {status:?} actions={actions}"
                         );
                         assert!(
                             negative_sent,
@@ -456,6 +479,7 @@ fn peer(address: std::net::SocketAddr, case: Case, trace: &Trace) -> RemoteResul
                     matches!(
                         case,
                         Case::BadAck
+                            | Case::RequestBeforeAck
                             | Case::StaleScope
                             | Case::Viewport
                             | Case::UnnegotiatedScroll
@@ -464,7 +488,7 @@ fn peer(address: std::net::SocketAddr, case: Case, trace: &Trace) -> RemoteResul
                             | Case::LosslessUnnegotiatedScrollLeft
                             | Case::LosslessUnnegotiatedScrollRight
                     ),
-                    "unexpected close"
+                    "case={case:?} unexpected close after {actions} actions"
                 );
                 assert!(
                     negative_sent,
@@ -483,14 +507,7 @@ fn peer(address: std::net::SocketAddr, case: Case, trace: &Trace) -> RemoteResul
 
 #[test]
 fn actual_tcp_pointer_host_requires_new_drawn_frame_for_every_action() {
-    let Some(mut gl) = HeadlessSmithayGles::new() else {
-        assert!(
-            std::env::var_os("JWM_REMOTE_TEST_REQUIRE_GL").is_none(),
-            "required offscreen GL unavailable"
-        );
-        return;
-    };
-    for case in [
+    exercise_pointer_cases(&[
         Case::BadAck,
         Case::StaticTwice,
         Case::StaleScope,
@@ -501,7 +518,23 @@ fn actual_tcp_pointer_host_requires_new_drawn_frame_for_every_action() {
         Case::LosslessUnnegotiatedScrollDown,
         Case::LosslessUnnegotiatedScrollLeft,
         Case::LosslessUnnegotiatedScrollRight,
-    ] {
+    ]);
+}
+
+#[test]
+fn actual_tcp_pointer_request_before_ack_cannot_be_authorized_retroactively() {
+    exercise_pointer_cases(&[Case::RequestBeforeAck]);
+}
+
+fn exercise_pointer_cases(cases: &[Case]) {
+    let Some(mut gl) = HeadlessSmithayGles::new() else {
+        assert!(
+            std::env::var_os("JWM_REMOTE_TEST_REQUIRE_GL").is_none(),
+            "required offscreen GL unavailable"
+        );
+        return;
+    };
+    for &case in cases {
         let mut server = Server::new();
         server.state.image_capture_pending =
             Some(init_image_copy_capture(&server.display.handle()));
@@ -588,7 +621,7 @@ fn actual_tcp_pointer_host_requires_new_drawn_frame_for_every_action() {
                 Ok(()) => true,
                 Err(mpsc::TryRecvError::Empty) => false,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    panic!("native selection ended: {:?}", trace.lock().unwrap())
+                    panic!("case={case:?} native selection ended: {trace:?}")
                 }
             },
         );
@@ -623,8 +656,10 @@ fn actual_tcp_pointer_host_requires_new_drawn_frame_for_every_action() {
         );
         client
             .join()
-            .expect("peer thread panicked")
-            .expect("pointer peer failed");
+            .unwrap_or_else(|_| panic!("case={case:?} pointer peer panicked; trace={trace:?}"))
+            .unwrap_or_else(|error| {
+                panic!("case={case:?} pointer peer failed: {error}; trace={trace:?}")
+            });
         let mut ended = false;
         pump_until(
             &mut server,
@@ -637,16 +672,22 @@ fn actual_tcp_pointer_host_requires_new_drawn_frame_for_every_action() {
                     assert_ne!(
                         result.as_ref().err().map(String::as_str),
                         Some("host worker panicked"),
-                        "{trace:?}"
+                        "case={case:?} trace={trace:?}"
                     );
-                    if case.lossless() {
+                    if matches!(case, Case::RequestBeforeAck) {
+                        assert_eq!(
+                            result.as_ref().err().map(String::as_str),
+                            Some("input request must follow its exact drawn ACK")
+                        );
+                    }
+                    if case.unnegotiated_scroll() {
                         assert!(
                             result
                                 .as_ref()
                                 .err()
                                 .is_some_and(|error| error
                                     .eq("Wayland scroll was not separately negotiated")),
-                            "expected independent scroll permission rejection, got {result:?}"
+                            "case={case:?} expected independent scroll permission rejection, got {result:?}"
                         );
                     }
                     ended = true;
@@ -654,7 +695,8 @@ fn actual_tcp_pointer_host_requires_new_drawn_frame_for_every_action() {
                 ended
             },
         );
-        host.join().expect("host thread panicked");
+        host.join()
+            .unwrap_or_else(|_| panic!("case={case:?} pointer host panicked"));
         sync(&mut server);
         let ev = received(&mut app, app_pointer);
         let buttons: Vec<_> = ev
@@ -662,29 +704,32 @@ fn actual_tcp_pointer_host_requires_new_drawn_frame_for_every_action() {
             .filter(|(op, _)| *op == 3)
             .map(|(_, args)| (args[2], args[3]))
             .collect();
-        let clicks = if matches!(case, Case::BadAck) {
+        let clicks = if matches!(case, Case::BadAck | Case::RequestBeforeAck) {
             0
         } else if matches!(case, Case::StaticTwice) {
             2
         } else {
             1
         };
-        assert_eq!(
-            buttons,
-            [(0x110, 1), (0x110, 0)].repeat(clicks),
-            "case={case:?} {trace:?}"
+        assert!(
+            buttons == [(0x110, 1), (0x110, 0)].repeat(clicks),
+            "case={case:?} unexpected button sequence ({} events); trace={trace:?}",
+            buttons.len()
         );
         assert!(
             ev.iter()
                 .all(|(op, _)| !matches!(*op, 4 | 6 | 7 | 8 | 9 | 10)),
-            "pointer-only session delivered native axis metadata/events: case={case:?} {ev:?}"
+            "case={case:?} pointer-only session delivered native axis metadata/events"
         );
         for (_, args) in ev.iter().filter(|(op, _)| *op == 2) {
-            assert_eq!((args[1], args[2]), (12 * 256, 14 * 256));
+            assert!(
+                (args[1], args[2]) == (12 * 256, 14 * 256),
+                "case={case:?} unexpected pointer position"
+            );
         }
         assert!(
             received(&mut other, other_pointer).is_empty(),
-            "non-target recipient received remote pointer"
+            "case={case:?} non-target recipient received remote pointer"
         );
     }
 }

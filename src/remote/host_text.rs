@@ -6,13 +6,18 @@ pub(super) fn process(
     writer: &SharedWriter,
 ) -> RemoteResult<()> {
     let request = sources.text_request.lock().unwrap().take();
-    let Some(request) = request else {
+    let Some(PendingInput {
+        request,
+        acknowledged,
+    }) = request
+    else {
         return Ok(());
     };
     let tracked = *sources.pointer_frame.lock().unwrap();
     let drawn = sources.state.lock().unwrap().presented_frame;
     let valid = tracked.filter(|frame| {
-        frame.scope == Some(request.scope)
+        acknowledged
+            && frame.scope == Some(request.scope)
             && drawn == Some(request.scope)
             && frame.at.elapsed() < Duration::from_secs(1)
     });
