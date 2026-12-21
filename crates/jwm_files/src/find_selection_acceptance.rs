@@ -220,7 +220,12 @@ fn native_find_selects_all_exact_matches_and_rejects_stale_intent() {
     };
     assert_eq!(row_label(raw), r"zz needle%\x80");
     assert_eq!(row_label(lookalike), "zz needle%\u{fffd}");
-    for (query, expected) in [(r"\x80", raw), ("\u{fffd}", lookalike)] {
+    for (query, expected) in [
+        (r"\x80", raw),
+        ("\u{fffd}", lookalike),
+        (r"all: zz needle -ordinary -�", raw),
+        (r"组合：needle zz -ordinary -\x80", lookalike),
+    ] {
         entry.set_text(query);
         entry.emit_by_name::<()>("search-changed", &[]);
         action(&window, "win.select-find-matches");

@@ -1,6 +1,7 @@
 //! A query owns a frozen predicate. Cursor continuations must use the very
 //! same observation (including the tag snapshot and the clock reading).
 use crate::{SearchKind, decode_modified};
+use jwm_file_core::NameQuery;
 use rusqlite::{Connection, functions::FunctionFlags};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -46,6 +47,26 @@ impl SearchFilter {
             kind,
             predicate: Some(Arc::new(predicate)),
         }
+    }
+
+    /// Plan a Files search once before the first page. Keep this pair for
+    /// cursor continuations. Existing literal-only callers remain unchanged.
+    pub fn with_name_search(self, text: &str) -> (String, Self) {
+        let Some((anchor, query)) = NameQuery::parse_search(text) else {
+            return (text.to_owned(), self);
+        };
+        if !query.has_conditions() {
+            return (anchor.to_owned(), self);
+        }
+        let combined = Self::matching(self.kind, move |path, bytes, modified| {
+            path.file_name()
+                .is_some_and(|name| query.matches_name(name))
+                && self
+                    .predicate
+                    .as_ref()
+                    .is_none_or(|check| check(path, bytes, modified))
+        });
+        (anchor.to_owned(), combined)
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {

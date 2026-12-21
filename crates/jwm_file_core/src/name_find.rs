@@ -1,21 +1,111 @@
 //! Find names in an existing immutable directory snapshot without touching the filesystem.
+use std::ffi::OsStr;
+
 use crate::{
     Cancellation, FileEntry, ListError, display_contains, display_native_name, fold_display_query,
     native_display::is_plain_display_ascii,
 };
 
 /// One short, local name query. This is not a glob, path, command, or index.
-pub struct NameQuery(String);
+pub struct NameQuery {
+    needle: String,
+    conditions: Vec<Condition>,
+}
+
+struct Condition {
+    needle: String,
+    excluded: bool,
+}
 
 impl NameQuery {
     pub const MAX_BYTES: usize = 1024;
 
+    fn literal(text: &str) -> Self {
+        Self {
+            needle: fold_display_query(text),
+            conditions: Vec::new(),
+        }
+    }
+
+    /// Match one literal even when it starts with a search prefix.
     pub fn parse(input: &str) -> Option<Self> {
         let text = input.trim();
         if text.is_empty() || text.len() > Self::MAX_BYTES {
             return None;
         }
-        Some(Self(fold_display_query(text)))
+        Some(Self::literal(text))
+    }
+
+    /// Opt in to an unordered combination with `all:` or `组合：`. The first
+    /// word is required. Subsequent words starting with a minus exclude.
+    /// `literal:` or `原文：` quotes the rest, including a reserved prefix.
+    /// Return the original spelling of the longest positive word alongside
+    /// the matcher so the recursive index can narrow candidates with FTS.
+    /// The caller controls trimming (the recursive field preserves spaces).
+    pub fn parse_search(input: &str) -> Option<(&str, Self)> {
+        if input.is_empty() || input.len() > Self::MAX_BYTES || input.contains('\0') {
+            return None;
+        }
+        let Some((prefix, rest)) = input.split_once([':', '：']) else {
+            return Some((input, Self::literal(input)));
+        };
+        if prefix.eq_ignore_ascii_case("literal") || prefix == "原文" {
+            let text = if rest.is_empty() { input } else { rest };
+            return Some((text, Self::literal(text)));
+        }
+        if !prefix.eq_ignore_ascii_case("all") && prefix != "组合" {
+            return Some((input, Self::literal(input)));
+        }
+        let mut words = rest.split_whitespace();
+        let Some(mut anchor) = words.next() else {
+            return Some((input, Self::literal(input)));
+        };
+        let mut longest = anchor.chars().count();
+        let mut conditions = Vec::new();
+        for word in words {
+            let negative = word.strip_prefix('-').filter(|s| !s.is_empty());
+            let mut needle = negative.unwrap_or(word);
+            let length = needle.chars().count();
+            if negative.is_none() && length > longest {
+                longest = length;
+                std::mem::swap(&mut anchor, &mut needle);
+            }
+            conditions.push(Condition {
+                needle: fold_display_query(needle),
+                excluded: negative.is_some(),
+            });
+        }
+        Some((
+            anchor,
+            Self {
+                needle: fold_display_query(anchor),
+                conditions,
+            },
+        ))
+    }
+
+    pub fn has_conditions(&self) -> bool {
+        !self.conditions.is_empty()
+    }
+
+    /// Match only the basename. The fast path avoids allocating a label
+    /// per condition, and all conditions share the same escaped spelling.
+    pub fn matches_name(&self, name: &OsStr) -> bool {
+        let bytes = name.as_encoded_bytes();
+        if self.needle.is_ascii() && is_plain_display_ascii(bytes) {
+            ascii_contains(bytes, self.needle.as_bytes())
+                && self
+                    .conditions
+                    .iter()
+                    .all(|term| ascii_contains(bytes, term.needle.as_bytes()) != term.excluded)
+        } else {
+            let label = display_native_name(name).to_lowercase();
+            display_contains(&label, &self.needle)
+                && self
+                    .conditions
+                    .iter()
+                    .all(|term| display_contains(&label, &term.needle) != term.excluded)
+        }
     }
 
     /// Returns indices in the same order as the snapshot. This never opens,
@@ -31,7 +121,11 @@ impl NameQuery {
 
     /// Whether every match for this query also matched the previous query.
     pub fn refines(&self, previous: &Self) -> bool {
-        self.0.len() > previous.0.len() && self.0.starts_with(&previous.0)
+        // Extending a negative condition may bring old matches back.
+        !self.has_conditions()
+            && !previous.has_conditions()
+            && self.needle.len() > previous.needle.len()
+            && self.needle.starts_with(&previous.needle)
     }
 
     /// Recheck the ordered matches of a broader query on the exact same snapshot.
@@ -63,17 +157,7 @@ impl NameQuery {
             if visited.is_multiple_of(128) {
                 cancel.check()?;
             }
-            let name = entry.name.as_encoded_bytes();
-            // Normal ASCII names need no allocation or display escaping.
-            // Match the escaped row label for Unicode, backslashes and
-            // control characters, with no path decoding or shell syntax.
-            let found = if self.0.is_ascii() && is_plain_display_ascii(name) {
-                ascii_contains(name, self.0.as_bytes())
-            } else {
-                let label = display_native_name(&entry.name).to_lowercase();
-                display_contains(&label, &self.0)
-            };
-            if found {
+            if self.matches_name(&entry.name) {
                 matched.push(index);
             }
         }
@@ -128,6 +212,61 @@ mod tests {
                 .matching_rows(&entries, &cancel)
                 .unwrap();
             assert_eq!(rows, expected);
+        }
+    }
+
+    #[test]
+    fn combined_search_requires_all_terms_and_quotes_reserved_prefixes() {
+        let entries = [
+            entry("2026-预算-final.PDF"),
+            entry("预算-草稿 2026.pdf"),
+            entry("2026-final.pdf"),
+            entry("all:2026 预算"),
+            entry("literal:2026"),
+        ];
+        for (text, expected) in [
+            ("组合：预算 2026 -草稿", &[0, 3][..]),
+            ("ALL: 2026 预算 -草稿 .pdf", &[0][..]),
+            ("all：预算 2026", &[0, 1, 3][..]),
+            ("literal:all:2026 预算", &[3][..]),
+            ("原文：literal:2026", &[4][..]),
+            ("2026 预算", &[3][..]),
+            ("组合：", &[][..]),
+        ] {
+            let (_, query) = NameQuery::parse_search(text).unwrap();
+            assert_eq!(
+                query
+                    .matching_rows(&entries, &Cancellation::default())
+                    .unwrap(),
+                expected,
+                "{text}"
+            );
+        }
+        assert!(
+            NameQuery::parse_search(&format!("all:{}", "a".repeat(NameQuery::MAX_BYTES))).is_none()
+        );
+        let (word, broad) = NameQuery::parse_search("all: 预算 2026 -草").unwrap();
+        assert_eq!(word, "2026");
+        let (_, changed) = NameQuery::parse_search("all: 预算 2026 -草地").unwrap();
+        assert!(!changed.refines(&broad));
+        assert!(changed.matches_name(&entries[1].name));
+        assert!(!broad.matches_name(&entries[1].name));
+    }
+
+    #[test]
+    fn combined_search_preserves_native_escape_boundaries_in_every_position() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = OsStr::from_bytes(b"Invoice-\x80.txt");
+        let literal = OsStr::new(r"Invoice-\x80.txt");
+        for (text, accepts_raw) in [
+            (r"all: invoice \x80", true),
+            (r"all: \x80 invoice", true),
+            (r"all: invoice -\x80", false),
+            (r"all: invoice \\x80", false),
+        ] {
+            let (_, query) = NameQuery::parse_search(text).unwrap();
+            assert_eq!(query.matches_name(raw), accepts_raw, "{text}");
+            assert_eq!(query.matches_name(literal), !accepts_raw, "{text}");
         }
     }
 
