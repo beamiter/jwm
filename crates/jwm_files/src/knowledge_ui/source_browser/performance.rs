@@ -170,6 +170,23 @@ fn native_large_source_interactions() {
     filter.set_text("");
     super::tests::wait(|| list.row_at_index(0).is_some());
     assert!(!prev.is_sensitive());
+    let ai_panel = || super::tests::named(window.upcast_ref(), "jwm-knowledge-ai-panel");
+    let toggle_ai = || {
+        gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge-ai-panel", None).unwrap()
+    };
+    assert!(ai_panel().is_none(), "hidden AI widgets must not be constructed on first Knowledge entry");
+    toggle_ai();
+    super::tests::wait(|| ai_panel().is_some_and(|panel| panel.is_mapped()));
+    let first_panel = ai_panel().unwrap();
+    toggle_ai();
+    super::tests::wait(|| !first_panel.is_mapped());
+    toggle_ai();
+    super::tests::wait(|| first_panel.is_mapped());
+    assert_eq!(ai_panel().as_ref(), Some(&first_panel));
+    toggle_ai();
+    super::tests::wait(|| !first_panel.is_mapped());
+    eprintln!("KNOWLEDGE_AI_LAZY constructed_on_action=true reused=true close_reopen=true");
+
     filter.set_text(&query);
     gtk::prelude::WidgetExt::activate_action(&window, "win.files-mode", None).unwrap();
     super::tests::wait(|| !filter.is_mapped());

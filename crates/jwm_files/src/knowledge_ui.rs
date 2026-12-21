@@ -15,7 +15,7 @@ use jwm_knowledge::{
     text_workspace::{self, CaptureSelection, OpenText},
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     ffi::OsStr,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -171,7 +171,9 @@ pub(super) struct View {
     source_browser: source_browser::Pane,
     unified_sources: Rc<unified_sources::Pane>,
     layout: Rc<layout::Layout>,
-    ai_panel: Rc<ai_panel::Pane>,
+    ai_panel: OnceCell<Rc<ai_panel::Pane>>,
+    ai_panel_host: glib::WeakRef<gtk::Box>,
+    ai_panel_space: Cell<Option<SpaceId>>,
     search: search::Pane,
     smart_collections: smart_collections::Pane,
     source_views: gtk::Button,
@@ -594,12 +596,10 @@ impl View {
             &source_pages,
         );
         let unified_sources = unified_sources::Pane::new(window, locations, &source_pages);
-        let ai_panel = ai_panel::Pane::new();
         let workspace_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         workspace_row.set_hexpand(true);
         workspace_row.set_vexpand(true);
         workspace_row.append(layout.widget());
-        workspace_row.append(ai_panel.widget());
         panel.append(&workspace_row);
         let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
         status.set_widget_name("jwm-knowledge-status");
@@ -639,7 +639,9 @@ impl View {
             source_browser,
             unified_sources,
             layout,
-            ai_panel: ai_panel.clone(),
+            ai_panel: OnceCell::new(),
+            ai_panel_host: workspace_row.downgrade(),
+            ai_panel_space: Cell::new(None),
             search,
             smart_collections,
             source_views,
@@ -680,7 +682,6 @@ impl View {
         });
         #[cfg(test)]
         let diagnostic_state = diagnostic_start.map(|start| start.elapsed());
-        view.ai_panel.bind_view(Rc::downgrade(&view));
         view.connect(window, &panel, files.selection);
         view.draft.connect(&view);
         view.search.connect(&view);
@@ -743,7 +744,8 @@ impl View {
                 return glib::Propagation::Proceed;
             };
             if key == gtk::gdk::Key::Escape
-                && (view.ai_panel.close_if_open() || view.layout.exit_zen_mode())
+                && (view.ai_panel.get().is_some_and(|pane| pane.close_if_open())
+                    || view.layout.exit_zen_mode())
             {
                 return glib::Propagation::Stop;
             }
@@ -782,7 +784,7 @@ impl View {
                         return glib::Propagation::Stop;
                     }
                     gtk::gdk::Key::a | gtk::gdk::Key::A => {
-                        view.ai_panel.toggle();
+                        view.toggle_ai_panel();
                         return glib::Propagation::Stop;
                     }
                     gtk::gdk::Key::d | gtk::gdk::Key::D => {
@@ -1061,6 +1063,20 @@ impl View {
                 view.show_page(state, local, shown, target);
             }
         });
+    }
+
+    fn toggle_ai_panel(self: &Rc<Self>) {
+        let Some(host) = self.ai_panel_host.upgrade() else {
+            return;
+        };
+        let pane = self.ai_panel.get_or_init(|| {
+            let pane = ai_panel::Pane::new();
+            pane.bind_view(Rc::downgrade(self));
+            pane.set_space(self.ai_panel_space.get());
+            host.append(pane.widget());
+            pane
+        });
+        pane.toggle();
     }
 
     fn set_files_chrome_visible(&self, visible: bool) {
@@ -1642,7 +1658,10 @@ impl View {
         self.rebuilding.set(false);
         self.unified_sources.render_locations(self, state);
         self.set_backlink_scope(state);
-        self.ai_panel.set_space(state.space);
+        self.ai_panel_space.set(state.space);
+        if let Some(pane) = self.ai_panel.get() {
+            pane.set_space(state.space);
+        }
         self.persist_knowledge_session(state);
         {
             let titles: Vec<String> = self
@@ -2687,7 +2706,7 @@ impl View {
                 view.history.emit_clicked();
             }
         });
-        bind("knowledge-ai-panel", |view| view.ai_panel.toggle());
+        bind("knowledge-ai-panel", Self::toggle_ai_panel);
         bind("knowledge-daily-note", |view| {
             view.open_or_create_daily_note();
         });
