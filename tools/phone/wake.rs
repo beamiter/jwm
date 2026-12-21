@@ -62,7 +62,7 @@ impl Mac {
 
     fn packet(self) -> [u8; 102] {
         let mut bytes = [255; 102];
-        for block in bytes[6..].chunks_exact_mut(6) {
+        for block in bytes[6..].as_chunks_mut::<6>().0 {
             block.copy_from_slice(&self.0);
         }
         bytes
@@ -301,8 +301,10 @@ mod tests {
         assert_eq!(&packet[..6], &[255; 6]);
         assert!(
             packet[6..]
-                .chunks_exact(6)
-                .all(|part| part == [2, 172, 0, 12, 85, 239])
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .all(|part| *part == [2, 172, 0, 12, 85, 239])
         );
         assert!(matches!(
             request(br#"{"op":"send","id":"a","address":"10.1.1.255"}"#).unwrap(),

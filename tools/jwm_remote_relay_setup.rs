@@ -73,16 +73,20 @@ pub(super) fn spawn_setup_check(
             ACTIVE.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    ACTIVE
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < 2).then_some(n + 1)
-        })
-        .map_err(|_| {
-            io::Error::new(
+    let mut active = ACTIVE.load(Ordering::Relaxed);
+    loop {
+        if active >= 2 {
+            return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Previous relay checks are still finishing. Try again shortly.",
-            )
-        })?;
+            ));
+        }
+        match ACTIVE.compare_exchange_weak(active, active + 1, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => break,
+            Err(current) => active = current,
+        }
+    }
     let slot = Slot;
     std::thread::Builder::new()
         .name("relay-setup-check".into())
