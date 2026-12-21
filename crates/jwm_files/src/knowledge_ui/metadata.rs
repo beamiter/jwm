@@ -4,7 +4,8 @@ use super::{
     Job, View, display_path, error_text,
     organize::{self, DocumentTarget},
 };
-use gtk4::{self as gtk, prelude::*};
+use gtk4::{self as gtk, glib, prelude::*};
+use jwm_content_ui::forms;
 use jwm_knowledge::store::{ReadingState, Store, StoreError};
 use std::{path::PathBuf, rc::Rc};
 
@@ -26,6 +27,7 @@ pub(super) fn button() -> gtk::Button {
     let button = gtk::Button::from_icon_name("document-properties-symbolic");
     button.set_widget_name("jwm-knowledge-document-metadata");
     button.set_tooltip_text(Some("阅读状态和标签"));
+    crate::browser_chrome::accessible_text(&button, "阅读状态和标签", None);
     button.set_sensitive(false);
     button
 }
@@ -94,22 +96,18 @@ fn present(view: &Rc<View>, data: Rc<DocumentMetadata>) {
         .transient_for(&parent)
         .destroy_with_parent(true)
         .modal(true)
-        .default_width(430)
+        .default_width(440)
         .build();
     dialog.set_widget_name("jwm-knowledge-metadata-dialog");
     crate::browser_chrome::style(&dialog);
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    body.set_margin_top(14);
-    body.set_margin_bottom(14);
-    body.set_margin_start(14);
-    body.set_margin_end(14);
-    let title = gtk::Label::builder()
-        .label(display_path(&data.path))
-        .xalign(0.0)
-        .wrap(true)
-        .build();
-    body.append(&title);
-    let status = gtk::Label::builder().xalign(0.0).wrap(true).build();
+    let form = forms::Form::new(
+        &dialog,
+        "document-properties-symbolic",
+        "阅读状态和标签",
+        &display_path(&data.path),
+    );
+    let body = &form.root;
+    let status = forms::feedback();
     status.set_widget_name("jwm-knowledge-metadata-status");
 
     let reading_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -132,7 +130,7 @@ fn present(view: &Rc<View>, data: Rc<DocumentMetadata>) {
     save_reading.set_widget_name("jwm-knowledge-metadata-save-reading");
     reading_row.append(&states);
     reading_row.append(&save_reading);
-    body.append(&reading_row);
+    form.field_row("阅读进度", &reading_row, &states);
     let weak = Rc::downgrade(view);
     let reading_data = data.clone();
     let reading_status = status.clone();
@@ -160,7 +158,7 @@ fn present(view: &Rc<View>, data: Rc<DocumentMetadata>) {
         save_tags.set_widget_name("jwm-knowledge-metadata-save-tags");
         tags_row.append(&entry);
         tags_row.append(&save_tags);
-        body.append(&tags_row);
+        form.field_row("标签", &tags_row, &entry);
         let weak = Rc::downgrade(view);
         let status = status.clone();
         let tags_data = data.clone();
@@ -178,32 +176,44 @@ fn present(view: &Rc<View>, data: Rc<DocumentMetadata>) {
         });
     } else {
         let hint = gtk::Label::builder()
-            .label("Markdown 标签在 Notes 中编辑。")
+            .label("Markdown 标签支持在正文中通过 YAML `tags:`、行内 `#tag` 或 Notes 编辑。")
             .xalign(0.0)
             .wrap(true)
             .build();
+        hint.add_css_class("dim-label");
         body.append(&hint);
     }
     body.append(&status);
     organize::document_actions(
         view,
         &dialog,
-        &body,
+        body,
         &data.target,
         data.in_collection,
         display_path(&data.path),
     );
     let close = gtk::Button::with_label("关闭");
     close.set_widget_name("jwm-knowledge-metadata-close");
-    close.set_halign(gtk::Align::End);
     let weak = dialog.downgrade();
     close.connect_clicked(move |_| {
         if let Some(dialog) = weak.upgrade() {
             dialog.close();
         }
     });
-    body.append(&close);
-    dialog.set_child(Some(&body));
+    body.append(&forms::actions(&[&close]));
+    let keys = gtk::EventControllerKey::new();
+    let weak_d = dialog.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape
+            && let Some(d) = weak_d.upgrade()
+        {
+            d.close();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    dialog.add_controller(keys);
+    dialog.set_child(Some(body));
     dialog.present();
 }
 

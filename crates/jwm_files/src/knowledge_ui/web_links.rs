@@ -1,5 +1,6 @@
 use super::{View, clear_rows, error_text};
 use gtk4::{self as gtk, gio, glib, prelude::*};
+use jwm_content_ui::forms;
 use jwm_knowledge::store::{SpaceId, Store, StoreError, WebLink};
 use std::{
     cell::{Cell, RefCell},
@@ -18,8 +19,10 @@ struct DialogFields {
 }
 
 pub(super) fn button() -> gtk::Button {
-    let button = gtk::Button::with_label("网页链接…");
+    let button = gtk::Button::from_icon_name("insert-link-symbolic");
     button.set_widget_name("jwm-knowledge-web-links");
+    button.set_tooltip_text(Some("网页链接"));
+    crate::browser_chrome::accessible_text(&button, "网页链接", None);
     button.set_sensitive(false);
     button
 }
@@ -55,16 +58,16 @@ fn present(view: &Rc<View>, space: SpaceId) {
     dialog.set_widget_name("jwm-knowledge-web-links-dialog");
     crate::browser_chrome::style(&dialog);
 
-    let content = dialog.content_area();
-    content.set_spacing(8);
-    content.set_margin_top(12);
-    content.set_margin_bottom(12);
-    content.set_margin_start(12);
-    content.set_margin_end(12);
+    let form = forms::Form::new(
+        &dialog,
+        "web-browser-symbolic",
+        &format!("网页链接 · {title}"),
+        "保存与当前知识空间相关的参考网页，仅在显式点击时交给系统浏览器打开。",
+    );
     let url = entry("jwm-knowledge-web-link-url", "HTTP 或 HTTPS 地址", 4096);
     let description = entry("jwm-knowledge-web-link-description", "说明（可选）", 2048);
-    content.append(&url);
-    content.append(&description);
+    form.field("网址", &url);
+    form.field("说明", &description);
 
     let list = gtk::ListBox::new();
     list.set_widget_name("jwm-knowledge-web-link-list");
@@ -76,10 +79,11 @@ fn present(view: &Rc<View>, space: SpaceId) {
         .vexpand(true)
         .child(&list)
         .build();
-    content.append(&scroll);
-    let status = gtk::Label::builder().xalign(0.0).wrap(true).build();
+    form.root.append(&scroll);
+    let status = forms::feedback();
     status.set_widget_name("jwm-knowledge-web-link-status");
-    content.append(&status);
+    form.root.append(&status);
+    dialog.content_area().append(&form.root);
     dialog
         .add_button("保存链接", gtk::ResponseType::Accept)
         .set_widget_name("jwm-knowledge-web-link-save");

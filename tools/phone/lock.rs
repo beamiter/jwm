@@ -9,7 +9,13 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-const TIMEOUT: Duration = Duration::from_millis(500);
+// With DPMS off the X11 compositor may service IPC once a second.
+// Wait for an actual reply even then. Never reuse an earlier lock state.
+const TIMEOUT: Duration = Duration::from_millis(1500);
+// The idle worker has no screen, audio or input to deliver. Let a sleeping
+// desktop miss a second compositor tick without tearing down the relay.
+// Pairing and session work still perform their own short, fresh checks.
+const STANDBY_TIMEOUT: Duration = Duration::from_secs(3);
 const QUERY: &[u8] = b"{\"query\":\"get_system_ui\"}\n";
 
 pub(crate) struct LockGuard {
@@ -17,6 +23,35 @@ pub(crate) struct LockGuard {
 }
 
 impl LockGuard {
+    // A standalone X server may share the same user's IPC directory with
+    // another display. Never direct its phone input to that desktop.
+    pub(super) fn supports_shortcuts(&self) -> bool {
+        self.reader.is_some()
+            && jwm::remote::session_env::discover_single().is_ok_and(|session| {
+                std::env::var("DISPLAY").is_ok_and(|d| d == session.display)
+                    && jwm::remote::session_env::jwm_desktop(None)
+            })
+    }
+
+    // Use the very same authenticated peer as the lock check. Transport or
+    // framing failures end the share. A declined command is not retried.
+    pub(super) fn shortcut(&mut self, shortcut: &super::shortcuts::Shortcut) -> RemoteResult<bool> {
+        let reader = self.reader.as_mut().ok_or("JWM session unavailable")?;
+        let response = exchange(reader, &shortcut.request(), Instant::now() + TIMEOUT)?;
+        Ok(response["success"]
+            .as_bool()
+            .ok_or("Invalid JWM response")?)
+    }
+
+    /// Unattended access needs a live lock monitor, even during login.
+    pub(crate) fn require_jwm() -> RemoteResult<Self> {
+        let guard = Self::detect()?;
+        if guard.reader.is_none() {
+            return Err("Waiting for JWM lock monitoring".into());
+        }
+        Ok(guard)
+    }
+
     pub(crate) fn detect() -> RemoteResult<Self> {
         let mut guard = Self { reader: None };
         guard.check()?;
@@ -24,7 +59,17 @@ impl LockGuard {
     }
 
     pub(crate) fn check(&mut self) -> RemoteResult<()> {
-        let deadline = Instant::now() + TIMEOUT;
+        self.check_until(Instant::now() + TIMEOUT)
+    }
+
+    pub(super) fn check_standby(&mut self) -> RemoteResult<()> {
+        if self.reader.is_none() {
+            return Err("Missing automatic phone lock monitor".into());
+        }
+        self.check_until(Instant::now() + STANDBY_TIMEOUT)
+    }
+
+    fn check_until(&mut self, deadline: Instant) -> RemoteResult<()> {
         // Retain the same peer. A dead JWM must end sharing, never turn
         // this session into an unmonitored standalone X11 session.
         let reader = match &mut self.reader {
@@ -45,14 +90,22 @@ impl LockGuard {
                 slot.insert(BufReader::new(stream))
             }
         };
-        write_all_with_timeout(
-            reader.get_mut(),
-            QUERY,
-            deadline.saturating_duration_since(Instant::now()),
-        )?;
-        let reply = read_frame_until(reader, 4096, deadline)?;
-        check_reply(&serde_json::from_slice(&reply)?)
+        check_reply(&exchange(reader, QUERY, deadline)?)
     }
+}
+
+fn exchange(
+    reader: &mut BufReader<UnixStream>,
+    request: &[u8],
+    deadline: Instant,
+) -> RemoteResult<Value> {
+    write_all_with_timeout(
+        reader.get_mut(),
+        request,
+        deadline.saturating_duration_since(Instant::now()),
+    )?;
+    let reply = read_frame_until(reader, 4096, deadline)?;
+    Ok(serde_json::from_slice(&reply)?)
 }
 
 fn check_reply(reply: &Value) -> RemoteResult<()> {
@@ -93,6 +146,66 @@ mod tests {
         ] {
             assert!(check_reply(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn delayed_lock_checks_require_a_fresh_unlocked_reply() {
+        let (client, mut wm) = UnixStream::pair().unwrap();
+        let mut guard = LockGuard {
+            reader: Some(BufReader::new(client)),
+        };
+        let peer = std::thread::spawn(move || {
+            let mut request = [0; QUERY.len()];
+            wm.read_exact(&mut request).unwrap();
+            assert_eq!(request, QUERY);
+            std::thread::sleep(Duration::from_millis(900));
+            writeln!(
+                wm,
+                r#"{{"success":true,"data":{{"active":false,"kind":null}}}}"#
+            )
+            .unwrap();
+            wm.read_exact(&mut request).unwrap();
+            assert_eq!(request, QUERY);
+            writeln!(
+                wm,
+                r#"{{"success":true,"data":{{"active":true,"kind":"lock_screen"}}}}"#
+            )
+            .unwrap();
+        });
+        guard.check().unwrap();
+        assert!(guard.check().is_err());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn standby_tolerates_slow_jwm_and_never_grants_an_active_session() {
+        let (client, mut wm) = UnixStream::pair().unwrap();
+        let mut guard = LockGuard {
+            reader: Some(BufReader::new(client)),
+        };
+        let peer = std::thread::spawn(move || {
+            let mut request = [0; QUERY.len()];
+            wm.read_exact(&mut request).unwrap();
+            assert_eq!(request, QUERY);
+            std::thread::sleep(TIMEOUT + Duration::from_millis(150));
+            writeln!(
+                wm,
+                r#"{{"success":true,"data":{{"active":false,"kind":null}}}}"#
+            )
+            .unwrap();
+            wm.read_exact(&mut request).unwrap();
+            assert_eq!(request, QUERY);
+            writeln!(
+                wm,
+                r#"{{"success":true,"data":{{"active":true,"kind":"monitor_lock"}}}}"#
+            )
+            .unwrap();
+        });
+        guard.check_standby().unwrap();
+        assert!(guard.check().is_err());
+        peer.join().unwrap();
+        assert!(guard.check_standby().is_err());
+        assert!(LockGuard { reader: None }.check_standby().is_err());
     }
 
     #[test]

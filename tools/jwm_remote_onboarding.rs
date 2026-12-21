@@ -44,16 +44,32 @@ pub(crate) fn onboarding_dialog(directory: &Path) -> RemoteResult<()> {
             "Share this desktop…  |  {id} · Choose access and duration"
         ));
     }
+    let quick = choices.len();
+    if local.is_none() && crate::phone::join::default_relay().is_ok() {
+        selected = quick;
+    }
+    choices.extend([
+        "Quick invite…  |  Copy a two-minute code · Requires idle automatic phone access"
+            .to_owned(),
+        "Join from clipboard   Ctrl+V  |  Use a single-use invitation".to_owned(),
+    ]);
     let stop = choices.len();
     if removable {
         choices.push(TURN_OFF.to_owned());
     }
-    match picker_ui::choose_at("Set up a computer", &choices, selected)? {
-        Some(0) => invite_dialog(&dir, directory, config.as_ref()),
+    match picker_ui::choose_with_shortcuts(
+        "Set up a computer",
+        &choices,
+        selected,
+        vec![(quick + 1, b'v', "Join   Ctrl+V")],
+    )? {
+        Some(0) => invite_dialog(&dir, directory, config.as_ref(), false),
         Some(1) => join_dialog(&dir),
         Some(2) => backup::restore_dialog(directory),
         Some(3) => backup::single_dialog(directory),
-        Some(index) if index == stop => sharing::remove_service(),
+        Some(index) if index == quick => invite_dialog(&dir, directory, config.as_ref(), true),
+        Some(index) if index == quick + 1 => join_clipboard(),
+        Some(index) if removable && index == stop => sharing::remove_service(),
         Some(_) => match (config.as_ref(), local) {
             (Some(config), Some(id)) => {
                 sharing::offer(&dir, &config.target(id).map_err(invalid_input)?, false)
@@ -111,9 +127,21 @@ fn check_relay(
     )
 }
 
-fn invite_dialog(dir: &Path, directory: &Path, config: Option<&RelayConfig>) -> RemoteResult<()> {
+pub(crate) fn quick_invite(directory: &Path) -> RemoteResult<()> {
+    let dir = current_remote_dir()?;
+    invite_dialog(&dir, directory, load_config(&dir)?.as_ref(), true)
+}
+
+fn invite_dialog(
+    dir: &Path,
+    directory: &Path,
+    config: Option<&RelayConfig>,
+    quick: bool,
+) -> RemoteResult<()> {
     let address = if let Some(config) = config {
         config.address.clone()
+    } else if quick {
+        crate::phone::join::default_relay()?
     } else {
         let Some(address) = prompt_valid("Relay address · host or host:port", "", |s| {
             RelayConfig::new(s, None).map(|_| ())
@@ -157,6 +185,40 @@ fn invite_dialog(dir: &Path, directory: &Path, config: Option<&RelayConfig>) -> 
     let Some(name) = choose_connection(dir, directory, &mut plan)? else {
         return Ok(());
     };
+    if quick {
+        use jwm::remote::phone_desktop::PhoneClipboard;
+        if !picker_ui::confirm_action(
+            "Copy a single-use invitation?",
+            &format!(
+                "{}\nOnly send to a trusted computer. Anyone with this code can claim the relay and desktop keys within 2 minutes. Phone connections pause until claimed or cancelled.",
+                plan.target.as_str()
+            ),
+            "Copy code",
+        )? {
+            return Ok(());
+        }
+        let mut offer = crate::phone::join::Offer::open(plan.target.id())?;
+        let invite = plan.issue(dir, directory, None, import)?;
+        let mut clipboard = PhoneClipboard::default();
+        clipboard.write_private(offer.code.to_string())?;
+        let claimed = picker_ui::wait_for(
+            "Invitation copied",
+            &format!(
+                "{name} · 2 minutes · Single use\nSend the clipboard contents privately. On the new computer, copy the code and press Ctrl+V in Remote Control. Esc cancels this invitation."
+            ),
+            || offer.poll(&invite),
+        )?;
+        drop(offer);
+        drop(clipboard);
+        if let Some(result) = claimed {
+            result?;
+            picker_ui::notice(
+                "Invitation claimed",
+                "Finish setup and choose desktop sharing permissions on the new computer.",
+            )?;
+        }
+        return Ok(());
+    }
     let folder = backup::download_dir()?;
     let time = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
     let file = folder.join(format!("JWM-Invite-{time}.jwminvite"));
@@ -204,6 +266,7 @@ fn choose_desktop(
         previous = id.clone();
         let plan = InvitePlan::prepare(
             &InviteArgs {
+                quick: false,
                 id: id.clone(),
                 name: None,
                 relay: Some(address.to_owned()),
@@ -285,7 +348,7 @@ fn choose_connection(
         plan.name.as_deref().unwrap_or_default(),
         |s| {
             validate_name(s).map_err(|e| e.to_string())?;
-            if existing(s).is_some_and(|p| p.connection != expected.connection) {
+            if existing(s).is_some_and(|p| !p.same_relay_identity(&expected)) {
                 return Err(
                     "That name is used by another connection. Choose a different local name."
                         .into(),
@@ -341,4 +404,51 @@ fn join_dialog(dir: &Path) -> RemoteResult<()> {
     }
     enroll(dir, &invite, false)?;
     sharing::offer(dir, &invite.target, true)
+}
+
+/// Read only after an explicit Join action, never on a background Hub probe.
+pub(crate) fn join_clipboard() -> RemoteResult<()> {
+    let code = Zeroizing::new(
+        jwm::remote::phone_desktop::PhoneClipboard::read()?
+            .ok_or("Copy the single-use invitation first. Use Ctrl+J for an encrypted file.")?,
+    );
+    let ticket = crate::phone::join::Ticket::parse(code.trim())?;
+    drop(code);
+    if !picker_ui::confirm_action(
+        "Join from clipboard?",
+        &format!(
+            "Desktop ID   {}\nController   {}\nUse this invitation only from a trusted controller. Save its keys here? Sharing is a separate choice.",
+            ticket.id,
+            ticket.endpoint()
+        ),
+        "Join",
+    )? {
+        return Ok(());
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let _job = spawn_setup_check(move || {
+        let _ = send.send(ticket.redeem());
+    })?;
+    let start = Instant::now();
+    let Some(result) = picker_ui::wait_for(
+        "Joining computer",
+        "Checking the invitation and controller certificate…",
+        || match receive.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("Invitation check stopped.".into()))
+            }
+            Err(_) if start.elapsed() >= Duration::from_secs(12) => {
+                Some(Err("Invitation timed out.".into()))
+            }
+            Err(_) => None,
+        },
+    )?
+    else {
+        return Ok(());
+    };
+    let invite = result?;
+    let dir = current_remote_dir()?;
+    enroll(&dir, &invite, false)?;
+    sharing::offer(&dir, &invite.target, true)
 }

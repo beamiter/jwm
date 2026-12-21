@@ -1553,6 +1553,7 @@ fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
         &crate::copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let widget = window.upcast_ref::<gtk::Widget>();
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
@@ -1664,7 +1665,6 @@ fn native_knowledge_creates_and_hands_off_a_markdown_note() {
         &crate::copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
-    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let named = |name| {
         find(window.upcast_ref(), &|widget: &gtk::Widget| {
             widget.widget_name() == name
@@ -4324,4 +4324,263 @@ fn native_knowledge_auto_attaches_current_path_and_loads_previews() {
     );
     git_window.close();
     fs::remove_dir_all(fixture).unwrap();
+}
+
+#[test]
+#[ignore = "requires two separate processes using the same private XDG profile"]
+fn native_knowledge_reopens_exact_document_from_a_cold_process() {
+    let isolated = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(isolated.starts_with(std::env::temp_dir()));
+    let phase = std::env::var("JWM_KNOWLEDGE_COLD_PHASE").unwrap();
+    assert!(matches!(
+        phase.as_str(),
+        "save" | "restore" | "restore-other"
+    ));
+    let initial = phase == "save";
+    let source = isolated.join("knowledge-cold-source");
+    let expected = "# Exact checkpoint\n\n唯一的恢复证据。\n";
+    if initial {
+        assert!(session::load().is_none());
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a-control.md"), "A separate control file").unwrap();
+        fs::write(source.join("b-evidence.md"), expected).unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Cold session workspace").unwrap();
+        text_workspace::attach_root(&mut store, space, &source).unwrap();
+        for relative in ["a-control.md", "b-evidence.md"] {
+            text_workspace::register_text(
+                &mut store,
+                space,
+                &source,
+                Path::new(relative),
+                &Cancellation::default(),
+            )
+            .unwrap();
+        }
+    }
+    let previous = session::load();
+    if !initial {
+        let saved = previous.as_ref().unwrap();
+        assert!(saved.space_id.is_some() && saved.show_collected && saved.document_id.is_some());
+    }
+
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeColdSessionAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let launch_path = if phase == "restore-other" {
+        let other = isolated.join("unrelated-files-folder");
+        fs::create_dir_all(&other).unwrap();
+        other
+    } else {
+        source.clone()
+    };
+    crate::open_window(
+        &app,
+        &launch_path,
+        &launch_path,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let named = |name| {
+        find(window.upcast_ref(), &|widget: &gtk::Widget| {
+            widget.widget_name() == name
+        })
+        .unwrap()
+    };
+    let collected: gtk::ToggleButton = named("jwm-knowledge-mode-collected").downcast().unwrap();
+    let list: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+    let reader: gtk::TextView = named("jwm-knowledge-reader").downcast().unwrap();
+    if initial {
+        until(
+            || collected.is_mapped() && collected.is_sensitive(),
+            "private Knowledge workspace opens",
+        );
+        collected.set_active(true);
+        until(
+            || list.row_at_index(1).is_some(),
+            "both documents are listed",
+        );
+        list.select_row(list.row_at_index(1).as_ref());
+    }
+    until(
+        || {
+            let buffer = reader.buffer();
+            reader.is_mapped()
+                && buffer.text(&buffer.start_iter(), &buffer.end_iter(), false) == expected
+        },
+        "the exact second document is visible",
+    );
+    assert!(collected.is_active());
+    let saved = session::load().expect("the opened document is persisted");
+    assert!(saved.document_id.is_some() && saved.show_collected);
+    if let Some(previous) = previous {
+        assert_eq!(saved, previous);
+    }
+    let store = Store::from_environment().unwrap();
+    let roots = store
+        .roots(SpaceId::from_raw(saved.space_id.unwrap()))
+        .unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].path, source);
+    println!("KNOWLEDGE_COLD phase={phase} pid={}", std::process::id());
+    window.destroy();
+}
+
+#[test]
+#[ignore = "requires distinct processes on an isolated GTK display with Poppler"]
+fn native_knowledge_reopens_exact_pdf_page_from_a_cold_process() {
+    const PDF: &[u8] = include_bytes!("../../../jwm_pdf/tests/fixtures/layout.pdf");
+    let isolated = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(isolated.starts_with(std::env::temp_dir()));
+    let source = isolated.join("knowledge-cold-pdf-source");
+    let phase = std::env::var("JWM_KNOWLEDGE_COLD_PHASE").unwrap();
+    assert!(matches!(phase.as_str(), "save" | "restore"));
+    let initial = phase == "save";
+    let launch = if initial {
+        assert!(session::load().is_none());
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("Reference.PDF"), PDF).unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("PDF cold page workspace").unwrap();
+        text_workspace::attach_root(&mut store, space, &source).unwrap();
+        source.clone()
+    } else {
+        let saved = session::load().expect("save phase persisted the session");
+        assert!(saved.show_collected && saved.document_id.is_some());
+        assert_eq!(saved.pdf_page, Some(2), "saved PDF page before launching");
+        let other = isolated.join("unrelated-browser-location");
+        fs::create_dir_all(&other).unwrap();
+        other
+    };
+    gtk::init().unwrap();
+    gtk::Settings::default()
+        .unwrap()
+        .set_property("gtk-enable-animations", false);
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.KnowledgeColdPdfDiagnostic")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &launch,
+        &launch,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let widget = window.upcast_ref::<gtk::Widget>();
+    let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
+    let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
+    if initial {
+        let list = find(widget, &|list: &gtk::ListView| {
+            list.model()
+                .and_downcast::<gtk::MultiSelection>()
+                .is_some_and(|sel| {
+                    sel.model()
+                        .and_downcast::<crate::row_model::FileRowModel>()
+                        .is_some()
+                })
+        })
+        .unwrap();
+        let selection = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
+        let title = crate::browser_title(source.as_os_str());
+        until(
+            || selection.n_items() == 1 && window.title().as_deref() == Some(title.as_str()),
+            "the exact PDF is listed in Files",
+        );
+        assert!(selection.select_item(0, true));
+        action("win.knowledge-add-file");
+    } else {
+        action("win.knowledge");
+    }
+    let pdf_panel = named("jwm-knowledge-pdf");
+    let page: gtk::Label = named("jwm-knowledge-pdf-page").downcast().unwrap();
+    let picture: gtk::Picture = named("jwm-knowledge-pdf-picture").downcast().unwrap();
+    let pdf_text: gtk::TextView = named("jwm-knowledge-pdf-text").downcast().unwrap();
+    let next: gtk::Button = named("jwm-knowledge-pdf-next").downcast().unwrap();
+    let mode: gtk::ToggleButton = named("jwm-knowledge-mode-collected").downcast().unwrap();
+    if initial {
+        let add: gtk::Button = named("jwm-knowledge-add").downcast().unwrap();
+        until(
+            || add.is_mapped() && add.is_sensitive(),
+            "can add the single selected PDF",
+        );
+        add.emit_clicked();
+        until(
+            || page.text() == "1 / 3" && picture.paintable().is_some() && next.is_sensitive(),
+            "first PDF page appears after intake",
+        );
+        mode.set_active(true);
+        assert!(mode.is_active());
+        let documents: gtk::ListBox = named("jwm-knowledge-documents").downcast().unwrap();
+        until(
+            || documents.row_at_index(0).is_some() && documents.is_sensitive(),
+            "PDF is available in collected mode",
+        );
+        documents.select_row(None::<&gtk::ListBoxRow>);
+        documents.select_row(documents.row_at_index(0).as_ref());
+        until(
+            || page.text() == "1 / 3" && picture.paintable().is_some() && next.is_sensitive(),
+            "the collected PDF's first page appears",
+        );
+        next.emit_clicked();
+    }
+    until(
+        || {
+            let b = pdf_text.buffer();
+            pdf_panel.is_mapped()
+                && picture.paintable().is_some()
+                && page.text() == "2 / 3"
+                && b.text(&b.start_iter(), &b.end_iter(), false) == "Rotated evidence"
+        },
+        "the exact second PDF page texture and text appear",
+    );
+    assert!(mode.is_active());
+    let saved = session::load().expect("the PDF selection is persisted");
+    let space = SpaceId::from_raw(saved.space_id.unwrap());
+    assert_eq!(
+        saved.pdf_page,
+        Some(2),
+        "persisted page after exact texture"
+    );
+    let store = Store::from_environment().unwrap();
+    let docs = store.documents(space, None).unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].path, source.join("Reference.PDF"));
+    assert_eq!(saved.document_id.as_deref(), Some(docs[0].id.as_str()));
+    let roots = store.roots(space).unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].path, source);
+    println!(
+        "KNOWLEDGE_PDF_COLD phase={phase} page=2 pid={}",
+        std::process::id()
+    );
+    if !initial {
+        let path = source.join("Reference.PDF");
+        fs::rename(&path, source.join("Original.PDF")).unwrap();
+        fs::write(&path, PDF).unwrap();
+        assert!(next.is_sensitive());
+        next.emit_clicked();
+        let status: gtk::Label = named("jwm-knowledge-status").downcast().unwrap();
+        until(
+            || {
+                picture.paintable().is_none()
+                    && (status.text().contains("来源已被替换")
+                        || status.text().contains("PDF 版本或来源授权已变化"))
+            },
+            "do not show replacement content on a page turn",
+        );
+        assert_eq!(session::load(), Some(saved));
+        println!("KNOWLEDGE_PDF_COLD_REPLACEMENT_REFUSED saved_page=2");
+    }
+    window.destroy();
 }

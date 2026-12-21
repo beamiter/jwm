@@ -4,7 +4,11 @@
   const byId = id => document.getElementById(id);
   const remote = byId("remote");
   const screen = byId("screen");
-  const stage = byId("stage");
+  const video = byId("video");
+  const live = byId("live");
+  const sound = byId("sound");
+  const outerStage = byId("stage");
+  const stage = byId("picture");
   const surface = byId("surface");
   const viewport = byId("viewport");
   const displayChoice = byId("display");
@@ -18,16 +22,39 @@
   const aim = byId("aim");
   let cursor = null;
   const typing = byId("typing");
+  const inputWait = byId("input-wait");
   const keyboard = byId("keyboard");
   const status = byId("status");
   const info = byId("session-info");
+  const browserLink = byId("browser-link");
+  const linkMessage = byId("link-message");
+  const linkAddress = byId("link-address");
   const saveData = byId("save-data");
   const recovery = byId("recovery");
   const retry = byId("retry");
   let session = null;
   let pageVersion = 0;
+  const standalone = () => navigator.standalone || matchMedia("(display-mode: standalone)").matches;
+  let installPrompt;
+  window.addEventListener("beforeinstallprompt", event => {
+    event.preventDefault();
+    installPrompt = event;
+    byId("install").hidden = false;
+  });
+  byId("install").addEventListener("click", async () => {
+    const prompt = installPrompt;
+    installPrompt = null;
+    byId("install").hidden = true;
+    if (prompt) await prompt.prompt().catch(() => {});
+  });
+  window.addEventListener("appinstalled", () => { byId("home-install").hidden = true; });
 
-  async function post(path, owner, data) {
+  function wantsDetail(owner) {
+    return owner.zoomDetail && !saveData.checked && (factor > 1 || !!owner.monitor)
+      && performance.now() >= owner.detailRetry;
+  }
+
+  async function post(path, owner, data, detail = false, signal) {
     const headers = { "Content-Type": "application/json" };
     if (owner) headers.Authorization = "Bearer " + owner.token;
     if (owner?.layout && (path === "/frame" || (path === "/input" && owner.monitor && data.type !== "release"))) {
@@ -36,9 +63,13 @@
     // Confirm only an image we decoded. Zero requests a full image after
     // reconnect, visibility changes or a missing revision.
     const controller = new AbortController();
+    const cancel = () => controller.abort();
+    if (signal?.aborted) cancel();
+    signal?.addEventListener("abort", cancel, { once: true });
     if (path === "/frame") {
       headers["X-JWM-Frame"] = (owner.ready && owner.frameId) || "0";
       if (saveData.checked) headers["X-JWM-Data-Saver"] = "1";
+      else if (detail) headers["X-JWM-Detail"] = "1";
       owner.frameRequest = controller;
     }
     const timer = setTimeout(() => controller.abort(), 5000);
@@ -57,6 +88,7 @@
       }
       return { code: 200, data: await response.json() };
     } finally {
+      signal?.removeEventListener("abort", cancel);
       if (path === "/frame") owner.frameRequest = null;
       clearTimeout(timer);
     }
@@ -64,9 +96,10 @@
 
   function state(name, message) {
     document.body.dataset.state = name;
+    inputWait.hidden = true;
     byId("notice").hidden = true;
     byId("loading").hidden = name !== "connecting" || !recovery.hidden;
-    status.textContent = message;
+    status.textContent = name === "connected" && session?.remembered ? session.remembered : message;
   }
 
   function notice(message) {
@@ -94,8 +127,11 @@
   function end(message, disconnect = false) {
     const owner = session;
     if (!owner) return;
+    stopSound(owner);
+    setDraft(null);
     session = null;
     owner.frameRequest?.abort();
+    clearPictures(owner);
     clearTimeout(owner.timer);
     clearTimeout(owner.bookmarkTimer);
     byId("bookmark-hint").hidden = true;
@@ -105,6 +141,7 @@
     setFocusMode(false);
     clearTimeout(owner.clock);
     info.close();
+    stopRepeat();
     resetGesture();
     setTrackpad(false);
     setZoom(1);
@@ -112,11 +149,12 @@
     zoom.disabled = true;
     owner.queue.length = 0;
     typing.blur();
-    screen.removeAttribute("src");
-    if (owner.url) URL.revokeObjectURL(owner.url);
     finished(message);
     if (owner.remembered) {
       savedPage(message, owner.remembered);
+      if (owner.automatic) {
+        document.querySelector(".privacy").textContent = "自动连接需要电脑已登录 JWM 且未锁屏。请使用原来配对的浏览器。";
+      }
       recovery.hidden = true;
     }
     if (disconnect) post("/disconnect", owner).catch(() => {});
@@ -138,8 +176,22 @@
     pointerMode.disabled = trackpad.disabled = !allowed || !session.ready;
     setTrackpad(false);
     byId("controls").hidden = !allowed;
+    byId("typing-help").hidden = !allowed;
+    setupShortcuts(allowed ? session.shortcuts : null);
+    const names = { clipboard: "剪贴板", files: "文件", audio: "电脑声音", wake: "唤醒", direct: "局域网直连" };
+    const extras = Object.keys(names).filter(key => allowed && session.services[key]).map(key => names[key]);
+    byId("service-list").textContent = !allowed ? "仅查看" : extras.length
+      ? "已允许 · " + extras.join("、") : "可控制 · 未开启传输、声音、唤醒或局域网直连";
+    const hint = byId("permission-hint");
+    hint.hidden = !allowed || !session.browserId;
+    if (!hint.hidden) {
+      hint.textContent = "在电脑按 Alt+R → Ctrl+D，选此浏览器 → Permissions 修改权限。保存后重连。";
+    }
     updateDisplayHint();
-    if (!allowed) typing.blur();
+    if (!allowed) {
+      setDraft(null);
+      typing.blur();
+    }
   }
 
   function imageSize(bytes) {
@@ -157,18 +209,270 @@
     byId("remaining").textContent = two(Math.floor(seconds / 60)) + ":" + two(seconds % 60);
     byId("frame-time").textContent = session.ready ? session.requestMs + " ms" : "—";
     byId("frame-bytes").textContent = imageSize(session.imageBytes);
+    const stats = session.stats;
+    byId("video-rate").textContent = stats ? (stats.fps ? stats.fps + " FPS" : "画面静止")
+      : session.detail ? "高清" : saveData.checked ? "省流量" : session.streaming ? "连接中" : "静帧";
+    byId("video-bitrate").textContent = stats ? stats.kbps + " kbps" : "—";
+    byId("quality-summary").textContent = [session.video && byId("video-rate").textContent,
+      byId("frame-time").textContent].filter(Boolean).join(" · ");
     if (seconds) session.clock = setTimeout(countdown, 1000);
   }
+
+  let clearTransfer, tabVersion = 0;
+  const tabs = [...byId("session-tabs").querySelectorAll("button")];
+  function closeTools() {
+    tabVersion++;
+    clearTransfer?.();
+    clearTransfer = null;
+  }
+
+  function stopSound(owner, message = "播放系统输出，切到后台自动关闭") {
+    if (owner?.audio) {
+      owner.audio.abort();
+      owner.audio = null;
+    }
+    sound.checked = false;
+    byId("sound-hint").textContent = message;
+  }
+
+  sound.addEventListener("change", async () => {
+    const owner = session;
+    if (!sound.checked || !owner?.ready || !owner.services.audio) return stopSound(owner);
+    const controller = owner.audio = new AbortController();
+    const { signal } = controller;
+    let timer;
+    const watch = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (owner.audio === controller) stopSound(owner, "声音中断，可重新开启");
+      }, 4500);
+    };
+    try {
+      // Start Web Audio inside the user gesture, before any network await.
+      const Context = window.AudioContext || window.webkitAudioContext;
+      const ctx = new Context({ latencyHint: "interactive" });
+      signal.addEventListener("abort", () => ctx.close().catch(() => {}), { once: true });
+      byId("sound-hint").textContent = "正在连接电脑声音…";
+      watch();
+      await ctx.resume();
+      const response = await fetch("/audio", {
+        method: "POST", mode: "same-origin", credentials: "omit", redirect: "error", cache: "no-store",
+        headers: { Authorization: "Bearer " + owner.token, "Content-Type": "application/json" }, signal,
+      });
+      if (signal.aborted) return;
+      if (response.status === 429) return stopSound(owner, "其他浏览器正在播放，稍后再试");
+      if (response.status !== 200) throw new Error();
+      const reader = response.body.getReader();
+      byId("sound-hint").textContent = "正在播放系统输出";
+      let next = 0, pending = null;
+      while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (signal.aborted) return;
+        if (done) throw new Error();
+        watch();
+        // Fetch chunks need not end on a 16-bit sample boundary.
+        const bytes = new Uint8Array(value.length + (pending == null ? 0 : 1));
+        if (pending != null) bytes[0] = pending;
+        bytes.set(value, pending == null ? 0 : 1);
+        pending = bytes.length % 2 ? bytes[bytes.length - 1] : null;
+        const count = bytes.length >> 1;
+        const now = ctx.currentTime;
+        if (!count || next - now > .18) continue;
+        const samples = new DataView(bytes.buffer);
+        const buffer = ctx.createBuffer(1, Math.min(2880, count), 24000);
+        const mono = buffer.getChannelData(0);
+        for (let i = 0; i < mono.length; i++) {
+          mono[i] = samples.getInt16(2 * (count - mono.length + i), true) / 32768;
+        }
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(ctx.destination);
+        if (next < now) next = now + .06;
+        source.start(next);
+        next += buffer.duration;
+      }
+    } catch {
+      if (owner.audio === controller) stopSound(owner, "无法播放，请检查电脑的音频输出和 parec");
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+  async function selectTab(selected) {
+    closeTools();
+    const version = tabVersion;
+    for (const button of tabs) {
+      const active = selected === button;
+      button.setAttribute("aria-pressed", String(active));
+      byId(button.getAttribute("aria-controls")).hidden = !active;
+    }
+    info.scrollTop = 0;
+    const owner = session;
+    if (!owner || selected !== byId("transfer-tab")) return;
+    const { files, clipboard } = owner.services;
+    byId("file-tools").hidden = !files;
+    byId("clipboard-tools").hidden = !clipboard;
+    const hint = byId("transfer-hint");
+    hint.textContent = files && clipboard ? "" : owner.browserId && owner.control
+      ? "在电脑按 Alt+R → Ctrl+D → " + owner.browserId + " → Permissions 开通所需功能，保存后重连。"
+      : "传输需要电脑端先为可控制的浏览器授权。";
+    if (!files && !clipboard) return;
+    try {
+      const { mount } = await import("/transfer.js");
+      if (version !== tabVersion || session !== owner || !info.open || !owner.ready) return;
+      clearTransfer = mount((path, data, signal) => post(path, owner, data, false, signal), imageSize);
+    } catch {
+      if (version === tabVersion) hint.textContent = "加载失败，请检查网络再打开传输。";
+    }
+  }
+  for (const button of tabs) button.addEventListener("click", () => selectTab(button));
+
+  // Browsers isolate pairing keys by origin. Save only explicitly added
+  // public bookmark addresses, never QR fragments, queries or credentials.
+  const devicesKey = "jwm-remote-links-v1";
+  function bookmark(value) {
+    if (typeof value !== "string" || value.length > 300 || /[?#@\\\s]/.test(value)) return null;
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:" || !/^\/connect\/?$/.test(url.pathname)
+          || url.origin === location.origin || url.username || url.password) return null;
+      return url.origin + "/connect";
+    } catch { return null; }
+  }
+  function savedDevices() {
+    try {
+      const entries = JSON.parse(localStorage.getItem(devicesKey) || "[]");
+      return entries.filter(d => d && typeof d.name === "string" && d.name.length <= 40 &&
+        d.link && bookmark(d.link) === d.link).slice(0, 24);
+    } catch { return []; }
+  }
+  function writeDevices(entries) {
+    try {
+      if (entries.length) localStorage.setItem(devicesKey, JSON.stringify(entries));
+      else localStorage.removeItem(devicesKey);
+      showDevices();
+      return true;
+    } catch {
+      byId("device-message").textContent = "无法保存，请允许网站存储或退出无痕模式。";
+      return false;
+    }
+  }
+  function showDevices() {
+    const saved = savedDevices();
+    for (const container of [byId("device-list"), byId("saved-device-list")]) {
+      container.replaceChildren();
+      for (const device of saved) {
+        const row = document.createElement("div");
+        row.className = "device-row";
+        const link = document.createElement("a");
+        link.href = device.link;
+        link.rel = "noreferrer noopener";
+        link.textContent = device.name;
+        const origin = document.createElement("small");
+        origin.textContent = new URL(device.link).host;
+        link.append(origin);
+        row.append(link);
+        if (container.id === "device-list") {
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.textContent = "移除";
+          remove.setAttribute("aria-label", "移除 " + device.name);
+          remove.onclick = () => {
+            if (writeDevices(savedDevices().filter(d => d.link !== device.link))) {
+              byId("device-message").textContent = "已移除链接。若要撤销配对，请在电脑上管理浏览器。";
+            }
+          };
+          row.append(remove);
+        }
+        container.append(row);
+      }
+    }
+  }
+  byId("save-device").addEventListener("click", () => {
+    const name = byId("device-name").value.trim();
+    const link = bookmark(byId("device-url").value.trim());
+    const message = byId("device-message");
+    byId("device-url").value = "";
+    if (!name || !link) {
+      message.textContent = "请填名称和另一台电脑的 HTTPS 远控链接，结尾为 /connect，不含配对码。";
+      return;
+    }
+    const rest = savedDevices().filter(d => d.link !== link);
+    if (rest.length >= 24) { message.textContent = "最多 24 台，请先移除一台。"; return; }
+    if (writeDevices([{ name, link }, ...rest])) {
+      byId("device-name").value = "";
+      byId("add-device").open = false;
+      message.textContent = "已保存，点电脑名称即可打开。";
+    }
+  });
+  showDevices();
+  window.addEventListener("storage", event => { if (event.key === devicesKey) showDevices(); });
+
+  async function wakeComputer(id) {
+    const owner = session;
+    if (!owner?.services.wake || !owner.ready) return;
+    const target = byId("wake-targets");
+    const message = byId("wake-message");
+    const list = byId("wake-list");
+    target.replaceChildren();
+    list.disabled = true;
+    message.textContent = "正在请求…";
+    try {
+      const { code, data } = await post("/wake", owner, id ? { op: "send", id } : { op: "list" });
+      if (owner !== session) return;
+      if (code === 429) { message.textContent = "请等 5 秒再试"; return; }
+      if (code === 204 && id) {
+        message.textContent = id + " 的唤醒包已发出，请稍后检查是否上线。";
+        return;
+      }
+      if (code !== 200 || !Array.isArray(data?.targets)) throw new Error();
+      for (const name of data.targets) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = "唤醒 " + name;
+        button.onclick = () => wakeComputer(name);
+        target.append(button);
+      }
+      message.textContent = data.targets.length ? "" : "请先在电脑端 Remote Control → Wake a computer 添加设备。";
+    } catch {
+      if (owner === session) message.textContent = "操作未确认，请核对电脑的局域网和唤醒设置。";
+    } finally { list.disabled = false; }
+  }
+  byId("wake-list").addEventListener("click", () => wakeComputer());
 
   byId("details").addEventListener("click", () => {
     if (!session) return;
     interrupt();
     typing.blur();
+    linkAddress.hidden = true;
+    linkMessage.textContent = "在其他浏览器中打开同一链接，首次使用需要配对。";
     info.showModal();
+    selectTab(tabs[0]);
     countdown();
   });
   byId("close-info").addEventListener("click", () => info.close());
-  info.addEventListener("close", () => clearTimeout(session?.clock));
+  info.addEventListener("close", () => {
+    closeTools();
+    clearTimeout(session?.clock);
+  });
+  byId("copy-link").addEventListener("click", async () => {
+    const owner = session;
+    if (!owner?.remembered) return;
+    // Never copy the incoming QR fragment, a query string or a session token.
+    const url = location.origin + "/connect";
+    try {
+      await navigator.clipboard.writeText(url);
+      if (session !== owner || !info.open) return;
+      linkAddress.hidden = true;
+      linkMessage.textContent = "已复制链接，请在新浏览器中打开。";
+    } catch {
+      if (session !== owner || !info.open) return;
+      linkAddress.value = url;
+      linkAddress.hidden = false;
+      linkAddress.focus();
+      linkAddress.select();
+      linkMessage.textContent = "请长按下方链接复制。";
+    }
+  });
 
   function ready(value) {
     session.ready = value;
@@ -177,10 +481,12 @@
       displayChoice.value = session.monitor ? String(session.layout.monitors.indexOf(session.monitor)) : "all";
     }
     zoom.disabled = focusMode.disabled = !value;
-    padDrag.disabled = pointerMode.disabled = trackpad.disabled = !value || !session.control;
+    padDrag.disabled = trackpad.disabled = !value || !session.control;
     aim.hidden = !value || !cursor;
     if (value && cursor) moveAim();
-    for (const button of document.querySelectorAll("#controls button")) button.disabled = !value;
+    for (const button of document.querySelectorAll("#controls button, #tool-row button")) {
+      button.disabled = !value || !session.control;
+    }
   }
 
   // Only remembered relay pages touch browser storage. Save a non-exportable
@@ -222,11 +528,32 @@
     }
   }
 
-  function pinVisible(show) {
+  let enrollMachine = null;
+  const checkBrowser = byId("check-browser");
+  const steps = byId("enroll-steps");
+  function pinVisible(show, machine = null) {
+    enrollMachine = machine;
+    byId("pair-form").toggleAttribute("data-enroll", !!machine);
+    checkBrowser.hidden = steps.hidden = !machine;
+    const label = document.querySelector('label[for="pin"]');
+    label.textContent = machine ? "输入 8 位浏览器配对码" : "输入电脑上显示的 8 位配对码";
     byId("pin").hidden = !show;
-    document.querySelector('label[for="pin"]').hidden = !show;
+    label.hidden = !show;
     byId("pin").disabled = !show;
+    if (!show) byId("pin").value = "";
   }
+
+  function newBrowser(machine, message = "") {
+    forgetInvitation();
+    pinVisible(true, machine);
+    byId("pair-title").textContent = "添加此浏览器";
+    steps.textContent = "电脑端打开 Remote Control\n按 Ctrl+P → Add browser → Show code";
+    byId("pair-error").textContent = message;
+    byId("connect").textContent = "配对并连接";
+    byId("connect").disabled = false;
+    document.querySelector(".privacy").textContent = "配对码 2 分钟内有效，请勿分享。\n下次打开同一链接即可连接。";
+  }
+  checkBrowser.addEventListener("click", () => connectDevice());
 
   // Keep the scanner's fragment out of browser history and storage. A failed
   // first request can be retried explicitly while this page is still open.
@@ -243,7 +570,7 @@
     byId("connect").textContent = invitation ? "重试配对" : "重新连接";
     byId("connect").disabled = false;
     document.querySelector(".privacy").textContent = invitation
-      ? "请勿刷新此页。二维码有效期为 2 分钟，过期后请在电脑端重新开启共享。"
+      ? "请勿刷新此页。二维码有效期为 2 分钟，过期后请在电脑端重新生成。"
       : "请保持电脑上的手机共享开启，用同一浏览器打开此书签。";
   }
 
@@ -255,18 +582,19 @@
     document.querySelector(".privacy").textContent = "扫描电脑上的二维码可记住此设备。输入配对码仅连接一次。";
   }
 
-  async function connectDevice() {
+  async function connectDevice(browserCode = null) {
     const form = byId("pair-form");
     const button = byId("connect");
     const error = byId("pair-error");
     if (session || button.disabled) return;
     const version = pageVersion;
+    const target = enrollMachine;
     button.disabled = true;
     form.setAttribute("aria-busy", "true");
     pinVisible(false);
     button.textContent = "连接中…";
     document.querySelector(".privacy").textContent = "请使用常用浏览器，连接成功后收藏此页。";
-    error.textContent = invitation ? "正在配对这台电脑…" : "正在检查已保存的配对…";
+    error.textContent = invitation || browserCode ? "正在配对这台电脑…" : "正在检查已保存的配对…";
     let enrolled = false;
     try {
       // Reloading or switching phones can briefly occupy every HTTPS
@@ -278,6 +606,7 @@
       });
       if (version !== pageVersion) return;
       if (code >= 500) throw new Error();
+      if (code === 423) return savedPage("电脑正在邀请新设备，请在邀请结束后重新连接。");
       if (code !== 200 || !/^[a-f0-9]{64}$/.test(data?.machine) ||
           !/^jwm-phone-v1:[a-f0-9]{64}:[a-f0-9]{64}$/.test(data.challenge) ||
           !data.challenge.startsWith("jwm-phone-v1:" + data.machine + ":")) {
@@ -286,11 +615,19 @@
         return;
       }
       enrolled = data.enrolled;
-      if (enrolled) forgetInvitation();
+      if (browserCode && (!enrolled || target !== data.machine || !data.browser_codes)) {
+        forgetInvitation();
+        return savedPage("电脑入口已变化，请重新检查配对。");
+      }
+      if (browserCode && !data.adding) {
+        return newBrowser(data.machine, "电脑上没有有效的浏览器配对码，请先生成。");
+      }
+      if (enrolled && !data.adding) forgetInvitation();
+      const adding = enrolled && !!invitation;
       if (!enrolled && !invitation) return temporaryPage("");
       let device;
       try {
-        device = await phoneKey(data.machine, !enrolled);
+        device = await phoneKey(data.machine, !enrolled || adding || !!browserCode);
       } catch {
         if (version !== pageVersion) return;
         if (enrolled) {
@@ -300,8 +637,10 @@
         }
         return;
       }
+      if (version !== pageVersion) return;
       if (!device) {
-        savedPage("此电脑已与其他浏览器配对。请使用原浏览器，或先在电脑端移除配对。");
+        if (data.browser_codes) return newBrowser(data.machine);
+        savedPage("此电脑已与其他浏览器配对。在电脑上打开 Remote Control → Ctrl+P → Add browser，用此浏览器扫描新二维码。");
         return;
       }
       const signature = await crypto.subtle.sign(
@@ -311,19 +650,33 @@
         challenge: data.challenge, public_key: device.public_key,
         signature: Array.from(new Uint8Array(signature)),
       };
-      if (!enrolled) {
+      if (!enrolled || adding) {
         if (!invitation) return savedPage("二维码已失效，请扫描电脑上的新二维码。");
         proof.invitation = invitation;
+      } else if (browserCode) {
+        proof.browser_code = browserCode;
       }
       const result = await post("/pair", null, proof);
       if (version !== pageVersion) return;
+      if (result.code === 409) return savedPage("电脑正在共享屏幕，请在其他远控会话结束后重新连接。配对已保留。");
+      if (result.code === 423) return savedPage("电脑正在邀请新设备，请在邀请结束后重新连接。");
       if (result.code >= 500) throw new Error();
       forgetInvitation();
       if (result.code !== 200 || !result.data?.token || !result.data.remembered) {
-        savedPage(enrolled ? "配对验证失败，请在电脑上检查已保存的手机。" : "二维码已失效，请扫描电脑上的新二维码。");
+        if (browserCode) {
+          return newBrowser(data.machine, result.code === 429
+            ? "此配对码已停用，请重新生成。"
+            : "配对码不正确或已失效，请核对后重试。");
+        } else if (enrolled && !adding && data.browser_codes) {
+          return newBrowser(data.machine, "此浏览器未获授权，请重新配对。");
+        } else if (adding) {
+          savedPage("请用尚未配对的浏览器扫描新二维码。已配对的浏览器可以直接打开书签。");
+        } else {
+          savedPage(enrolled ? "此浏览器未获授权。请在电脑上选择 Ctrl+P → Add browser，扫描新二维码。" : "二维码已失效，请扫描电脑上的新二维码。");
+        }
         return;
       }
-      connected(result.data, !enrolled);
+      connected(result.data, !enrolled || adding || !!browserCode);
     } catch {
       if (version === pageVersion) savedPage("暂时无法连接，请检查网络和电脑端共享状态。");
     } finally {
@@ -333,20 +686,52 @@
   }
 
   function connected(data, showBookmark = false) {
+    browserLink.hidden = !data.remembered;
+    byId("home-install").hidden = !data.remembered || !!standalone();
+    byId("connected-name").textContent = data.remembered || "临时连接";
+    byId("browser-id").textContent = data.remembered ? "" : "本次连接不会保存配对";
     if (data.remembered) {
+      const installStatus = byId("install-status");
+      const unavailable = "此浏览器未启用离线重试页。请收藏当前链接，联网后即可打开。";
+      installStatus.textContent = unavailable;
+      if ("serviceWorker" in navigator && location.pathname === "/connect") {
+        navigator.serviceWorker.register("/offline.js", { scope: "/connect", updateViaCache: "none" })
+          .then(() => navigator.serviceWorker.ready)
+          .then(() => { installStatus.textContent = "离线重试页已就绪，不会缓存桌面画面。"; })
+          .catch(() => { installStatus.textContent = unavailable; });
+      }
       document.title = data.remembered + " · JWM Remote";
       byId("device-hint").hidden = false;
-      byId("device-hint").textContent = "已配对 " + data.remembered + "。收藏此页，下次直接打开即可连接。";
+      const browser = data.browser_id ? " · 浏览器 " + data.browser_id : "";
+      byId("device-hint").textContent = "已配对 " + data.remembered + browser + (data.automatic
+        ? "。已开启自动连接，电脑锁屏时暂停。"
+        : "。收藏此页，下次直接打开即可连接。");
     }
     session = {
-      remembered: data.remembered, token: data.token, queue: [], failures: 0, generation: 0,
+      remembered: data.remembered, automatic: data.automatic, token: data.token, queue: [], failures: 0, generation: 0,
       imageBytes: 0, unchanged: 0, showBookmark,
-      layout: monitorLayout(data.layout), monitor: null,
+      layout: monitorLayout(data.layout), monitor: null, shortcuts: data.jwm_shortcuts,
+      textLimit: data.text_limit === 128 ? 128 : 32,
+      unicode: data.unicode_input === true,
+      zoomDetail: data.zoom_detail === true, detailRetry: 0,
+      video: data.video === "avc1.42C02A" && typeof VideoDecoder !== "undefined" &&
+        typeof EncodedVideoChunk !== "undefined" && typeof ReadableStream !== "undefined" && data.video,
+      videoRetry: 0, videoFailures: 0, directRetry: 0, baseRoute: data.relayed ? "公网中继" : "直连",
+      services: data.allow_input ? data.services || {} : {}, browserId: data.browser_id,
       until: Date.now() + data.session_seconds * 1000,
     };
-    byId("route").textContent = data.relayed ? "公网中继" : "直连";
+    byId("route").textContent = session.baseRoute;
     byId("idle-hint").textContent = `${data.idle_seconds} 秒未收到手机请求将自动断开。`;
     saveData.checked = false;
+    live.checked = !!session.video;
+    live.disabled = false;
+    sound.closest("label").hidden = !session.services.audio;
+    byId("wake-tools").hidden = !session.services.wake;
+    byId("wake-message").textContent = "";
+    byId("wake-targets").replaceChildren();
+    stopSound(session);
+    live.closest("label").hidden = byId("video-stats").hidden =
+      byId("video-bandwidth").hidden = !session.video;
     updateDisplays();
     permissions(data.allow_input === true);
     ready(false);
@@ -357,6 +742,21 @@
   }
 
   document.body.dataset.state = "pairing";
+  // Match the desktop's grouped digits without truncating the last digit
+  // when the input's eight-character limit is applied to a paste.
+  byId("pin").addEventListener("paste", event => {
+    const text = event.clipboardData?.getData("text/plain");
+    if (text == null) return;
+    event.preventDefault();
+    const digits = text.trim().replace(/^(\d{4})[ \u00a0\u202f](\d{4})$/, "$1$2");
+    if (/^[0-9]{8}$/.test(digits)) {
+      byId("pin").value = digits;
+      byId("pair-error").textContent = "";
+    } else {
+      byId("pin").value = "";
+      byId("pair-error").textContent = "请只粘贴 8 位配对码";
+    }
+  });
   byId("pair-form").addEventListener("submit", async event => {
     event.preventDefault();
     const button = byId("connect");
@@ -365,8 +765,12 @@
     if (session || button.disabled) return;
     if (pin.hidden) return connectDevice();
     if (!/^[0-9]{8}$/.test(pin.value)) {
-      error.textContent = "请输入电脑上显示的 8 位配对码";
+      error.textContent = "请输入完整的 8 位配对码";
       return;
+    }
+    if (enrollMachine) {
+      pin.blur();
+      return connectDevice(pin.value);
     }
     button.disabled = true;
     byId("pair-form").setAttribute("aria-busy", "true");
@@ -395,7 +799,7 @@
     }
   });
 
-  async function display(owner, blob, current) {
+  async function display(owner, blob, current, detail) {
     const image = new Image();
     const url = URL.createObjectURL(blob);
     try {
@@ -403,16 +807,29 @@
       await image.decode();
       if (!current()) return;
       const resized = owner.width !== image.width || owner.height !== image.height;
-      if (owner.url && resized && owner.layout) return switchDisplay(null, true);
-      if (owner.url && resized) interrupt();
+      // Only a negotiated rendition change is allowed to resize the JPEG
+      // during a gesture. Source geometry remains guarded on the host.
+      const qualityChange = owner.url && owner.zoomDetail && owner.detail !== detail;
+      if (owner.url && resized && !qualityChange) {
+        if (owner.layout) return switchDisplay(null, true);
+        interrupt();
+      }
       screen.src = url;
+      video.hidden = true;
       if (owner.url) URL.revokeObjectURL(owner.url);
       owner.url = url;
-      owner.width = image.width;
-      owner.height = image.height;
-      if (resized) byId("resolution").textContent = `${image.width} × ${image.height}`;
-      if (resized && factor > 1) setZoom(factor, panX, panY);
-      else if (resized && cursor) moveAim();
+      owner.detail = detail;
+      byId("detail-quality").hidden = !detail;
+      byId("resolution").textContent = `${image.width} × ${image.height}`;
+      if (resized) {
+        owner.width = image.width;
+        owner.height = image.height;
+        if (!qualityChange) {
+          owner.lastTarget = null;
+          fitSurface();
+          refitZoom();
+        }
+      }
     } finally {
       if (owner.url !== url) URL.revokeObjectURL(url);
     }
@@ -430,6 +847,7 @@
 
   function wake(owner) {
     if (!owner.ready || document.hidden) return;
+    if (owner.streaming && !wantsVideo(owner)) owner.frameRequest?.abort();
     owner.unchanged = 0;
     const delay = activeWait(owner);
     if (!saveData.checked && !owner.polling && owner.due > performance.now() + delay) {
@@ -437,9 +855,68 @@
     }
   }
 
-  saveData.addEventListener("change", () => {
-    if (session && !saveData.checked) wake(session);
-  });
+  function wantsVideo(owner) {
+    return owner.video && owner.ready && !owner.detail && !wantsDetail(owner)
+      && !owner.monitor && factor === 1 && live.checked && !saveData.checked
+      && performance.now() >= owner.videoRetry;
+  }
+
+  function changeQuality() {
+    if (!session) return;
+    live.disabled = saveData.checked;
+    session.detailRetry = session.videoRetry = session.videoFailures = 0;
+    wake(session);
+    if (!session.polling) schedule(session, 0);
+  }
+  live.addEventListener("change", changeQuality);
+  saveData.addEventListener("change", changeQuality);
+
+  // Start only after a normal authorized JPEG. When leaving video force a
+  // fresh JPEG even if its revision matches the last pre-video picture.
+  async function stream(owner, current) {
+    const controller = new AbortController();
+    owner.frameRequest = controller;
+    owner.streaming = true;
+    owner.directFailed = false;
+    owner.frameId = null;
+    try {
+      const { play } = await import("/media.js");
+      if (!current() || controller.signal.aborted) return;
+      const code = await play(owner, video, controller, current, data => post("/feedback", owner, data));
+      if (!current()) return;
+      if (code === 415) {
+        owner.video = false;
+        live.checked = false;
+        live.closest("label").hidden = byId("video-stats").hidden = byId("video-bandwidth").hidden = true;
+        return;
+      }
+      if (code === 401) return expired();
+      if (code === 409 && owner.layout) return switchDisplay(null, true);
+      if (code === 423) return recover();
+      throw new Error("video unavailable");
+    } catch {
+      if (current() && wantsVideo(owner)) {
+        const now = performance.now();
+        if (owner.directFailed) {
+          owner.directRetry = now + 60000;
+          owner.videoRetry = 0;
+        } else {
+          // A transient busy worker or a lost initial request shouldn't
+          // cost a whole interaction. Space out repeated failures on JPEG.
+          if (!video.hidden && now - owner.frameStart >= 5000) owner.videoFailures = 0;
+          owner.videoRetry = now + [900, 2000, 5000, 15000][Math.min(3, owner.videoFailures++)];
+        }
+        // Stop sending input until a fresh frame confirms the connection.
+        if (!video.hidden) recover();
+      }
+    } finally {
+      owner.streaming = false;
+      delete video.dataset.target;
+      delete video.dataset.fps;
+      if (session === owner) byId("route").textContent = owner.baseRoute;
+      owner.stats = owner.frameRequest = null;
+    }
+  }
 
   // Only one frame request or decode at a time. Never replay input on reconnect.
   async function poll(owner) {
@@ -449,16 +926,31 @@
     const generation = owner.generation;
     const current = () => session === owner && generation === owner.generation && !document.hidden;
     let backoff;
+    const detail = wantsDetail(owner);
     try {
       const start = owner.frameStart = performance.now();
-      const { code, data, frameId } = await post("/frame", owner);
+      if (wantsVideo(owner)) {
+        await stream(owner, current);
+        backoff = 0;
+        return;
+      }
+      const { code, data, frameId } = await post("/frame", owner, undefined, detail);
       if (!current()) return;
       if (code === 401) return expired();
+      if (code === 423) {
+        if (owner.ready) pause();
+        state("retrying", "配对中");
+        recovery.hidden = false;
+        byId("recovery-message").textContent = "电脑正在添加浏览器，配对结束后自动恢复";
+        owner.failures = 0;
+        backoff = 800;
+        return;
+      }
       if (code === 409 && owner.layout) return switchDisplay(null, true);
       owner.requestMs = Math.round(performance.now() - start);
       if (code === 200) {
         owner.imageBytes += data.size;
-        await display(owner, data, current);
+        await display(owner, data, current, detail);
       } else if (code !== 204) throw new Error();
       if (!current()) return;
       if (code === 200) owner.frameId = frameId;
@@ -470,7 +962,11 @@
         ready(true);
         recovery.hidden = true;
         state("connected", "已连接");
-        if (owner.viewMessage) {
+        if (owner.draft) {
+          notice(owner.draft.pending || owner.draft.uncertain
+            ? "请先核对电脑画面，未自动重发 · 点草稿继续"
+            : "已保留整行文字，点草稿继续");
+        } else if (owner.viewMessage) {
           notice(owner.viewMessage);
         } else if (owner.uncertain) {
           notice("请核对上次操作，未自动重发");
@@ -486,6 +982,9 @@
       }
     } catch {
       if (!current()) return;
+      // If a large transfer fails, retry at the ordinary size. Keep the
+      // zoom and the usual fresh-frame requirement before resuming input.
+      if (detail) owner.detailRetry = performance.now() + 30000;
       if (++owner.failures >= 12) return end("连接已中断，请检查电脑端服务", true);
       recover();
       backoff = Math.min(3000, 400 * owner.failures);
@@ -509,7 +1008,9 @@
   });
 
   const canControl = () => session?.ready && session.control && !document.hidden && !info.open;
-  const cost = action => action.type === "text" ? action.text.length : 1;
+  // Match Rust char boundaries, including supplementary Han characters.
+  const textLength = text => Array.from(text).length;
+  const cost = action => action.type === "text" ? textLength(action.text) : 1;
 
   // Coalesce only adjacent motion or printable text behind an in-flight
   // request. Never delay the first key or combine text across a shortcut.
@@ -517,18 +1018,22 @@
     if (!canControl()) return;
     const queue = session.queue;
     if (action.type === "move" && queue.at(-1)?.type === "move") queue.pop();
-    // Keep the same pending keystroke limit even after merging text.
-    if (queue.reduce((sum, item) => sum + cost(item), cost(action)) > 48) {
-      interrupt();
+    // Reserve room for one complete paste. Keep the action backlog bounded
+    // separately so a slow link cannot collect hundreds of special keys.
+    const tail = queue.at(-1);
+    const merge = action.type === "text" && action !== pendingLine && tail?.type === "text" && tail !== pendingLine &&
+      cost(tail) + cost(action) <= session.textLimit;
+    if ((!merge && queue.length >= 48) ||
+        queue.reduce((sum, item) => sum + cost(item), cost(action)) > session.textLimit + 48) {
+      if (action.type !== "text" && action.type !== "key") interrupt();
       notice("输入过快，请稍后再试");
       return;
     }
-    const tail = queue.at(-1);
-    if (action.type === "text" && tail?.type === "text" && tail.text.length + action.text.length <= 32) {
+    if (merge) {
       tail.text += action.text;
-      return;
+      return true;
     }
-    if (action.type === "tap" || action.type === "right") showTarget(action);
+    if (["tap", "double", "right"].includes(action.type)) showTarget(action);
     if (session.monitor && action.x != null) {
       // The host continues to receive normalized points on the same
       // authorized root. Include both edges of the selected monitor.
@@ -540,7 +1045,15 @@
       };
     }
     queue.push(action);
+    if (!inputWait.hidden) showInputWait(session);
     drain(session);
+    return true;
+  }
+
+  function showInputWait(owner) {
+    const waiting = owner.queue.length;
+    inputWait.textContent = waiting ? "输入发送中 · 待发 " + waiting + " 项" : "输入发送中…";
+    inputWait.hidden = false;
   }
 
   async function drain(owner) {
@@ -557,9 +1070,31 @@
         if (!owner.held) continue;
         owner.held = false;
       }
-      const { code } = await post("/input", owner, action).catch(() => ({ code: 0 }));
+      // Avoid flashing on ordinary taps or a stream of pointer motion.
+      // Never display the contents of the queue, even for text.
+      let delay;
+      if (!inputWait.hidden) showInputWait(owner);
+      else if (action.type !== "move" && action.type !== "release") {
+        delay = setTimeout(() => {
+          if (owner === session && owner.generation === generation && owner.ready) showInputWait(owner);
+        }, 450);
+      }
+      const local = owner.directInput;
+      const request = local ? local(action) : post("/input", owner, action);
+      const { code } = await request.catch(() => ({ code: 0 }));
+      clearTimeout(delay);
       if (session !== owner) return;
       if (code === 401) return expired();
+      // Only a matching request can resolve a line interrupted by a pause.
+      // The user may already have reopened it while the reply was in flight.
+      if (action === pendingLine) finishLine(action, code);
+      else if (action === owner.draft?.pending) {
+        if (code === 204 && owner.draft.text === action.text) setDraft(null);
+        else {
+          owner.draft.pending = null;
+          owner.draft.uncertain = !code || code >= 500;
+        }
+      }
       if (code === 204 && action.type === "up") owner.held = false;
       if (code === 403) {
         interrupt();
@@ -568,18 +1103,27 @@
       } else if (generation !== owner.generation) {
         // A release from the interrupted gesture can still be queued.
         continue;
+      } else if (code === 423 || code === 429) {
+        interrupt();
+        notice(code === 423 ? "正在添加浏览器" : "其他浏览器正在拖动，请稍候");
       } else if (code === 409 && owner.layout) {
         switchDisplay(null, true);
       } else if (code === 204) {
         if (action.type !== "release") wake(owner);
-      } else if (!code || code >= 500) {
+      } else if (!code || code === 410 || code >= 500) {
+        if (local) owner.directRetry = performance.now() + 60000;
         recover();
       } else {
         interrupt();
-        notice(code === 422 ? "暂不支持此操作" : "输入未送达");
+        if (!controls.hasAttribute("data-line")) {
+          notice(action.type === "jwm" ? "JWM 当前无法执行此操作"
+            : action.type === "text" && code === 422 ? "请核对电脑输入，松开修饰键或分段输入"
+            : code === 422 ? "暂不支持此操作" : "输入未送达");
+        }
       }
     }
     owner.sending = false;
+    inputWait.hidden = true;
   }
 
   const fingers = new Map();
@@ -593,23 +1137,41 @@
   }
 
   function interrupt() {
+    stopRepeat();
     resetGesture();
     if (!session) return;
+    if (pendingLine && session.queue.includes(pendingLine)) finishLine(pendingLine, 0);
+    if (session.draft?.pending && session.queue.includes(session.draft.pending)) {
+      session.draft.pending = null;
+    }
     session.queue.length = 0;
+    if (!inputWait.hidden) showInputWait(session);
     if (session.held) {
       session.queue.push({ type: "release" });
       drain(session);
     }
   }
 
+  function clearPictures(owner) {
+    video.hidden = true;
+    video.width = video.height = 0;
+    screen.removeAttribute("src");
+    if (owner.url) URL.revokeObjectURL(owner.url);
+    owner.url = owner.frameId = null;
+  }
+
   function pause() {
+    stopSound(session);
+    if (info.open) info.close();
     if (session.sending) session.uncertain = true;
+    ready(false);
+    saveInterruptedLine();
     setFocusMode(false);
     mark.hidden = true;
     session.generation++;
     session.unchanged = 0;
     session.frameRequest?.abort();
-    ready(false);
+    clearPictures(session);
     interrupt();
     typing.blur();
   }
@@ -663,7 +1225,7 @@
 
   function updateDisplayHint() {
     if (!session?.layout) return;
-    const hint = session.monitor ? "正在查看 " + session.monitor.name + "。" : "点顶部“切屏”查看单个显示器。";
+    const hint = session.monitor ? "正在查看 " + session.monitor.name + "。" : "点“切屏”查看单个显示器。";
     byId("display-hint").textContent = hint + "电脑仍共享整个桌面。" +
       (session.control ? "键盘输入由当前聚焦窗口接收。" : "");
   }
@@ -672,13 +1234,13 @@
     const selected = session?.monitor;
     viewport.toggleAttribute("data-crop", !!selected);
     if (!selected) {
-      viewport.style.width = viewport.style.height = "";
+      viewport.style.width = viewport.style.height = factor === 1 ? "" : factor * 100 + "%";
       screen.style.width = screen.style.height = screen.style.left = screen.style.top = "";
       return;
     }
     const { x, y, width, height } = selected;
     const view = stage.getBoundingClientRect();
-    const scale = Math.min(view.width / width, view.height / height);
+    const scale = factor * Math.min(view.width / width, view.height / height);
     viewport.style.width = width * scale + "px";
     viewport.style.height = height * scale + "px";
     screen.style.width = session.layout.width / width * 100 + "%";
@@ -691,6 +1253,7 @@
     const pad = !!cursor;
     pause();
     session.monitor = next;
+    session.lastTarget = null;
     session.frameId = null;
     if (changed) {
       session.layout = null;
@@ -720,12 +1283,24 @@
     if (gesture || dragArmed) interrupt();
     typing.blur();
     remote.toggleAttribute("data-focus", enabled);
+    if (!enabled && document.fullscreenElement === remote) document.exitFullscreen().catch(() => {});
+    fitSurface();
     focusMode.title = enabled ? "展开工具栏" : "收起工具栏";
     focusMode.setAttribute("aria-label", focusMode.title);
     mark.hidden = true;
   }
   focusMode.addEventListener("click", () => {
-    if (session?.ready) setFocusMode(!remote.hasAttribute("data-focus"));
+    if (!session?.ready) return;
+    const enter = !remote.hasAttribute("data-focus");
+    setFocusMode(enter);
+    // Hide the controls even on phones without the element fullscreen API.
+    if (enter && document.fullscreenEnabled && !standalone()) {
+      remote.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+    }
+  });
+  document.addEventListener("fullscreenchange", () => {
+    if (!document.fullscreenElement && remote.hasAttribute("data-focus")) setFocusMode(false);
+    if (session) fitSurface();
   });
   window.addEventListener("keydown", event => {
     if (event.key === "Escape" && remote.hasAttribute("data-focus")) setFocusMode(false);
@@ -735,22 +1310,31 @@
   // hit-test surface share one transform, including fractional magnification.
   let factor = 1;
   let panX = 0, panY = 0;
-  function setZoom(next, x = 0, y = 0) {
+  let viewCenter = null;
+  function setZoom(next, { x = 0, y = 0, anchor } = {}) {
     const enabled = next > 1;
     if (enabled) {
       const { width, height } = stage.getBoundingClientRect();
       const area = session.monitor || session;
       const scale = next * Math.min(width / area.width, height / area.height);
+      if (!scale) return;
+      if (anchor) {
+        x = (.5 - anchor.x) * area.width * scale;
+        y = (.5 - anchor.y) * area.height * scale;
+      }
       const maxX = Math.max(0, (area.width * scale - width) / 2);
       const maxY = Math.max(0, (area.height * scale - height) / 2);
       panX = Math.max(-maxX, Math.min(maxX, x));
       panY = Math.max(-maxY, Math.min(maxY, y));
-      viewport.style.transform = `translate(${panX}px, ${panY}px) scale(${next})`;
+      viewCenter = { x: .5 - panX / (area.width * scale), y: .5 - panY / (area.height * scale) };
+      viewport.style.transform = `translate(${panX}px, ${panY}px)`;
     } else {
       panX = panY = 0;
+      viewCenter = null;
       viewport.style.transform = "";
     }
-    if (enabled !== (factor > 1)) {
+    const toggle = enabled !== (factor > 1);
+    if (toggle) {
       document.body.toggleAttribute("data-zoomed", enabled);
       zoom.setAttribute("aria-pressed", String(enabled));
       zoom.title = enabled ? "还原画面" : "放大画面";
@@ -760,15 +1344,29 @@
       magnification.textContent = percent;
       zoom.setAttribute("aria-label", enabled ? `${percent}，还原画面` : zoom.title);
     }
+    const changed = next !== factor;
     factor = next;
+    // Lay out the image at its final size. A scaled compositor layer can
+    // keep the original low-resolution raster even after a sharper decode.
+    if (changed) fitDisplay();
     if (cursor) moveAim();
+    if (toggle && session?.zoomDetail && !session.monitor) wake(session);
+  }
+
+  // Keep the focus in monitor coordinates when a rotation or the keyboard
+  // changes the number of CSS pixels available for the desktop.
+  function refitZoom() {
+    if (factor > 1) setZoom(factor, { anchor: cursor || viewCenter });
+    else if (cursor) moveAim();
   }
 
   zoom.addEventListener("click", () => {
     if (!session?.ready || !session.url) return;
     if (gesture || dragArmed) interrupt();
-    setZoom(factor > 1 ? 1 : 2.5);
-    if (factor > 1) notice(session.control ? "双指平移" : "单指平移");
+    const target = session.lastTarget;
+    const recent = target && performance.now() - target.time < 8000;
+    setZoom(factor > 1 ? 1 : 2.5, { anchor: cursor || (recent && target) });
+    if (factor > 1) notice(cursor ? "滑动准星，画面随之移动" : session.control ? "双指平移" : "单指平移");
     else byId("notice").hidden = true;
   });
 
@@ -795,6 +1393,7 @@
   }
 
   function showTarget({ x, y }) {
+    session.lastTarget = { x, y, time: performance.now() };
     const image = imageBounds();
     const view = stage.getBoundingClientRect();
     mark.style.left = image.left - view.left + x * image.width + "px";
@@ -802,6 +1401,15 @@
     mark.hidden = false;
     clearTimeout(session.markTimer);
     session.markTimer = setTimeout(() => { mark.hidden = true; }, 180);
+  }
+
+  // Follow deliberate motion into a small edge margin. A stationary
+  // finger never scrolls or generates more remote motion.
+  function followOffset(pixel, delta, limit) {
+    const margin = Math.min(36, limit * .15);
+    if (delta > 0) return Math.min(0, limit - margin - pixel);
+    if (delta < 0) return Math.max(0, margin - pixel);
+    return 0;
   }
 
   // Store the target in desktop coordinates. Zoom, pan and rotation keep
@@ -812,14 +1420,37 @@
     const view = stage.getBoundingClientRect();
     const axis = (fraction, offset, extent, limit, delta) => {
       const pixel = fraction == null ? limit / 2 : offset + fraction * extent + delta;
-      const clamped = Math.max(0, Math.min(limit, pixel));
+      // Avoid rounding a stationary target across a desktop pixel boundary.
+      if (!delta && fraction != null && pixel >= -.01 && pixel <= limit + .01) return fraction;
+      // A moving finger can reach the entire monitor. An explicit pan or
+      // pinch instead brings the stationary crosshair into the new view.
+      const clamped = delta ? pixel : Math.max(0, Math.min(limit, pixel));
       return Math.max(0, Math.min(1, (clamped - offset) / extent));
     };
     const left = image.left - view.left, top = image.top - view.top;
     const x = axis(cursor?.x, left, image.width, view.width, dx);
     const y = axis(cursor?.y, top, image.height, view.height, dy);
     cursor = { x, y };
+    if (factor > 1 && (dx || dy)) {
+      const shiftX = followOffset(left + x * image.width, dx, view.width);
+      const shiftY = followOffset(top + y * image.height, dy, view.height);
+      if (shiftX || shiftY) return setZoom(factor, { x: panX + shiftX, y: panY + shiftY });
+    }
     aim.style.transform = `translate(-50%, -50%) translate(${left + x * image.width}px, ${top + y * image.height}px)`;
+  }
+
+  // Use only letterbox space for the pad. Both regions accept relative
+  // gestures, but zoom, cropping and pointer coordinates use the picture.
+  function fitSurface() {
+    const area = session?.monitor || session;
+    const { width, height } = outerStage.getBoundingClientRect();
+    const spare = area?.width ? height - width * area.height / area.width : 0;
+    const idle = session?.control && !remote.matches("[data-typing], [data-focus], [data-bank-open], [data-native-open]");
+    const pad = idle && cursor && height > width && spare >= 140
+      ? Math.floor(Math.min(height * .45, spare - 24)) : 0;
+    outerStage.style.setProperty("--pad-height", pad + "px");
+    byId("pad-area").hidden = !pad;
+    byId("gesture-hint").hidden = !idle || !!cursor || spare < 128;
   }
 
   function setTrackpad(enabled) {
@@ -833,12 +1464,9 @@
     pointerMode.title = cursor ? "切换到直触" : "切换到触控板";
     byId("pad-buttons").hidden = !cursor;
     aim.hidden = !cursor || !session?.ready;
-    byId("mode").textContent = cursor ? "触控板" : "直触";
     byId("control-help").hidden = Boolean(cursor);
     byId("trackpad-help").hidden = !cursor;
-    byId("finger-hint").textContent = cursor
-      ? "滑动瞄准 · 轻点左键 · 长按右键"
-      : "轻点左键 · 长按右键 · 单指拖动";
+    fitSurface();
   }
   trackpad.addEventListener("change", () => {
     interrupt();
@@ -858,7 +1486,7 @@
     dragArmed = enabled;
     padDrag.textContent = enabled ? "取消" : "拖动";
     padDrag.setAttribute("aria-pressed", String(enabled));
-    if (enabled) notice("在画面上滑动拖拽，抬手松开");
+    if (enabled) notice("滑动拖拽，抬手松开");
   }
   padDrag.addEventListener("click", () => {
     if (!cursor || gesture || !canControl()) return;
@@ -911,7 +1539,10 @@
     // Snap to fit before the button would display an ambiguous "100%".
     const scale = Math.round(requested * 100) <= 100 ? 1 : Math.min(5, requested);
     if (scale > 1 || factor > 1) {
-      setZoom(scale, now.x - g.cx - g.anchorX * scale, now.y - g.cy - g.anchorY * scale);
+      setZoom(scale, {
+        x: g.screenX + now.x - g.x - g.anchorX * scale,
+        y: g.screenY + now.y - g.y - g.anchorY * scale,
+      });
     }
   }
 
@@ -951,10 +1582,18 @@
       const initial = pair();
       const scroll = factor === 1 && gesture.mode === "tap" && start
         && (cursor || point({ clientX: initial.x, clientY: initial.y }));
+      // Fingers below the picture are operating the pad. Magnify the
+      // aimed pixel there, and keep direct pinches under the fingertips.
+      let screenX = initial.x - cx, screenY = initial.y - cy;
+      if (cursor && initial.y >= rect.bottom) {
+        const image = imageBounds();
+        screenX = image.left + cursor.x * image.width - cx;
+        screenY = image.top + cursor.y * image.height - cy;
+      }
       gesture = {
-        mode: "pair", ...initial, factor, cx, cy, scroll,
-        anchorX: (initial.x - cx - panX) / factor,
-        anchorY: (initial.y - cy - panY) / factor,
+        mode: "pair", ...initial, factor, screenX, screenY, scroll,
+        anchorX: (screenX - panX) / factor,
+        anchorY: (screenY - panY) / factor,
       };
     }
   });
@@ -967,7 +1606,7 @@
       return;
     }
     if (gesture.mode === "pan") {
-      if (factor > 1) setZoom(factor, event.clientX - gesture.x, event.clientY - gesture.y);
+      if (factor > 1) setZoom(factor, { x: event.clientX - gesture.x, y: event.clientY - gesture.y });
       return;
     }
     if (gesture.mode === "tap" || gesture.mode === "pending") {
@@ -1005,35 +1644,442 @@
     });
   }
 
+  // Only render actions advertised by this host. Icon paths are local and
+  // labels are text. IPC command names and parameters stay on the desktop.
+  const jwmIcons = {
+    app_launcher: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 17h6m-3-3v6",
+    window_switcher: "M3 4h13v10H3zM8 17v3h13V10h-2",
+    toggle_expose: "M3 4h10v9H3zM16 4h5v9h-5zM3 16h6v4H3zM12 16h9v4h-9z",
+    show_desktop: "M3 4h18v13H3zM8 21h8m-4-4v4",
+    clipboard_picker: "M8 5H5v16h14V5h-3M9 3h6v4H9zM8 12h8m-8 4h6",
+    prev_tag: "M11 6l-6 6 6 6M19 6l-6 6 6 6",
+    next_tag: "M5 6l6 6-6 6m8-12 6 6-6 6",
+    control_center: "M3 7h3m5 0h10M3 17h10m5 0h3M6 5h5v4H6zM13 15h5v4h-5z",
+    notification_center: "M5 10a7 7 0 0 1 14 0v4l2 3H3l2-3zM10 20q2 2 4 0",
+    calendar: "M3 5h18v16H3zM7 3v4m10-4v4M3 10h18M8 15h2m4 0h2",
+    prev_window: "M3 5h18v14H3zM15 12H9m3-3-3 3 3 3",
+    next_window: "M3 5h18v14H3zM9 12h6m-3-3 3 3-3 3",
+    togglemaximize: "M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5",
+    minimize: "M5 20h14M12 4v11m-5-5 5 5 5-5",
+    restore_preview: "M5 20h14M12 15V4m-5 5 5-5 5 5",
+    togglefloating: "M3 7V4h4m10 0h4v3M3 17v3h4m10 0h4v-3M7 8h10v8H7z",
+    zoom: "M3 4h18v16H3zM15 4v16m0-8h6M6 8h6V6m0 2v3",
+    togglesticky: "M8 3h8l-1 7 4 4H5l4-4zM12 14v7",
+    togglepip: "M3 4h18v16H3zM12 11h6v6h-6z",
+    togglebar: "M3 4h18v16H3zM3 9h18M6 6.5h2",
+    tile: "M3 4h18v16H3zM13 4v16m0-8h8",
+    grid: "M3 4h18v16H3zM3 12h18M12 4v16",
+    monocle: "M3 4h18v16H3zM3 8h18",
+    float: "M3 4h12v10H3zM9 14v6h12V10h-6",
+    scrolling: "M2 5h3v14H2m20 0h-3V5h3M8 5h8v14H8z",
+    centered_master: "M3 4h18v16H3zM8 4v16m8-16v16M3 12h5m8 0h5",
+    three_col: "M3 4h18v16H3zM9 4v16m6-16v16",
+    bstack: "M3 4h18v16H3zM3 14h18m-9 0v6",
+    lastlayout: "M4 5v6h6M4 11a8 8 0 1 1 2 7",
+    layout_picker: "M3 5h6v6H3zM13 5h8M13 10h8M3 16h18m-18 4h18",
+    prev_monitor: "M3 3h18v14H3zM8 21h8m-4-4v4M15 10H9l3-3m-3 3 3 3",
+    next_monitor: "M3 3h18v14H3zM8 21h8m-4-4v4M9 10h6l-3-3m3 3-3 3",
+    send_prev: "M9 7V4h12v16H9v-3m6-5H3l4-4m-4 4 4 4",
+    send_next: "M15 7V4H3v16h12v-3m-6-5h12l-4-4m4 4-4 4",
+    monitor_layout: "M2 4h12v12H2zM17 7h5v9h-5zM5 20h6m-3-4v4",
+    left: "M3 4h18v16H3zM12 4v16M7 8v8",
+    right: "M3 4h18v16H3zM12 4v16M17 8v8",
+    "top-left": "M3 4h18v16H3zM12 4v8H3M6 8h3",
+    "top-right": "M3 4h18v16H3zM12 4v8h9m-6-4h3",
+    reset_layout_size: "M3 4h18v16H3zM12 4v16M6 12h3m6 0h3",
+    toggle_tags_overview: "M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v5H3zM14 15h7v5h-7z",
+  };
   const moreKeys = byId("more-keys");
-  moreKeys.addEventListener("click", () => {
-    if (!canControl()) return;
-    typing.blur();
-    const extra = byId("extra-keys").hidden;
-    byId("basic-keys").hidden = extra;
-    byId("extra-keys").hidden = !extra;
-    byId("shortcut-hint").hidden = !extra;
-    byId("gesture-hint").hidden = extra;
-    moreKeys.textContent = extra ? "返回" : "更多";
-    moreKeys.setAttribute("aria-expanded", String(extra));
-  });
-  const key = value => send({ type: "key", key: value });
-  for (const button of document.querySelectorAll("[data-key]")) {
-    button.addEventListener("pointerdown", event => {
-      if (document.activeElement === typing) event.preventDefault();
-    });
-    button.addEventListener("click", () => key(button.dataset.key));
+  const jwmToggle = byId("jwm-toggle");
+  const jwmKeys = byId("jwm-keys");
+  const jwmGroups = byId("jwm-groups");
+  const toolTabs = byId("typing-edit");
+  const typingTools = byId("typing-tools");
+  const editLine = byId("edit-line");
+  const bankKeys = byId("bank-keys");
+  const basicKeys = byId("basic-keys");
+  const switches = byId("key-switches");
+  const shiftTap = byId("shift-tap");
+  const pageKeys = [["Home", "行首"], ["End", "行尾"], ["PageUp", "上页", "PgUp"], ["PageDown", "下页", "PgDn"]];
+  const editKeys = [
+    ["Delete", "删除", "Del"], ["Ctrl+A", "全选"], ["Ctrl+C", "复制"],
+    ["Ctrl+V", "粘贴"], ["Ctrl+Z", "撤销"], ["Ctrl+F", "查找"],
+  ];
+  const banks = {
+    common: [...pageKeys, ...editKeys],
+    edit: [
+      ["Ctrl+ArrowLeft", "上一词", "Ctrl+←"], ["Ctrl+ArrowRight", "下一词", "Ctrl+→"],
+      ["Ctrl+Backspace", "删词", "Ctrl+⌫"], ["Ctrl+S", "保存"], ...editKeys,
+    ],
+    move: [
+      ...pageKeys, ["Tab", "制表"],
+      ["ArrowLeft", "←", "向左"], ["ArrowUp", "↑", "向上"], ["ArrowDown", "↓", "向下"],
+      ["ArrowRight", "→", "向右"], ["Enter", "回车"],
+    ],
+    shift: [
+      ["Shift", "单按"], ["Shift+Tab", "反向", "⇧Tab"], ["Shift+Enter", "回车", "⇧Enter"],
+      ["Shift+Home", "选到首", "⇧Home"], ["Shift+End", "选到尾", "⇧End"],
+      ["Shift+ArrowLeft", "⇧ ←", "左选"], ["Shift+ArrowUp", "⇧ ↑", "上选"],
+      ["Shift+ArrowDown", "⇧ ↓", "下选"], ["Shift+ArrowRight", "⇧ →", "右选"],
+      ["Shift+Space", "空格", "⇧Space"],
+    ],
+    terminal: [
+      ["Ctrl+Shift+C", "复制", "⌃⇧C"], ["Ctrl+Shift+V", "粘贴", "⌃⇧V"], ["Ctrl+L", "清屏"],
+      ["Ctrl+R", "历史"], ["Ctrl+C", "中断"], ["Ctrl+A", "行首"], ["Ctrl+E", "行尾"],
+      ["Ctrl+U", "删行首"], ["Tab", "补全"], ["Enter", "回车"],
+    ],
+    digits: Array.from("1234567890", key => [key, key]),
+    symbols: Array.from("/-_.:~|\\=@", key => [key, key]),
+  };
+  function showBank(name) {
+    stopRepeat();
+    bankKeys.dataset.bank = name;
+    for (const tab of toolTabs.querySelectorAll("[data-bank]")) {
+      const selected = tab.dataset.bank === name;
+      tab.setAttribute("aria-pressed", String(selected));
+      if (selected) bankKeys.setAttribute("aria-label", tab.textContent);
+    }
+    bankKeys.replaceChildren();
+    basicKeys.hidden = name !== "basic";
+    bankKeys.hidden = name === "basic";
+    if (bankKeys.hidden) return;
+    for (const [value, label, hint = value] of banks[name]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.key = value;
+      button.textContent = label;
+      if (label !== value) {
+        const small = document.createElement("small");
+        small.textContent = hint;
+        button.append(small);
+        button.setAttribute("aria-label", label + " " + value);
+      }
+      bankKeys.append(button);
+    }
   }
-  keyboard.addEventListener("pointerdown", event => event.preventDefault());
+  toolTabs.addEventListener("pointerdown", event => event.preventDefault());
+  toolTabs.addEventListener("click", event => {
+    const name = event.target.closest("[data-bank]")?.dataset.bank;
+    if (name && canControl()) showBank(name);
+  });
+
+  function keyPage(page) {
+    stopRepeat();
+    const extra = page === "extra";
+    const native = page === "jwm";
+    const writing = remote.hasAttribute("data-typing");
+    // The same buttons keep their handlers and draft state as the dock
+    // becomes a compact keyboard extension above the phone IME.
+    if (writing && keyboard.parentElement !== basicKeys) {
+      shiftTap.replaceWith(keyboard);
+      typingTools.append(shiftTap);
+    } else if (!writing && keyboard.parentElement !== switches) {
+      keyboard.replaceWith(shiftTap);
+      switches.prepend(keyboard);
+    }
+    const row = writing ? (extra ? toolTabs : typingTools) : switches;
+    if (row !== editLine.parentElement) {
+      if (writing) row.append(editLine);
+      else keyboard.after(editLine);
+    }
+    remote.toggleAttribute("data-bank-open", extra);
+    remote.toggleAttribute("data-native-open", native);
+    typingTools.hidden = !writing || extra;
+    toolTabs.hidden = !extra;
+    if (extra) showBank(writing ? "edit" : "basic");
+    else {
+      bankKeys.hidden = true;
+      bankKeys.replaceChildren();
+      basicKeys.hidden = !writing;
+    }
+    jwmKeys.hidden = jwmGroups.hidden = !native;
+    moreKeys.querySelector("span").textContent = extra ? "收起" : writing ? "更多" : "快捷键";
+    moreKeys.setAttribute("aria-expanded", String(extra));
+    jwmToggle.querySelector("span").textContent = native ? "收起" : "JWM";
+    jwmToggle.setAttribute("aria-label", native ? "收起 JWM 快捷键" : "JWM 快捷键");
+    fitSurface();
+    jwmToggle.setAttribute("aria-expanded", String(native));
+  }
+
+  function selectKeyPage(page) {
+    if (!canControl()) return;
+    if (gesture || dragArmed) interrupt();
+    if (page === "jwm") typing.blur();
+    keyPage(page);
+  }
+  moreKeys.addEventListener("click", () => selectKeyPage(moreKeys.getAttribute("aria-expanded") === "true" ? "basic" : "extra"));
+  jwmToggle.addEventListener("click", () => selectKeyPage(jwmKeys.hidden ? "jwm" : "basic"));
+
+  function showGroup(group, selected) {
+    for (const tab of jwmGroups.children) tab.setAttribute("aria-pressed", String(tab === selected));
+    jwmKeys.setAttribute("aria-label", "JWM · " + group.title);
+    jwmKeys.replaceChildren();
+    for (const { id, label } of group.items) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.action = id;
+      button.disabled = !session.ready;
+      if (/^tag[1-9]$/.test(id)) {
+        button.className = "tag-number";
+        button.setAttribute("aria-label", "工作区 " + label);
+      } else if (typeof jwmIcons[id] === "string") {
+        const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        const path = document.createElementNS(icon.namespaceURI, "path");
+        icon.setAttribute("class", "icon");
+        icon.setAttribute("viewBox", "0 0 24 24");
+        icon.setAttribute("aria-hidden", "true");
+        path.setAttribute("d", jwmIcons[id]);
+        icon.append(path);
+        button.append(icon);
+      }
+      button.append(label);
+      button.addEventListener("click", () => {
+        if (!canControl()) return;
+        if (gesture || dragArmed) interrupt();
+        send({ type: "jwm", action: id });
+        // Leave the arrows, keyboard, Esc and Enter ready for the open panel.
+        if (["app_launcher", "window_switcher", "clipboard_picker", "control_center",
+          "notification_center", "calendar", "layout_picker", "monitor_layout",
+          "toggle_expose", "toggle_tags_overview", "restore_preview"].includes(id)) keyPage("extra");
+      });
+      jwmKeys.append(button);
+    }
+  }
+
+  function setupShortcuts(groups) {
+    keyPage("basic");
+    jwmKeys.replaceChildren();
+    jwmGroups.replaceChildren();
+    const available = Array.isArray(groups) && groups.length > 0;
+    jwmToggle.hidden = byId("jwm-help").hidden = !available;
+    if (!available) return;
+    for (const group of groups) {
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.textContent = group.title;
+      tab.setAttribute("aria-controls", "jwm-keys");
+      tab.addEventListener("click", () => {
+        if (canControl()) showGroup(group, tab);
+      });
+      jwmGroups.append(tab);
+    }
+    showGroup(groups[0], jwmGroups.firstElementChild);
+  }
+  function key(value) {
+    if (composing) return notice("请先在手机上选词或取消拼音");
+    send({ type: "key", key: value });
+  }
+  shiftTap.addEventListener("click", () => key("Shift"));
+  const symbols = byId("symbols");
+  function showSymbols(active) {
+    const labels = active ? ["/", "-", "_", ".", ":"] : ["1", "2", "3", "4", "5"];
+    typingTools.querySelectorAll("[data-key]").forEach((button, index) => {
+      button.textContent = button.dataset.key = labels[index];
+    });
+    symbols.textContent = active ? "123" : "符号";
+    symbols.setAttribute("aria-pressed", String(active));
+  }
+  symbols.addEventListener("click", () => showSymbols(symbols.getAttribute("aria-pressed") !== "true"));
+
+  // Repeat complete taps. Never hold a desktop key across HTTP requests or
+  // build up a tail of deletions that would continue after the finger lifts.
+  let repeating, suppressClick;
+  function stopRepeat() {
+    clearTimeout(repeating?.timer);
+    repeating = null;
+  }
+  function startRepeat(button, pointer) {
+    const hold = repeating = { button, pointer };
+    const tick = () => {
+      if (repeating !== hold || !canControl() || !button.getClientRects().length) return stopRepeat();
+      if (!session.sending && !session.queue.length) {
+        suppressClick = button;
+        key(button.dataset.key);
+      }
+      hold.timer = setTimeout(tick, 90);
+    };
+    hold.timer = setTimeout(tick, 390);
+  }
+  const controls = byId("controls");
+  const repeatKeys = new Set(["Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown",
+    "Shift+ArrowLeft", "Shift+ArrowRight", "Shift+ArrowUp", "Shift+ArrowDown"]);
+  controls.addEventListener("pointerdown", event => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    if (document.activeElement === typing || button === keyboard) event.preventDefault();
+    stopRepeat();
+    suppressClick = null;
+    if (!composing && canControl() && event.isPrimary && event.button === 0 && repeatKeys.has(button.dataset.key)) {
+      button.setPointerCapture(event.pointerId);
+      startRepeat(button, event.pointerId);
+    }
+  });
+  controls.addEventListener("pointermove", event => {
+    if (repeating?.pointer !== event.pointerId) return;
+    const box = repeating.button.getBoundingClientRect();
+    if (event.clientX < box.left || event.clientX > box.right ||
+        event.clientY < box.top || event.clientY > box.bottom) {
+      suppressClick = repeating.button;
+      stopRepeat();
+    }
+  });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    controls.addEventListener(type, event => {
+      if (repeating?.pointer === event.pointerId) stopRepeat();
+    });
+  }
+  controls.addEventListener("click", event => {
+    const button = event.target.closest("[data-key]");
+    if (!button) return;
+    if (suppressClick !== button || event.detail === 0) key(button.dataset.key);
+    suppressClick = null;
+  });
   keyboard.addEventListener("click", () => {
     if (!canControl()) return;
     if (gesture || dragArmed) interrupt();
     if (document.activeElement === typing) typing.blur();
-    else typing.focus({ preventScroll: true });
+    else {
+      typing.focus({ preventScroll: true });
+      if (session.unicode && !session.imeHintShown) {
+        session.imeHintShown = true;
+        notice("用手机输入法选字即可发送");
+      }
+    }
   });
 
   // A sentinel lets soft keyboards delete backwards even after we consume a key.
   const sentinel = "\u200b";
+  const preedit = byId("preedit");
+  const liveLabel = typing.getAttribute("aria-label");
+  const lineMeta = byId("line-meta");
+  const sendLine = byId("send-line");
+  const cancelLine = byId("cancel-line");
+  let pendingLine = null;
+  let lineUnconfirmed = false;
+  let composing = false;
+  let beforeComposition = null;
+  let committed = null;
+  function resetTyping() {
+    composing = false;
+    beforeComposition = null;
+    committed = null;
+    preedit.hidden = true;
+    preedit.textContent = "";
+    typing.value = document.activeElement === typing ? sentinel : "";
+  }
+  // Keep one interrupted line in this live session only. Never put it in
+  // browser storage, the page URL or the automatic reconnect queue.
+  function setDraft(draft) {
+    session.draft = draft;
+    editLine.querySelector("span").textContent = draft ? "草稿" : "整行";
+    editLine.setAttribute("aria-label", draft ? "恢复整行草稿" : "整行编辑后发送");
+    editLine.toggleAttribute("data-draft", !!draft);
+  }
+  function lineSnapshot() {
+    return { text: typing.value, start: typing.selectionStart, end: typing.selectionEnd, scroll: typing.scrollTop };
+  }
+  function saveInterruptedLine() {
+    if (!session?.control || session.draft || !controls.hasAttribute("data-line")) return;
+    // Never recover unconfirmed Pinyin from the middle of an IME session.
+    const snapshot = beforeComposition || lineSnapshot();
+    if (!snapshot.text || textLength(snapshot.text) > session.textLimit) return;
+    // Closing the editor does not cancel a queued send. Retain its identity
+    // until it is acknowledged or actually dropped by interrupt().
+    setDraft({ ...snapshot, pending: pendingLine, uncertain: lineUnconfirmed });
+  }
+  // Keep the focused input in place on iOS. In line mode the browser owns
+  // all editing, including selection, paste and IME events, until submission.
+  function lineMode(active) {
+    keyPage("basic");
+    const draft = active && session.draft;
+    pendingLine = draft?.pending || null;
+    lineUnconfirmed = !!draft?.uncertain;
+    remote.toggleAttribute("data-line-open", active);
+    controls.toggleAttribute("data-line", active);
+    lineMeta.hidden = !active;
+    typing.setAttribute("aria-label", active ? "编辑单行文字，发送时不附加回车" : liveLabel);
+    typing.placeholder = active ? "输入或粘贴一行文字" : "";
+    typing.setAttribute("enterkeyhint", active ? "send" : "enter");
+    resetTyping();
+    if (active) {
+      typing.value = draft?.text || "";
+      if (draft) {
+        typing.setSelectionRange(draft.start, draft.end);
+        setDraft(null);
+      }
+      typing.setAttribute("aria-describedby", "line-feedback line-count");
+      updateLine();
+      if (draft) typing.scrollTop = draft.scroll;
+    } else {
+      typing.style.removeProperty("height");
+      typing.removeAttribute("aria-describedby");
+      typing.removeAttribute("aria-invalid");
+    }
+  }
+  // Soft wrap for review without inserting a line break in the payload.
+  function fitLine() {
+    if (!controls.hasAttribute("data-line")) return;
+    const scroll = typing.scrollTop;
+    typing.style.height = "auto";
+    typing.style.height = typing.scrollHeight + typing.offsetHeight - typing.clientHeight + "px";
+    typing.scrollTop = typing.selectionStart === typing.value.length ? typing.scrollHeight : scroll;
+  }
+  let lineWidth = 0;
+  new ResizeObserver(([entry]) => {
+    if (lineWidth === entry.contentRect.width) return;
+    lineWidth = entry.contentRect.width;
+    fitLine();
+  }).observe(typing);
+  function invalidText(text) {
+    if (/[\r\n\t]/.test(text)) return "请一次粘贴一行，不含换行或制表符";
+    if (!session.unicode && /[^ -~]/.test(text)) return "请更新电脑端，或点“中/英”用电脑拼音输入";
+    if (/[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ud800-\udfff\ufeff\ufffd]/u.test(text)) {
+      return "请移除换行、控制符或不可见字符";
+    }
+    if (textLength(text) > session.textLimit) return "每次最多 " + session.textLimit + " 个字符";
+    return "";
+  }
+  function updateLine(error = "") {
+    if (!session || !controls.hasAttribute("data-line")) return;
+    const text = typing.value;
+    const invalid = invalidText(text);
+    const busy = !!pendingLine;
+    byId("line-count").textContent = textLength(text) + "/" + session.textLimit;
+    if (!error && lineUnconfirmed) error = "上次发送未确认，请先核对电脑画面";
+    byId("line-feedback").textContent = busy ? "等待电脑确认…" : composing ? "请在手机上选词" : invalid || error || "只发送文字，不按回车";
+    lineMeta.toggleAttribute("data-error", !busy && !!(invalid || error));
+    typing.setAttribute("aria-invalid", String(!!invalid));
+    sendLine.disabled = busy || composing || !text || !!invalid;
+    cancelLine.disabled = busy;
+    fitLine();
+  }
+  function finishLine(action, code) {
+    pendingLine = null;
+    lineUnconfirmed = !code || code >= 500;
+    if (code === 204) {
+      if (typing.value === action.text && !composing) lineMode(false);
+      else updateLine();
+    } else {
+      updateLine(code === 422 ? "请核对电脑输入，检查键盘布局或分段发送" : "未确认发送，请检查电脑画面");
+    }
+  }
+  function submitLine() {
+    if (!canControl() || !controls.hasAttribute("data-line") || composing || pendingLine) return;
+    if (!typing.value || invalidText(typing.value)) return updateLine();
+    // Keep an explicit line distinct from live typing, even behind a slow
+    // request. Only its own acknowledgement can clear the matching draft.
+    pendingLine = { type: "text", text: typing.value };
+    if (!send(pendingLine)) pendingLine = null;
+    updateLine();
+  }
+  function openEditor() {
+    if (!canControl() || composing) return;
+    typing.focus({ preventScroll: true });
+    lineMode(true);
+  }
+  editLine.addEventListener("click", openEditor);
+  cancelLine.addEventListener("click", () => lineMode(false));
+  sendLine.addEventListener("click", submitLine);
   function fitKeyboard() {
     const viewport = window.visualViewport;
     if (!viewport || document.activeElement !== typing || viewport.scale !== 1) return;
@@ -1044,50 +2090,143 @@
   window.visualViewport?.addEventListener("scroll", fitKeyboard);
   typing.addEventListener("focus", () => {
     remote.toggleAttribute("data-typing", true);
+    keyPage("basic");
     fitKeyboard();
-    typing.value = sentinel;
+    resetTyping();
+    showSymbols(false);
     keyboard.setAttribute("aria-pressed", "true");
   });
   typing.addEventListener("blur", () => {
+    saveInterruptedLine();
     remote.removeAttribute("data-typing");
     remote.style.removeProperty("--keyboard-height");
     remote.style.removeProperty("--keyboard-top");
-    typing.value = "";
+    stopRepeat();
+    lineMode(false);
     keyboard.setAttribute("aria-pressed", "false");
   });
+  const navigation = new Set(["Enter", "Backspace", "Delete", "Escape", "Tab",
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
   typing.addEventListener("keydown", event => {
-    if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
-    if (["Enter", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
-      "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
-      event.preventDefault();
-      key(event.key);
-    }
-  });
-  function consumeText(event) {
-    if (!canControl()) {
-      typing.value = "";
+    if (composing || event.isComposing || event.keyCode === 229 || event.metaKey || event.altKey) return;
+    let name = event.key;
+    if (controls.hasAttribute("data-line")) {
+      if (name === "Escape" || name === "Enter") {
+        event.preventDefault();
+        if (name === "Escape" && !pendingLine) lineMode(false);
+        else if (!event.repeat) submitLine();
+      }
       return;
     }
-    if (event.isComposing) return;
-    const text = typing.value.replace(/^\u200b/, "");
-    typing.value = sentinel;
-    if (event.inputType === "deleteContentForward") return key("Delete");
-    if (event.inputType?.startsWith("delete")) return key("Backspace");
-    if (!/^[ -~]*$/.test(text)) return notice("仅支持英文键盘字符");
-    if (text.length > 32) return notice("每次最多 32 个字符");
-    if (text) send({ type: "text", text });
+    if (event.ctrlKey) {
+      if (event.shiftKey) return;
+      if (name === " ") name = "Space";
+      else if (/^[aczfs]$/i.test(name)) name = name.toUpperCase();
+      else if (!["ArrowLeft", "ArrowRight", "Backspace"].includes(name)) return;
+      name = "Ctrl+" + name;
+    } else if (event.shiftKey) {
+      name = "Shift+" + (name === " " ? "Space" : name);
+      if (!banks.shift.some(([shortcut]) => shortcut === name)) return;
+    } else if (!navigation.has(name)) return;
+    event.preventDefault();
+    if (!event.repeat || repeatKeys.has(name) && !session?.sending) key(name);
+  });
+  function sendText(text) {
+    if (!canControl() || !text) return;
+    const error = invalidText(text);
+    if (error) return notice(error);
+    send({ type: "text", text });
   }
-  typing.addEventListener("input", consumeText);
-  typing.addEventListener("compositionend", consumeText);
+  typing.addEventListener("paste", event => {
+    // Validate before a single-line input silently strips newlines.
+    if (!event.clipboardData) return;
+    const text = event.clipboardData.getData("text/plain");
+    if (controls.hasAttribute("data-line")) {
+      if (/[\r\n\t]/.test(text)) {
+        event.preventDefault();
+        updateLine(invalidText(text));
+      }
+      return;
+    }
+    event.preventDefault();
+    if (!composing) sendText(text);
+  });
+  typing.addEventListener("compositionstart", () => {
+    if (!canControl() || document.activeElement !== typing) return;
+    stopRepeat();
+    if (controls.hasAttribute("data-line")) beforeComposition = lineSnapshot();
+    composing = true;
+    committed = null;
+    updateLine();
+  });
+  typing.addEventListener("compositionupdate", event => {
+    if (!composing || controls.hasAttribute("data-line")) return;
+    preedit.textContent = event.data;
+    preedit.hidden = !event.data;
+    byId("notice").hidden = true;
+  });
+  typing.addEventListener("compositionend", event => {
+    if (!composing) return;
+    if (controls.hasAttribute("data-line")) {
+      composing = false;
+      beforeComposition = null;
+      updateLine();
+      return;
+    }
+    resetTyping();
+    // Only the confirmed candidate goes over the wire. An empty end
+    // cancels the composition, even if the field still contains Pinyin.
+    const text = event.data;
+    if (!text) return;
+    const commit = committed = { text, immediate: true };
+    setTimeout(() => { commit.immediate = false; }, 0);
+    setTimeout(() => { if (committed === commit) committed = null; }, 150);
+    sendText(text);
+  });
+  function editKey(type) {
+    if (type === "insertLineBreak" || type === "insertParagraph") return "Enter";
+    if (type === "deleteContentForward") return "Delete";
+    if (type === "deleteWordBackward") return "Ctrl+Backspace";
+    if (type === "deleteContentBackward") return "Backspace";
+  }
+  typing.addEventListener("beforeinput", event => {
+    if (composing || event.isComposing || !event.cancelable) return;
+    const name = editKey(event.inputType);
+    if (controls.hasAttribute("data-line")) {
+      if (name === "Enter") {
+        event.preventDefault();
+        submitLine();
+      }
+      return;
+    }
+    if (name) {
+      event.preventDefault();
+      key(name);
+    }
+  });
+  typing.addEventListener("input", event => {
+    if (controls.hasAttribute("data-line")) return updateLine();
+    if (composing || event.isComposing) return;
+    const text = typing.value.replace(/^\u200b/, "");
+    // Some keyboards emit a second final input after compositionend. Allow
+    // an intentional repeat from the next keystroke or composition.
+    const echo = committed && (committed.immediate || !event.inputType || event.inputType === "insertFromComposition"
+      || event.inputType === "insertCompositionText") && (committed.text === event.data || committed.text === text);
+    resetTyping();
+    if (echo || document.activeElement !== typing) return;
+    const name = editKey(event.inputType);
+    if (name) return key(name);
+    if (!event.inputType?.startsWith("delete")) sendText(text);
+  });
 
   window.addEventListener("blur", interrupt);
   window.addEventListener("resize", () => { if (gesture) interrupt(); });
+  new ResizeObserver(fitSurface).observe(outerStage);
   new ResizeObserver(() => {
     if (session?.monitor) fitDisplay();
     if (factor === 1 && !cursor) return;
     if (gesture) interrupt();
-    if (factor > 1) setZoom(factor, panX, panY);
-    else moveAim();
+    refitZoom();
   }).observe(stage);
   document.addEventListener("visibilitychange", () => {
     if (!session) return;
@@ -1105,6 +2244,7 @@
   window.addEventListener("pagehide", () => {
     pageVersion++;
     forgetInvitation();
+    byId("pin").value = "";
     if (!session && byId("pair-form").hasAttribute("aria-busy")) {
       if (byId("pin").hidden) savedPage("请重新连接，或扫描电脑上的新二维码。");
       else finished("配对已中断，请在电脑端重新开启共享。");
@@ -1112,13 +2252,19 @@
     disconnect();
   });
 
-  if (location.pathname === "/connect") {
+  if (location.pathname === "/connect" || location.pathname === "/connect/") {
     // A scanner may open the invitation in an already open bookmark tab.
     window.addEventListener("hashchange", () => {
       if (location.hash.startsWith("#pair=")) location.reload();
     });
     invitation = /^#pair=([a-f0-9]{64})$/.exec(location.hash)?.[1];
-    if (location.hash) history.replaceState(null, "", location.pathname);
+    if (location.hash || location.pathname !== "/connect") history.replaceState(null, "", "/connect");
+    // A temporary PIN page is never an install target. Drop the QR fragment
+    // before advertising a clean, reusable start URL to the browser.
+    const manifest = document.createElement("link");
+    manifest.rel = "manifest";
+    manifest.href = "/app.webmanifest";
+    document.head.append(manifest);
     if (invitation) invitationTimer = setTimeout(() => {
       forgetInvitation();
       if (!session && !byId("connect").disabled) savedPage("请扫描电脑上的新二维码。");

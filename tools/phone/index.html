@@ -4,6 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#101b25">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="JWM 远控">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="icon" href="/icon-192.png">
   <title>JWM Remote · 手机遥控</title>
   <link rel="stylesheet" href="/phone.css">
   <script defer src="/phone.js"></script>
@@ -73,6 +80,7 @@
         <form id="pair-form" novalidate>
           <h1 id="pair-title">连接到电脑</h1>
           <label for="pin">输入电脑上显示的 8 位配对码</label>
+          <p id="enroll-steps" hidden></p>
           <input id="pin" type="text" inputmode="numeric" autocomplete="one-time-code"
                  autocorrect="off" spellcheck="false" enterkeyhint="go"
                  pattern="[0-9]{8}" maxlength="8" placeholder="••••••••"
@@ -83,38 +91,32 @@
             连接桌面
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#arrow"/></svg>
           </button>
+          <button type="button" id="check-browser" hidden>重新检查配对</button>
           <p class="privacy">核对电脑证书后再输入配对码，请勿与他人分享。</p>
+          <div id="saved-device-list"></div>
         </form>
       </div>
     </section>
 
     <section id="remote" aria-label="远程桌面" hidden>
       <header class="toolbar">
-        <svg class="logo" aria-label="JWM Remote" role="img" viewBox="0 0 32 32"><use href="#mark"/></svg>
-        <span id="status" role="status">正在连接</span>
+        <button id="details" type="button" aria-label="会话详情" title="会话详情"
+                aria-controls="session-info" aria-haspopup="dialog" aria-describedby="status">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M12 7.5v.1M10.5 11h1.5v5h1.5"/>
+          </svg>
+          <span id="status" role="status">正在连接</span>
+          <svg class="chevron icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
         <label id="display-picker" hidden>
           <span id="display-caption" aria-hidden="true">切屏</span>
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
           <select id="display" aria-label="切换屏幕" autocomplete="off" disabled></select>
         </label>
         <span id="view-mode" hidden>仅查看</span>
-        <button id="pointer-mode" type="button" aria-label="精细触控板" aria-pressed="false"
-                title="切换到触控板" disabled hidden>
-          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
-            <rect x="2" y="4" width="20" height="16" rx="3"/>
-            <path d="M2 14h20m-10 0v6"/>
-          </svg>
-          <span id="mode">直触</span>
-        </button>
         <button id="pad-drag" type="button" aria-label="在准星处拖动一次" aria-pressed="false"
                 title="在准星处拖动一次" disabled hidden>拖动</button>
-        <button id="details" type="button" aria-label="会话详情" title="会话详情"
-                aria-controls="session-info" aria-haspopup="dialog">
-          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
-            <circle cx="12" cy="12" r="9"/>
-            <path d="M12 7.5v.1M10.5 11h1.5v5h1.5"/>
-          </svg>
-        </button>
         <button id="zoom" type="button" aria-pressed="false" aria-label="放大画面" title="放大画面" disabled>
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
             <circle cx="10" cy="10" r="7"/>
@@ -128,21 +130,32 @@
             <path class="collapse" d="M4 9h5V4m6 0v5h5M4 15h5v5m6 0v-5h5"/>
           </svg>
         </button>
-        <button id="disconnect" type="button">
+        <button id="disconnect" type="button" aria-label="断开连接" title="断开连接">
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
             <path d="M12 3v9m-6-6a9 9 0 1 0 12 0"/>
           </svg>
-          断开
         </button>
       </header>
       <div id="stage">
         <div id="surface">
-          <div id="viewport"><img id="screen" alt="远程电脑桌面" draggable="false"></div>
+          <div id="picture">
+            <div id="viewport">
+              <img id="screen" alt="远程电脑桌面" draggable="false">
+              <canvas id="video" aria-hidden="true" hidden></canvas>
+            </div>
+            <span id="aim" aria-hidden="true" hidden></span>
+            <span id="touch-mark" aria-hidden="true" hidden></span>
+          </div>
+          <p id="gesture-hint" hidden>轻点左键 · 长按右键 · 双指缩放</p>
+          <div id="pad-area" aria-hidden="true" hidden>
+            <strong>滑动控制鼠标</strong>
+            <span>轻点左键 · 长按右键 · <span class="fit-hint">双指滚动</span><span class="zoom-hint">双指平移</span></span>
+          </div>
         </div>
-        <span id="aim" aria-hidden="true" hidden></span>
-        <span id="touch-mark" aria-hidden="true" hidden></span>
         <p id="loading" aria-hidden="true" hidden>正在获取桌面画面…</p>
         <div id="notice" hidden role="status"></div>
+        <div id="preedit" hidden aria-hidden="true"></div>
+        <div id="input-wait" hidden role="status">输入发送中…</div>
         <div id="bookmark-hint" hidden role="status">已记住此电脑，收藏本页即可重连</div>
         <div id="recovery" hidden>
           <p id="recovery-message" role="status"></p>
@@ -158,9 +171,10 @@
         <span class="fit-hint">旋转手机可横屏查看，双指捏合可缩放。</span>
         <span class="zoom-hint">单指拖动可平移，轻点倍率还原画面。</span>
       </p>
-      <div id="controls" hidden>
+      <div id="tool-row">
         <div id="pad-buttons" role="group" aria-label="准星处的鼠标操作" hidden>
           <button type="button" data-pointer="tap">左键</button>
+          <button type="button" data-pointer="double">双击</button>
           <button type="button" data-pointer="right">右键</button>
           <button type="button" data-pointer="scroll" data-dy="-1" aria-label="向上滚动">
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 12 6-6 6 6M6 18l6-6 6 6"/></svg>
@@ -169,9 +183,30 @@
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 6 6 6-6M6 12l6 6 6-6"/></svg>
           </button>
         </div>
-        <p class="gestures" id="gesture-hint"><span id="finger-hint">轻点左键 · 长按右键 · 单指拖动</span> · <span class="fit-hint">双指滚动或缩放</span><span class="zoom-hint">双指平移或缩放</span></p>
-        <p class="gestures" id="shortcut-hint" hidden>按键发送到电脑当前窗口 · 使用电脑剪贴板</p>
-        <div class="keys" id="basic-keys" role="group" aria-label="远程快捷键">
+        <div id="typing-edit" role="group" aria-label="键盘工具" hidden>
+          <button type="button" data-bank="basic">基础</button>
+          <button type="button" data-bank="common">常用</button>
+          <button type="button" data-bank="edit">编辑</button>
+          <button type="button" data-bank="move">移动</button>
+          <button type="button" data-bank="shift" aria-label="Shift 组合键">Shift</button>
+          <button type="button" data-bank="terminal">终端</button>
+          <button type="button" data-bank="digits">数字</button>
+          <button type="button" data-bank="symbols">符号</button>
+        </div>
+      </div>
+      <div id="controls" hidden>
+        <div id="jwm-groups" role="group" aria-label="JWM 快捷键分类" hidden></div>
+        <div id="jwm-keys" class="keys" role="group" aria-label="JWM 快捷键" hidden></div>
+        <div id="typing-tools" role="group" aria-label="选词与符号">
+          <button type="button" data-key="1">1</button>
+          <button type="button" data-key="2">2</button>
+          <button type="button" data-key="3">3</button>
+          <button type="button" data-key="4">4</button>
+          <button type="button" data-key="5">5</button>
+          <button type="button" id="symbols" aria-pressed="false">符号</button>
+        </div>
+        <div class="keys" id="bank-keys" role="group" hidden></div>
+        <div class="keys" id="basic-keys" hidden role="group" aria-label="远程快捷键">
           <button type="button" data-key="Escape">Esc</button>
           <button type="button" data-key="Tab">Tab</button>
           <button type="button" data-key="Backspace" aria-label="退格">
@@ -184,12 +219,7 @@
               <path d="M20 5v9H4m5-5-5 5 5 5"/>
             </svg>
           </button>
-          <button id="keyboard" type="button" aria-label="英文键盘" aria-pressed="false">
-            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
-              <rect x="2" y="5" width="20" height="14" rx="2"/>
-              <path d="M6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M9 15h6"/>
-            </svg>
-          </button>
+          <button type="button" id="shift-tap" aria-label="单按 Shift">Shift</button>
           <button type="button" data-key="ArrowLeft" aria-label="向左">
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#arrow"/></svg>
           </button>
@@ -204,58 +234,176 @@
           </button>
           <button type="button" data-key="Space">空格</button>
         </div>
-        <div class="keys" id="extra-keys" role="group" aria-label="电脑导航和编辑快捷键" hidden>
-          <button type="button" data-key="Home">行首<small>Home</small></button>
-          <button type="button" data-key="End">行尾<small>End</small></button>
-          <button type="button" data-key="PageUp">上页<small>PgUp</small></button>
-          <button type="button" data-key="PageDown">下页<small>PgDn</small></button>
-          <button type="button" data-key="Delete">删除<small>Del</small></button>
-          <button type="button" data-key="Ctrl+A">全选<small>Ctrl+A</small></button>
-          <button type="button" data-key="Ctrl+C">复制<small>Ctrl+C</small></button>
-          <button type="button" data-key="Ctrl+V">粘贴<small>Ctrl+V</small></button>
-          <button type="button" data-key="Ctrl+Z">撤销<small>Ctrl+Z</small></button>
-          <button type="button" data-key="Ctrl+F">查找<small>Ctrl+F</small></button>
+        <div id="key-switches" role="group" aria-label="远控工具">
+          <button id="keyboard" type="button" aria-label="手机键盘" aria-pressed="false">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+              <rect x="2" y="5" width="20" height="14" rx="2"/>
+              <path d="M6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M9 15h6"/>
+            </svg>
+            <span>键盘</span>
+          </button>
+          <button type="button" id="edit-line" aria-label="整行编辑后发送">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M13 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M17 3l4 4-9 9-5 1 1-5z"/></svg>
+            <span>整行</span>
+          </button>
+          <button id="pointer-mode" type="button" aria-label="精细触控板" aria-pressed="false"
+                  title="切换到触控板" disabled hidden>
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+              <rect x="2" y="4" width="20" height="16" rx="3"/>
+              <path d="M2 14h20m-10 0v6"/>
+            </svg>
+            <span>触控板</span>
+          </button>
+          <button type="button" id="ime" data-key="Ctrl+Space" aria-label="切换电脑输入法 Ctrl 加空格" title="切换电脑输入法"><small>电脑</small>中/英</button>
+          <button type="button" id="more-keys" aria-controls="typing-edit basic-keys bank-keys" aria-expanded="false">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 9H6a3 3 0 1 1 3-3v12a3 3 0 1 1-3-3h12a3 3 0 1 1-3 3V6a3 3 0 1 1 3 3H9"/></svg>
+            <span>快捷键</span>
+          </button>
+          <button type="button" id="jwm-toggle" aria-label="JWM 快捷键" aria-controls="jwm-groups jwm-keys" aria-expanded="false" hidden>
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM11 4v16m0-8h10"/></svg>
+            <span>JWM</span>
+          </button>
         </div>
-        <button type="button" id="more-keys" aria-controls="extra-keys" aria-expanded="false">更多</button>
-        <input id="typing" type="text" aria-label="向电脑输入英文、数字和符号" tabindex="-1"
-               autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+        <div id="line-meta" hidden>
+          <span id="line-feedback" role="status"></span>
+          <span id="line-count"></span>
+        </div>
+        <textarea id="typing" rows="1" aria-label="使用手机输入法，选词后发送到电脑" tabindex="-1"
+                  autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+        <button type="button" id="cancel-line">取消</button>
+        <button type="button" id="send-line">发送</button>
       </div>
       <dialog id="session-info" aria-labelledby="info-title">
         <header>
-          <h2 id="info-title">会话详情</h2>
+          <h2 id="info-title">连接与工具</h2>
           <button id="close-info" type="button" aria-label="关闭会话详情" autofocus>
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
               <path d="M6 6l12 12M6 18 18 6"/>
             </svg>
           </button>
         </header>
+        <nav id="session-tabs" aria-label="远程工具">
+          <button type="button" aria-controls="session-panel" aria-pressed="true">会话</button>
+          <button type="button" id="transfer-tab" aria-controls="transfer-panel" aria-pressed="false">传输</button>
+          <button type="button" id="devices-tab" aria-controls="devices-panel" aria-pressed="false">设备</button>
+        </nav>
+        <div id="session-panel">
         <div>
           <dl>
             <div><dt>连接方式</dt><dd id="route"></dd></div>
             <div><dt>操作权限</dt><dd id="access"></dd></div>
-            <div><dt>画面尺寸</dt><dd id="resolution">等待画面</dd></div>
+            <div><dt>画面尺寸<span id="detail-quality" hidden> · 高清</span></dt><dd id="resolution">等待画面</dd></div>
             <div><dt>剩余时间</dt><dd id="remaining" role="timer"></dd></div>
-            <div><dt>画面请求耗时</dt><dd id="frame-time">—</dd></div>
-            <div><dt>累计图像数据</dt><dd id="frame-bytes">0 B</dd></div>
           </dl>
-          <p id="device-hint" hidden></p>
+          <details id="diagnostics">
+            <summary>连接详情<span id="quality-summary"></span></summary>
+            <dl>
+              <div><dt>请求往返</dt><dd id="frame-time">—</dd></div>
+              <div><dt>累计图像数据</dt><dd id="frame-bytes">0 B</dd></div>
+              <div id="video-stats" hidden><dt>实时画面</dt><dd id="video-rate">自动</dd></div>
+              <div id="video-bandwidth" hidden><dt>当前码率</dt><dd id="video-bitrate">—</dd></div>
+            </dl>
+            <p id="idle-hint"></p>
+          </details>
+          <div id="browser-link" hidden>
+            <button type="button" id="copy-link">复制远控链接</button>
+            <p id="link-message" role="status"></p>
+            <input id="link-address" readonly aria-label="远控链接" hidden>
+          </div>
           <p id="display-hint" hidden></p>
-          <p id="idle-hint"></p>
         </div>
         <div>
           <label for="trackpad" hidden>
             <span>精细触控板<small id="trackpad-hint">滑动瞄准，轻点左键，长按右键</small></span>
             <input type="checkbox" id="trackpad" aria-describedby="trackpad-hint" autocomplete="off" disabled>
           </label>
+          <label for="live" hidden>
+            <span>流畅视频<small>随网络自动调节，最高 60 帧。放大时优先显示高清文字。</small></span>
+            <input type="checkbox" id="live" autocomplete="off">
+          </label>
+          <label for="sound" hidden>
+            <span>电脑声音<small id="sound-hint" role="status">播放系统输出，切到后台自动关闭</small></span>
+            <input type="checkbox" id="sound" autocomplete="off" aria-describedby="sound-hint">
+          </label>
           <label for="save-data">
-            <span>省流量模式<small id="save-hint">降低刷新频率并压缩图片，仅本次有效</small></span>
+            <span>省流量模式<small id="save-hint">降低刷新频率，放大时也使用普通分辨率，仅本次有效</small></span>
             <input type="checkbox" id="save-data" aria-describedby="save-hint" autocomplete="off">
           </label>
-          <h3>手势提示</h3>
-          <p id="view-help">双指捏合缩放，单指拖动平移。轻点顶部倍率还原画面。仅查看时，触摸不会操作电脑。</p>
-          <p id="control-help">轻点左键，长按右键，单指拖动。双指捏合缩放，轻点顶部倍率还原。双指上下滑动可滚动电脑内容，放大后双指平移画面。</p>
-          <p id="trackpad-help" hidden>滑动瞄准，轻点左键，长按右键。点顶部“拖动”，再单指滑动可从准星处拖拽，抬手松开。双指上下滑动滚动，放大后双指平移。竖屏下也可用鼠标按键。点“触控板”切回直触。</p>
+          <details>
+            <summary id="gesture-help">手势与按键</summary>
+            <p id="typing-help" hidden>点“键盘”，用手机中文输入法选字即可发送。“中/英”只切换电脑输入法。点“快捷键”（输入时点“更多”）使用 Shift 和终端快捷键，复制粘贴使用电脑剪贴板。长按方向键或退格可连发。点“整行”先编辑再发送，不会自动回车。收起键盘后，点“草稿”继续编辑，点“取消”丢弃。草稿只保留到本次连接结束。</p>
+            <p id="jwm-help" hidden>点 JWM 可启动应用、切换窗口、工作区或调整布局。“分屏”操作电脑上的窗口和屏幕焦点。只想换个屏幕看，请用切屏按钮。</p>
+            <p id="view-help">双指捏合缩放，单指拖动平移。轻点倍率还原画面。仅查看时，触摸不会操作电脑。</p>
+            <p id="control-help">轻点左键，长按右键，单指拖动。双指捏合缩放，轻点倍率还原。双指上下滑动可滚动电脑内容，放大后双指平移画面。</p>
+            <p id="trackpad-help" hidden>滑动瞄准，轻点左键，长按右键。点“拖动”，单指滑动可从准星处拖拽，抬手松开。双指上下滑动滚动，放大后双指平移。在下方触控板捏合时，画面围绕准星缩放。放大时把准星滑到边缘，画面会跟随移动。点“双击”可打开文件。横屏时点“快捷键”显示鼠标按键。点“触控板”切回直触。</p>
+          </details>
         </div>
+        </div>
+        <section id="transfer-panel" class="tool-panel" hidden>
+          <div id="clipboard-tools" hidden>
+            <h3>文字剪贴板</h3>
+            <textarea id="clipboard-text" rows="3" placeholder="输入或粘贴文字" aria-label="剪贴板文字"
+                      autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="32768"></textarea>
+            <div class="tool-actions">
+              <button type="button" id="clipboard-send" aria-label="发送文字到电脑剪贴板">发到电脑</button>
+              <button type="button" id="clipboard-get">从电脑取回</button>
+              <button type="button" id="clipboard-copy">复制到手机</button>
+            </div>
+            <p>只传文字，最多 32 KiB。不会自动粘贴，关闭面板会清空预览。</p>
+          </div>
+          <div id="file-tools" hidden>
+            <h3>文件</h3>
+            <p>每个文件最多 64 MiB。电脑下载目录的 JWM Remote 文件夹里，Inbox 收件，Outbox 发件。传输时请留在此页。</p>
+            <input id="upload-picker" type="file" hidden>
+            <div class="tool-actions">
+              <button type="button" id="upload-file">发送文件</button>
+              <button type="button" id="list-files">查看电脑发件箱</button>
+            </div>
+            <div id="outbox"></div>
+            <div id="file-progress" hidden>
+              <progress max="1" value="0" aria-label="文件传输进度"></progress>
+              <button type="button" id="stop-file">取消</button>
+            </div>
+            <a id="save-file" hidden>保存到手机</a>
+          </div>
+          <p id="transfer-message" role="status"></p>
+          <p id="transfer-hint"></p>
+        </section>
+        <section id="devices-panel" class="tool-panel" hidden>
+          <div>
+            <h3 id="connected-name">当前电脑</h3>
+            <p id="browser-id"></p>
+            <p id="device-hint" hidden></p>
+            <p id="service-list"></p>
+            <p id="permission-hint" hidden></p>
+            <details id="home-install">
+              <summary>添加到主屏幕</summary>
+              <button type="button" id="install" hidden>安装 JWM 远控</button>
+              <p>iPhone 请在 Safari 中点“分享 → 添加到主屏幕”，选择作为网页 App 打开。安卓可用浏览器菜单的“安装应用”或“添加到主屏幕”。</p>
+              <p>请确认电脑的 HTTPS 证书可信。主屏应用若使用独立存储，首次打开需再配对一次。</p>
+              <p id="install-status" role="status"></p>
+            </details>
+          </div>
+          <div id="wake-tools" hidden>
+            <h3>唤醒其他电脑</h3>
+            <p>由当前电脑发送唤醒包。目标电脑需在同一局域网并开启网络唤醒。</p>
+            <button type="button" id="wake-list">查看可唤醒的电脑</button>
+            <div class="tool-actions" id="wake-targets"></div>
+            <p id="wake-message" role="status"></p>
+          </div>
+          <div>
+            <h3>我的电脑</h3>
+            <div id="device-list"></div>
+            <details id="add-device">
+              <summary>添加另一台电脑</summary>
+              <p>从另一台电脑的“会话”页复制远控链接。名称和地址仅保存在当前浏览器的此站点，首次连接仍需配对。</p>
+              <input id="device-name" type="text" aria-label="电脑名称" placeholder="名称，例如办公室" maxlength="40" autocomplete="off">
+              <input id="device-url" type="url" aria-label="电脑远控链接" placeholder="https://…/connect" autocomplete="off" spellcheck="false">
+              <button type="button" id="save-device">保存电脑</button>
+            </details>
+            <p id="device-message" role="status"></p>
+          </div>
+        </section>
       </dialog>
     </section>
   </main>

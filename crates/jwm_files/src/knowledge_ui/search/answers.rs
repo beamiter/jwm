@@ -1206,11 +1206,18 @@ fn append_reference(
     });
     let view_jump = view.clone();
     let lifetime_jump = cancel.clone();
+    let jump_page = location.part().page();
+    let jump_range = range.clone();
     open_in_reader.connect_clicked(move |_| {
         if lifetime_jump.check().is_ok()
             && let Some(view) = view_jump.upgrade()
         {
-            view.open_local_path_in_reader(Some(root_path.clone()), full_path.clone());
+            view.open_local_path_at(
+                Some(root_path.clone()),
+                full_path.clone(),
+                jump_page,
+                Some(jump_range.clone()),
+            );
         }
     });
     let weak_passage = passage.downgrade();

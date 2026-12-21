@@ -636,6 +636,10 @@ impl Pane {
         self.entry.select_region(0, -1);
     }
 
+    pub(super) fn set_query_text(&self, text: &str) {
+        self.entry.set_text(text);
+    }
+
     pub(super) fn sync_controls(&self, space: bool, has_roots: bool, selected_root: bool) {
         self.mode_collected.set_sensitive(space);
         self.mode_browse.set_sensitive(space);

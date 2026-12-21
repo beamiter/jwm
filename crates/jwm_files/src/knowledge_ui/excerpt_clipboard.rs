@@ -9,6 +9,8 @@ pub(super) struct Actions {
     row: gtk::Box,
     text: gtk::Button,
     source: gtk::Button,
+    export_md: gtk::Button,
+    export_bib: gtk::Button,
     delete: gtk::Button,
 }
 
@@ -19,10 +21,20 @@ impl Actions {
         text.set_widget_name("jwm-knowledge-copy-excerpt-text");
         let source = gtk::Button::with_label("复制带来源的摘录");
         source.set_widget_name("jwm-knowledge-copy-excerpt-source");
+        let export_md = gtk::Button::with_label("导出全部 MD");
+        export_md.set_widget_name("jwm-knowledge-export-excerpts-md");
+        export_md.set_tooltip_text(Some(
+            "将当前资料的全部已保存摘录导出为 Markdown 笔记并复制到剪贴板",
+        ));
+        let export_bib = gtk::Button::with_label("复制 BibTeX");
+        export_bib.set_widget_name("jwm-knowledge-export-excerpts-bibtex");
+        export_bib.set_tooltip_text(Some("生成当前资料及摘录的 BibTeX 引文条目并复制到剪贴板"));
         let delete = gtk::Button::with_label("删除摘录…");
         delete.set_widget_name("jwm-knowledge-delete-excerpt");
         row.append(&text);
         row.append(&source);
+        row.append(&export_md);
+        row.append(&export_bib);
         row.append(&delete);
         row.set_visible(false);
         row.set_sensitive(false);
@@ -31,6 +43,8 @@ impl Actions {
             row,
             text,
             source,
+            export_md,
+            export_bib,
             delete,
         }
     }
@@ -41,6 +55,22 @@ impl Actions {
             button.connect_clicked(move |button| {
                 if let Some(view) = view.upgrade() {
                     view.copy_excerpt(button.clipboard(), with_source);
+                }
+            });
+        }
+        {
+            let view = Rc::downgrade(view);
+            self.export_md.connect_clicked(move |button| {
+                if let Some(view) = view.upgrade() {
+                    view.copy_all_excerpts_markdown(button.clipboard());
+                }
+            });
+        }
+        {
+            let view = Rc::downgrade(view);
+            self.export_bib.connect_clicked(move |button| {
+                if let Some(view) = view.upgrade() {
+                    view.copy_document_bibtex(button.clipboard());
                 }
             });
         }
@@ -61,18 +91,54 @@ impl Actions {
 
     pub(super) fn sync_controls(&self, view: &View, idle: bool) {
         let list = &view.excerpts;
-        self.row.set_visible(list.row_at_index(0).is_some());
+        let has_any = list.row_at_index(0).is_some();
+        self.row.set_visible(has_any);
         let excerpts = view.saved_excerpts.borrow();
         let selected = list
             .selected_row()
             .and_then(|row| excerpts.get(row.index() as usize));
-        self.row.set_sensitive(idle && selected.is_some());
+        self.row.set_sensitive(idle && has_any);
         self.text
             .set_sensitive(selected.is_some_and(|excerpt| !excerpt.quote().is_empty()));
+        self.source.set_sensitive(selected.is_some());
+        self.delete.set_sensitive(selected.is_some());
+        self.export_md.set_sensitive(has_any);
+        self.export_bib.set_sensitive(has_any);
     }
 }
 
 impl View {
+    fn copy_all_excerpts_markdown(&self, clipboard: gdk::Clipboard) {
+        let excerpts = self.saved_excerpts.borrow();
+        if excerpts.is_empty() {
+            return;
+        }
+        let path = self
+            .current()
+            .and_then(|s| s.document)
+            .and_then(|id| self.document_path(&id))
+            .unwrap_or_default();
+        let md = format_all_excerpts_markdown(&path, &excerpts);
+        clipboard.set_text(&md);
+        self.status.set_text(&format!(
+            "已导出 {} 条摘录为 Markdown 并复制到剪贴板。",
+            excerpts.len()
+        ));
+    }
+
+    fn copy_document_bibtex(&self, clipboard: gdk::Clipboard) {
+        let excerpts = self.saved_excerpts.borrow();
+        let path = self
+            .current()
+            .and_then(|s| s.document)
+            .and_then(|id| self.document_path(&id))
+            .unwrap_or_default();
+        let bib = format_document_bibtex(&path, &excerpts);
+        clipboard.set_text(&bib);
+        self.status
+            .set_text("已生成 BibTeX 引文条目并复制到剪贴板。");
+    }
+
     fn copy_excerpt(self: &Rc<Self>, clipboard: gdk::Clipboard, with_source: bool) {
         if self.pending.borrow().is_some() {
             return;
@@ -209,5 +275,86 @@ fn markdown_name(result: &mut String, name: &str) {
             result.push('\\');
         }
         result.push(character);
+    }
+}
+
+fn format_all_excerpts_markdown(path: &Path, excerpts: &[SavedExcerpt]) -> String {
+    let title = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "摘录合集".to_owned());
+    let mut out = format!("# {title} · 摘录汇总\n\n");
+    for (idx, excerpt) in excerpts.iter().enumerate() {
+        let _ = writeln!(&mut out, "## 摘录 {}", idx + 1);
+        if let Some(block) = citation(excerpt, path) {
+            out.push_str(&block);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn format_document_bibtex(path: &Path, excerpts: &[SavedExcerpt]) -> String {
+    let stem = path
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "jwm_source".to_owned());
+    let cite_key: String = stem
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .take(36)
+        .collect();
+    let cite_key = if cite_key.is_empty() {
+        "jwm_source".to_owned()
+    } else {
+        cite_key
+    };
+    let clean_title = stem.replace(['{', '}', '\n', '\r'], " ");
+    let pages: Vec<u64> = excerpts
+        .iter()
+        .filter_map(|ex| match ex {
+            SavedExcerpt::Pdf(pdf) => Some(u64::from(pdf.anchor.page_index()) + 1),
+            _ => None,
+        })
+        .collect();
+    let pages_field = if pages.is_empty() {
+        String::new()
+    } else {
+        let min_p = pages.iter().copied().min().unwrap_or(1);
+        let max_p = pages.iter().copied().max().unwrap_or(min_p);
+        if min_p == max_p {
+            format!("  pages = {{{min_p}}},\n")
+        } else {
+            format!("  pages = {{{min_p}--{max_p}}},\n")
+        }
+    };
+    let note = format!(
+        "Extracted {} excerpt(s) in JWM Files Knowledge",
+        excerpts.len()
+    );
+    format!(
+        "@misc{{{cite_key},\n  title = {{{clean_title}}},\n{pages_field}  howpublished = {{Local file: {}}},\n  note = {{{note}}}\n}}\n",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| display_path(path))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bibtex_formatter_sanitizes_key_and_title() {
+        let bib = format_document_bibtex(Path::new("/tmp/Attention Is All You Need.pdf"), &[]);
+        assert!(bib.starts_with("@misc{attention_is_all_you_need,"));
+        assert!(bib.contains("title = {Attention Is All You Need}"));
+        assert!(bib.contains("Local file: Attention Is All You Need.pdf"));
     }
 }

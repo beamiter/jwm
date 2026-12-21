@@ -166,6 +166,12 @@ impl InputInjector {
         super::x11_keymap::KeymapTable::read(&self.conn)
     }
 
+    /// Ensure the server has processed XTEST before releasing temporary keycodes.
+    pub(super) fn sync(&self) -> Result<(), InputError> {
+        self.conn.sync()?;
+        Ok(())
+    }
+
     /// Inject one operation and flush it to the X server.
     ///
     /// XTEST's `time` field is a delay in milliseconds, not the source X event

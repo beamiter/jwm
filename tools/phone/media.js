@@ -1,0 +1,250 @@
+// The HTTPS relay carries a byte stream, not HTTP chunks as messages. Split
+// headers and coalesced frames are both common on mobile networks.
+const HEADER = 24;
+const MAX_UNIT = 4 * 1024 * 1024;
+
+export async function* records(reader) {
+  let packet = new Uint8Array(HEADER);
+  let offset = 0;
+  let header = null;
+  let started = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("stream closed");
+      const received = performance.now();
+      for (let at = 0; at < value.length;) {
+        const take = Math.min(value.length - at, packet.length - offset);
+        packet.set(value.subarray(at, at + take), offset);
+        offset += take;
+        at += take;
+        if (offset !== packet.length) continue;
+        if (!header) {
+          header = new DataView(packet.buffer);
+          started = received;
+          const length = header.getUint32(0);
+          if (length > MAX_UNIT) throw new Error("oversize frame");
+          packet = new Uint8Array(length);
+          offset = 0;
+          if (length) continue;
+        }
+        yield { header, data: packet, transferMs: received - started };
+        packet = new Uint8Array(HEADER);
+        offset = 0;
+        header = null;
+      }
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
+async function* receive(owner, signal) {
+  const headers = { Authorization: "Bearer " + owner.token, "Content-Type": "application/json" };
+  if (owner.layout) headers["X-JWM-Layout"] = "1";
+  const response = await fetch("/stream", {
+    method: "POST", headers, mode: "same-origin", credentials: "omit", redirect: "error",
+    cache: "no-store", referrerPolicy: "same-origin", signal,
+  });
+  if (response.status !== 200) {
+    yield { status: response.status };
+    return;
+  }
+  yield* records(response.body.getReader());
+}
+
+export async function play(owner, canvas, controller, current, feedback) {
+  const config = { codec: owner.video, optimizeForLatency: true };
+  const supported = await VideoDecoder.isConfigSupported(config);
+  if (!supported.supported) return 415;
+  const active = () => current() && !controller.signal.aborted;
+  const relay = new AbortController();
+  let local = null, timer;
+  const cancel = () => {
+    clearTimeout(timer);
+    relay.abort();
+    local?.close();
+    owner.directInput = null;
+  };
+  if (!active()) return;
+  controller.signal.addEventListener("abort", cancel, { once: true });
+
+  // Keep the first route playing while testing a second one. A blocked UDP
+  // path, unsupported WebRTC or a full host must never stall initial video.
+  async function probe() {
+    if (!active() || relay.signal.aborted) return;
+    try {
+      const { connect } = await import("/direct.js");
+      if (!active() || relay.signal.aborted) return;
+      const path = await connect(owner, controller.signal);
+      if (!active() || relay.signal.aborted) return path.close();
+      local = path;
+      relay.abort();
+    } catch {
+      if (!active() || relay.signal.aborted) return;
+      owner.directRetry = performance.now() + 60000;
+      timer = setTimeout(probe, 60000);
+    }
+  }
+  function firstPaint() {
+    if (owner.services.direct && typeof RTCPeerConnection !== "undefined") {
+      timer = setTimeout(probe, Math.max(0, owner.directRetry - performance.now()));
+    }
+  }
+  try {
+    try {
+      const code = await render(owner, canvas, relay, active, config, feedback, firstPaint);
+      if (!local || !active()) return code;
+    } catch (error) {
+      if (!local || !active()) throw error;
+    }
+    const { code } = await local.call("start");
+    if (code !== 204) throw new Error("upgrade rejected");
+    const connected = () => {
+      owner.directInput = action => local.call("input", action);
+      document.getElementById("route").textContent = "局域网直连";
+    };
+    return await render(owner, canvas, controller, current, config,
+      data => local.call("feedback", data), connected, local.reader);
+  } catch (error) {
+    if (local) {
+      owner.directFailed = true;
+    }
+    throw error;
+  } finally {
+    controller.signal.removeEventListener("abort", cancel);
+    cancel();
+  }
+}
+
+async function render(owner, canvas, controller, current, config, feedback, firstPaint, reader) {
+  delete canvas.dataset.target;
+  delete canvas.dataset.fps;
+  owner.stats = null;
+  const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
+  if (!ctx) throw new Error("no canvas");
+  const signal = controller.signal;
+  let timer, paintTimer, receiptTimer, sending = false, decoded = 0, stream = 0, frames = 0;
+  let delay = 0, fastest = Infinity, at = performance.now(), bytes = 0;
+  const rates = [];
+  const live = () => current() && !signal.aborted;
+  const timeout = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), 3900);
+  };
+  // Acknowledge only painted frames. Never let a burst of receipts starve
+  // gestures for an HTTP connection. Heartbeats also renew an idle stream.
+  const confirm = async () => {
+    receiptTimer = null;
+    if (sending || !live() || !decoded) return;
+    sending = true;
+    const sequence = decoded;
+    const sent = performance.now();
+    try {
+      // Only use recent samples. Browsers and proxies may combine a whole
+      // picture into one read, in which case there is no timing signal.
+      const speeds = rates.filter(sample => sent - sample.at < 1800)
+        .map(sample => sample.kbps).sort((a, b) => a - b);
+      const rate = speeds[Math.floor(speeds.length / 2)] || 0;
+      const { code } = await feedback({ stream, sequence, delay, queue: decoder.decodeQueueSize, rate });
+      if (!live()) return;
+      if (code === 401 || code === 423 || code === 410 || (reader && !code)) return controller.abort();
+      if (code === 204) owner.requestMs = Math.round(performance.now() - sent);
+    } catch {
+      // The next receipt also covers this one. Server credit bounds retries.
+    } finally {
+      sending = false;
+      if (decoded !== sequence && live()) scheduleReceipt();
+    }
+  };
+  const scheduleReceipt = () => {
+    if (!receiptTimer && !sending) receiptTimer = setTimeout(confirm, 85);
+  };
+  const decoder = new VideoDecoder({
+    output(frame) {
+      try {
+        if (!live()) return;
+        const w = frame.displayWidth, h = frame.displayHeight;
+        if (!w || !h || w > 1280 || h > 960) return controller.abort();
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+          document.getElementById("resolution").textContent = w + " × " + h;
+        }
+        ctx.drawImage(frame, 0, 0);
+        canvas.hidden = false;
+        if (firstPaint) {
+          clearTimeout(paintTimer);
+          firstPaint();
+          firstPaint = null;
+        }
+        decoded = frame.timestamp;
+        frames++;
+        scheduleReceipt();
+      } catch {
+        controller.abort();
+      } finally {
+        frame.close();
+      }
+    },
+    error() { controller.abort(); },
+  });
+  try {
+    decoder.configure(config);
+    timeout();
+    // Some mobile decoders accept a codec but never produce a first frame.
+    // Heartbeats alone must not keep an old JPEG on screen indefinitely.
+    paintTimer = setTimeout(() => controller.abort(), 3200);
+    let expected = 1;
+    const source = reader ? records(reader) : receive(owner, signal);
+    for await (const { status, header, data, transferMs } of source) {
+      if (!live()) break;
+      if (status) return status;
+      const sequence = header.getUint32(8);
+      const kind = header.getUint16(16);
+      if (sequence !== expected++ || (stream && header.getUint32(4) !== stream)) {
+        throw new Error("video discontinuity");
+      }
+      stream = header.getUint32(4);
+      if (kind >= 400) return kind;
+      timeout();
+      const now = performance.now();
+      const difference = now - header.getUint32(12);
+      fastest = Math.min(difference, fastest);
+      delay = Math.round(difference - fastest);
+      if (kind === 0) {
+        if (!firstPaint && !decoder.decodeQueueSize) {
+          decoded = sequence;
+          scheduleReceipt();
+        }
+      } else {
+        if (decoder.decodeQueueSize >= 10 || delay > 1700) throw new Error("decoder behind");
+        if (data.length >= 2048 && transferMs > 0) {
+          rates.push({ at: now, kbps: Math.round(data.length * 8 / Math.max(1, transferMs)) });
+          if (rates.length > 5) rates.shift();
+        }
+        owner.imageBytes += data.length;
+        bytes += data.length;
+        decoder.decode(new EncodedVideoChunk({ type: kind === 1 ? "key" : "delta", timestamp: sequence, data }));
+      }
+      const elapsed = now - at;
+      if (elapsed >= 850) {
+        const fps = Math.round(frames * 1000 / elapsed);
+        const kbps = Math.round(bytes * 8 / elapsed);
+        const target = header.getUint16(18);
+        owner.stats = { fps, kbps, target, budget: header.getUint32(20) };
+        canvas.dataset.fps = String(fps);
+        canvas.dataset.target = String(target);
+        bytes = frames = 0;
+        at = now;
+      }
+    }
+    throw new Error("stream interrupted");
+  } finally {
+    clearTimeout(receiptTimer);
+    clearTimeout(paintTimer);
+    clearTimeout(timer);
+    controller.abort();
+    if (decoder.state !== "closed") decoder.close();
+  }
+}

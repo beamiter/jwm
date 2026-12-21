@@ -124,6 +124,8 @@ exit 0
             capture(window, 'failure')
             raise AssertionError((title, 'unexpected window', send('getwindowname', window))) from None
         capture(window, title)
+        if shots and current is source and title == 'Set up a computer' and not (shots / 'Controller.png').exists():
+            capture(window, 'Controller')
         return window
 
     def enter(value):
@@ -223,6 +225,16 @@ exit 0
             accept('Share one session?', *confirm)
 
         once()
+        dialog('Remote Control')
+        assert 'no host registered' in status()
+        setup()
+        accept('Share this desktop', 'Down')
+        accept('Desktop access', 'End')
+        accept('Sharing options', 'Down')
+        accept('Share clipboard', 'Down')
+        accept('Clipboard direction')
+        accept('Sharing options', 'End')
+        accept('Share one session?')  # customization is not consent
         dialog('Remote Control')
         assert 'no host registered' in status()
         once('Tab')
@@ -339,6 +351,7 @@ exit 0
         accept('Automatic sharing enabled')
         assert '"--display" "auto-single"' in unit.read_text()
         assert '--allow-input' in unit.read_text() and '--allow-clipboard' not in unit.read_text()
+        assert '--allow-audio' not in unit.read_text() and '--lan-listen' not in unit.read_text()
         assert '--monitor=' in unit.read_text() and '--once' not in unit.read_text()
         safe(unit.read_text())
         denied = Path(target['HOME']) / 'deny-disable'
@@ -402,6 +415,46 @@ exit 0
         assert calls.read_text()[len(before):].splitlines() == [
             '--user disable --now jwm-remote-host.service', '--user daemon-reload'] * 2
         held.rename(access)
+
+        # A custom background host can share sound and files independently
+        # of keyboard access. This login uses a fake systemd manager.
+        setup()
+        accept('Share this desktop', 'End')
+        accept('Desktop access', 'End')
+        accept('Sharing options', 'Down')
+        accept('Share clipboard', 'End')
+        accept('Clipboard direction', 'Down')
+        # The sound toggle closes and recreates a dialog with the same title.
+        # XIDs can be reused; wait for destruction rather than a different ID.
+        old = int(dialog('Sharing options'))
+        observer = xdisplay.Display(current['DISPLAY'])
+        try:
+            window = observer.create_resource_object('window', old)
+            window.change_attributes(event_mask=X.StructureNotifyMask)
+            observer.sync()
+
+            def old_dialog_destroyed():
+                while observer.pending_events():
+                    event = observer.next_event()
+                    if event.type == X.DestroyNotify and event.window.id == old:
+                        return True
+                return False
+
+            send('key', 'End', 'Up', 'Return')
+            wait('original Sharing options window was destroyed', old_dialog_destroyed)
+        finally:
+            observer.close()
+        accept('Sharing options', 'End')
+        accept('Enable automatic sharing?', 'Tab')
+        accept('Automatic sharing enabled')
+        settings = unit.read_text()
+        assert '--allow-audio' in settings and '--allow-clipboard' in settings
+        assert '"--clipboard-mode" "all"' in settings and '"--clipboard-direction" "from-host"' in settings
+        assert '--allow-input' not in settings and '--lan-listen' not in settings
+        setup('End')
+        accept('Turn off background sharing?', 'Tab')
+        accept('Automatic sharing off')
+        assert not unit.exists()
 
         # A lock must close both the relay registration and its picker without
         # reopening a keyboard-grabbing modal above a lock screen.

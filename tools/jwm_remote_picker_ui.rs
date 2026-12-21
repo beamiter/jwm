@@ -21,7 +21,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[path = "jwm_remote_phone_window.rs"]
 mod phone_window;
-pub use phone_window::PhoneWindow;
+pub use phone_window::{PhoneCode, PhoneWindow};
 
 #[path = "jwm_remote_hub.rs"]
 mod hub;
@@ -56,10 +56,21 @@ pub fn choose(title: &str, rows: &[String]) -> RemoteResult<Option<usize>> {
 }
 
 pub fn choose_at(title: &str, rows: &[String], selected: usize) -> RemoteResult<Option<usize>> {
+    choose_with_shortcuts(title, rows, selected, vec![])
+}
+
+/// Use the same Ctrl bindings in the Hub and in nested device lists.
+pub fn choose_with_shortcuts(
+    title: &str,
+    rows: &[String],
+    selected: usize,
+    shortcuts: Vec<(usize, u8, &'static str)>,
+) -> RemoteResult<Option<usize>> {
     if rows.is_empty() {
         return Ok(None);
     }
     let mut dialog = choices(title, rows, selected, false)?;
+    dialog.shortcuts = shortcuts;
     match dialog.run(&[])? {
         Answer::Choice(index) => Ok(Some(index)),
         _ => Ok(None),
@@ -311,7 +322,7 @@ impl<'a> Dialog<'a> {
         if message.len() > 24 * 1024 {
             return Err(invalid("Remote prompt exceeds 24 KiB").into());
         }
-        let (conn, screen_index) = x11rb::connect(None)?;
+        let (conn, screen_index) = xbar_core::x11_connection::connect(None)?;
         let screen = &conn.setup().roots[screen_index];
         let monitor = placement_monitor(
             &conn,

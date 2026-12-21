@@ -88,10 +88,19 @@ fn query(access: &Access<'_>) -> RemoteResult<HostStatus> {
     // The fallback still requires the same relay key. Do not retry the
     // registration or wait for a viewer.
     let mut control = access.register(connect()?, HOST)?;
-    let result = control.expect_status(WAITING);
-    let _ = control.socket().shutdown(std::net::Shutdown::Both);
-    match result {
-        Ok(()) => Ok(HostStatus::Free),
+    match control.expect_status(WAITING) {
+        Ok(()) => {
+            // Legacy servers may poll a waiting host for one full tick
+            // before noticing its FIN. A new desktop can start immediately
+            // after this check. Do not report the ID as free while our own
+            // probe still holds it. The socket retains its setup timeout.
+            let socket = control.socket();
+            socket.shutdown(std::net::Shutdown::Write)?;
+            match socket.peek(&mut [0])? {
+                0 => Ok(HostStatus::Free),
+                _ => Err(invalid_response().into()),
+            }
+        }
         Err(error)
             if error.downcast_ref::<io::Error>().map(io::Error::kind)
                 == Some(io::ErrorKind::AddrInUse) =>

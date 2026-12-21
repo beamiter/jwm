@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, Read, Write};
 
 const MAX_HEADERS: u64 = 8192;
-const MAX_BODY: usize = 1024;
+pub(super) const MAX_BODY: usize = 1024;
 
 // Do not derive Debug: the body can contain a pairing PIN.
 pub(super) struct Request {
@@ -13,18 +13,73 @@ pub(super) struct Request {
     // Last JPEG actually decoded by this phone. Zero requests a full image.
     pub(super) frame_id: Option<u32>,
     pub(super) save_data: bool,
+    pub(super) detail: bool,
     pub(super) check_layout: bool,
     pub(super) body: Vec<u8>,
     pub(super) keep_alive: bool,
 }
 
+#[derive(Debug)]
+pub(super) struct Rejection {
+    status: u16,
+    is_get: bool,
+}
+
+impl Rejection {
+    pub(super) fn respond(self, stream: &mut impl Write) -> io::Result<()> {
+        // Safari renders an empty 4xx as a completely blank tab. Keep this
+        // page independent of assets and never echo the request URL or headers.
+        if self.is_get {
+            let hint = match self.status {
+                404 => "地址有误，请核对端口和路径，去掉链接末尾多余的字符。",
+                403 => "请将电脑上显示的完整 HTTPS 地址直接粘贴到浏览器的地址栏中打开。",
+                _ => "请在手机的系统浏览器中重新打开电脑上显示的完整 HTTPS 地址。",
+            };
+            let page = format!(
+                r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>JWM Remote · 无法打开</title>
+<main><p>JWM Remote · HTTP {}</p><h1>无法打开手机遥控</h1>
+<p>{hint}</p><p>请保持电脑上的手机共享窗口开启，并使用原来配对的浏览器。</p></main></html>"#,
+                self.status
+            );
+            respond(
+                stream,
+                self.status,
+                "text/html; charset=utf-8",
+                page.as_bytes(),
+                false,
+                None,
+            )?;
+        } else {
+            respond(stream, self.status, "text/plain", &[], false, None)?;
+        }
+        Ok(())
+    }
+}
+
 // The caller owns a single buffered reader for the connection. A new one for
 // each request could discard the start of the next request after read-ahead.
-pub(super) fn read_request(stream: &mut impl BufRead, authority: &str) -> Result<Request, u16> {
+pub(super) fn read_request(
+    stream: &mut impl BufRead,
+    authority: &str,
+) -> Result<Request, Rejection> {
     let mut head = Vec::new();
+    parse_request(stream, authority, &mut head).map_err(|status| Rejection {
+        status,
+        is_get: head.starts_with(b"GET "),
+    })
+}
+
+fn parse_request(
+    stream: &mut impl BufRead,
+    authority: &str,
+    head: &mut Vec<u8>,
+) -> Result<Request, u16> {
     let mut bounded = stream.by_ref().take(MAX_HEADERS);
     loop {
-        let n = bounded.read_until(b'\n', &mut head).map_err(|_| 400u16)?;
+        let n = bounded.read_until(b'\n', head).map_err(|_| 400u16)?;
         if n == 0 || !head.ends_with(b"\r\n") {
             return Err(if bounded.limit() == 0 { 431 } else { 400 });
         }
@@ -35,16 +90,22 @@ pub(super) fn read_request(stream: &mut impl BufRead, authority: &str) -> Result
 
     let mut fields = [httparse::EMPTY_HEADER; 48];
     let mut request = httparse::Request::new(&mut fields);
-    match request.parse(&head) {
+    match request.parse(head) {
         Ok(httparse::Status::Complete(n)) if n == head.len() && request.version == Some(1) => {}
         Err(httparse::Error::TooManyHeaders) => return Err(431),
         _ => return Err(400),
     }
     let method = request.method.ok_or(400u16)?;
-    let path = request.path.ok_or(400u16)?;
+    let path = match request.path.ok_or(400u16)? {
+        "/connect/" => "/connect",
+        path => path,
+    };
     let expected = match path {
-        "/" | "/connect" | "/phone.js" | "/phone.css" => "GET",
-        "/challenge" | "/pair" | "/frame" | "/input" | "/disconnect" => "POST",
+        "/" | "/connect" | "/phone.js" | "/media.js" | "/direct.js" | "/phone.css"
+        | "/app.webmanifest" | "/offline.js" | "/icon-192.png" | "/icon-512.png"
+        | "/transfer.js" => "GET",
+        "/challenge" | "/pair" | "/frame" | "/stream" | "/feedback" | "/input" | "/disconnect"
+        | "/clipboard" | "/files" | "/audio" | "/wake" | "/join" | "/direct" => "POST",
         _ => return Err(404),
     };
     if method != expected {
@@ -79,6 +140,19 @@ pub(super) fn read_request(stream: &mut impl BufRead, authority: &str) -> Result
         return Err(400);
     }
 
+    // A link opened from a different site can navigate to the public HTML
+    // document. Do not extend that exception to frames, assets or API calls.
+    let site_allowed = match header("Sec-Fetch-Site") {
+        None | Some(b"same-origin" | b"none") => true,
+        Some(b"cross-site" | b"same-site") => {
+            method == "GET"
+                && matches!(path, "/" | "/connect")
+                && header("Sec-Fetch-Mode") == Some(b"navigate")
+                && header("Sec-Fetch-Dest") == Some(b"document")
+                && header("Authorization").is_none()
+        }
+        _ => false,
+    };
     // Browsers may omit Origin on GET and Fetch Metadata on older phones.
     let origin = format!("https://{authority}");
     if header("Host") != Some(authority.as_bytes())
@@ -86,10 +160,7 @@ pub(super) fn read_request(stream: &mut impl BufRead, authority: &str) -> Result
             Some(value) => value != origin.as_bytes(),
             None => method == "POST",
         }
-        || !matches!(
-            header("Sec-Fetch-Site"),
-            None | Some(b"same-origin" | b"none")
-        )
+        || !site_allowed
     {
         return Err(403);
     }
@@ -148,15 +219,30 @@ pub(super) fn read_request(stream: &mut impl BufRead, authority: &str) -> Result
         Some(b"1") if path == "/frame" => true,
         _ => return Err(400),
     };
-    let check_layout = match header("X-JWM-Layout") {
+    let detail = match header("X-JWM-Detail") {
         None => false,
-        Some(b"1") if matches!(path, "/frame" | "/input") => true,
+        Some(b"1") if path == "/frame" && !save_data => true,
         _ => return Err(400),
     };
-    if length > MAX_BODY {
+    let check_layout = match header("X-JWM-Layout") {
+        None => false,
+        Some(b"1") if matches!(path, "/frame" | "/stream" | "/input" | "/direct") => true,
+        _ => return Err(400),
+    };
+    let limit = match path {
+        "/direct" => 16 * 1024,
+        "/files" | "/clipboard" => 200 * 1024, // one 128 KiB Base64 block or escaped 32 KiB text
+        _ => MAX_BODY,
+    };
+    if length > limit {
         return Err(413);
     }
-    if (length > 0) != matches!(path, "/pair" | "/input") {
+    if (length > 0)
+        != matches!(
+            path,
+            "/pair" | "/input" | "/feedback" | "/clipboard" | "/files" | "/wake" | "/direct"
+        )
+    {
         return Err(400);
     }
     let mut body = vec![0; length];
@@ -167,13 +253,31 @@ pub(super) fn read_request(stream: &mut impl BufRead, authority: &str) -> Result
         bearer,
         frame_id,
         save_data,
+        detail,
         check_layout,
         body,
-        // HTTP/1.1 defaults to persistence. Honor close, including lists
-        // containing it, and conservatively close on unknown extensions.
-        keep_alive: path != "/disconnect"
+        // WebKit can use a separate connection for each asset and the first
+        // frame. Release static GETs promptly on the relay. Keep
+        // API connections warm unless the client asks to close or disconnects.
+        keep_alive: method == "POST"
+            && !matches!(
+                path,
+                "/disconnect" | "/stream" | "/audio" | "/join" | "/direct"
+            )
             && header("Connection").is_none_or(|value| value.eq_ignore_ascii_case(b"keep-alive")),
     })
+}
+
+/// A stream occupies this TLS connection until the subscriber cancels or
+/// its grant expires. Each HTTP chunk may be split again by the browser.
+pub(super) fn start_stream(stream: &mut impl Write) -> io::Result<()> {
+    stream.write_all(
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\
+          Content-Type: application/octet-stream\r\nCache-Control: no-store, no-transform\r\n\
+          X-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\n\
+          Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\r\n",
+    )?;
+    stream.flush()
 }
 
 /// Returns whether another request can be served on this connection.
@@ -198,6 +302,7 @@ pub(super) fn respond(
         409 => "Conflict",
         413 => "Content Too Large",
         422 => "Unprocessable Content",
+        423 => "Locked",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -227,9 +332,11 @@ pub(super) fn respond(
          Referrer-Policy: same-origin\r\n\
          X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
+         Cross-Origin-Opener-Policy: same-origin\r\n\
          Cross-Origin-Resource-Policy: same-origin\r\n\
          Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; \
-         img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\
+         img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\
          {extra}{content}\r\n"
     );
     stream.write_all(headers.as_bytes())?;
@@ -254,7 +361,7 @@ mod tests {
     }
 
     fn parse(raw: &str) -> Result<Request, u16> {
-        read_request(&mut raw.as_bytes(), AUTHORITY)
+        read_request(&mut raw.as_bytes(), AUTHORITY).map_err(|err| err.status)
     }
 
     #[test]
@@ -270,6 +377,18 @@ mod tests {
         );
         assert_eq!(parse(&post("/frame", "", "")).unwrap().frame_id, None);
         assert_eq!(parse(&post("/disconnect", header, "")).err(), Some(400));
+    }
+
+    #[test]
+    fn detail_is_bounded_to_frames_and_excludes_data_saving() {
+        let header = "X-JWM-Detail: 1\r\n";
+        assert!(parse(&post("/frame", header, "")).unwrap().detail);
+        assert!(!parse(&post("/frame", "", "")).unwrap().detail);
+        assert_eq!(parse(&post("/input", header, "{}")).err(), Some(400));
+        for value in ["0", "2", "1\r\nX-JWM-Data-Saver: 1", "1\r\nX-JWM-Detail: 1"] {
+            let header = format!("X-JWM-Detail: {value}\r\n");
+            assert_eq!(parse(&post("/frame", &header, "")).err(), Some(400));
+        }
     }
 
     #[test]
@@ -305,11 +424,68 @@ mod tests {
             assert_eq!(request.path, path);
             assert!(request.body.is_empty());
             assert!(request.bearer.is_none());
+            assert!(!request.keep_alive, "idle {path} would hold a relay slot");
         }
         assert_eq!(get("/frame").err(), Some(405));
         assert_eq!(get("/?pin=secret").err(), Some(404));
         assert_eq!(get("/../phone.js").err(), Some(404));
         assert_eq!(parse(&post("/", "", "")).err(), Some(405));
+    }
+
+    #[test]
+    fn external_links_only_open_top_level_phone_documents() {
+        let nav = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n";
+        let get = |path: &str, headers: &str| {
+            parse(&format!(
+                "GET {path} HTTP/1.1\r\nHost: {AUTHORITY}\r\n{headers}\r\n"
+            ))
+        };
+        for site in ["cross-site", "same-site"] {
+            let headers = nav.replace("cross-site", site);
+            assert_eq!(get("/", &headers).unwrap().path, "/");
+            for path in ["/connect", "/connect/"] {
+                assert_eq!(get(path, &headers).unwrap().path, "/connect");
+            }
+        }
+        for path in ["/phone.js", "/phone.css"] {
+            assert_eq!(get(path, nav).err(), Some(403));
+        }
+        for headers in [
+            "Sec-Fetch-Site: cross-site\r\n".to_owned(),
+            nav.replace("navigate", "cors"),
+            nav.replace("document", "iframe"),
+            nav.replace("cross-site", "unknown"),
+            format!("{nav}Origin: https://other.invalid\r\n"),
+            format!("{nav}Authorization: Bearer test\r\n"),
+        ] {
+            assert_eq!(get("/connect", &headers).err(), Some(403));
+        }
+        for path in ["/challenge", "/pair", "/frame", "/input", "/disconnect"] {
+            assert_eq!(parse(&post(path, nav, "")).err(), Some(403));
+        }
+    }
+
+    #[test]
+    fn rejected_pages_give_safe_instructions_but_api_errors_stay_empty() {
+        let reject = |raw: &str| {
+            let rejection = read_request(&mut raw.as_bytes(), AUTHORITY).err().unwrap();
+            let mut wire = vec![];
+            rejection.respond(&mut wire).unwrap();
+            String::from_utf8(wire).unwrap()
+        };
+        for (path, status) in [("/connect?pin=secret", 404), ("/connect", 403)] {
+            let page = reject(&format!(
+                "GET {path} HTTP/1.1\r\nHost: {AUTHORITY}\r\nOrigin: null\r\n\r\n"
+            ));
+            assert!(page.starts_with(&format!("HTTP/1.1 {status} ")));
+            assert!(page.contains("Content-Type: text/html; charset=utf-8"));
+            assert!(page.contains("Cache-Control: no-store"));
+            assert!(page.contains("frame-ancestors 'none'"));
+            assert!(page.contains("无法打开手机遥控"));
+            assert!(!page.contains("secret"));
+        }
+        let api = reject(&post("/challenge", "Sec-Fetch-Site: cross-site\r\n", ""));
+        assert!(api.ends_with("Content-Length: 0\r\n\r\n"));
     }
 
     #[test]
@@ -420,7 +596,10 @@ mod tests {
         assert!(second.keep_alive);
         assert_eq!(second.path, "/frame");
         assert!(second.bearer.is_none());
-        assert_eq!(read_request(&mut reader, AUTHORITY).err(), Some(403));
+        assert_eq!(
+            read_request(&mut reader, AUTHORITY).err().unwrap().status,
+            403
+        );
     }
 
     #[test]
@@ -453,6 +632,7 @@ mod tests {
         let output = String::from_utf8(data).unwrap();
         assert!(output.contains("Connection: close\r\n"));
         assert!(output.contains("Cache-Control: no-store\r\n"));
+        assert!(output.contains("Cross-Origin-Opener-Policy: same-origin\r\n"));
         assert!(output.contains("frame-ancestors 'none'"));
         assert!(output.ends_with("Content-Length: 3\r\n\r\njpg"));
         let mut empty = Vec::new();

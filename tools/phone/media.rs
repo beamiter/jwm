@@ -1,0 +1,499 @@
+//! Browser media has its own credit window. A TLS write completing only
+//! means the kernel accepted the bytes. A browser receipt, after decode,
+//! releases the credit. Slow receivers cannot queue unbounded old pictures.
+use super::session::Reply;
+use jwm::remote::{
+    RemoteResult,
+    phone_desktop::{PhoneVideo, VideoPreset},
+};
+use serde::Deserialize;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const HEARTBEAT: Duration = Duration::from_millis(450);
+const RECEIPT_LIMIT: Duration = Duration::from_secs(5);
+const MAX_UNCONFIRMED_BYTES: usize = 512 * 1024;
+const MAX_UNCONFIRMED: usize = 18;
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Receipt {
+    stream: u32,
+    sequence: u32,
+    // Milliseconds behind the fastest arrival on this stream, measured
+    // using differences between clocks, never their absolute origins.
+    delay: u32,
+    queue: u16,
+    // Recent measured picture delivery rate in kbps. A browser that only
+    // receives complete records cannot observe it and reports zero.
+    #[serde(default)]
+    rate: u32,
+}
+
+struct Pending {
+    sequence: u32,
+    sent: Instant,
+    size: usize,
+}
+
+// A single jitter spike shouldn't restart every promotion. Observe a full
+// interval with enough real pictures and at least 3/4 healthy receipts.
+struct Recovery {
+    start: Instant,
+    total: u32,
+    clear: u32,
+}
+
+struct Budget {
+    pending: VecDeque<Pending>,
+    last_receipt: Instant,
+    preset: VideoPreset,
+    changed: Instant,
+    recovery: Option<Recovery>,
+    promoted: bool,
+    retry: Option<(VideoPreset, Instant)>,
+}
+
+impl Budget {
+    fn new(now: Instant) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            last_receipt: now,
+            preset: VideoPreset::Normal,
+            changed: now,
+            recovery: None,
+            promoted: false,
+            retry: None,
+        }
+    }
+
+    fn has_credit(&self) -> bool {
+        // Bound the *time* in flight as well as bytes. In particular, do
+        // not fill a slow link with deltas behind an oversized IDR.
+        let bytes = (self.preset.kbps() as usize * 280 / 8).min(MAX_UNCONFIRMED_BYTES);
+        self.pending.len() < MAX_UNCONFIRMED
+            && self.pending.iter().map(|p| p.size).sum::<usize>() < bytes
+    }
+
+    fn can_promote(&self, rate: u32) -> bool {
+        use VideoPreset::*;
+        // A low queue on a healthy 480 kbps stream is not evidence that
+        // the next 1.4 Mbps tier will fit. Keep the receipt-based fallback
+        // when the transport coalesces every frame.
+        let next = match self.preset {
+            Constrained => Reduced,
+            Reduced => Normal,
+            Normal | Smooth => Smooth,
+        };
+        rate == 0 || rate >= next.kbps()
+    }
+
+    fn adapt(&mut self, now: Instant, congested: bool, clear: bool) {
+        use VideoPreset::*;
+        let next = if congested {
+            self.recovery = None;
+            if now.duration_since(self.changed) < Duration::from_millis(650) {
+                return;
+            }
+            if self.promoted && now.duration_since(self.changed) < Duration::from_secs(3) {
+                // This tier just filled the connection. Don't inject another
+                // large keyframe as soon as the lower rate starts working.
+                self.retry = Some((self.preset, now + Duration::from_secs(8)));
+            }
+            match self.preset {
+                Smooth => Normal,
+                Normal => Reduced,
+                Reduced | Constrained => Constrained,
+            }
+        } else {
+            if self.preset == Smooth {
+                return;
+            }
+            let window = self.recovery.get_or_insert(Recovery {
+                start: now,
+                total: 0,
+                clear: 0,
+            });
+            window.total += 1;
+            window.clear += u32::from(clear);
+            if now.duration_since(window.start) < Duration::from_secs(3) {
+                return;
+            }
+            let healthy = window.total >= 6 && window.clear * 4 >= window.total * 3;
+            self.recovery = None;
+            if !healthy {
+                return;
+            }
+            match self.preset {
+                Constrained => Reduced,
+                Reduced => Normal,
+                Normal | Smooth => Smooth,
+            }
+        };
+        if !congested
+            && self
+                .retry
+                .is_some_and(|(preset, at)| preset == next && now < at)
+        {
+            return;
+        }
+        if self.preset != next {
+            self.promoted = !congested;
+            self.preset = next;
+            self.changed = now;
+        }
+    }
+
+    fn confirm(&mut self, receipt: Receipt, now: Instant) -> bool {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|p| p.sequence == receipt.sequence)
+        else {
+            return false;
+        };
+        let age = now.saturating_duration_since(self.pending[index].sent);
+        let pictures = self.pending.drain(..=index).any(|p| p.size > HEADER);
+        self.last_receipt = now;
+        if !pictures {
+            // Idle heartbeats release credit, but do not measure throughput.
+            self.recovery = None;
+            return true;
+        }
+        let congested =
+            receipt.delay > 200 || receipt.queue > 4 || age > Duration::from_millis(420);
+        // Account for browser receipt batching (85 ms) and a typical
+        // 100 ms round trip in addition to decoding and scheduling jitter.
+        let clear = receipt.delay < 125
+            && receipt.queue <= 1
+            && age < Duration::from_millis(265)
+            && self.can_promote(receipt.rate);
+        self.adapt(now, congested, clear);
+        true
+    }
+}
+
+// One Arc per subscriber. Only the worker holds a strong reference. A
+// replacement, disconnect or revocation invalidates it on the owner thread.
+pub(super) struct Subscription {
+    pub(super) check_layout: bool,
+    id: u32,
+    budget: Mutex<Budget>,
+}
+
+impl Subscription {
+    pub(super) fn new(check_layout: bool) -> Arc<Self> {
+        Arc::new(Self {
+            check_layout,
+            id: rand::random::<u32>().max(1),
+            budget: Mutex::new(Budget::new(Instant::now())),
+        })
+    }
+
+    pub(super) fn feedback(&self, receipt: Receipt) -> bool {
+        self.id == receipt.stream && self.budget.lock().unwrap().confirm(receipt, Instant::now())
+    }
+}
+
+// Wire record, big endian. u32 payload bytes, u32 subscription, u32 sequence,
+// u32 capture milliseconds, u16 status/kind, u16 target fps, u32 target kb/s.
+// Kind 0 is an idle heartbeat, 1 an Annex B IDR, 2 a delta. HTTP status
+// codes inside an established stream end it without reusing stale pixels.
+const HEADER: usize = 24;
+const MAX_UNIT: usize = 4 * 1024 * 1024;
+
+// Occasionally put the header in its own transport chunk. The browser
+// can time the delivery of real picture bytes without padding, synthetic
+// traffic or synchronized clocks. Both paths use the same record format.
+pub(super) fn segments(record: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let split = record.len() >= HEADER + 2048
+        && u16::from_be_bytes([record[18], record[19]]) < 60
+        && record[11].is_multiple_of(4);
+    let (a, b) = record.split_at(if split { HEADER } else { record.len() });
+    [a, b].into_iter().filter(|part| !part.is_empty())
+}
+
+pub(super) struct Video {
+    pub(super) subscription: Arc<Subscription>,
+    encoder: Option<PhoneVideo>,
+    preset: VideoPreset,
+    sequence: u32,
+    revision: u64,
+    start: Instant,
+    last_packet: Option<Instant>,
+    pub(super) next: Instant,
+    pub(super) finished: bool,
+}
+
+impl Video {
+    pub(super) fn new(subscription: Arc<Subscription>) -> Self {
+        let start = Instant::now();
+        Self {
+            subscription,
+            encoder: None,
+            preset: VideoPreset::Normal,
+            sequence: 0,
+            revision: 0,
+            start,
+            last_packet: None,
+            next: start,
+            finished: false,
+        }
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        sample: impl FnOnce(&Arc<Subscription>, u64) -> RemoteResult<Reply>,
+    ) -> RemoteResult<Option<Vec<u8>>> {
+        let now = Instant::now();
+        if self.finished || now < self.next {
+            return Ok(None);
+        }
+        let preset = {
+            let mut budget = self.subscription.budget.lock().unwrap();
+            let elapsed = now.duration_since(budget.last_receipt);
+            if elapsed >= RECEIPT_LIMIT {
+                return Err("phone video receipt timeout".into());
+            }
+            if !budget.has_credit() {
+                if elapsed > Duration::from_millis(320) {
+                    budget.adapt(now, true, false);
+                }
+                self.next = now + Duration::from_millis(12);
+                return Ok(None);
+            }
+            budget.preset
+        };
+        self.next = now + Duration::from_secs_f64(1.0 / f64::from(preset.fps()));
+        let mut kind = 0u16;
+        let mut data = Vec::new();
+        match sample(&self.subscription, self.revision)? {
+            Reply::Pixels(revision, image) => {
+                if self.encoder.is_none() || self.preset != preset {
+                    self.encoder = Some(PhoneVideo::new(preset)?);
+                    self.preset = preset;
+                }
+                let encoder = self.encoder.as_mut().unwrap();
+                // If rate control skipped the frame, keep requesting the
+                // latest snapshot. Never lose the final change on idle.
+                if let Some((key, bytes)) = encoder.encode(&image)? {
+                    if bytes.is_empty() || bytes.len() > MAX_UNIT {
+                        return Err("invalid video unit".into());
+                    }
+                    kind = if key { 1 } else { 2 };
+                    self.revision = revision;
+                    data = bytes;
+                }
+            }
+            Reply::Status(204) => {}
+            Reply::Status(code) => {
+                kind = code;
+                self.finished = true;
+            }
+            _ => return Err("invalid phone video reply".into()),
+        };
+        if kind == 0
+            && self
+                .last_packet
+                .is_some_and(|t| now.duration_since(t) < HEARTBEAT)
+        {
+            return Ok(None);
+        }
+        self.last_packet = Some(now);
+        self.sequence += 1;
+        let mut packet = Vec::with_capacity(HEADER + data.len());
+        packet.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        packet.extend_from_slice(&self.subscription.id.to_be_bytes());
+        packet.extend_from_slice(&self.sequence.to_be_bytes());
+        packet
+            .extend_from_slice(&(now.duration_since(self.start).as_millis() as u32).to_be_bytes());
+        packet.extend_from_slice(&kind.to_be_bytes());
+        packet.extend_from_slice(&(preset.fps() as u16).to_be_bytes());
+        packet.extend_from_slice(&preset.kbps().to_be_bytes());
+        packet.extend_from_slice(&data);
+        self.subscription
+            .budget
+            .lock()
+            .unwrap()
+            .pending
+            .push_back(Pending {
+                sequence: self.sequence,
+                sent: now,
+                size: packet.len(),
+            });
+        Ok(Some(packet))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_real_outstanding_receipt_returns_credit() {
+        let now = Instant::now();
+        let mut budget = Budget::new(now);
+        let receipt = Receipt {
+            stream: 7,
+            sequence: 2,
+            delay: 0,
+            queue: 0,
+            rate: 0,
+        };
+        for sequence in 1..=2 {
+            budget.pending.push_back(Pending {
+                sequence,
+                sent: now,
+                size: MAX_UNCONFIRMED_BYTES / 2,
+            });
+        }
+        assert!(!budget.has_credit());
+        assert!(!budget.confirm(
+            Receipt {
+                sequence: 3,
+                ..receipt
+            },
+            now
+        ));
+        assert!(!budget.has_credit());
+        assert!(budget.confirm(receipt, now));
+        assert!(budget.has_credit());
+        assert!(!budget.confirm(receipt, now));
+    }
+
+    #[test]
+    fn a_slow_link_does_not_queue_deltas_behind_a_large_keyframe() {
+        let now = Instant::now();
+        let mut budget = Budget::new(now);
+        budget.pending.push_back(Pending {
+            sequence: 1,
+            sent: now,
+            size: 62_000,
+        });
+        assert!(budget.has_credit());
+        budget.preset = VideoPreset::Reduced;
+        assert!(!budget.has_credit());
+        budget.preset = VideoPreset::Constrained;
+        assert!(!budget.has_credit());
+    }
+
+    #[test]
+    fn low_delay_alone_does_not_overrun_measured_capacity() {
+        let now = Instant::now();
+        let mut budget = Budget::new(now);
+        budget.preset = VideoPreset::Constrained;
+        for sequence in 1..=34 {
+            let sent = now + Duration::from_millis(u64::from(sequence) * 200);
+            budget.pending.push_back(Pending {
+                sequence,
+                sent,
+                size: 4096,
+            });
+            let receipt = Receipt {
+                stream: 7,
+                sequence,
+                delay: 30,
+                queue: 0,
+                rate: if sequence <= 16 { 850 } else { 1700 },
+            };
+            assert!(budget.confirm(receipt, sent + Duration::from_millis(170)));
+            if sequence <= 16 {
+                assert_eq!(budget.preset, VideoPreset::Constrained);
+            }
+        }
+        assert_eq!(budget.preset, VideoPreset::Reduced);
+    }
+
+    #[test]
+    fn timing_a_sample_preserves_the_original_stream_bytes() {
+        let mut record = vec![1; HEADER + 4096];
+        record[8..12].copy_from_slice(&260_u32.to_be_bytes());
+        record[18..20].copy_from_slice(&24_u16.to_be_bytes());
+        let blocks: Vec<_> = segments(&record).collect();
+        assert_eq!(blocks[0].len(), HEADER);
+        assert_eq!(blocks.concat(), record);
+        record[19] = 60;
+        assert_eq!(segments(&record).count(), 1);
+        assert_eq!(segments(&record[..HEADER]).count(), 1);
+    }
+
+    #[test]
+    fn downgrade_quickly_and_wait_for_sustained_recovery() {
+        let start = Instant::now();
+        let mut budget = Budget::new(start);
+        let at = |ms| start + Duration::from_millis(ms);
+        budget.adapt(at(700), true, false);
+        assert_eq!(budget.preset, VideoPreset::Reduced);
+        budget.adapt(at(800), true, false);
+        assert_eq!(budget.preset, VideoPreset::Reduced);
+        budget.adapt(at(1400), true, false);
+        assert_eq!(budget.preset, VideoPreset::Constrained);
+        for i in 0..=15 {
+            budget.adapt(at(1500 + i * 200), false, i % 2 == 0);
+        }
+        assert_eq!(budget.preset, VideoPreset::Constrained);
+        for (start, expected) in [
+            (4700, VideoPreset::Reduced),
+            (7900, VideoPreset::Normal),
+            (11100, VideoPreset::Smooth),
+        ] {
+            for i in 0..=15 {
+                budget.adapt(at(start + i * 200), false, i % 5 != 2);
+            }
+            assert_eq!(budget.preset, expected);
+        }
+    }
+
+    #[test]
+    fn failed_upgrade_backs_off_without_blocking_a_lower_tier() {
+        let start = Instant::now();
+        let mut budget = Budget::new(start);
+        let at = |ms| start + Duration::from_millis(ms);
+        for i in 0..=15 {
+            budget.adapt(at(i * 200), false, true);
+        }
+        assert_eq!(budget.preset, VideoPreset::Smooth);
+        budget.adapt(at(4000), true, false);
+        budget.adapt(at(4800), true, false);
+        assert_eq!(budget.preset, VideoPreset::Reduced);
+        for i in 0..=15 {
+            budget.adapt(at(5000 + i * 200), false, true);
+        }
+        assert_eq!(budget.preset, VideoPreset::Normal);
+        for i in 0..=15 {
+            budget.adapt(at(8200 + i * 200), false, true);
+        }
+        assert_eq!(budget.preset, VideoPreset::Normal);
+        for i in 0..=15 {
+            budget.adapt(at(11400 + i * 200), false, true);
+        }
+        assert_eq!(budget.preset, VideoPreset::Smooth);
+    }
+
+    #[test]
+    fn heartbeat_only_intervals_do_not_raise_the_video_rate() {
+        let start = Instant::now();
+        let mut budget = Budget::new(start);
+        for sequence in 1..=12 {
+            let sent = start + Duration::from_millis(u64::from(sequence) * 450);
+            budget.pending.push_back(Pending {
+                sequence,
+                sent,
+                size: HEADER,
+            });
+            assert!(budget.confirm(
+                Receipt {
+                    stream: 7,
+                    sequence,
+                    delay: 0,
+                    queue: 0,
+                    rate: 0,
+                },
+                sent + Duration::from_millis(100)
+            ));
+        }
+        assert_eq!(budget.preset, VideoPreset::Normal);
+        assert!(budget.pending.is_empty());
+    }
+}

@@ -9,13 +9,164 @@ use std::{
     ffi::OsString,
     fs::{self, DirBuilder, OpenOptions},
     io,
+    ops::Range,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
+
+const MAX_CACHED_VECTOR_SPACES: usize = 2;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct VectorCacheKey {
+    revision: [u8; 32],
+    topology: [u8; 32],
+    model: [u8; 32],
+    retained: bool,
+    dims: usize,
+}
+
+struct CachedDoc {
+    key: DocumentKey,
+    version: [u8; 56],
+    kind: Option<Kind>,
+    chunk_range: Range<usize>,
+}
+
+struct CachedChunk {
+    page: u32,
+    start: usize,
+    end: usize,
+    pdf_digest: Option<[u8; 32]>,
+}
+
+struct CachedVectorSpace {
+    key: VectorCacheKey,
+    docs: Vec<CachedDoc>,
+    chunks: Vec<CachedChunk>,
+    vectors: Vec<f32>,
+}
+
+fn vector_cache() -> &'static Mutex<Vec<Arc<CachedVectorSpace>>> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<CachedVectorSpace>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn lookup_vector_space(key: VectorCacheKey) -> Option<Arc<CachedVectorSpace>> {
+    let mut guard = vector_cache().lock().ok()?;
+    let pos = guard.iter().position(|entry| entry.key == key)?;
+    let entry = guard.remove(pos);
+    guard.push(entry.clone());
+    Some(entry)
+}
+
+fn store_vector_space(space: Arc<CachedVectorSpace>) {
+    if let Ok(mut guard) = vector_cache().lock() {
+        guard.retain(|entry| entry.key != space.key);
+        if guard.len() >= MAX_CACHED_VECTOR_SPACES {
+            guard.remove(0);
+        }
+        guard.push(space);
+    }
+}
+
+fn load_vector_space(
+    db: &Connection,
+    key: VectorCacheKey,
+    cancel: &Cancellation,
+) -> Result<Arc<CachedVectorSpace>, SemanticError> {
+    let has_pdf_witnesses = key.retained
+        && db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pdf_witnesses')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let sql = if has_pdf_witnesses {
+        "SELECT c.root,c.relative,c.version,c.page,c.start,c.end,c.vector,p.digest
+         FROM chunks c LEFT JOIN pdf_witnesses p
+           ON p.root=c.root AND p.relative=c.relative AND p.page=c.page AND p.start=c.start
+          AND p.version=c.version AND p.end=c.end
+         ORDER BY c.root,c.relative,c.page,c.start"
+    } else {
+        "SELECT root,relative,version,page,start,end,vector,NULL
+         FROM chunks ORDER BY root,relative,page,start"
+    };
+    let expected_bytes = key.dims * size_of::<f32>();
+    let mut statement = db.prepare(sql)?;
+    let mut rows = statement.query([])?;
+    let mut docs: Vec<CachedDoc> = Vec::new();
+    let mut chunks: Vec<CachedChunk> = Vec::new();
+    let mut vectors: Vec<f32> = Vec::new();
+    while let Some(row) = rows.next()? {
+        check_active(cancel)?;
+        let root = row.get::<_, u32>(0)? as usize;
+        let relative = row
+            .get_ref(1)?
+            .as_blob()
+            .map_err(|_| SemanticError::InvalidCache)?;
+        let version: [u8; 56] = row.get(2)?;
+        let same_doc = docs.last().is_some_and(|doc| {
+            doc.key.root == root && doc.key.relative.as_os_str().as_bytes() == relative
+        });
+        if same_doc {
+            if docs.last().is_some_and(|doc| doc.version != version) {
+                return Err(SemanticError::InvalidCache);
+            }
+        } else {
+            let rel_path = PathBuf::from(OsString::from_vec(relative.to_vec()));
+            let doc_kind = Kind::of_research_path(&rel_path);
+            let start_idx = chunks.len();
+            docs.push(CachedDoc {
+                key: DocumentKey {
+                    root,
+                    relative: rel_path,
+                },
+                version,
+                kind: doc_kind,
+                chunk_range: start_idx..start_idx,
+            });
+        }
+        let bytes = row
+            .get_ref(6)?
+            .as_blob()
+            .map_err(|_| SemanticError::InvalidCache)?;
+        if bytes.len() != expected_bytes {
+            return Err(SemanticError::InvalidCache);
+        }
+        let (lanes, _) = bytes.as_chunks::<4>();
+        vectors.reserve(key.dims);
+        for chunk in lanes {
+            let val = f32::from_le_bytes(*chunk);
+            if !val.is_finite() {
+                return Err(SemanticError::InvalidCache);
+            }
+            vectors.push(val);
+        }
+        let page: u32 = row.get(3)?;
+        let start = row.get::<_, u32>(4)? as usize;
+        let end = row.get::<_, u32>(5)? as usize;
+        let pdf_digest: Option<[u8; 32]> = row.get(7)?;
+        chunks.push(CachedChunk {
+            page,
+            start,
+            end,
+            pdf_digest,
+        });
+        if let Some(doc) = docs.last_mut() {
+            doc.chunk_range.end = chunks.len();
+        }
+    }
+    Ok(Arc::new(CachedVectorSpace {
+        key,
+        docs,
+        chunks,
+        vectors,
+    }))
+}
 
 const CHUNKS: &str = "(root INTEGER NOT NULL, relative BLOB NOT NULL, version BLOB NOT NULL,
     page INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, vector BLOB NOT NULL,
@@ -260,6 +411,71 @@ pub(super) fn nearest(
     cancel: &Cancellation,
     mut admit: impl FnMut(&Candidate) -> Result<bool, TextIndexError>,
 ) -> Result<Vec<Candidate>, SemanticError> {
+    let dims = query.len();
+    if let Some(pub_meta) = Publication::read(db)?
+        && dims > 0
+    {
+        let cache_key = VectorCacheKey {
+            revision: pub_meta.revision,
+            topology: pub_meta.topology,
+            model: pub_meta.model,
+            retained,
+            dims,
+        };
+        let space = if let Some(hit) = lookup_vector_space(cache_key) {
+            hit
+        } else {
+            let loaded = load_vector_space(db, cache_key, cancel)?;
+            store_vector_space(loaded.clone());
+            loaded
+        };
+        let mut candidates = Vec::new();
+        for doc in &space.docs {
+            check_active(cancel)?;
+            if kind.is_some_and(|want| doc.kind != Some(want)) {
+                continue;
+            }
+            let mut best: Option<DocumentBest> = None;
+            for idx in doc.chunk_range.clone() {
+                let offset = idx * dims;
+                let similarity = dot_product_f32(&space.vectors[offset..offset + dims], query);
+                if !similarity.is_finite() {
+                    return Err(SemanticError::InvalidCache);
+                }
+                let is_new_best = match best.as_mut() {
+                    Some(existing) => existing.record_similarity(similarity),
+                    None => true,
+                };
+                if is_new_best {
+                    let meta = &space.chunks[idx];
+                    let byte_range = meta.start..meta.end;
+                    let candidate = Candidate {
+                        key: doc.key.clone(),
+                        version: doc.version,
+                        part: if meta.page == 0 {
+                            SemanticPart::Text { byte_range }
+                        } else {
+                            SemanticPart::Pdf {
+                                page: meta.page,
+                                byte_range,
+                            }
+                        },
+                        pdf_digest: meta.pdf_digest,
+                        similarity,
+                    };
+                    match best.as_mut() {
+                        Some(existing) => existing.candidate = candidate,
+                        None => best = Some(DocumentBest::new(candidate)),
+                    }
+                }
+            }
+            if let Some(doc_best) = best {
+                keep_best(&mut candidates, doc_best.into_candidate(), &mut admit)?;
+            }
+        }
+        return Ok(candidates);
+    }
+
     let has_pdf_witnesses = retained && db.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pdf_witnesses')",
         [],
@@ -347,6 +563,24 @@ pub(super) fn nearest(
         keep_best(&mut candidates, last.into_candidate(), &mut admit)?;
     }
     Ok(candidates)
+}
+
+#[inline]
+fn dot_product_f32(values: &[f32], query: &[f32]) -> f64 {
+    let mut acc = [0.0f64; 8];
+    let (pairs_v, tail_v) = values.as_chunks::<8>();
+    let (pairs_q, tail_q) = query.as_chunks::<8>();
+    for (v, q) in pairs_v.iter().zip(pairs_q) {
+        for lane in 0..8 {
+            acc[lane] += f64::from(v[lane]) * f64::from(q[lane]);
+        }
+    }
+    let mut total =
+        ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    for (&value, &query) in tail_v.iter().zip(tail_q) {
+        total += f64::from(value) * f64::from(query);
+    }
+    total
 }
 
 #[inline]

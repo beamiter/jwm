@@ -441,6 +441,30 @@ remove_jwm_cargo_bins() {
     done
 }
 
+# A per-user desktop ID shadows the system entry, even after a full upgrade.
+# Never run or print the command: its arguments can identify a private peer.
+warn_remote_launcher_override() {
+    local entry line helper in_entry=false
+    local pattern='^Exec=("/[^"]*/jwm-remote"|/[^[:space:]]*/jwm-remote)([[:space:]]|$)'
+    entry="$(target_user_data_home)/applications/jwm-remote.desktop"
+    [[ -f $entry && -r $entry ]] || return 0
+    while IFS= read -r line || [[ -n $line ]]; do
+        case "$line" in
+            '[Desktop Entry]') in_entry=true ;;
+            '['*) in_entry=false ;;
+            Exec=*)
+                [[ $in_entry == true && $line =~ $pattern ]] || continue
+                helper=${BASH_REMATCH[1]//\"/}
+                if [[ $helper != /usr/local/bin/jwm-remote && ! $helper -ef /usr/local/bin/jwm-remote ]]; then
+                    warn "Alt+R 的个人入口 jwm-remote.desktop 指向另一份远控程序，已保留原设置。"
+                    info "如需使用本次安装的版本，请将该入口的 Exec 和 TryExec 程序路径改为 /usr/local/bin/jwm-remote，保留连接参数。"
+                fi
+                break
+                ;;
+        esac
+    done < <(head -c 65536 -- "$entry" 2>/dev/null)
+}
+
 install_system_binary() {
     local src="$1"
     local dest_dir="$2"
@@ -1061,6 +1085,7 @@ build_and_install_jwm() {
     install_system_binary "$target_dir/jwm-support" /usr/local/bin
     install_system_binary "$target_dir/jwm-remote" /usr/local/bin
     sudo install -Dm644 "$PROJECT_ROOT/packaging/jwm-remote.desktop" /usr/local/share/applications/jwm-remote.desktop
+    warn_remote_launcher_override
     install_system_binary "$PROJECT_ROOT/scripts/jwm-toggle-sidebar-mode" /usr/local/bin
     install_system_binary "$PROJECT_ROOT/scripts/jwm-display-preview" /usr/local/bin
     sudo install -Dm644 "$PROJECT_ROOT/packaging/69-jwm-touchpad-gestures.rules" \

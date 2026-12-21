@@ -6,6 +6,7 @@ mod decimal;
 mod facts;
 mod measurement;
 mod ollama;
+mod openai;
 mod ordered;
 mod pdf_procedure;
 mod rerank;
@@ -45,7 +46,12 @@ pub use ollama::{
     LocalOllamaGenerator, LocalOllamaModelInfo, SynthesisOutcome, SynthesisTurn,
     discover_local_models,
 };
+pub use openai::{OpenAiCompatGenerator, discover_openai_models};
 pub use rerank::LocalReranker;
+
+pub const SYNTHESIS_MAX_SOURCES: usize = 16;
+pub const SYNTHESIS_MAX_SOURCE_BYTES: usize = 24_000;
+const SYNTHESIS_CHUNK_BYTES: usize = 1_600;
 
 const MAX_SOURCES: usize = 6;
 // Reserve the first half of the evidence slots for separate ranked documents.
@@ -1375,6 +1381,460 @@ struct TagDraft {
 struct SuggestionsDraft {
     summary: Vec<ClaimDraft>,
     tags: Vec<TagDraft>,
+}
+
+/// Built-in research task presets for the docked AI workbench.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResearchPreset {
+    Summary,
+    Compare,
+    ExtractTable,
+    StudyGuide,
+    Critique,
+}
+
+impl ResearchPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Summary,
+        Self::Compare,
+        Self::ExtractTable,
+        Self::StudyGuide,
+        Self::Critique,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Summary => "总结简报",
+            Self::Compare => "对比要点",
+            Self::ExtractTable => "提取表格",
+            Self::StudyGuide => "学习指南",
+            Self::Critique => "缺口审阅",
+        }
+    }
+
+    pub fn default_question(self) -> &'static str {
+        match self {
+            Self::Summary => "请基于当前资料生成一份结构化研究简报，提炼核心结论与关键数据。",
+            Self::Compare => "请对比这些资料中的核心观点、方法差异和指标变化。",
+            Self::ExtractTable => {
+                "请将资料中的关键实体、参数、指标或结论提取为清晰的 Markdown 表格。"
+            }
+            Self::StudyGuide => "请基于这些资料整理一份学习指南：核心概念、关键步骤与自测思考题。",
+            Self::Critique => "请审阅这些资料中的假设前提、局限性、未解问题或潜在矛盾。",
+        }
+    }
+
+    pub fn instruction(self) -> &'static str {
+        match self {
+            Self::Summary => {
+                "Produce a concise structured briefing with headings and bullet points. Cite every factual claim with [n]."
+            }
+            Self::Compare => {
+                "Compare methods, findings, pros/cons, and quantitative results across the provided passages. Use a compact Markdown comparison table where appropriate and cite every item with [n]."
+            }
+            Self::ExtractTable => {
+                "Extract the key structured facts, metrics, or attributes from the passages into a clean Markdown table, adding a Source column with [n] markers."
+            }
+            Self::StudyGuide => {
+                "Organize a practical study guide with: (1) Core Concepts, (2) Key Takeaways, and (3) Review Questions grounded strictly in the passages with [n] citations."
+            }
+            Self::Critique => {
+                "Identify explicit limitations, assumptions, open questions, or disagreements supported by the passages, citing each observation with [n]."
+            }
+        }
+    }
+}
+
+/// A numbered, source-located evidence passage prepared for grounded synthesis.
+#[derive(Clone, Debug)]
+pub struct SynthesisPassage {
+    pub id: u32,
+    pub label: String,
+    pub root: std::path::PathBuf,
+    pub relative: std::path::PathBuf,
+    pub page: Option<u32>,
+    pub range: Range<usize>,
+    pub text: String,
+}
+
+impl SynthesisPassage {
+    pub(crate) fn from_prepared(id: u32, passage: &VerifiedPassage) -> Self {
+        let loc = passage.location();
+        let rel = loc.relative_path().to_path_buf();
+        let name = rel
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rel.to_string_lossy().into_owned());
+        let page = loc.part().page();
+        let label = match page {
+            Some(p) => format!("{name} p.{p}"),
+            None => name,
+        };
+        Self {
+            id,
+            label,
+            root: loc.root_path().to_path_buf(),
+            relative: rel,
+            page,
+            range: loc.part().byte_range(),
+            text: passage.text().to_owned(),
+        }
+    }
+
+    pub fn to_citation_record(&self) -> crate::store::AiCitationRecord {
+        let snippet: String = self
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(160)
+            .collect();
+        crate::store::AiCitationRecord {
+            id: self.id,
+            root: self.root.clone(),
+            relative: self.relative.clone(),
+            page: self.page,
+            start: self.range.start,
+            end: self.range.end,
+            snippet,
+        }
+    }
+}
+
+/// Unified streaming backend supporting loopback Ollama (default) and optional
+/// user-configured OpenAI-compatible endpoints.
+pub enum SynthesisBackend {
+    Ollama(LocalOllamaGenerator),
+    OpenAiCompat(OpenAiCompatGenerator),
+}
+
+impl SynthesisBackend {
+    pub fn stream_synthesis(
+        &mut self,
+        question: &str,
+        history: &[SynthesisTurn],
+        passages: &[SynthesisPassage],
+        preset: Option<ResearchPreset>,
+        cancel: &Cancellation,
+        on_token: impl FnMut(&str),
+    ) -> Result<SynthesisOutcome, GenerationError> {
+        match self {
+            Self::Ollama(generator) => generator.stream_grounded_synthesis_passages(
+                question, history, passages, preset, cancel, on_token,
+            ),
+            Self::OpenAiCompat(generator) => generator.stream_grounded_synthesis_passages(
+                question, history, passages, preset, cancel, on_token,
+            ),
+        }
+    }
+}
+
+/// Reformulate a short follow-up turn using the most recent user turn so hybrid
+/// search can retrieve relevant evidence even when the follow-up uses pronouns.
+pub fn contextualize_followup_query(question: &str, history: &[SynthesisTurn]) -> String {
+    let trimmed = question.trim();
+    if history.is_empty() || trimmed.len() >= 96 {
+        return trimmed.to_owned();
+    }
+    let Some(prev_user) = history
+        .iter()
+        .rev()
+        .find(|turn| turn.role == "user" && !turn.content.trim().is_empty())
+    else {
+        return trimmed.to_owned();
+    };
+    let prev: String = prev_user
+        .content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(96)
+        .collect();
+    if prev.is_empty() || trimmed.contains(&prev) {
+        return trimmed.to_owned();
+    }
+    let combined = format!("{prev} {trimmed}");
+    let mut bounded = String::new();
+    for ch in combined.chars() {
+        if bounded.len() + ch.len_utf8() > 240 {
+            break;
+        }
+        bounded.push(ch);
+    }
+    bounded
+}
+
+/// Build an expanded synthesis passage set (up to `SYNTHESIS_MAX_SOURCES` /
+/// `SYNTHESIS_MAX_SOURCE_BYTES`) from ranked search hits, or directly from
+/// authorized local documents when scoping to Current Document / Collection.
+pub fn prepare_synthesis_passages(
+    index: &SemanticIndex<'_>,
+    store: &Store,
+    space: SpaceId,
+    query: &str,
+    hits: &[TextHit],
+    evidence: &[SemanticEvidence],
+    cancel: &Cancellation,
+) -> Result<Vec<SynthesisPassage>, AnswerError> {
+    let mut passages = Vec::new();
+    let mut used_bytes = 0usize;
+    let terms = crate::text_index::answer_query(query, MAX_QUESTION_BYTES)
+        .map(|(q, t)| (q.into_owned(), t))
+        .unwrap_or_else(|_| (query.trim().to_owned(), Vec::new()));
+    let mut seen_locs = HashSet::new();
+
+    for hit in hits.iter().take(MAX_CANDIDATES) {
+        check_active(cancel)?;
+        if passages.len() >= SYNTHESIS_MAX_SOURCES || used_bytes >= SYNTHESIS_MAX_SOURCE_BYTES {
+            break;
+        }
+        let sem = evidence.iter().find(|ev| {
+            ev.hit().root() == hit.root() && ev.hit().relative_path() == hit.relative_path()
+        });
+        let Some(AnswerPassages {
+            primary,
+            supplements,
+            reserve,
+            ..
+        }) = index.answer_passages(store, space, hit, (&terms.0, &terms.1), sem, cancel)?
+        else {
+            continue;
+        };
+        for cand in std::iter::once(primary)
+            .chain(supplements.into_iter().take(2))
+            .chain(reserve.into_iter().take(1))
+        {
+            if passages.len() >= SYNTHESIS_MAX_SOURCES {
+                break;
+            }
+            if used_bytes + cand.text.len() > SYNTHESIS_MAX_SOURCE_BYTES {
+                continue;
+            }
+            let loc = &cand.location;
+            let key = (
+                loc.root_path().to_path_buf(),
+                loc.relative_path().to_path_buf(),
+                loc.part().page(),
+                loc.part().byte_range().start,
+            );
+            if !seen_locs.insert(key) {
+                continue;
+            }
+            used_bytes += cand.text.len();
+            let id = passages.len() as u32 + 1;
+            let rel = loc.relative_path().to_path_buf();
+            let name = rel
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rel.to_string_lossy().into_owned());
+            let page = loc.part().page();
+            let label = match page {
+                Some(p) => format!("{name} p.{p}"),
+                None => name,
+            };
+            passages.push(SynthesisPassage {
+                id,
+                label,
+                root: loc.root_path().to_path_buf(),
+                relative: rel,
+                page,
+                range: loc.part().byte_range(),
+                text: cand.text,
+            });
+        }
+    }
+    Ok(passages)
+}
+
+/// Extract synthesis passages directly from explicit authorized document paths
+/// (e.g., Current Document or Collection scope) without needing a prior search.
+pub fn prepare_document_synthesis_passages(
+    store: &Store,
+    space: SpaceId,
+    doc_paths: &[std::path::PathBuf],
+    query: &str,
+    cancel: &Cancellation,
+) -> Result<Vec<SynthesisPassage>, AnswerError> {
+    let roots = store.roots(space).map_err(TextIndexError::Store)?;
+    let query_terms: Vec<String> = query
+        .split(|ch: char| !ch.is_alphanumeric() && !('\u{3400}'..='\u{9fff}').contains(&ch))
+        .filter(|w| w.chars().count() >= 2)
+        .map(str::to_lowercase)
+        .take(16)
+        .collect();
+
+    let mut passages = Vec::new();
+    let mut used_bytes = 0usize;
+    let per_doc_cap = if doc_paths.len() <= 1 {
+        SYNTHESIS_MAX_SOURCES
+    } else if doc_paths.len() <= 4 {
+        4
+    } else {
+        2
+    };
+
+    for path in doc_paths.iter().take(SYNTHESIS_MAX_SOURCES) {
+        check_active(cancel)?;
+        if passages.len() >= SYNTHESIS_MAX_SOURCES || used_bytes >= SYNTHESIS_MAX_SOURCE_BYTES {
+            break;
+        }
+        let Some(root) = roots
+            .iter()
+            .filter(|r| path.starts_with(&r.path))
+            .max_by_key(|r| r.path.as_os_str().len())
+        else {
+            continue;
+        };
+        let Ok(relative) = path.strip_prefix(&root.path) else {
+            continue;
+        };
+        let name = relative
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| relative.to_string_lossy().into_owned());
+
+        // Handle PDFs via jwm_pdf batched extraction (up to 32 pages)
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        {
+            let Ok(file) = std::fs::File::open(path) else {
+                continue;
+            };
+            let is_cancelled = || cancel.check().is_err();
+            let Ok(pdf) = jwm_pdf::PdfDocument::open(file, &is_cancelled) else {
+                continue;
+            };
+            let max_pages = pdf.page_count().min(32);
+            let mut scored_pages = Vec::new();
+            let mut batch_start = 1u32;
+            while batch_start <= max_pages {
+                check_active(cancel)?;
+                let batch_end = (batch_start + jwm_pdf::MAX_EXTRACT_PAGE_BATCH - 1).min(max_pages);
+                if let Ok(pages) = pdf.extract_pages(batch_start, batch_end, &is_cancelled) {
+                    for page in pages {
+                        let trimmed = page.text.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let score = score_text_against_terms(trimmed, &query_terms);
+                        scored_pages.push((score, page.page, trimmed.to_owned()));
+                    }
+                }
+                batch_start = batch_end + 1;
+            }
+            if !query_terms.is_empty() {
+                scored_pages.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            }
+            for (_, page_no, text) in scored_pages.into_iter().take(per_doc_cap) {
+                if passages.len() >= SYNTHESIS_MAX_SOURCES {
+                    break;
+                }
+                let end = text.floor_char_boundary(text.len().min(SYNTHESIS_CHUNK_BYTES));
+                let slice = text[..end].to_owned();
+                if used_bytes + slice.len() > SYNTHESIS_MAX_SOURCE_BYTES {
+                    continue;
+                }
+                used_bytes += slice.len();
+                passages.push(SynthesisPassage {
+                    id: passages.len() as u32 + 1,
+                    label: format!("{name} p.{page_no}"),
+                    root: root.path.clone(),
+                    relative: relative.to_path_buf(),
+                    page: Some(page_no),
+                    range: 0..end,
+                    text: slice,
+                });
+            }
+            continue;
+        }
+
+        // Plain text / Markdown / source code
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let mut chunks = slice_text_chunks(&text, SYNTHESIS_CHUNK_BYTES);
+        if !query_terms.is_empty() {
+            chunks.sort_by(|a, b| {
+                let sa = score_text_against_terms(&text[a.clone()], &query_terms);
+                let sb = score_text_against_terms(&text[b.clone()], &query_terms);
+                sb.cmp(&sa).then_with(|| a.start.cmp(&b.start))
+            });
+        }
+        let mut picked: Vec<Range<usize>> = chunks.into_iter().take(per_doc_cap).collect();
+        picked.sort_by_key(|r| r.start);
+        for range in picked {
+            if passages.len() >= SYNTHESIS_MAX_SOURCES {
+                break;
+            }
+            let slice = text[range.clone()].trim().to_owned();
+            if slice.is_empty() || used_bytes + slice.len() > SYNTHESIS_MAX_SOURCE_BYTES {
+                continue;
+            }
+            used_bytes += slice.len();
+            passages.push(SynthesisPassage {
+                id: passages.len() as u32 + 1,
+                label: name.clone(),
+                root: root.path.clone(),
+                relative: relative.to_path_buf(),
+                page: None,
+                range,
+                text: slice,
+            });
+        }
+    }
+    Ok(passages)
+}
+
+fn score_text_against_terms(text: &str, terms: &[String]) -> usize {
+    if terms.is_empty() {
+        return 0;
+    }
+    let lower = text.to_lowercase();
+    terms.iter().filter(|t| lower.contains(t.as_str())).count()
+}
+
+fn slice_text_chunks(text: &str, max_bytes: usize) -> Vec<Range<usize>> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() && chunks.len() < 32 {
+        let hard_end = text.floor_char_boundary((start + max_bytes).min(text.len()));
+        let end = if hard_end == text.len() {
+            hard_end
+        } else {
+            text[start..hard_end]
+                .rfind("\n\n")
+                .filter(|pos| *pos > max_bytes / 2)
+                .map(|pos| start + pos)
+                .or_else(|| {
+                    text[start..hard_end]
+                        .rfind('\n')
+                        .filter(|pos| *pos > max_bytes / 2)
+                        .map(|pos| start + pos)
+                })
+                .unwrap_or(hard_end)
+        };
+        if end <= start {
+            break;
+        }
+        chunks.push(start..end);
+        start = end;
+        while start < text.len() && matches!(text.as_bytes()[start], b'\n' | b'\r' | b' ') {
+            start += 1;
+        }
+    }
+    chunks
 }
 
 #[cfg(test)]

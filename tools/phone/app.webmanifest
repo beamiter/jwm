@@ -1,0 +1,16 @@
+{
+  "id": "/connect",
+  "name": "JWM Remote",
+  "short_name": "JWM 远控",
+  "description": "用手机连接和控制已配对的 JWM 桌面",
+  "lang": "zh-CN",
+  "start_url": "/connect",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#101b25",
+  "theme_color": "#101b25",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

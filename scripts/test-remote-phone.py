@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the phone HTTPS API and XTEST on owned Xvfb displays.
 
-Requires Xvfb, xdotool and x11-utils (xdpyinfo, xev, xmessage). Pass the path to
+Requires Xvfb, xdotool, xmodmap and x11-utils (xdpyinfo, xev, xmessage). Pass the path to
 a built jwm-remote. No ambient desktop, phone, browser or CA is needed.
 """
 import argparse
@@ -118,7 +118,10 @@ def run(binary, work, control):
         request('/pair', 401, {'pin': f'{(int(pin) + 1) % 100000000:08d}'})
         session = json.loads(request('/pair', 200, {'pin': pin}))
         token = session['token']
+        require(session['text_limit'] == 128, 'wrong single-run text limit')
+        require(session['unicode_input'] is control, 'wrong Unicode input capability')
         require(session.get('layout') is None, 'single screen produced a monitor selector')
+        require(session.get('jwm_shortcuts') is None, 'standalone X11 advertised native JWM commands')
         require(isinstance(token, str) and token and session['allow_input'] is control, 'wrong session grant')
         require(session['relayed'] is False and session['session_seconds'] == 1800
                 and session['idle_seconds'] == 90, 'incorrect direct connection details')
@@ -131,11 +134,13 @@ def run(binary, work, control):
 
         initial, revision = wait_for('first JPEG', frame, host, server)
         require(revision == '1', 'missing initial JPEG revision')
+        request('/input', 422 if control else 403, {'type': 'jwm', 'action': 'app_launcher'}, token=token)
         request('/input', 403, tap, token=token, source='https://example.invalid')
         if not control:
             request('/input', 403, tap, token=token)
             request('/input', 403, {'type': 'key', 'key': 'Ctrl+V'}, token=token)
             request('/input', 403, {'type': 'text', 'text': 'Hello'}, token=token)
+            request('/input', 403, {'type': 'text', 'text': '手机中文'}, token=token)
             require(b'KeyPress' not in events.read_bytes(), 'view-only shortcut reached X11')
         require(xdo('getmouselocation', '--shell') == baseline and b'ButtonPress' not in events.read_bytes(),
                 'a rejected request moved or clicked the pointer')
@@ -174,15 +179,21 @@ def run(binary, work, control):
             request('/input', 400, {'type': 'tap', 'x': .5}, token=token)
             request('/input', 422, tap | {'x': 1.01}, token=token)
             request('/input', 422, tap | {'type': 'scroll', 'dy': 6}, token=token)
-            for key in ('Control_L', 'Ctrl+X', 'Ctrl+Shift+V'):
+            for key in ('Control_L', 'Ctrl+X', 'Ctrl+Shift+X', 'Ctrl+Shift', 'Ctrl+Shift+v',
+                        'Shift_L', 'Shift+Delete', 'Shift+Ctrl+C'):
                 request('/input', 422, {'type': 'key', 'key': key}, token=token)
-            for text in ('', 'bad\n', 'bad\t', 'a中', 'a' * 33):
+            for text in ('', 'bad\n', 'bad\t', 'a中\n', '中文\u202e', '中文\u2028', 'a' * 129, '中' * 129):
                 request('/input', 422, {'type': 'text', 'text': text}, token=token)
             require(not observed(rb'KeyPress'), 'invalid shortcut reached X11')
             xdo('keydown', 'Shift_L')
             try:
                 request('/input', 422, {'type': 'key', 'key': 'Ctrl+C'}, token=token)
+                request('/input', 422, {'type': 'key', 'key': 'Ctrl+Space'}, token=token)
+                request('/input', 422, {'type': 'key', 'key': 'Ctrl+Shift+C'}, token=token)
+                request('/input', 422, {'type': 'key', 'key': 'Shift'}, token=token)
+                request('/input', 422, {'type': 'key', 'key': 'Enter'}, token=token)
                 request('/input', 422, {'type': 'text', 'text': 'b'}, token=token)
+                request('/input', 422, {'type': 'text', 'text': '你好'}, token=token)
             finally:
                 xdo('keyup', 'Shift_L')
             send('text', text='J w!')
@@ -191,7 +202,29 @@ def run(binary, work, control):
             typed = re.findall(rb'KeyPress .*keycode [0-9]+ \(keysym [^,]+, ([^)]+)\)', events.read_bytes())
             require([k for k in typed if not k.startswith(b'Shift_')] == [b'J', b'space', b'w', b'exclam'],
                     'text reordered or rejected prefix reached X11')
+            xdo('key', 'Caps_Lock')
+            try:
+                send('text', text='aA' * 64)
+                wait_for('full text under Caps Lock', lambda: len(re.findall(
+                    rb'KeyRelease .* [Aa]\)', events.read_bytes())) == 128, observer, host, server)
+                letters = re.findall(rb'KeyPress .* ([Aa])\)', events.read_bytes())
+                require(b''.join(letters) == b'aA' * 64, 'Caps Lock changed typed text')
+            finally:
+                xdo('key', 'Caps_Lock')
             require(xdo('getmouselocation', '--shell') == baseline, 'invalid input reached X11')
+            # Selection on the phone must work without a desktop IME and
+            # leave the original keyboard, including empty slots, intact.
+            def mapping():
+                return subprocess.check_output(['xmodmap', '-pke'], env=env, timeout=5)
+
+            old = mapping()
+            send('text', text='中文，𠮷！')
+            wait_for('committed Chinese text', lambda: observed(rb'KeyRelease .*keysym 0x100ff01,'),
+                     observer, host, server)
+            symbols = re.findall(rb'KeyPress .*keysym 0x(1[0-9a-f]{6}),', events.read_bytes())
+            require([int(s, 16) & 0xffffff for s in symbols] == list(map(ord, '中文，𠮷！')),
+                    'Unicode text was lost, repeated or out of order')
+            require(mapping() == old, 'temporary Unicode bindings survived text input')
             request('/input', 204, tap, token=token)
             width, height = map(int, xdo('getdisplaygeometry').split())
             position = dict(line.split('=') for line in xdo('getmouselocation', '--shell').splitlines())
@@ -200,6 +233,10 @@ def run(binary, work, control):
             send('right', x=.5, y=.5)
             send('scroll', x=.5, y=.5, dy=1)
             for key in ('Ctrl+A', 'Ctrl+C', 'Ctrl+V', 'Ctrl+Z', 'Ctrl+F',
+                        'Ctrl+Space', 'Ctrl+S', 'Ctrl+ArrowLeft', 'Ctrl+ArrowRight', 'Ctrl+Backspace',
+                        'Ctrl+L', 'Ctrl+R', 'Ctrl+E', 'Ctrl+U', 'Ctrl+Shift+C', 'Ctrl+Shift+V',
+                        'Shift', 'Shift+Tab', 'Shift+Enter', 'Shift+Home', 'Shift+End', 'Shift+Space',
+                        'Shift+ArrowLeft', 'Shift+ArrowRight', 'Shift+ArrowUp', 'Shift+ArrowDown',
                         'Home', 'End', 'PageUp', 'PageDown', 'Delete', 'Enter', 'A', 'a'):
                 send('key', key=key)
             send('down', x=.1, y=.1)
@@ -213,10 +250,16 @@ def run(binary, work, control):
                 require(observed(rb'KeyPress .* ' + key + rb'\)'), 'wrong Shift state for ASCII input')
             for event in (b'KeyPress', b'KeyRelease'):
                 require(observed(event + rb' .* Return\)'), 'missing Enter event')
-                for letter in b'acvzf':
-                    require(observed(event + rb' .*state 0x4, .* ' + bytes([letter]) + rb'\)'),
+                for sym in b'a c v z f s space Left Right BackSpace l r e u'.split():
+                    require(observed(event + rb' .*state 0x4, .* ' + sym + rb'\)'),
                             'shortcut missing Control state')
-                require(len(re.findall(event + rb' .* Control_[LR]\)', events.read_bytes())) == 5,
+                for sym in (b'C', b'V'):
+                    require(observed(event + rb' .*state 0x5, .* ' + sym + rb'\)'),
+                            'terminal shortcut missing Control or Shift')
+                for sym in b'ISO_Left_Tab Return Home End space Left Right Up Down'.split():
+                    require(observed(event + rb' .*state 0x1, .* ' + sym + rb'\)'),
+                            'missing Shift chord for ' + sym.decode())
+                require(len(re.findall(event + rb' .* Control_[LR]\)', events.read_bytes())) == 16,
                         'Control press/release count mismatch')
                 for name in (b'Home', b'End', b'Prior', b'Next', b'Delete'):
                     require(observed(event + rb' .*state 0x0, .* ' + name + rb'\)'),
@@ -226,16 +269,18 @@ def run(binary, work, control):
             # another input. The host must end the gesture on its own timer.
             require(releases() == 1, 'drag released before lease expiry')
             wait_for('expired drag lease', lambda: releases() == 2, observer, host, server, timeout=6)
+            send('double', x=.4, y=.4)
+            wait_for('double click released twice', lambda: releases() == 4, observer, host, server)
             send('down', x=.4, y=.4)
             wait_for('fresh drag after lease expiry',
-                     lambda: len(re.findall(rb'ButtonPress .*button 1,', events.read_bytes())) == 3,
+                     lambda: len(re.findall(rb'ButtonPress .*button 1,', events.read_bytes())) == 5,
                      observer, host, server)
-            require(releases() == 2, 'fresh drag was not held')
+            require(releases() == 4, 'fresh drag was not held')
 
         request('/disconnect', 204, token=token)
         require(host.wait(timeout=8) == 0, 'phone host did not stop cleanly')
         if control:
-            wait_for('held button released on disconnect', lambda: releases() == 3, observer, server)
+            wait_for('held button released on disconnect', lambda: releases() == 5, observer, server)
         require(token not in log.read_text(errors='replace'), 'session token printed by host')
 
 

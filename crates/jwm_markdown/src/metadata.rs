@@ -88,42 +88,185 @@ pub fn outside_code_spans(text: &str) -> Vec<std::ops::Range<usize>> {
     spans
 }
 
-/// Portable tag metadata lives on standalone Markdown comment lines.
+/// Portable tag metadata: standalone `<!-- jwm-tags: ... -->` comments,
+/// YAML frontmatter `tags:` fields, and Obsidian-style inline `#tag` tokens
+/// outside fenced/inline code spans.
 pub fn tags(text: &str) -> std::collections::BTreeSet<String> {
-    if !text.contains(TAG_PREFIX) {
+    let has_comment = text.contains(TAG_PREFIX);
+    let has_frontmatter = text.starts_with("---\n") || text.starts_with("---\r\n");
+    let has_inline = text.contains('#');
+    if !has_comment && !has_frontmatter && !has_inline {
         return std::collections::BTreeSet::new();
     }
     let spans = outside_code_spans(text);
     let mut result = std::collections::BTreeSet::new();
     let mut offset = 0;
-    for raw in text.split_inclusive('\n') {
-        let line = raw.strip_suffix('\n').unwrap_or(raw);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(value) = line
-            .strip_prefix(TAG_PREFIX)
-            .and_then(|line| line.strip_suffix(" -->"))
-        {
-            let index = spans.partition_point(|span| span.end <= offset);
-            if spans
-                .get(index)
-                .is_some_and(|span| span.start <= offset && span.end >= offset + line.len())
+    if has_comment {
+        for raw in text.split_inclusive('\n') {
+            let line = raw.strip_suffix('\n').unwrap_or(raw);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(value) = line
+                .strip_prefix(TAG_PREFIX)
+                .and_then(|line| line.strip_suffix(" -->"))
             {
-                let values: Vec<_> = value.split(',').map(str::trim).take(65).collect();
-                if values.len() <= 64
-                    && values
-                        .iter()
-                        .all(|tag| tag.chars().count() <= 64 && valid_tag(tag))
+                let index = spans.partition_point(|span| span.end <= offset);
+                if spans
+                    .get(index)
+                    .is_some_and(|span| span.start <= offset && span.end >= offset + line.len())
                 {
-                    result.extend(values.into_iter().map(str::to_lowercase));
-                    if result.len() > 64 {
-                        return std::collections::BTreeSet::new();
+                    let values: Vec<_> = value.split(',').map(str::trim).take(65).collect();
+                    if values.len() <= 64
+                        && values
+                            .iter()
+                            .all(|tag| tag.chars().count() <= 64 && valid_tag(tag))
+                    {
+                        result.extend(values.into_iter().map(str::to_lowercase));
+                        if result.len() > 64 {
+                            return std::collections::BTreeSet::new();
+                        }
                     }
                 }
             }
+            offset += raw.len();
         }
-        offset += raw.len();
+    }
+    let frontmatter_end = if has_frontmatter {
+        extract_yaml_frontmatter_tags(text, &mut result)
+    } else {
+        0
+    };
+    if has_inline && result.len() < 64 {
+        extract_inline_tags(text, frontmatter_end, &spans, &mut result);
+    }
+    if result.len() > 64 {
+        return std::collections::BTreeSet::new();
     }
     result
+}
+
+/// Extract YAML frontmatter `tags:` (inline `[a, b]`, comma-separated, or list `- a`),
+/// returning the byte offset immediately after the closing `---` fence.
+fn extract_yaml_frontmatter_tags(
+    text: &str,
+    out: &mut std::collections::BTreeSet<String>,
+) -> usize {
+    let first_nl = match text.find('\n') {
+        Some(pos) => pos + 1,
+        None => return 0,
+    };
+    let mut pos = first_nl;
+    let mut block_end = None;
+    for line in text[first_nl..].split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            block_end = Some(pos + line.len());
+            break;
+        }
+        pos += line.len();
+        if pos > 16 * 1024 {
+            return 0;
+        }
+    }
+    let Some(end) = block_end else {
+        return 0;
+    };
+    let body = &text[first_nl..pos];
+    let mut in_tags_list = false;
+    for raw in body.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_indented = line.len() > trimmed.len();
+        if in_tags_list {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                push_yaml_tag(item, out);
+                continue;
+            }
+            if !is_indented {
+                in_tags_list = false;
+            }
+        }
+        if !is_indented
+            && let Some((key, rest)) = trimmed.split_once(':')
+            && key.trim().eq_ignore_ascii_case("tags")
+        {
+            let value = rest.trim();
+            if value.is_empty() {
+                in_tags_list = true;
+            } else {
+                let inner = value
+                    .strip_prefix('[')
+                    .and_then(|v| v.strip_suffix(']'))
+                    .unwrap_or(value);
+                for item in inner.split(',') {
+                    push_yaml_tag(item, out);
+                }
+            }
+        }
+    }
+    end
+}
+
+fn push_yaml_tag(raw: &str, out: &mut std::collections::BTreeSet<String>) {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|ch| matches!(ch, '"' | '\''))
+        .trim_start_matches('#');
+    if !trimmed.is_empty() && trimmed.chars().count() <= 64 && valid_tag(trimmed) && out.len() < 64
+    {
+        out.insert(trimmed.to_lowercase());
+    }
+}
+
+fn extract_inline_tags(
+    text: &str,
+    min_offset: usize,
+    spans: &[std::ops::Range<usize>],
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    for span in spans {
+        if span.end <= min_offset {
+            continue;
+        }
+        let start = span.start.max(min_offset);
+        let slice = &text[start..span.end];
+        let bytes = slice.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'#' {
+                let prev_ok = i == 0 || {
+                    slice[..i].chars().next_back().is_some_and(|ch| {
+                        ch.is_whitespace() || matches!(ch, '(' | '[' | ',' | '，' | '；' | ';')
+                    })
+                };
+                if prev_ok {
+                    let rest = &slice[i + 1..];
+                    let len = rest
+                        .find(|ch: char| {
+                            !(ch.is_alphanumeric()
+                                || matches!(ch, '\u{0300}'..='\u{036f}' | '-' | '_' | '/'))
+                        })
+                        .unwrap_or(rest.len());
+                    let candidate = &rest[..len];
+                    let has_letter = candidate.chars().any(char::is_alphabetic);
+                    if has_letter
+                        && !candidate.starts_with('-')
+                        && !candidate.starts_with('/')
+                        && candidate.chars().count() <= 64
+                        && valid_tag(candidate)
+                        && out.len() < 64
+                    {
+                        out.insert(candidate.to_lowercase());
+                    }
+                    i += 1 + len;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
 }
 
 /// Validates a tag name, allowing the additional characters from Unicode lowercasing.
@@ -160,6 +303,25 @@ mod tests {
         );
         assert!(valid_tag("i\u{0307}"));
         assert!(!valid_tag("unresolved spaces"));
+    }
+
+    #[test]
+    fn parses_yaml_frontmatter_and_inline_tags_without_matching_headings_or_code() {
+        let text = concat!(
+            "---\n",
+            "title: Demo\n",
+            "tags:\n",
+            "  - Research/LLM\n",
+            "  - \"知识库\"\n",
+            "---\n",
+            "# HeadingNotATag\n\n",
+            "Body with #Rust and #笔记/复盘 plus #123 and https://example.com#anchor.\n",
+            "```rust\n// #not_a_tag\n```\n",
+        );
+        assert_eq!(
+            tags(text).into_iter().collect::<Vec<_>>(),
+            ["research/llm", "rust", "知识库", "笔记/复盘"]
+        );
     }
 
     #[test]

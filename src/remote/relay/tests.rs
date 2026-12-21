@@ -154,12 +154,18 @@ fn presence_falls_back_once_when_an_older_relay_closes_on_unknown_roles() {
     let target: RelayTarget = format!("test@{}", listener.local_addr().unwrap())
         .parse()
         .unwrap();
+    let (release, released) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         for reply in [WAITING, DUPLICATE] {
             drop(accept_role(&listener, b"Stest"));
             let mut legacy = accept_registration(&listener);
             legacy.send(MessageKind::HelloAck, reply).unwrap();
             assert_eq!(legacy.socket().read(&mut [0]).unwrap(), 0);
+            if reply == WAITING {
+                // Simulate the older server's delayed registration cleanup.
+                thread::sleep(Duration::from_millis(80));
+                release.send(()).unwrap();
+            }
         }
         let mut bad = accept_role(&listener, b"Stest");
         bad.send(MessageKind::HelloAck, PAIRED).unwrap();
@@ -170,6 +176,9 @@ fn presence_falls_back_once_when_an_older_relay_closes_on_unknown_roles() {
     let key = relay_key_file();
     let status = || probe_status(&target, key.path());
     assert_eq!(status().unwrap(), HostStatus::Free);
+    released
+        .try_recv()
+        .expect("probe still held the desktop ID");
     assert_eq!(status().unwrap(), HostStatus::HostOnline);
     assert!(
         status()
@@ -200,6 +209,7 @@ fn routes_use_normal_addresses_but_never_contain_credentials_or_extra_components
         assert_eq!(target.to_string(), expected);
         let endpoint = Endpoint::Relay {
             target,
+            lan: None,
             key_file: "/private/file".into(),
         };
         assert_eq!(endpoint.history_target(), format!("relay:{expected}"));
@@ -234,6 +244,7 @@ fn distinct_files_with_the_same_key_are_rejected_before_connection() {
     std::fs::copy(&desktop, &relay).unwrap();
     let endpoint = Endpoint::Relay {
         target: "x@localhost".parse().unwrap(),
+        lan: None,
         key_file: relay,
     };
     let key = load_key_file(&desktop).unwrap();

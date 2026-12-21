@@ -17,8 +17,12 @@ GUIDES = (
     'docs/remote-relay-server.zh-CN.md', 'docs/remote-control.md',
     'docs/images/remote-onboarding-menu.png', 'docs/images/remote-onboarding-joined.png',
     'docs/images/remote-phone-details.png', 'docs/images/remote-phone-hub.png',
+    'docs/images/remote-phone-devices.png', 'docs/images/remote-phone-transfer.png',
     'docs/images/remote-phone-pair.png', 'docs/images/remote-phone-zoom.png',
+    'docs/images/remote-phone-pad.png', 'docs/images/remote-phone-landscape.png',
+    'docs/images/remote-phone-hd-zoom.png', 'docs/images/remote-phone-overview-zoom.png',
     'docs/third-party/jpeg-encoder/LICENSE-IJG', 'docs/third-party/jpeg-encoder/LICENSE-MIT',
+    'docs/third-party/openh264/LICENSE', 'docs/third-party/str0m/LICENSE-MIT',
 )
 
 
@@ -73,7 +77,7 @@ def bundle(folder, role, binary, files):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('binary', type=Path, help='Linux jwm-remote executable, normally built with remote-x11')
+    parser.add_argument('binary', type=Path, help='Linux jwm-remote executable, normally built with remote-direct')
     parser.add_argument('--server-binary', type=Path, help='Separate build if the server needs different libraries')
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'target/remote-relay')
     args = parser.parse_args()

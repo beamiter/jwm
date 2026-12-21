@@ -1,27 +1,109 @@
-//! X11 capture and bounded touch input for one paired browser.
+//! X11 capture and bounded touch input for paired browsers.
 //!
 //! The host chooses the display and area. Phone coordinates are relative
 //! to the visible image, never root pixels or X11 keycodes.
 
 use super::RemoteResult;
+use super::downscale::CpuScaler;
 use super::frame::BoundedPayloadWriter;
 use super::protocol::MAX_PAYLOAD_LEN;
 use super::x11_capture::{
     ActiveMonitor, CaptureArea, CaptureImageRecycler, CaptureOutcome, CaptureRegion, CaptureSource,
     CapturedFrame, ScalingPolicy, X11Capture, clip_region_to_root, open_display,
-    resolve_capture_area,
+    resolve_capture_area, scaled_dimensions,
 };
 use super::x11_input::{InputArea, InputEvent, InputInjector};
 use image::codecs::jpeg::JpegEncoder;
 use serde::Deserialize;
+use std::sync::Arc;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt as _, GetKeyboardMappingReply, KeyButMask, Window};
 use x11rb::rust_connection::RustConnection;
 use xkbcommon::xkb::keysyms;
 
+mod clipboard;
+mod unicode;
+mod video;
+pub use clipboard::PhoneClipboard;
+pub use video::{PhoneVideo, VideoPreset};
+
 const MAX_WIDTH: u16 = 1280;
 const MAX_HEIGHT: u16 = 960;
-const MAX_BASELINE_BYTES: usize = MAX_WIDTH as usize * MAX_HEIGHT as usize * 3;
+// Only a zoomed phone needs the larger readback. Bound both axes, including
+// for portrait or stacked desktops, and never upscale a small source.
+const DETAIL_WIDTH: u16 = 2560;
+const DETAIL_HEIGHT: u16 = 1920;
+const MAX_BASELINE_BYTES: usize = DETAIL_WIDTH as usize * DETAIL_HEIGHT as usize * 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PhoneQuality {
+    DataSaver,
+    Standard,
+    Detail,
+}
+
+/// Generate at most two renditions from one authorized capture. The smaller
+/// rendition can stay compressed when all its viewers requested data saving.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PhoneViews {
+    Overview { save_data: bool },
+    Detail,
+    Both { save_data: bool },
+}
+
+impl PhoneViews {
+    pub fn requested_by(clients: impl Iterator<Item = PhoneQuality>) -> Self {
+        let mut detail = false;
+        let mut overview = false;
+        let mut save_data = true;
+        for quality in clients {
+            match quality {
+                PhoneQuality::Detail => detail = true,
+                PhoneQuality::Standard => {
+                    overview = true;
+                    save_data = false;
+                }
+                PhoneQuality::DataSaver => overview = true,
+            }
+        }
+        match (detail, overview) {
+            (true, true) => Self::Both { save_data },
+            (true, false) => Self::Detail,
+            (false, _) => Self::Overview { save_data },
+        }
+    }
+
+    fn has_detail(self) -> bool {
+        !matches!(self, Self::Overview { .. })
+    }
+
+    fn overview(self) -> Option<PhoneQuality> {
+        match self {
+            Self::Detail => None,
+            Self::Overview { save_data } | Self::Both { save_data } => Some(if save_data {
+                PhoneQuality::DataSaver
+            } else {
+                PhoneQuality::Standard
+            }),
+        }
+    }
+
+    fn needs_refresh(self, old: Self) -> bool {
+        (self.has_detail() && !old.has_detail())
+            || (self.overview().is_some() && old.overview().is_none())
+            || (old.overview() == Some(PhoneQuality::DataSaver)
+                && self.overview() == Some(PhoneQuality::Standard))
+    }
+}
+
+#[derive(Default)]
+pub struct PhoneFrames {
+    pub overview: Option<Vec<u8>>,
+    pub detail: Option<Vec<u8>>,
+}
+
+/// Limit in Unicode scalar values. Even four-byte characters fit the HTTP body.
+pub const MAX_PHONE_TEXT_CHARS: usize = 128;
 
 /// Optional local crops of a whole-desktop JPEG. This is output only.
 /// The browser can never select an X11 source or replace the input area.
@@ -72,6 +154,7 @@ impl PhoneLayout {
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum PhoneInput {
     Tap { x: f64, y: f64 },
+    Double { x: f64, y: f64 },
     Right { x: f64, y: f64 },
     Move { x: f64, y: f64 },
     Down { x: f64, y: f64 },
@@ -89,7 +172,11 @@ pub struct PhoneDesktop {
     control: Option<Control>,
     source: Option<(u16, u16)>,
     previous: Option<CapturedFrame>,
-    compact: bool,
+    views: PhoneViews,
+    jpeg_dirty: bool,
+    revision: u64,
+    video: Option<Arc<image::RgbImage>>,
+    scaler: CpuScaler,
 }
 
 struct Control {
@@ -131,7 +218,11 @@ impl PhoneDesktop {
             control,
             source: None,
             previous: None,
-            compact: false,
+            views: PhoneViews::Overview { save_data: false },
+            jpeg_dirty: false,
+            revision: 0,
+            video: None,
+            scaler: CpuScaler::default(),
         })
     }
 
@@ -151,43 +242,98 @@ impl PhoneDesktop {
     /// Compress subsequent changes more aggressively on a metered connection.
     /// Keep the image dimensions and pointer mapping identical in both modes.
     pub fn frame_with_data_saver(&mut self, save_data: bool) -> RemoteResult<Option<Vec<u8>>> {
-        let frame = match self.capture.frame()? {
-            CaptureOutcome::Frame(frame) => Some(frame),
-            CaptureOutcome::NoChange => None,
-            CaptureOutcome::RetainedProofBlocked => return Ok(None),
+        Ok(self.frames(PhoneViews::Overview { save_data })?.overview)
+    }
+
+    // Both encoders use the same XDamage gate, cursor, capture area and
+    // geometry check. No browser-supplied rectangle reaches X11.
+    fn capture(&mut self, views: PhoneViews) -> RemoteResult<Option<CapturedFrame>> {
+        let bounds = if views.has_detail() {
+            (DETAIL_WIDTH, DETAIL_HEIGHT)
+        } else {
+            (MAX_WIDTH, MAX_HEIGHT)
         };
-        let restore = self.compact && !save_data;
-        // Enabling the saver never resends an unchanged image. Leaving it
-        // should restore text sharpness even if the desktop stays still.
-        if restore
-            && frame.is_none()
-            && let Some(previous) = &self.previous
-        {
-            let jpeg = encode_jpeg(&previous.image, false)?;
-            self.compact = false;
-            return Ok(Some(jpeg));
-        }
-        let Some(frame) = frame else { return Ok(None) };
+        self.capture.set_encoded_bounds(bounds.0, bounds.1);
+        let CaptureOutcome::Frame(frame) = self.capture.frame()? else {
+            return Ok(None);
+        };
         let size = (frame.source_width, frame.source_height);
-        // The phone sends normalized points without a source epoch. Never
-        // reinterpret in-flight gestures on a replacement desktop geometry.
+        // Never reinterpret in-flight gestures on a replacement desktop.
         if self.source.is_some_and(|previous| previous != size) {
             self.release()?;
             return Err("desktop size changed, restart phone sharing".into());
         }
-        let recycler = self.capture.image_recycler();
-        if restore && let Some(old) = self.previous.take() {
-            recycler.recycle_image(old.image);
-        }
-        let jpeg = encode_changed_frame(&mut self.previous, frame, &recycler, save_data)?;
-        if jpeg.is_some() {
-            self.compact = save_data;
-        }
         self.source = Some(size);
-        Ok(jpeg)
+        Ok(Some(frame))
     }
 
-    pub fn input(&mut self, input: PhoneInput) -> RemoteResult<()> {
+    /// Hand off a bounded RGB snapshot to the client's encoder thread. Never
+    /// leave an X11 handle or capture allocation owned by a slow connection.
+    pub fn video_frame(
+        &mut self,
+        views: PhoneViews,
+        since: u64,
+        sample: bool,
+    ) -> RemoteResult<Option<(u64, Arc<image::RgbImage>)>> {
+        if sample && let Some(frame) = self.capture(views)? {
+            let recycler = self.capture.image_recycler();
+            if let Some(image) = changed_frame(&mut self.previous, frame, &recycler, |image| {
+                Ok(Arc::new(image.clone()))
+            })? {
+                self.video = Some(image);
+                self.jpeg_dirty = true;
+                self.revision += 1;
+            }
+        }
+        if since == self.revision {
+            return Ok(None);
+        }
+        if self.video.is_none()
+            && let Some(previous) = &self.previous
+        {
+            self.video = Some(Arc::new(previous.image.clone()));
+        }
+        Ok(self.video.clone().map(|frame| (self.revision, frame)))
+    }
+
+    /// Changing bounds invalidates the XDamage gate even on a still desktop.
+    pub fn frames(&mut self, views: PhoneViews) -> RemoteResult<PhoneFrames> {
+        let fresh = self.capture(views)?;
+        let recycler = self.capture.image_recycler();
+        let refresh = self.jpeg_dirty || views.needs_refresh(self.views);
+        let Some(frame) = fresh else {
+            // A second browser can join a static high-detail stream. Encode
+            // its overview without another readback or a desktop change.
+            if refresh
+                && let Some(image) = self
+                    .video
+                    .as_deref()
+                    .or_else(|| self.previous.as_ref().map(|p| &p.image))
+            {
+                let frames = encode_views(image, views, &mut self.scaler)?;
+                self.views = views;
+                self.jpeg_dirty = false;
+                return Ok(frames);
+            }
+            return Ok(PhoneFrames::default());
+        };
+        if refresh && let Some(old) = self.previous.take() {
+            recycler.recycle_image(old.image);
+        }
+        let frames = changed_frame(&mut self.previous, frame, &recycler, |image| {
+            encode_views(image, views, &mut self.scaler)
+        })?;
+        if frames.is_some() {
+            self.views = views;
+            self.jpeg_dirty = false;
+            self.revision += 1;
+            self.video = None;
+        }
+        Ok(frames.unwrap_or_default())
+    }
+
+    /// Recheck the session before continuing a multi-batch text operation.
+    pub fn input(&mut self, input: PhoneInput, recheck: impl FnMut() -> bool) -> RemoteResult<()> {
         let control = self.control.as_mut().ok_or("phone sharing is view-only")?;
         if matches!(input, PhoneInput::Release {}) {
             return self.release();
@@ -195,13 +341,25 @@ impl PhoneDesktop {
         let size = self
             .source
             .ok_or("wait for a desktop frame before sending input")?;
-        let result = control.send(input, size, self.capture.input_area());
+        let result = control.send(input, size, self.capture.input_area(), recheck);
         if result.is_err() {
             // A rejected motion or a failed XTEST flush must not leave the
             // previous drag active. InputInjector also unwinds on drop.
             self.release()?;
         }
         result
+    }
+
+    /// Apply the same input safeguards to a native window-manager action
+    /// as to a keystroke. Never carry a drag across a focus or tag change.
+    pub fn prepare_shortcut(&mut self) -> RemoteResult<()> {
+        self.release()?;
+        let control = self.control.as_ref().ok_or("phone sharing is view-only")?;
+        let size = self
+            .source
+            .ok_or("wait for a desktop frame before sending input")?;
+        control.check_modifiers()?;
+        control.check_area(size, self.capture.input_area())
     }
 
     /// Call when the browser disconnects, is suspended or its input lease expires.
@@ -215,9 +373,13 @@ impl PhoneDesktop {
     }
 }
 
-fn encode_jpeg(image: &image::RgbImage, save_data: bool) -> RemoteResult<Vec<u8>> {
+fn encode_jpeg(image: &image::RgbImage, profile: PhoneQuality) -> RemoteResult<Vec<u8>> {
     let mut jpeg = Vec::new();
-    let quality = if save_data { 48 } else { 75 };
+    let quality = match profile {
+        PhoneQuality::DataSaver => 48,
+        PhoneQuality::Standard => 75,
+        PhoneQuality::Detail => 92,
+    };
     JpegEncoder::new_with_quality(
         BoundedPayloadWriter::new(&mut jpeg, MAX_PAYLOAD_LEN),
         quality,
@@ -226,15 +388,42 @@ fn encode_jpeg(image: &image::RgbImage, save_data: bool) -> RemoteResult<Vec<u8>
     Ok(jpeg)
 }
 
+fn encode_views(
+    image: &image::RgbImage,
+    views: PhoneViews,
+    scaler: &mut CpuScaler,
+) -> RemoteResult<PhoneFrames> {
+    let mut frames = PhoneFrames::default();
+    if let Some(quality) = views.overview() {
+        let (w, h) = scaled_dimensions(
+            image.width() as u16,
+            image.height() as u16,
+            MAX_WIDTH,
+            MAX_HEIGHT,
+        );
+        let (w, h) = (u32::from(w), u32::from(h));
+        frames.overview = Some(if (w, h) == image.dimensions() {
+            encode_jpeg(image, quality)?
+        } else {
+            let small = scaler.scale_into(image, w, h, vec![0; (w * h * 3) as usize]);
+            encode_jpeg(&small, quality)?
+        });
+    }
+    if views.has_detail() {
+        frames.detail = Some(encode_jpeg(image, PhoneQuality::Detail)?);
+    }
+    Ok(frames)
+}
+
 // A forced XDamage refresh or a display without damage tracking can yield
 // the same pixels again. Compare the final, cursor-composited RGB image
 // before JPEG compression. The session still handles delivery and retries.
-fn encode_changed_frame(
+fn changed_frame<T>(
     previous: &mut Option<CapturedFrame>,
     frame: CapturedFrame,
     recycler: &CaptureImageRecycler,
-    save_data: bool,
-) -> RemoteResult<Option<Vec<u8>>> {
+    render: impl FnOnce(&image::RgbImage) -> RemoteResult<T>,
+) -> RemoteResult<Option<T>> {
     if previous
         .as_ref()
         .is_some_and(|old| old.geometry_epoch == frame.geometry_epoch && old.image == frame.image)
@@ -242,7 +431,7 @@ fn encode_changed_frame(
         recycler.recycle_image(frame.image);
         return Ok(None);
     }
-    let jpeg = encode_jpeg(&frame.image, save_data)?;
+    let frames = render(&frame.image)?;
     // Move the new baseline into place, returning the previous allocation
     // to capture. A scaled image may still own a full-size staging buffer.
     // In that case forget the old baseline too, so A → B → A sends both changes.
@@ -254,24 +443,38 @@ fn encode_changed_frame(
     } else {
         recycler.recycle_image(frame.image);
     }
-    Ok(Some(jpeg))
+    Ok(Some(frames))
 }
 
 impl Control {
-    fn send(&mut self, input: PhoneInput, size: (u16, u16), area: InputArea) -> RemoteResult<()> {
+    fn send(
+        &mut self,
+        input: PhoneInput,
+        size: (u16, u16),
+        area: InputArea,
+        recheck: impl FnMut() -> bool,
+    ) -> RemoteResult<()> {
         self.injector.take_keymap_change()?;
         let events = match input {
             PhoneInput::Key { key } => self.keystroke(&key)?,
+            PhoneInput::Text { text } if !text.is_ascii() => {
+                return unicode::send(self, &text, size, area, recheck);
+            }
             PhoneInput::Text { text } => {
                 let (min, map) = self.keyboard_mapping()?;
-                let events = text_events(&text, min, map.keysyms_per_keycode, &map.keysyms)
-                    .ok_or("unsupported phone text")?;
-                self.check_modifiers()?;
-                events
+                let caps = self.check_modifiers()?;
+                text_events(&text, min, map.keysyms_per_keycode, &map.keysyms, caps)
+                    .ok_or("unsupported phone text")?
             }
             other => pointer_events(other, size)?,
         };
-        // Recheck immediately before XTEST, even when no frame is due. A
+        self.check_area(size, area)?;
+        self.injector.inject_batch(&events, area)?;
+        Ok(())
+    }
+
+    fn check_area(&self, size: (u16, u16), area: InputArea) -> RemoteResult<()> {
+        // Recheck immediately before input, even when no frame is due. A
         // monitor may have moved without changing the root's overall size.
         let geometry = self.metadata.get_geometry(self.root)?.reply()?;
         let current = resolve_capture_area(
@@ -290,7 +493,6 @@ impl Control {
         if (current.x, current.y) != area.origin || (current.width, current.height) != size {
             return Err("shared display changed, restart phone sharing".into());
         }
-        self.injector.inject_batch(&events, area)?;
         Ok(())
     }
 
@@ -304,8 +506,9 @@ impl Control {
         ))
     }
 
-    // Never combine a text run or shortcut with a chord held at the desktop.
-    fn check_modifiers(&self) -> RemoteResult<()> {
+    // Never combine phone keys with a chord held at the desktop. Return
+    // the lock bit from the same snapshot for printable letter mapping.
+    fn check_modifiers(&self) -> RemoteResult<bool> {
         let held = self.metadata.query_pointer(self.root)?.reply()?.mask;
         if held.intersects(
             KeyButMask::SHIFT
@@ -317,23 +520,26 @@ impl Control {
         ) {
             return Err("host keyboard modifiers are active".into());
         }
-        Ok(())
+        Ok(held.contains(KeyButMask::LOCK))
     }
 
     fn keystroke(&self, key: &str) -> RemoteResult<Vec<InputEvent>> {
-        let shortcut = control_shortcut(key);
-        let sym = shortcut
-            .or_else(|| keysym(key))
-            .ok_or("unsupported phone key")?;
+        let shortcut = shortcut(key);
         let (min, mapping) = self.keyboard_mapping()?;
         let width = mapping.keysyms_per_keycode;
         let symbols = &mapping.keysyms;
-        let events = if shortcut.is_some() {
+        let caps = self.check_modifiers()?;
+        let events = if let Some(shortcut) = shortcut {
             let modifiers = self.metadata.get_modifier_mapping()?.reply()?;
-            self.check_modifiers()?;
-            control_events(sym, min, width, symbols, &modifiers.keycodes)
+            shortcut_events(shortcut, min, width, symbols, &modifiers.keycodes)
         } else {
-            key_events(sym, min, width, symbols)
+            key_events(
+                keysym(key).ok_or("unsupported phone key")?,
+                min,
+                width,
+                symbols,
+                caps,
+            )
         };
         events.ok_or_else(|| "key unavailable in the host keyboard map".into())
     }
@@ -341,13 +547,21 @@ impl Control {
 
 // Resolve the complete run against one map before sending any events. Each
 // character needs at most four events, including a balanced Shift chord.
-fn text_events(text: &str, min: u8, width: u8, symbols: &[u32]) -> Option<Vec<InputEvent>> {
-    if !(1..=32).contains(&text.len()) || !text.bytes().all(|c| matches!(c, b' '..=b'~')) {
+fn text_events(
+    text: &str,
+    min: u8,
+    width: u8,
+    symbols: &[u32],
+    caps: bool,
+) -> Option<Vec<InputEvent>> {
+    if !(1..=MAX_PHONE_TEXT_CHARS).contains(&text.len())
+        || !text.bytes().all(|c| matches!(c, b' '..=b'~'))
+    {
         return None;
     }
     let mut events = Vec::with_capacity(text.len() * 4);
     for byte in text.bytes() {
-        events.extend(key_events(u32::from(byte), min, width, symbols)?);
+        events.extend(key_events(u32::from(byte), min, width, symbols, caps)?);
     }
     Some(events)
 }
@@ -363,6 +577,7 @@ fn pointer_events(input: PhoneInput, (width, height): (u16, u16)) -> RemoteResul
     use PhoneInput::*;
     let (x, y) = match input {
         Tap { x, y }
+        | Double { x, y }
         | Right { x, y }
         | Down { x, y }
         | Up { x, y }
@@ -377,6 +592,11 @@ fn pointer_events(input: PhoneInput, (width, height): (u16, u16)) -> RemoteResul
     let click = |button| [true, false].map(|pressed| InputEvent::Button { button, pressed });
     match input {
         Tap { .. } => events.extend(click(1)),
+        // Keep both clicks in one input batch, independent of relay latency.
+        Double { .. } => {
+            events.extend(click(1));
+            events.extend(click(1));
+        }
         Right { .. } => events.extend(click(3)),
         Down { .. } => events.push(InputEvent::Button {
             button: 1,
@@ -424,15 +644,40 @@ fn keysym(key: &str) -> Option<u32> {
 
 // Only these complete shortcuts are accepted. Control is never exposed as
 // a separate key and the desktop keeps its own clipboard.
-fn control_shortcut(key: &str) -> Option<u32> {
-    Some(match key {
+#[derive(Clone, Copy)]
+enum Shortcut {
+    Control(u32),
+    ControlShift(u32),
+    Shift(u32),
+    ShiftTap,
+}
+
+fn shortcut(key: &str) -> Option<Shortcut> {
+    let sym = match key {
+        "Shift" => return Some(Shortcut::ShiftTap),
+        "Shift+ArrowLeft" | "Shift+ArrowRight" | "Shift+ArrowUp" | "Shift+ArrowDown"
+        | "Shift+Home" | "Shift+End" | "Shift+Enter" | "Shift+Tab" | "Shift+Space" => {
+            return Some(Shortcut::Shift(keysym(&key[6..])?));
+        }
         "Ctrl+A" => keysyms::KEY_a,
         "Ctrl+C" => keysyms::KEY_c,
         "Ctrl+V" => keysyms::KEY_v,
         "Ctrl+Z" => keysyms::KEY_z,
         "Ctrl+F" => keysyms::KEY_f,
+        "Ctrl+Space" => keysyms::KEY_space,
+        "Ctrl+S" => keysyms::KEY_s,
+        "Ctrl+ArrowLeft" => keysyms::KEY_Left,
+        "Ctrl+ArrowRight" => keysyms::KEY_Right,
+        "Ctrl+Backspace" => keysyms::KEY_BackSpace,
+        "Ctrl+L" => keysyms::KEY_l,
+        "Ctrl+R" => keysyms::KEY_r,
+        "Ctrl+E" => keysyms::KEY_e,
+        "Ctrl+U" => keysyms::KEY_u,
+        "Ctrl+Shift+C" => return Some(Shortcut::ControlShift(keysyms::KEY_c)),
+        "Ctrl+Shift+V" => return Some(Shortcut::ControlShift(keysyms::KEY_v)),
         _ => return None,
-    })
+    };
+    Some(Shortcut::Control(sym))
 }
 
 fn chord(modifier: u8, code: u8) -> Vec<InputEvent> {
@@ -445,39 +690,100 @@ fn chord(modifier: u8, code: u8) -> Vec<InputEvent> {
     ]
 }
 
-fn control_events(
-    sym: u32,
+fn shortcut_events(
+    shortcut: Shortcut,
     min: u8,
     width: u8,
     symbols: &[u32],
     modifiers: &[u8],
 ) -> Option<Vec<InputEvent>> {
     // Core modifier mapping has eight equal rows. Only accept a base-level
-    // Control key assigned to the Control row and a non-modifier letter.
+    // key assigned to its own modifier row and a non-modifier target.
     let per = modifiers.len() / 8;
     if width == 0 || per == 0 || per * 8 != modifiers.len() {
         return None;
     }
+    let assigned_only = |code, row: usize| {
+        modifiers[row * per..(row + 1) * per].contains(&code)
+            && !modifiers[..row * per].contains(&code)
+            && !modifiers[(row + 1) * per..].contains(&code)
+    };
     let mut control = None;
-    let mut letter = None;
+    let mut shift = None;
+    let mut target = None;
     for (index, row) in symbols.chunks_exact(usize::from(width)).enumerate() {
         let code = min.checked_add(u8::try_from(index).ok()?)?;
-        if row[0] == sym && !modifiers.contains(&code) {
-            letter.get_or_insert(code);
+        let shifted = row.get(1).copied().unwrap_or_default();
+        let matches_key = match shortcut {
+            Shortcut::Control(sym) => row[0] == sym,
+            Shortcut::ControlShift(sym) => {
+                row[0] == sym && shifted == sym - keysyms::KEY_a + keysyms::KEY_A
+            }
+            Shortcut::Shift(sym) => {
+                row[0] == sym
+                    && (shifted == 0
+                        || shifted == sym
+                        || (sym == keysyms::KEY_Tab && shifted == keysyms::KEY_ISO_Left_Tab))
+            }
+            Shortcut::ShiftTap => false,
+        };
+        if matches_key && !modifiers.contains(&code) {
+            target.get_or_insert(code);
         } else if matches!(row[0], keysyms::KEY_Control_L | keysyms::KEY_Control_R)
-            && modifiers[2 * per..3 * per].contains(&code)
-            && !modifiers[..2 * per].contains(&code)
-            && !modifiers[3 * per..].contains(&code)
+            && assigned_only(code, 2)
         {
             control.get_or_insert(code);
+        } else if matches!(row[0], keysyms::KEY_Shift_L | keysyms::KEY_Shift_R)
+            && assigned_only(code, 0)
+        {
+            shift.get_or_insert(code);
         }
     }
-    Some(chord(control?, letter?))
+    // Even a standalone Shift is a complete press and release in the
+    // same input batch. Never leave a modifier held for another client.
+    match shortcut {
+        Shortcut::ShiftTap => {
+            let keycode = shift?;
+            return Some(vec![
+                InputEvent::Key {
+                    keycode,
+                    pressed: true,
+                },
+                InputEvent::Key {
+                    keycode,
+                    pressed: false,
+                },
+            ]);
+        }
+        Shortcut::Shift(_) => return Some(chord(shift?, target?)),
+        Shortcut::Control(_) => return Some(chord(control?, target?)),
+        Shortcut::ControlShift(_) => {}
+    }
+    let control = control?;
+    let mut events = chord(shift?, target?);
+    events.insert(
+        0,
+        InputEvent::Key {
+            keycode: control,
+            pressed: true,
+        },
+    );
+    events.push(InputEvent::Key {
+        keycode: control,
+        pressed: false,
+    });
+    Some(events)
 }
 
 /// Only use the base and Shift levels of the first core group. Never replace
 /// a host keymap entry to synthesize unsupported text.
-fn key_events(sym: u32, min: u8, width: u8, symbols: &[u32]) -> Option<Vec<InputEvent>> {
+fn key_events(
+    sym: u32,
+    min: u8,
+    width: u8,
+    symbols: &[u32],
+    caps: bool,
+) -> Option<Vec<InputEvent>> {
     if width == 0 {
         return None;
     }
@@ -488,10 +794,18 @@ fn key_events(sym: u32, min: u8, width: u8, symbols: &[u32]) -> Option<Vec<Input
         min.checked_add(u8::try_from(index).ok()?)
     };
     let key = |keycode, pressed| InputEvent::Key { keycode, pressed };
-    if let Some(code) = find(sym, 0) {
+    let base = find(sym, 0);
+    let code = base.or_else(|| find(sym, 1))?;
+    // Invert Shift only on conventional letter pairs. Do not toggle a
+    // desktop lock or change how punctuation and navigation keys behave.
+    let row = &symbols[usize::from(code - min) * usize::from(width)..];
+    let caps_pair = caps
+        && width >= 2
+        && (keysyms::KEY_a..=keysyms::KEY_z).contains(&row[0])
+        && row[1] == row[0] - keysyms::KEY_a + keysyms::KEY_A;
+    if base.is_some() != caps_pair {
         return Some(vec![key(code, true), key(code, false)]);
     }
-    let code = find(sym, 1)?;
     let shift = find(keysyms::KEY_Shift_L, 0).or_else(|| find(keysyms::KEY_Shift_R, 0))?;
     Some(chord(shift, code))
 }
@@ -537,13 +851,31 @@ mod tests {
         let desktop = image::RgbImage::from_fn(320, 180, |x, y| {
             image::Rgb([(x * y) as u8, (x ^ y) as u8, (x * 29 + y * 31) as u8])
         });
-        let normal = encode_jpeg(&desktop, false).unwrap();
-        let compact = encode_jpeg(&desktop, true).unwrap();
+        let normal = encode_jpeg(&desktop, PhoneQuality::Standard).unwrap();
+        let compact = encode_jpeg(&desktop, PhoneQuality::DataSaver).unwrap();
         assert!(compact.len() * 5 < normal.len() * 4);
         for jpeg in [normal, compact] {
             let decoded = image::load_from_memory(&jpeg).unwrap();
             assert_eq!((decoded.width(), decoded.height()), desktop.dimensions());
         }
+    }
+
+    fn changed_overview(
+        previous: &mut Option<CapturedFrame>,
+        frame: CapturedFrame,
+        recycler: &CaptureImageRecycler,
+        save_data: bool,
+    ) -> RemoteResult<Option<Vec<u8>>> {
+        changed_frame(previous, frame, recycler, |image| {
+            encode_jpeg(
+                image,
+                if save_data {
+                    PhoneQuality::DataSaver
+                } else {
+                    PhoneQuality::Standard
+                },
+            )
+        })
     }
 
     #[test]
@@ -552,7 +884,7 @@ mod tests {
         let mut recycler = CaptureImageRecycler::default();
         let image = image::RgbImage::new(32, 16);
         let baseline = image.as_raw().as_ptr();
-        let jpeg = encode_changed_frame(&mut previous, captured(image), &recycler, false)
+        let jpeg = changed_overview(&mut previous, captured(image), &recycler, false)
             .unwrap()
             .unwrap();
         assert!(jpeg.starts_with(&[0xff, 0xd8]));
@@ -562,7 +894,7 @@ mod tests {
         for _ in 0..100 {
             let frame = captured(image::RgbImage::from_raw(32, 16, next).unwrap());
             assert!(
-                encode_changed_frame(&mut previous, frame, &recycler, true)
+                changed_overview(&mut previous, frame, &recycler, true)
                     .unwrap()
                     .is_none()
             );
@@ -573,7 +905,7 @@ mod tests {
         *next.last_mut().unwrap() = 255;
         let frame = captured(image::RgbImage::from_raw(32, 16, next).unwrap());
         assert!(
-            encode_changed_frame(&mut previous, frame, &recycler, false)
+            changed_overview(&mut previous, frame, &recycler, false)
                 .unwrap()
                 .is_some()
         );
@@ -587,7 +919,7 @@ mod tests {
         let mut previous = None;
         let recycler = CaptureImageRecycler::default();
         let mut encoded = |frame| {
-            encode_changed_frame(&mut previous, frame, &recycler, false)
+            changed_overview(&mut previous, frame, &recycler, false)
                 .unwrap()
                 .is_some()
         };
@@ -606,7 +938,7 @@ mod tests {
         )));
         assert!(previous.is_none());
         assert!(
-            encode_changed_frame(
+            changed_overview(
                 &mut previous,
                 resized(image::RgbImage::new(4, 8)),
                 &recycler,
@@ -670,6 +1002,12 @@ mod tests {
     fn gestures_end_with_release_and_scroll_is_bounded() {
         for (kind, edges) in [
             ("move", vec![]),
+            (
+                "double",
+                [true, false, true, false]
+                    .map(|pressed| Button { button: 1, pressed })
+                    .to_vec(),
+            ),
             (
                 "down",
                 vec![Button {
@@ -741,6 +1079,16 @@ mod tests {
             KEY_Z,
             KEY_f,
             KEY_F,
+            KEY_space,
+            0,
+            KEY_s,
+            KEY_S,
+            KEY_Left,
+            0,
+            KEY_Right,
+            0,
+            KEY_BackSpace,
+            0,
         ];
         for (name, code) in [
             ("Ctrl+A", 24),
@@ -748,10 +1096,15 @@ mod tests {
             ("Ctrl+V", 27),
             ("Ctrl+Z", 28),
             ("Ctrl+F", 29),
+            ("Ctrl+Space", 30),
+            ("Ctrl+S", 31),
+            ("Ctrl+ArrowLeft", 32),
+            ("Ctrl+ArrowRight", 33),
+            ("Ctrl+Backspace", 34),
         ] {
-            let sym = control_shortcut(name).unwrap();
+            let sym = shortcut(name).unwrap();
             assert_eq!(
-                control_events(sym, 24, 2, &map, &mods).unwrap(),
+                shortcut_events(sym, 24, 2, &map, &mods).unwrap(),
                 [
                     key(25, true),
                     key(code, true),
@@ -765,31 +1118,98 @@ mod tests {
             "Control_L",
             "Ctrl+X",
             "Ctrl+c",
-            "Ctrl+Shift+C",
+            "Ctrl+Shift+X",
             "Ctrl+C ",
             "Ctrl+V\n",
         ] {
-            assert!(control_shortcut(invalid).is_none() && keysym(invalid).is_none());
+            assert!(shortcut(invalid).is_none() && keysym(invalid).is_none());
         }
         for unavailable in [
             [0; 8],
             [0, 0, 25, 24, 0, 0, 0, 0],
             [0, 0, 25, 25, 0, 0, 0, 0],
         ] {
-            assert!(control_events(KEY_a, 24, 2, &map, &unavailable).is_none());
+            assert!(shortcut_events(Shortcut::Control(KEY_a), 24, 2, &map, &unavailable).is_none());
         }
-        assert!(control_events(KEY_A, 24, 2, &map, &mods).is_none());
-        assert!(control_events(KEY_a, 24, 0, &map, &mods).is_none());
+        assert!(shortcut_events(Shortcut::Control(KEY_A), 24, 2, &map, &mods).is_none());
+        assert!(shortcut_events(Shortcut::Control(KEY_a), 24, 0, &map, &mods).is_none());
+    }
+
+    #[test]
+    fn shift_and_navigation_require_an_unambiguous_modifier_and_release_it() {
+        use keysyms::*;
+        let map = [
+            KEY_Shift_R,
+            0,
+            KEY_Left,
+            0,
+            KEY_Tab,
+            KEY_ISO_Left_Tab,
+            KEY_End,
+            KEY_Delete,
+        ];
+        let mods = [24, 0, 0, 0, 0, 0, 0, 0];
+        let events =
+            |name, modifiers: &[u8]| shortcut_events(shortcut(name)?, 24, 2, &map, modifiers);
+        assert_eq!(
+            events("Shift", &mods).unwrap(),
+            [
+                Key {
+                    keycode: 24,
+                    pressed: true
+                },
+                Key {
+                    keycode: 24,
+                    pressed: false
+                },
+            ]
+        );
+        assert_eq!(events("Shift+ArrowLeft", &mods).unwrap(), chord(24, 25));
+        assert_eq!(events("Shift+Tab", &mods).unwrap(), chord(24, 26));
+        assert!(events("Shift+End", &mods).is_none());
+        assert!(events("Shift+Tab", &[24, 0, 24, 0, 0, 0, 0, 0]).is_none());
+        assert!(events("Shift", &[0; 8]).is_none());
+        for invalid in ["Shift_L", "Shift+Delete", "Shift+Shift", "Shift+Ctrl+C"] {
+            assert!(events(invalid, &mods).is_none());
+        }
+    }
+
+    #[test]
+    fn terminal_copy_paste_require_both_modifiers_and_unwind_in_reverse() {
+        use keysyms::*;
+        let map = [KEY_Shift_L, 0, KEY_Control_L, 0, KEY_c, KEY_C, KEY_v, KEY_V];
+        let key = |keycode, pressed| Key { keycode, pressed };
+        let mods = [24, 0, 25, 0, 0, 0, 0, 0];
+        for (name, code) in [("Ctrl+Shift+C", 26), ("Ctrl+Shift+V", 27)] {
+            let shortcut = shortcut(name).unwrap();
+            let events = |modifiers: &[u8]| shortcut_events(shortcut, 24, 2, &map, modifiers);
+            assert_eq!(
+                events(&mods).unwrap(),
+                [
+                    key(25, true),
+                    key(24, true),
+                    key(code, true),
+                    key(code, false),
+                    key(24, false),
+                    key(25, false)
+                ]
+            );
+            assert!(events(&[0, 0, 25, 0, 0, 0, 0, 0]).is_none());
+            assert!(events(&[24, 0, 25, 24, 0, 0, 0, 0]).is_none());
+            let mut custom = map;
+            custom[usize::from(code - 24) * 2 + 1] = KEY_X;
+            assert!(shortcut_events(shortcut, 24, 2, &custom, &mods).is_none());
+        }
     }
 
     #[test]
     fn text_is_bounded_and_fully_mapped_before_injection() {
         use keysyms::{KEY_A, KEY_Shift_L, KEY_a, KEY_space};
         let symbols = [KEY_a, KEY_A, KEY_Shift_L, 0, KEY_space, 0];
-        let text = |s: &str| text_events(s, 8, 2, &symbols);
+        let text = |s: &str| text_events(s, 8, 2, &symbols, false);
         assert_eq!(text("a A").unwrap().len(), 8);
-        assert_eq!(text(&"A".repeat(32)).unwrap().len(), 128);
-        for invalid in ["", "aa\r", "a\t", "a\n", "a中", "a!", &"a".repeat(33)] {
+        assert_eq!(text(&"A".repeat(128)).unwrap().len(), 512);
+        for invalid in ["", "aa\r", "a\t", "a\n", "a中", "a!", &"a".repeat(129)] {
             assert!(text(invalid).is_none());
         }
     }
@@ -804,7 +1224,7 @@ mod tests {
             assert_eq!(keysym(&char::from(byte).to_string()), Some(u32::from(byte)));
         }
         let map = [KEY_a, KEY_A, KEY_Shift_L, 0, KEY_Return, 0];
-        let events = |name| key_events(keysym(name).unwrap(), 24, 2, &map);
+        let events = |name| key_events(keysym(name).unwrap(), 24, 2, &map, false);
         let key = |keycode, pressed| Key { keycode, pressed };
         assert_eq!(events("Enter").unwrap(), [key(26, true), key(26, false)]);
         assert_eq!(
@@ -812,7 +1232,29 @@ mod tests {
             [key(25, true), key(24, true), key(24, false), key(25, false)]
         );
         assert!(events("z").is_none());
-        assert!(key_events(KEY_A, 24, 2, &map[..2]).is_none());
-        assert!(key_events(KEY_A, 24, 0, &map).is_none());
+        assert!(key_events(KEY_A, 24, 2, &map[..2], false).is_none());
+        assert!(key_events(KEY_A, 24, 0, &map, false).is_none());
+    }
+
+    #[test]
+    fn caps_lock_only_inverts_shift_for_matching_letter_pairs() {
+        use keysyms::*;
+        let map = [
+            KEY_a,
+            KEY_A,
+            KEY_Shift_L,
+            0,
+            KEY_1,
+            KEY_exclam,
+            KEY_Return,
+            0,
+        ];
+        let events = |sym, caps| key_events(sym, 24, 2, &map, caps).unwrap();
+        assert_eq!(events(KEY_A, true), events(KEY_a, false));
+        assert_eq!(events(KEY_a, true), events(KEY_A, false));
+        for sym in [KEY_1, KEY_exclam, KEY_Return] {
+            assert_eq!(events(sym, true), events(sym, false));
+        }
+        assert!(key_events(KEY_a, 24, 2, &[KEY_a, KEY_A], true).is_none());
     }
 }

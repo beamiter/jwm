@@ -197,6 +197,12 @@ def run(binary, work, netns):
                 time.sleep(.11)
                 recovered = request('/frame', 200, token=token, reuse=conn, frame_id=0)
                 require(image == recovered, 'unchanged JPEG unavailable after a lost response')
+                # An idle pair of keep-alive streams must leave room for a
+                # new browser. The third response closes its stream promptly.
+                with connection() as second, connection() as third:
+                    request('/frame', 204, token=token, reuse=second, frame_id=1)
+                    request('/frame', 204, token=token, reuse=third, frame_id=1)
+                    require(second.sock is not None and third.sock is None, 'relay worker starvation')
                 request('/frame', 401, reuse=conn, frame_id=1)
                 if mode == 'outage':
                     # Kill the private relay while a paired browser is connected.

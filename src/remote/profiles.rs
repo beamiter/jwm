@@ -34,6 +34,9 @@ pub enum Connection {
         target: super::relay::RelayTarget,
         relay_key_file: PathBuf,
         key_file: Option<PathBuf>,
+        /// Local viewer preference. Portable backups deliberately omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefer_lan: Option<std::net::SocketAddrV4>,
     },
     Ssh {
         destination: String,
@@ -95,6 +98,15 @@ pub fn validate_name(name: &str) -> io::Result<()> {
 }
 
 impl Profile {
+    /// Reissuing an invitation or restoring a backup must preserve the
+    /// controller's private route. Edits still compare the entire Profile.
+    pub fn same_relay_identity(&self, other: &Self) -> bool {
+        matches!((&self.connection, &other.connection), (
+            Connection::Relay { target, relay_key_file, key_file, prefer_lan: _ },
+            Connection::Relay { target: peer, relay_key_file: access, key_file: key, prefer_lan: _ },
+        ) if target == peer && relay_key_file == access && key_file == key)
+    }
+
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() > MAX_PROFILE_BYTES {
             return Err(invalid("profile exceeds 16 KiB"));

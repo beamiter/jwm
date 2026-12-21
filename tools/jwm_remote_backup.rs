@@ -48,6 +48,7 @@ fn collect(dir: &Path, address: &str, profiles: &[(String, Profile)]) -> RemoteR
             target,
             relay_key_file,
             key_file,
+            ..
         } = &profile.connection
         else {
             return Err(profile_error("Expected a relay connection.").into());
@@ -118,6 +119,7 @@ fn restore(backup: &Backup, dir: &Path, directory: &Path) -> RemoteResult<usize>
                 target: config.target(&desktop.id).map_err(|e| profile_error(&e))?,
                 relay_key_file: relay_key_path(dir),
                 key_file: Some(path),
+                prefer_lan: None,
             },
             viewer: desktop.viewer.clone(),
         })?;
@@ -153,7 +155,7 @@ fn restore(backup: &Backup, dir: &Path, directory: &Path) -> RemoteResult<usize>
         }
     }
     for (name, profile) in &profiles {
-        if names.contains(name) && store.load(name)?.connection != profile.connection {
+        if names.contains(name) && !store.load(name)?.same_relay_identity(profile) {
             return Err(io::Error::other(format!(
                 "Connection {name} already points elsewhere. Nothing was replaced."
             ))
@@ -612,6 +614,10 @@ mod tests {
         assert!(profile.viewer.view_only);
         assert_eq!(profile.viewer.quality, StreamQuality::Balanced);
         profile.viewer.quality = StreamQuality::Native;
+        let Connection::Relay { prefer_lan, .. } = &mut profile.connection else {
+            panic!()
+        };
+        *prefer_lan = Some("10.2.3.4:48221".parse().unwrap());
         store.save("gz-home", &profile, true).unwrap();
         drop(store);
         assert_eq!(restore(&backup, &dir, &profiles).unwrap(), 0);
