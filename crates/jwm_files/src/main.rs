@@ -5674,6 +5674,33 @@ mod wayland_acceptance {
                 .find_map(|i| controllers.item(i)?.downcast::<gtk::DragSource>().ok())
         };
         let drag_source = drag_controller(&handle).expect("native drag source on the handle");
+        let trail = std::rc::Rc::new(std::cell::RefCell::new(
+            std::collections::VecDeque::with_capacity(16),
+        ));
+        if !wayland {
+            for (role, window) in [("source", &from), ("target", &to)] {
+                let capture = gtk::EventControllerLegacy::new();
+                capture.set_propagation_phase(gtk::PropagationPhase::Capture);
+                let trail = trail.clone();
+                capture.connect_event(move |_, event| {
+                    let kind = event.event_type();
+                    if matches!(
+                        kind,
+                        gtk::gdk::EventType::ButtonPress
+                            | gtk::gdk::EventType::ButtonRelease
+                            | gtk::gdk::EventType::MotionNotify
+                    ) {
+                        let mut trail = trail.borrow_mut();
+                        if trail.len() == 16 {
+                            trail.pop_front();
+                        }
+                        trail.push_back((role, kind, event.time(), event.position()));
+                    }
+                    glib::Propagation::Proceed
+                });
+                window.add_controller(capture);
+            }
+        }
         let start_drag = |label: &gtk::Label, drag_source: &gtk::DragSource| {
             let (sx, sy) = widget_center(&from, label);
             move_in("source", sx, sy);
@@ -5686,6 +5713,7 @@ mod wayland_acceptance {
                 until(|| drag_source.drag().is_some(), "XTEST started a GTK drag");
             }));
             if let Err(payload) = result {
+                eprintln!("FILES_XTEST_EVENT_TRAIL {:?}", trail.borrow());
                 if let Some((sid, tid)) = &x11 {
                     let (surface_x, surface_y) = from.surface_transform();
                     let pick = |x| {
