@@ -9,7 +9,8 @@
 //! into two passes. Large frames use a persistent bounded worker pool; small
 //! frames stay serial. Neither path creates threads or scratch per frame.
 //! Exact 1/2, 2/3 and 3/4 reductions fuse both passes within small blocks,
-//! bypassing the intermediate frame and cached weight tables.
+//! bypassing the intermediate frame and cached weight tables. Single-axis
+//! reductions skip the unchanged axis and write directly to the output.
 
 use image::RgbImage;
 use rayon::prelude::*;
@@ -120,6 +121,12 @@ impl CpuScaler {
             width > 0 && height > 0 && width <= source_width && height <= source_height,
             "area_downscale only shrinks"
         );
+        if allow_fast && width == source_width && height == source_height {
+            output.clear();
+            output.extend_from_slice(&image.as_raw()[..width * height * 3]);
+            return RgbImage::from_raw(width as u32, height as u32, output)
+                .expect("output buffer matches its dimensions");
+        }
         let parallel = source_width * source_height >= PARALLEL_MIN_PIXELS
             && source_height >= MIN_ROWS_PER_WORKER * 2
             && height >= MIN_ROWS_PER_WORKER * 2;
@@ -180,55 +187,84 @@ impl CpuScaler {
                 Spans::new(source_width, width),
                 Spans::new(source_height, height),
             ));
-            self.narrow.resize(source_height * width * 3, 0);
-            self.accumulator.resize(width * 3 * workers, 0);
             self.dimensions = Some(dimensions);
         }
         let (columns, rows) = self.spans.as_ref().expect("scaler geometry initialized");
+        // The phone encoder may only need to make a single odd dimension even.
+        // A span on an unchanged axis has exactly one weight of ONE.
+        let horizontal = !allow_fast || width != source_width;
+        let vertical = !allow_fast || height != source_height;
+        if horizontal && vertical {
+            self.narrow.resize(source_height * width * 3, 0);
+        }
+        if vertical {
+            self.accumulator.resize(width * 3 * workers, 0);
+        }
         output.resize(height * width * 3, 0);
+        let mut scale = || {
+            if horizontal {
+                let target = if vertical {
+                    &mut self.narrow
+                } else {
+                    &mut output
+                };
+                if pool.is_some() {
+                    let narrow_rows = source_height.div_ceil(workers);
+                    target
+                        .par_chunks_mut(narrow_rows * width * 3)
+                        .enumerate()
+                        .for_each(|(chunk, target)| {
+                            let first = chunk * narrow_rows * source_width * 3;
+                            shrink_horizontal(
+                                &image.as_raw()[first..],
+                                target,
+                                columns,
+                                source_width,
+                                width,
+                            );
+                        });
+                } else {
+                    shrink_horizontal(image.as_raw(), target, columns, source_width, width);
+                }
+            }
+            if vertical {
+                let source = if horizontal {
+                    &self.narrow
+                } else {
+                    image.as_raw()
+                };
+                if pool.is_some() {
+                    let output_rows = height.div_ceil(workers);
+                    output
+                        .par_chunks_mut(output_rows * width * 3)
+                        .zip(self.accumulator.par_chunks_mut(width * 3))
+                        .enumerate()
+                        .for_each(|(chunk, (target, scratch))| {
+                            shrink_vertical(
+                                source,
+                                target,
+                                rows,
+                                scratch,
+                                width,
+                                chunk * output_rows,
+                            );
+                        });
+                } else {
+                    shrink_vertical(
+                        source,
+                        &mut output,
+                        rows,
+                        &mut self.accumulator[..width * 3],
+                        width,
+                        0,
+                    );
+                }
+            }
+        };
         if let Some(pool) = pool {
-            let narrow = &mut self.narrow;
-            let accumulator = &mut self.accumulator;
-            pool.install(|| {
-                let narrow_rows = source_height.div_ceil(workers);
-                narrow
-                    .par_chunks_mut(narrow_rows * width * 3)
-                    .enumerate()
-                    .for_each(|(chunk, target)| {
-                        let first = chunk * narrow_rows * source_width * 3;
-                        shrink_horizontal(
-                            &image.as_raw()[first..],
-                            target,
-                            columns,
-                            source_width,
-                            width,
-                        );
-                    });
-                let output_rows = height.div_ceil(workers);
-                output
-                    .par_chunks_mut(output_rows * width * 3)
-                    .zip(accumulator.par_chunks_mut(width * 3))
-                    .enumerate()
-                    .for_each(|(chunk, (target, scratch))| {
-                        shrink_vertical(narrow, target, rows, scratch, width, chunk * output_rows);
-                    });
-            });
+            pool.install(scale);
         } else {
-            shrink_horizontal(
-                image.as_raw(),
-                &mut self.narrow,
-                columns,
-                source_width,
-                width,
-            );
-            shrink_vertical(
-                &self.narrow,
-                &mut output,
-                rows,
-                &mut self.accumulator[..width * 3],
-                width,
-                0,
-            );
+            scale();
         }
         RgbImage::from_raw(width as u32, height as u32, output)
             .expect("output buffer matches its dimensions")
@@ -513,6 +549,39 @@ mod tests {
     }
 
     #[test]
+    fn single_axis_matches_two_pass_without_frame_scratch() {
+        let mut baseline = serial_scaler();
+        let mut candidate = CpuScaler {
+            pool: Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(3)
+                    .build()
+                    .unwrap(),
+            ),
+            ..serial_scaler()
+        };
+        let mut buffer = Vec::new();
+        for (w, h, out_w, out_h) in [
+            (7, 5, 6, 5),
+            (7, 5, 7, 4),
+            (7, 5, 7, 5),
+            (1, 9, 1, 1),
+            (9, 1, 1, 1),
+            (1280, 535, 1280, 534),
+            (599, 960, 598, 960),
+        ] {
+            let source = test_source(w, h);
+            let scaled = candidate.scale_into(&source, out_w, out_h, buffer);
+            assert_eq!(
+                scaled,
+                baseline.scale_with_policy(&source, out_w, out_h, Vec::new(), false)
+            );
+            assert!(candidate.narrow.is_empty());
+            buffer = scaled.into_raw();
+        }
+    }
+
+    #[test]
     fn fractional_blocks_match_two_pass_without_frame_scratch() {
         let mut baseline = serial_scaler();
         let pool = rayon::ThreadPoolBuilder::new()
@@ -574,6 +643,24 @@ mod tests {
                 out_w,
                 out_h,
                 &format!("remote-fractional-scaling target={out_w}x{out_h}"),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "release CPU stage benchmark; exact pixel comparison on paired samples"]
+    fn benchmark_single_axis_scaler_same_input_pairs() {
+        for (w, h, out_w, out_h) in [
+            (1280, 535, 1280, 534),
+            (599, 960, 598, 960),
+            (1280, 959, 1280, 958),
+        ] {
+            benchmark_pairs(
+                w,
+                h,
+                out_w,
+                out_h,
+                &format!("remote-single-axis-scaling target={out_w}x{out_h}"),
             );
         }
     }
