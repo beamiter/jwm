@@ -1,0 +1,46 @@
+name: Files opt-in Knowledge performance fixture
+on:
+  push:
+    branches: [diag/files-knowledge-bench-entry-dec22]
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: '1.92.0'
+jobs:
+  focused:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        display: [x11, wayland]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install GTK4 Files and private display dependencies
+        run: bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth xdotool python3-pil poppler-utils qpdf dbus-x11 sway
+      - name: Build exact Files test executable
+        working-directory: crates/jwm_files
+        run: cargo test --locked --no-run --bin jwm-files
+      - name: Run the source browser's opt-in timing fixture
+        working-directory: crates/jwm_files
+        env:
+          DISPLAY_MODE: ${{ matrix.display }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          export XDG_DATA_HOME="$work/data" XDG_STATE_HOME="$work/state"
+          export XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache"
+          export GSK_RENDERER=cairo GTK_A11Y=none
+          test_command=(cargo test --locked --bin jwm-files native_large_source_interactions -- --ignored --nocapture)
+          display=(dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset')
+          if [ "$DISPLAY_MODE" = x11 ]; then
+            GDK_BACKEND=x11 "${display[@]}" "${test_command[@]}"
+          else
+            "${display[@]}" bash ../../benchmarks/run-files-bench-wayland.sh "${test_command[@]}"
+          fi
