@@ -5682,7 +5682,28 @@ mod wayland_acceptance {
             // GTK 4.14 requires 100 ms after press before threshold motion starts a drag.
             pump_for(180);
             move_in("source", sx + 32, sy);
-            until(|| drag_source.drag().is_some(), "XTEST started a GTK drag");
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                until(|| drag_source.drag().is_some(), "XTEST started a GTK drag");
+            }));
+            if let Err(payload) = result {
+                if let Some((sid, tid)) = &x11 {
+                    let (surface_x, surface_y) = from.surface_transform();
+                    let pick = |x| {
+                        from.pick(
+                            f64::from(x) + surface_x,
+                            f64::from(sy) + surface_y,
+                            gtk::PickFlags::DEFAULT,
+                        )
+                        .map(|widget| (widget.type_().name().to_string(), widget.widget_name().to_string()))
+                    };
+                    eprintln!(
+                        "FILES_XTEST_DIAG source={sid} target={tid} center=({sx},{sy}) slot={:?} threshold_slot={:?} label_mapped={} source_active={} target_active={} pointer={:?}",
+                        pick(sx), pick(sx + 32), label.is_mapped(), from.is_active(), to.is_active(),
+                        xd(&["getmouselocation", "--shell"])
+                    );
+                }
+                std::panic::resume_unwind(payload);
+            }
         };
         let finish_hover_at =
             |destination: &gtk::Label, highlight: &gtk::Widget, drag_source: &gtk::DragSource| {
