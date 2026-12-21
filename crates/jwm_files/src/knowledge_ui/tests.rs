@@ -1553,7 +1553,6 @@ fn native_saved_excerpts_copy_exact_quote_and_durable_source() {
         &crate::copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
-    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let widget = window.upcast_ref::<gtk::Widget>();
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let named = |name| find(widget, &|widget: &gtk::Widget| widget.widget_name() == name).unwrap();
@@ -1665,6 +1664,7 @@ fn native_knowledge_creates_and_hands_off_a_markdown_note() {
         &crate::copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let named = |name| {
         find(window.upcast_ref(), &|widget: &gtk::Widget| {
             widget.widget_name() == name
@@ -3231,12 +3231,12 @@ fn native_knowledge_source_browser_keyboard_create_and_root_removal() {
     let named = |name| find(widget, &|child: &gtk::Widget| child.widget_name() == name).unwrap();
     let action = |name| gtk::prelude::WidgetExt::activate_action(&window, name, None).unwrap();
 
-    let panel = named("jwm-files-knowledge");
     let kb_button: gtk::Button = named("jwm-files-knowledge-button").downcast().unwrap();
     assert!(kb_button.is_visible());
 
     // Toggle into Knowledge mode via win.toggle-knowledge (Alt+K).
     action("win.toggle-knowledge");
+    let panel = named("jwm-files-knowledge");
     let spaces: gtk::ComboBoxText = named("jwm-knowledge-spaces").downcast().unwrap();
     let space_name: gtk::Entry = named("jwm-knowledge-space-name").downcast().unwrap();
     let collection_name: gtk::Entry = named("jwm-knowledge-collection-name").downcast().unwrap();
