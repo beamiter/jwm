@@ -2,7 +2,7 @@
 mod diagrams;
 use crate::ui::{self, Rect};
 
-const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 
 pub(crate) fn markup(source: &str) -> String {
     jwm_markdown::advanced_pango_markup(source, MAX_PREVIEW_BYTES, |html| {

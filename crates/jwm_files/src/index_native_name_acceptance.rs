@@ -366,6 +366,12 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
                 "genuine Unicode payload",
             ),
             (
+                r"组合：.txt hit -\\x80 -�",
+                r"sub/hit-\x80.txt",
+                &raw,
+                "native raw payload",
+            ),
+            (
                 r"\\x80",
                 r"sub/hit-\\x80.txt",
                 &literal,
@@ -1486,6 +1492,45 @@ fn native_stale_pagination_recovers_first_page_without_rebinding_selection() {
         first_page,
         "the first bounded page became ready with the chosen filters",
     );
+    let hint = query.tooltip_text().unwrap();
+    assert!(hint.contains("组合：") && hint.contains("Alt+↓"));
+    query.set_text("all: page- .txt");
+    query.emit_activate();
+    until(first_page, "combined search opened its first page");
+    // Submit unchanged text, then cancel before GTK can publish a new
+    // response. Next must still use the filter bound to the visible page.
+    let controllers = panel.observe_controllers();
+    let shortcuts = (0..controllers.n_items())
+        .find_map(|index| {
+            let keys = controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerKey>()?;
+            (keys.name().as_deref() == Some("jwm-files-index-shortcuts")).then_some(keys)
+        })
+        .unwrap();
+    use glib::translate::IntoGlib;
+    query.emit_activate();
+    assert!(shortcuts.emit_by_name::<bool>(
+        "key-pressed",
+        &[
+            &gtk::gdk::Key::Escape.into_glib(),
+            &0u32,
+            &gtk::gdk::ModifierType::empty()
+        ]
+    ));
+    until(
+        || next.is_sensitive(),
+        "cancel kept the original page usable",
+    );
+    next.emit_clicked();
+    until(
+        || status.text().starts_with("第 51–61 项") && previous.is_sensitive(),
+        "a cancelled refresh kept the displayed combined-search cursor",
+    );
+    query.set_text("page-");
+    query.emit_activate();
+    until(first_page, "the original literal search returned");
+
     let choose = |name: &str| {
         let row = (0..50)
             .find_map(|index| {

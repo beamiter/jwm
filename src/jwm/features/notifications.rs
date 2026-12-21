@@ -15,7 +15,7 @@
 //! Everything else here is pure: no backend, no clock of its own (callers
 //! pass the timestamp), so it is exercised directly by unit tests.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -33,6 +33,31 @@ use super::gif_recording::{GifNotificationAction, RecordingArtifact};
 /// session's backlog, bounded so a chatty application cannot grow the
 /// compositor's heap without limit.
 pub const MAX_HISTORY: usize = 64;
+
+const SENDER_MUTE_MS: u64 = 60 * 60 * 1_000;
+
+/// Snapshot for the action offered by a particular notification row.
+/// A replacement or elapsed deadline must never change what a keypress does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenderMute {
+    app: String,
+    until_ms: Option<u64>,
+}
+
+impl SenderMute {
+    pub(crate) fn hint(&self) -> &'static str {
+        if self.until_ms.is_some() {
+            "m unmute"
+        } else {
+            "m mute 1h"
+        }
+    }
+}
+
+fn mute_active(until_ms: u64, now_ms: u64) -> bool {
+    // A wall clock adjustment before the start cannot extend a mute.
+    (1..=SENDER_MUTE_MS).contains(&until_ms.saturating_sub(now_ms))
+}
 
 /// Where the history lives across restarts, under the user's data directory.
 pub const HISTORY_FILE: &str = "notification-history";
@@ -119,8 +144,8 @@ pub struct NotificationRecord {
     pub urgency: u8,
     /// Wall-clock milliseconds since the Unix epoch when the record was posted.
     pub posted_unix_ms: u64,
-    /// True when Do-Not-Disturb suppressed the toast. The record is still
-    /// kept so the notification center can show what was missed.
+    /// True when Do-Not-Disturb or a sender mute suppressed the toast.
+    /// The notification center keeps these records for later review.
     pub suppressed: bool,
     /// The buttons the sender offered, in the order it offered them — the
     /// specification requires that order to be the display order.
@@ -154,6 +179,9 @@ pub struct NotificationCenter {
     /// The configuration's Do-Not-Disturb value the runtime toggle was last
     /// reconciled with; `None` until the configuration has been seen.
     config_do_not_disturb: Option<bool>,
+    /// Session-only deadlines by exact displayed sender. History may change
+    /// independently, so cap these even if all muted rows have been removed.
+    muted_senders: BTreeMap<String, u64>,
     /// Where the history is written back. `None` for an in-memory center —
     /// tests, or one that never loaded — which persists nothing.
     path: Option<PathBuf>,
@@ -447,6 +475,54 @@ impl NotificationCenter {
         Self::default()
     }
 
+    fn muted_until(&self, app: &str, now_ms: u64) -> Option<u64> {
+        self.muted_senders
+            .get(app)
+            .copied()
+            .filter(|until| mute_active(*until, now_ms))
+    }
+
+    pub(crate) fn sender_mute(
+        &self,
+        record: &NotificationRecord,
+        now_ms: u64,
+    ) -> Option<SenderMute> {
+        let app = &record.app;
+        // Truncated sender names could alias unrelated applications.
+        if app.is_empty() || (app.ends_with('…') && app.chars().count() == MAX_TEXT_CHARS) {
+            return None;
+        }
+        Some(SenderMute {
+            app: app.clone(),
+            until_ms: self.muted_until(app, now_ms),
+        })
+    }
+
+    pub(crate) fn toggle_sender_mute(
+        &mut self,
+        id: u32,
+        shown: &SenderMute,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
+        self.muted_senders
+            .retain(|_, until| mute_active(*until, now_ms));
+        if self.get(id).is_none_or(|row| row.app != shown.app)
+            || self.muted_until(&shown.app, now_ms) != shown.until_ms
+        {
+            // In particular, an expired "unmute" should only refresh the row.
+            return Ok(());
+        }
+        if shown.until_ms.is_some() {
+            self.muted_senders.remove(&shown.app);
+        } else if self.muted_senders.len() >= MAX_HISTORY {
+            return Err("Mute list full. Unmute a sender first.");
+        } else {
+            self.muted_senders
+                .insert(shown.app.clone(), now_ms.saturating_add(SENDER_MUTE_MS));
+        }
+        Ok(())
+    }
+
     /// Allocate the next identifier. Zero is reserved by the specification for
     /// "not a notification", so the counter skips it on wrap, as well as
     /// identifiers still present in the bounded history.
@@ -474,13 +550,20 @@ impl NotificationCenter {
         posted_unix_ms: u64,
         suppressed: bool,
     ) -> u32 {
+        let app = sanitize(&request.app);
+        // Retire observed expiries permanently, even if the clock later
+        // steps back into an old mute interval.
+        self.muted_senders
+            .retain(|_, until| mute_active(*until, posted_unix_ms));
+        let suppressed =
+            suppressed || (request.urgency < 2 && self.muted_senders.contains_key(&app));
         if request.replaces_id != 0
             && let Some(existing) = self
                 .records
                 .iter_mut()
                 .find(|record| record.id == request.replaces_id)
         {
-            existing.app = sanitize(&request.app);
+            existing.app = app;
             existing.summary = sanitize(&request.summary);
             existing.body = sanitize(&request.body);
             existing.urgency = request.urgency.min(2);
@@ -496,7 +579,7 @@ impl NotificationCenter {
         let id = self.allocate_id();
         self.records.push_back(NotificationRecord {
             id,
-            app: sanitize(&request.app),
+            app,
             summary: sanitize(&request.summary),
             body: sanitize(&request.body),
             urgency: request.urgency.min(2),
@@ -757,8 +840,21 @@ pub fn panel_row(record: &NotificationRecord, now_unix_ms: u64) -> String {
 }
 
 /// Presentation without icon-font dependencies for the native system panel.
-pub(crate) fn panel_row_plain(record: &NotificationRecord, now_unix_ms: u64) -> String {
-    panel_row_style(record, now_unix_ms, true)
+pub(crate) fn panel_row_plain(
+    record: &NotificationRecord,
+    now_unix_ms: u64,
+    sender: Option<&SenderMute>,
+) -> String {
+    let row = panel_row_style(record, now_unix_ms, true);
+    if let Some(deadline) = sender
+        .and_then(|mute| mute.until_ms)
+        .and_then(|until| i64::try_from(until).ok())
+        .and_then(chrono::DateTime::from_timestamp_millis)
+    {
+        let local = deadline.with_timezone(&chrono::Local);
+        return format!("[quiet until {}] {row}", local.format("%H:%M"));
+    }
+    row
 }
 
 fn panel_row_style(record: &NotificationRecord, now_unix_ms: u64, plain: bool) -> String {
@@ -1266,9 +1362,8 @@ fn history_path_from_dirs(xdg_data_home: Option<&Path>, home: Option<&Path>) -> 
 }
 
 impl crate::jwm::Jwm {
-    /// Record a notification and, unless Do-Not-Disturb is on, show it as a
-    /// native toast. Returns the identifier the sender should use to replace
-    /// or close it.
+    /// Record a notification and show it as a native toast when allowed.
+    /// Return the identifier the sender should use to replace or close it.
     ///
     /// This is the single entry point for both the `notify` IPC and the
     /// freedesktop bridge, so history, toast, and the `notification/posted`
@@ -1329,7 +1424,10 @@ impl crate::jwm::Jwm {
         }
         self.features.notifications.save();
 
-        if !suppressed {
+        // The center applies sender mutes after sanitizing the app name.
+        // Use that same decision for the toast, event and stored history.
+        let record = self.features.notifications.get(id);
+        if let Some(record) = record.filter(|record| !record.suppressed) {
             let title = if request.summary.trim().is_empty() {
                 request.app.clone()
             } else {
@@ -1338,28 +1436,19 @@ impl crate::jwm::Jwm {
             // The toast carries the record's sanitized sender and actions, so
             // the card can attribute the banner and its buttons invoke the
             // exact keys the history offers.
-            let (app, actions) = self
-                .features
-                .notifications
-                .get(id)
-                .map(|record| (record.app.clone(), record.actions.clone()))
-                .unwrap_or_default();
             backend.compositor_push_toast(crate::backend::api::ToastNotification {
                 title,
-                app,
+                app: record.app.clone(),
                 body: request.body.clone(),
                 urgency: request.urgency.min(2),
                 timeout_ms,
-                actions,
+                actions: record.actions.clone(),
                 notification_id: id,
             });
         }
 
         // The record, not the request: see `posted_event_payload`.
-        let payload = self
-            .features
-            .notifications
-            .get(id)
+        let payload = record
             .map(posted_event_payload)
             .unwrap_or_else(|| serde_json::json!({ "id": id, "suppressed": suppressed }));
         self.broadcast_ipc_event("notification/posted", payload);
@@ -1599,6 +1688,82 @@ mod tests {
             key: key.into(),
             label: label.into(),
         }
+    }
+
+    #[test]
+    fn sender_mute_expires_without_a_timer_and_guards_stale_rows() {
+        let mut center = NotificationCenter::new();
+        let now = 42_000;
+        let id = center.push(&request("Ready"), now, false);
+        let offered = center.sender_mute(center.get(id).unwrap(), now).unwrap();
+        center.toggle_sender_mute(id, &offered, now).unwrap();
+        let resume = center.sender_mute(center.get(id).unwrap(), now).unwrap();
+        let end = now + SENDER_MUTE_MS;
+        assert_eq!(resume.until_ms, Some(end));
+        assert_eq!(center.muted_until("test", now - 1), None);
+        assert_eq!(center.muted_until("test", end - 1), Some(end));
+        let earlier = center.push(&request("Earlier"), end - 1, false);
+        let later = center.push(&request("Later"), end, false);
+        assert!(center.get(earlier).unwrap().suppressed);
+        assert!(!center.get(later).unwrap().suppressed);
+        let rolled_back = center.push(&request("Clock rolled back"), end - 5_000, false);
+        assert!(!center.get(rolled_back).unwrap().suppressed);
+        center.toggle_sender_mute(id, &resume, end).unwrap();
+        assert_eq!(center.muted_until("test", end), None);
+        center.push(
+            &NotificationRequest {
+                app: "Other".into(),
+                replaces_id: id,
+                ..request("Replaced")
+            },
+            end,
+            false,
+        );
+        center.toggle_sender_mute(id, &offered, end).unwrap();
+        assert!(center.muted_senders.is_empty());
+    }
+
+    #[test]
+    fn sender_mutes_are_session_only_bounded_and_exclude_ambiguous_names() {
+        let mut center = NotificationCenter::new();
+        for app in [String::new(), " ".into(), "長".repeat(MAX_TEXT_CHARS + 1)] {
+            let id = center.push(
+                &NotificationRequest {
+                    app,
+                    ..request("A")
+                },
+                1,
+                false,
+            );
+            assert!(center.sender_mute(center.get(id).unwrap(), 1).is_none());
+        }
+        for i in 0..=MAX_HISTORY {
+            let id = center.push(
+                &NotificationRequest {
+                    app: format!("App {i}"),
+                    ..request("B")
+                },
+                1,
+                false,
+            );
+            let offered = center.sender_mute(center.get(id).unwrap(), 1).unwrap();
+            assert_eq!(
+                center.toggle_sender_mute(id, &offered, 1).is_ok(),
+                i < MAX_HISTORY
+            );
+        }
+        assert_eq!(center.muted_senders.len(), MAX_HISTORY);
+        assert_eq!(center.muted_until("App 0", 2), Some(1 + SENDER_MUTE_MS));
+        let saved = serialize_history(&center.records, center.next_id);
+        assert!(parse_history(&saved).unwrap().muted_senders.is_empty());
+        let next = center.push(&request("Next"), 1 + SENDER_MUTE_MS, false);
+        let offered = center
+            .sender_mute(center.get(next).unwrap(), 1 + SENDER_MUTE_MS)
+            .unwrap();
+        center
+            .toggle_sender_mute(next, &offered, 1 + SENDER_MUTE_MS)
+            .unwrap();
+        assert_eq!(center.muted_senders.len(), 1);
     }
 
     #[test]
@@ -2898,6 +3063,44 @@ mod tests {
         let toast = &backend.toasts[2];
         assert_eq!(toast.title, "Update ready");
         assert!(toast.app.is_empty());
+    }
+
+    #[test]
+    fn sender_mute_filters_toasts_but_keeps_history_actions_and_critical_alerts() {
+        let mut backend = ToastCaptureBackend::new();
+        let mut jwm = crate::Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        jwm.features.notifications = NotificationCenter::new();
+        jwm.do_not_disturb = false;
+        let id = jwm.post_notification(&mut backend, &request("First"), 0);
+        let center = &mut jwm.features.notifications;
+        let now = now_unix_ms();
+        let shown = center.sender_mute(center.get(id).unwrap(), now).unwrap();
+        center.toggle_sender_mute(id, &shown, now).unwrap();
+        let mut update = NotificationRequest {
+            app: "  test  ".into(),
+            replaces_id: id,
+            actions: vec![action("open", "Open")],
+            ..request("Updated")
+        };
+        assert_eq!(jwm.post_notification(&mut backend, &update, 0), id);
+        assert_eq!(backend.toasts.len(), 1);
+        let record = jwm.features.notifications.get(id).unwrap();
+        assert_eq!(posted_event_payload(record)["suppressed"], true);
+        assert_eq!(record.actions, update.actions);
+        assert_eq!(
+            jwm.notifications_json()["notifications"][0]["suppressed"],
+            true
+        );
+        update.replaces_id = 0;
+        update.urgency = 2;
+        jwm.post_notification(&mut backend, &update, 0);
+        assert_eq!(backend.toasts.len(), 2);
+        update.app = "Other".into();
+        update.urgency = 0;
+        jwm.post_notification(&mut backend, &update, 0);
+        assert_eq!(backend.toasts.len(), 3);
+        assert!(jwm.invoke_notification_action(id, "open"));
+        assert!(!jwm.do_not_disturb);
     }
 
     #[test]

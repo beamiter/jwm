@@ -292,7 +292,7 @@ struct SearchPanel {
     hidden_scope: Cell<bool>,
     epoch: Cell<u64>,
     reading: Cell<bool>,
-    querying: Cell<bool>,
+    query_epoch: Cell<Option<u64>>,
     revealing: Cell<bool>,
     opening: RefCell<Option<Cancellation>>,
     ready: Cell<bool>,
@@ -304,7 +304,7 @@ struct SearchPanel {
     sort: gtk::CheckButton,
     conditions: Conditions,
     details: gtk::Label,
-    submitted: RefCell<Option<SearchFilter>>,
+    page_plan: RefCell<Option<(String, SearchFilter)>>,
     show_hidden: gtk::CheckButton,
     search: gtk::Button,
     previous: gtk::Button,
@@ -383,7 +383,7 @@ impl SearchPanel {
 
     fn idle(&self) -> bool {
         !self.reading.get()
-            && !self.querying.get()
+            && self.query_epoch.get().is_none()
             && !self.revealing.get()
             && self.opening.borrow().is_none()
     }
@@ -456,7 +456,7 @@ impl SearchPanel {
     }
 
     fn invalidate(&self) {
-        self.submitted.take();
+        self.page_plan.take();
         self.clear_preview();
         self.cancel_open();
         self.epoch.set(self.epoch.get().wrapping_add(1));
@@ -568,7 +568,7 @@ impl SearchPanel {
         self.ready.set(false);
         self.stale.set(true);
         self.reading.set(true);
-        self.querying.set(false);
+        self.query_epoch.set(None);
         self.invalidate();
         self.worker.take();
         self.queued.set(self.has_query());
@@ -739,25 +739,27 @@ impl SearchPanel {
         let generation = self.worker_generation.get();
         // The first page fixes the age cutoff and tag revision for every
         // subsequent cursor, including Previous returning to a cursorless page.
-        let filter = if direction == Direction::First {
-            self.conditions.read().for_index(&self.browser.path)
-        } else if let Some(filter) = self.submitted.borrow().clone() {
-            filter
+        let plan = if direction == Direction::First {
+            self.conditions
+                .read()
+                .for_index(&self.browser.path)
+                .with_name_search(&literal)
+        } else if let Some(plan) = self.page_plan.borrow().clone() {
+            plan
         } else {
             return;
         };
         let answer = self.worker.borrow().as_ref().map(|worker| {
-            worker.query_filtered(literal, target.start.clone(), order, filter.clone())
+            worker.query_filtered(plan.0.clone(), target.start.clone(), order, plan.1.clone())
         });
         let answer = match answer {
             Some(Ok(answer)) => {
-                self.submitted.replace(Some(filter));
                 #[cfg(test)]
                 TEST_SUBMITTED_QUERIES.set(TEST_SUBMITTED_QUERIES.get() + 1);
                 answer
             }
             Some(Err(Busy::Pending)) => {
-                self.querying.set(true);
+                self.query_epoch.set(Some(epoch));
                 self.controls();
                 self.info.set_text("正在等待搜索线程…");
                 let weak = Rc::downgrade(self);
@@ -768,7 +770,7 @@ impl SearchPanel {
                     else {
                         return;
                     };
-                    ui.querying.set(false);
+                    ui.query_epoch.set(None);
                     if ui.queued.replace(false) {
                         ui.submit(Direction::First);
                     } else if ui.epoch.get() == epoch {
@@ -783,7 +785,7 @@ impl SearchPanel {
                 return;
             }
         };
-        self.querying.set(true);
+        self.query_epoch.set(Some(epoch));
         self.controls();
         self.info.set_text("正在查找…");
         let weak = Rc::downgrade(self);
@@ -795,7 +797,7 @@ impl SearchPanel {
             else {
                 return;
             };
-            ui.querying.set(false);
+            ui.query_epoch.set(None);
             if !current(&ui.browser) {
                 ui.root_changed();
                 return;
@@ -811,6 +813,10 @@ impl SearchPanel {
                         if (target.start.is_none() || page.scope == scope)
                             && !page.scope.is_some_and(|shown| ui.index_changed(shown)) =>
                     {
+                        // Publish the filter snapshot only with its own page.
+                        // Cancelling a refresh leaves the visible cursors bound
+                        // to the previous snapshot, even for identical text.
+                        ui.page_plan.replace(Some(plan));
                         ui.stale.set(false);
                         if direction != Direction::First && page.scope != scope {
                             // Previous can fetch page one without a cursor. Keep the fresh
@@ -1571,9 +1577,6 @@ fn show(
         .build();
     entry.set_widget_name("jwm-files-index-query");
     entry.set_text(text);
-    entry.set_tooltip_text(Some(
-        r"按显示名称查找，原始字节显示为 \xNN，字面反斜杠显示为 \\。",
-    ));
     let search = page_button("查找", "jwm-files-index-search");
     let sort = gtk::CheckButton::with_label("相关度排序");
     sort.set_widget_name("jwm-files-index-relevance");
@@ -1676,7 +1679,7 @@ fn show(
         hidden_scope: Cell::new(false),
         epoch: Cell::new(0),
         reading: Cell::new(true),
-        querying: Cell::new(false),
+        query_epoch: Cell::new(None),
         revealing: Cell::new(false),
         opening: RefCell::new(None),
         ready: Cell::new(false),
@@ -1690,7 +1693,7 @@ fn show(
         sort,
         conditions,
         details,
-        submitted: RefCell::default(),
+        page_plan: RefCell::default(),
         show_hidden,
         search,
         previous,
@@ -1755,11 +1758,13 @@ fn show(
     });
     // Alt-modified keys can bypass GTK's IM filter. Track the internal
     // editable's preedit explicitly, and leave the shortcut off if unavailable.
+    let mut hint = format!(
+        r"按显示名称查找，原始字节显示为 \xNN，字面反斜杠显示为 \\。{}",
+        crate::find_in_folder::NAME_SEARCH_HINT,
+    );
     if let Some(text) = ui.entry.delegate().and_downcast::<gtk::Text>() {
         ui.entry_preedit.set(false);
-        ui.entry.set_tooltip_text(Some(
-            r"按显示名称查找，原始字节显示为 \xNN，字面反斜杠显示为 \\。Alt+↓ 转到查找结果。",
-        ));
+        hint.push_str("Alt+↓ 转到查找结果。");
         let weak = Rc::downgrade(&ui);
         text.connect_preedit_changed(move |_, value| {
             if let Some(ui) = weak.upgrade() {
@@ -1767,6 +1772,9 @@ fn show(
             }
         });
     }
+
+    ui.entry.set_tooltip_text(Some(&hint));
+    crate::browser_chrome::accessible_text(&ui.entry, "查找子目录文件名", Some(&hint));
 
     // Start work only on explicit activation. IME preedit never queues a query.
     let weak = Rc::downgrade(&ui);
@@ -1783,6 +1791,7 @@ fn show(
     });
 
     let keys = gtk::EventControllerKey::new();
+    keys.set_name(Some("jwm-files-index-shortcuts"));
     let weak = Rc::downgrade(&ui);
     keys.connect_key_pressed(move |_, key, _, modifiers| {
         let Some(ui) = weak.upgrade() else {
@@ -1811,7 +1820,7 @@ fn show(
             ui.submit(Direction::Previous);
         } else if alt && key == gtk::gdk::Key::Right && ui.next.is_sensitive() {
             ui.submit(Direction::Next);
-        } else if key == gtk::gdk::Key::Escape && ui.querying.get() {
+        } else if key == gtk::gdk::Key::Escape && ui.query_epoch.get().is_some() {
             ui.epoch.set(ui.epoch.get().wrapping_add(1));
             ui.queued.set(false);
             ui.refresh_selection.take();
@@ -1845,7 +1854,10 @@ fn show(
         if !keyboard_modifiers.is_empty() {
             return glib::Propagation::Proceed;
         }
-        if key == gtk::gdk::Key::Escape && ui.preview_area.is_visible() && !ui.querying.get() {
+        if key == gtk::gdk::Key::Escape
+            && ui.preview_area.is_visible()
+            && ui.query_epoch.get().is_none()
+        {
             ui.dismiss_preview();
             if let Some(row) = ui.list.selected_row() {
                 row.grab_focus();

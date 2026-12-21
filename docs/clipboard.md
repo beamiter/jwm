@@ -47,6 +47,13 @@ Combine any of these fields with a phrase. Every field must match.
 | `is:unpinned` | `状态：未置顶` | Copies without a pin |
 | `type:image` | `类型：图片` | PNG images |
 | `type:text` | `类型：文本` | Text, including text that mentions an image |
+| `type:link` | `类型：链接` | A single HTTP or HTTPS address |
+| `is:multiline` | `状态：多行` | Copies with two or more lines, as counted in the row label |
+
+Use `type:link guide` to find a copied web address or `状态：多行 项目`
+to find a passage containing 项目. Link matching checks the text locally.
+It ignores surrounding whitespace and never visits the address. The line
+count ignores a single trailing line break.
 
 Fields are separate words. Both colon styles work. Other words remain
 one case-insensitive phrase in the order you typed them. To find the
@@ -70,11 +77,16 @@ shows gaps; with nothing matching, the panel says so instead of going blank.
 The filter accepts up to 256 Unicode characters; remove characters to enter
 more after reaching the limit. Clipboard payload limits are separate.
 
-Search covers the full text, including the part beyond the preview. A space
-matches a run of whitespace or control characters, so `project notes` finds
-those words on consecutive lines or separated by tabs. Leading and trailing
-spaces still count. The preview uses the same separators, and copying the
-entry back preserves every original character.
+Search covers the full text, including the part beyond the preview. When
+a match would be hidden, the picker shows a short excerpt around it with
+an ellipsis for omitted text. Clearing the query restores the original
+previews. IPC previews always show the original prefix.
+
+A space matches a run of whitespace or control characters, so
+`project notes` finds those words on consecutive lines or separated
+by tabs. Leading and trailing spaces still count. The preview uses
+the same separators, and copying the entry back preserves every
+original character.
 
 For screenshots, try `png 1920x1080`, `image 1920×1080` or the displayed
 size, such as `1.2M`. Both `x` and `×` work in dimensions.

@@ -12,7 +12,7 @@
 use crate::backend::common_define::{Mods, keys};
 use crate::core::models::{ClientKey, ClientState, MonitorKey};
 use crate::jwm::Jwm;
-use crate::jwm::features::system_ui::{ListKind, RowData, SystemUiState};
+use crate::jwm::features::system_ui::{RowData, SystemUiState};
 
 /// One window the gesture can land on. The list is built once when the
 /// switcher opens: a window created mid-gesture gets no row, and one that
@@ -262,7 +262,7 @@ impl SystemUiState {
         else {
             return None;
         };
-        if *kind != ListKind::WindowSwitcher {
+        if !kind.is_switcher() {
             return None;
         }
         let window = match rows.get(*selected).map(|row| &row.data) {
@@ -296,6 +296,37 @@ impl Jwm {
         (!self.monitor_is_locked(monitor.num)
             && switcher_eligible(&client.state, monitor.get_active_tags()))
         .then_some(key)
+    }
+
+    /// Start from the same eligible set as Alt+Tab. The focused window
+    /// must itself appear in that snapshot. A missing WM_CLASS/app_id
+    /// never turns all anonymous windows into a single application.
+    pub(crate) fn application_switcher_snapshot(&self) -> Vec<SwitcherEntry> {
+        let Some(focused) = self.get_selected_client_key() else {
+            return Vec::new();
+        };
+        let mut entries = self.window_switcher_snapshot();
+        let Some(index) = entries.iter().position(|entry| entry.client_key == focused) else {
+            return Vec::new();
+        };
+        let origin = entries.remove(index);
+        let class = origin.class.trim();
+        let instance = origin.instance.trim();
+        entries.retain(|entry| {
+            if class.is_empty() {
+                !instance.is_empty()
+                    && entry.class.trim().is_empty()
+                    && entry.instance.trim().eq_ignore_ascii_case(instance)
+            } else {
+                entry.class.trim().eq_ignore_ascii_case(class)
+            }
+        });
+        // A single-window app has nowhere to switch. Avoid taking grabs
+        // and leave the user's focus and MRU order exactly as they were.
+        if !entries.is_empty() {
+            entries.insert(0, origin);
+        }
+        entries
     }
 
     /// The most-recently-used windows, selected monitor first — the same
@@ -360,7 +391,7 @@ mod tests {
     use super::*;
     use crate::backend::api::{HitTarget, SystemUiHitTarget};
     use crate::backend::scroll::{PointerScroll, ScrollPhase, ScrollSource};
-    use crate::jwm::features::system_ui::{ListRow, RowData, SystemUiState};
+    use crate::jwm::features::system_ui::{ListKind, ListRow, RowData, SystemUiState};
 
     fn entry(window: u64, title: &str, class: &str) -> SwitcherEntry {
         SwitcherEntry {
@@ -642,6 +673,7 @@ mod tests {
                 text: "notification".to_string(),
                 data: RowData::Notification {
                     id: 1,
+                    sender: None,
                     actions: Vec::new(),
                     cursor: 0,
                 },
@@ -750,6 +782,7 @@ mod tests {
     /// Snapshot policy tests only need dummy ops and a configurable panel hit.
     struct SnapshotBackend {
         hit: SystemUiHitTarget,
+        direct_focus: bool,
         window_ops: crate::backend::wayland_dummy_ops::DummyWindowOps,
         input_ops: crate::backend::wayland_dummy_ops::DummyInputOps,
         property_ops: crate::backend::wayland_dummy_ops::DummyPropertyOps,
@@ -763,6 +796,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 hit: SystemUiHitTarget::Unavailable,
+                direct_focus: false,
                 window_ops: crate::backend::wayland_dummy_ops::DummyWindowOps,
                 input_ops: crate::backend::wayland_dummy_ops::DummyInputOps,
                 property_ops: crate::backend::wayland_dummy_ops::DummyPropertyOps,
@@ -779,6 +813,10 @@ mod tests {
     impl crate::backend::api::CompositorControl for SnapshotBackend {}
     impl crate::backend::api::CompositorMedia for SnapshotBackend {}
     impl crate::backend::api::CompositorWorkspaceEffects for SnapshotBackend {
+        fn switcher_uses_direct_focus(&self) -> bool {
+            self.direct_focus
+        }
+
         fn compositor_system_ui_hit_test(&self, _x: f64, _y: f64) -> SystemUiHitTarget {
             self.hit
         }
@@ -843,6 +881,106 @@ mod tests {
         ) -> Result<(), crate::backend::error::BackendError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn application_switcher_respects_identity_visibility_and_peer_order() {
+        use crate::backend::common_define::WindowId;
+        use crate::core::models::WMClient;
+
+        let mut backend = SnapshotBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        let mut add = |raw, class: &str, instance: &str| {
+            let mut client = WMClient::new(WindowId::from_raw(raw));
+            client.mon = Some(monitor);
+            client.class = class.into();
+            client.instance = instance.into();
+            client.name = "Same title".into();
+            client.state.tags = jwm.state.monitors[monitor].get_active_tags();
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, monitor);
+            key
+        };
+        let older = add(1, "Editor", "first");
+        let other = add(2, "Browser", "Editor");
+        let recent = add(3, "editor", "second");
+        let origin = add(4, "Editor", "third");
+        let classless = add(5, "", "third");
+        let ids = |jwm: &Jwm| {
+            jwm.application_switcher_snapshot()
+                .into_iter()
+                .map(|row| row.window)
+                .collect::<Vec<_>>()
+        };
+        jwm.state.monitors[monitor].set_selected_client_for_current_tag(None);
+        assert!(ids(&jwm).is_empty());
+        jwm.state.monitors[monitor].set_selected_client_for_current_tag(Some(origin));
+        jwm.state.clients[older].state.is_hidden = true;
+        assert_eq!(ids(&jwm), [4, 3, 1]);
+        jwm.state.clients[recent].state.tags = 0;
+        assert_eq!(ids(&jwm), [4, 1]);
+        jwm.state.clients[older].state.is_swallowed = true;
+        assert!(ids(&jwm).is_empty());
+        jwm.state.clients[origin].class.clear();
+        assert_eq!(ids(&jwm), [4, 5]);
+        jwm.state.clients[origin].instance.clear();
+        jwm.state.clients[classless].instance.clear();
+        assert!(ids(&jwm).is_empty());
+        jwm.state.clients[origin].class = jwm.state.clients[other].class.clone();
+        jwm.state.clients[origin].state.tags = 0;
+        assert!(ids(&jwm).is_empty(), "ineligible anchor");
+    }
+
+    #[test]
+    fn direct_switcher_keeps_modal_guards_and_never_opens_an_invisible_panel() {
+        use crate::backend::common_define::WindowId;
+        use crate::core::models::WMClient;
+        use crate::jwm::WMArgEnum;
+
+        let mut backend = SnapshotBackend::new();
+        backend.direct_focus = true;
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        let [peer, other, origin] = [(1, "app"), (2, "other"), (3, "app")].map(|(raw, id)| {
+            let mut client = WMClient::new(WindowId::from_raw(raw));
+            client.mon = Some(monitor);
+            client.class = id.into();
+            client.state.tags = jwm.state.monitors[monitor].get_active_tags();
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, monitor);
+            key
+        });
+        jwm.state.monitors[monitor].set_selected_client_for_current_tag(Some(origin));
+        let next = WMArgEnum::Int(1);
+        jwm.features.expose_active = true;
+        assert!(jwm.application_switcher(&mut backend, &next).is_err());
+        assert_eq!(jwm.get_selected_client_key(), Some(origin));
+        jwm.features.expose_active = false;
+        jwm.application_switcher(&mut backend, &next).unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(peer));
+        assert!(!jwm.features.system_ui.is_active());
+        assert!(jwm.features.window_switcher_mods.is_empty());
+        jwm.window_switcher(&mut backend, &WMArgEnum::Int(-1))
+            .unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(other));
+        assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn application_switcher_uses_the_same_selection_and_close_path() {
+        let SystemUiState::ListPanel { rows, .. } = switcher_panel(3, 1) else {
+            unreachable!()
+        };
+        let mut panel =
+            SystemUiState::switcher_with_icons(ListKind::ApplicationSwitcher, rows, Vec::new(), 1);
+        assert!(panel.is_window_switcher());
+        assert_eq!(panel.panel_kind(), Some("window_switcher"));
+        assert_eq!(selected_window(&panel), Some(1));
+        assert_eq!(panel.remove_selected_switcher_row(), Some((1, false)));
+        assert_eq!(selected_window(&panel), Some(2));
+        panel.move_selection(1);
+        assert_eq!(selected_window(&panel), Some(0));
     }
 
     #[test]

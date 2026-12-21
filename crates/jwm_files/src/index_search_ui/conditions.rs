@@ -102,8 +102,12 @@ impl Conditions {
             let Some(ui) = weak.upgrade().filter(|ui| !ui.closed.get()) else {
                 return false;
             };
+            // A new first page may still be computing its tag snapshot.
+            // Ignore abandoned queries while an edited field awaits Enter.
             if ui.conditions.read().uses_tags()
-                && (ui.queued.get() || ui.submitted.borrow().is_some())
+                && (ui.queued.get()
+                    || ui.query_epoch.get() == Some(ui.epoch.get())
+                    || ui.page_plan.borrow().is_some())
             {
                 ui.conditions_changed();
             } else if ui.list.selected_row().is_some() {

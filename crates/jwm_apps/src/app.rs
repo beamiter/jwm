@@ -30,6 +30,7 @@ pub(crate) enum Document {
 enum Action {
     New,
     Palette,
+    Outline,
     CopyBlockLink,
     PaletteField,
     PaletteExecute(usize, u64, u64),
@@ -1188,9 +1189,10 @@ impl App {
                 self.dialog = Some(Dialog::Picker(picker));
             }
             Dialog::Palette(mut view) => {
+                let outline = matches!(view.catalog, palette::Catalog::Outline { .. });
                 ui::text(
                     cr,
-                    "命令面板",
+                    view.catalog.title(),
                     Rect::new(r.x + 24., r.y + 16., r.w - 48., 32.),
                     17.,
                     ui::text_color(),
@@ -1207,7 +1209,11 @@ impl App {
                 if view.query.text.is_empty() && view.query.preedit.is_empty() {
                     ui::text(
                         cr,
-                        "搜索命令名称、关键词或快捷键",
+                        if outline {
+                            "搜索标题、级别或行号"
+                        } else {
+                            "搜索命令名称、关键词或快捷键"
+                        },
                         Rect::new(field.x + 10., field.y + 6., field.w - 20., 22.),
                         13.,
                         ui::muted(),
@@ -1216,13 +1222,13 @@ impl App {
                 self.hits.push(Hit {
                     rect: field,
                     action: Action::PaletteField,
-                    label: "搜索命令".into(),
+                    label: view.catalog.field_label().into(),
                 });
                 view.page_size = ((r.h - 166.) / 34.).floor().max(1.) as usize;
                 view.move_selection(0);
                 for row in view.offset..(view.offset + view.page_size).min(view.matches.len()) {
                     let index = view.matches[row];
-                    let command = &view.catalog[index];
+                    let (title, detail) = view.catalog.row(index);
                     let area = Rect::new(
                         r.x + 24.,
                         r.y + 106. + (row - view.offset) as f64 * 34.,
@@ -1232,32 +1238,47 @@ impl App {
                     if row == view.selected {
                         ui::rounded(cr, area, ui::select());
                     }
+                    let indent =
+                        (f64::from(view.catalog.depth(index)) * 14.).min((area.w - 260.).max(0.));
                     ui::text(
                         cr,
-                        command.title,
-                        Rect::new(area.x + 10., area.y + 4., area.w - 180., 24.),
+                        title,
+                        Rect::new(
+                            area.x + 10. + indent,
+                            area.y + 4.,
+                            area.w - 180. - indent,
+                            24.,
+                        ),
                         13.,
                         ui::text_color(),
                     );
-                    if let Some(shortcut) = command.shortcut {
+                    if let Some(detail) = detail {
                         ui::text(
                             cr,
-                            shortcut,
+                            detail,
                             Rect::new(area.x + area.w - 164., area.y + 4., 154., 24.),
                             12.,
-                            ui::muted(),
+                            if outline && row == view.selected {
+                                ui::text_color()
+                            } else {
+                                ui::muted()
+                            },
                         );
                     }
                     self.hits.push(Hit {
                         rect: area,
                         action: Action::PaletteExecute(index, view.session, view.query.revision),
-                        label: command.title.into(),
+                        label: if let (true, Some(detail)) = (outline, detail) {
+                            format!("{title} · {detail}")
+                        } else {
+                            title.into()
+                        },
                     });
                 }
                 if view.matches.is_empty() {
                     ui::text(
                         cr,
-                        "没有匹配的命令",
+                        view.catalog.empty_label(),
                         Rect::new(r.x + 24., r.y + 112., r.w - 48., 30.),
                         14.,
                         ui::muted(),
@@ -1265,7 +1286,11 @@ impl App {
                 }
                 ui::text(
                     cr,
-                    "↑↓选择 · Enter执行 · Esc取消",
+                    if outline {
+                        "↑↓选择 · Enter跳转 · Esc取消"
+                    } else {
+                        "↑↓选择 · Enter执行 · Esc取消"
+                    },
                     Rect::new(r.x + 24., r.y + r.h - 48., r.w - 150., 28.),
                     12.,
                     ui::muted(),
@@ -1858,18 +1883,37 @@ impl App {
                     self.error(error);
                 }
             }
-            Action::Palette => {
+            Action::Palette | Action::Outline => {
                 if matches!(self.dialog, Some(Dialog::Palette(_))) {
                     self.dialog = None;
                 } else if self.dialog.is_none() {
+                    let catalog = if action == Action::Outline {
+                        let Document::Notes(notes) = &self.document else {
+                            return;
+                        };
+                        if !notes.editor.preedit.is_empty()
+                            || !notes.search.preedit.is_empty()
+                            || !notes.find.query.preedit.is_empty()
+                        {
+                            return;
+                        }
+                        match palette::Catalog::outline(&notes.editor) {
+                            Ok(catalog) => catalog,
+                            Err(message) => return self.error(message),
+                        }
+                    } else {
+                        palette::Catalog::Commands(palette::catalog(self))
+                    };
                     self.palette_revision = self
                         .palette_revision
                         .checked_add(1)
                         .expect("palette sessions exhausted");
                     self.dragging = false;
+                    self.hits.clear();
                     self.dialog = Some(Dialog::Palette(Box::new(palette::Palette::new(
                         self,
                         self.palette_revision,
+                        catalog,
                     ))));
                 }
             }
@@ -1890,18 +1934,36 @@ impl App {
                     return;
                 };
                 if palette::Scope::current(self) != view.scope {
-                    self.error("当前文档已改变，请重新打开命令面板。".into());
+                    self.error("当前文档已改变，请重新打开面板。".into());
                     return;
                 }
-                let command = view.catalog[index].id.clone();
-                if !palette::catalog(self)
-                    .iter()
-                    .any(|entry| entry.id == command)
-                {
-                    self.error("该命令当前不可用。".into());
-                    return;
+                match view.catalog {
+                    palette::Catalog::Commands(commands) => {
+                        let command = commands[index].id.clone();
+                        if !palette::catalog(self)
+                            .iter()
+                            .any(|entry| entry.id == command)
+                        {
+                            self.error("该命令当前不可用。".into());
+                            return;
+                        }
+                        self.action(command);
+                    }
+                    palette::Catalog::Outline {
+                        source, sections, ..
+                    } => {
+                        let Document::Notes(notes) = &mut self.document else {
+                            return;
+                        };
+                        if source.as_ref() != notes.editor.text {
+                            return self.error("当前文档已改变，请重新打开文档大纲。".into());
+                        }
+                        let offset = sections[index].offset;
+                        notes.editor.select(offset..offset);
+                        self.focus = Focus::Editor;
+                        self.dragging = false;
+                    }
                 }
-                self.action(command);
             }
             Action::CreateMenu => self.dialog = Some(Dialog::CreateMenu),
             Action::Daily => {
@@ -2513,6 +2575,20 @@ impl App {
         }
     }
 
+    fn outline_key(&mut self, key: &Key, mods: ModifiersState, repeat: bool) -> bool {
+        if self.dialog.is_some()
+            || mods != (ModifiersState::CONTROL | ModifiersState::SHIFT)
+            || !matches!(key, Key::Character(key) if key.eq_ignore_ascii_case("o"))
+            || !matches!(self.document, Document::Notes(_))
+        {
+            return false;
+        }
+        if !repeat {
+            self.action(Action::Outline);
+        }
+        true
+    }
+
     fn find_selection_key(&mut self, key: &Key, mods: ModifiersState, repeat: bool) -> bool {
         if self.dialog.is_some()
             || self.focus != Focus::Editor
@@ -2647,11 +2723,23 @@ impl App {
                     view.move_selection(-1);
                     return;
                 }
+                Key::Named(NamedKey::PageUp | NamedKey::PageDown)
+                    if mods.is_empty() && view.query.preedit.is_empty() =>
+                {
+                    let page = view.page_size as isize;
+                    view.move_selection(if event.logical_key == Key::Named(NamedKey::PageUp) {
+                        -page
+                    } else {
+                        page
+                    });
+                    return;
+                }
                 Key::Named(NamedKey::Enter) => {
                     if !event.repeat
                         && view.query.preedit.is_empty()
                         && let Some(action) = view.action()
                     {
+                        self.result_enter = true;
                         self.action(action);
                     }
                     return;
@@ -2668,7 +2756,8 @@ impl App {
             }
             return;
         }
-        if self.refresh_key(&event.logical_key, mods, event.repeat)
+        if self.outline_key(&event.logical_key, mods, event.repeat)
+            || self.refresh_key(&event.logical_key, mods, event.repeat)
             || self.notebook_results_key(&event.logical_key, mods, event.repeat)
             || self.find_selection_key(&event.logical_key, mods, event.repeat)
             || self.preview_focus_key(&event.logical_key, mods, event.repeat)
@@ -3266,8 +3355,10 @@ mod tests {
         let Some(Dialog::Palette(palette)) = &app.dialog else {
             panic!()
         };
-        let index = palette
-            .catalog
+        let palette::Catalog::Commands(commands) = &palette.catalog else {
+            panic!("expected command palette");
+        };
+        let index = commands
             .iter()
             .position(|entry| entry.id == Action::FollowLink)
             .unwrap();
@@ -3290,6 +3381,152 @@ mod tests {
     }
 
     #[test]
+    fn outline_jumps_from_preview_to_an_unsaved_heading_without_an_edit() {
+        let source = concat!(
+            "---\r\nmeta: abc\r\n---\r\n\r\n",
+            "# 项目 🙂\r\n\r\n",
+            "```md\r\n## 隐藏\r\n```\r\n\r\n",
+            "## *进度* Review\r\n正文\r\n\r\n",
+            "进度 Review\r\n---------\r\n",
+        );
+        let mut app = App::new(true, Vec::new()).unwrap();
+        let Document::Notes(n) = &mut app.document else {
+            panic!()
+        };
+        n.editor = Editor::default();
+        n.editor.insert(source);
+        n.dirty = true;
+        let revision = n.editor.revision;
+        let first = source.find("## *进度").unwrap();
+        let second = source.rfind("进度").unwrap();
+        n.editor.select(first..first + 3);
+        app.action(Action::TogglePreview);
+        app.action(Action::Preview);
+        let ctrl = ModifiersState::CONTROL;
+        let mods = ctrl | ModifiersState::SHIFT;
+        let key = Key::Character("O".into());
+        assert!(!app.outline_key(&key, ctrl, false));
+        assert!(app.outline_key(&key, mods, true));
+        assert!(app.dialog.is_none());
+        assert!(app.outline_key(&key, mods, false));
+        let Some(Dialog::Palette(view)) = &app.dialog else {
+            panic!()
+        };
+        assert_eq!(view.matches, [0, 1, 2]);
+        assert_eq!(view.selected, 1);
+        assert_eq!(view.catalog.depth(1), 1);
+        assert_eq!(view.catalog.row(1), ("进度 Review", Some("H2 · 第 11 行")));
+        let stale = view.action().unwrap();
+        app.ime("进度".into(), false);
+        app.action(stale.clone());
+        assert!(app.dialog.is_some());
+        app.ime("h2 REVIEW 进度".into(), true);
+        app.action(stale);
+        let Some(Dialog::Palette(view)) = &mut app.dialog else {
+            panic!()
+        };
+        assert_eq!(view.matches, [1, 2]);
+        view.move_selection(1);
+        let selected = view.action().unwrap();
+        app.action(selected);
+        assert!(app.dialog.is_none() && app.focus == Focus::Editor);
+        let Document::Notes(n) = &app.document else {
+            panic!()
+        };
+        assert_eq!(n.editor.selection(), second..second);
+        assert_eq!(n.editor.text, source);
+        assert_eq!(n.editor.revision, revision);
+        assert!(n.dirty && n.preview.enabled);
+    }
+
+    #[test]
+    fn outline_palette_cancels_and_rejects_stale_document_with_reused_revision() {
+        let mut app = App::new(true, Vec::new()).unwrap();
+        let Document::Notes(n) = &mut app.document else {
+            panic!()
+        };
+        n.editor = Editor::new("## Alpha\n\n## Beta\n".into());
+        n.editor.select(3..8);
+        n.editor.preedit = "词".into();
+        app.action(Action::Outline);
+        assert!(app.dialog.is_none());
+        app.clear_preedit();
+        app.action(Action::Palette);
+        app.ime("大纲".into(), true);
+        let Some(Dialog::Palette(view)) = &app.dialog else {
+            panic!()
+        };
+        let command = view.action().unwrap();
+        app.action(command);
+        let Some(Dialog::Palette(view)) = &app.dialog else {
+            panic!()
+        };
+        assert_eq!(view.catalog.title(), "文档大纲");
+        app.ime("missing".into(), true);
+        let Some(Dialog::Palette(view)) = &app.dialog else {
+            panic!()
+        };
+        assert!(view.action().is_none());
+        app.action(Action::Cancel);
+        let Document::Notes(n) = &app.document else {
+            panic!()
+        };
+        assert_eq!(n.editor.selection(), 3..8);
+        app.action(Action::Outline);
+        let Some(Dialog::Palette(view)) = &mut app.dialog else {
+            panic!()
+        };
+        view.move_selection(1);
+        let stale = view.action().unwrap();
+        let Document::Notes(n) = &mut app.document else {
+            panic!()
+        };
+        n.editor = Editor::new("短".into());
+        app.action(stale);
+        assert!(matches!(app.dialog, Some(Dialog::Error(_))));
+        let Document::Notes(n) = &app.document else {
+            panic!()
+        };
+        assert_eq!(n.editor.cursor, 0);
+    }
+
+    #[test]
+    fn outline_pointer_selects_visible_filtered_row_and_respects_parser_limits() {
+        use jwm_markdown::source_outline::MAX_HEADINGS;
+        let mut app = App::new(true, Vec::new()).unwrap();
+        let Document::Notes(n) = &mut app.document else {
+            panic!()
+        };
+        n.editor = Editor::new("# Heading\n".repeat(MAX_HEADINGS + 1));
+        app.action(Action::Outline);
+        let Some(Dialog::Palette(view)) = &app.dialog else {
+            panic!()
+        };
+        assert_eq!(view.matches.len(), MAX_HEADINGS);
+        assert!(view.catalog.title().contains("仅显示"));
+        app.ime("第 152 行".into(), true);
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 720, 480).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        app.draw(&cr, 720., 480., false);
+        let rect = app
+            .hits
+            .iter()
+            .find(|hit| hit.label.contains("第 152 行"))
+            .unwrap()
+            .rect;
+        app.motion(rect.x + 5., rect.y + 5.);
+        app.press(ModifiersState::empty());
+        assert!(app.dialog.is_none());
+        let Document::Notes(n) = &mut app.document else {
+            panic!()
+        };
+        assert_eq!(n.editor.position(), (152, 1));
+        n.editor = Editor::new("a".repeat(crate::preview::MAX_PREVIEW_BYTES + 1));
+        app.action(Action::Outline);
+        assert!(matches!(&app.dialog, Some(Dialog::Error(msg)) if msg.contains("256 KiB")));
+    }
+
+    #[test]
     fn palette_save_retains_external_conflict_guard() {
         let path = std::env::temp_dir().join(format!("jwm-palette-save-{}.md", std::process::id()));
         std::fs::write(&path, "original").unwrap();
@@ -3300,8 +3537,10 @@ mod tests {
         let Some(Dialog::Palette(palette)) = &app.dialog else {
             panic!()
         };
-        let index = palette
-            .catalog
+        let palette::Catalog::Commands(commands) = &palette.catalog else {
+            panic!("expected command palette");
+        };
+        let index = commands
             .iter()
             .position(|entry| entry.id == Action::Save)
             .unwrap();

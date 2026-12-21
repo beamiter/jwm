@@ -1593,6 +1593,62 @@ mod tests {
     }
 
     #[test]
+    fn combined_basename_search_filters_before_paging_and_preserves_metadata() {
+        let f = Fixture::new();
+        let cancel = Cancellation::default();
+        fs::create_dir(f.0.join("2026")).unwrap();
+        f.file(b"2026/invoice-only-in-parent");
+        fs::write(f.0.join("invoice-2026-empty"), b"").unwrap();
+        for n in 0..260 {
+            f.file(format!("invoice-2026-draft-{n:03}").as_bytes());
+        }
+        let expected: Vec<_> = (0..65)
+            .map(|n| {
+                let name = format!("invoice-ready-2026-{n:03}");
+                f.file(name.as_bytes());
+                name.into_bytes()
+            })
+            .collect();
+        let mut index = NameIndex::memory_deferred_trigrams().unwrap();
+        let initial = index.register(1, &f.0, f.identity()).unwrap();
+        let (scope, _) = index
+            .rebuild(
+                1,
+                initial,
+                WalkOptions {
+                    entries: 400,
+                    ..options()
+                },
+                &cancel,
+            )
+            .unwrap();
+        let base = SearchFilter::matching(SearchKind::Regular, |_, bytes, _| bytes == Some(4));
+        let (term, filter) = base.clone().with_name_search("all: 2026 INVOICE -draft");
+        assert_eq!(term, "INVOICE");
+        for ready in [false, true] {
+            if ready {
+                index.materialize_trigrams(1, scope, &cancel).unwrap();
+            }
+            for order in [SearchOrder::Path, SearchOrder::Relevance] {
+                let mut page = |cursor, filter| {
+                    index.query_page_filtered(1, scope, &term, cursor, order, filter, &cancel)
+                };
+                let first = page(None, filter.clone()).unwrap();
+                assert_eq!(first.paths, expected[..PAGE_SIZE]);
+                let cursor = first.next.as_ref().unwrap();
+                let (_, edited) = base.clone().with_name_search("all: 2026 INVOICE -ready");
+                assert!(matches!(
+                    page(Some(cursor), edited),
+                    Err(IndexError::StaleScope)
+                ));
+                let last = page(Some(cursor), filter.clone()).unwrap();
+                assert_eq!(last.paths, expected[PAGE_SIZE..]);
+                assert!(last.next.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn metadata_filters_precede_limits_and_freeze_the_cursor_snapshot() {
         let f = Fixture::new();
         let cancel = Cancellation::default();

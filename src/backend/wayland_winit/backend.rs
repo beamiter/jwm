@@ -292,6 +292,10 @@ impl CompositorMedia for WaylandWinitBackend {
     }
 }
 impl CompositorWorkspaceEffects for WaylandWinitBackend {
+    fn switcher_uses_direct_focus(&self) -> bool {
+        true
+    }
+
     fn compositor_supports_eva_overlay(&self) -> bool {
         let state = self.state.borrow();
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};

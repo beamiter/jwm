@@ -199,6 +199,48 @@ def run_case(binary, backend, work, children):
     wait(lambda: len(tabs()) == 7 and query("get_monitors")[0]["active_tags"] == original_view,
          "restored combined view")
 
+    # Three peers make forward and reverse select different windows. Put
+    # an unrelated app between them to distinguish this from Alt+Tab.
+    for instance in ("workbox", "personal", "workreport"):
+        xdo("search", "--classname", f"^{instance}$", "set_window", "--class", "Study", "%1")
+    wait(lambda: sum(w["class"].lower() == "study" for w in query("get_windows")) == 3,
+         "three same-app windows")
+    for target in (targets["workreport"], targets["personal"], c, workbox):
+        FIXTURE.command(ipc, "focus_tab", [str(monitor["num"]), str(tabs().index(target))])
+        wait(lambda: selected() == target, f"MRU order at {target}")
+    xdo("keydown", "Super_L", "key", "grave")
+    wait(lambda: panel() == "window_switcher", "same-app switcher")
+    xdo("keyup", "Super_L")
+    wait(lambda: not panel() and selected() == targets["personal"], "skip unrelated window")
+    xdo("keydown", "Super_L", "key", "grave")
+    wait(lambda: panel() == "window_switcher", "same-app reverse traversal")
+    xdo("key", "shift+grave", "keyup", "Super_L")
+    wait(lambda: not panel(), "release same-app switcher")
+    require(selected() == targets["personal"], "reverse step did not return to current app window")
+    FIXTURE.command(ipc, "application_switcher", {"value": -1})
+    wait(lambda: selected() == targets["workreport"], "same-app IPC reverse switch")
+    xdo("keydown", "Super_L", "key", "shift+grave")
+    wait(lambda: panel() == "window_switcher", "open same-app switcher in reverse")
+    xdo("keyup", "Super_L")
+    wait(lambda: not panel() and selected() == workbox, "same-app reverse shortcut")
+
+    # Send one window from the combined view to tag 3 without following it.
+    # Enter follows the move only on a separate press.
+    moved = selected()
+    require(moved in tabs(), "missing focus for keyboard workspace move")
+    xdo("key", "alt+o")
+    wait(lambda: panel() == "tags_overview", "workspace move grid")
+    xdo("key", "Home", "Right", "Right", "shift+Return")
+    wait(lambda: moved not in tabs() and panel() == "tags_overview", "keyboard workspace move")
+    require(query("get_monitors")[0]["active_tags"] == original_view, "move changed the view")
+    require(any(w["id"] == moved and w["tags"] == 4 for w in query("get_windows")),
+            "window did not move to tag 3")
+    xdo("key", "Return")
+    # A single window on tag 3 has no tab strip, so check focus directly.
+    wait(lambda: not panel() and query("get_monitors")[0]["active_tags"] == 4
+         and any(w["id"] == moved and w["is_focused"] for w in query("get_windows")),
+         "follow keyboard workspace move")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

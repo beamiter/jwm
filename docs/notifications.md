@@ -91,8 +91,8 @@ card. A hovered card being replaced stays frozen under the pointer.
 
 `Alt+F11` (`notification_center`) opens the history as a material card, newest
 first: urgency icon, sending application, summary, body preview, and a compact
-age. Rows Do-Not-Disturb suppressed carry a DND marker, so nothing is lost
-while notifications are muted. A row may also lead with the sender's icon —
+age. The `[muted]` marker identifies notifications whose toast was suppressed
+when they arrived. A row may also lead with the sender's icon —
 the record's app name run through the same cached icon resolver the
 switcher's window rows use. App names are free-form sender strings rather
 than desktop ids, so misses are common; they are also safe, leaving the row
@@ -116,7 +116,7 @@ whose titles mention a backup. Every condition must match.
 | `title:backup`, `标题：备份` | Title |
 | `body:failed`, `正文：失败` | Message body, including text beyond the preview |
 | `is:critical`, `状态：紧急` | Critical urgency |
-| `is:muted`, `状态：免打扰` | Toast suppressed by Do Not Disturb |
+| `is:muted`, `状态：免打扰` | Toast suppressed by Do Not Disturb or a temporary sender mute |
 | `has:actions`, `有：操作` | At least one action button |
 | `text:app:mail`, `文本：app:mail` | Literal `app:mail` anywhere in the sender, title or body |
 
@@ -144,6 +144,7 @@ Press `Esc` once to return to the full history and its shortcuts below.
 | `1` - `6` | invoke that button directly |
 | `Enter` | invoke the button under the cursor, or dismiss when there is none |
 | `d` / `Delete` / middle click | dismiss the selected (or pointed) notification |
+| `m` | mute the selected sender for one hour or unmute it early |
 | `c` | clear the whole history |
 | `Esc` or `Alt+F11` | close the panel — the key that opened it also dismisses it |
 | another panel key | hand the screen to that panel, closing this one |
@@ -187,6 +188,27 @@ in the file's oldest-first order. Closing that identifier therefore cannot
 leave an older duplicate behind.
 Identifier allocation skips both zero and every identifier still in the
 64-record history when the counter wraps, including after restoring a snapshot.
+
+## Mute one sender
+
+Open the notification center with `Alt+F11`, select a notification and
+press `m`. Messages from that sender still reach the history, including
+their buttons. Low and normal priority toasts stay quiet for an hour.
+Critical alerts still appear unless blocked by global Do Not Disturb.
+Already visible cards finish normally. If a muted update replaces one,
+clicking the old card dismisses it without invoking the updated action.
+The updated buttons remain available in the notification center.
+
+The sender's rows show the local end time, for example `[quiet until 15:30]`.
+Press `m` on any of those rows to resume toasts immediately. During a search,
+`m` types a letter. Press `Esc` to leave search before using the shortcut.
+The historical `[muted]` marker remains on messages that arrived silently.
+
+JWM matches the exact displayed sender name, including case. Apps that
+report the same name share a mute. Anonymous and truncated names have no
+mute shortcut. The list is limited to 64 names. Mutes survive clearing
+history and end on expiry or JWM restart. They do not change global Do
+Not Disturb or the configuration file.
 
 ## Action buttons
 

@@ -210,6 +210,9 @@ pub(crate) enum Icon {
 
 pub fn icon(cr: &Context, kind: Icon, x: f64, y: f64) {
     let _ = cr.save();
+    // Cairo keeps the current path across save/restore. An arc must never
+    // join the last Pango text position to a toolbar icon.
+    cr.new_path();
     color(cr, text_color());
     cr.translate(x, y);
     cr.scale(0.8, 0.8);
@@ -353,4 +356,28 @@ pub fn icon(cr: &Context, kind: Icon, x: f64, y: f64) {
     }
     let _ = cr.stroke();
     let _ = cr.restore();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circular_icons_do_not_stroke_the_previous_text_position() {
+        for kind in [Icon::Reload, Icon::ZoomIn, Icon::Information] {
+            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 80, 24).unwrap();
+            let cr = Context::new(&surface).unwrap();
+            cr.move_to(1., 3.);
+            icon(&cr, kind, 50., 2.);
+            drop(cr);
+            let stride = surface.stride() as usize;
+            let pixels = surface.data().unwrap();
+            assert!(pixels.iter().any(|&byte| byte != 0));
+            assert!(
+                pixels
+                    .chunks(stride)
+                    .all(|line| line[..50 * 4].iter().all(|&byte| byte == 0))
+            );
+        }
+    }
 }

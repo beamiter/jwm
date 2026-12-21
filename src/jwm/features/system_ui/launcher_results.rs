@@ -3,13 +3,15 @@
 
 use super::{LaunchEntry, LauncherRow, OverlayParts, SystemUiState};
 use crate::jwm::features::launcher::AgentEntry;
-use crate::jwm::features::launcher::{QueryMode, format_result};
+use crate::jwm::features::launcher::{QueryMode, format_conversion, format_result};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub enum LauncherInline {
     Answer(String),
+    Conversion(String, &'static str),
+    CalculatorHint(&'static str),
     Command(Vec<String>),
     CommandHint(&'static str),
 }
@@ -29,6 +31,10 @@ impl LauncherInline {
     ) -> Option<Self> {
         match mode {
             QueryMode::Answer(value) => Some(Self::Answer(format_result(*value))),
+            QueryMode::Conversion { value, unit } => {
+                Some(Self::Conversion(format_conversion(*value), unit))
+            }
+            QueryMode::CalculatorHint(message) => Some(Self::CalculatorHint(message)),
             QueryMode::Search(_) => command(query, indexing, |program| {
                 if program.contains('/') {
                     return executable_file(program);
@@ -46,12 +52,29 @@ impl LauncherInline {
         }
     }
 
+    pub(super) fn actionable(&self) -> bool {
+        matches!(
+            self,
+            Self::Answer(_) | Self::Conversion(..) | Self::Command(_)
+        )
+    }
+
     pub(super) fn parts(&self, query: &str) -> OverlayParts {
         let (title, item, hint) = match self {
             Self::Answer(result) => (
                 "\u{f1ec}  CALCULATOR",
                 format!("=  {result}"),
                 "Click/Enter  copy    Esc  close",
+            ),
+            Self::Conversion(result, unit) => (
+                "\u{f1ec}  CALCULATOR",
+                format!("=  {result} {unit}"),
+                "Click/Enter  copy number    Esc  close",
+            ),
+            Self::CalculatorHint(reason) => (
+                "\u{f1ec}  CALCULATOR",
+                format!("  {reason}"),
+                "Ctrl+U  clear    Esc  close",
             ),
             Self::Command(_) => (
                 "\u{f120}  COMMAND",
@@ -67,7 +90,7 @@ impl LauncherInline {
         OverlayParts {
             title: title.into(),
             query: Some(query.into()),
-            selected: (!matches!(self, Self::CommandHint(_))).then_some(0),
+            selected: self.actionable().then_some(0),
             items: vec![item],
             hint: hint.into(),
             ..Default::default()

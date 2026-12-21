@@ -750,6 +750,16 @@ substring of the displayed filename. Invalid UTF-8 bytes appear as
 `\xNN`, a literal backslash as `\\`, and a genuine `�` stays visible.
 For example, search for `\x80` to match an escaped byte and `\\x80` to
 match its literal spelling. File operations use the original names.
+
+For several terms in any order, type `all: budget 2026 -draft` or
+`组合：预算 2026 -草稿`. The first word is required. Each additional word
+must also occur in the same filename unless it starts with a minus,
+which excludes names containing that term. For example, the first query
+finds `2026 budget.pdf` and skips `budget-draft-2026.pdf`. Spaces separate
+terms only in this mode. To find a literal prefix, use `literal:all:budget`
+or `原文：组合：预算`. Both colon widths work and English prefixes ignore case.
+The 1,024 UTF-8 byte limit includes the prefix.
+
 Press Enter or **下一个** to select the next match, and **Shift+Enter** or
 **上一个** to go back. Choose **全选匹配项** or press **Ctrl+Shift+A** in the
 search box to select every match in the current snapshot, including rows
@@ -1254,6 +1264,7 @@ or a global transaction guarantee.
 
 **操作 → 查找与位置 → 查找子目录文件名** (**Ctrl+Shift+F**) searches literal substrings of
 displayed basenames below the loaded local directory. It accepts the same
+[combined terms and literal prefixes](#find-in-the-current-directory) and
 raw-byte escapes as **Ctrl+F**, including `\x80`, `\\x80` and a genuine
 `�`. The query limit is 1,024 UTF-8 bytes. **Ctrl+F** stays in the current
 folder. Recursive search uses a process-local SQLite index and reads
@@ -1280,8 +1291,11 @@ details to read the exact byte count.
 
 Path order compares the original relative path bytes. Relevance puts exact names
 first, followed by prefixes and other substrings, with depth and raw path
-as tie breakers. **上一页** and **下一页** navigate 50-row pages. Changing
-the query or order starts a new search. Filters apply before pagination.
+as tie breakers. For combined queries the longest required term determines
+relevance, with the first term winning ties. All conditions apply to the
+basename before pagination. Parent directory names never count as matches.
+**上一页** and **下一页** navigate 50-row pages. Changing
+the query or order starts a new search.
 Each search fixes the time reference and tag snapshot across all pages.
 Changing a condition or editing tags in the same process while filtering by
 tag resets the results to page one and clears the old selection.

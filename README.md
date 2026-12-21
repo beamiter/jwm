@@ -63,6 +63,20 @@ not a new tiling paradigm and not a feature-count race.
 - Read-only startup health checks, semantic configuration diagnostics, and
   privacy-aware support bundles.
 
+## Everyday keyboard workflows
+
+| Task | How to do it |
+| --- | --- |
+| [Move a focused window](docs/tags-overview.md) | Press **Alt+O**, select a workspace with the arrows and press **Shift+Enter**. Use **Enter** to follow or **Esc** to stay. |
+| [Switch within one application](docs/window-switcher.md#windows-of-the-current-application) | Hold **Super** and tap **grave** (backtick). Add **Shift** to go back. |
+| [Convert units](docs/launcher.md#unit-conversions) | Press **Alt+R** and type `1.5 hours in minutes` or `5公里转英里`. Press **Enter** to copy the number. |
+| [Find a previous copy](docs/clipboard.md#find-a-copy) | Press **Ctrl+Alt+V** and type `type:link guide` or `状态：多行`. |
+| [Quiet one notification sender](docs/notifications.md#notification-center) | Press **Alt+F11**, select a message and press **m** for one hour of quiet. Press it again to resume. |
+| [Find files](docs/file-workspace.md) | Press **Ctrl+F** in a folder or **Ctrl+Shift+F** for subfolders. Try `all: budget 2026 -draft` or `组合：预算 2026 -草稿`. |
+| [Navigate Markdown in Notes](docs/native-apps.md#document-outline) | Press **Ctrl+Shift+O**, search for a heading, then press **Enter** to jump to it. |
+
+The table uses default bindings. Existing custom key tables stay in effect.
+
 ## Build and verify
 
 JWM requires the normal Linux X11, Wayland, DRM/GBM, libinput, libseat, EGL/GL,

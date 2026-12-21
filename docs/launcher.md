@@ -31,6 +31,7 @@ searches the complete catalog, and `apps:` lists both sources.
 | `settings: motion` or `设置：字体 18` | [Appearance](ui-theme.md#appearance-settings) with the filter already applied |
 | `sessions: project` or `会话：project` | Registered agent sessions |
 | `scenes: work` or `场景：work` | Saved work scenes |
+| `5 km to mi` or `5公里转英里` | Convert a quantity and copy the number with Enter |
 | `> xterm` | Run a program directly |
 
 English prefixes ignore case. Both `:` and `：` work after any named
@@ -177,13 +178,44 @@ calculation. An exponent sign alone does not make a bare number an expression.
 Calculator expressions are limited to 256 characters, including parentheses
 and operators, to bound recursive parsing work.
 
-An operator is **required** — a query of `42` is somebody looking for an
-application, not asking what 42 is. Queries that merely contain an operator
-character but do not parse (`gtk+`, `c++`, `re-search`) stay searches, and
-division by zero shows nothing rather than `inf`.
+Arithmetic requires an operator, so `42` remains a search. Queries like
+`gtk+`, `c++` and `re-search` also stay searches. Start with `=` or
+`＝` to keep the calculator open while editing. With this prefix an
+incomplete or invalid calculation, including division by zero, shows a
+hint and disables activation. Clear with `Ctrl+U` to search again.
 
-While an answer is showing it replaces the application list, so `Enter` has
-exactly one meaning. Backspacing past the operator brings the list back.
+## Unit conversions
+
+Open the launcher with `Alt+R` and type a quantity, its unit and the
+target unit. Use `to` or `in` between spaces, or use `→`, `->` or `转`.
+Full-width digits and operators work here too. The entire expression
+before the source unit supplies the quantity.
+
+| Query | Result |
+| --- | --- |
+| `(4+8)*2 in to cm` | 60.96 cm |
+| `2 lb to g` | 907.18474 g |
+| `＝９８．６℉转摄氏度` | 37 °C |
+| `1.5 hours in minutes` | 90 min |
+| `2^10 MiB → GiB` | 1 GiB |
+
+The answer appears in place of the list. Click it or press `Enter` to
+copy the number alone, ready for a spreadsheet. Typing keeps the
+clipboard unchanged. All calculations run locally. Confirmed copies
+use the same [clipboard history](clipboard.md) as arithmetic.
+
+| Quantity | Supported symbols |
+| --- | --- |
+| Length | mm, cm, m, km, in, ft, yd, mi |
+| Mass | mg, g, kg, oz, lb |
+| Temperature | C, F, °C, °F, K |
+| Duration | ms, s, min, h, d |
+| Bytes | B, kB, MB, GB, TB, KiB, MiB, GiB, TiB |
+
+Use a capital `B` for bytes. `1 MB` is 1,000,000 bytes and `1 MiB` is
+1,048,576 bytes. Conversions require compatible quantities and absolute
+temperatures at or above zero kelvin. Prefix with `=` for a hint if a
+conversion is invalid, or use `apps:` for literal application searches.
 
 ## Command mode
 

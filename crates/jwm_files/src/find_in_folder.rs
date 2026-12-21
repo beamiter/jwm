@@ -17,6 +17,8 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) const NAME_SEARCH_HINT: &str = "输入“组合：预算 2026 -草稿”或“all: 预算 2026 -草稿”查找同时包含预算和 2026 且不含草稿的文件名。用“原文：”查找带前缀的原文。";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum KindFilter {
     #[default]
@@ -670,7 +672,7 @@ impl Finder {
         if !projecting {
             self.restore_unfiltered();
         }
-        let query = NameQuery::parse(text.as_str());
+        let query = NameQuery::parse_search(text.trim()).map(|(_, query)| query);
         if query.is_none() && !text.trim().is_empty() {
             self.reset();
             self.info
@@ -717,7 +719,7 @@ impl Finder {
                 let same_snapshot = Arc::ptr_eq(&ready.target.entries, &entries);
                 let narrower = query
                     .as_ref()?
-                    .refines(&NameQuery::parse(&ready.target.text)?);
+                    .refines(&NameQuery::parse_search(ready.target.text.trim())?.1);
                 match ready.rows {
                     MatchRows::Found(rows)
                         if same_snapshot && narrower && rows.len() <= entries.len() / 8 =>
@@ -991,11 +993,14 @@ pub(super) fn install(
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let entry = gtk::SearchEntry::new();
     entry.set_hexpand(true);
-    entry.set_placeholder_text(Some("在当前目录查找文件名…"));
+    entry.set_placeholder_text(Some("文件名或组合：预算 2026 -草稿"));
+    entry.set_tooltip_text(Some(NAME_SEARCH_HINT));
     crate::browser_chrome::accessible_text(
         &entry,
         "查找文件名",
-        Some("Enter 下一个，Shift+Enter 上一个，Ctrl+Shift+A 全选匹配项"),
+        Some(&format!(
+            "Enter 下一个，Shift+Enter 上一个，Ctrl+Shift+A 全选匹配项。{NAME_SEARCH_HINT}"
+        )),
     );
     entry.set_widget_name("jwm-files-folder-find-input");
     let filter_mode = gtk::ToggleButton::with_label("仅显示匹配");

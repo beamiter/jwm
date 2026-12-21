@@ -3194,16 +3194,12 @@ impl Jwm {
         self.prepare_system_ui_inner(backend, label, SystemUiPointerGrab::Buttons)
     }
 
-    /// `Ok(false)` means the pointer was not available; the keyboard grab and
-    /// any temporary compositor have already been handed back. Success retires
-    /// older deferred surfaces immediately, before this panel can be dismissed;
-    /// failures leave their original request and deadline available to retry.
-    fn prepare_system_ui_inner(
+    /// Shared checks and gesture cleanup before a panel or a direct switch.
+    pub(crate) fn prepare_shell_interaction(
         &mut self,
         backend: &mut dyn Backend,
         label: &str,
-        pointer_grab: SystemUiPointerGrab,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn std::error::Error>> {
         // Never over the lock card. `toggle_off_system_ui` already refuses for
         // every opener that asks it (`ShellEntry::Refuse`), but two openers
         // reach here without asking — the layout picker and the keybinding
@@ -3242,6 +3238,20 @@ impl Jwm {
         // way — otherwise it would linger past the panel and commit on some
         // later release.
         self.tab_drag = None;
+        Ok(())
+    }
+
+    /// `Ok(false)` means the pointer was not available; the keyboard grab and
+    /// any temporary compositor have already been handed back. Success retires
+    /// older deferred surfaces immediately, before this panel can be dismissed;
+    /// failures leave their original request and deadline available to retry.
+    fn prepare_system_ui_inner(
+        &mut self,
+        backend: &mut dyn Backend,
+        label: &str,
+        pointer_grab: SystemUiPointerGrab,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        self.prepare_shell_interaction(backend, label)?;
 
         // Expose, the tag overview, annotation and the two capture selectors
         // are not system-UI panels, but each holds its own keyboard/pointer

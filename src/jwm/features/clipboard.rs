@@ -385,10 +385,15 @@ pub fn png_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
 /// glyph never show side by side.
 #[must_use]
 pub fn picker_row(entry: &ClipboardEntry, index: usize) -> String {
-    picker_row_with_pin(entry, index, false)
+    picker_row_with_pin(entry, index, false, None)
 }
 
-pub(super) fn picker_row_with_pin(entry: &ClipboardEntry, index: usize, pinned: bool) -> String {
+fn picker_row_with_pin(
+    entry: &ClipboardEntry,
+    index: usize,
+    pinned: bool,
+    excerpt: Option<String>,
+) -> String {
     // Leave the type glyph first for the shared icon and thumbnail renderer.
     let marker = if pinned { " Pinned" } else { "" };
     match entry {
@@ -403,7 +408,7 @@ pub(super) fn picker_row_with_pin(entry: &ClipboardEntry, index: usize, pinned: 
                 "\u{f0ea}{marker} {:>2}  {:<6} {}",
                 index + 1,
                 shape,
-                preview(text)
+                excerpt.unwrap_or_else(|| preview(text))
             )
         }
         ClipboardEntry::Png {
@@ -432,9 +437,27 @@ pub fn matches_query(entry: &ClipboardEntry, query: &str) -> bool {
     matches_normalized_query(entry, &needle)
 }
 
+// Check cheap metadata before fields that can inspect the entire payload.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum ClipboardField {
     Pinned(bool),
     Image(bool),
+    Link,
+    Multiline,
+}
+
+// A local shape check only. Never open, resolve or fetch copied content.
+fn web_link(text: &str) -> bool {
+    let text = text.trim();
+    ["https://", "http://"].into_iter().any(|prefix| {
+        let Some((scheme, rest)) = text.split_at_checked(prefix.len()) else {
+            return false;
+        };
+        scheme.eq_ignore_ascii_case(prefix)
+            && !rest.is_empty()
+            && !rest.starts_with(['/', '?', '#'])
+            && !rest.contains(preview_separator)
+    })
 }
 
 /// Parse once per edit. A metadata mismatch skips both the full-text scan
@@ -474,20 +497,56 @@ impl ClipboardQuery {
                 Some(("type" | "类型", "text" | "文本")) => {
                     fields.push(ClipboardField::Image(false))
                 }
+                Some(("type" | "类型", "link" | "链接")) => fields.push(ClipboardField::Link),
+                Some(("is" | "状态", "multiline" | "多行")) => {
+                    fields.push(ClipboardField::Multiline)
+                }
                 _ => words.push(word),
             }
         }
+        // Repeating a field, including in another language, must not
+        // multiply scans of large copies.
+        fields.sort_unstable();
+        fields.dedup();
         Self {
             fields,
             phrase: words.join(" "),
         }
     }
 
-    pub(super) fn matches(&self, entry: &ClipboardEntry, pinned: bool) -> bool {
-        self.fields.iter().all(|field| match field {
+    pub(super) fn picker_row(
+        &self,
+        entry: &ClipboardEntry,
+        index: usize,
+        pinned: bool,
+    ) -> Option<String> {
+        if !self.fields.iter().all(|field| match field {
             ClipboardField::Pinned(value) => *value == pinned,
             ClipboardField::Image(value) => *value == matches!(entry, ClipboardEntry::Png { .. }),
-        }) && matches_normalized_query(entry, &self.phrase)
+            ClipboardField::Link => {
+                matches!(entry, ClipboardEntry::Text { text, .. } if web_link(text))
+            }
+            ClipboardField::Multiline => {
+                matches!(entry, ClipboardEntry::Text { text, .. } if text.lines().nth(1).is_some())
+            }
+        }) {
+            return None;
+        }
+        let excerpt = match entry {
+            _ if self.phrase.is_empty() => None,
+            ClipboardEntry::Text { text, .. } => {
+                let hit = text_match(text, &self.phrase)?;
+                Some(matched_preview(text, hit, &self.phrase))
+            }
+            ClipboardEntry::Png { .. } if matches_normalized_query(entry, &self.phrase) => None,
+            _ => return None,
+        };
+        Some(picker_row_with_pin(entry, index, pinned, excerpt))
+    }
+
+    #[cfg(test)]
+    fn matches(&self, entry: &ClipboardEntry, pinned: bool) -> bool {
+        self.picker_row(entry, 0, pinned).is_some()
     }
 }
 
@@ -516,40 +575,89 @@ fn collapse_filter_spaces(text: &str) -> String {
     out
 }
 
-fn text_matches(text: &str, needle: &str) -> bool {
+// Map a match back to the original text. Case conversion can change the
+// byte length of a character or expand it into several characters (İ).
+fn source_offset(text: &str, offset: usize, collapsed: bool) -> usize {
+    if offset == 0 || (!collapsed && text.get(..offset).is_some_and(str::is_ascii)) {
+        return offset;
+    }
+    let mut normalized = 0;
+    let mut after_space = false;
+    for (at, ch) in text.char_indices() {
+        if collapsed && preview_separator(ch) {
+            normalized += usize::from(!after_space);
+            after_space = true;
+        } else {
+            normalized += if ch.is_ascii() {
+                1
+            } else {
+                ch.to_lowercase().map(char::len_utf8).sum::<usize>()
+            };
+            after_space = false;
+        }
+        if normalized > offset {
+            return at;
+        }
+    }
+    text.len()
+}
+
+// Only the visible picker receives this excerpt. IPC keeps its fixed prefix,
+// and copying always uses the unmodified payload. Reuse the same one-line
+// sanitizer and character budget as an ordinary preview.
+fn matched_preview(text: &str, hit: usize, needle: &str) -> String {
+    let initial = preview(text);
+    if hit == 0
+        || !initial.ends_with('…')
+        || normalize_query(initial.trim_end_matches('…')).contains(needle)
+    {
+        return initial;
+    }
+    let context = (MAX_PREVIEW_CHARS - 2)
+        .saturating_sub(needle.chars().count())
+        .min(12);
+    let Some((at, ch)) = text[..hit].char_indices().rev().nth(context) else {
+        return initial;
+    };
+    let tail = &text[at + ch.len_utf8()..];
+    preview_chars(std::iter::once('…').chain(tail.chars()))
+}
+
+fn text_match(text: &str, needle: &str) -> Option<usize> {
     // A history full of text can hold 12.5 MiB. Check only a preview-sized
     // prefix for a cheap hit before lowercasing. On a miss (or a byte limit
     // inside a UTF-8 scalar) the full search still runs exactly once.
     if !needle.is_ascii() && text.is_ascii() {
-        return false;
+        return None;
     }
     let prefix_len = text.len().min(4 * MAX_PREVIEW_CHARS);
-    if text.get(..prefix_len).is_some_and(|s| s.contains(needle)) {
-        return true;
+    if let Some(at) = text.get(..prefix_len).and_then(|s| s.find(needle)) {
+        return Some(at);
     }
     let lower = text.to_lowercase();
-    if lower.contains(needle) {
-        return true;
+    if let Some(at) = lower.find(needle) {
+        return Some(source_offset(text, at, false));
     }
     // Only a phrase with a separator can gain a match after collapsing.
-    let Some((first, rest)) = needle.split_once(' ') else {
-        return false;
-    };
+    let (first, rest) = needle.split_once(' ')?;
     // Rule out missing fragments before checking the separators.
     if !lower.contains(first) || !lower.contains(rest.rsplit(' ').next().unwrap_or_default()) {
-        return false;
+        return None;
     }
     // One boundary is common. Only the rightmost of overlapping occurrences
     // can be followed by a separator ("aa b" in "aaa\nb"), so scan in
     // reverse and avoid building a second full copy.
     if !first.is_empty() && !rest.contains(' ') {
-        return lower.rmatch_indices(first).any(|(at, _)| {
+        return lower.rmatch_indices(first).find_map(|(at, _)| {
             let tail = &lower[at + first.len()..];
             let next = tail.trim_start_matches(preview_separator);
-            next.len() < tail.len() && next.starts_with(rest)
+            (next.len() < tail.len() && next.starts_with(rest))
+                .then(|| source_offset(text, at, false))
         });
     }
-    collapse_filter_spaces(&lower).contains(needle)
+    collapse_filter_spaces(&lower)
+        .find(needle)
+        .map(|at| source_offset(text, at, true))
 }
 
 #[must_use]
@@ -558,7 +666,7 @@ pub(crate) fn matches_normalized_query(entry: &ClipboardEntry, needle: &str) -> 
         return true;
     }
     match entry {
-        ClipboardEntry::Text { text, .. } => text_matches(text, needle),
+        ClipboardEntry::Text { text, .. } => text_match(text, needle).is_some(),
         ClipboardEntry::Png {
             bytes,
             width,
@@ -1280,6 +1388,107 @@ mod tests {
             assert!(!filter.matches(&text, false));
             assert!(!filter.matches(image, true));
         }
+    }
+
+    #[test]
+    fn link_and_multiline_filters_are_local_text_shapes() {
+        let link = text_entry("  HTTPS://例子.test/文档?q=Notes\n");
+        let prose = text_entry("See https://例子.test\r\nNotes");
+        let image = ClipboardEntry::Png {
+            bytes: vec![1],
+            width: None,
+            height: None,
+            captured_unix_ms: 0,
+        };
+        for query in ["TYPE:link is:pinned notes", "类型：链接 状态：置顶 文档"] {
+            let filter = ClipboardQuery::parse(query);
+            assert!(filter.matches(&link, true));
+            assert!(!filter.matches(&link, false));
+            assert!(!filter.matches(&prose, true));
+            assert!(!filter.matches(&image, true));
+        }
+        for query in ["is:multiline", "状态：多行 类型：文本"] {
+            let filter = ClipboardQuery::parse(query);
+            assert!(filter.matches(&prose, false));
+            assert!(!filter.matches(&link, true));
+            assert!(!filter.matches(&image, false));
+        }
+        let filter = ClipboardQuery::parse("type:link 类型：链接");
+        assert_eq!(filter.fields.len(), 1);
+        assert!(filter.matches(&text_entry("http://localhost:8080"), false));
+        for bad in [
+            "file:///tmp/a",
+            "https://",
+            "http:///docs",
+            "https://?q",
+            "http://a b",
+            "https://a\0b",
+        ] {
+            assert!(!filter.matches(&text_entry(bad), false), "{bad:?}");
+        }
+        let literal = text_entry("type:link is:multiline");
+        assert!(ClipboardQuery::parse("原文：type:link is:multiline").matches(&literal, false));
+    }
+
+    #[test]
+    fn picker_excerpts_retain_case_and_limits_across_unicode_and_whitespace() {
+        let prefix = "İ一\t  ".repeat(100);
+        let source = format!(
+            "{prefix}Before ÉTÉ\n\0中文\t\tNotes after {}",
+            "文".repeat(100)
+        );
+        let entry = text_entry(&source);
+        for query in [
+            "été",
+            "été 中文",
+            "ÉTÉ 中文 notes",
+            " 中文 notes",
+            "状态：多行 中文",
+        ] {
+            let filter = ClipboardQuery::parse(query);
+            let hit = text_match(&source, &filter.phrase).unwrap();
+            let excerpt = matched_preview(&source, hit, &filter.phrase);
+            assert!(excerpt.starts_with('…') && excerpt.ends_with('…'));
+            assert_eq!(excerpt.chars().count(), MAX_PREVIEW_CHARS);
+            assert!(
+                excerpt.contains("ÉTÉ 中文 Notes after"),
+                "{query} {excerpt}"
+            );
+            assert!(!excerpt.contains(char::is_control));
+            assert!(
+                filter
+                    .picker_row(&entry, 0, true)
+                    .unwrap()
+                    .ends_with(&excerpt)
+            );
+        }
+        // Opening or clearing the picker and requesting IPC previews preserve
+        // the same prefix. The underlying copy retains all original characters.
+        assert!(!preview(&source).contains("Notes"));
+        assert!(picker_row(&entry, 0).ends_with(&preview(&source)));
+        assert!(matches!(&entry, ClipboardEntry::Text { text, .. } if text == &source));
+    }
+
+    #[test]
+    fn picker_keeps_visible_hits_and_reserves_room_for_long_queries() {
+        let text = format!("Visible {} {}", "a".repeat(120), "Y".repeat(67));
+        let entry = text_entry(&text);
+        for query in ["visible", "type:text", ""] {
+            assert_eq!(
+                ClipboardQuery::parse(query)
+                    .picker_row(&entry, 0, false)
+                    .unwrap(),
+                picker_row(&entry, 0)
+            );
+        }
+        let query = "y".repeat(67);
+        let filter = ClipboardQuery::parse(&query);
+        assert!(
+            filter
+                .picker_row(&entry, 0, false)
+                .unwrap()
+                .ends_with(&"Y".repeat(67))
+        );
     }
 
     #[test]

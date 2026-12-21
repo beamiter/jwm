@@ -1,4 +1,4 @@
-//! A modal command search that keeps the underlying document editor untouched.
+//! Modal command and outline searches share navigation, focus, and stale-hit checks.
 use super::{Action, App, Document};
 use crate::editor::Editor;
 use gio::prelude::FileExt;
@@ -26,9 +26,129 @@ impl Scope {
         }
     }
 }
+pub(super) struct Section {
+    level: u8,
+    title: String,
+    detail: String,
+    search: String,
+    pub offset: usize,
+}
+
+pub(super) enum Catalog {
+    Commands(Vec<Command<Action>>),
+    Outline {
+        // A reload can replace the editor and reset its revision to zero.
+        source: Box<str>,
+        sections: Vec<Section>,
+        truncated: bool,
+    },
+}
+
+impl Catalog {
+    pub fn outline(editor: &Editor) -> Result<Self, String> {
+        let text = &editor.text;
+        if text.len() > crate::preview::MAX_PREVIEW_BYTES {
+            return Err("文档超过 256 KiB，无法显示大纲。".into());
+        }
+        let outline = jwm_markdown::source_outline::from_markdown(text);
+        let mut previous = 0;
+        let mut line = 1;
+        let mut sections = Vec::with_capacity(outline.headings.len());
+        for heading in outline.headings {
+            // The parser yields offsets in document order. Count each logical
+            // line ending once, including CRLF, without rescanning prefixes.
+            let prefix = &text.as_bytes()[previous..heading.offset];
+            for (i, byte) in prefix.iter().enumerate() {
+                if *byte == b'\n' || (*byte == b'\r' && prefix.get(i + 1) != Some(&b'\n')) {
+                    line += 1;
+                }
+            }
+            previous = heading.offset;
+            let detail = format!("H{} · 第 {line} 行", heading.level);
+            sections.push(Section {
+                level: heading.level,
+                search: format!("{} {detail}", heading.title).to_lowercase(),
+                title: heading.title,
+                detail,
+                offset: heading.offset,
+            });
+        }
+        Ok(Self::Outline {
+            source: text.as_str().into(),
+            sections,
+            truncated: outline.headings_truncated,
+        })
+    }
+
+    fn matches(&self, query: &str) -> Vec<usize> {
+        match self {
+            Self::Commands(commands) => matching(commands, query),
+            Self::Outline { sections, .. } => {
+                let query = query
+                    .trim()
+                    .chars()
+                    .take(256)
+                    .collect::<String>()
+                    .to_lowercase();
+                sections
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, section)| {
+                        query
+                            .split_whitespace()
+                            .all(|word| section.search.contains(word))
+                            .then_some(i)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    pub fn depth(&self, index: usize) -> u8 {
+        match self {
+            Self::Commands(_) => 0,
+            Self::Outline { sections, .. } => sections[index].level.saturating_sub(1),
+        }
+    }
+
+    pub fn row(&self, index: usize) -> (&str, Option<&str>) {
+        match self {
+            Self::Commands(commands) => (commands[index].title, commands[index].shortcut),
+            Self::Outline { sections, .. } => {
+                (&sections[index].title, Some(&sections[index].detail))
+            }
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Commands(_) => "命令面板",
+            Self::Outline {
+                truncated: true, ..
+            } => "文档大纲 · 仅显示前 256 个标题",
+            Self::Outline { .. } => "文档大纲",
+        }
+    }
+
+    pub fn field_label(&self) -> &'static str {
+        match self {
+            Self::Commands(_) => "搜索命令",
+            Self::Outline { .. } => "搜索标题",
+        }
+    }
+
+    pub fn empty_label(&self) -> &'static str {
+        match self {
+            Self::Commands(_) => "没有匹配的命令",
+            Self::Outline { sections, .. } if sections.is_empty() => "当前文档没有 Markdown 标题",
+            Self::Outline { .. } => "没有匹配的标题",
+        }
+    }
+}
+
 pub(super) struct Palette {
     pub query: Editor,
-    pub catalog: Vec<Command<Action>>,
+    pub catalog: Catalog,
     pub matches: Vec<usize>,
     pub selected: usize,
     pub offset: usize,
@@ -37,14 +157,19 @@ pub(super) struct Palette {
     pub scope: Scope,
 }
 impl Palette {
-    pub fn new(app: &App, session: u64) -> Self {
-        let catalog = catalog(app);
-        let matches = matching(&catalog, "");
+    pub fn new(app: &App, session: u64, catalog: Catalog) -> Self {
+        let matches = catalog.matches("");
+        let selected = match (&catalog, &app.document) {
+            (Catalog::Outline { sections, .. }, Document::Notes(notes)) => sections
+                .partition_point(|section| section.offset <= notes.editor.cursor)
+                .saturating_sub(1),
+            _ => 0,
+        };
         Self {
             query: Editor::default(),
             catalog,
             matches,
-            selected: 0,
+            selected,
             offset: 0,
             page_size: 4,
             session,
@@ -52,7 +177,7 @@ impl Palette {
         }
     }
     pub fn refresh(&mut self) {
-        self.matches = matching(&self.catalog, &self.query.text);
+        self.matches = self.catalog.matches(&self.query.text);
         self.selected = 0;
         self.offset = 0;
     }
@@ -139,6 +264,12 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                     "切换 Markdown 预览",
                     &["markdown", "preview", "预览"],
                     Some("Ctrl+Shift+P"),
+                ),
+                command(
+                    Action::Outline,
+                    "跳转到文档标题",
+                    &["outline", "heading", "markdown", "大纲", "目录", "章节"],
+                    Some("Ctrl+Shift+O"),
                 ),
             ]);
             if notes.managed {

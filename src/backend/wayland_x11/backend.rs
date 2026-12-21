@@ -445,6 +445,10 @@ impl CompositorMedia for WaylandX11Backend {
     }
 }
 impl CompositorWorkspaceEffects for WaylandX11Backend {
+    fn switcher_uses_direct_focus(&self) -> bool {
+        true
+    }
+
     fn compositor_supports_eva_overlay(&self) -> bool {
         let state = self.state.borrow();
         let size = self.window.size();
