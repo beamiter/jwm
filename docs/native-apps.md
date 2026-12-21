@@ -24,9 +24,10 @@ Rendering and pointer coordinates account for the window's display scale.
 
 Press **Ctrl+K** in either app to search the commands available in the current
 window. Search by title, alternate wording or shortcut, then select with
-Up/Down and press Enter, or click a result. Escape restores the preceding
-editing or viewing state. Builds with the optional accessibility feature expose
-the query focus, filtered results and their activation through AT-SPI.
+Up/Down or Page Up/Page Down and press Enter, or click a result. Escape
+restores the preceding editing or viewing state. Builds with the optional
+accessibility feature expose the query focus, filtered results and their
+activation through AT-SPI.
 
 Text editing supports selection, clipboard shortcuts, Unicode grapheme deletion,
 undo/redo, wrapping, scrolling and platform IME composition/candidate placement.
@@ -158,11 +159,28 @@ and 1024 objects. Stored objects are retained for history and external links.
 | F5 | Refresh the notebook list, or reload a clean external file from disk |
 | Enter / Shift+Enter in find, F3 / Shift+F3 | Next / previous document match (wraps) |
 | Escape | Close document find and return to the selected source match |
+| Ctrl+Shift+O | Search the current document's Markdown headings and jump to the source |
 | Ctrl+Shift+P | Toggle Markdown split preview |
 | F6 | Switch focus between the source and visible Markdown preview |
 | Ctrl+Backspace / Ctrl+Delete | Delete the previous / next word (or the selection) |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
 | Ctrl+W | Close, checking unsaved changes |
+
+### Document outline
+
+Press **Ctrl+Shift+O** in a notebook note or external file, or search **大纲**
+or **outline** in the command palette. The outline starts at the heading
+above the caret and includes unsaved text. Each row shows the heading level
+and source line so that repeated titles remain distinguishable. The list
+follows document order. Type words in any order to filter by title, level or
+line number. For example, `h2 计划` finds second-level headings containing 计划.
+
+Use Up/Down, Page Up/Page Down or the wheel to browse. Press Enter or click
+a heading to place the caret at its source. Escape preserves the original
+selection and focus, including in the preview. Navigation leaves the text
+and undo history untouched. The outline parses documents up to 256 KiB
+and displays the first 256 nonempty headings, with up to 160 characters
+per title. Text in code fences and front matter is excluded.
 
 ### Markdown preview
 

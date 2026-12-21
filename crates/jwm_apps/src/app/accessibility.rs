@@ -45,8 +45,8 @@ fn query_dialog(app: &App) -> Option<QueryDialog<'_>> {
         Some(Dialog::Palette(view)) => (
             view.session,
             &view.query,
-            "命令面板",
-            "搜索命令",
+            view.catalog.title(),
+            view.catalog.field_label(),
             Action::PaletteField,
         ),
         Some(Dialog::PhotoSearch(view)) => (
@@ -489,6 +489,37 @@ mod tests {
         assert!(semantics.action(&mut app, request(fresh, Request::Click)));
         assert!(matches!(app.dialog, Some(Dialog::Picker(_))));
         assert!(!semantics.action(&mut app, request(fresh, Request::Click)));
+    }
+
+    #[test]
+    fn outline_exposes_titles_with_distinct_line_numbers() {
+        let mut app = App::new(true, Vec::new()).unwrap();
+        let Document::Notes(n) = &mut app.document else {
+            panic!()
+        };
+        n.editor = crate::editor::Editor::new("# 相同\n## 相同\n".into());
+        app.action(Action::Outline);
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 720, 480).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        app.draw(&cr, 720., 480., false);
+        let mut semantics = Semantics::default();
+        let tree = semantics.update(&app, 1.);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(id, node)| *id == tree.focus && node.label() == Some("搜索标题"))
+        );
+        let &(row, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("相同 · H2 · 第 2 行"))
+            .unwrap();
+        assert!(semantics.action(&mut app, request(row, Request::Click)));
+        let Document::Notes(n) = &app.document else {
+            panic!()
+        };
+        assert_eq!(n.editor.cursor, "# 相同\n".len());
+        assert!(!semantics.action(&mut app, request(row, Request::Click)));
     }
 
     #[test]
