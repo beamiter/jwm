@@ -220,6 +220,16 @@ run_case() {
     [[ $scenario != sudo-target ]] || sudo_user=fixture-user
     [[ $scenario != xdg-target ]] || data_home="$CASE_DIR/custom data"
     mkdir -p "$CASE_DIR/home/.cargo/bin" "$CASE_DIR/config/jwm"
+    local launcher="${data_home:-$CASE_DIR/home/.local/share}/applications/jwm-remote.desktop"
+    if [[ $scenario == xdg-target || $scenario == success || $scenario == missing ]]; then
+        mkdir -p "$(dirname "$launcher")"
+        local helper=/usr/local/bin/jwm-remote
+        [[ $scenario != xdg-target ]] || helper='"/opt/older build/jwm-remote"'
+        [[ $scenario != missing ]] || helper=/home/test/.local/lib/jwm-remote/legacy/jwm-remote
+        printf '[Desktop Entry]\nName=Remote Control\nExec=%s connect --relay private-fixture --grab-input\n' "$helper" > "$launcher"
+        printf '[Desktop Action Choose]\nExec=/opt/other/jwm-remote pick\n' >> "$launcher"
+        cp "$launcher" "$CASE_DIR/original.desktop"
+    fi
     local binary
     for binary in jwm jwm-tool jwm-support jwm-remote jwm-player jwm-video; do
         printf 'old %s\n' "$binary" > "$CASE_DIR/home/.cargo/bin/$binary"
@@ -233,6 +243,15 @@ run_case() {
     TMPDIR="$CASE_DIR" SUDO_USER="$sudo_user" XDG_DATA_HOME="$data_home" PATH="$TEST_ROOT/bin:$PATH" HOME="$CASE_DIR/home" CARGO_HOME="$CASE_DIR/home/.cargo" XDG_CONFIG_HOME="$CASE_DIR/config" CARGO_TARGET_DIR="$target" \
         bash "$REPO/scripts/install-jwm.sh" --mode "$mode" --jobs 2 --bar tao_glow_bar "$@" > "$CASE_DIR/output.log" 2>&1 || status=$?
     [[ $status == "$expected" ]] || fail "$scenario/$mode status $status, expected $expected"
+    if [[ -f $CASE_DIR/original.desktop ]]; then
+        cmp "$launcher" "$CASE_DIR/original.desktop" || fail 'installer changed a personal remote launcher'
+        ! grep -Fq 'private-fixture' "$CASE_DIR/output.log" || fail 'remote launch arguments leaked'
+        if [[ $scenario == success ]]; then
+            ! grep -Fq 'Alt+R 的个人入口' "$CASE_DIR/output.log" || fail 'desktop action triggered a launcher warning'
+        else
+            grep -Fq 'Alt+R 的个人入口' "$CASE_DIR/output.log" || fail 'pinned remote viewer was not reported'
+        fi
+    fi
     cmp "$CASE_DIR/config/mimeapps.list" "$CASE_DIR/original-mimeapps.list" || fail 'installer changed shared MIME defaults'
     cmp "$CASE_DIR/config/jwm/eva.toml" "$CASE_DIR/original-eva.toml" || fail 'installer changed voice configuration'
     for binary in jwm jwm-tool jwm-support jwm-remote jwm-player jwm-video; do
