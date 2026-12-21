@@ -5674,7 +5674,10 @@ mod wayland_acceptance {
                 .find_map(|i| controllers.item(i)?.downcast::<gtk::DragSource>().ok())
         };
         let drag_source = drag_controller(&handle).expect("native drag source on the handle");
-        let start_drag_at = |label: &gtk::Label, drag_source: &gtk::DragSource, sx: i32, sy: i32| {
+        let start_drag_at = |label: &gtk::Label,
+                             drag_source: &gtk::DragSource,
+                             sx: i32,
+                             sy: i32| {
             move_in("source", sx, sy);
             pump_for(60);
             xd(&["mousedown", "1"]);
