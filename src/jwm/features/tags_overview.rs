@@ -73,6 +73,15 @@ pub struct PendingCellPress {
     pub dragging: bool,
 }
 
+/// The window the user was working in when the grid opened. An activation
+/// or a move while browsing must never silently substitute a new source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyboardSource {
+    key: ClientKey,
+    cell: usize,
+    tags: u32,
+}
+
 /// The open panel's state: a snapshot of the monitor's tags plus the
 /// keyboard highlight and an in-flight pointer press.
 #[derive(Debug, Clone)]
@@ -95,6 +104,7 @@ pub struct TagsOverviewState {
     pub selected: usize,
     /// Unlike the opening highlight, this selection can switch the view.
     selection_explicit: bool,
+    keyboard_source: Option<KeyboardSource>,
     /// The pointer press waiting for its release, if one is down.
     pub pending: Option<PendingCellPress>,
     /// The monitor the cells describe and the viewport was pushed for.
@@ -148,12 +158,17 @@ impl TagsOverviewState {
             cols: 1,
             selected: 0,
             selection_explicit: false,
+            keyboard_source: None,
             pending: None,
             monitor: None,
             targets: Vec::new(),
             output_geometry: Vec::new(),
             client_keys: HashMap::new(),
         }
+    }
+
+    pub(super) fn has_keyboard_source(&self) -> bool {
+        self.keyboard_source.is_some()
     }
 
     /// The window a press on `cells[cell].windows[outline]` can drag, if
@@ -691,26 +706,67 @@ impl Jwm {
         match plan_release(pending, release_cell) {
             TagsOverviewRelease::View(index) => self.jump_tags_overview(backend, index)?,
             TagsOverviewRelease::MoveToTag { window, target } => {
-                let Some(overview) = self.features.system_ui.tags_overview() else {
-                    return Ok(());
-                };
-                let Some(&(monitor, tag)) = overview.targets.get(target) else {
-                    return Ok(());
-                };
-                if let Some(client_key) = self.overview_drag_client(overview, pending.cell, window)
-                    && self.state.monitors.contains_key(monitor)
-                    && !self.monitor_key_is_locked(monitor)
-                    && let Some(mask) = commit_mask(tag, CONFIG.load().tags_length())
-                {
-                    log::info!(
-                        "[tags_overview] dragging window {window} to tag {}",
-                        tag + 1
-                    );
-                    // Arrange rebuilds the cells without closing the panel.
-                    self.move_client_to_monitor_tag(backend, client_key, monitor, mask)?;
-                }
+                self.move_overview_window(backend, pending.cell, window, target)?;
             }
             TagsOverviewRelease::Disarm => {}
+        }
+        Ok(())
+    }
+
+    /// Shift+Enter is the keyboard equivalent of dragging the focused window.
+    /// Keep the destination selected so Enter can follow it or Esc can stay.
+    pub(crate) fn move_focused_overview_window(
+        &mut self,
+        backend: &mut dyn Backend,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(overview) = self.features.system_ui.tags_overview() else {
+            return Ok(());
+        };
+        if !overview.selection_explicit
+            || overview.pending.is_some()
+            || !overview.has_keyboard_source()
+            || self.tags_overview_follows_another_monitor()
+        {
+            return Ok(());
+        }
+        // A focus, tag or output change can precede the next panel flush.
+        self.refresh_tags_overview();
+        let Some(overview) = self.features.system_ui.tags_overview() else {
+            return Ok(());
+        };
+        let Some(source) = overview.keyboard_source else {
+            return Ok(());
+        };
+        let window = self.state.clients[source.key].win.raw();
+        let target = overview.selected;
+        // Leave multi-tag membership alone on a cell the window already owns.
+        if overview.window_ids[target].contains(&window) {
+            return Ok(());
+        }
+        self.move_overview_window(backend, source.cell, window, target)
+    }
+
+    fn move_overview_window(
+        &mut self,
+        backend: &mut dyn Backend,
+        source: usize,
+        window: u64,
+        target: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(overview) = self.features.system_ui.tags_overview() else {
+            return Ok(());
+        };
+        let Some(&(monitor, tag)) = overview.targets.get(target) else {
+            return Ok(());
+        };
+        if let Some(client_key) = self.overview_drag_client(overview, source, window)
+            && self.state.monitors.contains_key(monitor)
+            && !self.monitor_key_is_locked(monitor)
+            && let Some(mask) = commit_mask(tag, CONFIG.load().tags_length())
+        {
+            log::info!("[tags_overview] moving window {window} to tag {}", tag + 1);
+            // Arrange rebuilds the cells without closing the panel.
+            self.move_client_to_monitor_tag(backend, client_key, monitor, mask)?;
         }
         Ok(())
     }
@@ -811,11 +867,16 @@ impl Jwm {
             rebuilt.selected = index;
             rebuilt.selection_explicit = true;
         }
+        let same_layout = overview.monitor == rebuilt.monitor
+            && overview.cols == rebuilt.cols
+            && overview.targets == rebuilt.targets
+            && overview.output_geometry == rebuilt.output_geometry;
+        // Once cancelled, only reopening the overview can arm another move.
+        if !same_layout || rebuilt.keyboard_source != overview.keyboard_source {
+            rebuilt.keyboard_source = None;
+        }
         rebuilt.pending = overview.pending.filter(|pending| {
-            overview.monitor == rebuilt.monitor
-                && overview.cols == rebuilt.cols
-                && overview.targets == rebuilt.targets
-                && overview.output_geometry == rebuilt.output_geometry
+            same_layout
                 && pending.cell < rebuilt.cells.len()
                 && pending.window.is_none_or(|window| {
                     self.overview_drag_client(overview, pending.cell, window)
@@ -875,7 +936,28 @@ impl Jwm {
             // One output per row makes the grouping and screen/tag labels explicit.
             desktop.cols = tags_length.max(1) as u32;
         }
+        desktop.keyboard_source = self.overview_keyboard_source(&desktop);
         desktop
+    }
+
+    fn overview_keyboard_source(&self, overview: &TagsOverviewState) -> Option<KeyboardSource> {
+        let key = self.get_selected_client_key()?;
+        let client = self.state.clients.get(key)?;
+        if client.mon != overview.monitor {
+            return None;
+        }
+        let window = client.win.raw();
+        // On a multi-tag desktop the focus can belong to any active cell.
+        let cell = overview
+            .cells
+            .iter()
+            .zip(&overview.window_ids)
+            .position(|(cell, ids)| cell.active && ids.contains(&window))?;
+        (self.overview_drag_client(overview, cell, window) == Some(key)).then_some(KeyboardSource {
+            key,
+            cell,
+            tags: client.state.tags,
+        })
     }
 
     /// Snapshot each unlocked monitor's clients back to front. Record drag
@@ -935,6 +1017,110 @@ mod tests {
         let key = jwm.insert_client(client);
         jwm.attach_to_monitor(key, monitor);
         key
+    }
+
+    #[test]
+    fn tags_overview_keyboard_move_crosses_displays_and_preserves_both_views() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        jwm.state.monitors[left].view_tag(0b011, false);
+        let key = attach_window(&mut jwm, left, 42);
+        jwm.state.clients[key].state.tags = 0b110;
+        jwm.focus(&mut backend, Some(key)).unwrap();
+        let mut overview = jwm.tags_overview_state(left);
+        assert_eq!(overview.keyboard_source.unwrap().cell, 1);
+        assert!(overview.move_selection(ExposeNavDirection::Down));
+        assert!(overview.move_selection(ExposeNavDirection::Right));
+        assert_eq!(overview.targets[overview.selected], (right, 1));
+        jwm.features.system_ui = SystemUiState::TagsOverview(overview);
+        jwm.move_focused_overview_window(&mut backend).unwrap();
+
+        let overview = jwm.features.system_ui.tags_overview().unwrap();
+        assert_eq!(overview.targets[overview.selected], (right, 1));
+        assert!(!overview.has_keyboard_source());
+        assert!(overview.window_ids[overview.selected].contains(&42));
+        assert_eq!(jwm.state.clients[key].mon, Some(right));
+        assert_eq!(jwm.state.clients[key].state.tags, 0b010);
+        assert_eq!(jwm.state.sel_mon, Some(left));
+        assert_eq!(jwm.state.monitors[left].get_active_tags(), 0b011);
+        assert_eq!(jwm.state.monitors[right].get_active_tags(), 1);
+        jwm.confirm_tags_overview(&mut backend).unwrap();
+        assert_eq!(jwm.state.sel_mon, Some(right));
+        assert_eq!(jwm.state.monitors[right].get_active_tags(), 0b010);
+    }
+
+    #[test]
+    fn tags_overview_keyboard_move_never_substitutes_a_new_source() {
+        for change in ["focus", "sticky", "minimized", "geometry", "tags"] {
+            let mut backend = LockSpyBackend::new();
+            let mut jwm = jwm_on_two_monitors(&mut backend);
+            let left = jwm.state.monitor_order[0];
+            jwm.state.sel_mon = Some(left);
+            let first = attach_window(&mut jwm, left, 42);
+            let second = attach_window(&mut jwm, left, 43);
+            jwm.focus(&mut backend, Some(first)).unwrap();
+            let mut overview = jwm.tags_overview_state(left);
+            assert!(overview.has_keyboard_source());
+            assert!(overview.move_selection(ExposeNavDirection::Right));
+            jwm.features.system_ui = SystemUiState::TagsOverview(overview);
+            match change {
+                "focus" => jwm.focus(&mut backend, Some(second)).unwrap(),
+                "sticky" => jwm.state.clients[first].state.is_sticky = true,
+                "minimized" => jwm.state.clients[first].state.is_hidden = true,
+                "geometry" => jwm.state.monitors[left].geometry.w_w -= 1,
+                "tags" => jwm.state.clients[first].state.tags = 0b101,
+                _ => unreachable!(),
+            }
+            // Change arrived before the normal arrange/refresh.
+            let tags = jwm.state.clients[first].state.tags;
+            jwm.move_focused_overview_window(&mut backend).unwrap();
+            assert_eq!(jwm.state.clients[first].state.tags, tags, "{change}");
+            assert_eq!(jwm.state.clients[second].state.tags, 1, "{change}");
+            jwm.refresh_tags_overview();
+            assert!(
+                !jwm.features
+                    .system_ui
+                    .tags_overview()
+                    .unwrap()
+                    .has_keyboard_source(),
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn tags_overview_keyboard_move_does_not_collapse_membership_or_interrupt_a_drag() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(left);
+        let key = attach_window(&mut jwm, left, 42);
+        jwm.state.clients[key].state.tags = 0b011;
+        jwm.focus(&mut backend, Some(key)).unwrap();
+        jwm.features.system_ui = SystemUiState::TagsOverview(jwm.tags_overview_state(left));
+        jwm.move_focused_overview_window(&mut backend).unwrap();
+        assert_eq!(jwm.state.clients[key].state.tags, 0b011);
+        jwm.move_tags_overview_selection(&mut backend, ExposeNavDirection::Right);
+        jwm.move_focused_overview_window(&mut backend).unwrap();
+        assert_eq!(jwm.state.clients[key].state.tags, 0b011);
+
+        let overview = jwm.features.system_ui.tags_overview_mut().unwrap();
+        assert!(overview.move_selection(ExposeNavDirection::Right));
+        let press = PendingCellPress {
+            cell: 0,
+            window: Some(42),
+            dragging: true,
+        };
+        overview.pending = Some(press);
+        jwm.move_focused_overview_window(&mut backend).unwrap();
+        assert_eq!(jwm.state.clients[key].state.tags, 0b011);
+        assert_eq!(
+            jwm.features.system_ui.tags_overview().unwrap().pending,
+            Some(press)
+        );
     }
 
     #[test]

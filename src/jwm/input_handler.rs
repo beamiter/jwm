@@ -125,6 +125,7 @@ pub(crate) fn switcher_binding_step(
                 && (binding.mask & key_mods) == (mods & key_mods)
                 && binding.func_opt.is_some_and(|func| {
                     std::ptr::fn_addr_eq(func, Jwm::window_switcher as WMFuncType)
+                        || std::ptr::fn_addr_eq(func, Jwm::application_switcher as WMFuncType)
                 })
         })
         .map(|binding| binding.arg.clone())
@@ -3266,7 +3267,14 @@ impl Jwm {
                         true
                     }
                     keys::KEY_Return | keys::KEY_KP_Enter => {
-                        self.confirm_tags_overview(backend)?;
+                        // A held move must not confirm if Shift comes up first.
+                        if !repeat {
+                            if (clean_state - Mods::ALT) == Mods::SHIFT {
+                                self.move_focused_overview_window(backend)?;
+                            } else {
+                                self.confirm_tags_overview(backend)?;
+                            }
+                        }
                         true
                     }
                     keys::KEY_Left => {
@@ -8518,6 +8526,41 @@ mod tests {
     }
 
     #[test]
+    fn tags_overview_shift_enter_moves_once_and_waits_for_an_explicit_follow() {
+        for enter in [keys::KEY_Return, keys::KEY_KP_Enter] {
+            let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+            backend.compositor_enabled = true;
+            let mon = jwm.state.monitor_order[0];
+            jwm.state.sel_mon = Some(mon);
+            let key =
+                add_floating_configure_client(&mut jwm, WindowId::from_raw(31), mon, 0, false);
+            jwm.focus(&mut backend, Some(key)).unwrap();
+            jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+                .unwrap();
+            assert!(
+                jwm.features
+                    .system_ui
+                    .overlay_parts()
+                    .hint
+                    .contains("Shift+Enter")
+            );
+            let mut press = |symbol, mods, repeat| {
+                dispatch_shell_test_key(&mut jwm, &mut backend, &input, symbol, mods, repeat);
+                (
+                    jwm.state.clients[key].state.tags,
+                    jwm.state.monitors[mon].get_active_tags(),
+                    jwm.features.system_ui.is_tags_overview(),
+                )
+            };
+            assert_eq!(press(keys::KEY_Right, Mods::empty(), false), (1, 1, true));
+            assert_eq!(press(enter, Mods::SHIFT, true), (1, 1, true));
+            assert_eq!(press(enter, Mods::SHIFT, false), (2, 1, true));
+            assert_eq!(press(enter, Mods::empty(), true), (2, 1, true));
+            assert_eq!(press(enter, Mods::empty(), false), (2, 2, false));
+        }
+    }
+
+    #[test]
     fn repeat_dispatch_overview_opener_does_not_immediately_confirm() {
         use crate::backend::common_define::{Mods, keys};
 
@@ -9832,6 +9875,12 @@ mod tests {
                 Some(Jwm::window_switcher as WMFuncType),
                 WMArgEnum::Int(-1),
             ),
+            WMKey::new(
+                Mods::SUPER,
+                keys::KEY_grave,
+                Some(Jwm::application_switcher as WMFuncType),
+                WMArgEnum::Int(1),
+            ),
             // The same chord bound to something else is not a step.
             WMKey::new(
                 Mods::ALT,
@@ -9860,6 +9909,10 @@ mod tests {
         assert_eq!(
             switcher_binding_step(&bindings, keys::KEY_k, Mods::SUPER),
             None
+        );
+        assert_eq!(
+            switcher_binding_step(&bindings, keys::KEY_grave, Mods::SUPER),
+            Some(WMArgEnum::Int(1))
         );
         assert_eq!(switcher_binding_step(&[], keys::KEY_j, Mods::SUPER), None);
     }

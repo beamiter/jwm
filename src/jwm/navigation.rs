@@ -9,7 +9,7 @@ use crate::config::CONFIG;
 use crate::core::models::{ClientKey, MonitorKey};
 use crate::core::types::Rect;
 use crate::jwm::features::switcher;
-use crate::jwm::features::system_ui::{ListRow, RowData};
+use crate::jwm::features::system_ui::{ListKind, ListRow, RowData};
 use crate::jwm::features::toggles::SystemUiPointerGrab;
 use crate::jwm::types::WMArgEnum;
 use log::{info, warn};
@@ -520,7 +520,26 @@ impl Jwm {
         backend: &mut dyn Backend,
         arg: &WMArgEnum,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        info!("[window_switcher]");
+        self.begin_window_switcher(backend, arg, ListKind::WindowSwitcher)
+    }
+
+    /// Walk only the active application's windows, using the normal MRU
+    /// gesture and its modifier, grab and commit safeguards.
+    pub fn application_switcher(
+        &mut self,
+        backend: &mut dyn Backend,
+        arg: &WMArgEnum,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.begin_window_switcher(backend, arg, ListKind::ApplicationSwitcher)
+    }
+
+    fn begin_window_switcher(
+        &mut self,
+        backend: &mut dyn Backend,
+        arg: &WMArgEnum,
+        kind: ListKind,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        info!("[window_switcher] {kind:?}");
 
         let direction = match arg {
             WMArgEnum::Int(val) => *val,
@@ -547,7 +566,11 @@ impl Jwm {
             return Err("window switcher: another panel or mode is active".into());
         }
 
-        let entries = self.window_switcher_snapshot();
+        let entries = if kind == ListKind::ApplicationSwitcher {
+            self.application_switcher_snapshot()
+        } else {
+            self.window_switcher_snapshot()
+        };
         // The list leads with the selected monitor's stack, so its head is
         // the focused window — unless nothing is focused (the selected
         // monitor's tag is empty, or every window on it is minimized), in
@@ -561,6 +584,15 @@ impl Jwm {
         else {
             return Ok(());
         };
+
+        // Nested hosts route input but cannot draw the switcher. Never
+        // install an invisible modal grab. Use the same guarded focus path.
+        if backend.switcher_uses_direct_focus() {
+            self.prepare_shell_interaction(backend, "window switcher")?;
+            let entry = &entries[selected];
+            let target = self.live_switcher_client(entry.window, entry.client_key);
+            return self.apply_switcher_selection(backend, target);
+        }
 
         // The gesture lives on the held modifier, but the pointer is grabbed
         // like every other clickable panel's: on X11 a plain click over the
@@ -606,8 +638,8 @@ impl Jwm {
         // classes of a long MRU list cheap. A window without a desktop entry
         // keeps a `None` and its generic glyph — never a hole.
         let row_icons = entries.iter().map(switcher::switcher_row_icon).collect();
-        self.features.system_ui = crate::jwm::features::SystemUiState::window_switcher_with_icons(
-            rows, row_icons, selected,
+        self.features.system_ui = crate::jwm::features::SystemUiState::switcher_with_icons(
+            kind, rows, row_icons, selected,
         );
         self.sync_system_ui(backend);
 
@@ -640,6 +672,15 @@ impl Jwm {
             .system_ui
             .selected_switcher_target()
             .and_then(|(window, key)| self.live_switcher_client(window, key));
+        self.close_system_ui(backend);
+        self.apply_switcher_selection(backend, selected)
+    }
+
+    fn apply_switcher_selection(
+        &mut self,
+        backend: &mut dyn Backend,
+        selected: Option<ClientKey>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let disposition = switcher::commit_disposition(selected, |client_key| {
             // live_switcher_client checked identity, tags and output visibility.
             // Only minimized rows need an extra transition before focus.
@@ -649,7 +690,6 @@ impl Jwm {
                 switcher::CommitWindowState::Visible
             })
         });
-        self.close_system_ui(backend);
         let target = match disposition {
             switcher::CommitDisposition::Focus(key) => Some(key),
             switcher::CommitDisposition::RestoreAndFocus(key) => {

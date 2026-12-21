@@ -29,6 +29,49 @@ Releasing one of two keys mapped to `Alt` does not count as releasing
 > argument = -1
 > ```
 
+## Windows of the current application
+
+Hold **Super** and tap the **grave** key (the backtick on a US keyboard)
+to open **App Windows**. Tap it again to advance, or add **Shift** to
+go back. Release **Super** to switch. **Esc** cancels. For example, when
+a browser sits between two editor windows in the recent list, one tap
+takes you directly to the other editor. **Alt** plus **grave** still
+returns to the previous layout.
+
+The starting window and its peers must all qualify for the regular list.
+The switcher groups them by X11 class or Wayland app ID, ignoring ASCII
+case. When both lack a class it uses matching nonempty instance names.
+With no focused window or no eligible peer, the shortcut leaves focus
+alone. The snapshot keeps its scope until the gesture ends, including
+when you use Tab, the wheel, or a custom switcher binding.
+
+Existing custom key tables stay as configured. To add the defaults, use
+these entries in the keyboard section of your configuration.
+
+```toml
+[[keybindings.keys]]
+modifier = ["Mod4"]
+key = "grave"
+function = "application_switcher"
+argument = 1
+
+[[keybindings.keys]]
+modifier = ["Mod4", "Shift"]
+key = "grave"
+function = "application_switcher"
+argument = -1
+```
+
+With no modifier held, `jwm-tool msg application_switcher` immediately
+switches to the previous window in this group. Use
+`jwm-tool msg application_switcher --args '{"value":-1}'` to jump to the
+oldest one. Both gestures report `window_switcher` to existing panel clients.
+
+The nested `wayland-winit` and `wayland-x11` hosts do not draw a switcher
+panel. Both shortcuts switch immediately on each press there. No invisible
+panel takes the keyboard or pointer, and releasing the modifier does
+not switch again.
+
 ## The list
 
 Rows are the most-recently-used windows, the monitor in front of you

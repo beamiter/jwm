@@ -32,6 +32,7 @@ like the other shell cards.
 | `Home` / `End` | jump to the first / last cell (no commit) |
 | `Page Up` / `Page Down` | jump by one grid row (no commit) |
 | `Return` / keypad `Enter` | open the chosen tag, or close an untouched overview without switching |
+| `Shift+Enter` / `Shift+keypad Enter` | move the focused window to the highlighted workspace and keep the grid open |
 | `1`–`9` | jump to that tag on the highlighted display and close |
 | `Esc` | close without switching |
 | `Alt+O` | close without switching (the key is a toggle) |
@@ -41,6 +42,21 @@ full row into an incomplete bottom row stays put — the highlight only ever
 sits on a real cell, so `Return` never surprises you. The digit keys work
 with modifiers held too: the panel holds the keyboard grab, so the global
 `Mod1+N` bindings never see the key, and the panel answers it in their place.
+
+## Move a window with the keyboard
+
+Focus a window, press `Alt+O`, and choose a destination with the arrow
+keys. On multiple displays, `Up` and `Down` change the display. Press
+`Shift+Enter` to send the window there while both displays keep their
+current views. Press `Enter` to follow it or `Esc` to stay where you are.
+The move takes effect immediately. Closing the grid keeps the change.
+
+As with a drag, the destination replaces the window's previous tags.
+Selecting a tag the window already belongs to leaves its tags intact.
+The move applies once to the window focused when the grid opened.
+Reopen the grid to move another window. A change of focus, tag membership
+or display layout can cancel the shortcut while browsing. Sticky windows
+and pending pointer drags are left alone.
 
 ## Mouse
 

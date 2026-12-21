@@ -282,14 +282,15 @@ impl PropertyOps for PolicyOps {
     }
 
     fn get_class(&self, win: WindowId) -> (String, String) {
+        // Keep missing identity distinct from a client that actually used
+        // "app". Only the title may fall back to a display label.
         let value = self
             .state
             .borrow()
             .window_app_id
             .get(&win)
-            .filter(|id| !id.is_empty())
             .cloned()
-            .unwrap_or_else(|| "app".to_owned());
+            .unwrap_or_default();
         (value.clone(), value)
     }
 

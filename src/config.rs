@@ -2311,6 +2311,7 @@ fn key_function_is_repeatable(function: &str) -> bool {
         "focusstack"
             | "loopview"
             | "window_switcher"
+            | "application_switcher"
             | "setmfact"
             | "setcfact"
             | "resize_horizontal"
@@ -3175,6 +3176,18 @@ impl Config {
                 modifier: vec!["Mod1".to_string(), "Shift".to_string()],
                 key: "Tab".to_string(),
                 function: "window_switcher".to_string(),
+                argument: ArgumentConfig::Int(-1),
+            },
+            KeyConfig {
+                modifier: vec!["Mod4".to_string()],
+                key: "grave".to_string(),
+                function: "application_switcher".to_string(),
+                argument: ArgumentConfig::Int(1),
+            },
+            KeyConfig {
+                modifier: vec!["Mod4".to_string(), "Shift".to_string()],
+                key: "grave".to_string(),
+                function: "application_switcher".to_string(),
                 argument: ArgumentConfig::Int(-1),
             },
             KeyConfig {
@@ -4552,6 +4565,7 @@ impl Config {
             "swapmon" | "swap_monitors" => Some(Jwm::swapmon),
             "loopview" => Some(Jwm::loopview),
             "window_switcher" => Some(Jwm::window_switcher),
+            "application_switcher" => Some(Jwm::application_switcher),
 
             "movemouse" => Some(Jwm::movemouse),
             "resizemouse" => Some(Jwm::resizemouse),
@@ -8916,6 +8930,32 @@ mod tests {
             func,
             super::Jwm::togglemaximize as super::WMFuncType
         )));
+    }
+
+    #[test]
+    fn application_switcher_keeps_alt_grave_for_layouts() {
+        use crate::backend::common_define::{Mods, keys};
+        let bindings = Config::default().get_keys();
+        let on_grave = |mods| {
+            bindings
+                .iter()
+                .filter(move |binding| binding.key_sym == keys::KEY_grave && binding.mask == mods)
+        };
+        for (mods, step) in [(Mods::SUPER, 1), (Mods::SUPER | Mods::SHIFT, -1)] {
+            let mut matches = on_grave(mods);
+            let key = matches.next().unwrap();
+            assert!(matches.next().is_none());
+            assert!(key.repeatable);
+            assert_eq!(key.arg, crate::jwm::WMArgEnum::Int(step));
+            assert!(std::ptr::fn_addr_eq(
+                key.func_opt.unwrap(),
+                super::Jwm::application_switcher as super::WMFuncType
+            ));
+        }
+        assert!(std::ptr::fn_addr_eq(
+            on_grave(Mods::ALT).next().unwrap().func_opt.unwrap(),
+            super::Jwm::lastlayout as super::WMFuncType
+        ));
     }
 
     #[test]

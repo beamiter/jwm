@@ -286,6 +286,28 @@ impl Jwm {
                     && !client.state.is_maximize_realized()
             }))
         {
+            // An inactive destination has no tiling pass. Save a translated
+            // outline for the overview and eventual restore without configuring
+            // the window on the visible workspace in between. The normal
+            // migration below handles floating, maximized and fullscreen geometry.
+            if explicit_tags.is_some_and(|tags| tags & active_tags == 0)
+                && let Some(client) = self.state.clients.get_mut(client_key)
+                && !client.state.is_floating
+                && !client.state.is_pip
+                && !client.state.is_fullscreen
+                && !client.state.is_maximize_realized()
+            {
+                let g = &mut client.geometry;
+                let rect = g
+                    .hidden_restore_rect
+                    .unwrap_or(crate::core::types::Rect::new(g.x, g.y, g.w, g.h));
+                g.hidden_restore_rect = Some(super::monitor::translate_and_clamp_restore_rect(
+                    rect,
+                    source_work_area,
+                    target_work_area,
+                    g.border_w,
+                ));
+            }
             // A floating window keeps its place relative to the work area and
             // a fullscreen one fills the target output, instead of staying
             // (mostly) on the monitor it just left.

@@ -788,6 +788,10 @@ fn nested_window_properties_distinguish_shell_layers_from_apps() {
     let mut state = NestedState::new(headless_state().0);
     let win = WindowId::from_raw(22);
     assert_eq!(state.ops().get_title(win), "Wayland Window");
+    assert_eq!(state.ops().get_class(win), (String::new(), String::new()));
+    state.get_mut().window_app_id.insert(win, String::new());
+    assert_eq!(state.ops().get_class(win), (String::new(), String::new()));
+    state.get_mut().window_app_id.insert(win, "app".into());
     assert_eq!(state.ops().get_class(win), ("app".into(), "app".into()));
     state
         .get_mut()

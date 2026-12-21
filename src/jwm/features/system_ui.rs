@@ -538,6 +538,8 @@ pub enum ListKind {
     /// be browsed: it exists for one held-modifier gesture and closes the
     /// moment the modifier comes up.
     WindowSwitcher,
+    /// Same gesture, restricted to peers of the focused application.
+    ApplicationSwitcher,
 }
 
 pub(crate) enum NotificationEdit {
@@ -550,6 +552,10 @@ pub(crate) enum NotificationEdit {
 }
 
 impl ListKind {
+    pub(crate) fn is_switcher(self) -> bool {
+        matches!(self, Self::WindowSwitcher | Self::ApplicationSwitcher)
+    }
+
     fn notifications(self) -> bool {
         matches!(self, Self::Notifications | Self::NotificationSearch)
     }
@@ -570,6 +576,7 @@ impl ListKind {
             Self::Music => "\u{f001}  MUSIC",
             Self::Video => "\u{f008}  VIDEO",
             Self::WindowSwitcher => "\u{f0ec}  WINDOWS",
+            Self::ApplicationSwitcher => "\u{f0ec}  APP WINDOWS",
         }
     }
 
@@ -629,6 +636,9 @@ impl ListKind {
             }
             Self::Workscene => "Enter/click  perform selected action    ↑/↓  choose    Esc  cancel",
             Self::WindowSwitcher => "Tab  next    Release Alt  switch    Del  close    Esc  cancel",
+            Self::ApplicationSwitcher => {
+                "Tab  next    Release modifier  switch    Del  close    Esc  cancel"
+            }
         }
     }
 
@@ -1614,7 +1624,7 @@ impl SystemUiState {
                 ListKind::MediaPlayers => "media_players",
                 ListKind::Music => "music_player",
                 ListKind::Video => "video_player",
-                ListKind::WindowSwitcher => "window_switcher",
+                ListKind::WindowSwitcher | ListKind::ApplicationSwitcher => "window_switcher",
             },
             Self::Calendar { .. } => "calendar",
             Self::SessionMenu { .. } => "session_menu",
@@ -3994,13 +4004,23 @@ impl SystemUiState {
         row_icons: Vec<Option<String>>,
         selected: usize,
     ) -> Self {
+        Self::switcher_with_icons(ListKind::WindowSwitcher, rows, row_icons, selected)
+    }
+
+    pub(crate) fn switcher_with_icons(
+        kind: ListKind,
+        rows: Vec<ListRow>,
+        row_icons: Vec<Option<String>>,
+        selected: usize,
+    ) -> Self {
+        debug_assert!(kind.is_switcher());
         debug_assert!(
             row_icons.is_empty() || row_icons.len() == rows.len(),
             "switcher row icons align with the rows or are absent"
         );
         Self::ListPanel {
             list_scroll: None,
-            kind: ListKind::WindowSwitcher,
+            kind,
             rows,
             row_icons,
             source_rows: None,
@@ -4014,12 +4034,18 @@ impl SystemUiState {
     }
 
     pub fn is_window_switcher(&self) -> bool {
-        self.is_list(ListKind::WindowSwitcher)
+        matches!(self, Self::ListPanel { kind, .. } if kind.is_switcher())
     }
 
     /// Both parts of the highlighted row's frozen identity.
     pub(crate) fn selected_switcher_target(&self) -> Option<(u64, ClientKey)> {
-        match &self.selected_row(ListKind::WindowSwitcher)?.data {
+        let Self::ListPanel { kind, .. } = self else {
+            return None;
+        };
+        if !kind.is_switcher() {
+            return None;
+        }
+        match &self.selected_row(*kind)?.data {
             RowData::WindowSwitcher { window, client_key } => Some((*window, *client_key)),
             _ => None,
         }
@@ -5930,8 +5956,11 @@ impl SystemUiState {
                 }).unwrap_or_default()],
                 icons: None,
                 selected: Some(0),
-                hint: "\u{f060}\u{f061}\u{f062}\u{f063}  choose    Home/End / Pg  jump    Enter / middle  jump    wheel  browse    1-9  direct    Esc  close"
-                    .into(),
+                hint: if overview.has_keyboard_source() {
+                    "Shift+Enter  move window    Enter  open    \u{f060}\u{f061}\u{f062}\u{f063}  choose    1-9  direct    Esc  close"
+                } else {
+                    "\u{f060}\u{f061}\u{f062}\u{f063}  choose    Home/End / Pg  jump    Enter / middle  jump    wheel  browse    1-9  direct    Esc  close"
+                }.into(),
                 scroll: None,
             },
             // The clock and date rows lead: the time is the glanceable reason

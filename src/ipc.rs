@@ -180,6 +180,7 @@ pub const IPC_REGISTRY: IpcRegistry = IpcRegistry {
         "annotate",
         "aout",
         "app_launcher",
+        "application_switcher",
         "arecord",
         "attach",
         "audio_input_picker",
@@ -1698,6 +1699,7 @@ pub fn dispatch_command(name: &str, args: &Value) -> Result<(WMFuncType, WMArgEn
         )),
         "loopview" | "loop_view" | "loop" => Ok((Jwm::loopview, parse_int_arg(args, 1)?)),
         "window_switcher" | "switcher" => Ok((Jwm::window_switcher, parse_int_arg(args, 1)?)),
+        "application_switcher" => Ok((Jwm::application_switcher, parse_int_arg(args, 1)?)),
 
         // --- Monitor ---
         "focusmon" | "focus_mon" => Ok((Jwm::focusmon, parse_int_arg(args, 1)?)),

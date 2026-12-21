@@ -1455,7 +1455,7 @@ impl PropertyOps for WaylandPropertyOps {
 
     fn get_class(&self, win: WindowId) -> (String, String) {
         let app_id = unsafe { self.with_state_mut(|state| state.window_app_id.get(&win).cloned()) }
-            .unwrap_or_else(|| "app".to_string());
+            .unwrap_or_default();
         (app_id.clone(), app_id)
     }
 

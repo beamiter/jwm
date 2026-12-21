@@ -4026,6 +4026,12 @@ mod mic_indicator_api_tests {
 pub trait CompositorWorkspaceEffects: Send {
     fn compositor_set_system_ui(&mut self, _overlay: Option<SystemUiOverlay>) {}
 
+    /// Opt in only on hosts with no switcher surface. A temporarily
+    /// disabled compositor or a failed grab must not change focus.
+    fn switcher_uses_direct_focus(&self) -> bool {
+        false
+    }
+
     fn compositor_control_center_scale(&self, _viewport: SystemUiViewport) -> Option<f32> {
         None
     }
