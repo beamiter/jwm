@@ -37,6 +37,8 @@ fn native_large_source_interactions() {
         &crate::copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
+    let start = Instant::now();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     let find = |name| super::tests::named(window.upcast_ref(), name).unwrap();
     let list = find("jwm-knowledge-source-files")
         .downcast::<gtk::ListBox>()
@@ -60,8 +62,6 @@ fn native_large_source_interactions() {
         .unwrap()
         .downcast::<gtk::Button>()
         .unwrap();
-    let start = Instant::now();
-    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     super::tests::wait(|| list.row_at_index(PAGE_SIZE as i32 - 1).is_some() && next.is_sensitive());
     eprintln!("catalog {:?} {}", start.elapsed(), summary.text());
 
