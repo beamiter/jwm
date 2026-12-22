@@ -29,6 +29,7 @@ fn native_large_source_interactions() {
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.register(gio::Cancellable::NONE).unwrap();
+    let window_invoked = Instant::now();
     crate::open_window(
         &app,
         &source,
@@ -50,6 +51,7 @@ fn native_large_source_interactions() {
     window.queue_draw();
     super::tests::wait(|| ordinary.get());
     clock.disconnect(ordinary_handler);
+    let ordinary_window = window_invoked.elapsed();
 
     let shell_frame = Rc::new(Cell::new(None::<Instant>));
     let catalog_frame = Rc::new(Cell::new(None::<Instant>));
@@ -122,12 +124,13 @@ fn native_large_source_interactions() {
     assert!(shell <= catalog);
     assert!(action_return <= caller_idle);
     eprintln!(
-        "KNOWLEDGE_PAINT shell_ms={:.3} catalog_ms={:.3} observed_state_ms={:.3} action_return_ms={:.3} caller_idle_ms={:.3} mapped_on_return={} backend={:?} {}",
+        "KNOWLEDGE_PAINT shell_ms={:.3} catalog_ms={:.3} observed_state_ms={:.3} action_return_ms={:.3} caller_idle_ms={:.3} ordinary_window_ms={:.3} mapped_on_return={} backend={:?} {}",
         shell.as_secs_f64() * 1000.,
         catalog.as_secs_f64() * 1000.,
         catalog_state.as_secs_f64() * 1000.,
         action_return.as_secs_f64() * 1000.,
         caller_idle.as_secs_f64() * 1000.,
+        ordinary_window.as_secs_f64() * 1000.,
         mapped_on_return,
         std::env::var("GDK_BACKEND").unwrap(),
         summary.text(),
@@ -188,8 +191,31 @@ fn native_large_source_interactions() {
     let locations = find("jwm-knowledge-locations").downcast::<gtk::ComboBoxText>().unwrap();
     assert_eq!(locations.active_id().as_deref(), Some("local"));
     assert!(locations.is_sensitive() && filter.is_mapped());
-    assert!(super::tests::named(window.upcast_ref(), "jwm-knowledge-unified-query").is_none());
+    let expect_deferred = std::env::var("JWM_DIAG_EXPECT_DEFERRED_ALL").as_deref() != Ok("0");
+    assert_eq!(
+        super::tests::named(window.upcast_ref(), "jwm-knowledge-unified-query").is_none(),
+        expect_deferred,
+    );
+    let all_paint = Rc::new(Cell::new(None::<Instant>));
+    let all_marker = clock.connect_after_paint({
+        let all_paint = all_paint.clone();
+        let window = window.clone();
+        move |_| {
+            if all_paint.get().is_none()
+                && super::tests::named(window.upcast_ref(), "jwm-knowledge-unified-query")
+                    .is_some_and(|query| query.is_mapped())
+            {
+                all_paint.set(Some(Instant::now()));
+            }
+        }
+    });
+    let all_invoked = Instant::now();
     assert!(locations.set_active_id(Some("all")));
+    let all_return = all_invoked.elapsed();
+    super::tests::wait(|| all_paint.get().is_some());
+    clock.disconnect(all_marker);
+    let all_shell = all_paint.get().unwrap() - all_invoked;
+    let query_start = Instant::now();
     let all = find("jwm-knowledge-unified-query").downcast::<gtk::Entry>().unwrap();
     let hits = find("jwm-knowledge-unified-list").downcast::<gtk::ListBox>().unwrap();
     super::tests::wait(|| all.is_mapped() && !filter.is_mapped());
@@ -208,6 +234,14 @@ fn native_large_source_interactions() {
         }
         titles.len() == 1 && titles[0].as_str() == "report-0123.txt"
     });
+    let all_lookup = query_start.elapsed();
+    eprintln!(
+        "KNOWLEDGE_ALL shell_ms={:.3} action_return_ms={:.3} lookup_ms={:.3} backend={:?}",
+        all_shell.as_secs_f64() * 1000.,
+        all_return.as_secs_f64() * 1000.,
+        all_lookup.as_secs_f64() * 1000.,
+        std::env::var("GDK_BACKEND").unwrap(),
+    );
     assert!(locations.set_active_id(Some("local")));
     super::tests::wait(|| filter.is_mapped() && !all.is_mapped() && list.row_at_index(0).is_some());
     assert!(filter.text().is_empty());
