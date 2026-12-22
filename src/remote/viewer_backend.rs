@@ -477,22 +477,16 @@ impl Viewer {
             }
         }
     }
-    pub(super) fn enable_clipboard_narrowing(&mut self, enabled: bool) {
+    pub(super) fn set_clipboard_scope(
+        &mut self,
+        enabled: bool,
+        policy: String,
+        notice: Option<&'static str>,
+    ) {
         match self {
-            Self::X11(v) => v.enable_clipboard_narrowing(enabled),
+            Self::X11(v) => v.set_clipboard_scope(enabled, policy, notice),
             #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => {
-                let _ = enabled;
-            }
-        }
-    }
-    pub(super) fn set_clipboard_status(&mut self, enabled: bool) {
-        match self {
-            Self::X11(v) => v.set_clipboard_status(enabled),
-            #[cfg(feature = "remote-wayland")]
-            Self::Wayland(_) => {
-                let _ = enabled;
-            }
+            Self::Wayland(_) => {}
         }
     }
     pub(super) fn set_clipboard_policy(&mut self, policy: String) {

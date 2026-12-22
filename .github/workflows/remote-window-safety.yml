@@ -84,6 +84,9 @@ jobs:
       - name: Owned X11 viewer recovery and clipboard restriction
         timeout-minutes: 3
         run: python3 -B scripts/test-remote-recovery-window.py target/debug/jwm-remote --scenario all
+      - name: Check clipboard consent, rapid copies and file transfers on private X11
+        timeout-minutes: 3
+        run: python3 -B scripts/test-remote-managed-clipboard.py target/debug/jwm-remote --output "$RUNNER_TEMP/remote-clipboard"
       - name: Private relay pairing, desktop authentication and input
         timeout-minutes: 2
         run: python3 -B scripts/test-remote-relay.py target/debug/jwm-remote

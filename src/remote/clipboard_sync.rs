@@ -1227,7 +1227,23 @@ struct Worker<T> {
     /// manager that re-takes ownership, or JWM's history re-serving an entry,
     /// makes it look like a fresh local copy; sending it back would bounce
     /// the same copy between the machines forever.
-    last_received: Option<Fingerprint>,
+    last_received: Option<EchoGuard>,
+}
+
+/// A failed X11 publication cannot be the source of a local re-offer.
+/// Keep its receipt alongside the fingerprint even after the title times out.
+struct EchoGuard {
+    fingerprint: Fingerprint,
+    receipt: Option<ClipboardReceipt>,
+}
+
+impl EchoGuard {
+    fn matches(&self, value: &CopiedClipboard) -> bool {
+        self.receipt
+            .as_ref()
+            .is_none_or(|receipt| receipt.status() != ClipboardReceiptStatus::Failed)
+            && self.fingerprint.matches(value)
+    }
 }
 
 /// Identity of a clipboard value, cheap to keep for an image.
@@ -1385,6 +1401,17 @@ impl<T: ClipboardTarget> Worker<T> {
                 deadline: Instant::now() + Duration::from_secs(5),
             });
         }
+        self.last_received = self.options.send.then(|| EchoGuard {
+            fingerprint: match &request {
+                RemoteServe::Text(text) | RemoteServe::TrackedText { text, .. } => {
+                    Fingerprint::Text(text.clone())
+                }
+                RemoteServe::FulfilPng { png, .. } => Fingerprint::Png(png_hash(png)),
+                RemoteServe::FulfilFiles { paths, .. } => Fingerprint::Files(paths.clone()),
+                _ => unreachable!("only complete copies are published"),
+            },
+            receipt: self.publication.as_ref().map(|p| p.receipt.clone()),
+        });
         self.serve(request)
     }
 
@@ -1400,10 +1427,17 @@ impl<T: ClipboardTarget> Worker<T> {
         let line = match publication.receipt.status() {
             ClipboardReceiptStatus::Pending if Instant::now() < publication.deadline => return,
             ClipboardReceiptStatus::Pending => "clipboard update unconfirmed".into(),
-            ClipboardReceiptStatus::Failed => "clipboard update skipped".into(),
+            ClipboardReceiptStatus::Failed => {
+                self.last_received = None;
+                "clipboard update skipped".into()
+            }
             ClipboardReceiptStatus::Owned => format!("{} ready to paste", publication.label),
         };
         self.publication = None;
+        self.show_briefly(line);
+    }
+
+    fn show_briefly(&mut self, line: String) {
         self.status.set(Some(line));
         self.status_expires = Some(Instant::now() + Duration::from_secs(4));
         if let Some(wake) = &self.wake {
@@ -1420,7 +1454,6 @@ impl<T: ClipboardTarget> Worker<T> {
                 }
                 self.cancel_sending();
                 self.drop_receiving(false);
-                self.last_received = self.options.send.then(|| Fingerprint::Text(text.clone()));
                 if !self.publish_copy(RemoteServe::Text(text), "text") {
                     return;
                 }
@@ -1535,9 +1568,19 @@ impl<T: ClipboardTarget> Worker<T> {
         }
         match copied {
             CopiedClipboard::Text(text) => match encode_clipboard(&text) {
-                Ok(payload) => {
-                    self.queue(MessageKind::Clipboard, payload.to_vec());
-                    self.status.set(None);
+                Ok(_) => {
+                    // Reuse the bounded capture buffer. A text record has no
+                    // peer acknowledgement, so only report local admission.
+                    if self
+                        .out
+                        .send(Outgoing {
+                            kind: MessageKind::Clipboard,
+                            payload: text.into_bytes(),
+                        })
+                        .is_ok()
+                    {
+                        self.show_briefly("text queued to send".into());
+                    }
                 }
                 Err(_) => eprintln!(
                     "jwm-remote: copied text is larger than {}; not shared",
@@ -1966,15 +2009,11 @@ impl<T: ClipboardTarget> Worker<T> {
                     "image/png",
                     MAX_SHARED_IMAGE_BYTES,
                 ) {
-                    Some(png) => {
-                        self.last_received =
-                            self.options.send.then(|| Fingerprint::Png(png_hash(&png)));
-                        Ok(RemoteServe::FulfilPng {
-                            token,
-                            png,
-                            ownership: None,
-                        })
-                    }
+                    Some(png) => Ok(RemoteServe::FulfilPng {
+                        token,
+                        png,
+                        ownership: None,
+                    }),
                     None => Err("the image was not a valid PNG".to_owned()),
                 }
             }
@@ -1989,10 +2028,6 @@ impl<T: ClipboardTarget> Worker<T> {
                     if request.retained_bytes().is_none() {
                         Err("the received file list is too large".to_owned())
                     } else {
-                        if let RemoteServe::FulfilFiles { paths, .. } = &request {
-                            self.last_received =
-                                self.options.send.then(|| Fingerprint::Files(paths.clone()));
-                        }
                         Ok(request)
                     }
                 }
@@ -2414,7 +2449,62 @@ mod tests {
         receipt.owned();
         worker.poll_publication();
         assert!(worker.publication.is_none());
-        assert!(worker.status.line.lock().unwrap().is_none());
+        assert_eq!(
+            worker.status.line.lock().unwrap().as_deref(),
+            Some("text queued to send")
+        );
+    }
+
+    #[test]
+    fn failed_publication_does_not_swallow_an_identical_local_copy() {
+        for (poll, timeout) in [(false, false), (true, false), (true, true)] {
+            let (tx, rx) = mpsc::channel();
+            let mut worker = worker_for_target(TrackedRecorder(tx), options(1024));
+            let text = "重试 📋";
+            worker.apply(Command::PeerText(text.into()));
+            let RemoteServe::TrackedText { receipt, .. } = rx.try_recv().unwrap() else {
+                panic!("expected receipt")
+            };
+            if timeout {
+                worker.publication.as_mut().unwrap().deadline = Instant::now();
+                worker.poll_publication();
+                assert!(worker.publication.is_none());
+            }
+            drop(receipt);
+            if poll {
+                worker.poll_publication();
+            }
+            worker.share_local(CopiedClipboard::Text(text.into()));
+            let record = worker.out.try_recv().unwrap();
+            assert_eq!(record.kind, MessageKind::Clipboard);
+            assert_eq!(record.payload, text.as_bytes());
+            assert_eq!(
+                worker.status.line.lock().unwrap().as_deref(),
+                Some("text queued to send")
+            );
+        }
+    }
+
+    #[test]
+    fn unconfirmed_and_owned_copies_still_suppress_manager_echoes() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = worker_for_target(TrackedRecorder(tx), options(1024));
+        worker.apply(Command::PeerText("echo".into()));
+        let RemoteServe::TrackedText { receipt, .. } = rx.try_recv().unwrap() else {
+            panic!("expected receipt")
+        };
+        worker.share_local(CopiedClipboard::Text("echo".into()));
+        receipt.owned();
+        worker.poll_publication();
+        worker.share_local(CopiedClipboard::Text("echo".into()));
+        assert!(matches!(
+            worker.out.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            worker.status.line.lock().unwrap().as_deref(),
+            Some("text ready to paste")
+        );
     }
 
     fn policy_worker(options: SyncOptions) -> (Worker<Recorder>, mpsc::Receiver<RemoteServe>) {
@@ -2627,7 +2717,10 @@ mod tests {
             },
         ] {
             let (mut worker, served) = policy_worker(policy);
-            worker.last_received = Some(Fingerprint::Text("unchanged".into()));
+            worker.last_received = Some(EchoGuard {
+                fingerprint: Fingerprint::Text("unchanged".into()),
+                receipt: None,
+            });
             worker.share_local(CopiedClipboard::Png(vec![1, 2, 3]));
             worker.share_local(CopiedClipboard::Files(vec![PathBuf::from(
                 "/must-not-read-clipboard-file",
@@ -2639,7 +2732,7 @@ mod tests {
                 worker.sending.is_none() && worker.receiving.is_none() && worker.staging.is_none()
             );
             assert_eq!(
-                worker.last_received,
+                worker.last_received.map(|guard| guard.fingerprint),
                 Some(Fingerprint::Text("unchanged".into()))
             );
             assert!(matches!(

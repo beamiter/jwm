@@ -120,6 +120,22 @@ pub fn label(content: u8, directions: u8) -> String {
     format!("{content}, {direction}")
 }
 
+/// Explain a narrower grant without treating the viewer's own limits
+/// (including a zero file budget) as a denial by the desktop.
+pub(super) fn viewer_notice(request: (u8, u8), grant: (u8, u8)) -> Option<&'static str> {
+    if request == grant || request == (0, 0) {
+        return None;
+    }
+    match grant {
+        (0, 0) => Some("check desktop clipboard permissions"),
+        (_, 1) if request.1 == 3 => Some("host allows viewer to desktop only"),
+        (_, 2) if request.1 == 3 => Some("host allows desktop to viewer only"),
+        (1, _) => Some("host allows text only"),
+        (3, _) => Some("host excludes file copies"),
+        _ => None,
+    }
+}
+
 /// Runtime controls can remove content, never add it or change direction.
 pub const fn valid_content(content: u8) -> bool {
     matches!(content, 0 | 1 | 3 | 7)
@@ -144,6 +160,30 @@ pub const fn strictly_narrows(current: u8, requested: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn viewer_notices_explain_only_reduced_grants() {
+        for request in [(0, 0), (3, 3), (1, 2), (7, 1)] {
+            assert_eq!(viewer_notice(request, request), None);
+        }
+        assert_eq!(
+            viewer_notice((3, 3), (0, 0)),
+            Some("check desktop clipboard permissions")
+        );
+        assert_eq!(
+            viewer_notice((3, 3), (1, 2)),
+            Some("host allows desktop to viewer only")
+        );
+        assert_eq!(
+            viewer_notice((3, 3), (3, 1)),
+            Some("host allows viewer to desktop only")
+        );
+        assert_eq!(viewer_notice((3, 3), (1, 3)), Some("host allows text only"));
+        assert_eq!(
+            viewer_notice((7, 2), (3, 2)),
+            Some("host excludes file copies")
+        );
+    }
+
     #[test]
     fn matrix_never_enlarges_either_permission() {
         for mode in [

@@ -2371,7 +2371,16 @@ Control + copies both ways** to allow keyboard, mouse, text and images.
 For clipboard sharing without input, use **Customize…** and leave input
 off. On the viewer select a saved computer, press **F4** (**Copy both ways**),
 review the permissions and choose **Connect once**. Check the desktop
-strip for **Copies both ways**. The host may grant a narrower scope.
+strip for **Copies both ways**. If the host limits the direction or
+content, the viewer title shows the granted scope. For example,
+`host allows desktop to viewer only` means you can receive copies but
+cannot send them. If the title says `check desktop clipboard permissions`,
+check host consent and make sure at least one direction matches.
+
+When you copy text locally, `text queued to send` means the viewer has
+queued the text. Delivery can take longer on a slow link. Consecutive
+unsent text copies collapse to the latest value. In the other direction,
+`text ready to paste` confirms local X11 clipboard ownership.
 
 **Your current viewer clipboard may be sent as soon as you connect.**
 Copy again on the host to share something copied there before connecting.

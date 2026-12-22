@@ -1464,10 +1464,24 @@ fn run_client_session(
 
     // Its own X connection and thread, so a slow selection owner on either
     // desktop can never delay a frame or an input event.
+    let clipboard_notice = clipboard_policy::viewer_notice(
+        clipboard_policy::requested(
+            options.clipboard,
+            options.clipboard_mode,
+            options.clipboard_direction,
+            options.clipboard_file_limit,
+        ),
+        (
+            hello.stream.clipboard_content,
+            hello.stream.clipboard_directions,
+        ),
+    );
     if options.clipboard && !hello.clipboard_enabled {
         eprintln!(
             "jwm-remote: clipboard sharing is off; check host consent and matching clipboard directions"
         );
+    } else if let Some(notice) = clipboard_notice {
+        eprintln!("jwm-remote: clipboard sharing limited: {notice}");
     }
     if options.clipboard
         && options.clipboard_mode == ClipboardMode::All
@@ -1802,12 +1816,14 @@ fn run_client_session(
         pointer.scroll_enabled = options.wayland_scroll;
         pointer.horizontal_enabled = options.wayland_horizontal_scroll;
     }
-    viewer.set_clipboard_status(hello.clipboard_enabled);
-    viewer.enable_clipboard_narrowing(hello.clipboard_enabled);
-    viewer.set_clipboard_policy(clipboard_policy::label(
-        hello.stream.clipboard_content,
-        hello.stream.clipboard_directions,
-    ));
+    viewer.set_clipboard_scope(
+        hello.clipboard_enabled,
+        clipboard_policy::label(
+            hello.stream.clipboard_content,
+            hello.stream.clipboard_directions,
+        ),
+        clipboard_notice,
+    );
     let clipboard_snapshot = managed_clipboard.map(|controller| {
         let mut snapshot = ClipboardSnapshot::negotiated(
             hello.stream.clipboard_content,
@@ -3873,9 +3889,11 @@ fn viewer_loop(
                 restriction.check_timeout(Instant::now())?;
                 if let Some(confirmed) = restriction.take_confirmed() {
                     let label = clipboard_policy::label(confirmed.content, clipboard_directions);
-                    viewer.set_clipboard_policy(format!("{label}; restriction confirmed"));
-                    viewer.set_clipboard_status(confirmed.content != 0);
-                    viewer.enable_clipboard_narrowing(confirmed.content != 0);
+                    viewer.set_clipboard_scope(
+                        confirmed.content != 0,
+                        format!("{label}; restriction confirmed"),
+                        None,
+                    );
                     eprintln!("jwm-remote: clipboard restriction confirmed: {label}");
                 }
             }

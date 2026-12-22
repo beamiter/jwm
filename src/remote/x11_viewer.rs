@@ -719,6 +719,7 @@ pub struct Viewer {
     utf8_string: Atom,
     clipboard_enabled: bool,
     clipboard_policy: String,
+    clipboard_notice: Option<&'static str>,
     /// Transfer progress or outcome shown after the clipboard state.
     clipboard_activity: Option<String>,
     depth: u8,
@@ -1367,6 +1368,7 @@ impl Viewer {
             utf8_string,
             clipboard_enabled: false,
             clipboard_policy: "off".into(),
+            clipboard_notice: None,
             clipboard_activity: None,
             depth: root_depth,
             pixel_layout,
@@ -1526,6 +1528,7 @@ impl Viewer {
         self.source_cycle_enabled = false;
         self.remove_display_menu();
         self.clipboard_enabled = false;
+        self.clipboard_notice = None;
         self.clipboard_narrowing_enabled = false;
         self.clipboard_activity = None;
         self.switching_label = None;
@@ -3030,6 +3033,24 @@ impl Viewer {
         self.viewport_revision
     }
 
+    /// Publish the effective scope in one title update. A host denial
+    /// differs from a deliberate local opt-out, even with sharing off.
+    pub(super) fn set_clipboard_scope(
+        &mut self,
+        enabled: bool,
+        policy: String,
+        notice: Option<&'static str>,
+    ) {
+        self.clipboard_enabled = enabled;
+        self.enable_clipboard_narrowing(enabled);
+        self.clipboard_policy = policy;
+        self.clipboard_notice = notice;
+        if !enabled {
+            self.clipboard_activity = None;
+        }
+        self.update_title();
+    }
+
     /// Keep the visible label tied to the negotiated clipboard capability.
     pub fn set_clipboard_status(&mut self, enabled: bool) {
         self.clipboard_enabled = enabled;
@@ -3085,6 +3106,10 @@ impl Viewer {
         if let Some(status) = self.pointer_status {
             title.push_str("; ");
             title.push_str(status);
+        }
+        if let Some(notice) = self.clipboard_notice {
+            title.push_str("; ");
+            title.push_str(notice);
         }
         if self.clipboard_enabled {
             title.push_str("; sharing ");
