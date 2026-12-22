@@ -28,9 +28,23 @@ const ABSOLUTE_MOTION: u8 = 0;
 /// must therefore negotiate/verify compatible keymaps before forwarding them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputEvent {
-    Pointer { x: u16, y: u16 },
-    Key { keycode: u8, pressed: bool },
-    Button { button: u8, pressed: bool },
+    Pointer {
+        x: u16,
+        y: u16,
+    },
+    Key {
+        keycode: u8,
+        pressed: bool,
+    },
+    Button {
+        button: u8,
+        pressed: bool,
+    },
+    /// Primary release at a viewer-selected drop site. The token identifies
+    /// the local gesture and is never interpreted as an X11 button or XID.
+    DropOutside {
+        token: u32,
+    },
     ReleaseAll,
 }
 
@@ -253,6 +267,11 @@ impl InputInjector {
         !self.pressed.held.is_empty()
     }
 
+    /// Only a primary press injected by this session may finish a file drag.
+    pub(super) fn primary_held(&self) -> bool {
+        self.pressed.primary_button().is_some()
+    }
+
     /// Best-effort unwind of every key/button pressed by this injector.
     ///
     /// All releases are attempted even after an error.  Successfully sent
@@ -381,6 +400,15 @@ fn prepare_batch(
     let mut uncertain_pressed = pressed.clone();
     let mut prepared = Vec::with_capacity(events.len().saturating_add(pressed.held.len()));
     for &event in events {
+        if matches!(event, InputEvent::DropOutside { .. }) {
+            // Like ReleaseAll, only lift a button this injector pressed. A
+            // late drag after lease expiry must never touch a local press.
+            if let Some(button) = next_pressed.primary_button() {
+                prepared.push(release_request(button, min_keycode, max_keycode)?);
+                next_pressed.release(button);
+            }
+            continue;
+        }
         if event == InputEvent::ReleaseAll {
             for held in next_pressed.release_plan() {
                 // Releases use the button pinned at press time, so they never
@@ -503,7 +531,9 @@ fn prepare_input(
                 0,
             )
         }
-        InputEvent::ReleaseAll => unreachable!("ReleaseAll is expanded before preparation"),
+        InputEvent::ReleaseAll | InputEvent::DropOutside { .. } => {
+            unreachable!("held-input releases are expanded before preparation")
+        }
     };
     Ok(Some(PreparedInput {
         type_,
@@ -558,6 +588,13 @@ struct PressedState {
 }
 
 impl PressedState {
+    fn primary_button(&self) -> Option<HeldInput> {
+        self.held
+            .iter()
+            .copied()
+            .find(|held| matches!(held, HeldInput::Button { logical: 1, .. }))
+    }
+
     /// Record the outcome of an event that was actually queued.
     ///
     /// `physical` carries the resolved button for a button press; it is
@@ -573,6 +610,7 @@ impl PressedState {
                 pressed,
             ),
             InputEvent::Pointer { .. } => return,
+            InputEvent::DropOutside { .. } => unreachable!("expanded to a pinned release"),
             InputEvent::ReleaseAll => {
                 self.held.clear();
                 return;
@@ -929,6 +967,41 @@ mod tests {
             [(BUTTON_RELEASE_EVENT, 3)]
         );
         assert!(after.release_plan().is_empty());
+    }
+
+    #[test]
+    fn outside_drop_only_releases_our_pinned_primary_button() {
+        let press = |button| InputEvent::Button {
+            button,
+            pressed: true,
+        };
+        let (_, held, _) = prepare_batch(
+            &[press(1), press(2)],
+            &PressedState::default(),
+            8,
+            255,
+            &[3, 2, 1],
+            (0, 0),
+        )
+        .unwrap();
+        let drop = [InputEvent::DropOutside { token: 7 }];
+        let (requests, after, uncertain) =
+            prepare_batch(&drop, &held, 8, 255, &[], (0, 0)).unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            (requests[0].type_, requests[0].detail),
+            (BUTTON_RELEASE_EVENT, 3)
+        );
+        assert_eq!(uncertain.release_plan(), held.release_plan());
+        assert_eq!(
+            after.release_plan(),
+            [HeldInput::Button {
+                logical: 2,
+                physical: 2
+            }]
+        );
+        let (late, _, _) = prepare_batch(&drop, &after, 8, 255, &[1, 2, 3], (0, 0)).unwrap();
+        assert!(late.is_empty());
     }
 
     #[test]

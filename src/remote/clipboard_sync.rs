@@ -14,6 +14,7 @@
 //! op 5 Ack     id (u32) || consumed (u64)   receiver -> sender
 //! op 6 Refuse  id (u32)                 receiver -> sender: stop
 //! op 7 Skip    id (u32) || omitted (u64) counted Data suppressed by v14 restriction
+//! op 8 Drop    id (u32) || host (1, x/y i16, geometry u64) or viewer (2, token u32)
 //! ```
 //!
 //! An image's stream is its PNG; a file copy's is the entry stream of
@@ -42,6 +43,9 @@ use super::clipboard_wire::{ClipboardRestriction, validate_successor};
 use super::engine::ClipboardProgress;
 use super::messages::{MAX_CLIPBOARD_BYTES, decode_clipboard, encode_clipboard};
 use super::protocol::MessageKind;
+pub use super::x11_drag::Destination;
+use super::x11_drag::{Delivery, Session as DragSession};
+use super::x11_drop_catcher::{self, Catcher};
 use crate::backend::clipboard_offer::{
     ClipboardReceipt, ClipboardReceiptGuard, ClipboardReceiptStatus,
 };
@@ -129,6 +133,7 @@ const OP_CANCEL: u8 = 4;
 const OP_ACK: u8 = 5;
 const OP_REFUSE: u8 = 6;
 const OP_SKIP: u8 = 7;
+const OP_DROP: u8 = 8;
 const RESTRICTION_BACKEND_TIMEOUT: Duration = Duration::from_secs(5);
 const KIND_IMAGE: u8 = 1;
 const KIND_FILES: u8 = 2;
@@ -142,6 +147,11 @@ pub enum TransferKind {
 /// One decoded `ClipboardTransfer` record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferOp {
+    /// Follows a Files Begin, before the first byte of archive data.
+    Drop {
+        id: u32,
+        destination: Destination,
+    },
     Begin {
         id: u32,
         kind: TransferKind,
@@ -181,6 +191,7 @@ impl TransferOp {
             _ => 32,
         });
         let (op, id) = match self {
+            Self::Drop { id, .. } => (OP_DROP, id),
             Self::Begin { id, .. } => (OP_BEGIN, id),
             Self::Data { id, .. } => (OP_DATA, id),
             Self::End { id } => (OP_END, id),
@@ -207,6 +218,18 @@ impl TransferOp {
                 payload.extend_from_slice(&entries.to_be_bytes());
                 payload.extend_from_slice(&items.to_be_bytes());
             }
+            Self::Drop { destination, .. } => match destination {
+                Destination::Host { x, y, geometry } => {
+                    payload.push(1);
+                    payload.extend_from_slice(&x.to_be_bytes());
+                    payload.extend_from_slice(&y.to_be_bytes());
+                    payload.extend_from_slice(&geometry.to_be_bytes());
+                }
+                Destination::Viewer { token } => {
+                    payload.push(2);
+                    payload.extend_from_slice(&token.to_be_bytes());
+                }
+            },
             Self::Data { bytes, .. } => payload.extend_from_slice(bytes),
             Self::Ack { consumed, .. } => payload.extend_from_slice(&consumed.to_be_bytes()),
             Self::Skip { bytes, .. } => payload.extend_from_slice(&bytes.to_be_bytes()),
@@ -234,6 +257,28 @@ impl TransferOp {
             }
         };
         Ok(match payload[0] {
+            OP_DROP => {
+                let destination = match body {
+                    [1, x0, x1, y0, y1, tail @ ..] if tail.len() == 8 => {
+                        let x = i16::from_be_bytes([*x0, *x1]);
+                        let y = i16::from_be_bytes([*y0, *y1]);
+                        let geometry = u64::from_be_bytes(tail.try_into().unwrap());
+                        if x < 0 || y < 0 || geometry == 0 {
+                            return Err(invalid_data("invalid file drop location").into());
+                        }
+                        Destination::Host { x, y, geometry }
+                    }
+                    [2, tail @ ..] if tail.len() == 4 => {
+                        let token = u32::from_be_bytes(tail.try_into().unwrap());
+                        if token == 0 {
+                            return Err(invalid_data("zero drag token").into());
+                        }
+                        Destination::Viewer { token }
+                    }
+                    _ => return Err(invalid_data("invalid file drop destination").into()),
+                };
+                Self::Drop { id, destination }
+            }
             OP_BEGIN => {
                 exact(1 + 8 + 4 + 4)?;
                 let kind = match body[0] {
@@ -333,7 +378,8 @@ impl SyncOptions {
                 kind: TransferKind::Image,
                 ..
             } if !self.images => Err(invalid_data("image sharing was not negotiated").into()),
-            TransferOp::Begin {
+            TransferOp::Drop { .. }
+            | TransferOp::Begin {
                 kind: TransferKind::Files,
                 ..
             } if !self.files || self.file_limit == 0 => {
@@ -426,6 +472,7 @@ impl SyncStatus {
 
 enum Command {
     Local(CopiedClipboard),
+    Drag(CopiedClipboard, Destination),
     LocalClosed,
     PeerText(String),
     Peer(TransferOp),
@@ -600,17 +647,19 @@ impl BoundedQueue<Command> {
             return self.reserve(command, false);
         }
         let bytes = match &command {
-            Command::Local(copied) => copied.retained_bytes().unwrap_or(usize::MAX),
+            Command::Local(copied) | Command::Drag(copied, _) => {
+                copied.retained_bytes().unwrap_or(usize::MAX)
+            }
             Command::PeerText(text) => text.capacity(),
             Command::Peer(TransferOp::Data { bytes, .. }) => bytes.capacity(),
             _ => 32,
         };
-        let local = matches!(command, Command::Local(_));
+        let local = matches!(command, Command::Local(_) | Command::Drag(..));
         let text = matches!(command, Command::PeerText(_));
         // Local copies are generations. Peer text snapshots can replace only
         // consecutive text, never across a local copy or transfer record.
         self.push(command, bytes, |old, adjacent| {
-            (local && matches!(old, Command::Local(_)))
+            (local && matches!(old, Command::Local(_) | Command::Drag(..)))
                 || (text && adjacent && matches!(old, Command::PeerText(_)))
         })
     }
@@ -727,6 +776,7 @@ pub struct ClipboardOutbox {
 
 #[derive(Clone)]
 pub struct ClipboardControl {
+    drag: Arc<OnceLock<Arc<DragSession>>>,
     commands: Arc<BoundedQueue<Command>>,
     policy: RuntimeClipboardPolicy,
     state: Arc<Mutex<RestrictionControlState>>,
@@ -745,6 +795,7 @@ impl ClipboardControl {
         Self {
             commands,
             policy,
+            drag: Arc::new(OnceLock::new()),
             state: Arc::new(Mutex::new(RestrictionControlState {
                 revision: 0,
                 content,
@@ -752,6 +803,32 @@ impl ClipboardControl {
             })),
         }
     }
+    pub(super) fn enable_drag(&self, session: Arc<DragSession>) {
+        let _ = self.drag.set(session);
+    }
+
+    pub(super) fn drag_active(&self) -> bool {
+        self.policy.content() & 4 != 0
+            && !self.commands.closed()
+            && self.drag.get().is_some_and(|s| s.active())
+    }
+
+    pub(super) fn send_drop(&self, paths: Vec<PathBuf>, destination: Destination) -> bool {
+        self.drag_active()
+            && !paths.is_empty()
+            && self
+                .commands
+                .send(Command::Drag(CopiedClipboard::Files(paths), destination))
+                .is_ok()
+    }
+
+    pub(super) fn release_outside(&self, x: i16, y: i16) -> Option<u32> {
+        if !self.drag_active() {
+            return None;
+        }
+        self.drag.get()?.release_outside(x, y)
+    }
+
     pub(crate) fn policy(&self) -> RuntimeClipboardPolicy {
         self.policy.clone()
     }
@@ -882,6 +959,7 @@ fn spawn_worker<T: ClipboardTarget + Send + 'static>(
         .unwrap_or_else(|| RuntimeClipboardPolicy::new(options.content()));
     let control = ClipboardControl::new(commands.clone(), policy.clone(), options.content());
     let mut worker = Worker {
+        drag: control.drag.clone(),
         policy,
         target,
         out: records_tx,
@@ -1072,6 +1150,24 @@ fn reserve_in_flight(in_flight: &AtomicU64, bytes: u64) -> bool {
 }
 
 impl ClipboardInbox {
+    pub(super) fn drag_out_negotiated(&self) -> bool {
+        self.options.send
+            && self.options.files
+            && self.options.file_limit > 0
+            && self.control.drag.get().is_some_and(|s| s.is_host())
+    }
+
+    pub(super) fn catch_release(&self, token: u32) -> Option<Catcher> {
+        let session = self.control.drag.get()?;
+        let allowed = self.control.clone();
+        let sender = allowed.clone();
+        x11_drop_catcher::catch_release(
+            session.display.as_deref(),
+            move || allowed.drag_active(),
+            move |paths| sender.send_drop(paths, Destination::Viewer { token }),
+        )
+    }
+
     pub(crate) fn restrict(&self, record: ClipboardRestriction) -> RemoteResult<()> {
         self.control
             .restrict(record, MessageKind::ClipboardRestricted)
@@ -1098,6 +1194,15 @@ impl ClipboardInbox {
             MessageKind::ClipboardTransfer => {
                 let op = TransferOp::decode(payload)?;
                 self.options.validate_peer_op(&op)?;
+                if let TransferOp::Drop { destination, .. } = op
+                    && !self
+                        .control
+                        .drag
+                        .get()
+                        .is_some_and(|session| session.accepts(destination))
+                {
+                    return Err(invalid_data("file drag destination was not negotiated").into());
+                }
                 data_bytes = match &op {
                     TransferOp::Data { bytes, .. } => bytes.len() as u64,
                     TransferOp::Skip { bytes, .. } => *bytes,
@@ -1179,6 +1284,8 @@ enum Sink {
 }
 
 struct Receiving {
+    drop_seen: bool,
+    delivery: Option<Delivery>,
     id: u32,
     token: u64,
     sink: Sink,
@@ -1191,6 +1298,7 @@ struct Receiving {
 /// Only the newest received copy may report a result. No clipboard bytes
 /// are retained by the receipt or placed in the title.
 struct Publication {
+    delivery: Option<(Delivery, Vec<PathBuf>)>,
     receipt: ClipboardReceipt,
     label: String,
     content: u8,
@@ -1198,6 +1306,7 @@ struct Publication {
 }
 
 struct Worker<T> {
+    drag: Arc<OnceLock<Arc<DragSession>>>,
     target: T,
     policy: RuntimeClipboardPolicy,
     out: Arc<BoundedQueue<Outgoing>>,
@@ -1284,6 +1393,9 @@ impl<T: ClipboardTarget> Worker<T> {
         use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
         let run = catch_unwind(AssertUnwindSafe(|| self.run(commands)));
         commands.close();
+        if let Some(session) = self.drag.get() {
+            session.close();
+        }
         self.out.close();
         let cleanup = catch_unwind(AssertUnwindSafe(|| self.cleanup()));
         let wake = catch_unwind(AssertUnwindSafe(|| {
@@ -1395,6 +1507,7 @@ impl<T: ClipboardTarget> Worker<T> {
                 _ => unreachable!("only complete copies are published"),
             };
             self.publication = Some(Publication {
+                delivery: None,
                 label: label.to_owned(),
                 content,
                 receipt,
@@ -1424,7 +1537,8 @@ impl<T: ClipboardTarget> Worker<T> {
             self.status.set(None);
             return;
         }
-        let line = match publication.receipt.status() {
+        let status = publication.receipt.status();
+        let line = match status {
             ClipboardReceiptStatus::Pending if Instant::now() < publication.deadline => return,
             ClipboardReceiptStatus::Pending => "clipboard update unconfirmed".into(),
             ClipboardReceiptStatus::Failed => {
@@ -1433,7 +1547,17 @@ impl<T: ClipboardTarget> Worker<T> {
             }
             ClipboardReceiptStatus::Owned => format!("{} ready to paste", publication.label),
         };
-        self.publication = None;
+        // Only the latest complete, owned copy may initiate native delivery.
+        if let Some((site, paths)) = self.publication.take().and_then(|p| p.delivery)
+            && status == ClipboardReceiptStatus::Owned
+            && let Some(session) = self.drag.get()
+        {
+            let policy = self.policy.clone();
+            let queue = self.out.clone();
+            session.deliver(site, paths, move || {
+                policy.content() & 4 != 0 && !queue.closed()
+            });
+        }
         self.show_briefly(line);
     }
 
@@ -1448,6 +1572,7 @@ impl<T: ClipboardTarget> Worker<T> {
     fn apply(&mut self, command: Command) {
         match command {
             Command::Local(copied) => self.share_local(copied),
+            Command::Drag(copied, destination) => self.share_copy(copied, Some(destination)),
             Command::PeerText(text) => {
                 if !self.options.receive || self.policy.content() & 1 == 0 {
                     return;
@@ -1534,6 +1659,10 @@ impl<T: ClipboardTarget> Worker<T> {
 
     /// Something was copied on this machine.
     fn share_local(&mut self, copied: CopiedClipboard) {
+        self.share_copy(copied, None);
+    }
+
+    fn share_copy(&mut self, copied: CopiedClipboard, destination: Option<Destination>) {
         if !self.options.send
             || match &copied {
                 CopiedClipboard::Text(_) => self.policy.content() & 1 == 0,
@@ -1547,10 +1676,11 @@ impl<T: ClipboardTarget> Worker<T> {
         {
             return;
         }
-        if self
-            .last_received
-            .as_ref()
-            .is_some_and(|previous| previous.matches(&copied))
+        if destination.is_none()
+            && self
+                .last_received
+                .as_ref()
+                .is_some_and(|previous| previous.matches(&copied))
         {
             // The peer's own copy, re-offered by a clipboard manager.
             return;
@@ -1591,11 +1721,11 @@ impl<T: ClipboardTarget> Worker<T> {
                 let length = png.len() as u64;
                 self.start_sending(TransferKind::Image, Source::Image(png), length, 0, 1);
             }
-            CopiedClipboard::Files(paths) => self.share_files(&paths),
+            CopiedClipboard::Files(paths) => self.share_files(&paths, destination),
         }
     }
 
-    fn share_files(&mut self, paths: &[PathBuf]) {
+    fn share_files(&mut self, paths: &[PathBuf], destination: Option<Destination>) {
         match Manifest::build(paths, self.options.file_limit) {
             Ok(manifest) => {
                 if manifest.skipped > 0 {
@@ -1618,6 +1748,7 @@ impl<T: ClipboardTarget> Worker<T> {
                     item_label(TransferKind::Files, items),
                     human_bytes(manifest.file_bytes)
                 );
+                let id = self.next_id;
                 self.start_sending(
                     TransferKind::Files,
                     Source::Files(ManifestReader::new(manifest)),
@@ -1625,6 +1756,9 @@ impl<T: ClipboardTarget> Worker<T> {
                     entries,
                     items,
                 );
+                if let Some(destination) = destination {
+                    self.queue_op(&TransferOp::Drop { id, destination });
+                }
             }
             Err(error) => {
                 eprintln!("jwm-remote: copied files not shared: {error}");
@@ -1801,6 +1935,8 @@ impl<T: ClipboardTarget> Worker<T> {
                         let token = self.next_token;
                         self.next_token += 1;
                         self.receiving = Some(Receiving {
+                            drop_seen: false,
+                            delivery: None,
                             id,
                             token,
                             sink,
@@ -1830,6 +1966,22 @@ impl<T: ClipboardTarget> Worker<T> {
                         self.show_outcome(format!("copy not accepted: {reason}"));
                         self.queue_op(&TransferOp::Refuse { id });
                     }
+                }
+            }
+            TransferOp::Drop { id, destination } => {
+                // Never attach a late or duplicate request to another copy.
+                if let Some(r) = self.receiving.as_mut()
+                    && r.id == id
+                    && matches!(r.sink, Sink::Files(_))
+                    && r.received == 0
+                    && !r.drop_seen
+                    && self.policy.content() & 4 != 0
+                {
+                    r.drop_seen = true;
+                    r.delivery = self
+                        .drag
+                        .get()
+                        .and_then(|session| session.destination(destination));
                 }
             }
             TransferOp::Data { id, bytes } => {
@@ -2044,8 +2196,17 @@ impl<T: ClipboardTarget> Worker<T> {
                 {
                     staging.complete_with_receipt(receipt.clone());
                 }
+                let delivery = match (receiving.delivery, &request) {
+                    (Some(site), RemoteServe::FulfilFiles { paths, .. }) => {
+                        Some((site, paths.clone()))
+                    }
+                    _ => None,
+                };
                 if !self.publish_copy(request, &receiving.label) {
                     return;
+                }
+                if let Some(publication) = &mut self.publication {
+                    publication.delivery = delivery;
                 }
                 self.pending_token = None;
                 eprintln!(
@@ -2361,6 +2522,7 @@ mod tests {
 
     fn worker_for_target<T: ClipboardTarget>(target: T, options: SyncOptions) -> Worker<T> {
         Worker {
+            drag: Arc::new(OnceLock::new()),
             policy: RuntimeClipboardPolicy::new(options.content()),
             target,
             out: Arc::new(BoundedQueue::new(
@@ -2624,6 +2786,13 @@ mod tests {
                         let transfer = images || files;
                         let operations = [
                             (
+                                TransferOp::Drop {
+                                    id: 1,
+                                    destination: Destination::Viewer { token: 29 },
+                                },
+                                receive && files,
+                            ),
+                            (
                                 TransferOp::Begin {
                                     id: 1,
                                     kind: TransferKind::Image,
@@ -2676,6 +2845,31 @@ mod tests {
                         if receive {
                             assert!(matches!(commands.try_recv(), Ok(Command::PeerText(_))));
                         }
+                        // A clipboard file grant alone never authorizes
+                        // native delivery, and the peer cannot name local coordinates.
+                        let drop_record =
+                            |destination| TransferOp::Drop { id: 1, destination }.encode();
+                        assert!(
+                            inbox
+                                .deliver(
+                                    MessageKind::ClipboardTransfer,
+                                    &drop_record(Destination::Viewer { token: 29 })
+                                )
+                                .is_err()
+                        );
+                        inbox.control.enable_drag(DragSession::viewer(None));
+                        assert!(
+                            inbox
+                                .deliver(
+                                    MessageKind::ClipboardTransfer,
+                                    &drop_record(Destination::Host {
+                                        x: 0,
+                                        y: 0,
+                                        geometry: 1
+                                    })
+                                )
+                                .is_err()
+                        );
                         for (op, allowed) in operations {
                             assert_eq!(
                                 inbox
@@ -3823,6 +4017,18 @@ mod tests {
     #[test]
     fn transfer_ops_round_trip_and_malformed_records_are_rejected() {
         for op in [
+            TransferOp::Drop {
+                id: 1,
+                destination: Destination::Host {
+                    x: 0,
+                    y: i16::MAX,
+                    geometry: 6,
+                },
+            },
+            TransferOp::Drop {
+                id: 2,
+                destination: Destination::Viewer { token: u32::MAX },
+            },
             TransferOp::Begin {
                 id: 7,
                 kind: TransferKind::Files,
@@ -3862,6 +4068,12 @@ mod tests {
         );
         for bad in [
             &[][..],
+            &[OP_DROP, 0, 0, 0, 1, 2, 0, 0, 0, 0],
+            &[OP_DROP, 0, 0, 0, 1, 2, 0, 0, 0, 1, 0],
+            &[OP_DROP, 0, 0, 0, 1, 1, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[
+                OP_DROP, 0, 0, 0, 1, 1, 255, 255, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1,
+            ],
             &[OP_END, 0, 0, 0],
             &[OP_END, 0, 0, 0, 1, 0],
             &[OP_DATA, 0, 0, 0, 1],

@@ -66,6 +66,7 @@ const INPUT_TAG_POINTER: u8 = 1;
 const INPUT_TAG_KEY: u8 = 2;
 const INPUT_TAG_BUTTON: u8 = 3;
 const INPUT_TAG_RELEASE_ALL: u8 = 4;
+const INPUT_TAG_DROP_OUTSIDE: u8 = 5;
 const POINTER_INPUT_LEN: usize = 1 + 2 + 2;
 const MIN_X11_KEYCODE: u8 = 8;
 
@@ -249,6 +250,8 @@ pub enum InputMode {
     WaylandControlWithConfirmedRelease = 2,
     /// Confirmed-release Wayland control with explicitly negotiated compound gestures.
     WaylandControlWithGestures = 3,
+    /// Ordinary X11 input plus a scoped primary release for cross-display file copies.
+    X11FileDrag = 4,
 }
 
 impl InputMode {
@@ -298,6 +301,7 @@ impl StreamCapabilities {
         }
         let input = match payload[2] {
             1 => InputMode::X11Keycodes,
+            4 => InputMode::X11FileDrag,
             2 if payload[30] == 1 && payload[32] == 0 => {
                 InputMode::WaylandControlWithConfirmedRelease
             }
@@ -602,6 +606,14 @@ impl ServerHello {
 }
 
 fn validate_hello_flags(flags: u8, stream: StreamCapabilities) -> RemoteResult<()> {
+    if stream.input == InputMode::X11FileDrag
+        && (flags & FLAG_POINTER == 0
+            || flags & FLAG_CLIPBOARD_FILES == 0
+            || stream.wayland_keyboard
+            || stream.wayland_pointer)
+    {
+        return Err(invalid_data("file drag requires X11 pointer and file sharing").into());
+    }
     if stream.audio
         && (stream.wayland_keyboard
             || stream.wayland_pointer
@@ -761,6 +773,8 @@ pub fn encode_input(event: InputEvent) -> (MessageKind, Vec<u8>) {
         InputEvent::Button { button, pressed } => {
             (MessageKind::Button, vec![button, u8::from(pressed)])
         }
+        // Only the scoped batch protocol carries drop intent.
+        InputEvent::DropOutside { .. } => (MessageKind::Button, vec![1, 0]),
         InputEvent::ReleaseAll => (MessageKind::ReleaseAll, Vec::new()),
     }
 }
@@ -1015,7 +1029,7 @@ pub fn encode_input_batch_into(events: &[InputEvent], output: &mut Vec<u8>) -> R
 
         let mut payload_len = 1_usize;
         for &event in events {
-            validate_batch_event(event)?;
+            validate_batch_event(event, events.len())?;
             payload_len += batch_event_len(event);
         }
         if payload_len > MAX_INPUT_BATCH_PAYLOAD_LEN {
@@ -1038,6 +1052,10 @@ pub fn encode_input_batch_into(events: &[InputEvent], output: &mut Vec<u8>) -> R
                 }
                 InputEvent::Button { button, pressed } => {
                     output.extend_from_slice(&[INPUT_TAG_BUTTON, button, u8::from(pressed)]);
+                }
+                InputEvent::DropOutside { token } => {
+                    output.push(INPUT_TAG_DROP_OUTSIDE);
+                    output.extend_from_slice(&token.to_be_bytes());
                 }
                 InputEvent::ReleaseAll => output.push(INPUT_TAG_RELEASE_ALL),
             }
@@ -1094,9 +1112,18 @@ pub fn decode_input_batch(payload: &[u8]) -> RemoteResult<Vec<InputEvent>> {
                 InputEvent::Button { button, pressed }
             }
             INPUT_TAG_RELEASE_ALL => InputEvent::ReleaseAll,
+            INPUT_TAG_DROP_OUTSIDE => {
+                let bytes = payload
+                    .get(offset..offset + 4)
+                    .ok_or_else(|| invalid_data("remote input batch is truncated"))?;
+                offset += 4;
+                InputEvent::DropOutside {
+                    token: u32::from_be_bytes(bytes.try_into().unwrap()),
+                }
+            }
             _ => return Err(invalid_data("remote input batch contains an unknown tag").into()),
         };
-        validate_batch_event(event)?;
+        validate_batch_event(event, count)?;
         events.push(event);
     }
 
@@ -1109,13 +1136,17 @@ pub fn decode_input_batch(payload: &[u8]) -> RemoteResult<Vec<InputEvent>> {
 fn batch_event_len(event: InputEvent) -> usize {
     match event {
         InputEvent::Pointer { .. } => POINTER_INPUT_LEN,
+        InputEvent::DropOutside { .. } => 5,
         InputEvent::Key { .. } | InputEvent::Button { .. } => 3,
         InputEvent::ReleaseAll => 1,
     }
 }
 
-fn validate_batch_event(event: InputEvent) -> RemoteResult<()> {
+fn validate_batch_event(event: InputEvent, count: usize) -> RemoteResult<()> {
     match event {
+        InputEvent::DropOutside { token } if count != 1 || token == 0 => {
+            Err(invalid_data("file drop requires one isolated nonzero gesture token").into())
+        }
         InputEvent::Pointer { x, y } if x > i16::MAX as u16 || y > i16::MAX as u16 => {
             Err(invalid_data("remote input batch pointer coordinate is out of range").into())
         }
@@ -1851,6 +1882,64 @@ mod tests {
     }
 
     #[test]
+    fn file_drag_requires_pointer_and_file_consent_in_both_hellos() {
+        let mut stream = StreamCapabilities {
+            input: InputMode::X11FileDrag,
+            clipboard_content: 7,
+            clipboard_directions: 3,
+            clipboard_file_limit: 100,
+            ..Default::default()
+        };
+        for direction in 1..=3 {
+            stream.clipboard_directions = direction;
+            let server = ServerHello {
+                stream,
+                pointer_enabled: true,
+                keyboard_enabled: false,
+                clipboard_enabled: true,
+                clipboard_files_enabled: true,
+            };
+            let client = ClientHello {
+                stream,
+                initial_viewport: None,
+                request_input: true,
+                request_clipboard: true,
+                request_clipboard_files: true,
+                keymap: KeymapTable::empty(),
+            };
+            assert_eq!(server.encode()[HELLO_PREFIX_LEN + 2], 4);
+            assert_eq!(ClientHello::decode(&client.encode()).unwrap(), client);
+            assert_eq!(ServerHello::decode(&server.encode()).unwrap(), server);
+            let mut offer = client.encode();
+            let mut answer = server.encode();
+            for bytes in [&mut offer[..], &mut answer[..]] {
+                bytes[10] &= !FLAG_POINTER;
+                bytes[10] |= FLAG_KEYBOARD;
+            }
+            assert!(ClientHello::decode(&offer).is_err());
+            assert!(ServerHello::decode(&answer).is_err());
+
+            let images = StreamCapabilities {
+                clipboard_content: 3,
+                clipboard_file_limit: 0,
+                ..stream
+            };
+            let offer = ClientHello {
+                request_clipboard_files: false,
+                stream: images,
+                ..client
+            };
+            let answer = ServerHello {
+                clipboard_files_enabled: false,
+                stream: images,
+                ..server
+            };
+            assert!(ClientHello::decode(&offer.encode()).is_err());
+            assert!(ServerHello::decode(&answer.encode()).is_err());
+        }
+    }
+
+    #[test]
     fn clipboard_wire_policy_is_strict_and_round_trips() {
         for content in [0, 1, 3, 7] {
             for directions in 0..=3 {
@@ -2007,6 +2096,28 @@ mod tests {
         let payload = encode_input_batch(&events).unwrap();
         assert_eq!(payload, [4, 1, 0, 0, 0x7f, 0xff, 2, 38, 1, 3, 1, 0, 4,]);
         assert_eq!(decode_input_batch(&payload).unwrap(), events);
+    }
+
+    #[test]
+    fn outside_drop_is_one_scoped_nonzero_token_only() {
+        let drop = InputEvent::DropOutside { token: 0x0102_0304 };
+        assert_eq!(encode_input(drop), (MessageKind::Button, vec![1, 0]));
+        let scoped = encode_source_input(2, 3, &[drop]).unwrap();
+        assert_eq!(&scoped[16..], &[1, 5, 1, 2, 3, 4]);
+        assert_eq!(decode_source_input(&scoped).unwrap(), (2, 3, vec![drop]));
+        for end in 0..scoped.len() {
+            assert!(decode_source_input(&scoped[..end]).is_err());
+        }
+        assert!(encode_input_batch(&[InputEvent::DropOutside { token: 0 }]).is_err());
+        assert!(decode_input_batch(&[1, 5, 0, 0, 0, 0]).is_err());
+        let release = InputEvent::ReleaseAll;
+        for events in [[drop, release], [release, drop]] {
+            let mut out = vec![1];
+            assert!(encode_input_batch_into(&events, &mut out).is_err());
+            assert!(out.is_empty());
+        }
+        assert!(decode_input_batch(&[2, 5, 1, 2, 3, 4, INPUT_TAG_RELEASE_ALL]).is_err());
+        assert!(decode_input_batch(&[2, INPUT_TAG_RELEASE_ALL, 5, 1, 2, 3, 4]).is_err());
     }
 
     #[test]

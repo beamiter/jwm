@@ -210,6 +210,12 @@ impl OutboundGate {
                     op
                 }
             }
+            TransferOp::Drop { id, .. } => {
+                if self.transfer != Some((id, 4)) || content & 4 == 0 {
+                    return Ok(None);
+                }
+                op
+            }
             TransferOp::Data { id, ref bytes } => {
                 let (_, bit) = self
                     .transfer
@@ -354,6 +360,11 @@ mod tests {
     }
     #[test]
     fn dispatch_rechecks_policy_after_begin_preserving_credit_controls() {
+        let drop_op = TransferOp::Drop {
+            id: 1,
+            destination: super::super::clipboard_sync::Destination::Viewer { token: 7 },
+        }
+        .encode();
         let mut gate = OutboundGate::default();
         let begin = TransferOp::Begin {
             id: 1,
@@ -367,6 +378,17 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             begin.encode()
+        );
+        assert_eq!(
+            gate.filter(MessageKind::ClipboardTransfer, &drop_op, 7)
+                .unwrap()
+                .as_deref(),
+            Some(drop_op.as_slice())
+        );
+        assert!(
+            gate.filter(MessageKind::ClipboardTransfer, &drop_op, 3)
+                .unwrap()
+                .is_none()
         );
         let data = TransferOp::Data {
             id: 1,

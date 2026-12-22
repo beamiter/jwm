@@ -92,7 +92,7 @@ impl Clipboard {
             "Text and images  |  Exclude file copies".to_owned(),
         ];
         if allow_files {
-            choices.push("Text, images and files  |  Include file manager copies".into());
+            choices.push("Text, images and files  |  File copy and drag-and-drop".into());
         }
         let current = if !self.enabled {
             0

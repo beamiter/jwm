@@ -91,6 +91,18 @@ F4 仅对本次连接生效，保留原有键鼠设置和纯文字限制。只�
 jwm-remote ssh user@desktop --clipboard --clipboard-mode text-images
 ```
 
+## 单击选中后双向拖拽文件
+
+两端都更新到支持文件拖放的版本并使用 X11。被控端共享整个桌面，允许鼠标控制。只共享某个窗口、屏幕区域、单个显示器或可切换的多个画面时，请用已授权的复制粘贴。
+
+1. **被控端** 进入 **Desktop access → Customize…**，开启 **Input**，在 **Clipboard…** 选择 **Text, images and files → Both ways**。
+2. **控制端** 按 **F2** 编辑连接，允许控制，在 **Clipboard…** 选择 **Text, images and files → Both ways**。核对两端文件限额均大于零，保存并连接。**连接时可能立即共享本机剪贴板**。也可通过 SSH 运行 `jwm-remote ssh user@desktop --clipboard`。
+3. 确认远程窗口标题显示 **drag files both ways**。把远程窗口和本机文件夹并排放好。单击选中文件或文件夹，再按住左键，从本机拖进远程文件夹，或从远程窗口拖出到本机文件夹，在目标处松开。单击和悬停本身不会传文件。跨机拖放只复制，保留原件。
+
+拖放使用文件剪贴板的方向和限额。传输期间请勿复制其他内容，否则新复制会取代这次传输。若目标程序不接受拖放、窗口已移动或文件传输时间较长，等文件就绪后，在接收端文件夹中按 **Ctrl+V**。按 **Ctrl+Super+Alt+F12** 收窄到文字和图片后，文件拖拽也会停用。
+
+旧版被控端无法识别新拖放模式时，在控制端运行 `JWM_REMOTE_DRAG_FILES=0 jwm-remote ssh user@desktop --clipboard` 可继续使用原有文件复制粘贴。
+
 ## 在远程电脑复制，在本机粘贴
 
 1. **远程电脑** 在 **Share one session… → Desktop access** 选择 **Control + send copies**。这会允许键鼠控制，并允许将文字和图片发往本机。只想让对方观看并接收内容，选 **Customize…**，关闭键鼠控制，在 **Clipboard…** 选择内容后选 **Send only**。

@@ -69,6 +69,9 @@ const CPU_PREPARATION_MAX_PIXELS: u32 = 4096 * 2160;
 /// source/root coordinate space, even when the viewer window is letterboxed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewerEvent {
+    DropOutside {
+        token: u32,
+    },
     WaylandPointer {
         frame_sequence: u64,
         geometry_epoch: u64,
@@ -703,6 +706,13 @@ fn cursor_transform(placement: &CursorPlacement) -> RemoteResult<Transform> {
     })
 }
 
+struct FileDrag {
+    control: super::clipboard_sync::ClipboardControl,
+    target: Option<super::x11_drop_target::DropTarget>,
+    from_host: bool,
+    showing_local_cursor: bool,
+}
+
 /// Plain X11 window that displays decoded remote frames and collects input.
 pub struct Viewer {
     conn: Arc<RustConnection>,
@@ -717,6 +727,7 @@ pub struct Viewer {
     wm_delete_window: Atom,
     net_wm_name: Atom,
     utf8_string: Atom,
+    file_drag: Option<FileDrag>,
     clipboard_enabled: bool,
     clipboard_policy: String,
     clipboard_notice: Option<&'static str>,
@@ -1366,6 +1377,7 @@ impl Viewer {
             wm_delete_window,
             net_wm_name,
             utf8_string,
+            file_drag: None,
             clipboard_enabled: false,
             clipboard_policy: "off".into(),
             clipboard_notice: None,
@@ -1488,6 +1500,7 @@ impl Viewer {
     pub(crate) fn begin_local_cleanup(&mut self) -> RemoteResult<()> {
         self.cleanup_had_grab |= self.grabbed;
         self.cleanup_started = true;
+        self.disable_file_drag();
         self.seamless_suspended = true;
         let released = self.release_local_grab();
         self.cleanup_failed |= released.is_err();
@@ -1882,7 +1895,128 @@ impl Viewer {
         }
     }
 
+    pub(super) fn enable_file_drag(
+        &mut self,
+        control: super::clipboard_sync::ClipboardControl,
+        directions: u8,
+    ) {
+        let target = if directions & 1 != 0 {
+            super::x11_drop_target::DropTarget::new(&self.conn, self.window)
+                .inspect_err(|e| eprintln!("jwm-remote: cannot accept native file drops: {e}"))
+                .ok()
+        } else {
+            None
+        };
+        self.file_drag = Some(FileDrag {
+            control,
+            target,
+            from_host: directions & 2 != 0,
+            showing_local_cursor: false,
+        });
+    }
+
+    fn outside_window(&self, x: i16, y: i16) -> bool {
+        x < 0 || y < 0 || x as u16 >= self.width || y as u16 >= self.height
+    }
+
+    // The host cursor stops at the image edge. Show the inherited local
+    // cursor while the pointer is choosing a destination outside the viewer.
+    fn set_drag_cursor(&mut self, local: bool) -> RemoteResult<()> {
+        let mask = self.grab_event_mask();
+        let Some(drag) = &mut self.file_drag else {
+            return Ok(());
+        };
+        if drag.showing_local_cursor == local {
+            return Ok(());
+        }
+        let cursor = if local {
+            x11rb::NONE
+        } else {
+            self.blank_cursor
+        };
+        if self.grabbed {
+            self.conn
+                .change_active_pointer_grab(cursor, CURRENT_TIME, mask)?
+                .ignore_error();
+        } else if !self.grab_input {
+            self.conn
+                .change_window_attributes(
+                    self.window,
+                    &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().cursor(cursor),
+                )?
+                .ignore_error();
+        }
+        drag.showing_local_cursor = local;
+        Ok(())
+    }
+
+    fn disable_file_drag(&mut self) {
+        let _ = self.set_drag_cursor(false);
+        if let Some(mut drag) = self.file_drag.take()
+            && let Some(target) = &mut drag.target
+        {
+            let _ = target.disable(&self.conn);
+        }
+    }
+
+    fn drag_out_enabled(&self) -> bool {
+        self.file_drag
+            .as_ref()
+            .is_some_and(|drag| drag.from_host && drag.control.drag_active())
+    }
+
+    fn handle_native_drop(&mut self, event: &Event) -> RemoteResult<()> {
+        let Some(drag) = self.file_drag.as_mut() else {
+            return Ok(());
+        };
+        let Some(target) = drag.target.as_mut() else {
+            return Ok(());
+        };
+        let Some(drop) = target.handle(&self.conn, event)? else {
+            return Ok(());
+        };
+        let control = drag.control.clone();
+        let root = self.conn.setup().roots[self.cursor_screen].root;
+        let pos = self
+            .conn
+            .translate_coordinates(root, self.window, drop.root_x, drop.root_y)?
+            .reply()?;
+        let destination = self
+            .last_frame
+            .as_ref()
+            .filter(|frame| {
+                pos.same_screen
+                    && !self.source_switching
+                    && self.presented_geometry == Some(frame.geometry_epoch)
+                    && self.pointer_is_inside_image(pos.dst_x, pos.dst_y)
+            })
+            .and_then(|frame| {
+                let (x, y) = self.map_pointer(pos.dst_x, pos.dst_y)?;
+                Some(super::clipboard_sync::Destination::Host {
+                    x: i16::try_from(x).ok()?,
+                    y: i16::try_from(y).ok()?,
+                    geometry: frame.geometry_epoch,
+                })
+            });
+        let accepted = destination.is_some_and(|dest| control.send_drop(drop.paths, dest));
+        if let Some(target) = self
+            .file_drag
+            .as_mut()
+            .and_then(|drag| drag.target.as_mut())
+        {
+            target.finish(&self.conn, accepted)?;
+        }
+        Ok(())
+    }
+
     pub fn poll_events(&mut self) -> RemoteResult<Vec<ViewerEvent>> {
+        if self
+            .file_drag
+            .as_ref()
+            .is_some_and(|drag| !drag.control.drag_active())
+        {
+            self.disable_file_drag();
+        }
         if self.cleanup_started {
             return self.poll_cleanup_intent();
         }
@@ -1909,6 +2043,21 @@ impl Viewer {
             };
             if self.consume_presentation_event(&event)? {
                 continue;
+            }
+            if self.file_drag.is_some()
+                && let Event::MotionNotify(motion) = &event
+                && motion.event == self.window
+                && self.held_buttons.0.contains(&1)
+            {
+                self.set_drag_cursor(
+                    self.outside_window(motion.event_x, motion.event_y) && self.drag_out_enabled(),
+                )?;
+            }
+            if self.file_drag.is_some()
+                && matches!(event, Event::ClientMessage(_) | Event::SelectionNotify(_))
+                && let Err(e) = self.handle_native_drop(&event)
+            {
+                eprintln!("jwm-remote: file drop cancelled: {e}");
             }
             if let Event::KeyPress(key) = &event
                 && (self.local_shortcuts.consume_repeat(key.detail, key.time)
@@ -2052,7 +2201,9 @@ impl Viewer {
                         && event.mode == NotifyMode::NORMAL
                         && event.detail != x11rb::protocol::xproto::NotifyDetail::INFERIOR =>
                 {
-                    if self.seamless_input == Some(SeamlessInput::Click) {
+                    if self.seamless_input == Some(SeamlessInput::Click)
+                        || (self.held_buttons.0.contains(&1) && self.drag_out_enabled())
+                    {
                         self.update_seamless_input(event.event_x, event.event_y, &mut result)?;
                     } else {
                         self.release_local_grab()?;
@@ -2154,6 +2305,35 @@ impl Viewer {
                 {
                     if let Some((x, y)) = self.map_pointer(event.event_x, event.event_y) {
                         push_pointer(&mut result, x, y);
+                    }
+                    if event.detail == 1 {
+                        self.set_drag_cursor(false)?;
+                    }
+                    // Only a real primary release outside the entire window
+                    // chooses a local target. Letterbox bars stay remote.
+                    if event.detail == 1
+                        && event.response_type & 0x80 == 0
+                        && event.same_screen
+                        && self.outside_window(event.event_x, event.event_y)
+                        && self.drag_out_enabled()
+                        && let Some(token) = self.file_drag.as_ref().and_then(|drag| {
+                            drag.control.release_outside(event.root_x, event.root_y)
+                        })
+                    {
+                        result.push(ViewerEvent::DropOutside { token });
+                        if self.seamless_input.is_some() && !self.held_buttons.drag_held() {
+                            self.release_local_grab()?;
+                            // ReleaseAll discards unsent input including the
+                            // drop itself. End any remaining chord explicitly.
+                            self.keyboard.pending_release = None;
+                            for keycode in self.keyboard.held.drain() {
+                                result.push(ViewerEvent::Key {
+                                    keycode,
+                                    pressed: false,
+                                });
+                            }
+                        }
+                        continue;
                     }
                     // A drag can finish outside the image. Always release an
                     // edge we forwarded; a rejected black-bar click has none.
@@ -3114,6 +3294,16 @@ impl Viewer {
         if self.clipboard_enabled {
             title.push_str("; sharing ");
             title.push_str(&self.clipboard_policy);
+            if let Some(drag) = &self.file_drag
+                && drag.control.drag_active()
+            {
+                title.push_str(match (drag.target.is_some(), drag.from_host) {
+                    (true, true) => "; drag files both ways",
+                    (true, false) => "; drag files to host",
+                    (false, true) => "; drag files from host",
+                    (false, false) => "",
+                });
+            }
         }
         append_source_title(
             &mut title,
@@ -3174,6 +3364,9 @@ impl Viewer {
         let geometry = self.image_letterbox();
         if !geometry.is_some_and(|geometry| pointer_inside_letterbox(x, y, geometry)) {
             if self.grabbed {
+                if self.held_buttons.0.contains(&1) && self.drag_out_enabled() {
+                    return Ok(());
+                }
                 if self.seamless_input == Some(SeamlessInput::Click) {
                     if self.held_buttons.drag_held() {
                         self.click_edge_deadline = None;
@@ -3298,6 +3491,17 @@ impl Viewer {
             && (!self.grab_input || self.grabbed)
     }
 
+    fn grab_event_mask(&self) -> EventMask {
+        EventMask::POINTER_MOTION
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | if self.seamless_input.is_some() {
+                EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW
+            } else {
+                EventMask::NO_EVENT
+            }
+    }
+
     fn acquire_local_grab(&mut self) -> RemoteResult<bool> {
         if self.cleanup_started {
             return Ok(false);
@@ -3329,14 +3533,7 @@ impl Viewer {
                 .grab_pointer(
                     false,
                     self.window,
-                    EventMask::POINTER_MOTION
-                        | EventMask::BUTTON_PRESS
-                        | EventMask::BUTTON_RELEASE
-                        | if self.seamless_input.is_some() {
-                            EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW
-                        } else {
-                            EventMask::NO_EVENT
-                        },
+                    self.grab_event_mask(),
                     mode,
                     mode,
                     x11rb::NONE,
@@ -3370,6 +3567,7 @@ impl Viewer {
     }
 
     fn release_local_grab(&mut self) -> RemoteResult<()> {
+        self.set_drag_cursor(false)?;
         self.click_edge_deadline = None;
         if !self.grabbed {
             return Ok(());

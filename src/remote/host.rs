@@ -4417,6 +4417,34 @@ fn serve_authenticated_with_video_policy(
             input_area,
             capture.geometry_epoch(),
         )?);
+        if negotiated_stream.input == super::messages::InputMode::X11FileDrag {
+            // Native drops affect applications on the root. A partial,
+            // switchable or view-only grant must never acquire that power.
+            if pointer_enabled
+                && files_enabled
+                && desktop
+                && options.capture_area == CaptureArea::Root
+                && options.shared_sources.is_empty()
+                && super::x11_drag::enabled()
+                && let Some(outbox) = &clipboard_outbox
+            {
+                let weak = Arc::downgrade(&sources);
+                let current = move |geometry| {
+                    weak.upgrade().is_some_and(|sources| {
+                        let state = sources.state.lock().unwrap();
+                        source_input_admission(&state, 1, geometry, &[])
+                            == SourceInputAdmission::Inject(InputArea::from((0, 0)))
+                    })
+                };
+                outbox.control().enable_drag(super::x11_drag::Session::host(
+                    options.display.clone(),
+                    current,
+                ));
+                eprintln!("jwm-remote: native X11 file drag enabled");
+            } else {
+                negotiated_stream.input = super::messages::InputMode::X11Keycodes;
+            }
+        }
         let strict_frame_geometry = options.wayland_resize_follow;
         #[cfg(feature = "remote-h264")]
         let mut strict_frame_geometry = strict_frame_geometry;
@@ -7883,6 +7911,29 @@ fn receive_input_scoped(
                                         .take_keymap_change()
                                         .map_err(LocalRuntimeFailure::input)?;
                                 }
+                                // The codec isolates this release in its own scoped batch.
+                                // Keep the catcher alive until the real release is flushed.
+                                let _catcher =
+                                    if let [super::x11_input::InputEvent::DropOutside { token }] =
+                                        events.as_slice()
+                                    {
+                                        let clipboard = clipboard
+                                            .filter(|c| {
+                                                c.drag_out_negotiated()
+                                                    && area == InputArea::from((0, 0))
+                                            })
+                                            .ok_or_else(|| {
+                                                invalid_data("file drag was not negotiated")
+                                            })?;
+                                        if injector.primary_held() {
+                                            injector.sync().map_err(LocalRuntimeFailure::input)?;
+                                            clipboard.catch_release(*token)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
                                 injector
                                     .inject_batch(&events, area)
                                     .map_err(LocalRuntimeFailure::input)?;

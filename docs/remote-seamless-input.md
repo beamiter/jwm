@@ -63,8 +63,10 @@ silently renewed. Desktop/compositor-reserved shortcuts are not guaranteed to be
 forwarded. Mouse-follow input is an explicit per-session choice: hovering the
 remote image can capture typing even when another local window had focus.
 
-A drag across the edge is deliberately ended remotely, not continued into the
-local application. Extra mouse buttons beyond the core X11 button state and
+With [file dragging](remote-control.md#drag-files-between-desktops) enabled
+from host to viewer, the viewer holds a primary drag across the edge until
+button-up. Releasing outside the viewer over a local folder requests a file
+copy. Other gestures end remotely. Extra mouse buttons beyond the core X11 button state and
 multi-seat interaction are not part of this mode's tested contract.
 
 ## Regression

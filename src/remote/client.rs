@@ -1393,6 +1393,14 @@ fn run_client_session(
         InputMode::WaylandControlWithGestures
     } else if options.wayland_control && toggle.is_some_and(|t| !t.owns_shortcut()) {
         InputMode::WaylandControlWithConfirmedRelease
+    } else if options.viewer_backend == ViewerBackend::X11
+        && request_input
+        && options.clipboard
+        && options.clipboard_mode == ClipboardMode::All
+        && options.clipboard_file_limit > 0
+        && super::x11_drag::enabled()
+    {
+        InputMode::X11FileDrag
     } else {
         InputMode::X11Keycodes
     };
@@ -1815,6 +1823,15 @@ fn run_client_session(
         )?;
         pointer.scroll_enabled = options.wayland_scroll;
         pointer.horizontal_enabled = options.wayland_horizontal_scroll;
+    }
+    if hello.stream.input == InputMode::X11FileDrag
+        && let Some(outbox) = &clipboard_outbox
+        && let Viewer::X11(x11) = &mut viewer
+    {
+        let control = outbox.control();
+        control.enable_drag(super::x11_drag::Session::viewer(options.display.clone()));
+        x11.enable_file_drag(control, hello.stream.clipboard_directions);
+        eprintln!("jwm-remote: native X11 file drag enabled");
     }
     viewer.set_clipboard_scope(
         hello.clipboard_enabled,
@@ -2476,7 +2493,9 @@ fn negotiate_session(
             }
             error
         })?;
-    if hello.stream.input != input_mode {
+    if hello.stream.input != input_mode
+        && !(input_mode == InputMode::X11FileDrag && hello.stream.input == InputMode::X11Keycodes)
+    {
         if confirmed_release {
             return Err(ConfirmedReleaseUnavailable { gestures }.into());
         }
@@ -4450,6 +4469,21 @@ fn for_each_input_batch(
             break;
         }
         let input = match event {
+            ViewerEvent::DropOutside { token } => {
+                // Keep the scoped release isolated from ordinary input. Its
+                // preceding motion must reach XTEST before the drop catcher.
+                if pointer_enabled {
+                    if !batch.is_empty() {
+                        emit(batch)?;
+                        outcome.wrote_release_all |= batch.contains(&InputEvent::ReleaseAll);
+                        batch.clear();
+                    }
+                    emit(&[InputEvent::DropOutside { token }])?;
+                    outcome.wrote_input = true;
+                }
+                pointer_run_open = false;
+                continue;
+            }
             ViewerEvent::Pointer { x, y } if pointer_enabled => InputEvent::Pointer { x, y },
             ViewerEvent::Key { keycode, pressed } if keyboard_enabled => {
                 pointer_run_open = false;

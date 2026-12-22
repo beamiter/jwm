@@ -1,0 +1,274 @@
+//! Bind a staged copy to the drop gesture in this session. Only the viewer
+//! chooses local coordinates. The host can return a one-use token, never a
+//! local window or screen position.
+
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::x11_drop_source::DropSite;
+
+const DROP_LIFETIME: Duration = Duration::from_secs(30);
+
+/// Compatibility switch for peers predating the scoped drag input mode.
+pub(super) fn enabled() -> bool {
+    std::env::var_os("JWM_REMOTE_DRAG_FILES").is_none_or(|v| v != "0")
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Destination {
+    Host { x: i16, y: i16, geometry: u64 },
+    Viewer { token: u32 },
+}
+
+pub(super) struct Delivery {
+    site: Box<DropSite>,
+    deadline: Instant,
+    geometry: Option<u64>,
+}
+
+impl Delivery {
+    fn probe(display: Option<&str>, x: i16, y: i16, geometry: Option<u64>) -> Option<Self> {
+        let deadline = Instant::now() + DROP_LIFETIME;
+        let site = Box::new(DropSite::probe(display, x, y)?);
+        Some(Self {
+            site,
+            deadline,
+            geometry,
+        })
+    }
+}
+
+enum Role {
+    Host(Box<dyn Fn(u64) -> bool + Send + Sync>),
+    Viewer(Mutex<Option<(u32, Delivery)>>),
+}
+
+pub(super) struct Session {
+    pub display: Option<String>,
+    role: Role,
+    active: AtomicBool,
+    delivering: AtomicBool,
+}
+
+impl Session {
+    pub(super) fn host(
+        display: Option<String>,
+        current: impl Fn(u64) -> bool + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Self::new(display, Role::Host(Box::new(current)))
+    }
+
+    pub(super) fn viewer(display: Option<String>) -> Arc<Self> {
+        Self::new(display, Role::Viewer(Mutex::new(None)))
+    }
+
+    fn new(display: Option<String>, role: Role) -> Arc<Self> {
+        Arc::new(Self {
+            display,
+            role,
+            active: AtomicBool::new(true),
+            delivering: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn close(&self) {
+        self.active.store(false, Ordering::Release);
+        if let Role::Viewer(pending) = &self.role {
+            pending.lock().unwrap_or_else(|p| p.into_inner()).take();
+        }
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_host(&self) -> bool {
+        matches!(self.role, Role::Host(_))
+    }
+
+    /// Wire role only. A matching role does not authorize delivery.
+    pub(super) fn accepts(&self, dest: Destination) -> bool {
+        matches!(
+            (&self.role, dest),
+            (Role::Host(_), Destination::Host { .. })
+                | (Role::Viewer(_), Destination::Viewer { .. })
+        )
+    }
+
+    /// Called once by the viewer's event loop on a local release. Supersede
+    /// the previous target before probing, with no X calls under the lock.
+    /// Even an unrecognized target can receive the usual clipboard copy.
+    pub(super) fn release_outside(&self, x: i16, y: i16) -> Option<u32> {
+        let Role::Viewer(pending) = &self.role else {
+            return None;
+        };
+        if !self.active() {
+            return None;
+        }
+        let previous = pending.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let mut token = rand::random::<NonZeroU32>().get();
+        if previous.is_some_and(|(old, _)| old == token) {
+            token = token.wrapping_add(1).max(1);
+        }
+        let delivery = Delivery::probe(self.display.as_deref(), x, y, None);
+        let mut pending = pending.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.active() {
+            return None;
+        }
+        *pending = delivery.map(|site| (token, site));
+        Some(token)
+    }
+
+    pub(super) fn destination(&self, dest: Destination) -> Option<Delivery> {
+        if !self.active() {
+            return None;
+        }
+        match (&self.role, dest) {
+            (Role::Host(current), Destination::Host { x, y, geometry }) if current(geometry) => {
+                Delivery::probe(self.display.as_deref(), x, y, Some(geometry))
+            }
+            (Role::Viewer(pending), Destination::Viewer { token }) => {
+                let mut pending = pending.lock().unwrap_or_else(|p| p.into_inner());
+                let (_, delivery) = pending.take_if(|(expected, _)| *expected == token)?;
+                (Instant::now() < delivery.deadline).then_some(delivery)
+            }
+            _ => None,
+        }
+    }
+
+    fn current(&self, deadline: Instant, geometry: Option<u64>) -> bool {
+        self.active()
+            && Instant::now() < deadline
+            && match (&self.role, geometry) {
+                (Role::Host(current), Some(epoch)) => current(epoch),
+                (Role::Viewer(_), None) => true,
+                _ => false,
+            }
+    }
+
+    /// XDND can wait on a foreign application. Bound this to one worker
+    /// and let the staged clipboard copy stand if delivery cannot proceed.
+    pub(super) fn deliver(
+        self: &Arc<Self>,
+        dest: Delivery,
+        paths: Vec<PathBuf>,
+        allowed: impl Fn() -> bool + Send + 'static,
+    ) {
+        if !self.active() || self.delivering.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let slot = DeliverySlot(Arc::clone(self));
+        let _ = std::thread::Builder::new()
+            .name("jwm-remote-drop-send".into())
+            .spawn(move || {
+                dest.site.deliver(&paths, || {
+                    slot.0.current(dest.deadline, dest.geometry) && allowed()
+                });
+            });
+    }
+}
+
+// Also releases the slot if thread creation fails or the worker unwinds.
+struct DeliverySlot(Arc<Session>);
+
+impl Drop for DeliverySlot {
+    fn drop(&mut self) {
+        self.0.delivering.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_cannot_choose_viewer_coordinates_or_reuse_a_stale_geometry() {
+        let host = Session::host(None, |geometry| geometry == 7);
+        let viewer = Session::viewer(None);
+        let stale = Destination::Host {
+            x: 0,
+            y: 1,
+            geometry: 6,
+        };
+        let local = Destination::Viewer { token: 1 };
+        assert!(host.accepts(stale));
+        assert!(!host.accepts(local));
+        assert!(viewer.accepts(local));
+        assert!(!viewer.accepts(stale));
+        assert!(host.destination(stale).is_none());
+        assert!(host.release_outside(1, 2).is_none());
+        assert!(viewer.destination(stale).is_none());
+        assert!(viewer.destination(local).is_none());
+    }
+
+    #[test]
+    fn delivery_requires_a_live_matching_session_until_completion() {
+        let host = Session::host(None, |epoch| epoch == 3);
+        let viewer = Session::viewer(None);
+        let expires = Instant::now() + DROP_LIFETIME;
+        assert!(host.current(expires, Some(3)));
+        assert!(!host.current(expires, Some(2)));
+        assert!(!host.current(expires, None));
+        assert!(!host.current(Instant::now(), Some(3)));
+        assert!(!viewer.current(expires, Some(3)));
+        assert!(viewer.current(expires, None));
+        viewer.close();
+        host.close();
+        assert!(!viewer.current(expires, None));
+        assert!(!host.current(expires, Some(3)));
+        assert!(viewer.release_outside(10, 10).is_none());
+    }
+
+    #[test]
+    fn a_missing_display_still_allows_clipboard_fallback() {
+        let viewer = Session::viewer(Some(":invalid".into()));
+        let token = viewer.release_outside(0, 0).expect("clipboard fallback");
+        assert_ne!(token, 0);
+        assert!(viewer.destination(Destination::Viewer { token }).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated owned JWM_TEST_X11_DISPLAY Xvfb server"]
+    fn only_the_latest_viewer_release_can_be_claimed_once() -> super::super::RemoteResult<()> {
+        use super::super::x11_drop_target::DropTarget;
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
+
+        let display = std::env::var("JWM_TEST_X11_DISPLAY")?;
+        assert!(!display.is_empty());
+        let (conn, root) = super::super::x11_viewer::open_root(Some(&display))?;
+        let window = conn.generate_id()?;
+        conn.create_window(
+            0,
+            window,
+            root,
+            0,
+            0,
+            100,
+            100,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().override_redirect(1),
+        )?;
+        let _target = DropTarget::new(&conn, window)?;
+        conn.map_window(window)?.check()?;
+        let viewer = Session::viewer(Some(display));
+        let release = || Destination::Viewer {
+            token: viewer.release_outside(30, 40).unwrap(),
+        };
+        let old = release();
+        let newest = release();
+        assert_ne!(old, newest);
+        assert!(viewer.destination(old).is_none());
+        assert!(viewer.destination(newest).is_some());
+        assert!(viewer.destination(newest).is_none());
+        let pending = release();
+        viewer.close();
+        assert!(viewer.destination(pending).is_none());
+        Ok(())
+    }
+}
