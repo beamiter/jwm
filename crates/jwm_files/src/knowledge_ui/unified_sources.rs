@@ -332,6 +332,41 @@ impl DeferredPane {
     pub(super) fn focus_query(&self, page: Option<&str>) -> bool {
         self.pane.get().is_some_and(|pane| pane.focus_query(page))
     }
+
+    pub(super) fn marks_changed(&self, space: Option<SpaceId>) {
+        if let Some(pane) = self.pane.get() {
+            pane.marks_changed(space);
+        }
+    }
+
+    pub(super) fn saved_preferences(&self, stored: &Preferences) -> Preferences {
+        self.pane
+            .get()
+            .map_or_else(|| stored.clone(), |pane| pane.saved_preferences())
+    }
+
+    pub(super) fn saved_ssh_directory(&self, location: &Location) -> Option<model::Directory> {
+        self.pane.get()?.saved_ssh_directory(location)
+    }
+
+    pub(super) fn reveal_remote(
+        &self,
+        view: &Rc<View>,
+        root: RemoteLocation,
+        target: RemoteLocation,
+    ) {
+        let uri = root.uri();
+        let Some(state) = view.current() else {
+            return;
+        };
+        if !active_grants(view, &state).is_some_and(|grants| grants.sftp.contains(&uri)) {
+            view.status.set_text("该 SSH 目录已从当前空间移除。");
+            return;
+        }
+        if let Some(pane) = self.ensure(view) {
+            pane.reveal_remote(view, root, target);
+        }
+    }
 }
 
 impl Pane {

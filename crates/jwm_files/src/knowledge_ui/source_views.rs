@@ -276,7 +276,7 @@ fn pack(view: &View, state: &TabState) -> Result<serde_json::Value, String> {
     let catalog = view.catalog.borrow();
     let unified = unified_preferences::snapshot(
         &state.location,
-        &view.unified_sources.saved_preferences(),
+        &view.unified_sources.saved_preferences(&state.unified_preferences),
         &catalog.roots,
         &catalog.remote_roots,
     )?;
