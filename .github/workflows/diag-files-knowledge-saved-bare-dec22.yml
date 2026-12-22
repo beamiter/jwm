@@ -270,7 +270,7 @@ jobs:
               work="$out/$arm"
               mkdir -p "$work"/{data,config,state,cache}
               test_name=knowledge_ui::tests::native_knowledge_reopens_exact_document_from_a_cold_process
-              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' env GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo \
+              dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' env GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo TMPDIR="$work" \
                 XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config" XDG_STATE_HOME="$work/state" XDG_CACHE_HOME="$work/cache" JWM_KNOWLEDGE_COLD_PHASE=save \
                 cargo test --locked --manifest-path crates/jwm_files/Cargo.toml --bin jwm-files "$test_name" -- --exact --ignored --nocapture | tee "$work/save.log"
               grep -F 'KNOWLEDGE_COLD phase=save ' "$work/save.log"
