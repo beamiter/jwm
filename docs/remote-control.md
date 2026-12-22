@@ -468,8 +468,12 @@ The CLI replaces the entire set in one command. For example, run
 or omit the flags to remove all extras. A temporary share accepts the same
 flags with `phone --allow-input`.
 
-- **传输** sends text explicitly in either direction (32 KiB). It never
-  auto-pastes. File uploads go into `JWM Remote/Inbox` under the desktop's
+- **传输** sends text explicitly in either direction (32 KiB). Tap
+  **从电脑复制到手机** to copy desktop text to the phone or **仅预览**
+  to preview it without overwriting the phone clipboard. If the browser
+  blocks writing, retry with **复制到手机** or copy the selected preview
+  manually. Your unsent draft stays separate. Nothing auto-pastes.
+  File uploads go into `JWM Remote/Inbox` under the desktop's
   Downloads directory. Downloads come only from `JWM Remote/Outbox`.
   The limit is 64 MiB per file. Each session can publish up to 64 files
   and upload up to 256 MiB, including data sent before cancellation.
@@ -618,7 +622,10 @@ For an encrypted file, follow these steps.
 
 For a one-session share the desktop strip reports registration, reconnects,
 and desktop authentication. **Viewer connected** shows the actual negotiated
-input permissions. The viewer can request less access than the desktop offers.
+input and clipboard permissions. **No input · Send copies** means
+the viewer can receive new copies from this desktop without controlling
+it. The clipboard label disappears after sharing is switched off and
+the restriction is confirmed.
 **Stop sharing** ends this host, as does a JWM lock or the viewer disconnecting.
 
 The GUI's opt-in login service uses `--display auto-single`. It only shares
@@ -648,8 +655,13 @@ under **Ctrl+J** or [back up all saved connections](#move-to-another-controller)
 targets. Choose a computer there or press **F2** on its row in the hub.
 On the desktop being shared, select **Desktop access → Customize…**
 to grant clipboard content and direction, sound or a private LAN listener.
-Both peers must opt into clipboard transfers. File copies require the
-files mode and a permitted direction on both ends.
+For control with one-way text and images, choose **Control + send copies**
+on the desktop. On the viewer, select the saved connection, press **F3**
+(**Receive copies**), review the scope and choose **Connect once**.
+This keeps the saved keyboard and mouse setting and leaves the profile
+unchanged. For repeated use, save **F2 → Clipboard… → Text and images →
+Receive only**. Both peers must opt into [clipboard sharing](#clipboard-sharing).
+File copies require the files mode and a permitted direction on both ends.
 
 To try LAN first, enable **LAN + relay** on the host. Save its private
 IPv4 address under **F2 → Network route → Prefer LAN…** on the viewer.
@@ -729,8 +741,8 @@ pairing. Share it only with trusted users and rotate it if compromised.
 After confirming the desktop, restart the host with `--allow-input` and
 replace `--view-only` on the viewer with `--grab-input` for X11 control.
 Press **Ctrl+Super+F12** to release the grab. Clipboard access still requires
-`--allow-clipboard` on the host and `--clipboard` on the viewer. For a slow
-link, try `--quality economy` on the viewer or lower the host's `--fps`.
+`--allow-clipboard` on the host and `--receive-clipboard` or `--clipboard`
+on the viewer. For a slow link, try `--quality economy` on the viewer or lower the host's `--fps`.
 
 The route is `ID@HOST[:PORT]` with default TCP port `48221`. For example,
 `home@[2001:db8::10]:48222` selects a different port on IPv6. IDs are
@@ -920,6 +932,7 @@ Update both helpers together in that case.
 ```bash
 jwm-remote ssh user@desktop --grab-input
 jwm-remote ssh user@desktop --grab-input --monitor DP-0   # one monitor
+jwm-remote ssh user@desktop --receive-clipboard           # copy there, paste here
 jwm-remote ssh user@desktop --grab-input --clipboard      # copy and paste both ways
 ```
 
@@ -929,9 +942,9 @@ What it does:
    other machine on the SSH channel's standard input (`host --key-stdin`).
    No key file is written, copied or kept.
 2. Starts `jwm-remote host` there on a random loopback port, for one session
-   (`--once`), with input unless `--view-only`, clipboard only with
-   `--clipboard` (text, images and files; see
-   [Clipboard sharing](#clipboard-sharing)). Nothing listens on the LAN.
+   (`--once`), with input unless `--view-only`. The
+   [clipboard](#clipboard-sharing) stays off unless you pass
+   `--receive-clipboard` or `--clipboard`. Nothing listens on the LAN.
 3. Finds the display of your running JWM session there (`--display auto`):
    the `DISPLAY` and `XAUTHORITY` of the oldest `jwm` process you own. An SSH
    login has neither, and a gdm session on `:1` with its cookie under
@@ -1182,7 +1195,7 @@ jwm-remote connect HOST --grab-input
 Click the viewer to take control. Press **Ctrl+Super+F12** to release input;
 close the viewer to disconnect. Use `--escape-key Pause` for Ctrl+Super+Pause if
 needed. Clipboard stays off unless the host has `--allow-clipboard` **and** the
-viewer has `--clipboard`.
+viewer has `--receive-clipboard` or `--clipboard`.
 
 ### Know what is connected
 
@@ -1190,10 +1203,10 @@ The viewer terminal reports connecting, authentication/negotiation, waiting for
 the first frame, and finally connected **after a frame is drawn and ACKed**. This is the existing viewer draw/ACK
 contract, not a guarantee that a physical display has completed scanout.
 The title shows actual negotiated permissions: view-only, pointer-only when
-keymaps differ, or keyboard + pointer. It also shows clipboard ON/off — with a
-copy in flight, its progress (`clipboard ON - receiving 3 files 40%`) and then
-`3 files clipboard update queued` — and, with `--grab-input`, whether input is released
-or grabbed and how to release it.
+keymaps differ, or keyboard + pointer. It shows clipboard ON/off, transfer
+progress (`clipboard ON - receiving 3 files 40%`) and, once X11 confirms
+ownership, `3 files ready to paste`. With `--grab-input`, it also shows whether
+input is released or grabbed and how to release it.
 An authenticated connection waiting on capture is not reported as a connected
 desktop. View-only and host input denial remain view-only; there is no fallback
 that enables input automatically.
@@ -1852,7 +1865,8 @@ discards the old decoder's reference pictures before drawing it.
 
 Click the remote image to take control. Move out of the image or press
 **Ctrl+Super+F12** to release it. Both sides opt in to clipboard sharing via
-`--allow-clipboard` on the host and `--clipboard` on the viewer. [Clipboard sharing](#clipboard-sharing)
+`--allow-clipboard` on the host and `--receive-clipboard` or `--clipboard`
+on the viewer. See [Clipboard sharing](#clipboard-sharing).
 
 ## Tuning and troubleshooting
 
@@ -2309,27 +2323,61 @@ against.
 
 ### Clipboard sharing
 
-Off unless **both** sides ask for it: the host needs `--allow-clipboard` and
-the viewer needs `--clipboard` (`jwm-remote ssh ... --clipboard` sets both).
-The host's flag is policy and the client's is consent; if either is missing
-the capability is simply absent from the negotiated session and no clipboard
-record is ever sent.
+**Copy on the remote desktop and paste here.** With X11 on both ends,
+use the viewer's **F3** shortcut on a saved computer or run one command
+over SSH.
 
-```bash
-jwm-remote host ... --allow-clipboard
-jwm-remote connect ... --clipboard
+```sh
+jwm-remote ssh user@desktop --receive-clipboard
 ```
 
-**Narrowing what is shared.** `host`, `connect` and `ssh` accept:
+For a separately started desktop, enable outbound copies there and request
+them on the viewer. These permissions work independently of input control.
+
+```sh
+# Remote desktop, in addition to your usual connection options
+jwm-remote host --allow-clipboard --clipboard-direction from-host --clipboard-mode text-images
+# Local viewer
+jwm-remote connect HOST --receive-clipboard
+```
+
+Copy **after** the connection opens. On a view-only connection, someone at
+the remote desktop can do this. Each new remote copy replaces your
+local clipboard. The viewer never reads or sends your local clipboard in
+this mode. When the title says `text ready to paste` or `image ready to paste`,
+release grabbed input with **Ctrl+Super+F12**, switch to a local app and
+paste normally. The title briefly confirms the update. A later local copy
+replaces it as usual. No keystrokes are injected. Paste before disconnecting if
+your desktop has no clipboard manager. If JWM recorded the copy, press
+**Ctrl+Alt+V** to open [clipboard history](clipboard.md), select the entry
+and press **Enter** to restore it after disconnecting. If the title says
+`clipboard update skipped` or `clipboard update unconfirmed`, try copying
+again. No clipboard content appears in the status message.
+
+`connect`, `session` and `ssh` accept `--receive-clipboard` for text and
+images, `--receive-clipboard=text` for text alone, and
+`--receive-clipboard=all` to include files. The shortcut sets the direction
+to `from-host` and replaces the viewer's `--clipboard`, `--clipboard-mode`
+and `--clipboard-direction` flags. It respects `--clipboard-file-limit`.
+**F3** also respects saved text-only limits and requests files only for
+profiles already set to receive files.
+
+**Two-way sharing.** Use `--allow-clipboard` on the host and `--clipboard`
+on the viewer, or `jwm-remote ssh user@desktop --clipboard`. SSH sets
+the host policy for the session. Sharing defaults to off and requires
+consent at both ends.
+
+**Narrowing what is shared.** The following options apply to `host`,
+`connect`, `session` and `ssh`.
 
 - `--clipboard-mode text|text-images|all` (default `all`).
 - `--clipboard-direction both|to-host|from-host` (default `both`). Directions
   always name the viewer and host, even on the host command line.
 
 These flags require the existing explicit consent flag (`--allow-clipboard`
-on host, `--clipboard` on connect/SSH); they never enable sharing alone. Each
-end may narrow policy. The effective policy is their intersection, never a
-broader grant. `--clipboard-file-limit 0` still disables files. For example:
+on host, `--clipboard` on the viewer). Each end may narrow policy. Only
+content and directions permitted at both ends are shared. Use
+`--clipboard-file-limit 0` to disable files.
 
 ```sh
 jwm-remote host --allow-clipboard --clipboard-mode text --clipboard-direction to-host
@@ -3018,10 +3066,12 @@ helper to acknowledge the confirmed-release input mode in the authenticated hell
 Update the host helper along with the viewer to use this mode.
 The standard key path applies unless `--key-file` is supplied.
 
-To enable clipboard sharing on X11, pass `--clipboard` and start the host
-with `--allow-clipboard`. Consent applies independently of `--control`.
-Use `--clipboard-mode`, `--clipboard-direction` and `--clipboard-file-limit`
-to narrow the request. An outgoing grant can share the clipboard already
+To enable clipboard sharing on X11, start the host with `--allow-clipboard`.
+Pass `--receive-clipboard` on the viewer to receive new remote copies or
+`--clipboard` for two-way sharing. Consent applies independently of `--control`.
+With `--clipboard`, use `--clipboard-mode` and `--clipboard-direction`
+to narrow the request. Either form accepts `--clipboard-file-limit`.
+An outgoing grant can share the clipboard already
 selected in the viewer's X11 session. When the X11 server reserves the
 default function-key chord, `--escape-key Pause` selects Ctrl+Super+Alt+Pause
 for clipboard restriction and Ctrl+Super+Pause for input release.
@@ -3531,8 +3581,8 @@ directory. Saving never connects, reads a key, starts a host, or changes existin
 permissions. Replacing a name needs `profile save NAME --replace -- ssh ...`.
 `show` prints the complete settings so input/clipboard permissions can be reviewed
 before `run`. The saved `connect`/`ssh` defaults match those commands: input is
-permitted unless `--view-only` is present; clipboard is off unless `--clipboard`
-was explicitly saved. Use `--view-only` when saving a viewing-only profile.
+permitted unless `--view-only` is present. Clipboard is off unless
+`--receive-clipboard` or `--clipboard` was explicitly saved. Use `--view-only` when saving a viewing-only profile.
 
 Saved direct, relayed X11 and SSH profiles use automatic codec selection. An SSH profile
 can opt into `--low-bandwidth`. The `--jpeg`
