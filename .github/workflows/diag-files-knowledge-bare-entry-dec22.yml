@@ -25,7 +25,7 @@ jobs:
           set -euo pipefail
           base=c84e5301c2ad7ff7c929d8081d7f535e99de870f
           candidate=9f7765960d6c4f20abefa9789dd5ff334b74bfd0
-          test "$(git rev-parse HEAD^1)" = "$candidate"
+          test "$(git rev-parse HEAD~2)" = "$candidate"
           test "$(git rev-parse "$candidate^1")" = "$base"
           test "$(git diff --name-only "$candidate" HEAD)" = ".github/workflows/diag-files-knowledge-bare-entry-dec22.yml"
           test "$(git diff --name-only "$base" "$candidate" | paste -sd,)" = "crates/jwm_files/src/browser_launch.rs,crates/jwm_files/src/knowledge_ui.rs"
@@ -83,12 +83,14 @@ jobs:
           def window_ids(pid):
               tree=subprocess.check_output(["xwininfo","-root","-tree"],text=True,timeout=4)
               values=[]
-              for wid,title in re.findall(r'^\s*(0x[0-9a-f]+) "(JWM Files[^"]*)":',tree,re.M):
-                  owner=subprocess.check_output(["xprop","-id",wid,"_NET_WM_PID"],text=True,timeout=4)
-                  m=re.search(r"= (\d+)",owner)
-                  if m:
-                      assert int(m[1])==pid,(tree,owner,pid)
-                      values.append({"id":wid,"title":title,"pid":int(m[1])})
+              for wid in re.findall(r'^\s*(0x[0-9a-f]+) ',tree,re.M):
+                  x=subprocess.run(["xprop","-id",wid,"_NET_WM_PID","_NET_WM_NAME","WM_NAME"],
+                                   text=True,capture_output=True,timeout=4)
+                  owner=re.search(r'^_NET_WM_PID\(CARDINAL\) = (\d+)$',x.stdout,re.M)
+                  title=next((line for line in x.stdout.splitlines()
+                              if line.startswith(("_NET_WM_NAME(", "WM_NAME(")) and "JWM Files" in line),None)
+                  if owner is not None and int(owner[1])==pid and title is not None:
+                      values.append({"id":wid,"title":title,"pid":pid})
               return sorted(values,key=lambda v:v["id"])
           def desc(node,depth=0):
               if node is None or depth>22:return
@@ -114,8 +116,9 @@ jobs:
               return rows
           def read_receipt(pid,n):
               windows=window_ids(pid)
-              if len(windows)!=n:return None
               frames=witness(pid)
+              (root/"latest-witness.json").write_text(json.dumps({"windows":windows,"frames":frames},ensure_ascii=False))
+              if len(windows)!=n:return None
               appears=any(any(w["label"]=="知识库" and w["role"]=="label" for w in f["witnesses"]) for f in frames)
               if len(frames)!=n or appears!=(n>=2):return None
               return {"windows":windows,"frames":frames}
@@ -132,7 +135,7 @@ jobs:
           assert Atspi.init() in (0,1)
           check_default()
           with (root/"jwm-files.log").open("wb") as f:
-              proc=subprocess.Popen([binary],stdout=f,stderr=f)
+              proc=subprocess.Popen([binary,profile],cwd=profile,stdout=f,stderr=f)
               try:
                   before=wait(lambda:read_receipt(proc.pid,1),"ordinary Files window")
                   assert roots()==[]
@@ -178,9 +181,17 @@ jobs:
                   result=dict(before=before,after=after,arm=branch,knowledge_roots=sources,legacy_bare_roots=legacy_bare,explicit_roots=explicit,explicit_home_roots=explicit_home,mime_default=Gio.AppInfo.get_default_for_type("inode/directory",False).get_id(),action="Knowledge")
                   (root/"action.json").write_text(json.dumps(result,ensure_ascii=False,indent=2))
                   print(json.dumps(result,ensure_ascii=False))
+              except BaseException:
+                  print(f"receiver status={proc.poll()!r}", flush=True)
+                  print((root/"jwm-files.log").read_text(errors="replace"), flush=True)
+                  if (root/"latest-witness.json").exists():
+                      print((root/"latest-witness.json").read_text(), flush=True)
+                  print(subprocess.run(["xwininfo","-root","-tree"],text=True,capture_output=True,timeout=4).stdout, flush=True)
+                  raise
               finally:
-                  proc.terminate()
-                  proc.wait(timeout=6)
+                  if proc.poll() is None:
+                      proc.terminate()
+                      proc.wait(timeout=6)
           PY
           export CARGO_TARGET_DIR="$RUNNER_TEMP/files-cargo"
           for arm in baseline candidate; do
@@ -211,6 +222,7 @@ jobs:
           name: files-knowledge-browse-only
           path: |
             ${{ runner.temp }}/knowledge-action/*/action.json
+            ${{ runner.temp }}/knowledge-action/*/latest-witness.json
             ${{ runner.temp }}/knowledge-action/*.txt
             ${{ runner.temp }}/knowledge-action/*.log
             ${{ runner.temp }}/knowledge-action/*/*.log
