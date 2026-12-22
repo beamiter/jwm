@@ -1136,6 +1136,8 @@ pub fn ipc_catalog() -> Vec<CatalogEntry> {
         ("assistant_control", "command"),
         ("set_assistant_status", "command"),
         ("guarded_execute", "command"),
+        // The application switcher is a native navigation control, not an EVA adapter.
+        ("application_switcher", "command"),
         // Remote-window capability IPC is owner/instance-bound native protocol,
         // never a model-callable action or a guarded voice adapter.
         ("remote_resize_grant", "command"),
@@ -1424,6 +1426,7 @@ mod tests {
         let semantics = semantic_actions();
         let tool = tool_schema().to_string();
         for (name, kind) in [
+            ("application_switcher", "command"),
             ("task_workspace_view", "command"),
             ("get_task_workspace_state", "query"),
             ("get_terminal_focus_trace", "query"),
