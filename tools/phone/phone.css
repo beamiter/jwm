@@ -452,6 +452,20 @@ body:not([data-state="connected"]) :is(#screen, #video) { visibility: hidden; }
 .tool-panel p, .tool-panel a, .tool-panel button { overflow-wrap: anywhere; }
 .tool-actions { display: flex; flex-wrap: wrap; gap: .4rem; margin: .6rem 0; }
 .tool-actions button { flex: 1 1 auto; font-size: .875rem; padding-inline: .5rem; }
+#clipboard-receive { flex-grow: 3; }
+#clipboard-preview { margin-bottom: .75rem; scroll-margin-bottom: 4rem; }
+#clipboard-result { background: var(--wash); }
+#clipboard-copy { width: 100%; margin-top: .4rem; color: var(--accent); }
+.clipboard-compose {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .5rem;
+  margin: .75rem 0 .5rem;
+  padding-top: .75rem;
+  border-top: 1px solid var(--line);
+}
+#clipboard-send { color: var(--accent); font-size: .875rem; }
 .tool-panel p:empty { display: none; }
 #session-info .tool-panel [role="status"], #save-file { color: var(--accent); }
 #transfer-message:not(:empty) {

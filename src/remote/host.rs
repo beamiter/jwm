@@ -4542,10 +4542,23 @@ fn serve_authenticated_with_video_policy(
         )?;
         writer.write_message(MessageKind::SourceCatalog, &catalog.encode()?)?;
         writer.flush()?;
-        progress(ShareProgress::Connected {
-            pointer: pointer_enabled,
-            keyboard: keyboard_enabled,
-        });
+        // Only report the authenticated, negotiated grant to the local strip.
+        let connected = move |clipboard| {
+            progress(ShareProgress::Connected {
+                pointer: pointer_enabled,
+                keyboard: keyboard_enabled,
+                clipboard,
+            })
+        };
+        connected(
+            [
+                ClipboardDirection::FromHost,
+                ClipboardDirection::ToHost,
+                ClipboardDirection::Both,
+            ]
+            .into_iter()
+            .find(|d| d.mask() == negotiated_stream.clipboard_directions),
+        );
         eprintln!(
             "jwm-remote: authenticated session started ({})",
             if negotiated_stream.wayland_control {
@@ -4642,6 +4655,7 @@ fn serve_authenticated_with_video_policy(
             &sources,
             &viewport,
             clipboard_outbox,
+            move || connected(None),
             &mut capture,
             writer,
             &control,
@@ -5455,6 +5469,7 @@ fn stream_frames(
     sources: &Arc<SourceControl>,
     viewport: &ViewportRequest,
     clipboard_outbox: Option<ClipboardOutbox>,
+    clipboard_off: impl Fn() + Send + 'static,
     capture: &mut HostCapture,
     writer: SharedWriter,
     control: &TcpStream,
@@ -5526,7 +5541,7 @@ fn stream_frames(
             .name("jwm-remote-clipboard".into())
             .spawn(move || {
                 run_clipboard_worker(
-                    || forward_clipboard(&outbox, &writer, &running),
+                    || forward_clipboard(&outbox, &writer, &running, clipboard_off),
                     &running,
                     &first_stop,
                     |close| {
@@ -7259,12 +7274,14 @@ fn forward_clipboard<W: std::io::Write + SetWriteTimeout>(
     outbox: &ClipboardOutbox,
     writer: &Mutex<SessionWriter<DeadlineWriter<W>>>,
     running: &AtomicBool,
+    clipboard_off: impl Fn(),
 ) -> RemoteResult<()> {
     forward_clipboard_with_policy(
         |timeout| outbox.next_timeout(timeout),
         writer,
         running,
         Some(&outbox.control()),
+        clipboard_off,
     )
 }
 
@@ -7276,7 +7293,7 @@ fn forward_clipboard_from<W: std::io::Write + SetWriteTimeout>(
     writer: &Mutex<SessionWriter<DeadlineWriter<W>>>,
     running: &AtomicBool,
 ) -> RemoteResult<()> {
-    forward_clipboard_with_policy(receive, writer, running, None)
+    forward_clipboard_with_policy(receive, writer, running, None, || {})
 }
 
 fn forward_clipboard_with_policy<W: std::io::Write + SetWriteTimeout>(
@@ -7284,6 +7301,7 @@ fn forward_clipboard_with_policy<W: std::io::Write + SetWriteTimeout>(
     writer: &Mutex<SessionWriter<DeadlineWriter<W>>>,
     running: &AtomicBool,
     control: Option<&super::clipboard_sync::ClipboardControl>,
+    clipboard_off: impl Fn(),
 ) -> RemoteResult<()> {
     let mut gate = OutboundGate::default();
     while running.load(Ordering::Acquire) {
@@ -7323,6 +7341,12 @@ fn forward_clipboard_with_policy<W: std::io::Write + SetWriteTimeout>(
                         )
                         .map_err(Into::into)
                     })?;
+                // Narrowing content never changes direction. Only clear the
+                // grant after the native fence and the on-wire confirmation.
+                drop(writer);
+                if restriction.content == 0 {
+                    clipboard_off();
+                }
                 eprintln!(
                     "jwm-remote: clipboard restriction applied (revision {}, content mask {})",
                     restriction.revision, restriction.content
@@ -16339,6 +16363,7 @@ mod tests {
             record(TransferOp::End { id: 2 }),
         ]);
         let running = AtomicBool::new(true);
+        let reported_off = std::cell::Cell::new(false);
         forward_clipboard_with_policy(
             |_| {
                 let record = records.pop_front();
@@ -16350,8 +16375,13 @@ mod tests {
             &writer,
             &running,
             Some(&control),
+            || {
+                assert!(writer.try_lock().is_ok());
+                assert!(!reported_off.replace(true));
+            },
         )
         .unwrap();
+        assert!(reported_off.get());
         let bytes = native.0.lock().unwrap().bytes.clone();
         let mut reader = SessionReader::new(std::io::Cursor::new(bytes), [0x79; 32]);
         for expected in [

@@ -4,6 +4,7 @@ use super::{
     validated_profile,
 };
 use crate::{
+    access_ui::{Clipboard, Side},
     checks::{Checks, Computer, Registration},
     picker_ui::Selection,
 };
@@ -136,7 +137,11 @@ impl Candidate {
                 detail.push_str(" · View only");
             }
             if profile.viewer.clipboard {
-                detail.push_str(" · Clipboard on");
+                detail.push_str(match profile.viewer.clipboard_direction {
+                    crate::ClipboardDirection::FromHost => " · Clipboard receive only",
+                    crate::ClipboardDirection::ToHost => " · Clipboard send only",
+                    crate::ClipboardDirection::Both => " · Clipboard both ways",
+                });
             }
             detail.push_str(&format!(" · {address}"));
             name.clone()
@@ -473,7 +478,7 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
                 }
                 result
             }
-            Selection::Open(index) | Selection::View(index) => {
+            Selection::Open(index) | Selection::View(index) | Selection::Receive(index) => {
                 let candidate = entries.swap_remove(index);
                 let (name, profile) = match candidate.saved {
                     Some((name, profile)) => (Some(name), Ok(Some(profile))),
@@ -484,16 +489,13 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
                 };
                 resume = Some((name.clone(), candidate.target));
                 match profile {
-                    Ok(Some(profile)) => match connect(
-                        &directory,
-                        name.as_deref(),
-                        &profile,
-                        matches!(selection, Selection::View(_)),
-                    ) {
-                        Ok(true) => return Ok(()),
-                        Ok(false) => continue,
-                        Err(error) => Err(error),
-                    },
+                    Ok(Some(profile)) => {
+                        match connect(&directory, name.as_deref(), &profile, selection) {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => continue,
+                            Err(error) => Err(error),
+                        }
+                    }
                     Ok(None) => continue,
                     Err(error) => Err(error),
                 }
@@ -590,21 +592,42 @@ Older relays only report Online. Offline means no host is registered.\n\
 Unknown includes unchecked routes. Status expires after one minute.\n\
 Try a search like via:relay is:ready or in:saved is:busy. Esc clears the search.\n\n\
 Enter   Connect or open a tool.    Ctrl+Enter   View once without input or clipboard.\n\
-F2   Check one saved connection, view details, rename or remove it.\n\
+F2   Change saved settings including clipboard sharing, check, rename or remove.\n\
+F3   Connect once to receive remote copies here. Your local clipboard stays private.\n\
 ← →   Adjust image quality.    Tab   Switch between Saved, Recent and Tools.",
     )
 }
 
 /// Retry is explicit, never holds the store across a dialog or a session,
-/// and cannot widen a one-time view-only request.
+/// and reuses the exact one-session permission choice on every attempt.
 fn connect(
     directory: &Path,
     name: Option<&str>,
     original: &Profile,
-    preview: bool,
+    selection: Selection,
 ) -> RemoteResult<bool> {
-    let restricted = preview.then(|| view_once(original));
-    let session = restricted.as_ref().unwrap_or(original);
+    let temporary = match selection {
+        Selection::Open(_) => None,
+        Selection::View(_) => Some(view_once(original)),
+        Selection::Receive(_) => {
+            let name =
+                name.ok_or_else(|| profile_error("Select a saved desktop to receive copies."))?;
+            let session = receive_once(original);
+            if !picker_ui::confirm_action(
+                "Receive copies here?",
+                &receive_review(name, &session),
+                "Connect once",
+            )? {
+                return Ok(false);
+            }
+            if !super::phone::can_return_to_hub() {
+                return Ok(true);
+            }
+            Some(session)
+        }
+        _ => unreachable!("only connection actions start a session"),
+    };
+    let session = temporary.as_ref().unwrap_or(original);
     loop {
         if let Some(name) = name {
             unchanged_profile(directory, name, original)?;
@@ -643,6 +666,35 @@ fn connect(
             return Ok(false);
         }
     }
+}
+
+fn receive_once(profile: &Profile) -> Profile {
+    let mut session = profile.clone();
+    let copies = Clipboard::receive_once(&profile.viewer);
+    session.viewer.clipboard = copies.enabled;
+    session.viewer.clipboard_mode = copies.mode;
+    session.viewer.clipboard_direction = copies.direction;
+    session
+}
+
+fn receive_review(name: &str, session: &Profile) -> String {
+    let target = Target::from_profile(session);
+    let copies = Clipboard::viewer(&session.viewer);
+    let access = if session.viewer.view_only {
+        "Keyboard and mouse off"
+    } else {
+        "Keyboard and mouse requested"
+    };
+    let mut scope = copies.summary(Side::Viewer);
+    if copies.mode == crate::ClipboardMode::All {
+        let limit = jwm::remote::clipboard_files::human_bytes(session.viewer.clipboard_file_limit);
+        scope.push_str(&format!(" · Up to {limit} per file copy"));
+    }
+    format!(
+        "{name} · {access}\n{scope}\n{} · {}\n\nCopy on the remote desktop, then paste here. New remote copies replace your clipboard. Nothing on your clipboard is sent back.\n\nThe desktop must allow sharing. Your saved settings stay unchanged.",
+        target.label(),
+        target.address(),
+    )
 }
 
 fn view_once(profile: &Profile) -> Profile {
@@ -691,12 +743,8 @@ fn manage(
     } else {
         "Control requested"
     };
-    let mut copies = crate::access_ui::Clipboard {
-        enabled: original.viewer.clipboard,
-        mode: original.viewer.clipboard_mode,
-        direction: original.viewer.clipboard_direction,
-    };
-    let clipboard = copies.summary();
+    let mut copies = Clipboard::viewer(&original.viewer);
+    let clipboard = copies.summary(Side::Viewer);
     let mut actions = vec![
         format!("Connection details  |  {access} · {}", target.label()),
         "Rename connection…  |  Change its local name only".into(),
@@ -747,7 +795,7 @@ fn manage(
         }
         3 => {
             let mut profile = original.clone();
-            if !copies.choose(original.viewer.clipboard_file_limit > 0)? {
+            if !copies.choose(Side::Viewer, original.viewer.clipboard_file_limit > 0)? {
                 return Ok(());
             }
             profile.viewer.clipboard = copies.enabled;
@@ -764,7 +812,7 @@ fn manage(
                 "Change clipboard sharing?",
                 &format!(
                     "{}\nApplies on the next connection. The desktop must also allow this. Copied contents may be shared automatically.",
-                    copies.summary()
+                    copies.summary(Side::Viewer)
                 ),
             );
         }
@@ -1332,6 +1380,77 @@ mod tests {
             }
         ));
         assert!(saved.viewer.grab_input && saved.viewer.clipboard && !saved.viewer.view_only);
+    }
+
+    #[test]
+    fn receive_once_preserves_input_and_never_enables_files_from_an_off_or_send_only_profile() {
+        use crate::{ClipboardDirection::*, ClipboardMode::*};
+        let profile = profile_from_command(
+            Cli::try_parse_from(["jwm-remote", "connect", "localhost", "--grab-input"])
+                .unwrap()
+                .command,
+        )
+        .unwrap();
+        for (enabled, direction, mode, limit, expected) in [
+            (false, Both, All, 1024, TextImages),
+            (false, FromHost, Text, 1024, Text),
+            (true, ToHost, All, 1024, TextImages),
+            (true, Both, All, 0, TextImages),
+            (true, Both, All, 1024, All),
+            (true, FromHost, All, 1024, All),
+            (true, FromHost, Text, 1024, Text),
+            (true, FromHost, TextImages, 1024, TextImages),
+        ] {
+            let mut original = profile.clone();
+            original.viewer.clipboard = enabled;
+            original.viewer.clipboard_direction = direction;
+            original.viewer.clipboard_mode = mode;
+            original.viewer.clipboard_file_limit = limit;
+            let session = receive_once(&original);
+            let mut wanted = original.clone();
+            wanted.viewer.clipboard = true;
+            wanted.viewer.clipboard_direction = FromHost;
+            wanted.viewer.clipboard_mode = expected;
+            assert_eq!(session, wanted);
+            assert_eq!(validated_profile(session.clone()).unwrap(), session);
+            assert!(matches!(
+                picker_command(&session).unwrap(),
+                Command::Connect {
+                    clipboard: true, clipboard_direction: FromHost, clipboard_mode,
+                    clipboard_file_limit, grab_input: true, view_only: false,
+                    seamless_input: Some(SeamlessInput::ClickIfAvailable), ..
+                } if clipboard_mode == expected && clipboard_file_limit == limit
+            ));
+            let review = receive_review("study", &session);
+            assert!(review.contains("Receive from desktop only"));
+            assert_eq!(review.contains("1.0 KiB"), expected == All);
+            assert_eq!(original.viewer.clipboard_direction, direction);
+            assert_eq!(original.viewer.clipboard, enabled);
+        }
+    }
+
+    #[test]
+    fn receive_once_over_ssh_keeps_keyboard_and_mouse_off_for_a_view_only_profile() {
+        let saved = profile_from_command(
+            Cli::try_parse_from(["jwm-remote", "ssh", "test@localhost", "--view-only"])
+                .unwrap()
+                .command,
+        )
+        .unwrap();
+        let temporary = receive_once(&saved);
+        assert!(matches!(
+            picker_command(&temporary).unwrap(),
+            Command::Ssh {
+                view_only: true,
+                grab_input: false,
+                clipboard: true,
+                clipboard_direction: crate::ClipboardDirection::FromHost,
+                clipboard_mode: crate::ClipboardMode::TextImages,
+                ..
+            }
+        ));
+        assert!(receive_review("study", &temporary).contains("Keyboard and mouse off"));
+        assert!(!saved.viewer.clipboard);
     }
 
     #[test]

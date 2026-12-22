@@ -524,7 +524,9 @@ Pinch to zoom from 1× to 5×. In control mode, use two fingers to pan
 while zoomed in. Tap the percentage to return to 1× and scroll with
 two fingers. Tap **直触** for a precision trackpad and **拖动** for a
 one-finger drag. Tap **更多** for navigation and editing shortcuts. Copy
-and paste use the remote computer's clipboard.
+and paste use the remote computer's clipboard. With the browser's
+[clipboard permission](docs/remote-control.md#optional-browser-permissions)
+enabled, tap **传输 → 从电脑复制到手机** to copy text to the phone.
 
 This terminal command starts a controllable session on a trusted LAN.
 
@@ -553,6 +555,7 @@ SSH channel, and opens it here through an SSH tunnel:
 ```bash
 jwm-remote ssh user@desktop --grab-input            # whole desktop
 jwm-remote ssh user@desktop --grab-input --monitor DP-0
+jwm-remote ssh user@desktop --receive-clipboard     # copy there, paste here
 ```
 
 Click the viewer to take control; press **Ctrl+Super+F12** (Super is the Win
@@ -561,7 +564,9 @@ key) to release the local keyboard and pointer.
 Press **Super+R** on JWM X11 or open **Remote Control** from the launcher.
 Existing shortcuts take priority. Type to search, then press **Enter** to
 connect or **Ctrl+Enter** for one view-only session with clipboard sharing
-off. **F1** shows the shortcuts. **F5** checks which saved relay IDs
+off. Press **F3** to [receive new remote copies](docs/remote-control.md#clipboard-sharing)
+for one connection while keeping your local clipboard private. The desktop
+must also allow sharing. **F1** shows the shortcuts. **F5** checks which saved relay IDs
 are ready or busy. Older relays report only online or offline.
 Use **F2** to diagnose or manage
 a saved connection and **Left/Right** to adjust its image quality.

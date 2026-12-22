@@ -713,6 +713,12 @@ enum Command {
         #[arg(long)]
         clipboard: bool,
 
+        /// X11 only. Paste new remote copies locally without sharing this
+        /// computer's clipboard. Defaults to text-images. Use =text for text
+        /// only, =all to include files. The host must grant clipboard access.
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "text-images", value_name = "MODE", conflicts_with_all = ["clipboard", "clipboard_mode", "clipboard_direction"])]
+        receive_clipboard: Option<ClipboardMode>,
+
         /// Narrow shared content; requires explicit clipboard consent.
         #[arg(long, default_value = "all", requires = "clipboard")]
         clipboard_mode: ClipboardMode,
@@ -911,6 +917,12 @@ enum Command {
         #[arg(long)]
         clipboard: bool,
 
+        /// X11 only. Paste new remote copies locally without sharing this
+        /// computer's clipboard. Defaults to text-images. Use =text for text
+        /// only, =all to include files. The host must grant clipboard access.
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "text-images", value_name = "MODE", conflicts_with_all = ["clipboard", "clipboard_mode", "clipboard_direction", "resize_source", "follow_source_size", "wayland_keyboard", "wayland_pointer", "wayland_control", "wayland_text_stdin", "wayland_popup_pointer", "static_lossless"])]
+        receive_clipboard: Option<ClipboardMode>,
+
         /// Narrow shared content; requires explicit clipboard consent.
         #[arg(long, default_value = "all", requires = "clipboard")]
         clipboard_mode: ClipboardMode,
@@ -1080,6 +1092,20 @@ fn profile_error(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
 }
 
+/// Expand the explicit receive-only gesture before profile validation,
+/// connection identity and negotiation. No new protocol or saved-profile bit.
+fn viewer_clipboard(
+    enabled: bool,
+    mode: ClipboardMode,
+    direction: ClipboardDirection,
+    receive: Option<ClipboardMode>,
+) -> (bool, ClipboardMode, ClipboardDirection) {
+    match receive {
+        Some(scope) => (true, scope, ClipboardDirection::FromHost),
+        None => (enabled, mode, direction),
+    }
+}
+
 fn profile_from_command(command: Command) -> RemoteResult<Profile> {
     let (connection, viewer) = match command {
         Command::Connect {
@@ -1115,6 +1141,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             grab_input,
             seamless_input,
             escape_key,
+            receive_clipboard,
             clipboard,
             clipboard_mode,
             clipboard_direction,
@@ -1122,6 +1149,12 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             frame_limits,
             scaling,
         } => {
+            let (clipboard, clipboard_mode, clipboard_direction) = viewer_clipboard(
+                clipboard,
+                clipboard_mode,
+                clipboard_direction,
+                receive_clipboard,
+            );
             if audio {
                 return Err(profile_error(
                     "request sound for this connection only; profiles do not store --audio",
@@ -1249,6 +1282,7 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             grab_input,
             seamless_input,
             escape_key,
+            receive_clipboard,
             clipboard,
             clipboard_mode,
             clipboard_direction,
@@ -1258,6 +1292,12 @@ fn profile_from_command(command: Command) -> RemoteResult<Profile> {
             ssh_options,
             scaling,
         } => {
+            let (clipboard, clipboard_mode, clipboard_direction) = viewer_clipboard(
+                clipboard,
+                clipboard_mode,
+                clipboard_direction,
+                receive_clipboard,
+            );
             if stats_json {
                 return Err(profile_error("profiles do not store --stats-json").into());
             }
@@ -1992,6 +2032,7 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             grab_input,
             seamless_input,
             escape_key,
+            receive_clipboard,
             clipboard,
             clipboard_mode,
             clipboard_direction,
@@ -2004,6 +2045,12 @@ fn run_with_ssh_prompt(command: Command, askpass: Option<&Path>) -> RemoteResult
             ssh_options,
             scaling,
         } => {
+            let (clipboard, clipboard_mode, clipboard_direction) = viewer_clipboard(
+                clipboard,
+                clipboard_mode,
+                clipboard_direction,
+                receive_clipboard,
+            );
             let initial = monitor
                 .clone()
                 .map_or(CaptureArea::Root, CaptureArea::Monitor);
@@ -3721,6 +3768,63 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn receive_clipboard_is_explicit_one_way_and_profile_safe() {
+        for transport in ["connect", "ssh"] {
+            for (flag, scope) in [
+                ("--receive-clipboard", ClipboardMode::TextImages),
+                ("--receive-clipboard=text", ClipboardMode::Text),
+                ("--receive-clipboard=all", ClipboardMode::All),
+            ] {
+                let args = ["jwm-remote", transport, "desk", flag];
+                let command = || Cli::try_parse_from(args).unwrap().command;
+                let profile = profile_from_command(command()).unwrap();
+                assert!(profile.viewer.clipboard);
+                assert_eq!(profile.viewer.clipboard_mode, scope);
+                assert_eq!(
+                    profile.viewer.clipboard_direction,
+                    ClipboardDirection::FromHost
+                );
+                assert_eq!(validated_profile(profile.clone()).unwrap(), profile);
+                if transport == "connect" {
+                    let (options, _) = connect_options(command()).unwrap();
+                    assert!(options.clipboard);
+                    assert_eq!(options.clipboard_direction, ClipboardDirection::FromHost);
+                    assert_eq!(options.clipboard_mode, scope);
+                }
+                for conflict in [
+                    "--clipboard",
+                    "--clipboard-direction=both",
+                    "--clipboard-mode=all",
+                ] {
+                    assert!(
+                        Cli::try_parse_from(args.into_iter().chain([conflict])).is_err(),
+                        "{transport} should reject {flag} with {conflict}"
+                    );
+                }
+            }
+        }
+        for denied in [
+            vec!["host", "--receive-clipboard"],
+            vec!["connect", "desk", "--receive-clipboard=unknown"],
+            vec![
+                "connect",
+                "desk",
+                "--receive-clipboard",
+                "--view-only",
+                "--follow-source-size",
+            ],
+            vec![
+                "connect",
+                "desk",
+                "--receive-clipboard",
+                "--wayland-keyboard",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(["jwm-remote"].into_iter().chain(denied)).is_err());
+        }
+    }
 
     #[test]
     fn clipboard_scope_requires_consent_and_roundtrips_profiles() {
@@ -5834,6 +5938,7 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
         view_only,
         grab_input,
         seamless_input,
+        receive_clipboard,
         clipboard,
         clipboard_mode,
         clipboard_direction,
@@ -5845,6 +5950,12 @@ fn connect_options(command: Command) -> RemoteResult<(ClientOptions, u8)> {
     else {
         return Err(profile_error("connect command expected").into());
     };
+    let (clipboard, clipboard_mode, clipboard_direction) = viewer_clipboard(
+        clipboard,
+        clipboard_mode,
+        clipboard_direction,
+        receive_clipboard,
+    );
     if toggle && viewer_backend != ViewerBackend::X11 {
         return Err(profile_error("--toggle requires the X11 viewer").into());
     }

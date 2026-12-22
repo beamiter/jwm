@@ -66,7 +66,11 @@ def run(args, work):
                      *(['--allow-wake'] if args.test_wake else []))
         url = announced('host', host, r'(https://127\.0\.0\.1:\d+/)')
         pin = announced('host', host, r'PIN: (\d{8})')
-        browser = cleanup.enter_context(sync_playwright()).chromium.launch(executable_path=os.getenv('CHROMIUM_PATH'))
+        # Headless Chromium owns the phone-side clipboard. Do not inherit
+        # either the user's display or the host fixture's X11 selection.
+        browser = cleanup.enter_context(sync_playwright()).chromium.launch(
+            executable_path=os.getenv('CHROMIUM_PATH'),
+            env={k: v for k, v in env.items() if k not in ('DISPLAY', 'PULSE_SERVER')})
         cleanup.callback(browser.close)
         page = browser.new_page(ignore_https_errors=True, viewport={'width': 390, 'height': 820},
                                 has_touch=True, is_mobile=True)
@@ -158,9 +162,38 @@ def run(args, work):
         owner = spawn('clip', 'xclip', '-selection', 'clipboard', '-quiet', '-i', stdin=subprocess.PIPE)
         owner.stdin.write(copied.encode())
         owner.stdin.close()
+        page.context.grant_permissions(['clipboard-read', 'clipboard-write'], origin=url[:-1])
+        page.evaluate('navigator.clipboard.writeText("phone fixture")')
         page.tap('#clipboard-get')
         page.get_by_text('已取回，', exact=False).wait_for()
-        assert page.input_value('#clipboard-text') == copied
+        assert page.input_value('#clipboard-result') == copied
+        assert page.evaluate('navigator.clipboard.readText()') == 'phone fixture'
+        page.tap('#clipboard-receive')
+        page.get_by_text('已复制到手机，', exact=False).wait_for()
+        assert page.evaluate('navigator.clipboard.readText()') == copied
+        assert page.input_value('#clipboard-text') == text
+        assert page.is_hidden('#clipboard-preview')
+        print('X11 → HTTPS relay → phone clipboard passed in one tap, preserving the draft.')
+        # Deny even a user-activated write. Chromium's ordinary clipboard
+        # grant also covers reads, so override just sanitized text writes.
+        page.evaluate('navigator.clipboard.writeText("keep this")')
+        session = page.context.new_cdp_session(page)
+        permission = {'permission': {'name': 'clipboard-write', 'allowWithoutSanitization': False},
+                      'browserContextId': session.send('Target.getTargetInfo')['targetInfo']['browserContextId'],
+                      'origin': url[:-1]}
+        session.send('Browser.setPermission', dict(permission, setting='denied'))
+        page.tap('#clipboard-receive')
+        page.get_by_text('未能自动复制', exact=False).wait_for()
+        assert page.evaluate('navigator.clipboard.readText()') == 'keep this'
+        assert page.input_value('#clipboard-result') == copied
+        assert page.eval_on_selector('#clipboard-result',
+                                     'el => el.selectionStart === 0 && el.selectionEnd === el.value.length')
+        session.send('Browser.setPermission', dict(permission, setting='granted'))
+        page.tap('#clipboard-copy')
+        page.get_by_text('已复制到手机，', exact=False).wait_for()
+        assert page.evaluate('navigator.clipboard.readText()') == copied
+        session.detach()
+        print('Denied browser clipboard write preserved local text and selected the preview for retry.')
 
         root = work / 'Downloads/JWM Remote'
         name = '我的文件.dat'
@@ -188,6 +221,7 @@ def run(args, work):
         page.tap('#details')
         page.tap('#transfer-tab')
         assert page.input_value('#clipboard-text') == ''
+        assert page.input_value('#clipboard-result') == ''
         assert page.is_hidden('#save-file')
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         page.tap('#close-info')

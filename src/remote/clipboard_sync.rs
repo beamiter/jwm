@@ -42,6 +42,9 @@ use super::clipboard_wire::{ClipboardRestriction, validate_successor};
 use super::engine::ClipboardProgress;
 use super::messages::{MAX_CLIPBOARD_BYTES, decode_clipboard, encode_clipboard};
 use super::protocol::MessageKind;
+use crate::backend::clipboard_offer::{
+    ClipboardReceipt, ClipboardReceiptGuard, ClipboardReceiptStatus,
+};
 use crate::backend::clipboard_x11::{
     CopiedClipboard, FileFulfilReceipt, PendingKind, RemoteCaptures, RemoteClipboard,
     RemoteClipboardOptions, RemoteClipboardShutdown, RemoteServe, RemoteSetter,
@@ -470,18 +473,22 @@ impl<T> BoundedQueue<T> {
         }
     }
 
-    // Replacement is restricted to records with explicit superseding semantics.
-    fn push(&self, value: T, bytes: usize, replace: impl Fn(&T) -> bool) -> Result<(), ()> {
+    // Only explicitly superseding records may replace earlier entries. The
+    // second argument identifies the immediate predecessor, including the
+    // reserved policy fence in that ordering.
+    fn push(&self, value: T, bytes: usize, replace: impl Fn(&T, bool) -> bool) -> Result<(), ()> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.closed {
             return Err(());
         }
         let mut removed = 0;
         let preceding = state.reserved.as_ref().map_or(0, |(_, before)| *before);
+        let len = state.entries.len();
         let mut index = 0;
         let mut removed_before = 0;
         state.entries.retain(|(entry, size)| {
-            let discard = replace(entry);
+            let adjacent = index + 1 == len && index >= preceding;
+            let discard = replace(entry, adjacent);
             if discard {
                 removed += size;
                 removed_before += usize::from(index < preceding);
@@ -599,10 +606,12 @@ impl BoundedQueue<Command> {
             _ => 32,
         };
         let local = matches!(command, Command::Local(_));
-        // Local copies are generations: only the latest pending value matters.
-        // Peer records retain wire order, including ACKs with transfer IDs.
-        self.push(command, bytes, |old| {
-            local && matches!(old, Command::Local(_))
+        let text = matches!(command, Command::PeerText(_));
+        // Local copies are generations. Peer text snapshots can replace only
+        // consecutive text, never across a local copy or transfer record.
+        self.push(command, bytes, |old, adjacent| {
+            (local && matches!(old, Command::Local(_)))
+                || (text && adjacent && matches!(old, Command::PeerText(_)))
         })
     }
 }
@@ -616,13 +625,18 @@ impl BoundedQueue<Outgoing> {
             return self.reserve(record, true);
         }
         let bytes = record.payload.capacity();
+        let text = record.kind == MessageKind::Clipboard;
         let ack = record.kind == MessageKind::ClipboardTransfer
             && record.payload.first() == Some(&OP_ACK);
         let ack_id: Option<[u8; 4]> = ack
             .then(|| record.payload.get(1..5))
             .flatten()
             .and_then(|id| id.try_into().ok());
-        self.push(record, bytes, |old| {
+        self.push(record, bytes, |old, adjacent| {
+            if text {
+                // A slow link only needs the newest unsent text snapshot.
+                return adjacent && old.kind == MessageKind::Clipboard;
+            }
             // Offsets are cumulative, but preserve ACKs for other transfer IDs:
             // peers also use the ID to finish their current transfer's status.
             // Append the replacement to preserve ordering with other records.
@@ -804,6 +818,9 @@ type Wake = Box<dyn Fn() + Send>;
 /// Where the worker puts what arrives from the other machine: this display's
 /// clipboard, or a recorder in tests.
 trait ClipboardTarget {
+    fn tracks_ownership(&self) -> bool {
+        false
+    }
     /// `false` when the target can no longer accept requests.
     fn serve(&self, request: RemoteServe) -> bool;
     fn policy(&self) -> Option<RuntimeClipboardPolicy> {
@@ -817,6 +834,9 @@ trait ClipboardTarget {
 }
 
 impl ClipboardTarget for RemoteSetter {
+    fn tracks_ownership(&self) -> bool {
+        true
+    }
     fn policy(&self) -> Option<RuntimeClipboardPolicy> {
         Some(self.policy())
     }
@@ -877,6 +897,7 @@ fn spawn_worker<T: ClipboardTarget + Send + 'static>(
         sending: None,
         receiving: None,
         pending_token: None,
+        publication: None,
         sent_total: 0,
         acked_total: 0,
         consumed_total: 0,
@@ -1167,6 +1188,15 @@ struct Receiving {
     started: Instant,
 }
 
+/// Only the newest received copy may report a result. No clipboard bytes
+/// are retained by the receipt or placed in the title.
+struct Publication {
+    receipt: ClipboardReceipt,
+    label: String,
+    content: u8,
+    deadline: Instant,
+}
+
 struct Worker<T> {
     target: T,
     policy: RuntimeClipboardPolicy,
@@ -1185,6 +1215,7 @@ struct Worker<T> {
     receiving: Option<Receiving>,
     // Kept independently while finish consumes the sink, including callback unwind.
     pending_token: Option<u64>,
+    publication: Option<Publication>,
     /// `Data` bytes sent this session, and how many the peer has consumed.
     sent_total: u64,
     acked_total: u64,
@@ -1208,11 +1239,12 @@ enum Fingerprint {
 }
 
 impl Fingerprint {
-    fn of(copied: &CopiedClipboard) -> Self {
-        match copied {
-            CopiedClipboard::Text(text) => Self::Text(text.clone()),
-            CopiedClipboard::Png(png) => Self::Png(png_hash(png)),
-            CopiedClipboard::Files(paths) => Self::Files(paths.clone()),
+    fn matches(&self, copied: &CopiedClipboard) -> bool {
+        match (self, copied) {
+            (Self::Text(previous), CopiedClipboard::Text(text)) => previous == text,
+            (Self::Png(previous), CopiedClipboard::Png(png)) => *previous == png_hash(png),
+            (Self::Files(previous), CopiedClipboard::Files(paths)) => previous == paths,
+            _ => false,
         }
     }
 }
@@ -1255,7 +1287,15 @@ impl<T: ClipboardTarget> Worker<T> {
             if self.out.closed() {
                 break;
             }
-            match commands.recv_timeout(WORKER_IDLE_WAIT) {
+            self.poll_publication();
+            // Ownership normally completes in one server round trip. Poll
+            // only while waiting, never blocking the data or command queue.
+            let wait = if self.publication.is_some() {
+                Duration::from_millis(16)
+            } else {
+                WORKER_IDLE_WAIT
+            };
+            match commands.recv_timeout(wait) {
                 Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(Command::LocalClosed) => {
                     eprintln!("jwm-remote: the local clipboard watcher stopped");
@@ -1276,6 +1316,9 @@ impl<T: ClipboardTarget> Worker<T> {
             {
                 self.status_expires = None;
                 self.status.set(None);
+                if let Some(wake) = &self.wake {
+                    wake();
+                }
             }
         }
     }
@@ -1312,6 +1355,62 @@ impl<T: ClipboardTarget> Worker<T> {
         false
     }
 
+    fn publish_copy(&mut self, mut request: RemoteServe, label: &str) -> bool {
+        self.publication = None;
+        if self.target.tracks_ownership() {
+            let (guard, receipt) = ClipboardReceiptGuard::tracked();
+            let content = match &mut request {
+                RemoteServe::Text(text) => {
+                    request = RemoteServe::TrackedText {
+                        text: std::mem::take(text),
+                        private: false,
+                        receipt: guard,
+                    };
+                    1
+                }
+                RemoteServe::FulfilPng { ownership, .. } => {
+                    *ownership = Some(guard);
+                    2
+                }
+                RemoteServe::FulfilFiles { ownership, .. } => {
+                    *ownership = Some(guard);
+                    4
+                }
+                _ => unreachable!("only complete copies are published"),
+            };
+            self.publication = Some(Publication {
+                label: label.to_owned(),
+                content,
+                receipt,
+                deadline: Instant::now() + Duration::from_secs(5),
+            });
+        }
+        self.serve(request)
+    }
+
+    fn poll_publication(&mut self) {
+        let Some(publication) = &self.publication else {
+            return;
+        };
+        if self.policy.content() & publication.content == 0 {
+            self.publication = None;
+            self.status.set(None);
+            return;
+        }
+        let line = match publication.receipt.status() {
+            ClipboardReceiptStatus::Pending if Instant::now() < publication.deadline => return,
+            ClipboardReceiptStatus::Pending => "clipboard update unconfirmed".into(),
+            ClipboardReceiptStatus::Failed => "clipboard update skipped".into(),
+            ClipboardReceiptStatus::Owned => format!("{} ready to paste", publication.label),
+        };
+        self.publication = None;
+        self.status.set(Some(line));
+        self.status_expires = Some(Instant::now() + Duration::from_secs(4));
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
+
     fn apply(&mut self, command: Command) {
         match command {
             Command::Local(copied) => self.share_local(copied),
@@ -1321,8 +1420,8 @@ impl<T: ClipboardTarget> Worker<T> {
                 }
                 self.cancel_sending();
                 self.drop_receiving(false);
-                self.last_received = Some(Fingerprint::Text(text.clone()));
-                if !self.serve(RemoteServe::Text(text)) {
+                self.last_received = self.options.send.then(|| Fingerprint::Text(text.clone()));
+                if !self.publish_copy(RemoteServe::Text(text), "text") {
                     return;
                 }
                 self.status.set(None);
@@ -1335,6 +1434,9 @@ impl<T: ClipboardTarget> Worker<T> {
 
     fn apply_restriction(&mut self, record: ClipboardRestriction, reply: MessageKind) {
         self.cancel_disallowed();
+        if self.sending.is_none() && self.receiving.is_none() {
+            self.status.set(None);
+        }
         let barrier = self.target.restrict(record.content).and_then(|done| {
             done.recv_timeout(RESTRICTION_BACKEND_TIMEOUT)
                 .map_err(|error| format!("clipboard backend restriction unconfirmed: {error}"))
@@ -1412,10 +1514,18 @@ impl<T: ClipboardTarget> Worker<T> {
         {
             return;
         }
-        if self.last_received.as_ref() == Some(&Fingerprint::of(&copied)) {
-            // The peer's own copy, re-offered here: it already has it.
+        if self
+            .last_received
+            .as_ref()
+            .is_some_and(|previous| previous.matches(&copied))
+        {
+            // The peer's own copy, re-offered by a clipboard manager.
             return;
         }
+        // An intervening local copy ends echo suppression. Returning to the
+        // previous text, image or paths is now an intentional new copy.
+        self.last_received = None;
+        self.publication = None;
         // The newest copy wins: whatever was still travelling, either way,
         // is now stale.
         self.cancel_sending();
@@ -1519,16 +1629,23 @@ impl<T: ClipboardTarget> Worker<T> {
         let Some(sending) = self.sending.as_mut() else {
             return;
         };
-        while !sending.ended && self.sent_total - self.acked_total < self.transfer_budget.window {
-            let room = (self.transfer_budget.window - (self.sent_total - self.acked_total))
-                .min(sending.length - sending.sent)
-                .min(self.transfer_budget.chunk as u64) as usize;
-            if room == 0 {
+        while !sending.ended {
+            // End consumes no credit and receives no ACK of its own. If the
+            // final Data exhausts the window, queue End before its ACK arrives
+            // so a waiting paste and the sender's completion can both proceed.
+            if sending.sent == sending.length {
                 sending.ended = true;
                 let id = sending.id;
                 self.queue_op(&TransferOp::End { id });
                 return;
             }
+            let outstanding = self.sent_total - self.acked_total;
+            if outstanding >= self.transfer_budget.window {
+                break;
+            }
+            let room = (self.transfer_budget.window - outstanding)
+                .min(sending.length - sending.sent)
+                .min(self.transfer_budget.chunk as u64) as usize;
             let chunk = match &mut sending.source {
                 Source::Image(png) => {
                     let start = sending.sent as usize;
@@ -1633,6 +1750,7 @@ impl<T: ClipboardTarget> Worker<T> {
                 if self.out.closed() {
                     return;
                 }
+                self.publication = None;
                 // The peer has moved on, whether or not this copy is taken.
                 self.last_received = None;
                 match self.accept(kind, length, entries) {
@@ -1849,8 +1967,13 @@ impl<T: ClipboardTarget> Worker<T> {
                     MAX_SHARED_IMAGE_BYTES,
                 ) {
                     Some(png) => {
-                        self.last_received = Some(Fingerprint::Png(png_hash(&png)));
-                        Ok(RemoteServe::FulfilPng { token, png })
+                        self.last_received =
+                            self.options.send.then(|| Fingerprint::Png(png_hash(&png)));
+                        Ok(RemoteServe::FulfilPng {
+                            token,
+                            png,
+                            ownership: None,
+                        })
                     }
                     None => Err("the image was not a valid PNG".to_owned()),
                 }
@@ -1858,6 +1981,7 @@ impl<T: ClipboardTarget> Worker<T> {
             Sink::Files(archive) if complete => match archive.finish() {
                 Ok(paths) => {
                     let request = RemoteServe::FulfilFiles {
+                        ownership: None,
                         token,
                         paths,
                         receipt: FileFulfilReceipt::default(),
@@ -1866,7 +1990,8 @@ impl<T: ClipboardTarget> Worker<T> {
                         Err("the received file list is too large".to_owned())
                     } else {
                         if let RemoteServe::FulfilFiles { paths, .. } = &request {
-                            self.last_received = Some(Fingerprint::Files(paths.clone()));
+                            self.last_received =
+                                self.options.send.then(|| Fingerprint::Files(paths.clone()));
                         }
                         Ok(request)
                     }
@@ -1884,7 +2009,7 @@ impl<T: ClipboardTarget> Worker<T> {
                 {
                     staging.complete_with_receipt(receipt.clone());
                 }
-                if !self.serve(request) {
+                if !self.publish_copy(request, &receiving.label) {
                     return;
                 }
                 self.pending_token = None;
@@ -2166,6 +2291,39 @@ mod tests {
         assert_eq!(worker.status.viewer_transfer(), None);
     }
 
+    #[test]
+    fn final_chunk_using_all_credit_finishes_before_its_only_ack() {
+        let (mut worker, _) = policy_worker(SyncOptions {
+            receive: false,
+            ..options(0)
+        });
+        let image = png(12);
+        let length = image.len() as u64;
+        worker.transfer_budget = TransferBudget {
+            chunk: image.len().div_ceil(2),
+            window: length,
+        };
+        worker.share_local(CopiedClipboard::Png(image));
+        worker.pump();
+        let next = || TransferOp::decode(&worker.out.try_recv().unwrap().payload).unwrap();
+        assert!(matches!(next(), TransferOp::Begin { id: 1, .. }));
+        assert!(matches!(next(), TransferOp::Data { id: 1, .. }));
+        assert!(matches!(next(), TransferOp::Data { id: 1, .. }));
+        assert_eq!(worker.sent_total - worker.acked_total, length);
+        assert_eq!(next(), TransferOp::End { id: 1 });
+        worker.on_peer(TransferOp::Ack {
+            id: 1,
+            consumed: length,
+        });
+        worker.pump();
+        assert!(worker.sending.is_none());
+        assert_eq!(worker.status.viewer_transfer(), None);
+        assert!(matches!(
+            worker.out.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
     fn worker_for_target<T: ClipboardTarget>(target: T, options: SyncOptions) -> Worker<T> {
         Worker {
             policy: RuntimeClipboardPolicy::new(options.content()),
@@ -2186,12 +2344,77 @@ mod tests {
             sending: None,
             receiving: None,
             pending_token: None,
+            publication: None,
             sent_total: 0,
             acked_total: 0,
             consumed_total: 0,
             status_expires: None,
             last_received: None,
         }
+    }
+
+    struct TrackedRecorder(mpsc::Sender<RemoteServe>);
+    impl ClipboardTarget for TrackedRecorder {
+        fn tracks_ownership(&self) -> bool {
+            true
+        }
+        fn serve(&self, request: RemoteServe) -> bool {
+            self.0.send(request).is_ok()
+        }
+    }
+
+    #[test]
+    fn only_confirmed_current_clipboard_ownership_reports_ready() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = worker_for_target(TrackedRecorder(tx), options(1024));
+        let take = || {
+            let RemoteServe::TrackedText {
+                receipt,
+                private: false,
+                ..
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("expected public receipt")
+            };
+            receipt
+        };
+        let status = worker.status.clone();
+        let line = || status.line.lock().unwrap().clone();
+        worker.apply(Command::PeerText("first".into()));
+        let old = take();
+        worker.apply(Command::PeerText("private sample".into()));
+        let current = take();
+        old.owned();
+        worker.poll_publication();
+        assert!(line().is_none());
+        current.owned();
+        worker.poll_publication();
+        assert_eq!(line().as_deref(), Some("text ready to paste"));
+        worker.apply(Command::PeerText("superseded".into()));
+        drop(take());
+        worker.poll_publication();
+        assert_eq!(line().as_deref(), Some("clipboard update skipped"));
+        worker.apply(Command::PeerText("never published".into()));
+        let forbidden = take();
+        worker.policy.narrow(0).unwrap();
+        forbidden.owned();
+        worker.poll_publication();
+        assert!(line().is_none());
+    }
+
+    #[test]
+    fn a_new_local_copy_supersedes_late_clipboard_confirmation() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = worker_for_target(TrackedRecorder(tx), options(1024));
+        worker.apply(Command::PeerText("remote".into()));
+        let RemoteServe::TrackedText { receipt, .. } = rx.try_recv().unwrap() else {
+            panic!("expected receipt")
+        };
+        worker.share_local(CopiedClipboard::Text("local".into()));
+        receipt.owned();
+        worker.poll_publication();
+        assert!(worker.publication.is_none());
+        assert!(worker.status.line.lock().unwrap().is_none());
     }
 
     fn policy_worker(options: SyncOptions) -> (Worker<Recorder>, mpsc::Receiver<RemoteServe>) {
@@ -3200,6 +3423,7 @@ mod tests {
         let mut worker = worker_for_target(ClosedNormally, options(100));
         worker.staging = Some(staging);
         assert!(!worker.serve(RemoteServe::FulfilFiles {
+            ownership: None,
             token: 2,
             paths: vec![incomplete.clone()],
             receipt: FileFulfilReceipt::default()
@@ -3317,13 +3541,13 @@ mod tests {
     #[test]
     fn queues_bound_bytes_and_records_and_fail_closed() {
         let queue = BoundedQueue::new(2, 5);
-        queue.push(1, 3, |_| false).unwrap();
-        queue.push(2, 2, |_| false).unwrap();
-        assert!(queue.push(3, 0, |_| false).is_err());
+        queue.push(1, 3, |_, _| false).unwrap();
+        queue.push(2, 2, |_, _| false).unwrap();
+        assert!(queue.push(3, 0, |_, _| false).is_err());
         assert_eq!(queue.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         let queue = BoundedQueue::new(10, 5);
-        queue.push(1, 3, |_| false).unwrap();
-        assert!(queue.push(2, 3, |_| false).is_err());
+        queue.push(1, 3, |_, _| false).unwrap();
+        assert!(queue.push(2, 3, |_, _| false).is_err());
         assert!(queue.closed());
     }
 
@@ -3345,6 +3569,91 @@ mod tests {
             queue.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
+    }
+
+    fn outgoing_text(value: &str) -> Outgoing {
+        Outgoing {
+            kind: MessageKind::Clipboard,
+            payload: value.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn consecutive_text_snapshots_keep_only_the_latest_within_budget() {
+        let incoming = BoundedQueue::<Command>::new(1, 32);
+        let outgoing = BoundedQueue::<Outgoing>::new(1, 32);
+        for i in 0..1000 {
+            let value = format!("更新 {i}");
+            outgoing.send(outgoing_text(&value)).unwrap();
+            incoming.send(Command::PeerText(value)).unwrap();
+        }
+        assert_eq!(outgoing.try_recv().unwrap(), outgoing_text("更新 999"));
+        assert!(matches!(incoming.try_recv(), Ok(Command::PeerText(text)) if text == "更新 999"));
+        assert!(matches!(
+            outgoing.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            incoming.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn peer_text_cannot_supersede_across_a_local_copy_or_transfer() {
+        let queue = BoundedQueue::<Command>::new(5, 128);
+        let peer = |text: &str| queue.send(Command::PeerText(text.into())).unwrap();
+        peer("a");
+        queue
+            .send(Command::Local(CopiedClipboard::Text("b".into())))
+            .unwrap();
+        peer("c");
+        queue
+            .send(Command::Peer(TransferOp::Cancel { id: 2 }))
+            .unwrap();
+        peer("d");
+        peer("e");
+        assert!(matches!(queue.try_recv(), Ok(Command::PeerText(text)) if text == "a"));
+        assert!(matches!(queue.try_recv(), Ok(Command::Local(_))));
+        assert!(matches!(queue.try_recv(), Ok(Command::PeerText(text)) if text == "c"));
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(Command::Peer(TransferOp::Cancel { id: 2 }))
+        ));
+        assert!(matches!(queue.try_recv(), Ok(Command::PeerText(text)) if text == "e"));
+    }
+
+    #[test]
+    fn outgoing_text_never_coalesces_across_transfer_records_or_a_policy_fence() {
+        let queue = BoundedQueue::<Outgoing>::new(4, 128);
+        let transfer = Outgoing {
+            kind: MessageKind::ClipboardTransfer,
+            payload: TransferOp::Cancel { id: 7 }.encode(),
+        };
+        let fence = Outgoing {
+            kind: MessageKind::ClipboardRestricted,
+            payload: ClipboardRestriction {
+                revision: 1,
+                content: 1,
+            }
+            .encode()
+            .to_vec(),
+        };
+        queue.send(outgoing_text("a")).unwrap();
+        queue.send(transfer.clone()).unwrap();
+        queue.send(outgoing_text("b")).unwrap();
+        queue.send(fence.clone()).unwrap();
+        queue.send(outgoing_text("c")).unwrap();
+        queue.send(outgoing_text("d")).unwrap();
+        for expected in [
+            outgoing_text("a"),
+            transfer,
+            outgoing_text("b"),
+            fence,
+            outgoing_text("d"),
+        ] {
+            assert_eq!(queue.try_recv().unwrap(), expected);
+        }
     }
 
     #[test]
@@ -3396,12 +3705,12 @@ mod tests {
     #[test]
     fn a_full_outbox_does_not_block_worker_shutdown() {
         let (mut end, _inbox, outbox) = end(options(u64::MAX));
-        for _ in 0..OUTGOING_QUEUE_RECORDS {
+        for id in 0..OUTGOING_QUEUE_RECORDS as u32 {
             outbox
                 .records
                 .send(Outgoing {
-                    kind: MessageKind::Clipboard,
-                    payload: vec![],
+                    kind: MessageKind::ClipboardTransfer,
+                    payload: TransferOp::Cancel { id }.encode(),
                 })
                 .unwrap();
         }
@@ -3681,6 +3990,39 @@ mod tests {
     }
 
     #[test]
+    fn copying_a_previous_peer_value_after_a_local_copy_is_not_an_echo() {
+        let (mut worker, served) = policy_worker(options(0));
+        let original = "原文 📋";
+        worker.apply(Command::PeerText(original.into()));
+        assert!(matches!(served.try_recv(), Ok(RemoteServe::Text(text)) if text == original));
+        // A clipboard manager may take ownership more than once.
+        for _ in 0..2 {
+            worker.share_local(CopiedClipboard::Text(original.into()));
+            assert!(matches!(
+                worker.out.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+        }
+        for value in ["different", original] {
+            worker.share_local(CopiedClipboard::Text(value.into()));
+            let outgoing = worker.out.try_recv().expect("intentional copy forwarded");
+            assert_eq!(outgoing.kind, MessageKind::Clipboard);
+            assert_eq!(outgoing.payload, value.as_bytes());
+        }
+    }
+
+    #[test]
+    fn receive_only_worker_does_not_retain_an_echo_copy() {
+        let (mut worker, served) = policy_worker(SyncOptions {
+            send: false,
+            ..options(0)
+        });
+        worker.apply(Command::PeerText("received".into()));
+        assert!(matches!(served.try_recv(), Ok(RemoteServe::Text(_))));
+        assert!(worker.last_received.is_none());
+    }
+
+    #[test]
     fn a_receiver_refuses_what_exceeds_its_own_limit() {
         let pair = pair(options(u64::MAX), options(1000), Duration::ZERO);
         let source = TempDir::new("limit");
@@ -3710,7 +4052,9 @@ mod tests {
     #[test]
     fn restriction_control_uses_reserved_slots_without_reordering_counted_data() {
         let commands = BoundedQueue::<Command>::new(2, 128);
-        commands.send(Command::PeerText("one".into())).unwrap();
+        commands
+            .send(Command::Peer(TransferOp::Cancel { id: 1 }))
+            .unwrap();
         commands.send(Command::PeerText("two".into())).unwrap();
         let request = ClipboardRestriction {
             revision: 1,
@@ -3723,6 +4067,10 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(commands.try_recv(), Ok(Command::Restrict { .. })));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Peer(TransferOp::Cancel { id: 1 }))
+        ));
         assert!(matches!(commands.try_recv(), Ok(Command::PeerText(_))));
         assert!(!commands.closed());
         let outgoing = BoundedQueue::<Outgoing>::new(2, 128);

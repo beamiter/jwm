@@ -95,6 +95,8 @@ struct Atoms {
     handoff_timestamp_probe: Atom,
     utf8_string: Atom,
     text_plain_utf8: Atom,
+    text_plain_utf8_upper: Atom,
+    text: Atom,
     text_plain: Atom,
     image_png: Atom,
     image_jpeg: Atom,
@@ -106,6 +108,51 @@ struct Atoms {
     incr: Atom,
     /// Property on our own window that conversions are delivered into.
     transfer: Atom,
+}
+
+impl Atoms {
+    // X atoms are case sensitive even when they name equivalent MIME types.
+    // Xwayland maps a native text/plain request to ICCCM TEXT.
+    fn text_targets(&self) -> [Atom; 5] {
+        [
+            self.text_plain_utf8,
+            self.text_plain_utf8_upper,
+            self.utf8_string,
+            self.text_plain,
+            self.text,
+        ]
+    }
+
+    /// TEXT is a conversion target. The property carries the actual encoding.
+    fn accepts_property(&self, target: Atom, actual: Atom) -> bool {
+        target == actual
+            || (target == self.text
+                && (self.text_targets().contains(&actual)
+                    || actual == Atom::from(AtomEnum::STRING)))
+    }
+}
+
+/// ICCCM STRING is Latin-1. The session limit applies to the UTF-8 result,
+/// including any expansion. Compact an INCR buffer grown past the mailbox's
+/// allocation bound before publishing a legal, smaller copy.
+fn captured_text(encoding: Atom, mut bytes: Vec<u8>) -> Option<String> {
+    use crate::backend::clipboard_offer::MAX_TEXT_BYTES;
+    if bytes.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    if encoding == Atom::from(AtomEnum::STRING) && !bytes.is_ascii() {
+        let length = bytes.len() + bytes.iter().filter(|byte| !byte.is_ascii()).count();
+        if length > MAX_TEXT_BYTES {
+            return None;
+        }
+        let mut text = String::with_capacity(length);
+        text.extend(bytes.into_iter().map(char::from));
+        return Some(text);
+    }
+    if bytes.capacity() > MAX_TEXT_BYTES {
+        bytes.shrink_to_fit();
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// What a watcher captures and how much it keeps.
@@ -171,28 +218,24 @@ impl CaptureProfile {
             wanted.push((Conversion::Files, atoms.gnome_copied_files));
             wanted.push((Conversion::Files, atoms.uri_list));
         }
-        // Only the richest advertised text form is asked for, and one image.
-        if let Some(text) = [atoms.text_plain_utf8, atoms.utf8_string, atoms.text_plain]
+        // Try only advertised aliases and only until one works. A refused
+        // text conversion may fall back to another text target, never to an
+        // image or a file read.
+        wanted.retain(|(_, target)| targets.contains(target));
+        let mut text = atoms
+            .text_targets()
             .into_iter()
-            .find(|wanted| targets.contains(wanted))
-        {
-            wanted.push((Conversion::Text, text));
-        }
-        if self.images
+            .chain([Atom::from(AtomEnum::STRING)])
+            .filter(|atom| targets.contains(atom))
+            .peekable();
+        if text.peek().is_some() {
+            wanted.extend(text.map(|atom| (Conversion::Text, atom)));
+        } else if self.images
             && let Some(image) = [atoms.image_png, atoms.image_jpeg, atoms.image_bmp]
                 .into_iter()
                 .find(|wanted| targets.contains(wanted))
         {
             wanted.push((Conversion::Png, image));
-        }
-        wanted.retain(|(_, target)| targets.contains(target));
-        // Text first, then an image: once text exists the image is never
-        // reached, exactly as before. Files are only ever ahead of both.
-        let first_text = wanted
-            .iter()
-            .position(|(conversion, _)| *conversion == Conversion::Text);
-        if let Some(index) = first_text {
-            wanted.truncate(index + 1);
         }
         wanted
     }
@@ -367,10 +410,13 @@ pub(crate) enum RemoteServe {
         kind: PendingKind,
     },
     FulfilPng {
+        ownership: Option<ClipboardReceiptGuard>,
         token: u64,
         png: Vec<u8>,
     },
     FulfilFiles {
+        // Staging retention and actual X11 ownership are separate decisions.
+        ownership: Option<ClipboardReceiptGuard>,
         token: u64,
         paths: Vec<std::path::PathBuf>,
         receipt: FileFulfilReceipt,
@@ -528,6 +574,8 @@ struct DeferredRequest {
 
 #[derive(Debug)]
 struct IncomingIncr {
+    /// Pin the first chunk's encoding for a polymorphic TEXT request.
+    encoding: Option<Atom>,
     bytes: Vec<u8>,
     oversized: bool,
 }
@@ -608,9 +656,7 @@ impl OfferedData {
     }
 
     fn payload_for(&self, atoms: &Atoms, target: Atom) -> Option<std::sync::Arc<[u8]>> {
-        let is_text = target == atoms.utf8_string
-            || target == atoms.text_plain_utf8
-            || target == atoms.text_plain;
+        let is_text = atoms.text_targets().contains(&target);
         match self {
             Self::Text(bytes) if is_text => Some(std::sync::Arc::clone(bytes)),
             #[cfg(feature = "remote-x11")]
@@ -642,27 +688,24 @@ impl OfferedData {
 
     fn payload_targets(&self, atoms: &Atoms) -> Vec<Atom> {
         match self {
-            Self::Text(_) => vec![atoms.utf8_string, atoms.text_plain_utf8, atoms.text_plain],
+            Self::Text(_) => atoms.text_targets().to_vec(),
             #[cfg(feature = "remote-x11")]
-            Self::PrivateText(_) => vec![
-                atoms.utf8_string,
-                atoms.text_plain_utf8,
-                atoms.text_plain,
-                atoms.password_hint,
-            ],
+            Self::PrivateText(_) => {
+                let mut targets = atoms.text_targets().to_vec();
+                targets.push(atoms.password_hint);
+                targets
+            }
             Self::Png(_) => vec![atoms.image_png],
             #[cfg(feature = "remote-x11")]
             Self::Files { .. }
             | Self::Pending {
                 kind: PendingKind::Files,
                 ..
-            } => vec![
-                atoms.gnome_copied_files,
-                atoms.uri_list,
-                atoms.utf8_string,
-                atoms.text_plain_utf8,
-                atoms.text_plain,
-            ],
+            } => {
+                let mut targets = vec![atoms.gnome_copied_files, atoms.uri_list];
+                targets.extend(atoms.text_targets());
+                targets
+            }
             #[cfg(feature = "remote-x11")]
             Self::Pending {
                 kind: PendingKind::Png,
@@ -1311,6 +1354,8 @@ impl Watcher {
             handoff_timestamp_probe: intern(&conn, "JWM_CLIPBOARD_HANDOFF_TIMESTAMP")?,
             utf8_string: intern(&conn, "UTF8_STRING")?,
             text_plain_utf8: intern(&conn, "text/plain;charset=utf-8")?,
+            text_plain_utf8_upper: intern(&conn, "text/plain;charset=UTF-8")?,
+            text: intern(&conn, "TEXT")?,
             text_plain: intern(&conn, "text/plain")?,
             image_png: intern(&conn, "image/png")?,
             image_jpeg: intern(&conn, "image/jpeg")?,
@@ -1626,15 +1671,20 @@ impl Watcher {
                 data: OfferedData::Pending { token, kind },
                 receipt: None,
             }),
-            RemoteServe::FulfilPng { token, png } => {
-                self.fulfil(token, OfferedData::Png(png.into()), None);
+            RemoteServe::FulfilPng {
+                token,
+                png,
+                ownership,
+            } => {
+                self.fulfil(token, OfferedData::Png(png.into()), None, ownership);
             }
             RemoteServe::FulfilFiles {
+                ownership,
                 token,
                 paths,
                 receipt,
             } => {
-                self.fulfil(token, OfferedData::files(&paths), Some(&receipt));
+                self.fulfil(token, OfferedData::files(&paths), Some(&receipt), ownership);
             }
             RemoteServe::Abandon { token } => self.abandon(token),
         }
@@ -1645,7 +1695,13 @@ impl Watcher {
     /// user copied something else meanwhile — is ignored: the late data must
     /// not take the clipboard back.
     #[cfg(feature = "remote-x11")]
-    fn fulfil(&mut self, token: u64, data: OfferedData, receipt: Option<&FileFulfilReceipt>) {
+    fn fulfil(
+        &mut self,
+        token: u64,
+        data: OfferedData,
+        receipt: Option<&FileFulfilReceipt>,
+        ownership: Option<ClipboardReceiptGuard>,
+    ) {
         let installed = install_remote_fulfil(
             token,
             data,
@@ -1653,8 +1709,23 @@ impl Watcher {
             &mut self.offered,
             receipt,
         );
-        if installed == Some(true) {
-            self.answer_deferred(true);
+        match installed {
+            Some(true) => {
+                // A local copy may have won before its SelectionClear arrived.
+                let owned = self.is_current_owner(self.window);
+                if owned && let Some(guard) = ownership {
+                    guard.owned();
+                }
+                self.answer_deferred(owned);
+            }
+            Some(false) => {
+                // Data beat the timestamp probe. Only acquire_pending_ownership
+                // can confirm that this offer actually reached CLIPBOARD.
+                if let Some(offer) = self.pending_offer.as_mut() {
+                    offer.receipt = ownership;
+                }
+            }
+            None => {}
         }
     }
 
@@ -2152,9 +2223,9 @@ impl Watcher {
             }
             return;
         }
-        // Ignore an old XFixes notification that was already queued when a
-        // newer local offer reacquired the selection.
-        if self.is_current_owner(self.window) {
+        // A burst can queue multiple owner changes. Do not start even a
+        // TARGETS conversion against a different owner than the event names.
+        if !self.is_current_owner(owner) {
             return;
         }
         #[cfg(feature = "remote-x11")]
@@ -2258,14 +2329,8 @@ impl Watcher {
             return None;
         }
         if event.property == x11rb::NONE {
-            // An owner may advertise a file list it then refuses to convert;
-            // its text form can still be shared.
-            #[cfg(feature = "remote-x11")]
-            if capture.conversion == Conversion::Files {
-                return self.try_next_candidate();
-            }
-            self.cancel_capture();
-            return None;
+            // A real owner can advertise a target and refuse its conversion.
+            return self.try_next_candidate();
         }
         if event.property != self.atoms.transfer {
             return None;
@@ -2301,6 +2366,7 @@ impl Watcher {
             let valid_announcement = reply.format == 32 && reply.value_len <= 1;
             if let Some(capture) = self.capture.as_mut() {
                 capture.incoming_incr = Some(IncomingIncr {
+                    encoding: None,
                     bytes: Vec::with_capacity(
                         announced
                             .and_then(|bytes| usize::try_from(bytes).ok())
@@ -2315,7 +2381,9 @@ impl Watcher {
             }
             return None;
         }
-        if reply.bytes_after != 0 {
+        // GetProperty counts 32-bit units and requests one extra unit to
+        // detect overflow. A cap+1..cap+4 reply can have no bytes_after.
+        if reply.bytes_after != 0 || reply.value.len() > cap {
             let _ = self.conn.delete_property(event.requestor, event.property);
             self.cancel_capture();
             return None;
@@ -2336,14 +2404,10 @@ impl Watcher {
                 None
             }
             Conversion::Text => {
-                if reply.type_ != event.target || reply.format != 8 {
-                    self.cancel_capture();
-                    return None;
+                if !self.atoms.accepts_property(event.target, reply.type_) || reply.format != 8 {
+                    return self.try_next_candidate();
                 }
-                self.cancel_capture();
-                String::from_utf8(reply.value)
-                    .ok()
-                    .map(CopiedClipboard::Text)
+                self.finish_text(reply.type_, reply.value)
             }
             Conversion::Png => {
                 if reply.type_ != event.target || reply.format != 8 {
@@ -2397,8 +2461,15 @@ impl Watcher {
         }
     }
 
+    fn finish_text(&mut self, encoding: Atom, bytes: Vec<u8>) -> Option<CopiedClipboard> {
+        let Some(text) = captured_text(encoding, bytes) else {
+            return self.try_next_candidate();
+        };
+        self.cancel_capture();
+        Some(CopiedClipboard::Text(text))
+    }
+
     /// Ask the owner for its next advertised form, or give up on this copy.
-    #[cfg(feature = "remote-x11")]
     fn try_next_candidate(&mut self) -> Option<CopiedClipboard> {
         let next = self.capture.as_mut().and_then(|capture| {
             if capture.fallbacks.is_empty() {
@@ -2709,6 +2780,13 @@ impl Watcher {
         offered
             .payload_for(&self.atoms, target)
             .is_some_and(|data| {
+                // For TEXT both direct and INCR properties name the actual
+                // encoding. SelectionNotify still identifies the request.
+                let target = if target == self.atoms.text {
+                    self.atoms.utf8_string
+                } else {
+                    target
+                };
                 if data.len() <= X11_DIRECT_PROPERTY_BYTES.min(self.property_payload_bytes) {
                     self.conn
                         .change_property8(
@@ -2949,7 +3027,13 @@ impl Watcher {
             Conversion::TargetList => 32,
             _ => 8,
         };
-        let valid_type = peek.type_ == target && peek.format == expected_format;
+        let valid_type = self.atoms.accepts_property(target, peek.type_)
+            && peek.format == expected_format
+            && capture
+                .incoming_incr
+                .as_ref()
+                .and_then(|incr| incr.encoding)
+                .is_none_or(|encoding| encoding == peek.type_);
 
         if peek.bytes_after == 0 {
             let _ = self.conn.delete_property(window, property);
@@ -2964,7 +3048,7 @@ impl Watcher {
                 self.cancel_capture();
                 return None;
             }
-            return self.finish_incoming_conversion(conversion, incoming.bytes);
+            return self.finish_incoming_conversion(conversion, peek.type_, incoming.bytes);
         }
 
         if conversion == Conversion::TargetList
@@ -3002,12 +3086,14 @@ impl Watcher {
         let cap = self.conversion_cap(conversion);
         if let Some(capture) = self.capture.as_mut() {
             if let Some(incoming) = capture.incoming_incr.as_mut() {
-                if reply.type_ != target
+                if reply.type_ != peek.type_
                     || reply.format != expected_format
+                    || reply.bytes_after != 0
                     || incoming.bytes.len().saturating_add(reply.value.len()) > cap
                 {
                     incoming.oversized = true;
                 } else if !incoming.oversized {
+                    incoming.encoding = Some(reply.type_);
                     incoming.bytes.extend_from_slice(&reply.value);
                 }
             }
@@ -3019,6 +3105,7 @@ impl Watcher {
     fn finish_incoming_conversion(
         &mut self,
         conversion: Conversion,
+        encoding: Atom,
         bytes: Vec<u8>,
     ) -> Option<CopiedClipboard> {
         match conversion {
@@ -3027,10 +3114,7 @@ impl Watcher {
                 self.cancel_capture();
                 None
             }
-            Conversion::Text => {
-                self.cancel_capture();
-                String::from_utf8(bytes).ok().map(CopiedClipboard::Text)
-            }
+            Conversion::Text => self.finish_text(encoding, bytes),
             Conversion::Png => {
                 let mime = self
                     .capture
@@ -3355,6 +3439,8 @@ mod tests {
             handoff_timestamp_probe: 11,
             utf8_string: 12,
             text_plain_utf8: 13,
+            text_plain_utf8_upper: 23,
+            text: 24,
             text_plain: 14,
             image_png: 15,
             image_jpeg: 16,
@@ -3471,7 +3557,10 @@ mod tests {
                 &atoms,
                 &[atoms.text_plain, atoms.text_plain_utf8, atoms.image_png]
             ),
-            vec![(Conversion::Text, atoms.text_plain_utf8)]
+            vec![
+                (Conversion::Text, atoms.text_plain_utf8),
+                (Conversion::Text, atoms.text_plain)
+            ]
         );
         assert!(
             !CaptureProfile {
@@ -3505,22 +3594,17 @@ mod tests {
     }
 
     #[cfg(feature = "backend-x11rb")]
-    fn receive_png(
+    fn receive_bytes(
         conn: &RustConnection,
         requestor: Window,
         clipboard: Atom,
-        image_png: Atom,
+        target: Atom,
+        encoding: Atom,
         incr: Atom,
         property: Atom,
     ) -> (Vec<u8>, Option<u32>) {
-        conn.convert_selection(
-            requestor,
-            clipboard,
-            image_png,
-            property,
-            x11rb::CURRENT_TIME,
-        )
-        .unwrap();
+        conn.convert_selection(requestor, clipboard, target, property, x11rb::CURRENT_TIME)
+            .unwrap();
         conn.flush().unwrap();
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -3530,7 +3614,7 @@ mod tests {
         loop {
             assert!(
                 std::time::Instant::now() < deadline,
-                "timed out receiving native image clipboard"
+                "timed out receiving native clipboard"
             );
             let Some(event) = conn.poll_for_event().unwrap() else {
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3550,7 +3634,7 @@ mod tests {
                         announced = Some(values[0]);
                         incremental = true;
                     } else {
-                        assert_eq!(reply.type_, image_png);
+                        assert_eq!(reply.type_, encoding);
                         return (reply.value, None);
                     }
                 }
@@ -3565,7 +3649,7 @@ mod tests {
                         .unwrap()
                         .reply()
                         .unwrap();
-                    assert_eq!(reply.type_, image_png);
+                    assert_eq!(reply.type_, encoding);
                     if reply.value.is_empty() {
                         return (bytes, announced);
                     }
@@ -3669,8 +3753,9 @@ mod tests {
         assert!(clipboard_owner.image_sender().send_png(expected.clone()));
         wait_for_selection_owner(&conn, clipboard);
 
-        let (actual, announced) =
-            receive_png(&conn, requestor, clipboard, image_png, incr, property);
+        let (actual, announced) = receive_bytes(
+            &conn, requestor, clipboard, image_png, image_png, incr, property,
+        );
         assert_eq!(announced, Some(expected.len() as u32));
         assert_eq!(actual, expected);
         drop(clipboard_owner);
@@ -4396,6 +4481,199 @@ mod tests {
         None
     }
 
+    #[test]
+    fn remote_text_encoding_and_retained_size_stay_bounded() {
+        use crate::backend::clipboard_offer::MAX_TEXT_BYTES;
+        let atoms = policy_atoms();
+        let latin1 = Atom::from(AtomEnum::STRING);
+        assert!(atoms.accepts_property(atoms.text, atoms.utf8_string));
+        assert!(atoms.accepts_property(atoms.text, latin1));
+        assert!(!atoms.accepts_property(atoms.utf8_string, latin1));
+        assert!(!atoms.accepts_property(atoms.text, atoms.image_png));
+        assert_eq!(captured_text(latin1, b"caf\xe9".to_vec()).unwrap(), "café");
+        assert!(captured_text(latin1, vec![0xe9; MAX_TEXT_BYTES / 2 + 1]).is_none());
+        assert!(captured_text(atoms.utf8_string, vec![b'x'; MAX_TEXT_BYTES + 1]).is_none());
+        let mut legal = Vec::with_capacity(MAX_TEXT_BYTES * 2);
+        legal.resize(MAX_TEXT_BYTES, b'x');
+        let text = captured_text(atoms.utf8_string, legal).unwrap();
+        assert_eq!(text.len(), MAX_TEXT_BYTES);
+        assert!(text.capacity() <= MAX_TEXT_BYTES);
+    }
+
+    #[cfg(all(feature = "backend-x11rb", feature = "remote-x11"))]
+    #[test]
+    fn remote_direct_text_one_unit_above_cap_does_not_close_the_next_copy() {
+        use crate::backend::clipboard_offer::{IsolatedXvfb, MAX_TEXT_BYTES};
+        let x11 = IsolatedXvfb::acquire();
+        let mut watcher = Watcher::new(
+            Some(x11.name()),
+            CaptureProfile {
+                capture_existing: false,
+                ..CaptureProfile::HISTORY
+            },
+        )
+        .unwrap();
+        let (conn, screen) = x11rb::connect(Some(x11.name())).unwrap();
+        let owner = input_only_window(&conn, conn.setup().roots[screen].root);
+        let utf8 = watcher.atoms.utf8_string;
+        let (tx, rx) = remote_mailbox::capture_channel();
+        for size in [MAX_TEXT_BYTES + 1, MAX_TEXT_BYTES + 4, MAX_TEXT_BYTES] {
+            // Drive both real X11 ends here so we can wait for a dropped
+            // capture to finish without relying on a timeout for success.
+            let mut started = false;
+            serve_fake_owner(&conn, owner, &[(utf8, vec![b'x'; size])], || {
+                if let Some(event) = watcher.conn.poll_for_event().unwrap() {
+                    if let Some(copy) = watcher.handle(&event) {
+                        assert!(tx.send(copy), "a local copy must not close the session");
+                    }
+                    started |= watcher.capture.is_some();
+                }
+                started && watcher.capture.is_none()
+            });
+            let received = rx.recv_timeout(std::time::Duration::ZERO).unwrap();
+            if size > MAX_TEXT_BYTES {
+                assert!(received.is_none());
+            } else {
+                assert!(
+                    matches!(received, Some(CopiedClipboard::Text(text)) if text.len() == size)
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "backend-x11rb", feature = "remote-x11"))]
+    #[test]
+    fn remote_text_falls_back_to_advertised_encodings_on_repeated_owner_changes() {
+        let x11 = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+        let (captures, _setter) =
+            RemoteClipboard::start(Some(x11.name()), remote_test_options()).unwrap();
+        let (conn, screen) = x11rb::connect(Some(x11.name())).unwrap();
+        let owner = input_only_window(&conn, conn.setup().roots[screen].root);
+        let upper = intern(&conn, "text/plain;charset=UTF-8").unwrap();
+        let lower = intern(&conn, "text/plain;charset=utf-8").unwrap();
+        let utf8 = intern(&conn, "UTF8_STRING").unwrap();
+        let latin1 = Atom::from(AtomEnum::STRING);
+        for (offers, expected) in [
+            (vec![(upper, "山河 🌿".as_bytes().to_vec())], "山河 🌿"),
+            (
+                vec![(lower, vec![0xff]), (utf8, "备用".as_bytes().to_vec())],
+                "备用",
+            ),
+            (vec![(latin1, b"caf\xe9".to_vec())], "café"),
+            (vec![(upper, "山河 🌿".as_bytes().to_vec())], "山河 🌿"),
+        ] {
+            let mut copied = None;
+            serve_fake_owner(&conn, owner, &offers, || {
+                copied = captures.recv_timeout(std::time::Duration::ZERO).unwrap();
+                copied.is_some()
+            });
+            assert_eq!(copied, Some(CopiedClipboard::Text(expected.to_owned())));
+        }
+    }
+
+    #[cfg(all(feature = "backend-x11rb", feature = "remote-x11"))]
+    #[test]
+    fn remote_text_serves_xwayland_plain_text_directly_and_incrementally() {
+        use crate::backend::clipboard_offer::{ClipboardReceiptStatus, IsolatedXvfb};
+        use std::time::{Duration, Instant};
+        let x11 = IsolatedXvfb::acquire();
+        let (_captures, setter) = RemoteClipboard::start(
+            Some(x11.name()),
+            RemoteClipboardOptions {
+                send: false,
+                ..remote_test_options()
+            },
+        )
+        .unwrap();
+        let (conn, screen) = x11rb::connect(Some(x11.name())).unwrap();
+        let requestor = input_only_window(&conn, conn.setup().roots[screen].root);
+        let selection = intern(&conn, "CLIPBOARD").unwrap();
+        let text = intern(&conn, "TEXT").unwrap();
+        let utf8 = intern(&conn, "UTF8_STRING").unwrap();
+        let upper = intern(&conn, "text/plain;charset=UTF-8").unwrap();
+        let property = intern(&conn, "JWM_TEST_PLAIN_TEXT").unwrap();
+        let incr = intern(&conn, "INCR").unwrap();
+        for value in ["中文 café\n".to_owned(), "中文 café\n".repeat(10_000)] {
+            let (receipt, result) = ClipboardReceiptGuard::tracked();
+            assert!(setter.send(RemoteServe::TrackedText {
+                text: value.clone(),
+                private: false,
+                receipt,
+            }));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while result.status() == ClipboardReceiptStatus::Pending && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(result.status(), ClipboardReceiptStatus::Owned);
+            for (target, encoding) in [(text, utf8), (upper, upper)] {
+                let (actual, announced) = receive_bytes(
+                    &conn, requestor, selection, target, encoding, incr, property,
+                );
+                assert_eq!(actual, value.as_bytes());
+                assert_eq!(announced.is_some(), value.len() > X11_DIRECT_PROPERTY_BYTES);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "backend-x11rb", feature = "remote-x11"))]
+    #[test]
+    fn receive_only_local_copy_wins_over_late_remote_file_completion() {
+        use crate::backend::clipboard_offer::ClipboardReceiptStatus;
+        use std::time::{Duration, Instant};
+        let x11 = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+        let (captures, setter) = RemoteClipboard::start(
+            Some(x11.name()),
+            RemoteClipboardOptions {
+                send: false,
+                ..remote_test_options()
+            },
+        )
+        .unwrap();
+        let (conn, screen) = x11rb::connect(Some(x11.name())).unwrap();
+        let local = input_only_window(&conn, conn.setup().roots[screen].root);
+        let selection = intern(&conn, "CLIPBOARD").unwrap();
+        let target = intern(&conn, "text/uri-list").unwrap();
+        let property = intern(&conn, "JWM_TEST_TAKEOVER").unwrap();
+        assert!(setter.send(RemoteServe::Announce {
+            token: 12,
+            kind: PendingKind::Files
+        }));
+        wait_for_selection_owner(&conn, selection);
+        conn.convert_selection(local, selection, target, property, x11rb::CURRENT_TIME)
+            .unwrap();
+        conn.set_selection_owner(local, selection, x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        // A refused deferred paste confirms the watcher observed the takeover.
+        let refused =
+            selection_notify_within(&conn, local, target, Duration::from_secs(3)).unwrap();
+        assert_eq!(refused.property, x11rb::NONE);
+        let receipt = FileFulfilReceipt::default();
+        let (ownership, result) = ClipboardReceiptGuard::tracked();
+        assert!(setter.send(RemoteServe::FulfilFiles {
+            ownership: Some(ownership),
+            token: 12,
+            paths: vec!["/stale".into()],
+            receipt: receipt.clone(),
+        }));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while result.status() == ClipboardReceiptStatus::Pending && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(result.status(), ClipboardReceiptStatus::Failed);
+        assert!(receipt.rejected_unpublished());
+        assert_eq!(
+            conn.get_selection_owner(selection)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .owner,
+            local
+        );
+        assert!(captures.recv_timeout(Duration::ZERO).unwrap().is_none());
+    }
+
     #[cfg(all(feature = "backend-x11rb", feature = "remote-x11"))]
     #[test]
     fn remote_profile_shares_a_file_managers_copy_as_files_and_links_as_text() {
@@ -4793,6 +5071,7 @@ mod tests {
         );
         // Data for an older announcement never answers it.
         assert!(setter.send(RemoteServe::FulfilFiles {
+            ownership: None,
             token: 6,
             paths: vec!["/stale".into()],
             receipt: FileFulfilReceipt::default(),
@@ -4800,6 +5079,7 @@ mod tests {
         assert!(selection_notify_within(&conn, requestor, gnome, wait).is_none());
         let paths = vec![std::path::PathBuf::from("/home/u/.cache/jwm/x/report.pdf")];
         assert!(setter.send(RemoteServe::FulfilFiles {
+            ownership: None,
             token: 7,
             paths,
             receipt: FileFulfilReceipt::default()

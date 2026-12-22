@@ -55,7 +55,9 @@
 
 ![新电脑已加入，默认选择 Done，不启用新的共享](images/remote-onboarding-joined.png)
 
-单次共享时，右上角的状态条会显示连接进度。**Waiting for viewer** 表示中继已登记这台电脑，**Reconnecting…** 表示正在重新连接中继。对方通过桌面验证后才会显示 **Viewer connected**，下方的 **View only**、**Pointer only** 或 **Control** 表示本次实际开放的权限。即使你允许控制，对方选择只读时也只能观看。
+单次共享时，右上角的状态条会显示连接进度。**Waiting for viewer** 表示中继已登记这台电脑，**Reconnecting…** 表示正在重新连接中继。对方通过桌面验证后才会显示 **Viewer connected**，下方显示双方实际启用的权限。**View only** 表示仅观看，**Pointer only** 表示只允许指针输入，**Control** 表示允许键鼠输入。
+
+剪贴板权限独立显示。**No input · Send copies** 表示对方不能操作键鼠，但能收到这台电脑新复制的内容。**Receive copies** 表示这台电脑只接收，**Copies both ways** 表示双向共享。对方在连接中关闭剪贴板共享并得到确认后，状态条会移除相应提示。
 
 **键盘输入会发往当前聚焦的窗口，即使它位于另一块屏幕上。** 被控端 **View only** 和 **Allow control** 都不会开启剪贴板、声音或额外的局域网监听。只想展示屏幕时选择 **View only**。
 
@@ -66,6 +68,22 @@
 要关闭后台共享，请在被控端打开 **Remote Control → Ctrl+J → Turn off background sharing…**，确认断开现有观看者并移除服务。密钥和连接仍会保留。自定义服务应通过原有管理方式维护。
 
 如果希望双方互相控制，可在办公室电脑上用另一个唯一 ID 发出新邀请，家里的电脑再按上面的步骤加入。每一端独立选择是否共享和允许输入。
+
+## 在远程电脑复制，在本机粘贴
+
+1. **远程电脑** 在 **Share one session… → Desktop access** 选择 **Control + send copies**。这会允许键鼠控制，并允许将文字和图片发往本机。只想让对方观看并接收内容，选 **Customize…**，关闭键鼠控制，在 **Clipboard…** 选择内容后选 **Send only**。
+2. **本机** 在 Remote Control 选中已保存的电脑，按 **F3** 或点 **Receive copies**，核对方向、内容和键鼠权限，点 **Connect once**。这次连接不会读取或回传本机剪贴板，也不会改动保存的设置。默认接收文字和图片。已保存的纯文字限制仍然有效，只有之前明确允许接收文件的配置才会请求文件。
+3. 连接后在远程应用里按 **Ctrl+C**。只读连接需要由远程电脑前的人操作复制。标题栏出现 **text ready to paste** 或 **image ready to paste** 时，切到本机应用按 **Ctrl+V**。如果远程窗口抓取了输入，先按 **Ctrl+Super+F12** 释放。多数终端用 **Ctrl+Shift+V** 粘贴。
+
+远程新复制的内容会替换本机剪贴板。连接前已复制的内容请在连上后重新复制一次。双方都需允许对应的方向和类型，标题显示剪贴板关闭时请先核对两端设置。建议在断开前粘贴，断开后能否直接粘贴取决于本机剪贴板管理器。如果 JWM 已记录这次复制，断开后可按 **Ctrl+Alt+V**，选中对应的历史条目，按 **Enter** 恢复后再粘贴。
+
+经常使用时，在本机按 **F2 → Clipboard… → Text only** 或 **Text and images**，再选 **Receive only** 保存。通过 SSH 连接也可直接运行以下命令。
+
+```sh
+jwm-remote ssh user@desktop --receive-clipboard
+```
+
+桌面剪贴板共享需要 X11。只收文字用 `--receive-clipboard=text`，包含文件用 `--receive-clipboard=all`。手机浏览器可按[手机远控指南](remote-phone.zh-CN.md)在 **传输** 中取回文字。
 
 ## 直连优先、文件和声音
 

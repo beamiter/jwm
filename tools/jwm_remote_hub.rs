@@ -16,6 +16,7 @@ pub(super) enum Hit {
     Select(usize),
     Quality(usize, isize),
     View(usize),
+    Receive(usize),
     Options(usize),
     Group(usize),
     Status(usize),
@@ -310,6 +311,14 @@ impl Layout {
             )
         })
     }
+    // Preserve the existing three targets on compact monitors. F3 is
+    // always available for a saved desktop, including below this width.
+    fn receive(&self) -> Option<Rect> {
+        let Rect(left, y, width, h) = self.footer(2);
+        let x = left.checked_sub(width + 8)?;
+        (x >= self.pad).then_some(Rect(x, y, width, h))
+    }
+
     fn footer(&self, from_right: usize) -> Rect {
         let wide = self.width >= 610;
         let right = self.width - self.pad;
@@ -474,6 +483,9 @@ impl Dialog<'_> {
                 if l.footer(1).contains(x, y) {
                     return Some(Hit::View(index));
                 }
+                if l.receive().is_some_and(|r| r.contains(x, y)) {
+                    return Some(Hit::Receive(index));
+                }
             }
         }
         if !(l.pad..self.width - l.pad).contains(&x) || y < l.top || y >= self.height - l.foot {
@@ -537,6 +549,7 @@ impl Dialog<'_> {
             Hit::Open(index) => return Some(Answer::Choice(index)),
             Hit::Options(index) => return Some(Answer::Options(index)),
             Hit::View(index) => return Some(Answer::View(index)),
+            Hit::Receive(index) => return Some(Answer::Receive(index)),
             Hit::Guide => return Some(Answer::Guide),
             Hit::Select(index) | Hit::Quality(index, _) => {
                 self.selected = self.matches.iter().position(|&i| i == index)?;
@@ -871,16 +884,29 @@ impl Dialog<'_> {
                 if wide { "Options   F2" } else { "Options" },
                 false,
             );
-            footer = if self.width >= 880 {
-                "Double-click to connect     Tab  Switch list     F1  Help     Esc  Close"
-            } else if self.width >= 720 {
-                "Tab  Switch list     Esc  Close"
-            } else if self.width >= 472 {
-                "Esc  Close"
+            limit = if let Some(rect) = l.receive() {
+                self.button(
+                    c,
+                    rect,
+                    Hit::Receive(index),
+                    if wide {
+                        "Receive copies  F3"
+                    } else {
+                        "Receive"
+                    },
+                    false,
+                );
+                rect.0
             } else {
-                ""
+                l.footer(2).0
+            }
+            .saturating_sub(6);
+            footer = match limit.saturating_sub(l.pad) {
+                320.. => "Tab  Switch list     F1  Help     Esc  Close",
+                185.. => "Tab  Next     Esc  Close",
+                85.. => "Esc  Close",
+                _ => "",
             };
-            limit = l.footer(2).0 - 6;
         } else if !self.matches.is_empty() && self.selected >= self.matches.len() {
             footer = "↑ ↓  Choose a computer    Esc  Clear";
         } else if self.hub.is_some() {
@@ -1036,10 +1062,13 @@ mod tests {
 
     #[test]
     fn compact_and_full_size_controls_fit_without_overlapping() {
-        for width in [320, 420, 529, 530, 609, 610, 700, 879, 880, 1040] {
+        for width in [
+            320, 407, 408, 420, 529, 530, 609, 610, 639, 640, 700, 879, 880, 1040,
+        ] {
             for height in [240, 354, 355, 416, 690] {
                 let l = Layout::new(width, height, true);
                 let mut controls = vec![l.search(), l.check()];
+                controls.extend(l.receive());
                 for i in 0..3 {
                     controls.extend([l.group(i), l.footer(i)]);
                     controls.extend(l.status(i));

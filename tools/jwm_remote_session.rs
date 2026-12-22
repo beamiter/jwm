@@ -45,8 +45,12 @@ pub(super) struct SessionArgs {
     #[arg(long)]
     control: bool,
     /// Share the clipboard with the X11 host when it also grants clipboard access.
-    #[arg(long)]
+    #[arg(long, group = "clipboard_consent")]
     clipboard: bool,
+    /// Receive new X11 host copies locally only. Defaults to text-images.
+    /// Use =text for text alone or =all to include files.
+    #[arg(long, group = "clipboard_consent", num_args = 0..=1, require_equals = true, default_missing_value = "text-images", value_name = "MODE", conflicts_with_all = ["clipboard_mode", "clipboard_direction"])]
+    receive_clipboard: Option<ClipboardMode>,
     /// Narrow shared content to text, text-images, or all.
     #[arg(long, default_value = "all", requires = "clipboard")]
     clipboard_mode: ClipboardMode,
@@ -54,7 +58,7 @@ pub(super) struct SessionArgs {
     #[arg(long, default_value = "both", requires = "clipboard")]
     clipboard_direction: ClipboardDirection,
     /// Largest shared file copy, such as 512M or 2G. Zero disables files.
-    #[arg(long, default_value = DEFAULT_CLIPBOARD_FILE_LIMIT, requires = "clipboard", value_name = "SIZE", value_parser = parse_clipboard_file_limit)]
+    #[arg(long, default_value = DEFAULT_CLIPBOARD_FILE_LIMIT, requires = "clipboard_consent", value_name = "SIZE", value_parser = parse_clipboard_file_limit)]
     clipboard_file_limit: u64,
     /// Base X keysym for release and clipboard restriction shortcuts.
     #[arg(long, default_value = DEFAULT_ESCAPE_KEY, value_name = "KEYSYM")]
@@ -375,6 +379,12 @@ fn drive(
 }
 
 pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
+    let (clipboard, clipboard_mode, clipboard_direction) = super::viewer_clipboard(
+        args.clipboard,
+        args.clipboard_mode,
+        args.clipboard_direction,
+        args.receive_clipboard,
+    );
     let wayland_control = args.control && args.viewer_backend == ViewerBackend::Wayland;
     let x11_control = args.control && args.viewer_backend == ViewerBackend::X11;
     if args.x11_parent_window.is_some() && args.viewer_backend != ViewerBackend::X11 {
@@ -384,7 +394,7 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
         )
         .into());
     }
-    if args.clipboard && args.viewer_backend != ViewerBackend::X11 {
+    if clipboard && args.viewer_backend != ViewerBackend::X11 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Clipboard sharing requires the X11 viewer",
@@ -392,7 +402,7 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
         .into());
     }
     if args.reconnect_attempts != 0
-        && (args.viewer_backend != ViewerBackend::X11 || args.control || args.clipboard)
+        && (args.viewer_backend != ViewerBackend::X11 || args.control || clipboard)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -447,9 +457,9 @@ pub(super) fn run(args: SessionArgs) -> RemoteResult<()> {
         view_only: !args.control,
         grab_input: x11_control,
         seamless_input: x11_control.then_some(SeamlessInput::Click),
-        clipboard: args.clipboard,
-        clipboard_mode: args.clipboard_mode,
-        clipboard_direction: args.clipboard_direction,
+        clipboard,
+        clipboard_mode,
+        clipboard_direction,
         clipboard_file_limit: args.clipboard_file_limit,
         frame_limits: Default::default(),
         escape_key: args.escape_key,
@@ -533,6 +543,7 @@ mod tests {
         for ineligible in [
             &["--control"][..],
             &["--clipboard"],
+            &["--receive-clipboard"],
             &["--viewer-backend", "wayland"],
         ] {
             let argv = base
@@ -561,6 +572,31 @@ mod tests {
             panic!("managed session command expected");
         };
         assert!(!args.clipboard);
+
+        for conflict in [
+            "--clipboard",
+            "--clipboard-mode=all",
+            "--clipboard-direction=both",
+        ] {
+            assert!(
+                crate::Cli::try_parse_from(
+                    base.into_iter().chain(["--receive-clipboard", conflict])
+                )
+                .is_err(),
+                "unexpectedly accepted {conflict}"
+            );
+        }
+        let crate::Command::Session(receive) = crate::Cli::try_parse_from(
+            base.into_iter()
+                .chain(["--receive-clipboard=all", "--clipboard-file-limit=32M"]),
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("managed session command expected");
+        };
+        assert_eq!(receive.receive_clipboard, Some(ClipboardMode::All));
+        assert_eq!(receive.clipboard_file_limit, 32 * 1024 * 1024);
 
         let selectors = [
             ["--clipboard-mode", "text-images"],

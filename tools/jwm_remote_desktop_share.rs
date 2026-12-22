@@ -1,7 +1,7 @@
 //! Explicit X11 sharing after enrollment. A one-session host belongs to the
 //! stop strip. Only a separate, confirmed choice can install a user service.
 use super::*;
-use crate::access_ui::Clipboard;
+use crate::access_ui::{Clipboard, Side};
 use crate::child::Foreground;
 use crate::phone::lock::LockGuard;
 use jwm::remote::x11_capture::{CaptureArea, active_monitors};
@@ -22,6 +22,7 @@ fn desktop_access() -> RemoteResult<Option<Sharing>> {
         &[
             "View only  |  Keep keyboard, mouse and clipboard private".to_owned(),
             "Allow control  |  Keyboard and mouse, no clipboard".to_owned(),
+            "Control + send copies  |  Keyboard and mouse · Send text and images to the viewer only".to_owned(),
             "Customize…  |  Input, clipboard, file copies, sound and LAN + relay".to_owned(),
         ],
     )? {
@@ -29,6 +30,13 @@ fn desktop_access() -> RemoteResult<Option<Sharing>> {
         Some(1) => {
             return Ok(Some(Sharing {
                 input: true,
+                ..access
+            }));
+        }
+        Some(2) => {
+            return Ok(Some(Sharing {
+                input: true,
+                clipboard: Clipboard::SEND_COPIES,
                 ..access
             }));
         }
@@ -46,7 +54,7 @@ fn desktop_access() -> RemoteResult<Option<Sharing>> {
                     "Off"
                 }
             ),
-            format!("Clipboard…  |  {}", access.clipboard.summary()),
+            format!("Clipboard…  |  {}", access.clipboard.summary(Side::Desktop)),
             format!(
                 "LAN + relay  |  {}",
                 access
@@ -66,7 +74,7 @@ fn desktop_access() -> RemoteResult<Option<Sharing>> {
         match index {
             0 => access.input = !access.input,
             1 => {
-                access.clipboard.choose(true)?;
+                access.clipboard.choose(Side::Desktop, true)?;
             }
             2 if access.lan.is_some() => access.lan = None,
             2 => {
@@ -245,7 +253,7 @@ pub(super) fn offer(dir: &Path, target: &RelayTarget, joined: bool) -> RemoteRes
     };
     let mut message = format!(
         "{duration}\n{scope}\n{access}\n{}\n{}",
-        clipboard.summary(),
+        clipboard.summary(Side::Desktop),
         target.as_str()
     );
     if audio {

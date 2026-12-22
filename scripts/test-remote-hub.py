@@ -477,9 +477,36 @@ def run(binary, work, screenshots, jwm):
         close_viewer()
         cmd(binary, 'profile', 'remove', 'auto-fit')
         assert cmd(binary, 'profile', 'show', 'studio') == original
+        # F3 requests only new copies from this desktop for one session.
+        # Enter alone cancels. The pointer action must preserve the same
+        # filtered target, including after returning from the confirmation.
+        wait_for('clipboard host', lambda: log('host').count('registered at relay') >= 6, host)
+        cmd(binary, 'profile', 'save', 'multi-path', '--', 'connect', *route)
+        multi = cmd(binary, 'profile', 'show', 'multi-path')
+        picker = start('receive', 'pick')
+        dialog()
+        send('type', 'no-such-computer')
+        send('key', 'F3', 'ctrl+u')
+        dialog()
+        send('type', 'multi-path')
+        send('key', 'F3')
+        snapshot(dialog('Receive copies here?'), 'receive-review')
+        send('key', 'Return')
+        win = dialog()
+        assert 'connected;' not in log('receive')
+        assert cmd(binary, 'profile', 'show', 'multi-path') == multi
+        snapshot(win, 'receive-hub')
+        h = screen.create_resource_object('window', int(win)).get_geometry().height
+        send('mousemove', '--window', win, '498', str(h - 33), 'click', '1')
+        dialog('Receive copies here?')
+        send('key', 'Tab', 'Return')
+        wait_for('receive only', lambda: 'clipboard text + images, from host' in log('receive'),
+                 picker, host)
+        close_viewer()
+        assert cmd(binary, 'profile', 'show', 'multi-path') == multi
+        assert cmd(binary, 'profile', 'show', 'studio') == original
         # Settings reached through the unified Devices view keep display,
         # credentials, quality and permissions unrelated to this change.
-        cmd(binary, 'profile', 'save', 'multi-path', '--', 'connect', *route)
         picker = start('devices', 'pick')
         dialog()
         for action in ('network route', 'clipboard'):
@@ -661,7 +688,7 @@ def run(binary, work, screenshots, jwm):
         snapshot(dialog(), 'compact')
         send('key', 'Escape')
         assert picker.wait(timeout=10) == 0
-        print('Hub shortcuts, status filters, diagnostics, retry, safe edits, viewer and compact layout passed.')
+        print('Hub shortcuts, status filters, diagnostics, retry, receive-only clipboard, safe edits, viewer and compact layout passed.')
 
 
 if __name__ == '__main__':

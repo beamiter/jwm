@@ -13,7 +13,12 @@ pub enum ShareProgress {
     Reconnecting,
     Waiting,
     Verifying,
-    Connected { pointer: bool, keyboard: bool },
+    Connected {
+        pointer: bool,
+        keyboard: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard: Option<crate::remote::clipboard_policy::ClipboardDirection>,
+    },
 }
 
 /// Occupancy of a desktop ID. Older relays only report presence.

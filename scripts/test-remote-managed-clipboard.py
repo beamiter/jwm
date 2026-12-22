@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify managed X11 clipboard consent and file progress on owned displays."""
+"""Verify managed X11 clipboard consent, text delivery and files on owned displays."""
 import argparse
 from contextlib import ExitStack
 import hashlib
@@ -12,6 +12,9 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+HERE = Path(__file__).resolve().parent
 
 
 def require(condition, message):
@@ -50,9 +53,102 @@ def digest(path):
         return hashlib.file_digest(copied, 'sha256').hexdigest()
 
 
+# 3x2 solid RGBA image. Native PNG copies keep their exact encoded bytes.
+PNG = bytes.fromhex(
+    '89504e470d0a1a0a0000000d49484452000000030000000208060000009d74661a'
+    '0000001349444154789c63d44f9cfe9f010a98189000003178022ab4e85c010000'
+    '000049454e44ae426082')
+
+
+class Selection:
+    """Real foreground X11 owners, only on this trial's private displays."""
+
+    def __init__(self, side, display, env, start):
+        self.side = side
+        self.env = env | {'DISPLAY': display}
+        self.start = start
+        self.command = ['xclip', '-selection', 'clipboard', '-t']
+        self.serial = 0
+
+    def paste(self, target='UTF8_STRING'):
+        result = subprocess.run(self.command + [target, '-o'], env=self.env, capture_output=True, timeout=3)
+        return result.stdout if result.returncode == 0 else None
+
+    def copy(self, value, target='UTF8_STRING', *, private=False):
+        self.serial += 1
+        # Permit one payload read by this probe. A second payload read or
+        # an ownership change makes xclip exit and fails the isolation check.
+        limits = ['-loops', '2'] if private else []
+        owner = self.start(f'{self.side}-{self.serial}', self.command + [target, '-quiet', '-i'] + limits,
+                           self.env, stdin=subprocess.PIPE)
+        owner.stdin.write(value)
+        owner.stdin.close()
+        wait_for(self.side + ' ownership', lambda: self.paste(target) == value, owner)
+        return owner
+
+
+def assert_isolated(*actors):
+    # Keep the foreground owners alive through the startup/copy window.
+    # Unexpected read attempts consume xclip's request budget and end it.
+    until = time.monotonic() + .3
+    wait_for('receive-only isolation', lambda: time.monotonic() >= until, *actors)
+
+
+def check_copies(remote, local, actors, direction, mode):
+    text = '台北 → Zürich 🚄\n  第二行\tend  \n'.encode()
+
+    def deliver(source, destination, value):
+        owner = source.copy(value)
+        wait_for(destination.side + ' exact UTF-8 paste',
+                 lambda: destination.paste() == value, *actors, owner)
+
+    if direction == 'both':
+        # The host explicitly copies A after B. A stale echo-suppression
+        # fingerprint used to discard that last copy and leave B behind.
+        deliver(local, remote, text)
+        deliver(remote, local, b'new host clipboard')
+        deliver(remote, local, text)
+        return {'recopied_after_intervening_copy': True}
+
+    def ready_copy(value, target, kind):
+        owner = remote.copy(value, target)
+        label = kind + ' ready to paste'
+
+        def advertised():
+            return subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', label],
+                                  env=local.env, capture_output=True, timeout=3).returncode == 0
+
+        wait_for(label, advertised, *actors, owner)
+        require(local.paste(target) == value, label + ' announced before native paste succeeded')
+        return owner
+
+    if mode == 'text-images':
+        ready_copy(PNG, 'image/png', 'image')
+    else:
+        # On reconnect the grant excludes images. A TARGETS query is
+        # allowed, but the native watcher must leave the PNG data alone.
+        image_owner = remote.copy(PNG, 'image/png', private=True)
+        assert_isolated(*actors, image_owner)
+    original = ready_copy(text, 'UTF8_STRING', 'text')
+    private = local.copy(b'local copy must not travel', private=True)
+    assert_isolated(*actors, original, private)
+    require(remote.paste() == text, 'viewer copy replaced the host clipboard')
+    deliver(remote, local, text)
+    # Publish each replacement locally, without waiting for transport.
+    # Only the last value is required to make it through a coalescing queue.
+    for generation in range(12):
+        remote.copy(f'rapid-{generation}'.encode())
+    final = '最后一项 🐚\n'.encode() * 4096
+    deliver(remote, local, final)
+    require(local.paste() == final, 'second paste diverged from last remote copy')
+    return {'confirmed_paste': mode, 'png_payload': 'preserved' if mode == 'text-images' else 'not read',
+            'private_ownership_preserved': True,
+            'recopy_after_local_override': True,
+            'rapid_copies': 12, 'final_utf8_bytes': len(final)}
+
+
 def run(binary, directory, scenario):
-    fixtures = Path(__file__).resolve().parent
-    launch = runpy.run_path(str(fixtures / 'test-remote-viewer-e2e.py'))['launch']
+    launch = runpy.run_path(str(HERE / 'test-remote-viewer-e2e.py'))['launch']
     env = {key: value for key, value in os.environ.items()
            if key not in ('DISPLAY', 'XAUTHORITY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET')
            and not key.startswith('JWM_REMOTE_')}
@@ -62,11 +158,27 @@ def run(binary, directory, scenario):
         cleanup.callback(stop, host_x)
         viewer_x, viewer_display = launch()
         cleanup.callback(stop, viewer_x)
+
+        def session(work, *, reconnect=False):
+            return run_session(binary, work, scenario, env, host_display, viewer_display, reconnect=reconnect)
+
+        result = session(directory)
+        if scenario == 'from-host-copies':
+            # Managed clipboard sessions explicitly disallow automatic retries.
+            # Start a fresh session against the same two isolated X servers.
+            again = directory / 'reconnected'
+            again.mkdir(mode=0o700)
+            result['reconnected'] = session(again, reconnect=True)
+        return result
+
+
+def run_session(binary, directory, scenario, env, host_display, viewer_display, *, reconnect):
+    with ExitStack() as cleanup:
         host_cache = directory / 'host-cache'
         viewer_cache = directory / 'viewer-cache'
         for cache in (host_cache, viewer_cache):
             cache.mkdir(mode=0o700)
-        env['JWM_REMOTE_CLIPBOARD_BULK_KBIT'] = '6000'
+        env = env | {'JWM_REMOTE_CLIPBOARD_BULK_KBIT': '6000'}
         host_env = env | {'XDG_CACHE_HOME': str(host_cache)}
         viewer_env = env | {'XDG_CACHE_HOME': str(viewer_cache)}
         key = directory / 'session.key'
@@ -81,9 +193,21 @@ def run(binary, directory, scenario):
             cleanup.callback(stop, process)
             return process
 
-        from_host = scenario == 'from-host-transfer'
+        from_host = scenario in ('from-host-transfer', 'from-host-copies')
+        testing_copies = scenario in ('from-host-copies', 'both-text')
+        if testing_copies:
+            remote = Selection('remote', host_display, host_env, start)
+            local = Selection('local', viewer_display, viewer_env, start)
+            if from_host:
+                before = [remote.copy(b'preexisting remote', private=True),
+                          local.copy(b'preexisting local', private=True)]
         transferring = scenario in ('to-host-transfer', 'from-host-transfer')
-        host_direction = 'from-host' if from_host or scenario == 'direction-mismatch' else 'to-host'
+        direction = 'from-host' if from_host else 'to-host'
+        if scenario == 'both-text':
+            direction = 'both'
+        host_direction = 'from-host' if scenario == 'direction-mismatch' else direction
+        if testing_copies:
+            host_direction = 'both'  # the viewer alone narrows this grant
         host_grant = [] if scenario == 'no-host-consent' else [
             '--allow-clipboard', '--clipboard-direction', host_direction, '--clipboard-file-limit', '12M']
         host = start('host', [binary, 'host', '--display', host_display,
@@ -95,15 +219,20 @@ def run(binary, directory, scenario):
             # Bound the data path long enough to observe active progress through
             # the helper's periodic snapshots. The proxy forwards opaque records.
             direction_flag = '--s2c-bytes-per-second' if from_host else '--c2s-bytes-per-second'
-            proxy = start('proxy', [sys.executable, '-B', fixtures / 'remote-fault-proxy.py',
+            proxy = start('proxy', [sys.executable, '-B', HERE / 'remote-fault-proxy.py',
                                     '--upstream-host', '127.0.0.1', '--upstream-port', endpoint.rsplit(':', 1)[1],
                                     '--max-connections', '1', '--chunk-bytes', '16384', direction_flag, '1000000'], env)
             listener = wait_for('private proxy listener', lambda: records(directory / 'proxy.stdout'), host, proxy)[0]
             require(listener['listening'][0] == '127.0.0.1', 'proxy must remain on loopback')
             endpoint = f"127.0.0.1:{listener['listening'][1]}"
-        direction = 'from-host' if from_host else 'to-host'
         consent = ['--clipboard', '--clipboard-direction', direction, '--clipboard-file-limit', '16M',
                    '--escape-key', 'Pause']
+        if scenario == 'from-host-copies':
+            mode = 'text' if reconnect else 'text-images'
+            consent = ['--receive-clipboard=text' if reconnect else '--receive-clipboard']
+        elif scenario == 'both-text':
+            mode = 'text'
+            consent += ['--clipboard-mode', mode]
         viewer = start('viewer', [binary, 'session', endpoint, '--display', viewer_display,
                                   '--window-size', '640x400', '--jpeg', '--key-file', key]
                        + ([] if scenario == 'no-viewer-consent' else consent), viewer_env,
@@ -120,7 +249,13 @@ def run(binary, directory, scenario):
 
         current = snapshot(lambda entry: entry['state'] == 'viewing' and entry['catalog'], 'first presentation')
         result = {'scenario': scenario, 'initial_clipboard': current['clipboard']}
-        if not transferring:
+        if testing_copies:
+            require(current['clipboard'] == {'mode': mode, 'direction': direction,
+                    'file_limit_bytes': '0', 'transfer': None}, 'clipboard permissions differ')
+            if from_host:
+                assert_isolated(host, viewer, *before)
+            result.update(check_copies(remote, local, (host, viewer), direction, mode))
+        elif not transferring:
             require(current['clipboard'] == {'mode': None, 'direction': None,
                     'file_limit_bytes': '0', 'transfer': None}, 'clipboard unexpectedly enabled')
         else:
@@ -195,6 +330,8 @@ def run(binary, directory, scenario):
                     and switched['clipboard'] == narrower, 'source switch changed clipboard policy')
             result['switch_preserved_narrowing'] = True
 
+        if testing_copies:
+            last = local.paste()
         send({'command': 'disconnect', 'request': 2})
         result['viewer_exit'] = viewer.wait(timeout=10)
         result['host_exit'] = host.wait(timeout=10)
@@ -202,6 +339,9 @@ def run(binary, directory, scenario):
         require(final['state'] == 'closed' and final['clipboard'] is None
                 and result['viewer_exit'] == result['host_exit'] == 0, 'session did not close cleanly')
         result['closed_snapshot_cleared'] = True
+        if testing_copies:
+            # Informational only. Bare Xvfb has no CLIPBOARD_MANAGER.
+            result['retained_after_close'] = last is not None and local.paste() == last
         return result
 
 
@@ -209,10 +349,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
     parser.add_argument('--output', type=Path, required=True, help='directory for private run logs')
+    scenarios = ('no-viewer-consent', 'no-host-consent', 'direction-mismatch',
+                 'to-host-transfer', 'from-host-transfer', 'from-host-copies', 'both-text')
+    parser.add_argument('--scenario', choices=scenarios, help='run only the selected trial')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     results = []
-    for scenario in ('no-viewer-consent', 'no-host-consent', 'direction-mismatch', 'to-host-transfer', 'from-host-transfer'):
+    for scenario in ([args.scenario] if args.scenario else scenarios):
         directory = Path(tempfile.mkdtemp(prefix=f'{scenario}-', dir=args.output))
         results.append(run(args.binary.resolve(strict=True), directory, scenario))
     print(json.dumps({'binary_sha256': digest(args.binary), 'trials': results}, indent=2))
