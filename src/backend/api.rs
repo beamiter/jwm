@@ -1495,7 +1495,7 @@ impl SystemUiHitTarget {
 
 impl SystemUiOverlay {
     /// Key labels depend on the visible extent, not selection or scroll origin.
-    #[cfg(any(test, feature = "x11-backends", feature = "backend-wayland-udev"))]
+    #[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
     pub(crate) fn picker_metrics(&self) -> Option<(SystemUiPicker, usize, usize)> {
         let scroll = self.scroll?;
         if self.locked || self.preview_actions || scroll.total == 0 {
