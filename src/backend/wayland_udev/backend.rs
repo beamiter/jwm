@@ -1331,6 +1331,7 @@ impl WindowOps for WaylandWindowOps {
         unsafe {
             self.with_state_mut(|state| {
                 let serial = SCOUNTER.next_serial();
+                state.pending_x11_keyboard_focus = None;
                 if let Some(surface) = state.surface_for_window(_win) {
                     // Don't focus surfaces belonging to the IME client — doing so
                     // triggers deactivate_input_method and kills the candidate popup.
@@ -1339,7 +1340,23 @@ impl WindowOps for WaylandWindowOps {
                             return;
                         }
                     }
-                    state.set_keyboard_focus(Some(surface), serial);
+                    if state.x11_surfaces.contains_key(&_win) {
+                        state.focus_managed_x11_window(_win, surface, serial);
+                    } else {
+                        state.set_keyboard_focus(Some(surface), serial);
+                    }
+                } else if !state.session_locked
+                    && state
+                        .x11_surfaces
+                        .get(&_win)
+                        .is_some_and(|x11| !x11.is_override_redirect())
+                {
+                    let predecessor = state
+                        .seat
+                        .get_keyboard()
+                        .and_then(|keyboard| keyboard.current_focus())
+                        .map(|surface| surface.id());
+                    state.pending_x11_keyboard_focus = Some((_win, predecessor));
                 }
             });
         }
@@ -1349,6 +1366,7 @@ impl WindowOps for WaylandWindowOps {
     fn set_input_focus_root(&self) -> Result<(), BackendError> {
         unsafe {
             self.with_state_mut(|state| {
+                state.pending_x11_keyboard_focus = None;
                 let serial = SCOUNTER.next_serial();
                 if let Some(kbd) = state.seat.get_keyboard() {
                     kbd.set_focus(state, None, serial);
