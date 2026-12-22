@@ -208,6 +208,19 @@ impl ServeQueue {
             value.reject_unpublished();
             return true;
         }
+        // The display thread may still be doing a selection conversion.
+        // Coalesce only consecutive public text snapshots. Private phone
+        // offers and transfer controls retain independent completion order.
+        if matches!(value, RemoteServe::TrackedText { private: false, .. })
+            && state.restriction.is_none()
+            && matches!(
+                state.queue.back(),
+                Some((RemoteServe::TrackedText { private: false, .. }, _))
+            )
+            && let Some((_, previous)) = state.queue.pop_back()
+        {
+            state.bytes -= previous;
+        }
         let Some(bytes) = bytes.filter(|bytes| {
             state.queue.len() < MAX_COMMANDS && *bytes <= MAX_RETAINED_BYTES - state.bytes
         }) else {
@@ -295,6 +308,7 @@ mod tests {
         let first = FileFulfilReceipt::default();
         let queued = FileFulfilReceipt::default();
         let command = |receipt| RemoteServe::FulfilFiles {
+            ownership: None,
             token: 1,
             paths: vec!["/test".into()],
             receipt,
@@ -340,6 +354,44 @@ mod tests {
         drop(receiver);
         assert!(!sender.send(CopiedClipboard::Text("gone".into())));
     }
+    #[test]
+    fn adjacent_remote_text_releases_superseded_receipts_without_crossing_other_offers() {
+        use crate::backend::clipboard_offer::{ClipboardReceiptGuard, ClipboardReceiptStatus};
+        let queue = ServeQueue::default();
+        let send = |n: usize, private| {
+            let (receipt, result) = ClipboardReceiptGuard::tracked();
+            assert!(queue.send(RemoteServe::TrackedText {
+                text: n.to_string(),
+                private,
+                receipt
+            }));
+            result
+        };
+        let private = send(0, true);
+        let first = send(1, false);
+        assert!(queue.send(RemoteServe::Abandon { token: 3 }));
+        let mut previous = send(2, false);
+        for n in 3..1000 {
+            let receipt = send(n, false);
+            assert_eq!(previous.status(), ClipboardReceiptStatus::Failed);
+            previous = receipt;
+        }
+        assert_eq!(first.status(), ClipboardReceiptStatus::Pending);
+        assert_eq!(private.status(), ClipboardReceiptStatus::Pending);
+        assert!(matches!(
+            queue.pop(),
+            Some(RemoteServe::TrackedText { private: true, .. })
+        ));
+        assert!(matches!(queue.pop(), Some(RemoteServe::TrackedText {text, ..}) if text == "1"));
+        assert!(matches!(
+            queue.pop(),
+            Some(RemoteServe::Abandon { token: 3 })
+        ));
+        assert!(matches!(queue.pop(), Some(RemoteServe::TrackedText {text, ..}) if text == "999"));
+        assert_eq!(lock(&queue.0).bytes, 0);
+        assert!(!queue.aborted());
+    }
+
     #[test]
     fn full_queue_reserves_sticky_abort_and_drops_all_payloads() {
         let queue = ServeQueue::default();
@@ -428,6 +480,7 @@ mod tests {
             kind: super::super::PendingKind::Png
         }));
         assert!(queue.send(RemoteServe::FulfilPng {
+            ownership: None,
             token: 1,
             png: vec![1, 2, 3]
         }));
@@ -468,6 +521,7 @@ mod restriction_tests {
         let queue = ServeQueue::default();
         let receipt = FileFulfilReceipt::default();
         assert!(queue.send(RemoteServe::FulfilFiles {
+            ownership: None,
             token: 1,
             paths: vec!["/tmp/restriction-never-published".into()],
             receipt: receipt.clone()
@@ -498,6 +552,7 @@ mod restriction_tests {
         }
         let late = FileFulfilReceipt::default();
         assert!(queue.send(RemoteServe::FulfilFiles {
+            ownership: None,
             token: 1,
             paths: vec![],
             receipt: late.clone()
