@@ -15,6 +15,8 @@ function encode(bytes) {
 export function mount(request, imageSize) {
   const panel = $("transfer-panel");
   const text = $("clipboard-text");
+  const preview = $("clipboard-preview");
+  const result = $("clipboard-result");
   const picker = $("upload-picker");
   const progress = $("file-progress");
   const save = $("save-file");
@@ -61,6 +63,7 @@ export function mount(request, imageSize) {
     } catch (error) {
       if (handlers.signal.aborted) return;
       const errors = {
+        204: "没有可读取的文字，可能是受保护的内容或超过 32 KiB",
         401: "连接已到期，请重连", 403: "这台电脑未授予此权限", 404: "找不到文件，请刷新发件箱",
         409: "收件箱已有同名文件，或文件已变化。请改名或刷新后重试。",
         413: "超过大小或会话传输上限", 422: "文字或文件名无效，请检查后再试",
@@ -76,7 +79,84 @@ export function mount(request, imageSize) {
     }
   }
 
+  function clipboardOpen() {
+    return !handlers.signal.aborted && !document.hidden && $("session-info").open
+      && !panel.hidden && !$("clipboard-tools").hidden;
+  }
+
+  function clearPreview() {
+    preview.hidden = true;
+    result.value = "";
+  }
+
+  // Start the write inside the tap, before awaiting the network. WebKit
+  // requires this even when the text must be fetched asynchronously.
+  async function copyToPhone(value) {
+    try {
+      const clipboard = navigator.clipboard;
+      if (typeof value !== "string" && clipboard?.write && typeof ClipboardItem !== "undefined") {
+        const blob = value.then(text => new Blob([text], { type: "text/plain" }));
+        // Permission can be denied before the browser observes the item.
+        // The original request still reports its own error in run().
+        blob.catch(() => {});
+        await clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+      } else {
+        const content = typeof value === "string" ? value : await value;
+        if (!clipboardOpen()) return false;
+        await clipboard.writeText(content);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function manualCopy() {
+    result.focus();
+    result.select();
+    message("未能自动复制，点“复制到手机”重试，或长按选中文字复制");
+  }
+
+  function receive(copy) {
+    if (!clipboardOpen()) return;
+    run(async api => {
+      clearPreview();
+      message("正在读取电脑剪贴板…");
+      const pending = api("/clipboard", { op: "read" }).then(data => {
+        if (!clipboardOpen()) throw new Error();
+        const value = data?.text;
+        if (typeof value !== "string" || !value || value.includes("\0")
+            || new TextEncoder().encode(value).length > textLimit) {
+          throw Object.assign(new Error(), { code: 204 });
+        }
+        return value;
+      });
+      const written = copy && copyToPhone(pending);
+      const value = await pending;
+      const copied = await written;
+      if (!clipboardOpen()) return;
+      if (copied) return message("已复制到手机，可在其他应用粘贴");
+      result.value = value;
+      preview.hidden = false;
+      if (copy) manualCopy();
+      else message("已取回，点“复制到手机”可在其他应用粘贴");
+      // Keep the retry button above the sticky status on short screens.
+      preview.scrollIntoView({ block: "nearest" });
+    });
+  }
+  on("clipboard-receive", "click", () => receive(true));
+  on("clipboard-get", "click", () => receive(false));
+  on("clipboard-copy", "click", () => {
+    if (!clipboardOpen() || preview.hidden || !result.value) return;
+    run(async () => {
+      const copied = await copyToPhone(result.value);
+      if (!clipboardOpen()) return;
+      if (copied) message("已复制到手机，可在其他应用粘贴");
+      else manualCopy();
+    });
+  });
   on("clipboard-send", "click", () => {
+    if (!clipboardOpen()) return;
     const value = text.value;
     if (!value) return message("请先输入或粘贴文字");
     if (new TextEncoder().encode(value).length > textLimit) return message("文字超过 32 KiB");
@@ -84,25 +164,6 @@ export function mount(request, imageSize) {
       await api("/clipboard", { op: "write", text: value });
       message("已发送到电脑剪贴板，在电脑中粘贴即可");
     });
-  });
-  on("clipboard-get", "click", () => run(async api => {
-    const data = await api("/clipboard", { op: "read" });
-    if (!data?.text) return message("没有可读取的文字，可能是受保护的内容或超过 32 KiB");
-    text.value = data.text;
-    message("已取回，点“复制到手机”可在其他应用粘贴");
-  }));
-  on("clipboard-copy", "click", async () => {
-    if (!text.value) return message("请先取回或输入文字");
-    try {
-      await navigator.clipboard.writeText(text.value);
-      if (!handlers.signal.aborted) message("已复制到手机");
-    } catch {
-      if (!handlers.signal.aborted) {
-        text.focus();
-        text.select();
-        message("请长按选中文字并复制");
-      }
-    }
   });
   on("upload-file", "click", () => picker.click());
   on("upload-picker", "change", () => {
@@ -182,6 +243,7 @@ export function mount(request, imageSize) {
     task = null;
     busy(false);
     cleanFile();
+    clearPreview();
     picker.value = text.value = "";
     outbox.replaceChildren();
     message("");

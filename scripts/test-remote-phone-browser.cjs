@@ -9,7 +9,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const origin = 'https://phone.invalid';
 const assets = new Map([['/', 'index.html'], ['/connect', 'index.html'],
   ['/connect/', 'index.html'], ['/phone.css', 'phone.css'], ['/phone.js', 'phone.js'], ['/media.js', 'media.js'],
-  ...['app.webmanifest', 'offline.js', 'icon-192.png', 'icon-512.png'].map(asset => ['/' + asset, asset])]);
+  ...['transfer.js', 'app.webmanifest', 'offline.js', 'icon-192.png', 'icon-512.png'].map(asset => ['/' + asset, asset])]);
 
 async function mockDesktop(page, control) {
   // Use a genuine JPEG so that the page must decode the image before accepting input.
@@ -57,7 +57,7 @@ async function mockDesktop(page, control) {
       if (request.postDataJSON().pin !== '01234567') return route.fulfill({ status: 401 });
       return route.fulfill({ json: {
         token: 'test-grant', allow_input: control, relayed: control, session_seconds: 1800, idle_seconds: 90,
-        remembered: host.remembered, layout: host.layout, jwm_shortcuts: host.shortcuts,
+        remembered: host.remembered, services: host.services, layout: host.layout, jwm_shortcuts: host.shortcuts,
         text_limit: host.textLimit, unicode_input: host.unicode, zoom_detail: !!host.detailImage, video: host.video,
       } });
     }
@@ -1092,6 +1092,124 @@ async function exercise(browser, control) {
   console.log('Phone browser passed', control ? 'relay control and recovery' : 'direct view-only and data saving');
 }
 
+async function checkClipboard(browser) {
+  const page = await browser.newPage({
+    isMobile: true, hasTouch: true, viewport: { width: 320, height: 568 }, locale: 'zh-CN',
+  });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const host = await mockDesktop(page, true);
+  host.services = { clipboard: true, files: true };
+  // Only the fake OS may observe these writes. Never read the user's clipboard.
+  await page.addInitScript(() => {
+    const state = window.copyTest = { mode: 'ok', writes: [], attempts: 0, reads: 0 };
+    const clipboard = {
+      readText() { state.reads++; throw new Error('unexpected local read'); },
+      async write([item]) {
+        state.attempts++;
+        if (state.mode === 'blocked') throw new Error('blocked');
+        state.writes.push(await (await item.getType('text/plain')).text());
+      },
+      async writeText(value) { state.writes.push(value); },
+    };
+    Object.defineProperty(navigator, 'clipboard', { get() {
+      if (state.mode === 'missing') return undefined;
+      if (state.mode === 'legacy') return { writeText: clipboard.writeText };
+      return clipboard;
+    } });
+  });
+  const requests = [];
+  let hold, remote = '远程文字 🗒️\n第二行';
+  await page.route('**/clipboard', async route => {
+    const request = route.request();
+    assert.equal(request.headers().authorization, 'Bearer test-grant');
+    requests.push(request.postDataJSON());
+    if (hold) await hold;
+    if (typeof remote === 'number') return route.fulfill({ status: remote });
+    await route.fulfill({ json: { text: remote } });
+  });
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected]').waitFor();
+  await page.tap('#details');
+  await Promise.all([page.waitForResponse('**/transfer.js'), page.tap('#transfer-tab')]);
+  const receive = page.locator('#clipboard-receive');
+  const preview = page.locator('#clipboard-result');
+  const status = value => page.locator('#transfer-message').filter({ hasText: value }).waitFor();
+  const writes = () => page.evaluate(() => copyTest.writes);
+  assert.deepEqual(requests, []);
+  await page.fill('#clipboard-text', '未发送的草稿');
+  // The browser receives a promise during the gesture, before the host answers.
+  let release;
+  hold = new Promise(resolve => { release = resolve; });
+  await receive.tap();
+  await page.waitForFunction(() => copyTest.attempts === 1);
+  assert.equal(await receive.isDisabled(), true);
+  assert.deepEqual(await writes(), []);
+  release();
+  hold = null;
+  await status('已复制到手机');
+  assert.deepEqual(await writes(), [remote]);
+  assert.equal(await preview.isVisible(), false);
+  assert.equal(await page.inputValue('#clipboard-text'), '未发送的草稿');
+
+  remote = '仅预览';
+  await page.tap('#clipboard-get');
+  await status('已取回');
+  assert.equal(await preview.inputValue(), remote);
+  assert.equal((await writes()).length, 1);
+  await page.tap('#clipboard-copy');
+  await status('已复制到手机');
+  for (const value of [204, 403, '字'.repeat(11000)]) {
+    remote = value;
+    await receive.tap();
+    await status(value === 403 ? '未授予' : '没有可读取');
+    assert.equal(await preview.inputValue(), '');
+    assert.equal((await writes()).length, 2);
+  }
+  for (const mode of ['blocked', 'missing']) {
+    if (mode === 'missing') await page.setViewportSize({ width: 667, height: 375 });
+    remote = mode;
+    await page.evaluate(mode => { copyTest.mode = mode; }, mode);
+    await receive.tap();
+    await status('长按');
+    assert.equal(await preview.inputValue(), remote);
+    assert.equal(await preview.evaluate(t => t.selectionEnd - t.selectionStart), remote.length);
+    assert.equal((await writes()).length, 2);
+    await checkLayout(page);
+    assert(await page.evaluate(() => {
+      const buttons = [...document.querySelectorAll('#clipboard-tools button')];
+      return buttons.every(b => b.offsetWidth >= 44 && b.offsetHeight >= 44 && b.scrollWidth <= b.clientWidth)
+        && document.querySelector('#clipboard-copy').getBoundingClientRect().bottom
+          <= document.querySelector('#transfer-message').getBoundingClientRect().top;
+    }), 'Keep the retry target visible above the transfer status');
+  }
+  await page.evaluate(() => { copyTest.mode = 'legacy'; });
+  await page.tap('#clipboard-copy');
+  await status('已复制到手机');
+  remote = '旧版浏览器';
+  await receive.tap();
+  await status('已复制到手机');
+  assert.deepEqual((await writes()).slice(-2), ['missing', remote]);
+
+  await page.evaluate(() => { copyTest.mode = 'ok'; });
+  hold = new Promise(resolve => { release = resolve; });
+  await Promise.all([page.waitForRequest('**/clipboard'), receive.tap()]);
+  await page.tap('#devices-tab');
+  release();
+  await page.tap('#transfer-tab');
+  assert.equal(await page.inputValue('#clipboard-text'), '');
+  assert.equal(await preview.inputValue(), '');
+  assert.equal((await writes()).length, 4);
+  assert.equal(await page.evaluate(() => copyTest.reads), 0);
+  assert.deepEqual(requests, Array(9).fill({ op: 'read' }));
+  assert.deepEqual(errors, []);
+  await page.close();
+  console.log('Phone clipboard passed one-tap receive, preview, limits, manual fallback and cancellation');
+}
+
 async function checkPairFallback(browser) {
   const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
   page.setDefaultTimeout(5000);
@@ -1717,6 +1835,7 @@ async function checkNativeKeys(browser) {
     await checkVideoReceiptPacing(browser);
     await checkVideoProgress(browser);
     for (const control of [false, true]) await exercise(browser, control);
+    await checkClipboard(browser);
     await checkPairFallback(browser);
     await checkSharedLink(browser);
     await checkZoomDetail(browser);

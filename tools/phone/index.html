@@ -342,14 +342,27 @@
         <section id="transfer-panel" class="tool-panel" hidden>
           <div id="clipboard-tools" hidden>
             <h3>文字剪贴板</h3>
-            <textarea id="clipboard-text" rows="3" placeholder="输入或粘贴文字" aria-label="剪贴板文字"
-                      autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="32768"></textarea>
             <div class="tool-actions">
-              <button type="button" id="clipboard-send" aria-label="发送文字到电脑剪贴板">发到电脑</button>
-              <button type="button" id="clipboard-get">从电脑取回</button>
+              <button type="button" id="clipboard-receive">
+                <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+                  <rect x="8" y="8" width="12" height="13" rx="2"/>
+                  <path d="M5 16H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>
+                </svg>
+                从电脑复制到手机
+              </button>
+              <button type="button" id="clipboard-get" aria-label="仅预览电脑剪贴板">仅预览</button>
+            </div>
+            <div id="clipboard-preview" hidden>
+              <textarea id="clipboard-result" rows="3" readonly aria-label="电脑剪贴板预览"
+                        autocomplete="off" spellcheck="false"></textarea>
               <button type="button" id="clipboard-copy">复制到手机</button>
             </div>
-            <p>只传文字，最多 32 KiB。不会自动粘贴，关闭面板会清空预览。</p>
+            <div class="clipboard-compose">
+              <textarea id="clipboard-text" rows="2" placeholder="输入或粘贴要发给电脑的文字" aria-label="发给电脑的文字"
+                        autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="32768"></textarea>
+              <button type="button" id="clipboard-send" aria-label="发送文字到电脑剪贴板">发到电脑</button>
+            </div>
+            <p>每次最多 32 KiB 纯文字。不会自动粘贴。关闭面板会清空文字。</p>
           </div>
           <div id="file-tools" hidden>
             <h3>文件</h3>
