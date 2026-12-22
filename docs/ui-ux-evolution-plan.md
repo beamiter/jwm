@@ -67,7 +67,7 @@ flowchart TD
   - Ranked [Launcher](launcher.md) and [Clipboard](clipboard.md) results now use `DualPaneLayout` on wide displays. The selected row supplies app and window metadata, settings and scene details, agent status, multiline excerpts, color values or a shared in-memory PNG thumbnail. A narrow or short viewport, empty selection, confirmation or lock keeps a single column.
   - Both compositors share text budgets, clipping and hit geometry. Selection changes update the detail textures separately from the result list. The read-only pane never activates a row.
   - [Notification Center](notifications.md#notification-center) now shares the two-pane layout. Recent cards can group by sender, expand one stack, invoke an action or dismiss one sender’s notifications after confirmation. Search still covers every individual message. Compact layouts retain the linear list.
-  - Remaining work includes calculator breakdowns and live window thumbnails inside Launcher.
+  - Launcher previews now use live compositor textures for windows on active, unlocked workspaces and retained images for minimized windows when available. The calculator shares this pane for ordered arithmetic steps and unit equivalents. Only the primary result copies a value.
 
 ### Pillar B — Adaptive Dynamic Color & Cross-Toolkit Visual Cohesion
 - **Phase B1 (Live Accent Pipeline — Landed in this cycle)**:

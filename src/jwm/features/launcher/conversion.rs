@@ -1,7 +1,7 @@
 //! Local, bounded unit conversions for the launcher. Reuse the arithmetic
 //! parser for the quantity and require a complete, compatible pair of units.
 
-use super::{MAX_EXPRESSION_CHARS, QueryMode, evaluate_quantity, math_char};
+use super::{CalculationDetails, MAX_EXPRESSION_CHARS, QueryMode, evaluate_quantity, math_char};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dimension {
@@ -155,7 +155,7 @@ impl Unit {
 const EXAMPLE: &str = "Try 2 * 3 or 5 km to mi";
 const UNITS: &str = "Use compatible units, e.g. 5 km to mi";
 
-fn convert(text: &str) -> Result<QueryMode, &'static str> {
+fn parse_conversion(text: &str) -> Result<(f64, Unit, Unit), &'static str> {
     // Limit normalization and all subsequent scans, including incomplete input.
     if text.chars().nth(MAX_EXPRESSION_CHARS).is_some() {
         return Err(EXAMPLE);
@@ -187,6 +187,13 @@ fn convert(text: &str) -> Result<QueryMode, &'static str> {
         return Err(UNITS);
     }
     let input = evaluate_quantity(expression, false).ok_or(EXAMPLE)?;
+    Ok((input, from, to))
+}
+
+fn convert_value(input: f64, from: &Unit, to: &Unit) -> Result<f64, &'static str> {
+    if from.dimension != to.dimension {
+        return Err(UNITS);
+    }
     let value = if from.dimension == Dimension::Temperature {
         let celsius = (input - from.temperature_offset()) / from.scale;
         if celsius < -273.15 || (from.symbol == "K" && input < 0.0) {
@@ -207,13 +214,23 @@ fn convert(text: &str) -> Result<QueryMode, &'static str> {
     {
         return Err("Result out of range");
     }
-    Ok(QueryMode::Conversion {
-        value,
-        unit: to.symbol,
-    })
+    Ok(value)
 }
 
-pub(super) fn parse(query: &str) -> Option<QueryMode> {
+fn convert(
+    text: &str,
+    explain: bool,
+) -> Result<(QueryMode, Option<CalculationDetails>), &'static str> {
+    let (input, from, to) = parse_conversion(text)?;
+    let value = convert_value(input, &from, &to)?;
+    let mode = QueryMode::Conversion {
+        value,
+        unit: to.symbol,
+    };
+    Ok((mode, explain.then(|| equivalents(input, &from, &to))))
+}
+
+pub(super) fn parse(query: &str, explain: bool) -> Option<(QueryMode, Option<CalculationDetails>)> {
     let explicit = query.starts_with(['=', '＝']);
     let text = query.trim_start_matches(['=', '＝']).trim_start();
     // Most launcher input is an application name. Avoid allocating a second
@@ -227,10 +244,51 @@ pub(super) fn parse(query: &str) -> Option<QueryMode> {
     {
         return None;
     }
-    match convert(text) {
+    match convert(text, explain) {
         Ok(converted) => Some(converted),
-        Err(message) if explicit => Some(QueryMode::CalculatorHint(message)),
+        Err(message) if explicit => Some((QueryMode::CalculatorHint(message), None)),
         Err(_) => None,
+    }
+}
+
+fn equivalents(input: f64, from: &Unit, to: &Unit) -> CalculationDetails {
+    let (heading, alternatives): (_, &[&str]) = match to.dimension {
+        Dimension::Length => ("Length", &["m", "km", "ft", "mi"]),
+        Dimension::Area => ("Area", &["m²", "km²", "ft²"]),
+        Dimension::Volume => ("Volume", &["L", "m³", "ml"]),
+        Dimension::Speed => ("Speed", &["m/s", "km/h", "mph"]),
+        Dimension::Mass => ("Mass", &["kg", "g", "lb"]),
+        Dimension::Time => ("Time", &["s", "min", "h"]),
+        Dimension::Storage => ("Storage", &["B", "MB", "MiB", "GiB"]),
+        Dimension::Temperature => ("Temperature", &["C", "F", "K"]),
+    };
+    let mut lines = vec![format!(
+        "{} {}",
+        super::format_conversion(input),
+        from.symbol
+    )];
+    for name in alternatives {
+        let Some(other) = unit(name) else { continue };
+        if other.symbol == to.symbol || other.symbol == from.symbol {
+            continue;
+        }
+        if let Ok(value) = convert_value(input, from, &other) {
+            let rendered = super::format_conversion(value);
+            let relation = if rendered.parse::<f64>().ok() == Some(value) {
+                "="
+            } else {
+                "≈"
+            };
+            lines.push(format!("{relation} {rendered} {}", other.symbol));
+        }
+        if lines.len() == 4 {
+            break;
+        }
+    }
+    CalculationDetails {
+        heading,
+        caption: "Equivalent values".into(),
+        lines,
     }
 }
 

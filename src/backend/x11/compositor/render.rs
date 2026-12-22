@@ -2704,30 +2704,26 @@ impl<C: CompositorConnection> Compositor<C> {
         content_a: f32,
         ui: &UiPalette,
     ) -> Option<panel::Rect> {
-        let (tex, img_w, img_h, uv_rect, opacity) = if let Some(window) = overlay.window_preview {
-            let source =
-                self.minimized_render_source(window.raw() as u32, ThumbnailPurpose::HoverPreview)?;
-            (
-                source.texture,
-                source.width,
-                source.height,
-                source.uv_rect,
-                if source.has_alpha {
-                    -content_a
-                } else {
-                    content_a
-                },
-            )
+        if overlay.locked || overlay.picker == Some(crate::backend::api::SystemUiPicker::Launcher) {
+            return None;
+        }
+        let source = if let Some(window) = overlay.window_preview {
+            self.minimized_render_source(window.raw() as u32, ThumbnailPurpose::HoverPreview)?
         } else {
-            match (&self.system_ui_preview, &overlay.side_preview) {
-                (Some((path, tex, w, h)), Some(want)) if path == want => {
-                    (*tex, *w as f32, *h as f32, [0.0, 0.0, 1.0, 1.0], content_a)
-                }
-                _ => return None,
+            let (path, tex, w, h) = self.system_ui_preview.as_ref()?;
+            if Some(path) != overlay.side_preview.as_ref() {
+                return None;
+            }
+            MinimizedRenderSource {
+                texture: *tex,
+                width: *w as f32,
+                height: *h as f32,
+                uv_rect: [0., 0., 1., 1.],
+                has_alpha: false,
             }
         };
         let frame = panel::side_preview_frame(card, viewport)?;
-        let [ix, iy, iw, ih] = panel::letterbox(frame, img_w, img_h)?;
+        let rect = panel::letterbox(frame, source.width, source.height)?;
         unsafe {
             // The backing is a small panel-surface card; under a glass theme
             // it frosts from the same backdrop the list card samples.
@@ -2743,6 +2739,27 @@ impl<C: CompositorConnection> Compositor<C> {
                 ui.panel,
                 content_a,
             );
+            self.paint_system_ui_preview(proj, source, rect, content_a);
+        }
+        Some(frame)
+    }
+
+    /// Use the same crop, alpha and shader reset for inline and floating previews.
+    fn paint_system_ui_preview(
+        &mut self,
+        proj: &[f32; 16],
+        source: MinimizedRenderSource,
+        [ix, iy, iw, ih]: panel::Rect,
+        content_a: f32,
+    ) {
+        let MinimizedRenderSource {
+            texture: tex,
+            uv_rect,
+            has_alpha,
+            ..
+        } = source;
+        let opacity = if has_alpha { -content_a } else { content_a };
+        unsafe {
             // The image through the ordinary window program, whose radius
             // uniform rounds it like any other drawn texture. Its uniforms
             // are sticky, so every one the pass cares about is written here.
@@ -2775,7 +2792,23 @@ impl<C: CompositorConnection> Compositor<C> {
                 .uniform_4_f32(self.win_uniforms.rect.as_ref(), ix, iy, iw, ih);
             self.gl.active_texture(glow::TEXTURE0);
             self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            // A 1:1 X11 pixmap uses nearest sampling. Reduce aliasing
+            // on the thumbnail without changing the client's own draw.
+            let filter = self
+                .gl
+                .get_tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER);
+            if filter == glow::NEAREST as i32 {
+                self.gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::LINEAR as i32,
+                );
+            }
             self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            if filter == glow::NEAREST as i32 {
+                self.gl
+                    .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
+            }
             // Back to the border program the card's fills draw with.
             self.gl.use_program(Some(self.border_program));
             self.gl.uniform_matrix_4_f32_slice(
@@ -2784,7 +2817,6 @@ impl<C: CompositorConnection> Compositor<C> {
                 proj,
             );
         }
-        Some(frame)
     }
 
     /// The on-screen tag's live cell content: every window's texture scaled
@@ -3613,16 +3645,38 @@ impl<C: CompositorConnection> Compositor<C> {
                 .filter(|_| buttons.is_none())
                 .map(|[hx, hy]| (hx, hy));
             let button_positions = buttons.map_or([None; 3], |b| b.positions(button_sizes));
+            // Resolve per frame: only the window identity crosses the WM
+            // boundary. Never keep a borrowed texture past this paint.
+            let preview = layout
+                .detail_frame
+                .and_then(|_| overlay.launcher_preview())
+                .and_then(|window| {
+                    self.minimized_render_source(
+                        window.raw() as u32,
+                        ThumbnailPurpose::HoverPreview,
+                    )
+                });
             let image = panel_text::selected_image(
                 overlay,
                 &layout,
                 self.system_ui_row_icons.as_deref(),
                 &self.system_ui_row_icon_cache,
             );
-            let detail =
-                panel_text::Detail::layout(&layout, overlay, &style, detail_sizes, image.is_some());
+            let detail = panel_text::Detail::layout(
+                &layout,
+                overlay,
+                &style,
+                detail_sizes,
+                image.is_some(),
+                preview.is_some(),
+            );
             for control in detail.controls.into_iter().flatten() {
                 self.paint_panel_control(control);
+            }
+            if let (Some(frame), Some(source)) = (detail.window, preview)
+                && let Some(rect) = panel::letterbox(frame, source.width, source.height)
+            {
+                self.paint_system_ui_preview(proj, source, rect, content_a);
             }
             let labels = picker.layout(&layout, card, &raw_sizes, overlay);
             for keycap in labels.keycaps(&style) {

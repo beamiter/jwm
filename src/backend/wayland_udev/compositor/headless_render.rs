@@ -10413,6 +10413,154 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
 }
 
 #[test]
+fn wayland_launcher_window_detail_updates_at_fractional_scale_without_replacing_list() {
+    use crate::backend::compositor_common::{
+        dynamic_island::IslandDock, panel_text, system_ui_panel as panel,
+    };
+    use crate::backend::{
+        api::{
+            PickerDetail, ScrollWindow, SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiPicker,
+            SystemUiViewport,
+        },
+        common_define::WindowId,
+    };
+    use smithay::backend::renderer::gles::ffi;
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    const W: i32 = 1440;
+    const H: i32 = 1080;
+    const SCALE: f32 = 1.5;
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+        let red_texture =
+            create_element_texture(&gl, 128, 96, &[240, 20, 30, 255].repeat(128 * 96));
+        let blue_texture =
+            create_element_texture(&gl, 128, 96, &[20, 30, 240, 255].repeat(128 * 96));
+        for (id, texture) in [(1, red_texture), (2, blue_texture)] {
+            compositor.install_minimized_snapshot_for_tests(id, texture, 128, 96);
+            compositor.minimized_windows.insert(id);
+        }
+        let mut overlay = SystemUiOverlay {
+            title: "Launcher".into(),
+            query: Some("windows: preview".into()),
+            query_prompt: Some("Search"),
+            items: vec!["First preview".into(), "Second preview".into()],
+            selected: Some(0),
+            hint: "Enter focus".into(),
+            picker: Some(SystemUiPicker::Launcher),
+            scroll: Some(ScrollWindow {
+                first: 0,
+                visible: 2,
+                total: 2,
+            }),
+            viewport: SystemUiViewport::fullscreen(W, H),
+            content_scale: Some(SCALE),
+            window_preview: Some(WindowId::from_raw(1)),
+            picker_detail: Some(PickerDetail {
+                category: "Window",
+                title: "Preview".into(),
+                body: "Live window content".into(),
+                caption: "Workspace 1".into(),
+                color: None,
+            }),
+            ..Default::default()
+        };
+        let render = |compositor: &mut super::WaylandCompositor| {
+            compositor.force_full_redraw();
+            assert!(compositor.render_frame(&gl, &[], None, false, false, false, None, false));
+            read_fbo_frame(&gl, compositor.output_fbo, W, H)
+        };
+        compositor.set_system_ui(Some(overlay.clone()));
+        render(&mut compositor);
+        let dims = |slot: usize| {
+            compositor.sysui_textures[slot]
+                .map_or((0., 0.), |(_, w, h)| (w as f32 / SCALE, h as f32 / SCALE))
+        };
+        let raw = panel::SectionSizes {
+            title: dims(0),
+            query: (
+                panel_text::field_width(&overlay, dims(1).0, dims(panel_text::TRAILING).0),
+                dims(1).1,
+            ),
+            items: dims(2),
+            hint: dims(3),
+            row_icons: 0.,
+        };
+        let viewport = [0., 0., W as f32 / SCALE, H as f32 / SCALE];
+        let panes = panel::PickerPanes::new(&overlay, viewport);
+        let (width, height) = panes.target_size(&raw, viewport[2], 0.);
+        compositor.system_ui_island.advance_with_motion(
+            std::time::Instant::now(),
+            width,
+            height,
+            false,
+        );
+        let first = render(&mut compositor);
+        let list = compositor.sysui_textures[2];
+        let card = IslandDock::for_bar(None, viewport).contained_rect(width, height, 0.);
+        let layout = panes.layout(card, &raw, &overlay, overlay.selected);
+        let detail = layout.detail_frame.expect("launcher detail pane");
+        assert_eq!(
+            compositor.system_ui_hit_test(
+                f64::from((detail[0] + detail[2] * 0.5) * SCALE),
+                f64::from((detail[1] + detail[3] * 0.5) * SCALE)
+            ),
+            Hit::Panel
+        );
+        let colors = |pixels: &[u8]| {
+            let mut result = [0usize; 3];
+            for y in (detail[1] * SCALE) as usize..((detail[1] + detail[3]) * SCALE) as usize {
+                for x in (detail[0] * SCALE) as usize..((detail[0] + detail[2]) * SCALE) as usize {
+                    let p = frame_pixel(pixels, W as usize, H as usize, x, y);
+                    result[0] += usize::from(p[0] > 180 && p[1] < 80 && p[2] < 80);
+                    result[1] += usize::from(p[1] > 180 && p[0] < 80 && p[2] < 80);
+                    result[2] += usize::from(p[2] > 180 && p[0] < 80 && p[1] < 80);
+                }
+            }
+            result
+        };
+        assert!(
+            colors(&first)[0] > 1000,
+            "selected window must appear inside detail"
+        );
+        gl.BindTexture(ffi::TEXTURE_2D, red_texture);
+        gl.TexSubImage2D(
+            ffi::TEXTURE_2D,
+            0,
+            0,
+            0,
+            128,
+            96,
+            ffi::RGBA,
+            ffi::UNSIGNED_BYTE,
+            [20u8, 240, 30, 255].repeat(128 * 96).as_ptr().cast(),
+        );
+        let updated = render(&mut compositor);
+        assert!(colors(&updated)[1] > 1000 && colors(&updated)[0] < 100);
+        assert_eq!(compositor.sysui_textures[2], list);
+        overlay.selected = Some(1);
+        overlay.window_preview = Some(WindowId::from_raw(2));
+        compositor.set_system_ui(Some(overlay));
+        let switched = render(&mut compositor);
+        assert!(colors(&switched)[2] > 1000 && colors(&switched)[1] < 100);
+        assert_eq!(compositor.sysui_textures[2], list);
+        compositor.remove_window(2);
+        let removed = render(&mut compositor);
+        assert!(
+            colors(&removed)[2] < 100,
+            "destroyed preview must disappear"
+        );
+        assert_eq!(compositor.sysui_textures[2], list);
+        assert!(
+            compositor
+                .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
+        );
+    }
+}
+
+#[test]
 fn wayland_notice_actions_keep_list_texture_at_fractional_scale() {
     use crate::backend::api::{SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiViewport};
     use crate::backend::compositor_common::{panel_text, system_ui_panel as panel};

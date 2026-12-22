@@ -1,5 +1,6 @@
 //! Read-only picker detail. Only these four small textures change on a
-//! selection move. Images reuse the selected row's asynchronous upload.
+//! selection move. Images reuse the selected row's asynchronous upload
+//! or the window source already managed by the compositor.
 
 use super::{Bitmap, SystemUiOverlay, font, panel, row_icons, ui_theme};
 use crate::backend::api::SystemUiPicker;
@@ -35,6 +36,35 @@ pub(super) fn excerpt(text: &str, font: &str, px: f32, width: u32, limit: usize)
     font::fit_ui_text_lines(&lines.join("\n"), font, px, width)
 }
 
+/// The answer fills the single selectable row. The other pane remains
+/// read-only, so neither individual steps nor alternatives can be copied
+/// in place of the actual result.
+pub(super) fn answer(
+    value: &str,
+    panes: panel::PickerPanes,
+    desc: &str,
+    size: f32,
+    scale: f32,
+    ui: &UiPalette,
+) -> Option<Bitmap> {
+    let w = panes.list_width(0) as f32;
+    let h = panes.min_height;
+    let mut surface = super::surface::Surface::new(w, h, desc, scale)?;
+    let width = w - 2. * PAD;
+    let large = (size * 2.35).round();
+    let measured = font::measure_ui_text_width(value, desc, large) as f32;
+    let px = if measured > width - 1. {
+        (large * (width - 2.) / measured).floor().max(size)
+    } else {
+        large
+    };
+    let label = surface.label("Result", size, width, ui.hint_ink);
+    let number = surface.label(value, px, width, ui.panel_title_ink);
+    surface.centered(label, w * 0.5, h * 0.34);
+    surface.centered(number, w * 0.5, h * 0.58);
+    Some(surface.image)
+}
+
 pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -> [Bitmap; SLOTS] {
     if let Some(board) = overlay.notices() {
         let config = crate::config::CONFIG.load();
@@ -59,6 +89,13 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
     let remaining =
         inner.saturating_sub((category.1 as f32 / scale + DOT_SLOT + 12.).ceil() as u32);
     let caption = render(&detail.caption, small, remaining, ui.hint_ink);
+    if overlay.picker == Some(SystemUiPicker::Calculator) {
+        // Keep one operation per line, including when numbers are long.
+        let body = font::fit_ui_text_lines(&detail.body, desc, size, inner);
+        let pitch = (size * 1.8).round().max(font::ui_line_height(desc, size));
+        let body = font::render_ui_rows(&body, desc, size, scale, ui.item_ink, pitch);
+        return [category, caption, Bitmap::default(), body];
+    }
     let title = render(&detail.title, heading, inner, ui.panel_title_ink);
 
     // Reconstruct the logical list height, excluding the fractional guard.
@@ -88,6 +125,7 @@ pub(crate) struct Detail {
     pub(crate) positions: [Option<(f32, f32)>; SLOTS],
     pub(crate) controls: [Option<Control>; 4],
     pub(crate) image: Option<Rect>,
+    pub(crate) window: Option<Rect>,
 }
 
 impl Detail {
@@ -101,6 +139,7 @@ impl Detail {
         style: &ControlStyle<'_>,
         [category, caption, title, body]: [Size; SLOTS],
         has_image: bool,
+        has_window: bool,
     ) -> Self {
         let mut out = Self::default();
         if let (Some(board), Some(frame)) = (overlay.notices(), layout.detail_frame) {
@@ -154,18 +193,22 @@ impl Detail {
             };
         let room = bottom - cursor - text_h;
         let is_launcher = overlay.picker == Some(SystemUiPicker::Launcher);
-        let media_h = (room - MEDIA_GAP).min(if is_launcher {
+        let media_h = (room - MEDIA_GAP).min(if has_window {
+            300.
+        } else if is_launcher {
             row_icons::ROW_ICON_DECODE_EDGE as f32
         } else {
             240.
         });
-        let media = (has_image || detail.color.is_some()) && media_h >= 24.;
-        if is_launcher {
+        let media = (has_window || has_image || detail.color.is_some()) && media_h >= 24.;
+        if is_launcher || overlay.picker == Some(SystemUiPicker::Calculator) {
             cursor += (room - if media { media_h + MEDIA_GAP } else { 0. }).max(0.) * 0.5;
         }
         if media {
             let rect = [left, cursor.round(), width, media_h.floor()];
-            if let Some(color) = detail.color {
+            if has_window {
+                out.window = Some(rect);
+            } else if let Some(color) = detail.color {
                 out.controls[3] = Some(Control {
                     rect,
                     radius: panel::SELECTION_RADIUS,
@@ -179,7 +222,8 @@ impl Detail {
         }
         for (slot, (tw, th)) in [(2, title), (3, body)] {
             if th > 0. && tw <= width && cursor + th <= bottom + 1. {
-                let tx = if is_launcher && (slot == 2 || !detail.body.contains('\n')) {
+                let tx = if is_launcher && (has_window || slot == 2 || !detail.body.contains('\n'))
+                {
                     left + (width - tw) * 0.5
                 } else {
                     left
@@ -304,7 +348,14 @@ mod tests {
                 accent: [1.; 4],
                 opacity: 1.,
             };
-            let detail = Detail::layout(&layout, &overlay, &style, Detail::sizes(&dims), false);
+            let detail = Detail::layout(
+                &layout,
+                &overlay,
+                &style,
+                Detail::sizes(&dims),
+                false,
+                false,
+            );
             assert!(detail.positions.iter().all(Option::is_some));
             let swatch = detail.controls[3].as_ref().unwrap().rect;
             assert!(swatch[1] + swatch[3] < detail.positions[2].unwrap().1);
@@ -353,6 +404,80 @@ mod tests {
         overlay.picker = Some(SystemUiPicker::Clipboard);
         overlay.query_prompt = None;
         empty(&overlay, viewport);
+    }
+
+    #[test]
+    fn calculator_has_one_copy_target_and_a_read_only_explanation() {
+        let mut overlay = SystemUiOverlay {
+            picker: Some(SystemUiPicker::Calculator),
+            title: "Calculator".into(),
+            query: Some("1+2+3+4+5".into()),
+            query_prompt: Some("Search"),
+            items: vec!["=  15".into()],
+            selected: Some(0),
+            hint: "Enter copy".into(),
+            picker_detail: Some(PickerDetail {
+                category: "Arithmetic",
+                title: "15".into(),
+                caption: "4 steps".into(),
+                body: "1 + 2 = 3\n3 + 3 = 6\n6 + 4 = 10\n10 + 5 = 15".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let viewport = [0., 0., 1024., 700.];
+        let panes = panel::PickerPanes::new(&overlay, viewport);
+        assert!(overlay.picker_metrics().is_none());
+        for scale in [1., 1.25, 1.5, 2.] {
+            let textures = panel_text::updates(&overlay, viewport, scale, None, |_| false, true)
+                .map(|(_, (_, w, h))| (w as f32 / scale, h as f32 / scale))
+                .collect::<Vec<_>>();
+            let raw = panel::SectionSizes {
+                title: textures[0],
+                query: textures[1],
+                items: textures[2],
+                hint: textures[3],
+                row_icons: 0.,
+            };
+            let (w, h) = panes.target_size(&raw, viewport[2], 0.);
+            let card = [40., 20., w, h];
+            let layout = panes.layout(card, &raw, &overlay, overlay.selected);
+            let [x, y, sw, sh] = layout.selection.unwrap();
+            let frame = layout.detail_frame.unwrap();
+            assert!(sh >= panes.min_height && x + sw < frame[0]);
+            let hit = panel::HitGeometry::new(card, &layout, 1);
+            let middle = (y + sh * 0.5) as f64;
+            assert!(matches!(
+                hit.hit_test((x + sw * 0.5) as f64, middle),
+                panel::Hit::Item(0, _)
+            ));
+            assert_eq!(
+                hit.hit_test((frame[0] + frame[2] * 0.5) as f64, middle),
+                panel::Hit::Panel
+            );
+            let style = ControlStyle {
+                ui: ui_theme::palette(),
+                accent: [1.; 4],
+                opacity: 1.,
+            };
+            let sizes = Detail::sizes(&|slot| textures[slot]);
+            let detail = Detail::layout(&layout, &overlay, &style, sizes, false, false);
+            let (_, top) = detail.positions[3].expect("all four steps fit");
+            assert!(top + sizes[3].1 <= frame[1] + frame[3] - PAD + 1.);
+        }
+        for small in [[0., 0., 620., 800.], [0., 0., 1024., 300.]] {
+            assert!(
+                panel::PickerPanes::new(&overlay, small)
+                    .detail_width()
+                    .is_none()
+            );
+        }
+        overlay.selected = None;
+        assert!(
+            panel::PickerPanes::new(&overlay, viewport)
+                .detail_width()
+                .is_none()
+        );
     }
 
     #[test]

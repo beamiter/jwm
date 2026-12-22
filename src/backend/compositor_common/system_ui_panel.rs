@@ -1700,21 +1700,29 @@ impl PickerPanes {
                 min_height: m.height,
             };
         }
-        if !matches!(
+        let calculation = overlay.picker == Some(SystemUiPicker::Calculator)
+            && overlay.items.len() == 1
+            && overlay.selected == Some(0);
+        let ranked = matches!(
             overlay.picker,
             Some(SystemUiPicker::Launcher | SystemUiPicker::Clipboard)
-        ) || overlay.picker_detail.is_none()
+        ) && overlay.scroll.is_some_and(|s| s.total > 0);
+        if !(ranked || calculation)
+            || overlay.picker_detail.is_none()
             || overlay.locked
             || overlay.preview_actions
             || overlay.query_prompt.is_none()
-            || overlay.scroll.is_none_or(|s| s.total == 0)
         {
             return Self::default();
         }
         let config = crate::config::CONFIG.load();
         let size = crate::backend::compositor_font::ui_font_pixel_size(config.system_ui_font());
         let width = (max_content_width(viewport[2]) as f32).min((size * 48.).clamp(864., 1080.));
-        let min_height = (10.5 * size).ceil().max(184.);
+        let min_height = if calculation {
+            (13. * size).ceil().max(208.)
+        } else {
+            (10.5 * size).ceil().max(184.)
+        };
         let available = ListBands {
             title: !overlay.title.is_empty(),
             query: overlay.query.is_some(),
@@ -1725,6 +1733,13 @@ impl PickerPanes {
         if width < (size * 36.).max(660.) || available < min_height {
             return Self::default();
         }
+        // The window can use more vertical space than a launcher icon.
+        // Keep the same row pitch and width even if its source disappears.
+        let min_height = if overlay.launcher_preview().is_some() {
+            min_height.max((22. * size).min(available).floor())
+        } else {
+            min_height
+        };
         let split = xbar_core::components::DualPaneLayout::compute(
             [0., 0., width, min_height],
             Self::GAP,

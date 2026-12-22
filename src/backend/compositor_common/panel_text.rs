@@ -189,6 +189,7 @@ pub(crate) fn invalidations(
                 || old.title != new.title
                 || old.query != new.query
                 || old.query_prompt != new.query_prompt
+                || old.picker != new.picker
                 || old.picker_metrics() != new.picker_metrics()
                 || old.picker_detail.is_some() != new.picker_detail.is_some()
                 || old.reserved_digits != new.reserved_digits
@@ -204,7 +205,12 @@ pub(crate) fn invalidations(
                 (None, None) => false,
                 _ => true,
             };
-            (full, old.picker_detail != new.picker_detail || notices)
+            (
+                full,
+                old.picker_detail != new.picker_detail
+                    || old.launcher_preview().is_some() != new.launcher_preview().is_some()
+                    || notices,
+            )
         }
         (None, None) => (false, false),
         _ => (true, true),
@@ -325,6 +331,12 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             .is_some_and(&uploaded);
         hub::raster(grid, &description, size, scale, cover_loaded)
     });
+    if overlay.picker == Some(crate::backend::api::SystemUiPicker::Calculator)
+        && panes.detail_width().is_some()
+        && let Some(detail) = overlay.picker_detail.as_ref()
+    {
+        grid_bitmap = detail::answer(&detail.title, panes, &description, size, scale, ui);
+    }
     if let Some(board) = overlay.notices() {
         let icon_slot = if icons.is_some() {
             panel::ROW_ICON_SLOT

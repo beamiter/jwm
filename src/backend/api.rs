@@ -1253,17 +1253,18 @@ impl MonitorShade {
     }
 }
 
-/// Result lists with a count in the header. The launcher and keyboard
-/// switcher also advertise their visible-row bindings alongside each item.
+/// The calculator has one copy target. Ranked pickers also show a count,
+/// and the launcher and switcher advertise visible-row shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemUiPicker {
     Launcher,
+    Calculator,
     Switcher,
     Clipboard,
 }
 
-/// Bounded, read-only content for the current picker selection. Images use
-/// the existing row-icon channel and never travel in this snapshot.
+/// Bounded, read-only content for the current picker selection. Image
+/// pixels stay in the compositor's icon cache or window textures.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PickerDetail {
     pub category: &'static str,
@@ -1338,8 +1339,8 @@ pub struct SystemUiOverlay {
     pub side_preview: Option<String>,
     /// Local seconds since midnight for a time-based wallpaper thumbnail.
     pub side_preview_second: Option<u32>,
-    /// The restore picker or window switcher's highlighted window. Live or
-    /// retained pixels are drawn without restoring, moving or focusing it.
+    /// The launcher, restore picker or window switcher's highlighted window.
+    /// Live or retained pixels are drawn without restoring, moving or focusing it.
     pub window_preview: Option<WindowId>,
     /// Continue only this already-intercepted WM swipe while its preview is
     /// drawn. A fresh Begin or another modal never inherits that ownership.
@@ -1516,6 +1517,18 @@ impl SystemUiHitTarget {
 }
 
 impl SystemUiOverlay {
+    /// Launcher previews belong inside the read-only pane. A compact
+    /// launcher must never fall through to the restore picker's side card.
+    pub(crate) fn launcher_preview(&self) -> Option<WindowId> {
+        (self.picker == Some(SystemUiPicker::Launcher)
+            && !self.locked
+            && !self.preview_actions
+            && self.picker_detail.is_some()
+            && self.selected.is_some_and(|row| row < self.items.len()))
+        .then_some(self.window_preview)
+        .flatten()
+    }
+
     pub(crate) fn notices(
         &self,
     ) -> Option<&crate::backend::compositor_common::system_ui_panel::notices::NoticeBoard> {
@@ -1539,7 +1552,11 @@ impl SystemUiOverlay {
     #[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
     pub(crate) fn picker_metrics(&self) -> Option<(SystemUiPicker, usize, usize)> {
         let scroll = self.scroll?;
-        if self.locked || self.preview_actions || scroll.total == 0 {
+        if self.locked
+            || self.preview_actions
+            || scroll.total == 0
+            || self.picker == Some(SystemUiPicker::Calculator)
+        {
             return None;
         }
         Some((

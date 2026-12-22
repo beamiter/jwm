@@ -5963,7 +5963,7 @@ impl SystemUiState {
     pub fn computed_result(&self) -> Option<&str> {
         match self {
             Self::Launcher {
-                inline: Some(LauncherInline::Answer(result) | LauncherInline::Conversion(result, _)),
+                inline: Some(LauncherInline::Calculation { result, .. }),
                 ..
             } => Some(result),
             _ => None,
@@ -13384,6 +13384,10 @@ Keywords=action-only;
         assert_eq!(parts.selected, Some(0));
         assert_eq!(state.select_visible_row(0), Some(false));
         assert_eq!(state.visible_row_target(1), None);
+        let preview = state.launcher_detail().unwrap();
+        assert_eq!(preview.title, "120 min");
+        assert!(preview.body.contains("7200 s"));
+        assert!(!state.launcher_shortcuts_enabled());
         assert_eq!(state.computed_result(), Some("120"));
         assert!(state.selected_launch().is_none());
         assert!(state.selected_window().is_none());
@@ -13395,6 +13399,7 @@ Keywords=action-only;
         assert_eq!(parts.selected, None);
         assert!(parts.items[0].contains("compatible units"));
         assert_eq!(state.select_visible_row(0), None);
+        assert!(state.launcher_detail().is_none());
         assert!(state.computed_result().is_none());
         assert!(state.launcher_command().is_none());
         assert!(state.selected_window().is_none());
@@ -13413,6 +13418,10 @@ Keywords=action-only;
             for ch in query.chars() {
                 state.push_char(ch);
             }
+            assert_eq!(
+                state.launcher_detail().unwrap().title,
+                format!("{number} {unit}")
+            );
             assert_eq!(state.computed_result(), Some(number), "{query}");
             assert_eq!(state.overlay_parts().items, [format!("=  {number} {unit}")]);
         }

@@ -775,6 +775,18 @@ impl Jwm {
         reserved
     }
 
+    /// Only the current generation on an unlocked, active workspace may
+    /// supply pixels. Other results keep their metadata and normal Enter route.
+    fn launcher_preview_window(&self) -> Option<WindowId> {
+        let ui = &self.features.system_ui;
+        if !ui.launcher_shortcuts_enabled() {
+            return None;
+        }
+        let entry = ui.selected_window_entry()?;
+        let key = self.live_switcher_client(entry.id, entry.client_key?)?;
+        Some(self.state.clients.get(key)?.win)
+    }
+
     pub(crate) fn sync_system_ui(&mut self, backend: &mut dyn Backend) {
         if self.dismiss_stale_layout_picker(backend) {
             return;
@@ -821,6 +833,7 @@ impl Jwm {
             .and_then(|key| self.state.clients.get(key))
             .filter(|client| client.state.is_hidden)
             .map(|client| client.win)
+            .or_else(|| self.launcher_preview_window())
             .or_else(|| {
                 if !self.touchpad_switcher_active() {
                     return None;
@@ -1054,6 +1067,8 @@ impl Jwm {
                 scroll: parts.scroll,
                 picker: if self.features.system_ui.launcher_shortcuts_enabled() {
                     Some(SystemUiPicker::Launcher)
+                } else if self.features.system_ui.computed_result().is_some() {
+                    Some(SystemUiPicker::Calculator)
                 } else if self.features.system_ui.is_window_switcher()
                     && !self.touchpad_switcher_active()
                 {
@@ -8732,6 +8747,15 @@ mod tests {
         jwm.features.system_ui.push_char('/');
         assert_eq!(jwm.features.system_ui.selected_window(), Some(win.raw()));
 
+        assert_eq!(jwm.launcher_preview_window(), Some(win));
+        jwm.state.clients[original].state.tags = 2;
+        assert_eq!(jwm.launcher_preview_window(), None);
+        jwm.state.clients[original].state.tags = 1;
+        let number = jwm.state.monitors[monitor].num;
+        jwm.features.monitor_lock.lock(number, (0, 0, 800, 600));
+        assert_eq!(jwm.launcher_preview_window(), None);
+        jwm.features.monitor_lock.unlock(number);
+        assert_eq!(jwm.launcher_preview_window(), Some(win));
         jwm.unmanage(&mut backend, Some(original), true).unwrap();
         assert!(jwm.wintoclient(win).is_none());
         let mut replacement = WMClient::new(win);
@@ -8744,6 +8768,9 @@ mod tests {
         jwm.attach_to_monitor(replacement, monitor);
         assert_ne!(replacement, original);
         assert_eq!(jwm.wintoclient(win), Some(replacement));
+        jwm.state.clients[replacement].state.tags = 1;
+        assert_eq!(jwm.launcher_preview_window(), None);
+        jwm.state.clients[replacement].state.tags = 2;
 
         let active = jwm.state.monitors[monitor].get_active_tags();
         let focused = jwm.get_selected_client_key();

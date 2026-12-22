@@ -1872,6 +1872,11 @@ impl Jwm {
         }
 
         self.unmanage_regular_client(backend, client_key, destroyed)?;
+        // The launcher intentionally keeps its frozen rows. Retire the
+        // compositor reference before this window handle can be reused.
+        if self.features.system_ui.selected_window() == Some(win.raw()) {
+            self.sync_system_ui(backend);
+        }
         if let Some((_, _, Some(mon_key), _)) = close_event_data {
             self.broadcast_monitor_bar_ipc(backend, mon_key);
         }

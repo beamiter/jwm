@@ -13,6 +13,13 @@ or agent session. Hovering over another row leaves the selection in place.
 Clicking inside the detail pane keeps the launcher open. Short or narrow
 displays retain the full-width list.
 
+Type `/` or `windows:` and move between windows with the arrow keys.
+On X11 and Wayland the pane shows the selected window's live contents
+when it belongs to an active workspace on an unlocked display. A minimized
+window can show its last retained image without restoring it. Windows on
+other workspaces and windows without a usable image keep their location
+and title. Press `Enter` to focus the selection.
+
 Use `Ctrl+1` through `Ctrl+9` to open a numbered result directly. Numbering
 starts at the first fully visible row and follows the list as you scroll.
 Keypad keys work when the keyboard layout reports a digit. An unused
@@ -191,6 +198,12 @@ than rounding to a displayed zero. Scientific operands such as `1e-11*2`
 and `1.5E+3/2` are accepted, so a formatted result can be reused in another
 calculation. An exponent sign alone does not make a bare number an expression.
 
+When space permits, the launcher shows the answer on the left and the
+steps in evaluation order on the right. For `(84+36)*1.25-8`, the pane
+shows how 120 becomes 150 and then 142. Longer calculations keep the
+first two steps and the final step, with a count of omitted steps.
+Click the answer or press `Enter` to copy it. The steps are read-only.
+
 Calculator expressions are limited to 256 characters, including parentheses
 and operators, to bound recursive parsing work.
 
@@ -225,6 +238,11 @@ The answer appears in place of the list. Click it or press `Enter` to
 copy the number alone, ready for a spreadsheet. Typing keeps the
 clipboard unchanged. All calculations run locally. Confirmed copies
 use the same [clipboard history](clipboard.md) as arithmetic.
+
+On a wide display, the detail pane shows the source quantity and up to
+three other equivalent values. For `5公里转英里`, the answer is in miles
+and the pane shows kilometres, metres and feet. The converter uses the
+original quantity for each unit and marks rounded equivalents with `≈`.
 
 | Quantity | Supported symbols |
 | --- | --- |

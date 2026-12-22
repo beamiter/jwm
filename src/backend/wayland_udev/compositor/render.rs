@@ -1,5 +1,6 @@
 // render_frame and rendering helpers for the Wayland udev compositor
 use super::expose::window_shader_opacity;
+use super::minimized_thumbnail::MinimizedRenderSource;
 #[allow(unused_imports)]
 use super::*;
 use crate::backend::compositor_common::attention::{
@@ -7646,37 +7647,27 @@ impl WaylandCompositor {
         ui: &UiPalette,
         scene_linear: bool,
     ) -> Option<panel::Rect> {
-        let (tex, img_w, img_h, uv_rect, opacity, color_transform) =
-            if let Some(window) = overlay.window_preview {
-                let source =
-                    self.minimized_render_source(gl, window.raw(), ThumbnailPurpose::HoverPreview)?;
-                (
-                    source.texture,
-                    source.width,
-                    source.height,
-                    source.uv_rect,
-                    if source.has_alpha {
-                        -content_a
-                    } else {
-                        content_a
-                    },
-                    source.color_transform,
-                )
-            } else {
-                match (&self.system_ui_preview, &overlay.side_preview) {
-                    (Some((path, tex, w, h)), Some(want)) if path == want => (
-                        *tex,
-                        *w as f32,
-                        *h as f32,
-                        [0.0, 0.0, 1.0, 1.0],
-                        content_a,
-                        None,
-                    ),
-                    _ => return None,
-                }
-            };
+        if overlay.locked || overlay.picker == Some(crate::backend::api::SystemUiPicker::Launcher) {
+            return None;
+        }
+        let source = if let Some(window) = overlay.window_preview {
+            self.minimized_render_source(gl, window.raw(), ThumbnailPurpose::HoverPreview)?
+        } else {
+            let (path, tex, w, h) = self.system_ui_preview.as_ref()?;
+            if Some(path) != overlay.side_preview.as_ref() {
+                return None;
+            }
+            MinimizedRenderSource {
+                texture: *tex,
+                width: *w as f32,
+                height: *h as f32,
+                uv_rect: [0., 0., 1., 1.],
+                has_alpha: false,
+                color_transform: None,
+            }
+        };
         let frame = panel::side_preview_frame(card, viewport)?;
-        let [ix, iy, iw, ih] = panel::letterbox(frame, img_w, img_h)?;
+        let rect = panel::letterbox(frame, source.width, source.height)?;
         unsafe {
             // The backing is a small panel-surface card; under a glass theme
             // it frosts from the same backdrop the list card samples.
@@ -7694,6 +7685,30 @@ impl WaylandCompositor {
                 content_a,
                 scene_linear,
             );
+            self.paint_system_ui_preview(gl, projection, source, rect, content_a, scene_linear);
+        }
+        Some(frame)
+    }
+
+    /// Use the same crop, alpha and shader reset for inline and floating previews.
+    unsafe fn paint_system_ui_preview(
+        &mut self,
+        gl: &ffi::Gles2,
+        projection: &[f32; 16],
+        source: MinimizedRenderSource,
+        [ix, iy, iw, ih]: panel::Rect,
+        content_a: f32,
+        scene_linear: bool,
+    ) {
+        let MinimizedRenderSource {
+            texture: tex,
+            uv_rect,
+            has_alpha,
+            color_transform,
+            ..
+        } = source;
+        let opacity = if has_alpha { -content_a } else { content_a };
+        unsafe {
             // The image through the ordinary window program, whose radius
             // uniform rounds it like any other drawn texture. Its uniforms
             // are sticky, so every one the pass cares about is written here.
@@ -7715,9 +7730,8 @@ impl WaylandCompositor {
             gl.Uniform1f(self.win_uniforms.radius, panel::preview_radius(iw, ih));
             gl.Uniform2f(self.win_uniforms.size, iw, ih);
             self.set_rect_uniform(gl, self.win_uniforms.rect, ix, iy, iw, ih);
-            // A decoded sRGB image on the display-encoded overlay target: no
-            // color transform, no scene-linear decode — the state the card's
-            // own overlay passes use.
+            // Wallpaper has no client transform. Window sources retain
+            // their color transform even when sampled in the reading pane.
             let color_plan = retained_color_plan(
                 RetainedTexturePass::DockPreview,
                 color_transform,
@@ -7732,7 +7746,6 @@ impl WaylandCompositor {
             gl.UseProgram(self.border_program);
             self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
         }
-        Some(frame)
     }
 
     /// Modal system UI drawn as a material-style card: dimmed scrim, drop
@@ -8542,16 +8555,35 @@ impl WaylandCompositor {
                 .filter(|_| buttons.is_none())
                 .map(|[hx, hy]| (hx, hy));
             let button_positions = buttons.map_or([None; 3], |b| b.positions(button_sizes));
+            // Resolve per frame: only the window identity crosses the WM
+            // boundary. Never keep a borrowed texture past this paint.
+            let preview = layout
+                .detail_frame
+                .and_then(|_| overlay.launcher_preview())
+                .and_then(|window| {
+                    self.minimized_render_source(gl, window.raw(), ThumbnailPurpose::HoverPreview)
+                });
             let image = panel_text::selected_image(
                 overlay,
                 &layout,
                 self.system_ui_row_icons.as_deref(),
                 &self.system_ui_row_icon_cache,
             );
-            let detail =
-                panel_text::Detail::layout(&layout, overlay, &style, detail_sizes, image.is_some());
+            let detail = panel_text::Detail::layout(
+                &layout,
+                overlay,
+                &style,
+                detail_sizes,
+                image.is_some(),
+                preview.is_some(),
+            );
             for control in detail.controls.into_iter().flatten() {
                 self.paint_panel_control(gl, control);
+            }
+            if let (Some(frame), Some(source)) = (detail.window, preview)
+                && let Some(rect) = panel::letterbox(frame, source.width, source.height)
+            {
+                self.paint_system_ui_preview(gl, projection, source, rect, content_a, scene_linear);
             }
             let labels = picker.layout(&layout, card, &raw_sizes, overlay);
             for keycap in labels.keycaps(&style) {

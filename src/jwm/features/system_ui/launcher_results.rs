@@ -2,15 +2,19 @@
 //! change so painting, pointer hit-testing and Enter all see the same action.
 
 use super::{LaunchEntry, LauncherRow, OverlayParts, SystemUiState};
-use crate::jwm::features::launcher::AgentEntry;
+use crate::backend::api::PickerDetail;
+use crate::jwm::features::launcher::{AgentEntry, CalculationDetails};
 use crate::jwm::features::launcher::{QueryMode, format_conversion, format_result};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub enum LauncherInline {
-    Answer(String),
-    Conversion(String, &'static str),
+    Calculation {
+        result: String,
+        unit: Option<&'static str>,
+        detail: Option<Box<PickerDetail>>,
+    },
     CalculatorHint(&'static str),
     Command(Vec<String>),
     CommandHint(&'static str),
@@ -25,14 +29,30 @@ fn executable_file(program: &str) -> bool {
 impl LauncherInline {
     fn resolve(
         mode: &QueryMode,
+        details: Option<CalculationDetails>,
         query: &str,
         entries: &[LaunchEntry],
         indexing: bool,
     ) -> Option<Self> {
+        // Bind the explanation and copy value to the same edit. A paint,
+        // hover or Enter never reparses an expression.
+        let calculation = |result: String, unit: Option<&'static str>| Self::Calculation {
+            detail: details.map(|details| {
+                Box::new(PickerDetail {
+                    category: details.heading,
+                    title: unit.map_or_else(|| result.clone(), |unit| format!("{result} {unit}")),
+                    caption: details.caption,
+                    body: details.lines.join("\n"),
+                    ..Default::default()
+                })
+            }),
+            result,
+            unit,
+        };
         match mode {
-            QueryMode::Answer(value) => Some(Self::Answer(format_result(*value))),
+            QueryMode::Answer(value) => Some(calculation(format_result(*value), None)),
             QueryMode::Conversion { value, unit } => {
-                Some(Self::Conversion(format_conversion(*value), unit))
+                Some(calculation(format_conversion(*value), Some(*unit)))
             }
             QueryMode::CalculatorHint(message) => Some(Self::CalculatorHint(message)),
             QueryMode::Search(_) => command(query, indexing, |program| {
@@ -53,20 +73,23 @@ impl LauncherInline {
     }
 
     pub(super) fn actionable(&self) -> bool {
-        matches!(
-            self,
-            Self::Answer(_) | Self::Conversion(..) | Self::Command(_)
-        )
+        matches!(self, Self::Calculation { .. } | Self::Command(_))
     }
 
     pub(super) fn parts(&self, query: &str) -> OverlayParts {
         let (title, item, hint) = match self {
-            Self::Answer(result) => (
+            Self::Calculation {
+                result, unit: None, ..
+            } => (
                 "\u{f1ec}  Calculator",
                 format!("=  {result}"),
                 "Click/Enter  copy    Esc  close",
             ),
-            Self::Conversion(result, unit) => (
+            Self::Calculation {
+                result,
+                unit: Some(unit),
+                ..
+            } => (
                 "\u{f1ec}  Calculator",
                 format!("=  {result} {unit}"),
                 "Click/Enter  copy number    Esc  close",
@@ -158,8 +181,15 @@ pub(super) fn detail_line(value: &str, limit: usize) -> String {
 
 impl SystemUiState {
     /// Details follow the selected typed result without resolving icons or reading files.
-    pub(crate) fn launcher_detail(&self) -> Option<crate::backend::api::PickerDetail> {
-        use crate::backend::api::PickerDetail;
+    pub(crate) fn launcher_detail(&self) -> Option<PickerDetail> {
+        if let Self::Launcher {
+            inline: Some(LauncherInline::Calculation { detail, .. }),
+            restore_targets: None,
+            ..
+        } = self
+        {
+            return detail.as_deref().cloned();
+        }
         let Self::Launcher {
             entries,
             windows,
@@ -210,19 +240,21 @@ impl SystemUiState {
                 (
                     "Window",
                     entry.title.as_str(),
-                    format!(
-                        "{}\n{} · Display {}\n{}",
-                        detail_line(&entry.class, 80),
-                        location,
-                        entry.monitor,
-                        if entry.minimized {
+                    {
+                        let state = if entry.minimized {
                             "Minimized"
                         } else if entry.visible {
                             "Visible"
                         } else {
                             "On another workspace"
-                        }
-                    ),
+                        };
+                        let class = detail_line(&entry.class, 36);
+                        let separator = if class.is_empty() { "" } else { " · " };
+                        format!(
+                            "{location} · Display {}\n{state}{separator}{class}",
+                            entry.monitor
+                        )
+                    },
                     "Enter to focus",
                 )
             }
@@ -368,17 +400,20 @@ impl SystemUiState {
         let inactive = *selected == usize::MAX;
         let editing = matches!(source, RefreshSource::Edit);
         *selected = 0;
-        let mode = if restore_targets.is_some() {
-            launcher::QueryMode::Restore(query.trim().to_lowercase())
+        let (mode, details) = if restore_targets.is_some() {
+            (
+                launcher::QueryMode::Restore(query.trim().to_lowercase()),
+                None,
+            )
         } else {
-            launcher::parse_query(query)
+            launcher::parse_for_panel(query)
         };
         // A background refresh must not turn a highlighted search result
         // into an implicit command just because a program appeared.
         if editing || (previous.is_none() && !inactive && !matches!(source, RefreshSource::Windows))
         {
             let was_command = inline.is_some();
-            *inline = LauncherInline::resolve(&mode, query, entries, *indexing);
+            *inline = LauncherInline::resolve(&mode, details, query, entries, *indexing);
             if was_command && !editing && inline.is_none() {
                 *inline = Some(LauncherInline::CommandHint("Program no longer available"));
             }
@@ -464,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_detail_tracks_selection_and_excludes_inline_responses() {
+    fn launcher_detail_tracks_selection_and_excludes_commands() {
         let mut state = SystemUiState::Launcher {
             list_scroll: None,
             query: String::new(),
@@ -518,7 +553,7 @@ mod tests {
                 .contains("All workspaces")
         );
         if let SystemUiState::Launcher { inline, .. } = &mut state {
-            *inline = Some(LauncherInline::Answer("2".into()));
+            *inline = Some(LauncherInline::Command(vec!["editor".into()]));
         }
         assert!(state.launcher_detail().is_none());
     }

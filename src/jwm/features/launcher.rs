@@ -359,12 +359,24 @@ const MAX_EXPRESSION_CHARS: usize = 256;
 /// an `inf` in the panel answers nothing.
 #[must_use]
 pub fn evaluate(query: &str) -> Option<f64> {
+    evaluate_expression(query, None)
+}
+
+fn evaluate_expression(query: &str, steps: Option<&mut Vec<Operation>>) -> Option<f64> {
     let trimmed = query.trim().trim_start_matches(['=', '＝']).trim();
-    evaluate_quantity(trimmed, true)
+    evaluate_quantity_recorded(trimmed, true, steps)
 }
 
 // A unit supplies the intent that a bare number alone would lack.
 fn evaluate_quantity(trimmed: &str, require_operator: bool) -> Option<f64> {
+    evaluate_quantity_recorded(trimmed, require_operator, None)
+}
+
+fn evaluate_quantity_recorded(
+    trimmed: &str,
+    require_operator: bool,
+    steps: Option<&mut Vec<Operation>>,
+) -> Option<f64> {
     if trimmed.is_empty() || trimmed.chars().nth(MAX_EXPRESSION_CHARS).is_some() {
         return None;
     }
@@ -387,12 +399,51 @@ fn evaluate_quantity(trimmed: &str, require_operator: bool) -> Option<f64> {
     {
         return None;
     }
-    let mut parser = Parser { tokens, at: 0 };
+    let mut parser = Parser {
+        tokens,
+        at: 0,
+        steps,
+    };
     let value = parser.expression(0)?;
     if parser.at != parser.tokens.len() || !value.is_finite() {
         return None;
     }
     Some(value)
+}
+
+/// Read-only explanation produced from the same evaluator as the copied result.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CalculationDetails {
+    pub(super) heading: &'static str,
+    pub(super) caption: String,
+    pub(super) lines: Vec<String>,
+}
+
+impl CalculationDetails {
+    fn arithmetic(steps: &[Operation]) -> Self {
+        // Always finish with the operation that produced the copy target.
+        // Formatting only visible steps also bounds the cost of long powers.
+        let n = steps.len();
+        let lines = if n > 4 {
+            vec![
+                steps[0].line(),
+                steps[1].line(),
+                format!("…  {} intermediate steps", n - 3),
+                steps[n - 1].line(),
+            ]
+        } else {
+            steps.iter().map(Operation::line).collect()
+        };
+        Self {
+            heading: "Arithmetic",
+            caption: if n == 1 {
+                "1 step".into()
+            } else {
+                format!("{n} steps")
+            },
+            lines,
+        }
+    }
 }
 
 /// Render a result without the noise of binary floating point: `0.30000000004`
@@ -755,28 +806,44 @@ pub enum QueryMode {
 /// Read the query.
 #[must_use]
 pub fn parse_query(query: &str) -> QueryMode {
+    parse_query_inner(query, false).0
+}
+
+/// Only a launcher edit needs a trace. Other callers inspect the mode
+/// without allocating or formatting any intermediate values.
+pub(super) fn parse_for_panel(query: &str) -> (QueryMode, Option<CalculationDetails>) {
+    parse_query_inner(query, true)
+}
+
+fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<CalculationDetails>) {
     let trimmed = query.trim();
     if let Some((prefix, rest)) = trimmed.split_once([':', '：']) {
         let needle = || rest.trim().to_lowercase();
         match prefix.to_ascii_lowercase().as_str() {
-            "apps" | "app" | "应用" => return QueryMode::Apps(needle()),
-            "windows" | "window" | "窗口" => return QueryMode::Windows(needle()),
-            "scenes" | "scene" | "场景" => return QueryMode::Scenes(needle()),
-            "sessions" | "session" | "agent" | "会话" => return QueryMode::Sessions(needle()),
-            "settings" | "setting" | "设置" => return QueryMode::Settings(needle()),
+            "apps" | "app" | "应用" => return (QueryMode::Apps(needle()), None),
+            "windows" | "window" | "窗口" => return (QueryMode::Windows(needle()), None),
+            "scenes" | "scene" | "场景" => return (QueryMode::Scenes(needle()), None),
+            "sessions" | "session" | "agent" | "会话" => {
+                return (QueryMode::Sessions(needle()), None);
+            }
+            "settings" | "setting" | "设置" => return (QueryMode::Settings(needle()), None),
             _ => {}
         }
     }
-    if let Some(value) = evaluate(query) {
-        return QueryMode::Answer(value);
+    let mut steps = Vec::new();
+    if let Some(value) = evaluate_expression(query, explain.then_some(&mut steps)) {
+        let details =
+            (explain && !steps.is_empty()).then(|| CalculationDetails::arithmetic(&steps));
+        return (QueryMode::Answer(value), details);
     }
-    if let Some(response) = conversion::parse(trimmed) {
+    if let Some(response) = conversion::parse(trimmed, explain) {
         return response;
     }
-    match query.trim_start().strip_prefix(WINDOWS_PREFIX) {
+    let mode = match query.trim_start().strip_prefix(WINDOWS_PREFIX) {
         Some(rest) => QueryMode::Windows(rest.trim().to_lowercase()),
-        None => QueryMode::Search(query.trim().to_lowercase()),
-    }
+        None => QueryMode::Search(trimmed.to_lowercase()),
+    };
+    (mode, None)
 }
 
 /// A restriction applies only to its own field. A title containing the
@@ -1425,12 +1492,50 @@ fn tokenize(text: &str) -> Option<Vec<Token>> {
     (!tokens.is_empty()).then_some(tokens)
 }
 
-struct Parser {
-    tokens: Vec<Token>,
-    at: usize,
+/// At most one per operator in the bounded expression. Keep the original
+/// operands until the entire expression has parsed successfully.
+struct Operation {
+    left: Option<f64>,
+    symbol: &'static str,
+    right: f64,
+    result: f64,
 }
 
-impl Parser {
+impl Operation {
+    fn line(&self) -> String {
+        let mut rounded = false;
+        let mut render = |value: f64, operand: bool| {
+            let rendered = format_result(value);
+            rounded |= rendered.parse::<f64>().ok() != Some(value);
+            if operand && value < 0. {
+                format!("({rendered})")
+            } else {
+                rendered
+            }
+        };
+        let mut text = String::new();
+        if let Some(left) = self.left {
+            text.push_str(&render(left, true));
+            text.push(' ');
+        }
+        text.push_str(self.symbol);
+        if self.left.is_some() {
+            text.push(' ');
+        }
+        text.push_str(&render(self.right, true));
+        let result = render(self.result, false);
+        let relation = if rounded { "≈" } else { "=" };
+        format!("{text} {relation} {result}")
+    }
+}
+
+struct Parser<'a> {
+    tokens: Vec<Token>,
+    at: usize,
+    steps: Option<&'a mut Vec<Operation>>,
+}
+
+impl Parser<'_> {
     /// Precedence climbing. `^` binds tighter than `*`, which binds tighter
     /// than `+`, and `^` associates to the right.
     fn expression(&mut self, min_binding: u8) -> Option<f64> {
@@ -1453,21 +1558,30 @@ impl Parser {
                 binding + 1
             };
             let right = self.expression(next_binding)?;
-            left = match operator {
-                Token::Plus => left + right,
-                Token::Minus => left - right,
-                Token::Star => left * right,
+            let (result, symbol) = match operator {
+                Token::Plus => (left + right, "+"),
+                Token::Minus => (left - right, "−"),
+                Token::Star => (left * right, "×"),
                 Token::Slash | Token::Percent if right == 0.0 => return None,
-                Token::Slash => left / right,
-                Token::Percent => left % right,
-                Token::Caret => left.powf(right),
+                Token::Slash => (left / right, "÷"),
+                Token::Percent => (left % right, "%"),
+                Token::Caret => (left.powf(right), "^"),
                 _ => return None,
             };
             // Invalid intermediates must not become plausible answers through
             // a later operation such as infinity^0 or NaN^0.
-            if !left.is_finite() {
+            if !result.is_finite() {
                 return None;
             }
+            if let Some(steps) = &mut self.steps {
+                steps.push(Operation {
+                    left: Some(left),
+                    symbol,
+                    right,
+                    result,
+                });
+            }
+            left = result;
         }
         Some(left)
     }
@@ -1476,7 +1590,21 @@ impl Parser {
         match self.tokens.get(self.at) {
             Some(Token::Minus) => {
                 self.at += 1;
-                Some(-self.expression(3)?)
+                let start = self.at;
+                let value = self.expression(3)?;
+                // A literal such as -2 already carries its sign as an
+                // operand. Show negation only when applied to a subexpression.
+                if self.at > start + 1
+                    && let Some(steps) = &mut self.steps
+                {
+                    steps.push(Operation {
+                        left: None,
+                        symbol: "−",
+                        right: value,
+                        result: -value,
+                    });
+                }
+                Some(-value)
             }
             Some(Token::Plus) => {
                 self.at += 1;
@@ -3028,5 +3156,88 @@ mod tests {
             .map(|entry| entry.id)
             .collect();
         assert_eq!(rows, vec![0x6a03]);
+    }
+}
+
+#[cfg(test)]
+mod calculation_detail_tests {
+    use super::*;
+
+    fn calculation_details(query: &str) -> Option<CalculationDetails> {
+        let (mode, details) = parse_for_panel(query);
+        assert_eq!(mode, parse_query(query));
+        details
+    }
+
+    #[test]
+    fn steps_follow_actual_precedence_and_parentheses() {
+        assert_eq!(
+            calculation_details("2 + 3 * 4").unwrap().lines,
+            ["3 × 4 = 12", "2 + 12 = 14"]
+        );
+        assert_eq!(
+            calculation_details("(2 + 3) * 4").unwrap().lines,
+            ["2 + 3 = 5", "5 × 4 = 20"]
+        );
+        assert_eq!(
+            calculation_details("2^3^2").unwrap().lines,
+            ["3 ^ 2 = 9", "2 ^ 9 = 512"]
+        );
+        assert_eq!(calculation_details("1/4").unwrap().lines, ["1 ÷ 4 = 0.25"]);
+    }
+
+    #[test]
+    fn explanations_preserve_invalid_and_search_modes() {
+        for query in ["42", "apps:2+3", "=1/0", "=-1K to C", "Editor"] {
+            assert!(calculation_details(query).is_none(), "{query}");
+        }
+        assert!(calculation_details("1+2+3+4+5+6").unwrap().lines.len() <= 4);
+    }
+
+    #[test]
+    fn conversion_explanations_show_temperature_offsets_and_storage_units() {
+        let temperature = calculation_details("0 C to F").unwrap();
+        assert_eq!(temperature.heading, "Temperature");
+        assert!(temperature.lines.contains(&"0 °C".into()));
+        assert!(temperature.lines.contains(&"= 273.15 K".into()));
+        assert!(!temperature.lines.iter().any(|line| line.ends_with("°F")));
+        let storage = calculation_details("1 MiB to B").unwrap();
+        assert_eq!(storage.heading, "Storage");
+        assert!(storage.lines.contains(&"1 MiB".into()));
+    }
+
+    #[test]
+    fn negative_operands_and_truncated_steps_are_clear() {
+        let details = calculation_details("(-2)^2").unwrap();
+        assert_eq!(details.lines.last().unwrap(), "(-2) ^ 2 = 4");
+        assert_eq!(details.lines.len(), 1);
+        assert_eq!(
+            calculation_details("-2^2").unwrap().lines.last().unwrap(),
+            "−4 = -4"
+        );
+        let long = calculation_details("1+2+3+4+5+6").unwrap();
+        assert_eq!(long.caption, "5 steps");
+        assert_eq!(long.lines[2], "…  2 intermediate steps");
+        assert_eq!(long.lines[3], "15 + 6 = 21");
+        assert_eq!(calculation_details("1+2").unwrap().caption, "1 step");
+        assert!(calculation_details("0.3333333333333333*3").unwrap().lines[0].contains('≈'));
+    }
+
+    #[test]
+    fn normalized_input_is_not_repeated_in_equivalents() {
+        let details = calculation_details("5 公里 to mi").unwrap();
+        assert_eq!(details.caption, "Equivalent values");
+        assert_eq!(details.lines.first().unwrap(), "5 km");
+        assert!(details.lines.contains(&"= 5000 m".into()));
+        assert_eq!(
+            details
+                .lines
+                .iter()
+                .filter(|line| line.ends_with("km"))
+                .count(),
+            1
+        );
+        assert!(!details.lines.iter().any(|line| line.ends_with("mi")));
+        assert!(calculation_details("=-1 K to C").is_none());
     }
 }
