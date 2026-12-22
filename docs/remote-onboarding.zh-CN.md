@@ -69,6 +69,40 @@
 
 如果希望双方互相控制，可在办公室电脑上用另一个唯一 ID 发出新邀请，家里的电脑再按上面的步骤加入。每一端独立选择是否共享和允许输入。
 
+## 双向复制粘贴
+
+两端都使用 X11 时，可以直接在一台电脑按 **Ctrl+C**，切到另一台按 **Ctrl+V**，无需打开传输面板。多数终端用 **Ctrl+Shift+C / V**。
+
+1. **被控端** 在 **Share one session… → Desktop access** 选择 **Control + copies both ways**，核对权限后点 **Share**。这会允许键鼠控制和双向共享文字、图片。需要关闭键鼠控制时，用 **Customize… → Clipboard…** 选择内容和 **Both ways**，保持 **Input** 关闭。
+2. **控制端** 在 Remote Control 选中已保存的电脑，按 **F4** 或点 **Copy both ways**，核对目标和共享范围后点 **Connect once**。**连接时可能立即发送控制端剪贴板中已有的内容**，请先清除敏感信息。被控端连接前复制的内容需要重新复制。
+3. 被控端状态条显示 **Copies both ways** 时，任一端新复制的内容会自动替换另一端剪贴板。若键鼠被远程窗口抓取，按 **Ctrl+Super+F12** 释放后再切回本机。较大的图片请等传输完成后再粘贴。
+
+**如何看控制端标题栏**
+
+- **text queued to send** 表示本机文字已排队发送，远端可能还没收到。网络较慢时，连续复制的文字只保留最新一条待发内容。
+- **text ready to paste** 表示远端文字已写入本机剪贴板，可以粘贴。
+- **host allows desktop to viewer only** 表示只能从被控端复制到控制端。若出现 **check desktop clipboard permissions**，请核对被控端是否开启共享、两端允许的方向是否一致。
+
+F4 仅对本次连接生效，保留原有键鼠设置和纯文字限制。只有保存的配置已允许双向传文件、文件限额大于零且被控端也授权时，才会同步文件。要长期使用，可在控制端按 **F2 → Clipboard… → Text and images → Both ways** 保存。
+
+通过 SSH 临时双向共享文字和图片可直接运行以下命令。
+
+```sh
+jwm-remote ssh user@desktop --clipboard --clipboard-mode text-images
+```
+
+## 单击选中后双向拖拽文件
+
+两端都更新到支持文件拖放的版本并使用 X11。被控端共享整个桌面，允许鼠标控制。只共享某个窗口、屏幕区域、单个显示器或可切换的多个画面时，请用已授权的复制粘贴。
+
+1. **被控端** 进入 **Desktop access → Customize…**，开启 **Input**，在 **Clipboard…** 选择 **Text, images and files → Both ways**。
+2. **控制端** 按 **F2** 编辑连接，允许控制，在 **Clipboard…** 选择 **Text, images and files → Both ways**。核对两端文件限额均大于零，保存并连接。**连接时可能立即共享本机剪贴板**。也可通过 SSH 运行 `jwm-remote ssh user@desktop --clipboard`。
+3. 确认远程窗口标题显示 **drag files both ways**。把远程窗口和本机文件夹并排放好。单击选中文件或文件夹，再按住左键，从本机拖进远程文件夹，或从远程窗口拖出到本机文件夹，在目标处松开。单击和悬停本身不会传文件。跨机拖放只复制，保留原件。
+
+拖放使用文件剪贴板的方向和限额。传输期间请勿复制其他内容，否则新复制会取代这次传输。若目标程序不接受拖放、窗口已移动或文件传输时间较长，等文件就绪后，在接收端文件夹中按 **Ctrl+V**。按 **Ctrl+Super+Alt+F12** 收窄到文字和图片后，文件拖拽也会停用。
+
+旧版被控端无法识别新拖放模式时，在控制端运行 `JWM_REMOTE_DRAG_FILES=0 jwm-remote ssh user@desktop --clipboard` 可继续使用原有文件复制粘贴。
+
 ## 在远程电脑复制，在本机粘贴
 
 1. **远程电脑** 在 **Share one session… → Desktop access** 选择 **Control + send copies**。这会允许键鼠控制，并允许将文字和图片发往本机。只想让对方观看并接收内容，选 **Customize…**，关闭键鼠控制，在 **Clipboard…** 选择内容后选 **Send only**。

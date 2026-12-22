@@ -15,13 +15,41 @@ pub(crate) struct Clipboard {
     pub direction: ClipboardDirection,
 }
 
-impl Clipboard {
-    pub const SEND_COPIES: Self = Self {
-        enabled: true,
-        mode: ClipboardMode::TextImages,
-        direction: ClipboardDirection::FromHost,
-    };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyPreset {
+    FromHost,
+    BothWays,
+}
 
+impl CopyPreset {
+    pub fn clipboard(self) -> Clipboard {
+        Clipboard {
+            enabled: true,
+            mode: ClipboardMode::TextImages,
+            direction: match self {
+                Self::FromHost => ClipboardDirection::FromHost,
+                Self::BothWays => ClipboardDirection::Both,
+            },
+        }
+    }
+
+    /// Keep text-only limits even when sharing is off. Never extend file
+    /// sharing to a direction the saved profile did not already permit.
+    pub fn for_session(self, viewer: &Viewer) -> Clipboard {
+        let saved = Clipboard::viewer(viewer);
+        let mut copies = self.clipboard();
+        if saved.mode == ClipboardMode::Text
+            || (saved.enabled
+                && (saved.direction == copies.direction
+                    || saved.direction == ClipboardDirection::Both))
+        {
+            copies.mode = saved.mode;
+        }
+        copies
+    }
+}
+
+impl Clipboard {
     pub fn viewer(viewer: &Viewer) -> Self {
         Self {
             enabled: viewer.clipboard,
@@ -34,25 +62,6 @@ impl Clipboard {
                 viewer.clipboard_mode
             },
             direction: viewer.clipboard_direction,
-        }
-    }
-
-    /// A one-session request does not enable inbound file staging for a
-    /// profile that has not already requested it. Honor tighter text limits
-    /// even if the user turned clipboard sharing off after setting them.
-    pub fn receive_once(viewer: &Viewer) -> Self {
-        let saved = Self::viewer(viewer);
-        let mode = match saved.mode {
-            ClipboardMode::All
-                if !saved.enabled || saved.direction == ClipboardDirection::ToHost =>
-            {
-                ClipboardMode::TextImages
-            }
-            mode => mode,
-        };
-        Self {
-            mode,
-            ..Self::SEND_COPIES
         }
     }
 
@@ -83,7 +92,7 @@ impl Clipboard {
             "Text and images  |  Exclude file copies".to_owned(),
         ];
         if allow_files {
-            choices.push("Text, images and files  |  Include file manager copies".into());
+            choices.push("Text, images and files  |  File copy and drag-and-drop".into());
         }
         let current = if !self.enabled {
             0
@@ -168,11 +177,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_both_ways_preset_excludes_files() {
+        let mut args = Vec::new();
+        let copies = CopyPreset::BothWays.clipboard();
+        copies.host_args(&mut args);
+        assert_eq!(
+            args,
+            [
+                "--allow-clipboard",
+                "--clipboard-mode",
+                "text-images",
+                "--clipboard-direction",
+                "both"
+            ]
+        );
+        assert_eq!(copies.summary(Side::Desktop), "Text + images · Both ways");
+    }
+
+    #[test]
     fn desktop_send_preset_is_explicit_and_one_way() {
         let mut args = Vec::new();
         Clipboard::default().host_args(&mut args);
         assert!(args.is_empty());
-        let copies = Clipboard::SEND_COPIES;
+        let copies = CopyPreset::FromHost.clipboard();
         copies.host_args(&mut args);
         assert_eq!(
             args,

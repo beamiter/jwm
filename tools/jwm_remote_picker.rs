@@ -4,7 +4,7 @@ use super::{
     validated_profile,
 };
 use crate::{
-    access_ui::{Clipboard, Side},
+    access_ui::{Clipboard, CopyPreset, Side},
     checks::{Checks, Computer, Registration},
     picker_ui::Selection,
 };
@@ -478,7 +478,7 @@ pub fn run_picker(args: PickerArgs) -> RemoteResult<()> {
                 }
                 result
             }
-            Selection::Open(index) | Selection::View(index) | Selection::Receive(index) => {
+            Selection::Open(index) | Selection::View(index) | Selection::Copies(index, _) => {
                 let candidate = entries.swap_remove(index);
                 let (name, profile) = match candidate.saved {
                     Some((name, profile)) => (Some(name), Ok(Some(profile))),
@@ -593,7 +593,7 @@ Unknown includes unchecked routes. Status expires after one minute.\n\
 Try a search like via:relay is:ready or in:saved is:busy. Esc clears the search.\n\n\
 Enter   Connect or open a tool.    Ctrl+Enter   View once without input or clipboard.\n\
 F2   Change saved settings including clipboard sharing, check, rename or remove.\n\
-F3   Connect once to receive remote copies here. Your local clipboard stays private.\n\
+F3   Receive copies only.    F4   Share copies both ways for one connection.\n\
 ← →   Adjust image quality.    Tab   Switch between Saved, Recent and Tools.",
     )
 }
@@ -609,15 +609,15 @@ fn connect(
     let temporary = match selection {
         Selection::Open(_) => None,
         Selection::View(_) => Some(view_once(original)),
-        Selection::Receive(_) => {
+        Selection::Copies(_, preset) => {
             let name =
-                name.ok_or_else(|| profile_error("Select a saved desktop to receive copies."))?;
-            let session = receive_once(original);
-            if !picker_ui::confirm_action(
-                "Receive copies here?",
-                &receive_review(name, &session),
-                "Connect once",
-            )? {
+                name.ok_or_else(|| profile_error("Select a saved desktop to share copies."))?;
+            let session = copies_once(original, preset);
+            let title = match preset {
+                CopyPreset::FromHost => "Receive copies here?",
+                CopyPreset::BothWays => "Share copies both ways?",
+            };
+            if !picker_ui::confirm_action(title, &copies_review(name, &session), "Connect once")? {
                 return Ok(false);
             }
             if !super::phone::can_return_to_hub() {
@@ -668,16 +668,16 @@ fn connect(
     }
 }
 
-fn receive_once(profile: &Profile) -> Profile {
+fn copies_once(profile: &Profile, preset: CopyPreset) -> Profile {
     let mut session = profile.clone();
-    let copies = Clipboard::receive_once(&profile.viewer);
+    let copies = preset.for_session(&profile.viewer);
     session.viewer.clipboard = copies.enabled;
     session.viewer.clipboard_mode = copies.mode;
     session.viewer.clipboard_direction = copies.direction;
     session
 }
 
-fn receive_review(name: &str, session: &Profile) -> String {
+fn copies_review(name: &str, session: &Profile) -> String {
     let target = Target::from_profile(session);
     let copies = Clipboard::viewer(&session.viewer);
     let access = if session.viewer.view_only {
@@ -690,8 +690,17 @@ fn receive_review(name: &str, session: &Profile) -> String {
         let limit = jwm::remote::clipboard_files::human_bytes(session.viewer.clipboard_file_limit);
         scope.push_str(&format!(" · Up to {limit} per file copy"));
     }
+    let notice = match copies.direction {
+        crate::ClipboardDirection::FromHost => {
+            "New remote copies replace your clipboard. Nothing on your clipboard is sent back."
+        }
+        crate::ClipboardDirection::Both => "Your current clipboard may be sent immediately.",
+        crate::ClipboardDirection::ToHost => {
+            unreachable!("one-session shortcuts always request receiving")
+        }
+    };
     format!(
-        "{name} · {access}\n{scope}\n{} · {}\n\nCopy on the remote desktop, then paste here. New remote copies replace your clipboard. Nothing on your clipboard is sent back.\n\nThe desktop must allow sharing. Your saved settings stay unchanged.",
+        "{notice}\n{scope}\n\n{name} · {access}\n{} · {}\n\nThe desktop must allow sharing. Your saved settings stay unchanged.",
         target.label(),
         target.address(),
     )
@@ -1406,7 +1415,7 @@ mod tests {
             original.viewer.clipboard_direction = direction;
             original.viewer.clipboard_mode = mode;
             original.viewer.clipboard_file_limit = limit;
-            let session = receive_once(&original);
+            let session = copies_once(&original, CopyPreset::FromHost);
             let mut wanted = original.clone();
             wanted.viewer.clipboard = true;
             wanted.viewer.clipboard_direction = FromHost;
@@ -1421,11 +1430,50 @@ mod tests {
                     seamless_input: Some(SeamlessInput::ClickIfAvailable), ..
                 } if clipboard_mode == expected && clipboard_file_limit == limit
             ));
-            let review = receive_review("study", &session);
+            let review = copies_review("study", &session);
             assert!(review.contains("Receive from desktop only"));
             assert_eq!(review.contains("1.0 KiB"), expected == All);
             assert_eq!(original.viewer.clipboard_direction, direction);
             assert_eq!(original.viewer.clipboard, enabled);
+        }
+    }
+
+    #[test]
+    fn both_ways_once_respects_saved_limits_and_keeps_view_only_over_ssh() {
+        use crate::{ClipboardDirection::*, ClipboardMode::*};
+        let mut saved = profile_from_command(
+            Cli::try_parse_from(["jwm-remote", "ssh", "test@localhost", "--view-only"])
+                .unwrap()
+                .command,
+        )
+        .unwrap();
+        for (enabled, direction, mode, limit, expected) in [
+            (false, Both, All, 1024, TextImages),
+            (false, FromHost, Text, 1024, Text),
+            (true, ToHost, All, 1024, TextImages),
+            (true, FromHost, All, 1024, TextImages),
+            (true, Both, All, 0, TextImages),
+            (true, Both, All, 1024, All),
+            (true, FromHost, Text, 1024, Text),
+        ] {
+            saved.viewer.clipboard = enabled;
+            saved.viewer.clipboard_direction = direction;
+            saved.viewer.clipboard_mode = mode;
+            saved.viewer.clipboard_file_limit = limit;
+            let session = copies_once(&saved, CopyPreset::BothWays);
+            assert_eq!(validated_profile(session.clone()).unwrap(), session);
+            assert!(matches!(
+                picker_command(&session).unwrap(),
+                Command::Ssh {
+                    clipboard: true, clipboard_direction: Both, clipboard_mode,
+                    clipboard_file_limit, grab_input: false, view_only: true, ..
+                } if clipboard_mode == expected && clipboard_file_limit == limit
+            ));
+            let review = copies_review("study", &session);
+            assert!(review.contains("Both ways"));
+            assert!(review.starts_with("Your current clipboard may be sent"));
+            assert!(!review.contains("Nothing on your clipboard"));
+            assert_eq!(review.contains("1.0 KiB"), expected == All);
         }
     }
 
@@ -1437,7 +1485,7 @@ mod tests {
                 .command,
         )
         .unwrap();
-        let temporary = receive_once(&saved);
+        let temporary = copies_once(&saved, CopyPreset::FromHost);
         assert!(matches!(
             picker_command(&temporary).unwrap(),
             Command::Ssh {
@@ -1449,7 +1497,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(receive_review("study", &temporary).contains("Keyboard and mouse off"));
+        assert!(copies_review("study", &temporary).contains("Keyboard and mouse off"));
         assert!(!saved.viewer.clipboard);
     }
 

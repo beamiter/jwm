@@ -1393,6 +1393,14 @@ fn run_client_session(
         InputMode::WaylandControlWithGestures
     } else if options.wayland_control && toggle.is_some_and(|t| !t.owns_shortcut()) {
         InputMode::WaylandControlWithConfirmedRelease
+    } else if options.viewer_backend == ViewerBackend::X11
+        && request_input
+        && options.clipboard
+        && options.clipboard_mode == ClipboardMode::All
+        && options.clipboard_file_limit > 0
+        && super::x11_drag::enabled()
+    {
+        InputMode::X11FileDrag
     } else {
         InputMode::X11Keycodes
     };
@@ -1464,10 +1472,24 @@ fn run_client_session(
 
     // Its own X connection and thread, so a slow selection owner on either
     // desktop can never delay a frame or an input event.
+    let clipboard_notice = clipboard_policy::viewer_notice(
+        clipboard_policy::requested(
+            options.clipboard,
+            options.clipboard_mode,
+            options.clipboard_direction,
+            options.clipboard_file_limit,
+        ),
+        (
+            hello.stream.clipboard_content,
+            hello.stream.clipboard_directions,
+        ),
+    );
     if options.clipboard && !hello.clipboard_enabled {
         eprintln!(
             "jwm-remote: clipboard sharing is off; check host consent and matching clipboard directions"
         );
+    } else if let Some(notice) = clipboard_notice {
+        eprintln!("jwm-remote: clipboard sharing limited: {notice}");
     }
     if options.clipboard
         && options.clipboard_mode == ClipboardMode::All
@@ -1802,12 +1824,23 @@ fn run_client_session(
         pointer.scroll_enabled = options.wayland_scroll;
         pointer.horizontal_enabled = options.wayland_horizontal_scroll;
     }
-    viewer.set_clipboard_status(hello.clipboard_enabled);
-    viewer.enable_clipboard_narrowing(hello.clipboard_enabled);
-    viewer.set_clipboard_policy(clipboard_policy::label(
-        hello.stream.clipboard_content,
-        hello.stream.clipboard_directions,
-    ));
+    if hello.stream.input == InputMode::X11FileDrag
+        && let Some(outbox) = &clipboard_outbox
+        && let Viewer::X11(x11) = &mut viewer
+    {
+        let control = outbox.control();
+        control.enable_drag(super::x11_drag::Session::viewer(options.display.clone()));
+        x11.enable_file_drag(control, hello.stream.clipboard_directions);
+        eprintln!("jwm-remote: native X11 file drag enabled");
+    }
+    viewer.set_clipboard_scope(
+        hello.clipboard_enabled,
+        clipboard_policy::label(
+            hello.stream.clipboard_content,
+            hello.stream.clipboard_directions,
+        ),
+        clipboard_notice,
+    );
     let clipboard_snapshot = managed_clipboard.map(|controller| {
         let mut snapshot = ClipboardSnapshot::negotiated(
             hello.stream.clipboard_content,
@@ -2460,7 +2493,9 @@ fn negotiate_session(
             }
             error
         })?;
-    if hello.stream.input != input_mode {
+    if hello.stream.input != input_mode
+        && !(input_mode == InputMode::X11FileDrag && hello.stream.input == InputMode::X11Keycodes)
+    {
         if confirmed_release {
             return Err(ConfirmedReleaseUnavailable { gestures }.into());
         }
@@ -3873,9 +3908,11 @@ fn viewer_loop(
                 restriction.check_timeout(Instant::now())?;
                 if let Some(confirmed) = restriction.take_confirmed() {
                     let label = clipboard_policy::label(confirmed.content, clipboard_directions);
-                    viewer.set_clipboard_policy(format!("{label}; restriction confirmed"));
-                    viewer.set_clipboard_status(confirmed.content != 0);
-                    viewer.enable_clipboard_narrowing(confirmed.content != 0);
+                    viewer.set_clipboard_scope(
+                        confirmed.content != 0,
+                        format!("{label}; restriction confirmed"),
+                        None,
+                    );
                     eprintln!("jwm-remote: clipboard restriction confirmed: {label}");
                 }
             }
@@ -4432,6 +4469,21 @@ fn for_each_input_batch(
             break;
         }
         let input = match event {
+            ViewerEvent::DropOutside { token } => {
+                // Keep the scoped release isolated from ordinary input. Its
+                // preceding motion must reach XTEST before the drop catcher.
+                if pointer_enabled {
+                    if !batch.is_empty() {
+                        emit(batch)?;
+                        outcome.wrote_release_all |= batch.contains(&InputEvent::ReleaseAll);
+                        batch.clear();
+                    }
+                    emit(&[InputEvent::DropOutside { token }])?;
+                    outcome.wrote_input = true;
+                }
+                pointer_run_open = false;
+                continue;
+            }
             ViewerEvent::Pointer { x, y } if pointer_enabled => InputEvent::Pointer { x, y },
             ViewerEvent::Key { keycode, pressed } if keyboard_enabled => {
                 pointer_run_open = false;

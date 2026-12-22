@@ -658,9 +658,13 @@ to grant clipboard content and direction, sound or a private LAN listener.
 For control with one-way text and images, choose **Control + send copies**
 on the desktop. On the viewer, select the saved connection, press **F3**
 (**Receive copies**), review the scope and choose **Connect once**.
-This keeps the saved keyboard and mouse setting and leaves the profile
-unchanged. For repeated use, save **F2 → Clipboard… → Text and images →
-Receive only**. Both peers must opt into [clipboard sharing](#clipboard-sharing).
+For two-way text and images, choose **Control + copies both ways** on
+the desktop and press **F4** (**Copy both ways**) on the viewer. The viewer
+may send your current clipboard immediately when you connect.
+Both shortcuts keep the saved keyboard and mouse setting and leave the
+profile unchanged. For repeated use, save **F2 → Clipboard… → Text and
+images → Receive only** or **Both ways**. Both peers must opt into
+[clipboard sharing](#clipboard-sharing).
 File copies require the files mode and a permitted direction on both ends.
 
 To try LAN first, enable **LAN + relay** on the host. Save its private
@@ -1415,6 +1419,15 @@ viewer), or `3` (both). The host selects the intersection of the viewer's
 request and host policy. Empty intersection disables clipboard entirely.
 Flags, selectors and file limit must agree; unknown selectors and enlarged
 acknowledgments fail before viewer clipboard startup. Transport crypto is unchanged.
+
+X11 input selector `4` offers file dragging only with pointer and clipboard
+file consent. The host may select ordinary input `1` instead. Selector `4`
+adds a standalone input batch tag `5` carrying a one-use nonzero viewer
+token (u32) for an outside primary release. Transfer operation `8` follows
+a matching file Begin before any Data. Its u32 transfer ID precedes either
+`1` plus nonnegative i16 host x/y and u64 geometry epoch, or `2` plus
+the u32 viewer token. Local destination coordinates never come from the host.
+Delivery requires successful staging and local clipboard ownership.
 
 `host`, `connect` and `ssh` accept `--frame-max-width`, `--frame-max-height` and
 `--frame-max-pixels`; defaults retain the existing hard ceilings. SSH applies them
@@ -2362,10 +2375,36 @@ and `--clipboard-direction` flags. It respects `--clipboard-file-limit`.
 **F3** also respects saved text-only limits and requests files only for
 profiles already set to receive files.
 
-**Two-way sharing.** Use `--allow-clipboard` on the host and `--clipboard`
-on the viewer, or `jwm-remote ssh user@desktop --clipboard`. SSH sets
-the host policy for the session. Sharing defaults to off and requires
-consent at both ends.
+**Copy and paste both ways.** On the X11 desktop choose **Desktop access →
+Control + copies both ways** to allow keyboard, mouse, text and images.
+For clipboard sharing without input, use **Customize…** and leave input
+off. On the viewer select a saved computer, press **F4** (**Copy both ways**),
+review the permissions and choose **Connect once**. Check the desktop
+strip for **Copies both ways**. If the host limits the direction or
+content, the viewer title shows the granted scope. For example,
+`host allows desktop to viewer only` means you can receive copies but
+cannot send them. If the title says `check desktop clipboard permissions`,
+check host consent and make sure at least one direction matches.
+
+When you copy text locally, `text queued to send` means the viewer has
+queued the text. Delivery can take longer on a slow link. Consecutive
+unsent text copies collapse to the latest value. In the other direction,
+`text ready to paste` confirms local X11 clipboard ownership.
+
+**Your current viewer clipboard may be sent as soon as you connect.**
+Copy again on the host to share something copied there before connecting.
+Each new copy replaces the other clipboard automatically. Switch to the
+destination app and paste normally. F4 respects saved text-only limits and
+requests files only if the profile already enables files in both directions
+with a nonzero limit. The desktop preset excludes files.
+
+For separate endpoints use `--allow-clipboard` on the host and `--clipboard`
+on the viewer. SSH sets the host policy for the session. For example, to
+share only text and images in both directions, run
+
+```sh
+jwm-remote ssh user@desktop --clipboard --clipboard-mode text-images
+```
 
 **Narrowing what is shared.** The following options apply to `host`,
 `connect`, `session` and `ssh`.
@@ -2451,6 +2490,31 @@ Each side watches CLIPBOARD on **its own X connection and thread**, and the
 copy itself is moved by a separate worker: a selection conversion blocks until
 the current owner answers, reading files can be slow, and neither may delay a
 frame or an input event.
+
+#### Drag files between desktops
+
+Use updated X11 peers with a single whole-desktop share, pointer control,
+and a nonzero file limit. On the host choose **Desktop access → Customize…**
+and enable **Input**. Set **Clipboard… → Text, images and files → Both ways**
+on both sides (press **F2** to edit a saved viewer connection). For SSH,
+`jwm-remote ssh user@desktop --clipboard` requests control and two-way file
+sharing. Check the local clipboard first, as connecting can share it immediately.
+
+Place a local file manager beside the viewer. Click to select a file or folder,
+then hold the primary button and drag it into a folder in the remote image.
+For the reverse direction, select inside the viewer and release outside its
+window over the local folder. Selection and hover alone do not transfer files.
+This uses X11 XDND with local `text/uri-list` offers and requests COPY only.
+The receiving app handles conflicts and may ask for confirmation.
+
+The normal clipboard direction, size limit and staging rules apply. If the
+destination does not accept drops, moves away, or the staged files are not
+ready within the 30-second drop window, wait for the copy to finish and
+paste in the receiving file manager. A new copy supersedes an unfinished
+transfer. Restricting the clipboard to text and images also disables file
+dragging. Other input and capture modes retain their ordinary clipboard
+behavior. Set `JWM_REMOTE_DRAG_FILES=0` on the viewer before connecting to
+an older host that cannot negotiate file dragging.
 
 **How files arrive.** A copy is sent as soon as it is made, not when it is
 pasted. The receiving machine takes CLIPBOARD at once, so it changes the moment

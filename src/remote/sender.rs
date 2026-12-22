@@ -270,6 +270,12 @@ impl Queue {
         } else {
             payload
         };
+        let overloaded = || {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "remote send queue overloaded; ending session to preserve input and clipboard ordering",
+            )
+        };
         // These records are cumulative/latest state, never input edges. Replace
         // in place, so repeated redraws/resizes cannot consume the input budget.
         if matches!(
@@ -279,11 +285,30 @@ impl Queue {
         {
             let new_bytes = self.control_bytes - record.payload.len() + payload.len();
             if new_bytes > CONTROL_BYTES {
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, "remote send queue overloaded; ending session to preserve input and clipboard ordering").into());
+                return Err(overloaded().into());
             }
             self.control_bytes = new_bytes;
             record.payload = payload.to_vec();
             record.queued_at = Instant::now();
+            return Ok(());
+        }
+        // A slow writer only needs the newest unsent text. The restriction
+        // barrier sits outside the FIFO, so its preceding count must also
+        // place the tail on this side of the barrier. Preserve queue age.
+        if kind == MessageKind::Clipboard
+            && self
+                .clipboard_barrier
+                .as_ref()
+                .is_none_or(|(_, preceding)| *preceding < self.bulk.len())
+            && let Some(tail) = self.bulk.back_mut()
+            && tail.kind == MessageKind::Clipboard
+        {
+            let remaining = self.bulk_bytes - tail.payload.len();
+            if payload.len() > BULK_BYTES.saturating_sub(remaining) {
+                return Err(overloaded().into());
+            }
+            tail.payload = payload.to_vec();
+            self.bulk_bytes = remaining + payload.len();
             return Ok(());
         }
         let bulk = matches!(
@@ -306,7 +331,7 @@ impl Queue {
             )
         };
         if queue.len() >= count_limit || payload.len() > byte_limit.saturating_sub(*bytes) {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "remote send queue overloaded; ending session to preserve input and clipboard ordering").into());
+            return Err(overloaded().into());
         }
         *bytes += payload.len();
         let mut record = Record::new(kind, payload.to_vec());
@@ -950,6 +975,54 @@ mod tests {
     }
 
     #[test]
+    fn rapid_clipboard_text_keeps_only_the_latest_snapshot_and_original_age() {
+        let mut q = Queue::default();
+        q.push(MessageKind::Clipboard, b"first").unwrap();
+        let queued_at = q.bulk.front().unwrap().queued_at;
+        for i in 0..1000 {
+            let text = format!("双向复制 {i}");
+            q.push(MessageKind::Clipboard, text.as_bytes()).unwrap();
+            assert_eq!((q.bulk.len(), q.bulk_bytes), (1, text.len()));
+        }
+        let record = q.pop().unwrap();
+        assert_eq!(record.queued_at, queued_at);
+        assert_eq!(record.payload, "双向复制 999".as_bytes());
+        assert_eq!(q.bulk_bytes, 0);
+    }
+
+    #[test]
+    fn clipboard_text_replacement_respects_transfer_order_and_remaining_bytes() {
+        use super::super::clipboard_sync::{TRANSFER_CHUNK_BYTES, TransferOp};
+        let mut q = Queue::default();
+        q.push(MessageKind::Clipboard, b"first").unwrap();
+        let chunk = TransferOp::Data {
+            id: 1,
+            bytes: vec![1; TRANSFER_CHUNK_BYTES],
+        }
+        .encode();
+        while q.bulk_bytes + MAX_CLIPBOARD_BYTES <= BULK_BYTES {
+            q.push(MessageKind::ClipboardTransfer, &chunk).unwrap();
+        }
+        let preceding = q.bulk_bytes;
+        q.push(MessageKind::Clipboard, b"second").unwrap();
+        assert!(
+            q.push(MessageKind::Clipboard, &vec![b'x'; MAX_CLIPBOARD_BYTES])
+                .is_err()
+        );
+        assert_eq!(q.bulk_bytes, preceding + b"second".len());
+        assert_eq!(q.bulk.back().unwrap().payload, b"second");
+        let final_copy = vec![b'y'; BULK_BYTES - preceding];
+        q.push(MessageKind::Clipboard, &final_copy).unwrap();
+        assert_eq!(q.bulk_bytes, BULK_BYTES);
+        assert_eq!(q.pop().unwrap().payload, b"first");
+        while q.bulk.len() > 1 {
+            assert_eq!(q.pop().unwrap().payload, chunk);
+        }
+        assert_eq!(q.pop().unwrap().payload, final_copy);
+        assert_eq!(q.bulk_bytes, 0);
+    }
+
+    #[test]
     fn restriction_barrier_has_reserved_capacity_and_preserves_bulk_order() {
         let mut q = Queue::default();
         for _ in 0..CONTROL_RECORDS {
@@ -961,9 +1034,11 @@ mod tests {
                 }],
             );
         }
-        for _ in 0..BULK_RECORDS {
-            q.push(MessageKind::Clipboard, b"before").unwrap();
+        for _ in 1..BULK_RECORDS {
+            q.push(MessageKind::ClipboardTransfer, b"before").unwrap();
         }
+        q.push(MessageKind::Clipboard, b"old text").unwrap();
+        q.push(MessageKind::Clipboard, b"before").unwrap();
         let request = ClipboardRestriction {
             revision: 1,
             content: 3,
@@ -971,10 +1046,13 @@ mod tests {
         .encode();
         q.push(MessageKind::ClipboardRestrict, &request).unwrap();
         assert!(q.push(MessageKind::ClipboardRestrict, &request).is_err());
+        // The full queue's tail predates the barrier and cannot be reused.
+        assert!(q.push(MessageKind::Clipboard, b"after").is_err());
         for _ in 0..CONTROL_RECORDS {
             assert_eq!(q.pop().unwrap().kind, MessageKind::InputBatch);
         }
         assert_eq!(q.pop().unwrap().payload, b"before");
+        q.push(MessageKind::Clipboard, b"intermediate").unwrap();
         q.push(MessageKind::Clipboard, b"after").unwrap();
         for _ in 1..BULK_RECORDS {
             assert_eq!(q.pop().unwrap().payload, b"before");
@@ -1158,7 +1236,7 @@ mod tests {
         }
         assert!(q.push(MessageKind::Heartbeat, &[]).is_err());
         for _ in 0..BULK_RECORDS {
-            q.push(MessageKind::Clipboard, b"a").unwrap();
+            q.push(MessageKind::ClipboardTransfer, b"a").unwrap();
         }
         assert!(q.push(MessageKind::Clipboard, b"a").is_err());
         q.close(true);

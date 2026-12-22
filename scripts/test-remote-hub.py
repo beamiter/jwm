@@ -17,6 +17,7 @@ from Xlib.ext import xtest
 
 helpers = runpy.run_path(str(Path(__file__).with_name('test-remote-relay.py')))
 launch, stop, wait_for = (helpers[key] for key in ('launch', 'stop', 'wait_for'))
+clipboard = runpy.run_path(str(Path(__file__).with_name('test-remote-managed-clipboard.py')))
 
 
 def pc_modifiers(server, level_five):
@@ -68,12 +69,14 @@ def run(binary, work, screenshots, jwm):
         def send(*args):
             return cmd('xdotool', *args)
 
-        def start(name, *args, on=env['DISPLAY']):
+        def start_process(name, command, actor_env, *, stdin=subprocess.DEVNULL):
             log_file = stack.enter_context((work / name).open('wb'))
-            process = subprocess.Popen([binary, *args], env=env | {'DISPLAY': on},
-                                       stdin=subprocess.DEVNULL, stderr=log_file)
+            process = subprocess.Popen(command, env=actor_env, stdin=stdin, stderr=log_file)
             stack.callback(stop, process)
             return process
+
+        def start(name, *args, on=env['DISPLAY']):
+            return start_process(name, [binary, *args], env | {'DISPLAY': on})
 
         def log(name):
             return (work / name).read_text(errors='replace')
@@ -486,7 +489,7 @@ def run(binary, work, screenshots, jwm):
         picker = start('receive', 'pick')
         dialog()
         send('type', 'no-such-computer')
-        send('key', 'F3', 'ctrl+u')
+        send('key', 'F3', 'F4', 'ctrl+u')
         dialog()
         send('type', 'multi-path')
         send('key', 'F3')
@@ -502,6 +505,40 @@ def run(binary, work, screenshots, jwm):
         send('key', 'Tab', 'Return')
         wait_for('receive only', lambda: 'clipboard text + images, from host' in log('receive'),
                  picker, host)
+        close_viewer()
+        assert cmd(binary, 'profile', 'show', 'multi-path') == multi
+        assert cmd(binary, 'profile', 'show', 'studio') == original
+        # A saved computer with sharing off can request both directions
+        # once. Cancel by default, then approve via the matching button.
+        wait_for('two-way host', lambda: log('host').count('registered at relay') >= 7, host)
+        picker = start('two-way', 'pick')
+        dialog()
+        send('type', 'multi-path')
+        send('key', 'F4')
+        snapshot(dialog('Share copies both ways?'), 'two-way-review')
+        send('key', 'Return')
+        win = dialog()
+        assert 'connected;' not in log('two-way')
+        assert cmd(binary, 'profile', 'show', 'multi-path') == multi
+        remote = clipboard['Selection']('remote', source, env, start_process)
+        local = clipboard['Selection']('local', env['DISPLAY'], env, start_process)
+        initial = '连接前复制 📋\n'.encode()
+        initial_owner = local.copy(initial)
+        send('mousemove', '--window', win, '350', str(h - 33), 'click', '1')
+        dialog('Share copies both ways?')
+        send('key', 'Tab', 'Return')
+        wait_for('two-way clipboard', lambda: 'clipboard text + images, both ways' in log('two-way'),
+                 picker, host)
+        wait_for('initial viewer copy', lambda: remote.paste() == initial, picker, host, initial_owner)
+
+        def copy_png(sender, receiver):
+            owner = sender.copy(clipboard['PNG'], 'image/png')
+            wait_for(receiver.side + ' exact PNG paste',
+                     lambda: receiver.paste('image/png') == clipboard['PNG'], picker, host, owner)
+
+        copy_png(remote, local)
+        clipboard['check_copies'](remote, local, (host, picker), 'both', 'text-images')
+        copy_png(local, remote)
         close_viewer()
         assert cmd(binary, 'profile', 'show', 'multi-path') == multi
         assert cmd(binary, 'profile', 'show', 'studio') == original
@@ -669,6 +706,11 @@ def run(binary, work, screenshots, jwm):
         win = dialog()
         geometry = screen.create_resource_object('window', int(win)).get_geometry()
         assert (geometry.width, geometry.height) == (320, 240)
+        # F4 also works on compact displays without the pointer button.
+        send('key', 'F4')
+        snapshot(dialog('Share copies both ways?'), 'compact-two-way')
+        send('key', 'Escape')
+        dialog()
         send('key', 'F1')
         guide = dialog('Remote Control guide')
         send('mousemove', '--window', guide, '150', '110', 'click', '5', 'key', 'Page_Down')
@@ -688,7 +730,7 @@ def run(binary, work, screenshots, jwm):
         snapshot(dialog(), 'compact')
         send('key', 'Escape')
         assert picker.wait(timeout=10) == 0
-        print('Hub shortcuts, status filters, diagnostics, retry, receive-only clipboard, safe edits, viewer and compact layout passed.')
+        print('Hub shortcuts, status filters, diagnostics, retry, receive-only and two-way clipboard, safe edits, viewer and compact layout passed.')
 
 
 if __name__ == '__main__':

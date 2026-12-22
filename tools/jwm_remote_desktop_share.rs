@@ -1,7 +1,7 @@
 //! Explicit X11 sharing after enrollment. A one-session host belongs to the
 //! stop strip. Only a separate, confirmed choice can install a user service.
 use super::*;
-use crate::access_ui::{Clipboard, Side};
+use crate::access_ui::{Clipboard, CopyPreset, Side};
 use crate::child::Foreground;
 use crate::phone::lock::LockGuard;
 use jwm::remote::x11_capture::{CaptureArea, active_monitors};
@@ -23,6 +23,7 @@ fn desktop_access() -> RemoteResult<Option<Sharing>> {
             "View only  |  Keep keyboard, mouse and clipboard private".to_owned(),
             "Allow control  |  Keyboard and mouse, no clipboard".to_owned(),
             "Control + send copies  |  Keyboard and mouse · Send text and images to the viewer only".to_owned(),
+            "Control + copies both ways  |  Keyboard and mouse · Share text and images in both directions".to_owned(),
             "Customize…  |  Input, clipboard, file copies, sound and LAN + relay".to_owned(),
         ],
     )? {
@@ -33,10 +34,11 @@ fn desktop_access() -> RemoteResult<Option<Sharing>> {
                 ..access
             }));
         }
-        Some(2) => {
+        Some(index @ (2 | 3)) => {
+            let preset = if index == 2 { CopyPreset::FromHost } else { CopyPreset::BothWays };
             return Ok(Some(Sharing {
                 input: true,
-                clipboard: Clipboard::SEND_COPIES,
+                clipboard: preset.clipboard(),
                 ..access
             }));
         }
