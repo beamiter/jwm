@@ -32,6 +32,7 @@ impl QueryDialog<'_> {
         }
         match (&self.field, action) {
             (Action::PaletteField, Action::PaletteExecute(_, session, revision))
+            | (Action::PaletteField, Action::PaletteClear(session, revision))
             | (Action::PhotoSearchField, Action::PhotoSearchHit(_, session, revision)) => {
                 (*session, *revision) == (self.session, self.revision)
             }
@@ -192,12 +193,22 @@ impl Semantics {
                     });
                     if field {
                         node.set_value(query.value);
-                        if let Some(Dialog::Palette(view)) = &app.dialog
-                            && let super::palette::Catalog::LineJump(jump) = &view.catalog
-                        {
-                            node.set_description(jump.status.as_str());
-                            if jump.target.is_none() && !query.value.trim().is_empty() {
-                                node.set_invalid(accesskit::Invalid::True);
+                        if let Some(Dialog::Palette(view)) = &app.dialog {
+                            if let super::palette::Catalog::LineJump(jump) = &view.catalog {
+                                node.set_description(jump.status.as_str());
+                                if jump.target.is_none() && !query.value.trim().is_empty() {
+                                    node.set_invalid(accesskit::Invalid::True);
+                                }
+                            } else if let Some(index) = view.matches.get(view.selected) {
+                                let (title, detail) = view.catalog.row(*index);
+                                let mut description = format!("{} · {title}", view.position());
+                                if let Some(detail) = detail {
+                                    description.push_str(" · ");
+                                    description.push_str(detail);
+                                }
+                                node.set_description(description);
+                            } else {
+                                node.set_description(view.catalog.empty_label());
                             }
                         }
                         focus = *id;
@@ -500,6 +511,38 @@ mod tests {
         };
         assert_eq!(n.editor.cursor, "a\n文".len());
         assert!(!semantics.action(&mut app, request(row, Request::Click)));
+    }
+
+    #[test]
+    fn palette_field_describes_selection_and_clear_cannot_replay_a_stale_request() {
+        let mut app = App::new(true, Vec::new()).unwrap();
+        app.action(Action::Palette);
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 540, 360).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        let mut semantics = Semantics::default();
+        app.draw(&cr, 540., 360., false);
+        let tree = semantics.update(&app, 1.);
+        let (field, node) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+        let description = node.description().unwrap();
+        assert!(description.starts_with("1 / ") && description.contains("打开文件 · Ctrl+O"));
+        app.ime("unmatchedQuery".into(), true);
+        app.draw(&cr, 540., 360., false);
+        let empty = semantics.update(&app, 1.);
+        assert_eq!(empty.focus, *field);
+        assert!(
+            empty
+                .nodes
+                .iter()
+                .any(|(id, node)| *id == *field && node.description() == Some("没有匹配的命令"))
+        );
+        let (id, _) = empty
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("清空输入 (Ctrl+U)"))
+            .unwrap();
+        assert!(semantics.action(&mut app, request(*id, Request::Click)));
+        assert!(app.active_editor().unwrap().text.is_empty());
+        assert!(!semantics.action(&mut app, request(*id, Request::Click)));
     }
 
     #[test]

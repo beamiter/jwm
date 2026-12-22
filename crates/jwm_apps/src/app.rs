@@ -34,6 +34,7 @@ enum Action {
     GoToLine,
     CopyBlockLink,
     PaletteField,
+    PaletteClear(u64, u64),
     PaletteExecute(usize, u64, u64),
     CreateMenu,
     Daily,
@@ -1193,111 +1194,7 @@ impl App {
                 self.dialog = Some(Dialog::Picker(picker));
             }
             Dialog::Palette(mut view) => {
-                let navigation = !matches!(view.catalog, palette::Catalog::Commands(_));
-                ui::text(
-                    cr,
-                    view.catalog.title(),
-                    Rect::new(r.x + 24., r.y + 16., r.w - 48., 32.),
-                    17.,
-                    ui::text_color(),
-                );
-                let field = Rect::new(r.x + 24., r.y + 58., r.w - 48., 34.);
-                ui::rounded(cr, field, ui::canvas());
-                view.query.draw(
-                    cr,
-                    Rect::new(field.x + 8., field.y + 6., field.w - 16., 22.),
-                    true,
-                    self.caret,
-                    false,
-                );
-                if view.query.text.is_empty() && view.query.preedit.is_empty() {
-                    ui::text(
-                        cr,
-                        view.catalog.placeholder(),
-                        Rect::new(field.x + 10., field.y + 6., field.w - 20., 22.),
-                        13.,
-                        ui::muted(),
-                    );
-                }
-                self.hits.push(Hit {
-                    rect: field,
-                    action: Action::PaletteField,
-                    label: view.catalog.field_label().into(),
-                });
-                view.page_size = ((r.h - 166.) / 34.).floor().max(1.) as usize;
-                view.move_selection(0);
-                for row in view.offset..(view.offset + view.page_size).min(view.matches.len()) {
-                    let index = view.matches[row];
-                    let (title, detail) = view.catalog.row(index);
-                    let area = Rect::new(
-                        r.x + 24.,
-                        r.y + 106. + (row - view.offset) as f64 * 34.,
-                        r.w - 48.,
-                        32.,
-                    );
-                    if row == view.selected {
-                        ui::rounded(cr, area, ui::select());
-                    }
-                    let indent =
-                        (f64::from(view.catalog.depth(index)) * 14.).min((area.w - 260.).max(0.));
-                    ui::text(
-                        cr,
-                        title,
-                        Rect::new(
-                            area.x + 10. + indent,
-                            area.y + 4.,
-                            area.w - 180. - indent,
-                            24.,
-                        ),
-                        13.,
-                        ui::text_color(),
-                    );
-                    if let Some(detail) = detail {
-                        ui::text(
-                            cr,
-                            detail,
-                            Rect::new(area.x + area.w - 164., area.y + 4., 154., 24.),
-                            12.,
-                            if navigation && row == view.selected {
-                                ui::text_color()
-                            } else {
-                                ui::muted()
-                            },
-                        );
-                    }
-                    self.hits.push(Hit {
-                        rect: area,
-                        action: Action::PaletteExecute(index, view.session, view.query.revision),
-                        label: if let (true, Some(detail)) = (navigation, detail) {
-                            format!("{title} · {detail}")
-                        } else {
-                            title.into()
-                        },
-                    });
-                }
-                if view.matches.is_empty() {
-                    ui::text(
-                        cr,
-                        view.catalog.empty_label(),
-                        Rect::new(r.x + 24., r.y + 112., r.w - 48., 30.),
-                        14.,
-                        ui::muted(),
-                    );
-                }
-                ui::text(
-                    cr,
-                    view.catalog.hint(),
-                    Rect::new(r.x + 24., r.y + r.h - 48., r.w - 150., 28.),
-                    12.,
-                    ui::muted(),
-                );
-                self.text_button(
-                    cr,
-                    Rect::new(r.x + r.w - 112., r.y + r.h - 52., 88., 32.),
-                    "取消",
-                    Action::Cancel,
-                    false,
-                );
+                self.draw_palette(cr, r, &mut view);
                 self.dialog = Some(Dialog::Palette(view));
             }
             Dialog::Capture(mut view) => {
@@ -1925,6 +1822,17 @@ impl App {
                 }
             }
             Action::PaletteField => (),
+            Action::PaletteClear(..) => {
+                if let Some(Dialog::Palette(view)) = &mut self.dialog
+                    && view.clear_action().as_ref() == Some(&action)
+                {
+                    view.query.select_all();
+                    view.query.insert("");
+                    view.refresh();
+                    self.caret = true;
+                    self.dragging = false;
+                }
+            }
             Action::PaletteExecute(index, session, revision) => {
                 let valid = matches!(&self.dialog,Some(Dialog::Palette(view))if view.session==session&&view.query.revision==revision&&view.query.preedit.is_empty()&&view.matches.contains(&index));
                 if !valid {
@@ -2333,6 +2241,12 @@ impl App {
     pub fn motion(&mut self, x: f64, y: f64) {
         let previous = self.pointer;
         self.pointer = (x, y);
+        // A stationary pointer should not light up a second result while typing.
+        if previous != self.pointer
+            && let Some(Dialog::Palette(view)) = &mut self.dialog
+        {
+            view.pointer_active = !self.dragging;
+        }
         if self.dragging {
             if matches!(
                 self.dialog,
@@ -2379,7 +2293,7 @@ impl App {
             return;
         }
         if let Some(Dialog::Palette(view)) = &mut self.dialog {
-            if dy.is_finite() && dy != 0. {
+            if dy.is_finite() && dy != 0. && view.query.preedit.is_empty() {
                 view.move_selection(if dy > 0. { -3 } else { 3 });
             }
             return;
@@ -2726,6 +2640,16 @@ impl App {
             return;
         }
         if let Some(Dialog::Palette(view)) = &mut self.dialog {
+            if mods == ModifiersState::CONTROL
+                && matches!(&event.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("u"))
+            {
+                if !event.repeat
+                    && let Some(action) = view.clear_action()
+                {
+                    self.action(action);
+                }
+                return;
+            }
             if matches!(view.catalog, palette::Catalog::LineJump(_))
                 && mods.control_key()
                 && matches!(&event.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("v"))
@@ -2746,11 +2670,23 @@ impl App {
                     self.dialog = None;
                     return;
                 }
-                Key::Named(NamedKey::ArrowDown) => {
+                Key::Named(NamedKey::Home | NamedKey::End)
+                    if mods.is_empty()
+                        && view.query.text.is_empty()
+                        && view.query.preedit.is_empty() =>
+                {
+                    view.move_selection(if event.logical_key == Key::Named(NamedKey::Home) {
+                        isize::MIN
+                    } else {
+                        isize::MAX
+                    });
+                    return;
+                }
+                Key::Named(NamedKey::ArrowDown) if view.query.preedit.is_empty() => {
                     view.move_selection(1);
                     return;
                 }
-                Key::Named(NamedKey::ArrowUp) => {
+                Key::Named(NamedKey::ArrowUp) if view.query.preedit.is_empty() => {
                     view.move_selection(-1);
                     return;
                 }
@@ -3274,6 +3210,9 @@ impl App {
         if let Some(Dialog::Picker(p)) = &mut self.dialog {
             p.path.preedit.clear();
         }
+        if let Some(Dialog::Palette(view)) = &mut self.dialog {
+            view.query.preedit.clear();
+        }
         if let Some(Dialog::PhotoSearch(view)) = &mut self.dialog {
             view.query.preedit.clear();
         }
@@ -3764,6 +3703,92 @@ mod tests {
         assert!(notes.dirty);
         assert_eq!(notes.editor.text, "draft original");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn palette_clear_respects_query_session_and_ime_then_refocuses_the_field() {
+        let mut app = App::new(true, Vec::new()).unwrap();
+        let clear = |app: &App| {
+            let Some(Dialog::Palette(view)) = &app.dialog else {
+                panic!()
+            };
+            view.clear_action().unwrap()
+        };
+        app.action(Action::Palette);
+        app.ime("查".into(), true);
+        let old = clear(&app);
+        app.ime("找".into(), true);
+        app.action(old);
+        assert_eq!(app.active_editor().unwrap().text, "查找");
+        let old = clear(&app);
+        app.action(Action::Cancel);
+        app.action(Action::Palette);
+        app.ime("搜".into(), true);
+        app.ime("索".into(), true);
+        app.action(old);
+        assert_eq!(app.active_editor().unwrap().text, "搜索");
+        let current = clear(&app);
+        app.ime("输入".into(), false);
+        app.action(current);
+        assert_eq!(app.active_editor().unwrap().preedit, "输入");
+        assert_eq!(app.active_editor().unwrap().text, "搜索");
+        app.clear_preedit();
+
+        let cr = cairo::Context::new(
+            cairo::ImageSurface::create(cairo::Format::ARgb32, 540, 360).unwrap(),
+        )
+        .unwrap();
+        app.draw(&cr, 540., 360., false);
+        let hit = app
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, Action::PaletteClear(..)))
+            .unwrap()
+            .rect;
+        let field = app
+            .hits
+            .iter()
+            .find(|hit| hit.action == Action::PaletteField)
+            .unwrap()
+            .rect;
+        assert!(field.x + field.w <= hit.x);
+        app.motion(hit.x + hit.w * 0.5, hit.y + hit.h * 0.5);
+        app.press(ModifiersState::empty());
+        let Some(Dialog::Palette(view)) = &app.dialog else {
+            panic!()
+        };
+        assert!(view.query.text.is_empty() && !view.matches.is_empty());
+        assert!(view.clear_action().is_none());
+        assert_eq!(view.selected, 0);
+        assert_eq!(app.ime_target(), 6);
+    }
+
+    #[test]
+    fn outline_resizes_at_last_result_without_empty_rows_or_overlapping_controls() {
+        let mut app = App::new(true, Vec::new()).unwrap();
+        let Document::Notes(notes) = &mut app.document else {
+            panic!()
+        };
+        notes.editor = Editor::new("###### 长标题\n## 第二级\n".repeat(30));
+        app.action(Action::Outline);
+        let cr = cairo::Context::new(
+            cairo::ImageSurface::create(cairo::Format::ARgb32, 960, 680).unwrap(),
+        )
+        .unwrap();
+        for (width, height) in [(540., 360.), (960., 680.)] {
+            app.draw(&cr, width, height, false);
+            let Some(Dialog::Palette(view)) = &mut app.dialog else {
+                panic!()
+            };
+            view.move_selection(isize::MAX);
+            assert_eq!(view.offset + view.page_size, view.matches.len());
+            let page_size = view.page_size;
+            app.draw(&cr, width, height, false);
+            assert_eq!(app.hits.len(), page_size + 2);
+            for pair in app.hits.windows(2) {
+                assert!(pair[0].rect.y + pair[0].rect.h <= pair[1].rect.y);
+            }
+        }
     }
 
     #[test]

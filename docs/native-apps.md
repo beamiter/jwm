@@ -25,9 +25,15 @@ Rendering and pointer coordinates account for the window's display scale.
 Press **Ctrl+K** in either app to search the commands available in the current
 window. Search by title, alternate wording or shortcut, then select with
 Up/Down or Page Up/Page Down and press Enter, or click a result. Escape
-restores the preceding editing or viewing state. Builds with the optional
-accessibility feature expose the query focus, filtered results and their
-activation through AT-SPI.
+restores the preceding editing or viewing state.
+
+The command palette and document outline show the selected position and
+total matches. With an empty query, Home and End select the first and last
+results. Otherwise they move the text cursor. Press **Ctrl+U** or click the
+clear button to reset the field in either panel or in **Go to line**.
+Ctrl+Z restores the cleared text. Builds with the optional accessibility
+feature expose the query focus, current result, position, available actions
+and empty results through AT-SPI.
 
 Text editing supports selection, clipboard shortcuts, Unicode grapheme deletion,
 undo/redo, wrapping, scrolling and platform IME composition/candidate placement.
