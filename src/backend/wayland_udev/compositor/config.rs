@@ -368,6 +368,9 @@ impl WaylandCompositor {
                 old.title != new.title
                     || old.query != new.query
                     || old.query_prompt != new.query_prompt
+                    || old.picker_metrics() != new.picker_metrics()
+                    || old.reserved_digits != new.reserved_digits
+                    || old.row_details != new.row_details
                     || old.preview_actions != new.preview_actions
                     || old.items != new.items
                     || old.hint != new.hint

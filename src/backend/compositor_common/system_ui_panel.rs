@@ -116,7 +116,7 @@ const SELECTION_BLEED: f32 = 8.0;
 /// Padding the text rasterizer adds around every texture
 /// (`compositor_font::TEXT_PAD`), which has to come back out of the item block
 /// before it can be divided into rows.
-const TEXT_PAD: f32 = 2.0;
+pub(crate) const TEXT_PAD: f32 = 2.0;
 /// Reserve the same space for the card bands when paging and rasterizing.
 /// The available height includes the list's non-selectable status row.
 pub(crate) struct ListBands {

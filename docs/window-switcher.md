@@ -78,13 +78,15 @@ Rows are the most-recently-used windows, the monitor in front of you
 first — the same order the [launcher's window list](launcher.md) uses. A
 row leads with the window's application icon, resolved from its class then
 instance (via `StartupWMClass`) through the same cached resolver the launcher
-uses. The
-generic window glyph holds the spot until the icon is on screen, then
-disappears in the same frame the icon draws — the two never sit side by
-side; a row still decoding, or a class/instance that resolves to nothing, keeps the
-glyph. There is never an empty hole. Then
-the title, the class when it adds information, and a `screen N`
-marker on the other heads.
+uses. When available, the generic window glyph holds the spot until
+the application icon appears. Without an icon font, the window title
+remains readable on its own. The class follows when it adds information,
+and a `screen N` marker identifies windows on other displays.
+
+The keyboard switcher header shows the total window count. In either
+keyboard switcher the first nine fully visible rows have shortcuts
+`1` through `9`. Small panels can hide the numbers to leave more room
+for titles. The shortcuts still work.
 
 A window earns a row only on an unlocked monitor and when it meets the
 following conditions.
@@ -121,11 +123,22 @@ A failed restore also cancels the switch.
 | `Tab` / `Shift+Tab`, `Up` / `Down`, `Left` / `Right` | move the highlight, wrapping around both ends |
 | `Home` / `End` | jump to the newest / oldest row |
 | `Page Up` / `Page Down` | step by one visible page without wrapping |
+| `1`–`9` | highlight the window beside the matching number on the current page |
 | `Return` | commit the highlighted window |
 | `Delete` / `BackSpace` | close the highlighted window without leaving the gesture — the next-oldest window slides under the highlight; closing the last row ends the gesture |
 | `Esc` | cancel |
 | release `Alt` (or `Super`/`Ctrl`) | commit the highlighted window |
 | release `Shift` | nothing — letting Shift go first in `Alt+Shift+Tab` must not end the gesture early |
+
+To reach a window directly in either switcher, keep the modifier held and
+press the number shown beside the window. For example, after `End`, press
+`1` to select the first window on that page. The page stays in place so
+you can pick another number before releasing the modifier, pressing
+`Return`, or cancelling with `Esc`. A digit with no corresponding row
+does nothing. The footer names the modifier to release, even for a
+custom binding. When a custom switcher binding uses a digit chord,
+the panel hides that shortcut and the chord keeps stepping through the
+list. The other rows keep their numbers.
 
 Delete and BackSpace close at most one window per physical press. Holding either
 key cannot close successive rows through keyboard auto-repeat; release and press
@@ -169,10 +182,9 @@ Committing a row emits `monitor/bar` so occupancy subscribers see the new
 
 ## Where it lives
 
-`src/jwm/features/switcher.rs` carries the gesture's pure logic —
-eligibility, the initial selection, row text, commit validation — unit
-tested without a display. The panel itself is an ordinary system-UI list,
-reusing the launcher's row format, so no switcher-specific rendering code
-exists.
+`src/jwm/features/switcher.rs` handles eligibility, selection, row text
+and commit validation. The switcher and launcher share the window row
+format and the shortcut labels in
+`src/backend/compositor_common/panel_text/picker.rs`.
 
 `jwm-tool health` prints compact `selected` for window switcher operators.

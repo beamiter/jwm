@@ -6,6 +6,15 @@
 close. Direct Unicode keysyms are accepted, so an international keyboard can
 search with the characters it produces.
 
+Use `Ctrl+1` through `Ctrl+9` to open a numbered result directly. Numbering
+starts at the first fully visible row and follows the list as you scroll.
+Keypad keys work when the keyboard layout reports a digit. An unused
+number leaves the search unchanged. If a custom panel or screenshot
+shortcut owns a digit, its label is omitted and the other results keep
+their numbers.
+Calculator results, commands typed with `>` and restore previews still
+require explicit confirmation. Digits without Ctrl remain search text.
+
 Search and command input accept up to 256 Unicode characters. Further typing
 is ignored until characters are removed; multibyte characters count as one.
 

@@ -563,7 +563,7 @@ impl ListKind {
     fn title(self) -> &'static str {
         match self {
             Self::Notifications | Self::NotificationSearch => "!  NOTIFICATIONS",
-            Self::Clipboard => "\u{f0ea}  CLIPBOARD",
+            Self::Clipboard => "\u{f0ea}  Clipboard",
             Self::Wifi => "\u{f1eb}  WI-FI",
             Self::Bluetooth => "\u{f293}  BLUETOOTH",
             Self::Wallpaper => "\u{f03e}  WALLPAPER",
@@ -575,8 +575,8 @@ impl ListKind {
             Self::MediaPlayers => "\u{f001}  PLAYERS",
             Self::Music => "\u{f001}  MUSIC",
             Self::Video => "\u{f008}  VIDEO",
-            Self::WindowSwitcher => "\u{f0ec}  WINDOWS",
-            Self::ApplicationSwitcher => "\u{f0ec}  APP WINDOWS",
+            Self::WindowSwitcher => "\u{f0ec}  Switch windows",
+            Self::ApplicationSwitcher => "\u{f0ec}  Switch app windows",
         }
     }
 
@@ -611,7 +611,7 @@ impl ListKind {
                 "Esc end search   \u{f060}/\u{f061} select   Enter activate   Del dismiss   Ctrl+U clear filter"
             }
             Self::Clipboard => {
-                "type  filter  Enter copy  Ctrl+P pin  Del forget  Ctrl+Shift+Del keep pins  Ctrl+Del clear all  Esc"
+                "Ctrl+Tab filter  Ctrl+P pin  Enter copy  Ctrl+Shift+Del keep pins  Del forget  Ctrl+Del clear all"
             }
             Self::Wifi => {
                 "Click/Enter  join    \u{f062}/\u{f063}  select    d / middle-click  forget    Esc  close"
@@ -635,9 +635,9 @@ impl ListKind {
                 "Click/Enter  use    \u{f062}/\u{f063}  select    Esc  close"
             }
             Self::Workscene => "Enter/click  perform selected action    ↑/↓  choose    Esc  cancel",
-            Self::WindowSwitcher => "Tab  next    Release Alt  switch    Del  close    Esc  cancel",
-            Self::ApplicationSwitcher => {
-                "Tab  next    Release modifier  switch    Del  close    Esc  cancel"
+            // The live overlay substitutes the gesture's actual modifier.
+            Self::WindowSwitcher | Self::ApplicationSwitcher => {
+                "1–9  select   Enter  switch    Del  close    Esc  cancel"
             }
         }
     }
@@ -675,6 +675,8 @@ pub enum RowData {
     /// Position in the history, which is what the caller acts on.
     Clipboard {
         index: usize,
+        /// Right-aligned pin, history position and size for this copy.
+        details: String,
     },
     /// Whether the network is secured, i.e. may need a passphrase. `armed`
     /// is the two-press forget confirm (`d` / middle-click arms, same again
@@ -2720,7 +2722,7 @@ impl SystemUiState {
         let mut rows = Vec::new();
         let mut row_icons = Vec::new();
         for (index, id, pinned, entry) in history.picker_entries() {
-            let Some(text) = filter.picker_row(entry, index, pinned) else {
+            let Some(row) = filter.picker_row(entry, index, pinned) else {
                 continue;
             };
             let icon = match entry {
@@ -2734,8 +2736,11 @@ impl SystemUiState {
             row_icons.push(icon);
             rows.push(ListRow {
                 key: id.to_string(),
-                text,
-                data: RowData::Clipboard { index },
+                text: row.text,
+                data: RowData::Clipboard {
+                    index,
+                    details: row.details,
+                },
             });
         }
         (rows, row_icons)
@@ -2874,9 +2879,32 @@ impl SystemUiState {
     /// Position in the history of the selected entry.
     pub fn selected_clipboard(&self) -> Option<usize> {
         match self.selected_row(ListKind::Clipboard)?.data {
-            RowData::Clipboard { index } => Some(index),
+            RowData::Clipboard { index, .. } => Some(index),
             _ => None,
         }
+    }
+
+    /// One trailing label per rendered copy, including a fractional scroll's
+    /// guard row. Prompts, messages and empty-state lines have no metadata.
+    #[must_use]
+    pub(crate) fn clipboard_details(&self) -> Vec<String> {
+        let Self::ListPanel {
+            kind: ListKind::Clipboard,
+            rows,
+            selected,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let slice = self.rendered_panel_slice(ListKind::Clipboard, *selected, rows.len());
+        rows[slice.first..slice.first + slice.rendered]
+            .iter()
+            .map(|row| match &row.data {
+                RowData::Clipboard { details, .. } => details.clone(),
+                _ => String::new(),
+            })
+            .collect()
     }
 
     /// The open clipboard picker's filter query.
@@ -2885,6 +2913,37 @@ impl SystemUiState {
             return None;
         };
         (*kind == ListKind::Clipboard).then_some(query.as_str())
+    }
+
+    pub(crate) fn cycle_clipboard_filter(
+        &mut self,
+        history: &crate::jwm::features::ClipboardHistory,
+        backwards: bool,
+    ) -> bool {
+        let Self::ListPanel {
+            kind: ListKind::Clipboard,
+            prompt: None,
+            query,
+            message,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        match super::clipboard::ClipboardQuery::cycle_filter(query, backwards) {
+            Ok(next) if next.chars().count() <= MAX_SHELL_QUERY_CHARS => *query = next,
+            Ok(_) => {
+                *message = "Shorten the search to switch filters.".into();
+                return false;
+            }
+            Err(reason) => {
+                *message = reason.into();
+                return false;
+            }
+        }
+        self.resume_keyboard_viewport();
+        self.rebuild_clipboard_rows(history, false);
+        true
     }
 
     /// Append one typed character to the clipboard filter and rebuild the
@@ -4916,6 +4975,20 @@ impl SystemUiState {
         self.refresh_matches();
     }
 
+    /// Keep rows and trailing labels aligned when a confirmation temporarily
+    /// disables pointer scrolling and the viewport follows the selection.
+    fn rendered_panel_slice(&self, kind: ListKind, selected: usize, total: usize) -> ListSlice {
+        self.pointer_list_slice().unwrap_or_else(|| {
+            let window = kind.window();
+            ListSlice::new(
+                None,
+                selected.saturating_sub(window.saturating_sub(1)),
+                total,
+                window,
+            )
+        })
+    }
+
     fn pointer_list_slice(&self) -> Option<ListSlice> {
         match self {
             Self::Launcher {
@@ -6049,12 +6122,12 @@ impl SystemUiState {
                 }
                 let mode = restore_targets.is_none().then(|| super::launcher::parse_query(query));
                 let (title, empty) = match mode {
-                    None => ("\u{f2d0}  RESTORE MINIMIZED WINDOW", "  No matching minimized windows"),
-                    Some(QueryMode::Windows(_)) => ("\u{f2d0}  WINDOWS", "  No matching windows"),
-                    Some(QueryMode::Sessions(_)) => ("AGENT SESSIONS", "  No matching agent sessions"),
-                    Some(QueryMode::Settings(_)) => ("SETTINGS", "  No matching settings"),
-                    Some(QueryMode::Scenes(_)) => ("WORK SCENES", "  No matching work scenes"),
-                    _ => ("\u{f135}  APPLICATIONS", if *indexing { "  Indexing applications…" } else { "  No matching applications" }),
+                    None => ("\u{f2d0}  Restore minimized window", "  No matching minimized windows"),
+                    Some(QueryMode::Windows(_)) => ("\u{f2d0}  Windows", "  No matching windows"),
+                    Some(QueryMode::Sessions(_)) => ("Agent sessions", "  No matching agent sessions"),
+                    Some(QueryMode::Settings(_)) => ("Settings", "  No matching settings"),
+                    Some(QueryMode::Scenes(_)) => ("Work scenes", "  No matching work scenes"),
+                    _ => ("\u{f135}  Applications", if *indexing { "  Indexing applications…" } else { "  No matching applications" }),
                 };
                 let slice = self.pointer_list_slice().expect("launcher list");
                 let start = slice.first;
@@ -6130,7 +6203,13 @@ impl SystemUiState {
                     hint: if restore_targets.is_some() {
                         "Click/Enter  restore    ↑/↓  select    Esc  cancel".into()
                     } else if matches!(mode, Some(QueryMode::Windows(_))) {
-                        "Enter focus   title: class: instance: tag: screen: is:   Esc close".into()
+                        if self.launcher_shortcuts_enabled() {
+                            "Enter or Ctrl+1–9 focus   title: class: instance: tag: screen: is:".into()
+                        } else {
+                            "Enter focus   title: class: instance: tag: screen: is:   Esc close".into()
+                        }
+                    } else if self.launcher_shortcuts_enabled() {
+                        "Enter or Ctrl+1–9 open   / windows   > command   Esc close".into()
                     } else {
                         "Enter  open    /  windows    >  command    Esc  close"
                             .into()
@@ -6246,10 +6325,8 @@ impl SystemUiState {
                 // One renderer for the notification center and the three
                 // pickers: a scrolling window over the rows, then the status
                 // line or the masked prompt underneath.
-                let window = kind.window();
                 let action_strip = prompt.is_none().then(|| self.selected_action_strip()).flatten();
-                let slice = self.pointer_list_slice().unwrap_or_else(|| ListSlice::new(
-                    None, selected.saturating_sub(window.saturating_sub(1)), rows.len(), window));
+                let slice = self.rendered_panel_slice(*kind, *selected, rows.len());
                 let row_at = |virtual_row: usize| -> Option<usize> {
                     if action_strip.is_some() && virtual_row == selected + 1 { return None; }
                     Some(virtual_row - usize::from(action_strip.is_some() && virtual_row > selected + 1))
@@ -6428,6 +6505,15 @@ impl SystemUiState {
                             format!("{} KiB of paths", MAX_REQUEST_BYTES / 1024)
                         };
                         format!("Ctrl+Enter  {limit} max · Filter or press Enter for one file")
+                    } else if *kind == ListKind::Clipboard && prompt.is_none() && *selected >= rows.len() {
+                        // No row owns Enter, Delete or Ctrl+P until the user
+                        // changes the filter or explicitly selects a copy.
+                        match (rows.is_empty(), query.is_empty()) {
+                            (true, true) => "Esc close",
+                            (true, false) => "Ctrl+U clear filter   Ctrl+Tab next filter   Esc close",
+                            (false, true) => "↑/↓ select a copy   Ctrl+Tab filter   Esc close",
+                            (false, false) => "↑/↓ select a copy   Ctrl+U clear filter   Esc close",
+                        }.into()
                     } else if kind.notifications() && prompt.is_none() {
                         let searching = *kind == ListKind::NotificationSearch;
                         let selected_row = rows.get(*selected).map(|row| &row.data);
@@ -7725,6 +7811,35 @@ mod tests {
     }
 
     use crate::jwm::features::system_controls::{AudioDevice, AudioDirection};
+
+    #[test]
+    fn launcher_shortcuts_start_at_the_first_fully_visible_result() {
+        let names: Vec<_> = (0..30).map(|index| format!("App {index:02}")).collect();
+        let borrowed: Vec<_> = names.iter().map(|name| (name.as_str(), false)).collect();
+        let mut launcher = launcher_with(&borrowed, "");
+        assert!(launcher.overlay_parts().hint.contains("Ctrl+1–9"));
+        assert_eq!(launcher.select_launcher_shortcut(0), Some(false));
+        assert_eq!(launcher.scroll_list(5.25), Some(true));
+        assert_eq!(launcher.select_launcher_shortcut(0), Some(true));
+        assert_eq!(launcher.selected_launch().unwrap().id, "App 06");
+        assert_eq!(launcher.select_launcher_shortcut(8), Some(true));
+        assert_eq!(launcher.selected_launch().unwrap().id, "App 14");
+        assert_eq!(launcher.select_launcher_shortcut(9), None);
+        assert_eq!(launcher.selected_launch().unwrap().id, "App 14");
+    }
+
+    #[test]
+    fn launcher_shortcuts_require_a_ranked_result() {
+        for query in ["apps: absent", "1+1", "> echo hi"] {
+            let mut state = launcher_with(&[("alpha", false)], "");
+            for ch in query.chars() {
+                state.push_char(ch);
+            }
+            assert!(!state.launcher_shortcuts_enabled(), "{query}");
+            assert_eq!(state.select_launcher_shortcut(0), None);
+            assert!(!state.overlay_parts().hint.contains("Ctrl+1–9"));
+        }
+    }
 
     #[test]
     fn fractional_launcher_scroll_moves_viewport_without_changing_selection() {
@@ -9267,14 +9382,72 @@ mod tests {
         let SystemUiState::ListPanel { rows, .. } = &panel else {
             panic!("the clipboard picker is a list panel");
         };
-        assert!(matches!(rows[0].data, RowData::Clipboard { index: 0 }));
-        assert!(matches!(rows[1].data, RowData::Clipboard { index: 2 }));
+        assert!(matches!(rows[0].data, RowData::Clipboard { index: 0, .. }));
+        assert!(matches!(rows[1].data, RowData::Clipboard { index: 2, .. }));
         assert_ne!(rows[0].key, rows[1].key);
-        assert!(rows[0].text.contains(" 1"), "history position, not row");
-        assert!(rows[1].text.contains(" 3"));
+        assert_eq!(rows[0].text, "\u{f0ea}  John <john@example.com>");
+        assert_eq!(rows[1].text, "\u{f0c1}  https://example.com/docs");
+        assert_eq!(
+            panel.clipboard_details(),
+            ["1  ·  23 chars", "3  ·  24 chars"]
+        );
 
         assert_eq!(panel.selected_clipboard(), Some(0));
         panel.move_selection(1);
+        assert_eq!(panel.selected_clipboard(), Some(2));
+    }
+
+    #[test]
+    fn clipboard_details_follow_the_visible_copies_and_fractional_guard() {
+        let names: Vec<_> = (0..24).map(|i| format!("Entry {i:02}")).collect();
+        let borrowed: Vec<_> = names.iter().map(String::as_str).collect();
+        let history = clipboard_history(&borrowed);
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        assert_eq!(panel.scroll_list(4.25), Some(true));
+        panel.set_clipboard_message("Status");
+        let parts = panel.overlay_parts();
+        let details = panel.clipboard_details();
+        assert_eq!(details.len(), 15);
+        assert_eq!(parts.items.len(), details.len() + 2);
+        for (i, detail) in details.iter().enumerate() {
+            assert_eq!(parts.items[i], format!("\u{f0ea}  Entry {:02}", 19 - i));
+            assert_eq!(detail, &format!("{}  ·  8 chars", i + 5));
+        }
+
+        // The confirmation suspends pointer scrolling. Its question and
+        // blank separator must not get details from the old viewport.
+        assert!(panel.request_clipboard_clear(&history, ClipboardClearScope::All));
+        let parts = panel.overlay_parts();
+        let details = panel.clipboard_details();
+        assert_eq!(parts.items[0], "\u{f0ea}  Entry 23");
+        assert_eq!(details[0], "1  ·  8 chars");
+        assert_eq!(details.len(), 14);
+        assert_eq!(parts.items.len(), details.len() + 2);
+        assert!(!parts.hint.contains("Ctrl+Tab"));
+        assert!(panel.cancel_clipboard_clear());
+        assert_eq!(panel.clipboard_details()[0], "5  ·  8 chars");
+        panel.push_clipboard_query('z', &history);
+        assert!(panel.clipboard_details().is_empty());
+        assert!(
+            SystemUiState::wifi_picker("")
+                .clipboard_details()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn clipboard_details_keep_pins_and_counts_out_of_the_preview() {
+        let mut history = clipboard_history(&["A\nB\nC\n", "界", "Pinned  ·  1"]);
+        history.toggle_pin(2).unwrap();
+        let panel = SystemUiState::clipboard_picker(&history);
+        assert_eq!(
+            panel.overlay_parts().items,
+            ["\u{f08d}  A B C", "\u{f0ea}  Pinned · 1", "\u{f0ea}  界"]
+        );
+        assert_eq!(
+            panel.clipboard_details(),
+            ["Pinned  ·  3  ·  3 lines", "1  ·  12 chars", "2  ·  1 char"]
+        );
         assert_eq!(panel.selected_clipboard(), Some(2));
     }
 
@@ -9317,6 +9490,8 @@ mod tests {
         panel.refresh_clipboard(&history);
         assert_eq!(panel.overlay_parts().items.len(), 2);
         assert_eq!(panel.overlay_parts().selected, None);
+        assert!(panel.overlay_parts().hint.contains("select a copy"));
+        assert!(!panel.overlay_parts().hint.contains("Enter copy"));
         assert_eq!(panel.selected_clipboard(), None);
         history.record("fourth", 5);
         panel.refresh_clipboard(&history);
@@ -9349,8 +9524,8 @@ mod tests {
             panic!("the clipboard picker is a list panel");
         };
         assert_eq!(rows.len(), 2);
-        assert!(matches!(rows[0].data, RowData::Clipboard { index: 0 }));
-        assert!(matches!(rows[1].data, RowData::Clipboard { index: 2 }));
+        assert!(matches!(rows[0].data, RowData::Clipboard { index: 0, .. }));
+        assert!(matches!(rows[1].data, RowData::Clipboard { index: 2, .. }));
     }
 
     #[test]
@@ -9474,6 +9649,33 @@ mod tests {
         assert_eq!(parts.query.as_deref(), Some("zzz"));
         assert_eq!(parts.items, vec!["  No matching entries".to_string()]);
         assert_eq!(parts.selected, None);
+        assert!(parts.hint.contains("Ctrl+U clear filter"));
+        assert!(parts.hint.contains("Ctrl+Tab next filter"));
+        assert!(!parts.hint.contains("Ctrl+P"));
+    }
+
+    #[test]
+    fn clipboard_filter_cycle_never_truncates_a_query_or_changes_a_custom_filter() {
+        let history = clipboard_history(&["Guide", "https://example.test/Guide"]);
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        for query in [
+            "界".repeat(MAX_SHELL_QUERY_CHARS),
+            "literal:type:link".into(),
+            "type:link is:pinned Guide".into(),
+        ] {
+            panel.clear_clipboard_query(&history);
+            for ch in query.chars() {
+                panel.push_clipboard_query(ch, &history);
+            }
+            let selected = panel.selected_clipboard();
+            for backwards in [true, false] {
+                assert!(!panel.cycle_clipboard_filter(&history, backwards));
+                assert_eq!(panel.clipboard_query(), Some(query.as_str()));
+                assert_eq!(panel.selected_clipboard(), selected);
+            }
+        }
+        let mut wifi = SystemUiState::wifi_picker("");
+        assert!(!wifi.cycle_clipboard_filter(&history, false));
     }
 
     #[test]
@@ -9482,10 +9684,10 @@ mod tests {
         let mut panel = SystemUiState::clipboard_picker(&history);
 
         // Launcher-style: the bar is there from the start, caret included, so
-        // the affordance is visible before the first keystroke. The hint says
-        // the same in words.
+        // the affordance is visible before the first keystroke. The footer
+        // teaches how to cycle categories without knowing the field syntax.
         assert_eq!(panel.overlay_parts().query.as_deref(), Some(""));
-        assert!(panel.overlay_parts().hint.contains("type  filter"));
+        assert!(panel.overlay_parts().hint.contains("Ctrl+Tab filter"));
         assert!(panel.overlay_parts().hint.contains("Ctrl+P"));
         assert!(
             panel
@@ -11902,7 +12104,7 @@ Keywords=action-only;
         state.refresh_matches();
 
         let parts = state.overlay_parts();
-        assert_eq!(parts.title, "\u{f135}  APPLICATIONS");
+        assert_eq!(parts.title, "\u{f135}  Applications");
         assert_eq!(parts.query.as_deref(), Some(""));
         assert_eq!(parts.items.len(), 12);
         assert_eq!(parts.items[0], "app00");
@@ -12612,7 +12814,7 @@ Keywords=action-only;
         }
         state.move_selection(1);
         let parts = state.overlay_parts();
-        assert!(parts.title.contains("COMMAND"));
+        assert!(parts.title.contains("Command"));
         assert_eq!(parts.items.len(), 1);
         assert_eq!(parts.selected, Some(0));
         assert_eq!(parts.scroll, None);
@@ -12805,7 +13007,12 @@ Keywords=action-only;
     #[test]
     fn restore_preview_empty_and_typed_commands_remain_window_only() {
         let mut state = SystemUiState::open_restore_preview(Vec::new(), Vec::new());
-        assert!(state.overlay_parts().title.contains("RESTORE"));
+        assert!(
+            state
+                .overlay_parts()
+                .title
+                .ends_with("Restore minimized window")
+        );
         assert!(state.overlay_parts().items[0].contains("minimized windows"));
         assert!(state.overlay_parts().selected.is_none());
         assert_eq!(state.restore_preview_target(), Some(None));
@@ -12910,6 +13117,8 @@ Keywords=action-only;
         for ch in "class:editor".chars() {
             state.push_char(ch);
         }
+        assert!(!state.launcher_shortcuts_enabled());
+        assert_eq!(state.select_launcher_shortcut(0), None);
         assert_eq!(state.restore_preview_target(), Some(Some(expected)));
         assert!(!state.overlay_parts().hint.contains("instance:"));
     }
@@ -12951,7 +13160,7 @@ Keywords=action-only;
         );
         state.push_char('/');
         let parts = state.overlay_parts();
-        assert_eq!(parts.title, "\u{f2d0}  WINDOWS");
+        assert_eq!(parts.title, "\u{f2d0}  Windows");
         assert_eq!(parts.items.len(), 1);
         assert!(parts.items[0].contains("GitHub"));
         assert_eq!(state.selected_window(), Some(42));
@@ -13016,7 +13225,7 @@ Keywords=action-only;
             state.push_char(ch);
         }
         let parts = state.overlay_parts();
-        assert_eq!(parts.title, "\u{f1ec}  CALCULATOR");
+        assert_eq!(parts.title, "\u{f1ec}  Calculator");
         assert_eq!(parts.items, ["=  1152"]);
         assert!(parts.hint.contains("copy"));
         assert_eq!(state.computed_result(), Some("1152"));
@@ -13028,7 +13237,7 @@ Keywords=action-only;
             state.backspace();
         }
         assert_eq!(state.computed_result(), None);
-        assert_eq!(state.overlay_parts().title, "\u{f135}  APPLICATIONS");
+        assert_eq!(state.overlay_parts().title, "\u{f135}  Applications");
     }
 
     #[test]

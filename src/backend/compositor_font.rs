@@ -824,6 +824,19 @@ pub(crate) fn render_ui_text_to_rgba_at_scale(
     render_ui_rows(text, font_description, pixel_size, output_scale, fg, 0.0)
 }
 
+/// The same minimum pitch used when rasterizing. Secondary text needs this
+/// value even when the available row space is less than a natural line.
+pub(crate) fn ui_line_height(description: &str, px: f32) -> f32 {
+    load_ui_font(description).map_or(0., |font| natural_height(&font, px))
+}
+
+fn natural_height(font: &FontArc, pixel_size: f32) -> f32 {
+    let scaled = font.as_scaled(pixel_size);
+    (scaled.ascent() - scaled.descent() + scaled.line_gap())
+        .ceil()
+        .max(1.0)
+}
+
 /// Increase the line box without scaling glyphs or changing horizontal
 /// metrics. The compositor recovers this same pitch from the bitmap for
 /// pointer targets, icons, sliders and fractional scrolling.
@@ -834,6 +847,27 @@ pub(crate) fn render_ui_rows(
     output_scale: f32,
     fg: [u8; 4],
     min_pitch: f32,
+) -> (Vec<u8>, u32, u32) {
+    render_aligned_rows(
+        text,
+        font_description,
+        pixel_size,
+        output_scale,
+        fg,
+        min_pitch,
+        false,
+    )
+}
+
+/// Align the secondary column without inserting spaces into proportional text.
+pub(crate) fn render_aligned_rows(
+    text: &str,
+    font_description: &str,
+    pixel_size: f32,
+    output_scale: f32,
+    fg: [u8; 4],
+    min_pitch: f32,
+    align_end: bool,
 ) -> (Vec<u8>, u32, u32) {
     if !output_scale.is_finite() || !(1.0..=4.0).contains(&output_scale) {
         return (Vec::new(), 0, 0);
@@ -852,9 +886,7 @@ pub(crate) fn render_ui_rows(
     // glyph, so rows stay on the same baseline whatever script they mix.
     let scaled = font.as_scaled(pixel_size);
     let ascent = scaled.ascent();
-    let natural = (ascent - scaled.descent() + scaled.line_gap())
-        .ceil()
-        .max(1.0);
+    let natural = natural_height(&font, pixel_size);
     let line_height = natural.max(min_pitch.round());
     let leading = ((line_height - natural) * 0.5).floor();
     // A trailing empty list entry still occupies a complete hit target.
@@ -892,6 +924,7 @@ pub(crate) fn render_ui_rows(
         ((line_height * lines.len().max(1) as f32).ceil() as u32).saturating_add(TEXT_PAD * 2);
     // Keep floor/rounding in the logical metric first. Only the texture
     // allocation and glyph outline coverage use the higher output density.
+    let logical_width = width as f32;
     let width = (width as f32 * output_scale).ceil() as u32;
     let height = (height as f32 * output_scale).ceil() as u32;
     if width == 0 || height == 0 {
@@ -903,7 +936,11 @@ pub(crate) fn render_ui_rows(
     let mut pixels = vec![0u8; texture_len];
     for (line_index, line) in resolved.iter().enumerate() {
         let baseline = 2.0 + leading + ascent + line_index as f32 * line_height;
-        let mut x = 2.0;
+        let mut x = if align_end {
+            logical_width - TEXT_PAD as f32 - resolved_line_width(&fonts, line, pixel_size)
+        } else {
+            TEXT_PAD as f32
+        };
         let mut previous = None;
         for &(font_index, id) in &line.glyphs {
             x += kern(previous, font_index, id);

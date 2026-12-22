@@ -146,6 +146,15 @@ def run_case(binary, backend, work, children):
     wait(lambda: not query("get_effects")["expose"], "Expose selection")
     require(selected() == a, "End did not select the last Expose cell")
 
+    # The wheel and Expose just promoted D then A, giving A, D, C, B.
+    # A digit previews a row until release, and a missing number is inert.
+    xdo("keydown", "Alt_L", "key", "Tab")
+    wait(lambda: panel() == "window_switcher", "numbered window switcher")
+    xdo("key", "4", "9")
+    require(panel() == "window_switcher" and selected() == a, "digit committed early")
+    xdo("keyup", "Alt_L")
+    wait(lambda: not panel() and selected() == b, "numbered window on Alt release")
+
     # The two reports share a title and class. The newest work instance
     # also says "report" in its instance, but not in its title.
     for instance, title in [("workbox", "Report"), ("personal", "Report"), ("workreport", "Memo")]:
@@ -166,6 +175,19 @@ def run_case(binary, backend, work, children):
         xdo("key", "Return")
         wait(lambda: not panel() and selected() == targets[target], f"launcher focus on {target}")
         require(len(tabs()) == 7, "launcher opened a duplicate window")
+
+    # An out-of-range shortcut must leave the window query intact. The first
+    # numbered result should still point to the sole matching window.
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "numbered window search")
+    xdo("type", "--clearmodifiers", "--delay", 30, "/instance:workreport")
+    xdo("key", "ctrl+2")
+    require(panel() == "launcher" and selected() == targets["personal"],
+            "unused launcher shortcut changed focus")
+    xdo("key", "ctrl+1")
+    wait(lambda: not panel() and selected() == targets["workreport"],
+         "numbered shortcut focuses the matching window")
+    require(len(tabs()) == 7, "numbered shortcut opened a duplicate window")
 
     # Rename a window after a query with no matches. Enter must follow
     # the new match without a keypress to refresh the results.
@@ -223,6 +245,15 @@ def run_case(binary, backend, work, children):
     wait(lambda: panel() == "window_switcher", "open same-app switcher in reverse")
     xdo("keyup", "Super_L")
     wait(lambda: not panel() and selected() == workbox, "same-app reverse shortcut")
+
+    xdo("keydown", "Super_L", "key", "grave")
+    wait(lambda: panel() == "window_switcher", "numbered same-app switcher")
+    xdo("key", "3", "Escape", "keyup", "Super_L")
+    wait(lambda: not panel() and selected() == workbox, "cancel same-app digit")
+    xdo("keydown", "Super_L", "key", "grave")
+    wait(lambda: panel() == "window_switcher", "same-app switcher after cancel")
+    xdo("key", "1", "keyup", "Super_L")
+    wait(lambda: not panel() and selected() == workbox, "same-app digit on Super release")
 
     # Send one window from the combined view to tag 3 without following it.
     # Enter follows the move only on a separate press.

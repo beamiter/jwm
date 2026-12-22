@@ -62,27 +62,27 @@ impl LauncherInline {
     pub(super) fn parts(&self, query: &str) -> OverlayParts {
         let (title, item, hint) = match self {
             Self::Answer(result) => (
-                "\u{f1ec}  CALCULATOR",
+                "\u{f1ec}  Calculator",
                 format!("=  {result}"),
                 "Click/Enter  copy    Esc  close",
             ),
             Self::Conversion(result, unit) => (
-                "\u{f1ec}  CALCULATOR",
+                "\u{f1ec}  Calculator",
                 format!("=  {result} {unit}"),
                 "Click/Enter  copy number    Esc  close",
             ),
             Self::CalculatorHint(reason) => (
-                "\u{f1ec}  CALCULATOR",
+                "\u{f1ec}  Calculator",
                 format!("  {reason}"),
                 "Ctrl+U  clear    Esc  close",
             ),
             Self::Command(_) => (
-                "\u{f120}  COMMAND",
+                "\u{f120}  Command",
                 format!("\u{f120}  Run command  {}", query.trim()),
                 "Click/Enter  run command    apps:  search apps    Esc  close",
             ),
             Self::CommandHint(reason) => (
-                "\u{f120}  COMMAND",
+                "\u{f120}  Command",
                 format!("  {reason}"),
                 "Ctrl+U  clear    Esc  close",
             ),
@@ -147,6 +147,30 @@ pub(super) enum RefreshSource<'a> {
 }
 
 impl SystemUiState {
+    /// Only ranked results have numbered actions. Inline commands, copied
+    /// answers and restore previews keep their explicit confirmation step.
+    pub(crate) fn launcher_shortcuts_enabled(&self) -> bool {
+        matches!(
+            self,
+            Self::Launcher {
+                inline: None,
+                restore_targets: None,
+                matches,
+                ..
+            } if !matches.is_empty()
+        )
+    }
+
+    /// The first shortcut maps to the first fully visible result. Resolve
+    /// against the current viewport even if the highlight scrolled offscreen.
+    pub(crate) fn select_launcher_shortcut(&mut self, ordinal: usize) -> Option<bool> {
+        if ordinal >= 9 || !self.launcher_shortcuts_enabled() {
+            return None;
+        }
+        let clipped = usize::from(self.pointer_scroll_fraction() > 0.0);
+        self.select_visible_row(ordinal + clipped)
+    }
+
     /// An explicit path may have disappeared since the preview was drawn.
     /// Invalidate it in place without falling through to a different row.
     pub(crate) fn invalidate_missing_launcher_path(&mut self) -> bool {

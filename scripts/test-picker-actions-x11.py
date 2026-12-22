@@ -159,6 +159,19 @@ mv "$HOME/args.tmp" "$HOME/args"
     link = "https://example.test/" + "x" * 90 + "/Guide"
     FIXTURE.command(ipc, "clipboard_record", {"text": link})
     FIXTURE.command(ipc, "clipboard_record", {"text": "Guide notes"})
+    # Switch categories without rewriting the phrase. The clipboard stays
+    # untouched as the filter passes through an empty list and back.
+    type_text("guide")
+    key("ctrl+Tab")  # pinned
+    key("ctrl+Tab")  # links
+    key("ctrl+p")
+    wait(lambda: copies()[1]["pinned"], "pin link via filter cycling")
+    assert not copies()[0]["pinned"] and selection_owned(original)
+    key("ctrl+shift+Tab")  # pinned
+    key("ctrl+p")
+    wait(lambda: not copies()[1]["pinned"], "unpin via reverse filter cycling")
+    assert panel() == "clipboard_picker" and selection_owned(original)
+    key("ctrl+u")
     type_text("type:link guide")
     key("ctrl+p")
     wait(lambda: len(copies()) == 3 and copies()[1]["pinned"], "pin matching web link")

@@ -377,6 +377,27 @@ pub fn png_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
     (Some(width), Some(height))
 }
 
+/// Compact labels keep the single-string picker API stable. The panel has
+/// its own trailing column with room for the full unit.
+fn text_shape(text: &str, compact: bool) -> String {
+    let lines = text.lines().count();
+    if lines > 1 {
+        return if compact {
+            format!("{lines}L")
+        } else {
+            format!("{lines} lines")
+        };
+    }
+    let count = text.chars().count();
+    if compact {
+        format!("{count}c")
+    } else if count == 1 {
+        "1 char".into()
+    } else {
+        format!("{count} chars")
+    }
+}
+
 /// One picker row: position, a hint of how much was copied, and the preview.
 ///
 /// PNG rows lead with FontAwesome-4 `file-image-o`; when a thumbnail texture
@@ -385,47 +406,31 @@ pub fn png_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
 /// glyph never show side by side.
 #[must_use]
 pub fn picker_row(entry: &ClipboardEntry, index: usize) -> String {
-    picker_row_with_pin(entry, index, false, None)
-}
-
-fn picker_row_with_pin(
-    entry: &ClipboardEntry,
-    index: usize,
-    pinned: bool,
-    excerpt: Option<String>,
-) -> String {
-    // Leave the type glyph first for the shared icon and thumbnail renderer.
-    let marker = if pinned { " Pinned" } else { "" };
     match entry {
-        ClipboardEntry::Text { text, .. } => {
-            let lines = text.lines().count();
-            let shape = if lines > 1 {
-                format!("{lines}L")
-            } else {
-                format!("{}c", text.chars().count())
-            };
-            format!(
-                "\u{f0ea}{marker} {:>2}  {:<6} {}",
-                index + 1,
-                shape,
-                excerpt.unwrap_or_else(|| preview(text))
-            )
-        }
+        ClipboardEntry::Text { text, .. } => format!(
+            "\u{f0ea} {:>2}  {:<6} {}",
+            index + 1,
+            text_shape(text, true),
+            preview(text)
+        ),
         ClipboardEntry::Png {
             bytes,
             width,
             height,
             ..
-        } => {
-            // FA4 `file-image-o` stays below the 0xf600 FA5 floor the glyph
-            // pin test enforces.
-            format!(
-                "\u{f1c5}{marker} {:>2}  {}",
-                index + 1,
-                png_preview_label(bytes.len(), *width, *height)
-            )
-        }
+        } => format!(
+            "\u{f1c5} {:>2}  {}",
+            index + 1,
+            png_preview_label(bytes.len(), *width, *height)
+        ),
     }
+}
+
+/// The trailing column contains only facts derived from the entry, never
+/// text taken from the preview. A copy can contain arbitrary separators.
+pub(super) struct ClipboardRow {
+    pub(super) text: String,
+    pub(super) details: String,
 }
 
 /// Plain content matching. Text matches a case-insensitive substring of
@@ -468,6 +473,41 @@ pub(super) struct ClipboardQuery {
 }
 
 impl ClipboardQuery {
+    /// Cycle a single visible field, keeping the user's original phrase.
+    /// There is no parallel filter state to get out of sync on Backspace,
+    /// Ctrl+U, history changes or reopening the picker.
+    pub(super) fn cycle_filter(query: &str, backwards: bool) -> Result<String, &'static str> {
+        use ClipboardField::{Image, Link, Multiline, Pinned};
+
+        const FILTERS: [(Option<ClipboardField>, &str); 7] = [
+            (None, ""),
+            (Some(Pinned(true)), "is:pinned "),
+            (Some(Link), "type:link "),
+            (Some(Image(true)), "type:image "),
+            (Some(Multiline), "is:multiline "),
+            (Some(Image(false)), "type:text "),
+            (Some(Pinned(false)), "is:unpinned "),
+        ];
+        let (first, rest) = query.split_once(preview_separator).unwrap_or((query, ""));
+        let current = Self::parse(first).fields.pop();
+        let phrase = if current.is_some() { rest } else { query };
+        // Never reinterpret a literal search or silently change a custom
+        // combination of fields. Only the leading field is a cycling slot.
+        if matches!(
+            normalize_query(phrase).split_once([':', '：']),
+            Some(("literal" | "原文", _))
+        ) || !Self::parse(phrase).fields.is_empty()
+        {
+            return Err("Custom search. Ctrl+U clears it before cycling filters.");
+        }
+        let Some(index) = FILTERS.iter().position(|(field, _)| *field == current) else {
+            return Err("Custom search. Ctrl+U clears it before cycling filters.");
+        };
+        let step = if backwards { FILTERS.len() - 1 } else { 1 };
+        let (_, prefix) = &FILTERS[(index + step) % FILTERS.len()];
+        Ok(format!("{prefix}{phrase}"))
+    }
+
     pub(super) fn parse(query: &str) -> Self {
         let phrase = normalize_query(query);
         let mut fields = Vec::new();
@@ -519,7 +559,7 @@ impl ClipboardQuery {
         entry: &ClipboardEntry,
         index: usize,
         pinned: bool,
-    ) -> Option<String> {
+    ) -> Option<ClipboardRow> {
         if !self.fields.iter().all(|field| match field {
             ClipboardField::Pinned(value) => *value == pinned,
             ClipboardField::Image(value) => *value == matches!(entry, ClipboardEntry::Png { .. }),
@@ -541,7 +581,42 @@ impl ClipboardQuery {
             ClipboardEntry::Png { .. } if matches_normalized_query(entry, &self.phrase) => None,
             _ => return None,
         };
-        Some(picker_row_with_pin(entry, index, pinned, excerpt))
+        let (text, shape) = match entry {
+            ClipboardEntry::Text { text, .. } => {
+                // Retain the pin even when the trailing column cannot fit.
+                let glyph = if pinned {
+                    '\u{f08d}'
+                } else if self.fields.contains(&ClipboardField::Link) || web_link(text) {
+                    '\u{f0c1}'
+                } else {
+                    '\u{f0ea}'
+                };
+                let label = excerpt.unwrap_or_else(|| preview(text));
+                (format!("{glyph}  {label}"), text_shape(text, false))
+            }
+            ClipboardEntry::Png {
+                bytes,
+                width,
+                height,
+                ..
+            } => {
+                // Only the leading image glyph is replaced by a thumbnail.
+                let pin = if pinned { "\u{f08d}  " } else { "" };
+                let label = match (width, height) {
+                    (Some(w), Some(h)) => format!("PNG {w}×{h}"),
+                    _ => "PNG".into(),
+                };
+                (
+                    format!("\u{f1c5}  {pin}{label}"),
+                    format_byte_size(bytes.len()),
+                )
+            }
+        };
+        let marker = if pinned { "Pinned  ·  " } else { "" };
+        Some(ClipboardRow {
+            text,
+            details: format!("{marker}{}  ·  {shape}", index + 1),
+        })
     }
 
     #[cfg(test)]
@@ -1316,6 +1391,14 @@ mod tests {
         };
         let row = picker_row(&unknown, 0);
         assert!(row.contains("PNG \u{00b7} 4B"));
+
+        let filter = ClipboardQuery::parse("type:image");
+        let row = filter.picker_row(&entry, 3, true).unwrap();
+        assert_eq!(row.text, "\u{f1c5}  \u{f08d}  PNG 1920×1080");
+        assert_eq!(row.details, "Pinned  ·  4  ·  133B");
+        let row = filter.picker_row(&unknown, 0, false).unwrap();
+        assert_eq!(row.text, "\u{f1c5}  PNG");
+        assert_eq!(row.details, "1  ·  4B");
     }
 
     #[test]
@@ -1360,6 +1443,49 @@ mod tests {
         assert!(!matches_query(&text_entry("wording"), "word "));
         assert!(!matches_query(&text_entry("one"), " "));
         assert!(!matches_query(&text_entry("ascii"), "非"));
+    }
+
+    #[test]
+    fn filter_shortcuts_roundtrip_real_fields_and_original_phrase() {
+        let phrase = "Guide  界İ ";
+        let mut query = phrase.to_owned();
+        for prefix in [
+            "is:pinned ",
+            "type:link ",
+            "type:image ",
+            "is:multiline ",
+            "type:text ",
+            "is:unpinned ",
+            "",
+        ] {
+            let next = ClipboardQuery::cycle_filter(&query, false).unwrap();
+            assert_eq!(next, format!("{prefix}{phrase}"));
+            assert_eq!(ClipboardQuery::cycle_filter(&next, true).unwrap(), query);
+            query = next;
+        }
+        assert_eq!(query, phrase);
+        assert_eq!(
+            ClipboardQuery::cycle_filter("类型：链接　项目", true).unwrap(),
+            "is:pinned 项目"
+        );
+        assert_eq!(
+            ClipboardQuery::cycle_filter("TYPE:IMAGE", false).unwrap(),
+            "is:multiline "
+        );
+        assert_eq!(
+            ClipboardQuery::cycle_filter("future:field", true).unwrap(),
+            "is:unpinned future:field"
+        );
+        for custom in [
+            "原文：is:pinned",
+            "Literal:Guide",
+            "is:pinned type:link Guide",
+            "Guide 类型：文本",
+            "is:unpinned 原文：内容",
+        ] {
+            assert!(ClipboardQuery::cycle_filter(custom, false).is_err());
+            assert!(ClipboardQuery::cycle_filter(custom, true).is_err());
+        }
     }
 
     #[test]
@@ -1459,6 +1585,7 @@ mod tests {
                 filter
                     .picker_row(&entry, 0, true)
                     .unwrap()
+                    .text
                     .ends_with(&excerpt)
             );
         }
@@ -1474,12 +1601,11 @@ mod tests {
         let text = format!("Visible {} {}", "a".repeat(120), "Y".repeat(67));
         let entry = text_entry(&text);
         for query in ["visible", "type:text", ""] {
-            assert_eq!(
-                ClipboardQuery::parse(query)
-                    .picker_row(&entry, 0, false)
-                    .unwrap(),
-                picker_row(&entry, 0)
-            );
+            let row = ClipboardQuery::parse(query)
+                .picker_row(&entry, 0, false)
+                .unwrap();
+            assert_eq!(row.text, format!("\u{f0ea}  {}", preview(&text)));
+            assert_eq!(row.details, format!("1  ·  {} chars", text.chars().count()));
         }
         let query = "y".repeat(67);
         let filter = ClipboardQuery::parse(&query);
@@ -1487,6 +1613,7 @@ mod tests {
             filter
                 .picker_row(&entry, 0, false)
                 .unwrap()
+                .text
                 .ends_with(&"Y".repeat(67))
         );
     }
