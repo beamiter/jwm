@@ -69,6 +69,22 @@
 
 如果希望双方互相控制，可在办公室电脑上用另一个唯一 ID 发出新邀请，家里的电脑再按上面的步骤加入。每一端独立选择是否共享和允许输入。
 
+## 双向复制粘贴
+
+两端都使用 X11 时，可以直接在一台电脑按 **Ctrl+C**，切到另一台按 **Ctrl+V**，无需打开传输面板。多数终端用 **Ctrl+Shift+C / V**。
+
+1. **被控端** 在 **Share one session… → Desktop access** 选择 **Control + copies both ways**，核对权限后点 **Share**。这会允许键鼠控制和双向共享文字、图片。需要关闭键鼠控制时，用 **Customize… → Clipboard…** 选择内容和 **Both ways**，保持 **Input** 关闭。
+2. **控制端** 在 Remote Control 选中已保存的电脑，按 **F4** 或点 **Copy both ways**，核对目标和共享范围后点 **Connect once**。**连接时可能立即发送控制端剪贴板中已有的内容**，请先清除敏感信息。被控端连接前复制的内容需要重新复制。
+3. 被控端状态条显示 **Copies both ways** 时，任一端新复制的内容会自动替换另一端剪贴板。若键鼠被远程窗口抓取，按 **Ctrl+Super+F12** 释放后再切回本机。较大的图片请等传输完成后再粘贴。
+
+F4 仅对本次连接生效，保留原有键鼠设置和纯文字限制。只有保存的配置已允许双向传文件、文件限额大于零且被控端也授权时，才会同步文件。要长期使用，可在控制端按 **F2 → Clipboard… → Text and images → Both ways** 保存。
+
+通过 SSH 临时双向共享文字和图片可直接运行以下命令。
+
+```sh
+jwm-remote ssh user@desktop --clipboard --clipboard-mode text-images
+```
+
 ## 在远程电脑复制，在本机粘贴
 
 1. **远程电脑** 在 **Share one session… → Desktop access** 选择 **Control + send copies**。这会允许键鼠控制，并允许将文字和图片发往本机。只想让对方观看并接收内容，选 **Customize…**，关闭键鼠控制，在 **Clipboard…** 选择内容后选 **Send only**。

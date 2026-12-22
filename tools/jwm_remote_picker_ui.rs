@@ -25,13 +25,14 @@ pub use phone_window::{PhoneCode, PhoneWindow};
 
 #[path = "jwm_remote_hub.rs"]
 mod hub;
+use crate::access_ui::CopyPreset;
 use crate::checks::Computer;
 use hub::{Hit, Hub};
 
 pub enum Selection {
     Open(usize),
     View(usize),
-    Receive(usize),
+    Copies(usize, CopyPreset),
     Options(usize),
     Guide,
 }
@@ -129,7 +130,7 @@ pub fn choose_computer(
             }
             Answer::Choice(index) => return Ok(Some(Selection::Open(index))),
             Answer::View(index) => return Ok(Some(Selection::View(index))),
-            Answer::Receive(index) => return Ok(Some(Selection::Receive(index))),
+            Answer::Copies(index, preset) => return Ok(Some(Selection::Copies(index, preset))),
             Answer::Options(index) => return Ok(Some(Selection::Options(index))),
             Answer::Guide => return Ok(Some(Selection::Guide)),
             _ => return Ok(None),
@@ -247,7 +248,7 @@ enum Answer {
     Quality(usize, isize),
     Options(usize),
     View(usize),
-    Receive(usize),
+    Copies(usize, CopyPreset),
     Guide,
     Text(Zeroizing<String>),
     Confirmed,
@@ -791,9 +792,14 @@ impl<'a> Dialog<'a> {
                                 return Ok(Answer::Options(index));
                             }
                         }
-                        0xffc0 if self.hub.is_some() => {
+                        0xffc0 | 0xffc1 if self.hub.is_some() => {
                             if let Some(index) = self.selected_saved() {
-                                return Ok(Answer::Receive(index));
+                                let preset = if symbol == 0xffc0 {
+                                    CopyPreset::FromHost
+                                } else {
+                                    CopyPreset::BothWays
+                                };
+                                return Ok(Answer::Copies(index, preset));
                             }
                         }
                         0xff09 | 0xfe20 if self.hub.is_some() => self.next_group(shift),

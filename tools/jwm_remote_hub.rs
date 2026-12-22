@@ -1,6 +1,7 @@
 //! Interaction and layout of the native X11 computer chooser. All network
 //! updates are applied on this thread without retargeting a selection.
 use super::{Answer, Canvas, Dialog, FOOT, Interaction, Mode, PAD, ROW, StreamQuality, TOP};
+use crate::access_ui::CopyPreset;
 use crate::checks::{Checks, Computer, Registration};
 use jwm::remote::RemoteResult;
 use jwm::remote::peer_probe::ProbeTarget;
@@ -16,7 +17,7 @@ pub(super) enum Hit {
     Select(usize),
     Quality(usize, isize),
     View(usize),
-    Receive(usize),
+    Copies(usize, CopyPreset),
     Options(usize),
     Group(usize),
     Status(usize),
@@ -311,12 +312,17 @@ impl Layout {
             )
         })
     }
-    // Preserve the existing three targets on compact monitors. F3 is
-    // always available for a saved desktop, including below this width.
-    fn receive(&self) -> Option<Rect> {
+    // Keep the three primary targets on compact monitors. F3 and F4
+    // remain available even when there is no room for their buttons.
+    fn copy_buttons(&self) -> impl Iterator<Item = (Rect, CopyPreset)> {
         let Rect(left, y, width, h) = self.footer(2);
-        let x = left.checked_sub(width + 8)?;
-        (x >= self.pad).then_some(Rect(x, y, width, h))
+        [CopyPreset::FromHost, CopyPreset::BothWays]
+            .into_iter()
+            .enumerate()
+            .filter_map(move |(index, preset)| {
+                let x = left.checked_sub((index + 1) * (width + 8))?;
+                (x >= self.pad).then_some((Rect(x, y, width, h), preset))
+            })
     }
 
     fn footer(&self, from_right: usize) -> Rect {
@@ -483,8 +489,8 @@ impl Dialog<'_> {
                 if l.footer(1).contains(x, y) {
                     return Some(Hit::View(index));
                 }
-                if l.receive().is_some_and(|r| r.contains(x, y)) {
-                    return Some(Hit::Receive(index));
+                if let Some((_, preset)) = l.copy_buttons().find(|(rect, _)| rect.contains(x, y)) {
+                    return Some(Hit::Copies(index, preset));
                 }
             }
         }
@@ -549,7 +555,7 @@ impl Dialog<'_> {
             Hit::Open(index) => return Some(Answer::Choice(index)),
             Hit::Options(index) => return Some(Answer::Options(index)),
             Hit::View(index) => return Some(Answer::View(index)),
-            Hit::Receive(index) => return Some(Answer::Receive(index)),
+            Hit::Copies(index, preset) => return Some(Answer::Copies(index, preset)),
             Hit::Guide => return Some(Answer::Guide),
             Hit::Select(index) | Hit::Quality(index, _) => {
                 self.selected = self.matches.iter().position(|&i| i == index)?;
@@ -884,23 +890,18 @@ impl Dialog<'_> {
                 if wide { "Options   F2" } else { "Options" },
                 false,
             );
-            limit = if let Some(rect) = l.receive() {
-                self.button(
-                    c,
-                    rect,
-                    Hit::Receive(index),
-                    if wide {
-                        "Receive copies  F3"
-                    } else {
-                        "Receive"
-                    },
-                    false,
-                );
-                rect.0
-            } else {
-                l.footer(2).0
+            limit = l.footer(2).0;
+            for (rect, preset) in l.copy_buttons() {
+                let label = match (preset, wide) {
+                    (CopyPreset::FromHost, true) => "Receive copies  F3",
+                    (CopyPreset::FromHost, false) => "Receive",
+                    (CopyPreset::BothWays, true) => "Copy both ways F4",
+                    (CopyPreset::BothWays, false) => "Both ways",
+                };
+                self.button(c, rect, Hit::Copies(index, preset), label, false);
+                limit = rect.0;
             }
-            .saturating_sub(6);
+            limit = limit.saturating_sub(6);
             footer = match limit.saturating_sub(l.pad) {
                 320.. => "Tab  Switch list     F1  Help     Esc  Close",
                 185.. => "Tab  Next     Esc  Close",
@@ -1063,12 +1064,13 @@ mod tests {
     #[test]
     fn compact_and_full_size_controls_fit_without_overlapping() {
         for width in [
-            320, 407, 408, 420, 529, 530, 609, 610, 639, 640, 700, 879, 880, 1040,
+            320, 407, 408, 420, 505, 506, 529, 530, 609, 610, 639, 640, 700, 787, 788, 879, 880,
+            1040,
         ] {
             for height in [240, 354, 355, 416, 690] {
                 let l = Layout::new(width, height, true);
                 let mut controls = vec![l.search(), l.check()];
-                controls.extend(l.receive());
+                controls.extend(l.copy_buttons().map(|(rect, _)| rect));
                 for i in 0..3 {
                     controls.extend([l.group(i), l.footer(i)]);
                     controls.extend(l.status(i));

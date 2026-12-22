@@ -658,9 +658,13 @@ to grant clipboard content and direction, sound or a private LAN listener.
 For control with one-way text and images, choose **Control + send copies**
 on the desktop. On the viewer, select the saved connection, press **F3**
 (**Receive copies**), review the scope and choose **Connect once**.
-This keeps the saved keyboard and mouse setting and leaves the profile
-unchanged. For repeated use, save **F2 → Clipboard… → Text and images →
-Receive only**. Both peers must opt into [clipboard sharing](#clipboard-sharing).
+For two-way text and images, choose **Control + copies both ways** on
+the desktop and press **F4** (**Copy both ways**) on the viewer. The viewer
+may send your current clipboard immediately when you connect.
+Both shortcuts keep the saved keyboard and mouse setting and leave the
+profile unchanged. For repeated use, save **F2 → Clipboard… → Text and
+images → Receive only** or **Both ways**. Both peers must opt into
+[clipboard sharing](#clipboard-sharing).
 File copies require the files mode and a permitted direction on both ends.
 
 To try LAN first, enable **LAN + relay** on the host. Save its private
@@ -2362,10 +2366,27 @@ and `--clipboard-direction` flags. It respects `--clipboard-file-limit`.
 **F3** also respects saved text-only limits and requests files only for
 profiles already set to receive files.
 
-**Two-way sharing.** Use `--allow-clipboard` on the host and `--clipboard`
-on the viewer, or `jwm-remote ssh user@desktop --clipboard`. SSH sets
-the host policy for the session. Sharing defaults to off and requires
-consent at both ends.
+**Copy and paste both ways.** On the X11 desktop choose **Desktop access →
+Control + copies both ways** to allow keyboard, mouse, text and images.
+For clipboard sharing without input, use **Customize…** and leave input
+off. On the viewer select a saved computer, press **F4** (**Copy both ways**),
+review the permissions and choose **Connect once**. Check the desktop
+strip for **Copies both ways**. The host may grant a narrower scope.
+
+**Your current viewer clipboard may be sent as soon as you connect.**
+Copy again on the host to share something copied there before connecting.
+Each new copy replaces the other clipboard automatically. Switch to the
+destination app and paste normally. F4 respects saved text-only limits and
+requests files only if the profile already enables files in both directions
+with a nonzero limit. The desktop preset excludes files.
+
+For separate endpoints use `--allow-clipboard` on the host and `--clipboard`
+on the viewer. SSH sets the host policy for the session. For example, to
+share only text and images in both directions, run
+
+```sh
+jwm-remote ssh user@desktop --clipboard --clipboard-mode text-images
+```
 
 **Narrowing what is shared.** The following options apply to `host`,
 `connect`, `session` and `ssh`.

@@ -565,8 +565,10 @@ Press **Super+R** on JWM X11 or open **Remote Control** from the launcher.
 Existing shortcuts take priority. Type to search, then press **Enter** to
 connect or **Ctrl+Enter** for one view-only session with clipboard sharing
 off. Press **F3** to [receive new remote copies](docs/remote-control.md#clipboard-sharing)
-for one connection while keeping your local clipboard private. The desktop
-must also allow sharing. **F1** shows the shortcuts. **F5** checks which saved relay IDs
+while keeping your local clipboard private. Press **F4** for two-way copy
+and paste. This may send your current clipboard when you connect.
+Both shortcuts apply to one connection and require desktop permission.
+**F1** shows the shortcuts. **F5** checks which saved relay IDs
 are ready or busy. Older relays report only online or offline.
 Use **F2** to diagnose or manage
 a saved connection and **Left/Right** to adjust its image quality.

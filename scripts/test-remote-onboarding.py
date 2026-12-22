@@ -251,20 +251,33 @@ exit 0
         dialog('Remote Control')
         wait('stopped', lambda: 'no host registered' in status())
 
-        def view_once(controller):
-            once('Tab')
+        def view_once(controller, *, both_ways=False):
+            if both_ways:
+                setup()
+                accept('Share this desktop', 'Down')
+                accept('Desktop access', 'Down', 'Down', 'Down')
+                accept('Share one session?', 'Tab')
+            else:
+                once('Tab')
             strip = dialog('Desktop sharing')
             wait('waiting', lambda: 'host online (waiting' in status(controller))
             wait('registered desktop strip', lambda: 'Waiting for viewer' in send('getwindowname', strip))
             events = work / 'viewer.jsonl'
             with events.open('w') as output:
-                viewer = start(controller, binary, 'session', '--relay', 'office.pc', '--jpeg', output=output)
-                wait('first desktop frame', lambda: any(
-                    data.get('state') == 'viewing' and data.get('catalog') and data['clipboard']['mode'] is None
-                    for data in (json.loads(row) for row in events.read_text().splitlines() if row.endswith('}'))))
+                flags = ['--clipboard'] if both_ways else []
+                viewer = start(controller, binary, 'session', '--relay', 'office.pc', '--jpeg', *flags, output=output)
+                frame = wait('first desktop frame', lambda: next((
+                    data for data in (json.loads(row) for row in events.read_text().splitlines() if row.endswith('}'))
+                    if data.get('state') == 'viewing' and data.get('catalog')), None))
+                if both_ways:
+                    assert frame['clipboard'] == {'mode': 'text-images', 'direction': 'both',
+                                                  'file_limit_bytes': '0', 'transfer': None}
+                else:
+                    assert frame['clipboard']['mode'] is None
                 assert 'host online (busy' in status(controller)
+                access = 'No input · Copies both ways' if both_ways else 'View only'
                 wait('read-only viewer strip', lambda:
-                     'Viewer connected - View only' in send('getwindowname', strip))
+                     'Viewer connected - ' + access in send('getwindowname', strip))
                 viewer.stdin.write('{"command":"disconnect","request":1}\n')
                 viewer.stdin.flush()
                 assert viewer.wait(timeout=10) == 0
@@ -272,6 +285,7 @@ exit 0
             wait('one session only', lambda: 'no host registered' in status(controller))
 
         view_once(source)
+        view_once(source, both_ways=True)
         # A non-JWM X11 login can share once, but its graphical-session.target
         # alone cannot provide JWM's display discovery for future logins.
         setup()
