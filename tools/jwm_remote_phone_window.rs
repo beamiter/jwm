@@ -287,6 +287,37 @@ fn stop_at(w: usize, h: usize, x: i16, y: i16) -> bool {
         && (h - BUTTON.1 - 12..h - 12).contains(&(y as usize))
 }
 
+fn desktop_labels(phase: ShareProgress, permission: &str) -> (&'static str, String) {
+    use crate::ClipboardDirection;
+    let title = match phase {
+        ShareProgress::Connecting => "Connecting…",
+        ShareProgress::Reconnecting => "Reconnecting…",
+        ShareProgress::Waiting => "Waiting for viewer",
+        ShareProgress::Verifying => "Verifying viewer…",
+        ShareProgress::Connected {
+            pointer,
+            keyboard,
+            clipboard,
+        } => {
+            let input = match (pointer, keyboard) {
+                (true, true) => "Control",
+                (true, false) => "Pointer only",
+                (false, true) => "Keyboard only",
+                (false, false) if clipboard.is_some() => "No input",
+                (false, false) => "View only",
+            };
+            let copies = match clipboard {
+                Some(ClipboardDirection::FromHost) => " · Send copies",
+                Some(ClipboardDirection::ToHost) => " · Receive copies",
+                Some(ClipboardDirection::Both) => " · Copies both ways",
+                None => "",
+            };
+            return ("Viewer connected", format!("{input}{copies}"));
+        }
+    };
+    (title, permission.to_owned())
+}
+
 impl PhoneWindow {
     pub fn new(
         url: &str,
@@ -366,29 +397,11 @@ impl PhoneWindow {
         Ok(window)
     }
 
-    fn desktop_labels(&self, phase: ShareProgress) -> (&'static str, &'static str) {
-        match phase {
-            ShareProgress::Connecting => ("Connecting…", self.permission),
-            ShareProgress::Reconnecting => ("Reconnecting…", self.permission),
-            ShareProgress::Waiting => ("Waiting for viewer", self.permission),
-            ShareProgress::Verifying => ("Verifying viewer…", self.permission),
-            ShareProgress::Connected { pointer, keyboard } => (
-                "Viewer connected",
-                match (pointer, keyboard) {
-                    (true, true) => "Control",
-                    (true, false) => "Pointer only",
-                    (false, true) => "Keyboard only",
-                    (false, false) => "View only",
-                },
-            ),
-        }
-    }
-
     pub fn update_desktop(&mut self, phase: ShareProgress) -> RemoteResult<()> {
         if self.desktop == Some(phase) {
             return Ok(());
         }
-        let (label, permission) = self.desktop_labels(phase);
+        let (label, permission) = desktop_labels(phase, self.permission);
         let title = format!("Desktop sharing - {label} - {permission}");
         set_window_title(&self.dialog.conn, self.dialog.window, &title)?;
         self.desktop = Some(phase);
@@ -574,7 +587,7 @@ impl PhoneWindow {
             );
         } else {
             let (title, status) = if let Some(phase) = self.desktop {
-                let (title, permission) = self.desktop_labels(phase);
+                let (title, permission) = desktop_labels(phase, self.permission);
                 (
                     title,
                     format!(
@@ -626,6 +639,30 @@ impl PhoneWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_shows_negotiated_desktop_direction_and_clears_it_when_off() {
+        use crate::ClipboardDirection::*;
+        let legacy = r#"{"connected":{"pointer":false,"keyboard":false}}"#;
+        let old: ShareProgress = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&old).unwrap(), legacy);
+        for (direction, label) in [
+            (Some(FromHost), "No input · Send copies"),
+            (Some(ToHost), "No input · Receive copies"),
+            (Some(Both), "No input · Copies both ways"),
+            (None, "View only"),
+        ] {
+            let phase = ShareProgress::Connected {
+                pointer: false,
+                keyboard: false,
+                clipboard: direction,
+            };
+            let bytes = serde_json::to_vec(&phase).unwrap();
+            assert!(bytes.len() < 128);
+            let decoded = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(desktop_labels(decoded, "Control").1, label);
+        }
+    }
 
     #[test]
     fn stop_target_matches_button_in_both_states() {

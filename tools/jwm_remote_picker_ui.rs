@@ -31,6 +31,7 @@ use hub::{Hit, Hub};
 pub enum Selection {
     Open(usize),
     View(usize),
+    Receive(usize),
     Options(usize),
     Guide,
 }
@@ -128,6 +129,7 @@ pub fn choose_computer(
             }
             Answer::Choice(index) => return Ok(Some(Selection::Open(index))),
             Answer::View(index) => return Ok(Some(Selection::View(index))),
+            Answer::Receive(index) => return Ok(Some(Selection::Receive(index))),
             Answer::Options(index) => return Ok(Some(Selection::Options(index))),
             Answer::Guide => return Ok(Some(Selection::Guide)),
             _ => return Ok(None),
@@ -245,6 +247,7 @@ enum Answer {
     Quality(usize, isize),
     Options(usize),
     View(usize),
+    Receive(usize),
     Guide,
     Text(Zeroizing<String>),
     Confirmed,
@@ -786,6 +789,11 @@ impl<'a> Dialog<'a> {
                         0xffbf if self.hub.is_some() => {
                             if let Some(index) = self.selected_saved() {
                                 return Ok(Answer::Options(index));
+                            }
+                        }
+                        0xffc0 if self.hub.is_some() => {
+                            if let Some(index) = self.selected_saved() {
+                                return Ok(Answer::Receive(index));
                             }
                         }
                         0xff09 | 0xfe20 if self.hub.is_some() => self.next_group(shift),
