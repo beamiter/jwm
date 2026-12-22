@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 8
+          fetch-depth: 10
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
@@ -47,6 +47,7 @@ jobs:
           profile.mkdir(mode=0o700)
           os.environ["HOME"]=str(profile)
           branch=sys.argv[4]
+          scenario=sys.argv[6] if len(sys.argv)>6 else "paired"
           (profile/"private-probe.md").write_text("# Synthetic\n\nTest-only private source marker.\n")
           os.environ.update(GDK_BACKEND="x11",GSK_RENDERER="cairo",GTK_A11Y="atspi",
                             GIO_USE_VFS="local",GIO_USE_VOLUME_MONITOR="unix")
@@ -114,7 +115,7 @@ jobs:
                                   shown.append({"label":label,"role":n.get_role_name()})
                       rows.append({"title":frame.get_name(),"witnesses":shown})
               return rows
-          def read_receipt(pid,n):
+          def read_receipt(pid,n,expected_knowledge=None):
               windows=window_ids(pid)
               frames=witness(pid)
               (root/"latest-witness.json").write_text(json.dumps({"windows":windows,"frames":frames},ensure_ascii=False))
@@ -123,7 +124,8 @@ jobs:
               # Count the Knowledge-only settings and graph controls instead.
               knowledge_frames=sum(any(w["label"] in ("AI 模型设置","知识图谱") and w["role"]=="push button"
                                        for w in f["witnesses"]) for f in frames)
-              if len(frames)!=n or knowledge_frames!=n-1:return None
+              expected_knowledge=n-1 if expected_knowledge is None else expected_knowledge
+              if len(frames)!=n or knowledge_frames!=expected_knowledge:return None
               return {"windows":windows,"frames":frames}
           def roots():
               result=[]
@@ -137,6 +139,40 @@ jobs:
               return result
           assert Atspi.init() in (0,1)
           check_default()
+          if scenario in ("new_to_old","cold"):
+              legacy_binary=Path(sys.argv[5]).resolve()
+              old=None
+              proc=None
+              with (root/"jwm-files.log").open("wb") as log:
+                  try:
+                      if scenario=="new_to_old":
+                          old=subprocess.Popen([legacy_binary,profile],cwd=profile,stdout=log,stderr=log)
+                          old_before=wait(lambda:read_receipt(old.pid,1,0),"old receiver ordinary window")
+                      else:
+                          old_before=None
+                      proc=subprocess.Popen([binary,"--knowledge"],cwd=profile,stdout=log,stderr=log)
+                      opened=wait(lambda:read_receipt(proc.pid,1,1),"new receiver Knowledge window")
+                      old_after=read_receipt(old.pid,1,0) if old is not None else None
+                      if old is not None:
+                          assert old_after and old_after["windows"]==old_before["windows"],old_after
+                      time.sleep(1)
+                      assert roots()==[],roots()
+                      check_default()
+                      evidence=dict(scenario=scenario,new=opened,old=old_after,knowledge_roots=roots(),
+                                    mime_default=Gio.AppInfo.get_default_for_type("inode/directory",False).get_id())
+                      (root/"action.json").write_text(json.dumps(evidence,ensure_ascii=False,indent=2))
+                      print(json.dumps(evidence,ensure_ascii=False))
+                  except BaseException:
+                      print((root/"jwm-files.log").read_text(errors="replace"),flush=True)
+                      if (root/"latest-witness.json").exists():
+                          print((root/"latest-witness.json").read_text(),flush=True)
+                      raise
+                  finally:
+                      for child in (proc,old):
+                          if child is not None and child.poll() is None:
+                              child.terminate()
+                              child.wait(timeout=6)
+              sys.exit(0)
           with (root/"jwm-files.log").open("wb") as f:
               proc=subprocess.Popen([binary,profile],cwd=profile,stdout=f,stderr=f)
               try:
@@ -217,6 +253,13 @@ jobs:
               mkdir "$out/$arm"
               dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' /usr/bin/python3 "$out/probe.py" "$out/$arm" \
                 "$CARGO_TARGET_DIR/debug/jwm-files" crates/jwm_files/data/org.jwm.Files.desktop "$arm" "$RUNNER_TEMP/legacy-files/jwm-files"
+              if [[ "$arm" == candidate ]]; then
+                for scenario in new_to_old cold; do
+                  mkdir "$out/$scenario"
+                  dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' /usr/bin/python3 "$out/probe.py" "$out/$scenario" \
+                    "$CARGO_TARGET_DIR/debug/jwm-files" crates/jwm_files/data/org.jwm.Files.desktop "$arm" "$RUNNER_TEMP/legacy-files/jwm-files" "$scenario"
+                done
+              fi
             )
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
