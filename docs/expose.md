@@ -8,22 +8,36 @@ they are on an active tag (or sticky), not minimized or hidden, and not
 nothing. The key is a toggle — pressing it again exits without changing
 focus.
 
-Every thumbnail carries its window's title, centered just inside the
-thumbnail's top edge and ellipsized to the cell width in the system-UI
-font — the same text pipeline and typography as the tab strip's and cube
-overview's titles. A window without a usable name simply shows no label.
-Labels fade with the grid, are pure overlay (hit-testing ignores them), and
-their textures rebuild per activation and are freed on rebuild and at
-compositor teardown.
+Each thumbnail has a one-line title on a rounded, high-contrast background.
+The title follows the system UI font and shortens to fit. Both compositors
+keep the title textures while the pointer moves. A thumbnail without a
+usable name shows **Untitled** when there is room.
 
-On the Wayland compositor the highlighted cell's label also brightens with
-the hover ease: a pre-brightened copy of the title texture — the ink mixed
-a pinned 0.35 toward white, alpha untouched — draws over the normal label
-at the grid's opacity scaled by the hover progress, so the title eases
-brighter on the same envelope the cell lift and ring ride. Hover and the
-keyboard selection are one highlight, so both get it. The X11 compositor
-keeps its ring-only hover, per the standing rule that X11's existing visual
-features are eased, not expanded.
+## Moving windows between workspaces
+
+Drag a thumbnail to a numbered workspace at the bottom of the overview.
+The source dims while a live copy follows the pointer and previews the
+destination. Release to move the window. The current workspace on each
+display stays in view. The remaining thumbnails rearrange without replaying
+the opening animation. The overview closes if no visible windows remain.
+
+For keyboard control, highlight a window, press `M`, then use the arrow
+keys to choose a workspace. `Home` and `End` select the first and last
+destination. `Enter` moves the window. During either gesture, `Esc`
+cancels the move and keeps the overview open.
+
+Each unlocked display has its own group of workspaces. On several displays,
+a label such as **2 · 3** means workspace 3 on display 2. The primary active
+workspace on each display shows live window contents. Other workspaces show
+outlines. Click a workspace to switch to it and exit.
+
+Releasing outside the workspace tiles cancels a drag. Moving to an
+existing membership on the same display preserves all of the window's tags.
+A successful move replaces the old tags with the destination tag. Sticky
+windows stay put. Changes to the source, a display being locked or a
+display layout change can cancel a move. On very small outputs or when
+the complete set of targets cannot fit, use [Tags overview](tags-overview.md)
+with `Alt+O`.
 
 Expose needs the compositor; in a deliberately non-composited session the
 key reports an error rather than faking the grid.
@@ -76,8 +90,8 @@ changing focus. Middle-click closes a cell the same way.
 
 Hover and the keyboard selection are one highlight: moving the pointer
 across the grid takes it over, and the arrow keys pick up from wherever it
-is. Clicking a thumbnail focuses that window and exits; clicking empty
-space exits without changing focus. A stale thumbnail cannot focus
+is. Press and release on the same thumbnail to focus it and exit. Clicking
+empty space outside the workspace strip exits without changing focus. A stale thumbnail cannot focus
 or close a new window even if the backend reused the old window ID.
 
 Middle-clicking a thumbnail closes that window instead — browser-tab
@@ -112,6 +126,10 @@ subscribers see the new `selected_id` without polling.
 
 ## Where it lives
 
+- `src/jwm/features/expose_transfer.rs` validates each gesture and dispatches
+  the same window move as Tags overview.
+- `src/backend/compositor_common/expose/shelf.rs` shares the workspace
+  geometry, display labels and transfer cues across X11 and Wayland.
 - `src/jwm/features/expose_plan.rs` — the enter/exit/click/escape/close
   decisions as pure functions (keyboard and middle-click close included),
   unit-tested without a display.

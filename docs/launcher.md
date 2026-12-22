@@ -6,6 +6,13 @@
 close. Direct Unicode keysyms are accepted, so an international keyboard can
 search with the characters it produces.
 
+On wider displays, the pane beside the results follows the keyboard
+selection. It shows the app icon and localized description when available,
+the workspace and display for a window, or details for a setting, work scene
+or agent session. Hovering over another row leaves the selection in place.
+Clicking inside the detail pane keeps the launcher open. Short or narrow
+displays retain the full-width list.
+
 Use `Ctrl+1` through `Ctrl+9` to open a numbered result directly. Numbering
 starts at the first fully visible row and follows the list as you scroll.
 Keypad keys work when the keyboard layout reports a digit. An unused

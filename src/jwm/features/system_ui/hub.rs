@@ -1,0 +1,439 @@
+//! Translate the existing control catalog into a spatial presentation.
+//! Tile indices include the same headings as the accessible list.
+
+use super::*;
+use crate::backend::compositor_common::system_ui_panel::hub::{
+    HubGrid, INSET, Role, Tile, Transport,
+};
+use crate::jwm::features::{MediaState, PlaybackStatus, media::MediaRowClick};
+
+fn label_value(entry: &ControlEntry, title: &str) -> String {
+    // Only remove the fixed decoration and padding from the list label.
+    // Actions and state always come from the typed entry.
+    entry
+        .label
+        .split_once("  ")
+        .map_or(entry.label.as_str(), |(_, s)| s)
+        .strip_prefix(title)
+        .unwrap_or(&entry.label)
+        .trim()
+        .to_owned()
+}
+
+fn tile(
+    entry: &ControlEntry,
+    armed: bool,
+    media: Option<&MediaState>,
+    font: &str,
+    px: f32,
+) -> Option<Tile> {
+    use ControlKind::*;
+    let value = |title: &str| Tile::new(Role::Control, title, label_value(entry, title));
+    let toggle = |title| Tile::new(Role::Switch(entry.enabled), title, "");
+    Some(match entry.kind {
+        Shell(route) => {
+            let status = label_value(entry, route.label());
+            let status = status
+                .rsplit_once(" [")
+                .map_or(status.as_str(), |(s, _)| s.trim_end());
+            Tile::new(
+                Role::Route(route.shortcut().to_ascii_uppercase()),
+                route.label(),
+                status,
+            )
+        }
+        Media => {
+            let state = media?;
+            let position = state.position_label();
+            let time_width = position.as_deref().map_or(0., |s| {
+                crate::backend::compositor_font::measure_ui_text_width(
+                    s,
+                    font,
+                    (px * 0.84).round().max(14.),
+                ) as f32
+                    + 12.
+            });
+            let controls = Transport {
+                playing: state.status == PlaybackStatus::Playing,
+                previous: state.can_go_previous,
+                next: state.can_go_next,
+                multiple: state.players.len() >= 2,
+                progress: state
+                    .position_us
+                    .zip(state.length_us)
+                    .filter(|(_, len)| *len > 0)
+                    .map(|(pos, len)| (pos as f32 / len as f32).clamp(0., 1.)),
+                position,
+                time_width,
+                button: (px * 2.).round().max(32.),
+            };
+            let title = if state.title.is_empty() {
+                state.track_label()
+            } else {
+                state.title.clone()
+            };
+            let detail = if !state.artist.is_empty() && !state.title.is_empty() {
+                &state.artist
+            } else {
+                &state.identity
+            };
+            Tile::new(Role::Media(controls), title, detail)
+        }
+        Network => value("Network"),
+        Bluetooth if armed => Tile::new(Role::Control, "Bluetooth", "Confirm off"),
+        Bluetooth => Tile::new(
+            Role::Control,
+            "Bluetooth",
+            if entry.enabled { "On" } else { "Off" },
+        ),
+        NightLight => toggle("Night Light"),
+        DoNotDisturb => toggle("Do Not Disturb"),
+        Caffeine => toggle("Caffeine"),
+        Volume | Brightness => Tile::new(
+            Role::Slider,
+            if entry.kind == Volume {
+                "Volume"
+            } else {
+                "Brightness"
+            },
+            if entry.kind == Volume && entry.enabled {
+                "Muted".into()
+            } else {
+                format!("{}%", entry.percent)
+            },
+        ),
+        BarPosition => Tile::new(
+            Role::Control,
+            "Bar edge",
+            label_value(entry, "Bar edge")
+                .trim_start_matches("· ")
+                .replace("[ ", "· ")
+                .trim_end_matches(" ]"),
+        ),
+        BarThickness | BarPadding => {
+            let title = if entry.kind == BarThickness {
+                "Bar size"
+            } else {
+                "Bar margin"
+            };
+            Tile::new(
+                Role::Control,
+                title,
+                label_value(entry, title).trim_start_matches("· "),
+            )
+        }
+        AudioOutput => value("Output"),
+        AudioInput => Tile::new(
+            Role::Microphone(entry.label.starts_with('\u{f131}')),
+            "Input",
+            label_value(entry, "Input"),
+        ),
+        Battery | Cpu | Memory | NetworkThroughput => {
+            let title = match entry.kind {
+                Battery => "Battery",
+                Cpu => "CPU",
+                Memory => "Memory",
+                _ => "Network I/O",
+            };
+            Tile::new(
+                Role::Reading,
+                title,
+                label_value(entry, title)
+                    .replace('\u{f063}', "↓")
+                    .replace('\u{f062}', "↑"),
+            )
+        }
+        PowerProfile => value("Power Profile"),
+        LockScreen => Tile::new(Role::Session, "Lock Screen", ""),
+        LockMonitor => Tile::new(Role::Session, "Lock This Monitor", ""),
+        UnlockMonitor => Tile::new(Role::Session, label_value(entry, ""), ""),
+        Session => Tile::new(Role::Session, "Session…", ""),
+    })
+}
+
+impl SystemUiState {
+    pub(crate) fn prepare_hub_grid(
+        &mut self,
+        viewport: [f32; 2],
+        scale: f32,
+        font: &str,
+        px: f32,
+        media: Option<&MediaState>,
+    ) {
+        let Self::ControlCenter {
+            shell_hub: true,
+            entries,
+            selected,
+            armed,
+            visible_lines,
+            grid,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let mut tiles = Vec::with_capacity(entries.len() + 6);
+        let mut last = None;
+        *grid = None;
+        for (i, entry) in entries.iter().enumerate() {
+            let section = control_section(entry.kind);
+            if last != Some(section) {
+                let title = match section {
+                    ControlSection::Shell => "Shortcuts",
+                    ControlSection::NowPlaying => "Now playing",
+                    ControlSection::QuickSettings => "Quick settings",
+                    ControlSection::SoundDisplay => "Sound & display",
+                    ControlSection::System => "System",
+                    ControlSection::Session => "Session",
+                };
+                tiles.push(Tile::new(Role::Heading, title, ""));
+                last = Some(section);
+            }
+            let Some(tile) = tile(entry, *armed && i == *selected, media, font, px) else {
+                return;
+            };
+            tiles.push(tile);
+        }
+        if let Some(plan) = HubGrid::build(tiles, viewport, scale, px) {
+            *visible_lines = plan.tiles.len();
+            *grid = Some(Arc::new(plan));
+        }
+    }
+
+    pub(crate) fn hub_grid(&self) -> Option<&Arc<HubGrid>> {
+        match self {
+            Self::ControlCenter {
+                shell_hub: true,
+                grid,
+                ..
+            } => grid.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Left and Right remain adjustments on radios, sliders and transport.
+    pub(crate) fn navigate_hub_grid(&mut self, dx: i32, dy: i32) -> bool {
+        let Self::ControlCenter {
+            grid: Some(grid),
+            selected,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let index = grid
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.role != Role::Heading)
+            .nth(*selected)
+            .map(|(i, _)| i);
+        let Some(next) = index.and_then(|i| grid.neighbor(i, dx, dy)) else {
+            return false;
+        };
+        self.select_visible_row(next).is_some()
+    }
+
+    pub(crate) fn hub_media_click(&self, text_x: f32, state: &MediaState) -> Option<MediaRowClick> {
+        let (_, tile) = self.hub_grid()?.media()?;
+        let Role::Media(controls) = &tile.role else {
+            return None;
+        };
+        let offset = text_x + INSET - controls.start(tile.rect[2]);
+        if offset < 0. {
+            if state.can_seek
+                && offset >= -controls.time_width
+                && controls.time_width > 0.
+                && let Some(length) = state.length_us.filter(|l| *l > 0)
+            {
+                let fraction = 1. + offset / controls.time_width;
+                return Some(MediaRowClick::Seek(
+                    (f64::from(fraction) * length as f64).round() as i64,
+                ));
+            }
+            return Some(MediaRowClick::PlayPause);
+        }
+        Some(match (offset / controls.button).floor() as usize {
+            0 if controls.previous => MediaRowClick::Previous,
+            2 if controls.next => MediaRowClick::Next,
+            3 if controls.multiple => MediaRowClick::Cycle,
+            4 if controls.multiple => MediaRowClick::OpenPicker,
+            _ => MediaRowClick::PlayPause,
+        })
+    }
+
+    pub(crate) fn hub_hint(&self) -> &'static str {
+        if self.control_is_armed() {
+            return "← / → again to turn off Bluetooth    Esc  cancel";
+        }
+        match self.selected_control() {
+            Some(ControlKind::Media)
+                if self
+                    .hub_grid()
+                    .and_then(|g| g.media())
+                    .is_some_and(|(_, tile)| matches!(&tile.role,Role::Media(t) if t.multiple)) =>
+            {
+                "← / →  change track    Enter  play / pause    P  next player    O  players"
+            }
+            Some(ControlKind::Media) => "← / →  change track    Enter  play / pause    Esc  close",
+            Some(ControlKind::AudioInput) => {
+                "M  mute microphone    Enter  choose input    Esc  close"
+            }
+            Some(ControlKind::Volume) => "← / →  adjust    Enter  mute    Tab  next    Esc  close",
+            Some(ControlKind::Brightness) => "← / →  adjust    Tab  next    Esc  close",
+            Some(ControlKind::Bluetooth | ControlKind::Network) => {
+                "← / →  toggle radio    Enter  open or enable    Tab  next    Esc  close"
+            }
+            Some(
+                ControlKind::BarPosition | ControlKind::BarThickness | ControlKind::BarPadding,
+            ) => "← / →  adjust    Enter  next    Saved automatically    Esc  close",
+            _ => "Arrow keys  navigate    Tab  next    Enter  select    Esc  close",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jwm::features::connectivity::{BluetoothState, NetworkState};
+    const FONT: &str = "DejaVu Sans 11";
+
+    fn hub(media: Option<&MediaState>) -> SystemUiState {
+        let mut state = SystemUiState::control_center(&ControlCenterInputs {
+            shell_hub: true,
+            clipboard_count: Some(3),
+            network: Some(&NetworkState::default()),
+            bluetooth: Some(&BluetoothState {
+                present: true,
+                powered: true,
+            }),
+            volume: Some((42, false)),
+            brightness: Some(70),
+            audio_input: Some("Input device"),
+            audio_output: Some("Output device"),
+            media,
+            ..Default::default()
+        });
+        state.prepare_hub_grid([1280., 800.], 1.5, FONT, 18., media);
+        state
+    }
+
+    #[test]
+    fn grid_preserves_control_identity_and_excludes_headings_and_gutters() {
+        let mut state = hub(None);
+        let grid = state.hub_grid().unwrap().clone();
+        assert_eq!(grid.tiles.len(), state.overlay_parts().items.len());
+        for (index, tile) in grid.tiles.iter().enumerate() {
+            let [x, y, w, h] = tile.rect;
+            assert!(
+                x >= 0. && y >= 0. && x + w <= grid.size[0] + 0.01 && y + h <= grid.size[1] + 0.01
+            );
+            for other in &grid.tiles[..index] {
+                assert!(
+                    crate::backend::compositor_common::system_ui_panel::clip_rect(
+                        tile.rect, other.rect
+                    )
+                    .is_none()
+                );
+            }
+            let point = grid.hit(x + w / 2., y + h / 2.);
+            if tile.role == Role::Heading {
+                assert!(point.is_none());
+                assert!(state.visible_row_target(index).is_none());
+            } else {
+                assert_eq!(point.unwrap().0, index);
+                let kind = state.control_at_visible_row(index).unwrap();
+                state.select_visible_row(index).unwrap();
+                assert_eq!(state.selected_control(), Some(kind));
+            }
+        }
+        assert!(grid.hit(grid.tiles[1].rect[2] + 4., 60.).is_none());
+        assert!(grid.hit(f32::NAN, 42.).is_none());
+        state.set_shell_hub_height_budget(Some(580.), 18.);
+        state.prepare_hub_grid([640., 580.], 1., FONT, 18., None);
+        assert!(state.hub_grid().is_none());
+        assert!(state.overlay_parts().scroll.unwrap().total > 0);
+        assert_eq!(state.selected_control(), Some(ControlKind::Session));
+    }
+
+    #[test]
+    fn grid_navigation_and_confirmation_follow_the_selected_action() {
+        let mut state = hub(None);
+        assert!(state.navigate_hub_grid(1, 0));
+        assert_eq!(state.selected_control(), Some(ControlKind::Network));
+        assert!(state.navigate_hub_grid(1, 0));
+        assert_eq!(state.selected_control(), Some(ControlKind::Bluetooth));
+        assert_eq!(state.activate_control(), None);
+        assert!(state.control_is_armed());
+        assert!(state.navigate_hub_grid(0, 1));
+        assert_eq!(state.selected_control(), Some(ControlKind::DoNotDisturb));
+        assert!(!state.control_is_armed());
+        assert!(state.navigate_hub_grid(-1, 0));
+        assert_eq!(state.selected_control(), Some(ControlKind::NightLight));
+    }
+
+    #[test]
+    fn grid_rail_tracks_real_coordinates_and_clamps_drag_ends() {
+        let state = hub(None);
+        let grid = state.hub_grid().unwrap();
+        for kind in [ControlKind::Brightness, ControlKind::Volume] {
+            let rail = state
+                .control_rail(kind, grid.tiles.len(), FONT, 18., false)
+                .unwrap();
+            let [x, y, w, h] = grid.slider([0.; 2], rail.row, 0.5, false).unwrap().track;
+            for n in [0, 25, 50, 75, 100] {
+                let (i, offset) = grid.hit(x + w * f32::from(n) / 100., y + h / 2.).unwrap();
+                assert_eq!(
+                    state.slider_press_at_visible_row(i, offset, FONT, 18.),
+                    Some((kind, n))
+                );
+            }
+            assert_eq!(
+                state.slider_press_at_visible_row(rail.row, 0., FONT, 18.),
+                None
+            );
+            assert_eq!(state.slider_drag_value(kind, -100., FONT, 18.), Some(0));
+            assert_eq!(state.slider_drag_value(kind, 2000., FONT, 18.), Some(100));
+        }
+    }
+
+    #[test]
+    fn media_card_time_and_transport_are_separate_targets() {
+        let media = MediaState {
+            player: "player".into(),
+            title: "A long track name".repeat(32),
+            artist: "Artist".into(),
+            can_go_previous: true,
+            can_go_next: true,
+            can_seek: true,
+            position_us: Some(30_000_000),
+            length_us: Some(120_000_000),
+            players: vec!["player".into(), "other".into()],
+            ..Default::default()
+        };
+        let state = hub(Some(&media));
+        let (_, tile) = state.hub_grid().unwrap().media().unwrap();
+        let Role::Media(t) = &tile.role else {
+            panic!("media tile")
+        };
+        let start = t.start(tile.rect[2]) - INSET;
+        let click = |x| state.hub_media_click(x, &media).unwrap();
+        assert_eq!(click(0.), MediaRowClick::PlayPause);
+        assert_eq!(
+            click(start - t.time_width * 0.5),
+            MediaRowClick::Seek(60_000_000)
+        );
+        for (index, action) in [
+            MediaRowClick::Previous,
+            MediaRowClick::PlayPause,
+            MediaRowClick::Next,
+            MediaRowClick::Cycle,
+            MediaRowClick::OpenPicker,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(click(start + t.button * (index as f32 + 0.5)), action);
+        }
+    }
+}

@@ -1326,6 +1326,8 @@ pub(crate) struct WaylandCompositor {
     // Expose
     expose_enabled: bool,
     expose_active: bool,
+    expose_shelf: Option<std::sync::Arc<crate::backend::compositor_common::expose::shelf::Shelf>>,
+    expose_transfer: Option<crate::backend::compositor_common::expose::TransferCue>,
     expose_opacity: f32,
     expose_entries: Vec<ExposeEntry>,
     /// One (texture, w, h) per expose entry, in `expose_entries` order; a 0
@@ -1704,6 +1706,7 @@ pub(crate) struct WaylandCompositor {
     /// Text/font/theme or screen-width changes require a new raster. Geometry
     /// changes such as selection motion deliberately do not.
     sysui_text_dirty: bool,
+    sysui_detail_dirty: bool,
     /// Rasterized tag-number labels for the tags-grid overlay, in draw order:
     /// `(cell index, texture, width, height)`. The overlay repaints on every
     /// pointer motion, so these are baked per key rather than per frame.
@@ -2947,6 +2950,8 @@ impl WaylandCompositor {
                 // Expose
                 expose_enabled: false,
                 expose_active: false,
+                expose_shelf: None,
+                expose_transfer: None,
                 expose_opacity: 0.0,
                 expose_entries: Vec::new(),
                 expose_title_textures: Vec::new(),
@@ -3209,6 +3214,7 @@ impl WaylandCompositor {
                 hud_textures: [None; 4],
                 sysui_textures: [None; crate::backend::compositor_common::panel_text::SLOTS],
                 sysui_text_dirty: true,
+                sysui_detail_dirty: false,
                 tags_grid_labels: Vec::new(),
                 tags_grid_labels_key: TagsGridLabelKey::default(),
                 toast_stack: Default::default(),

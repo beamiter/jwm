@@ -1077,6 +1077,7 @@ impl<C: CompositorConnection> Compositor<C> {
             hud_textures: [None; 4],
             sysui_textures: [None; crate::backend::compositor_common::panel_text::SLOTS],
             sysui_text_dirty: true,
+            sysui_detail_dirty: false,
             toast_stack: Default::default(),
             toast_textures: HashMap::new(),
             toast_rects: Vec::new(),
@@ -1270,6 +1271,8 @@ impl<C: CompositorConnection> Compositor<C> {
                 .min(crate::backend::compositor_common::effects::MAX_WOBBLY_SUBDIVISIONS),
             // Phase 5: Expose/Mission Control
             expose_active: false,
+            expose_shelf: None,
+            expose_transfer: None,
             expose_enabled: behavior.expose_enabled,
             expose_gap: finite_clamp(behavior.expose_gap, 0.0, 512.0, 20.0),
             expose_entries: Vec::new(),

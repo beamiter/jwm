@@ -801,6 +801,14 @@ impl Jwm {
             self.features
                 .system_ui
                 .set_shell_hub_height_budget(Some(logical_height), font_px);
+            let scale = content_scale.unwrap_or(1.);
+            self.features.system_ui.prepare_hub_grid(
+                [viewport.width as f32 / scale, logical_height],
+                scale,
+                CONFIG.load().system_ui_font(),
+                font_px,
+                self.features.media.get(),
+            );
             self.features
                 .system_ui
                 .set_appearance_height_budget(logical_height, font_px);
@@ -832,16 +840,35 @@ impl Jwm {
         {
             backend.compositor_ensure_minimized_window_visual(window);
         }
+        if !active {
+            crate::backend::compositor_common::row_icons::publish(&[], None);
+        }
         backend.compositor_set_system_ui(active.then(|| {
-            // Route shortcuts already live on their rows. Keep the same
-            // compact footer on physical and scaled displays.
-            let mut parts = if self.features.system_ui.shell_hub_uses_output_scale() {
+            let notice_board = if self.features.system_ui.is_notification_center() {
+                let scale = content_scale.unwrap_or(1.);
+                let px = crate::backend::compositor_font::ui_font_pixel_size(
+                    CONFIG.load().system_ui_font(),
+                );
                 self.features
                     .system_ui
-                    .overlay_parts_with_compact_shell_hub(true)
+                    .prepare_notices(
+                        &self.features.notifications,
+                        [
+                            viewport.width as f32 / scale,
+                            viewport.height as f32 / scale,
+                        ],
+                        px,
+                    )
+                    .map(Box::new)
             } else {
-                self.features.system_ui.overlay_parts()
+                None
             };
+            let mut parts = self
+                .features
+                .system_ui
+                .overlay_parts_with_compact_shell_hub(
+                    self.features.system_ui.shell_hub_uses_output_scale(),
+                );
             if self.features.system_ui.is_control_center() {
                 let config = CONFIG.load();
                 let mut has_glyph =
@@ -876,6 +903,56 @@ impl Jwm {
                     crate::backend::compositor_font::ui_glyph_coverage(config.system_ui_font()),
                 );
             }
+            if let Some(board) = &notice_board {
+                // The card pane owns the action buttons and any live status.
+                parts.items.truncate(board.rows.len());
+                if let Some(icons) = &mut parts.icons {
+                    icons.truncate(board.rows.len());
+                }
+                let count = parts.scroll.map_or(board.rows.len(), |s| s.total);
+                parts.title = if board.grouped {
+                    format!(
+                        "By app  ·  {} notifications",
+                        self.features.notifications.len()
+                    )
+                } else if board.searching {
+                    format!("Results  ·  {count}")
+                } else {
+                    format!("Notifications  ·  {count}")
+                };
+                parts.hint = board.hint();
+            } else if self.features.system_ui.is_notification_center() && parts.scroll.is_none() {
+                parts.title = if self.features.system_ui.searching_notifications() {
+                    "Search notifications".into()
+                } else {
+                    "Notifications".into()
+                };
+            }
+            let hub_grid = self.features.system_ui.hub_grid().cloned();
+            if let Some(grid) = &hub_grid {
+                parts.title = "Control Center".into();
+                parts.hint = self.features.system_ui.hub_hint().into();
+                if let Some((row, _)) = grid.media()
+                    && let Some(media) = self.features.media.get()
+                    && let Some(path) = &media.art_path
+                {
+                    use crate::backend::compositor_common::row_icons::cover_key;
+                    let mut icons = vec![None; parts.items.len()];
+                    icons[row] = Some(cover_key(path, &media.player, &media.title, &media.artist));
+                    parts.icons = Some(icons);
+                }
+            }
+            // The side band is keyed by the exact rendered rows, including
+            // replacements for unavailable icon glyphs.
+            if let Some(icons) = &parts.icons {
+                self.features
+                    .system_ui
+                    .register_clipboard_icons(&self.features.clipboard, icons);
+            }
+            crate::backend::compositor_common::row_icons::publish(
+                &parts.items,
+                parts.icons.as_deref(),
+            );
             if let Some(hint) = self.features.dynamic_wallpaper.preview_hint() {
                 parts.hint = hint;
             }
@@ -931,7 +1008,8 @@ impl Jwm {
             } else {
                 Vec::new()
             };
-            let section_rules = if self.features.system_ui.is_control_center() {
+            let section_rules = if self.features.system_ui.is_control_center() && hub_grid.is_none()
+            {
                 self.features
                     .system_ui
                     .section_rules(&parts.items, font, pixels)
@@ -959,7 +1037,13 @@ impl Jwm {
             SystemUiOverlay {
                 title: parts.title,
                 reserved_digits,
+                notice_board,
                 row_details: self.features.system_ui.clipboard_details(),
+                picker_detail: self.features.system_ui.launcher_detail().or_else(|| {
+                    self.features
+                        .system_ui
+                        .clipboard_detail(&self.features.clipboard)
+                }),
                 query: parts.query,
                 query_prompt: self.features.system_ui.search_prompt(),
                 preview_actions,
@@ -980,6 +1064,7 @@ impl Jwm {
                     None
                 },
                 control_center: self.features.system_ui.is_control_center(),
+                hub_grid,
                 locked: self.features.system_ui.is_locked(),
                 monitor_lock: self.features.system_ui.monitor_lock_target().is_some(),
                 viewport,
@@ -1568,6 +1653,43 @@ impl Jwm {
             return;
         }
 
+        let horizontal_adjustment = matches!(
+            control,
+            ControlKind::Volume
+                | ControlKind::Brightness
+                | ControlKind::BarPosition
+                | ControlKind::BarThickness
+                | ControlKind::BarPadding
+                | ControlKind::PowerProfile
+                | ControlKind::Media
+                | ControlKind::Network
+                | ControlKind::Bluetooth
+        );
+        // With Ctrl held, horizontal arrows only move focus. Even at
+        // an edge they must not adjust a volume, skip a track or power a radio.
+        if mods == Mods::CONTROL
+            && self.features.system_ui.hub_grid().is_some()
+            && matches!(keysym, keys::KEY_Left | keys::KEY_Right)
+        {
+            let dx = if keysym == keys::KEY_Left { -1 } else { 1 };
+            if self.features.system_ui.navigate_hub_grid(dx, 0) {
+                self.sync_system_ui(backend);
+            }
+            return;
+        }
+        let direction = match keysym {
+            keys::KEY_Up => Some((0, -1)),
+            keys::KEY_Down => Some((0, 1)),
+            keys::KEY_Left if !horizontal_adjustment => Some((-1, 0)),
+            keys::KEY_Right if !horizontal_adjustment => Some((1, 0)),
+            _ => None,
+        };
+        if let Some((dx, dy)) = direction
+            && self.features.system_ui.navigate_hub_grid(dx, dy)
+        {
+            self.sync_system_ui(backend);
+            return;
+        }
         let slider_delta = match keysym {
             keys::KEY_Left => Some(-SLIDER_STEP),
             keys::KEY_Right => Some(SLIDER_STEP),
@@ -2208,6 +2330,74 @@ impl Jwm {
         true
     }
 
+    /// Both pointer release and keyboard commands use the identity that
+    /// was presented. Never hand a delayed action to a replacement.
+    pub(crate) fn activate_notice_button(
+        &mut self,
+        backend: &mut dyn Backend,
+        button: crate::backend::api::NoticeButton,
+    ) {
+        use crate::backend::api::NoticeButton::*;
+        use crate::jwm::features::{notifications::CloseReason, system_ui::NotificationEdit};
+        if !self.features.system_ui.is_notification_center() || self.system_ui_dirty {
+            return;
+        }
+        let current = self
+            .features
+            .system_ui
+            .selected_notification_cursor()
+            .map(|(id, _)| id);
+        let pending = self.features.system_ui.notice_clear_pending();
+        if pending.is_some() && !matches!(button, Cancel(_) | Confirm(_)) {
+            return;
+        }
+        match button {
+            Search => {
+                let edit = if self.features.system_ui.searching_notifications() {
+                    NotificationEdit::Cancel
+                } else {
+                    NotificationEdit::Search
+                };
+                self.features
+                    .system_ui
+                    .edit_notification_query(&self.features.notifications, edit);
+                self.system_ui_query_replace = false;
+            }
+            Group => self
+                .features
+                .system_ui
+                .toggle_notice_groups(&self.features.notifications, None),
+            Read(id) => self.features.system_ui.read_notice(id),
+            Expand(id) if current == Some(id) => self
+                .features
+                .system_ui
+                .toggle_notice_groups(&self.features.notifications, Some(id)),
+            Clear(id) if current == Some(id) => self
+                .features
+                .system_ui
+                .request_notice_clear(&self.features.notifications, id),
+            Dismiss(id) if current == Some(id) => {
+                self.close_notification(id, CloseReason::Dismissed);
+            }
+            Confirm(id) if pending == Some(id) && current == Some(id) => {
+                self.features.system_ui.cancel_notice_clear();
+                self.dismiss_notification_group(id);
+            }
+            Cancel(id) if pending == Some(id) => {
+                self.features.system_ui.cancel_notice_clear();
+            }
+            Action(id, index) if current == Some(id) => {
+                if let Some((chosen, key)) = self.features.system_ui.notification_action_at(index)
+                    && chosen == id
+                {
+                    self.dispatch_notification_action(backend, id, &key);
+                }
+            }
+            _ => return,
+        }
+        self.sync_system_ui(backend);
+    }
+
     fn handle_notification_center_key(&mut self, backend: &mut dyn Backend, keysym: u32) {
         use crate::jwm::features::notifications::CloseReason;
 
@@ -2692,7 +2882,14 @@ impl Jwm {
                         pixel_size,
                     ) as f32
                 };
-                match crate::jwm::features::media::click_action(text_x, measure, &state) {
+                let action = self
+                    .features
+                    .system_ui
+                    .hub_media_click(text_x, &state)
+                    .unwrap_or_else(|| {
+                        crate::jwm::features::media::click_action(text_x, measure, &state)
+                    });
+                match action {
                     MediaRowClick::Cycle => {
                         let _ = self.cycle_media_player();
                         return Ok(());
@@ -2747,9 +2944,13 @@ impl Jwm {
                     mic_muted,
                     description,
                 );
-                if crate::jwm::features::system_ui::audio_input_click_action(text_x, measure, icon)
-                    == AudioInputClick::ToggleMute
-                {
+                let mute = if self.features.system_ui.hub_grid().is_some() {
+                    (0. ..=20.).contains(&text_x)
+                } else {
+                    crate::jwm::features::system_ui::audio_input_click_action(text_x, measure, icon)
+                        == AudioInputClick::ToggleMute
+                };
+                if mute {
                     if let Err(error) = self.toggle_mic_mute(backend, &WMArgEnum::Int(0)) {
                         log::debug!("control center mic mute: {error}");
                     }
@@ -2999,7 +3200,13 @@ impl Jwm {
         self.control_slider_drag = Some(ControlSliderDrag {
             kind,
             last_percent: percent,
-            text_origin_x: root_x - f64::from(text_x),
+            text_origin_x: root_x
+                - f64::from(text_x)
+                    * self
+                        .features
+                        .system_ui
+                        .hub_grid()
+                        .map_or(1., |g| f64::from(g.scale)),
         });
         self.set_control_slider_from_pointer(kind, percent);
         self.sync_system_ui(backend);
@@ -3028,10 +3235,15 @@ impl Jwm {
             self.control_slider_drag = None;
             return false;
         }
-        if let Some(text_x) = hit_text_x {
+        // In a grid the pointer can cross a tile with another local origin.
+        // Retain the pressed rail's physical origin, even off the card.
+        let scale = self.features.system_ui.hub_grid().map_or(1., |g| g.scale);
+        if self.features.system_ui.hub_grid().is_none()
+            && let Some(text_x) = hit_text_x
+        {
             drag.text_origin_x = root_x - f64::from(text_x);
         }
-        let text_x = (root_x - drag.text_origin_x) as f32;
+        let text_x = (root_x - drag.text_origin_x) as f32 / scale;
         let config = CONFIG.load();
         let description = config.system_ui_font();
         let pixel_size = crate::backend::compositor_font::ui_font_pixel_size(description);
@@ -3055,7 +3267,8 @@ impl Jwm {
             return;
         }
         backend.compositor_set_system_ui_hover(None);
-        if self.features.system_ui.cancel_clipboard_clear()
+        if self.features.system_ui.cancel_notice_clear()
+            || self.features.system_ui.cancel_clipboard_clear()
             || self.features.system_ui.cancel_wifi_passphrase()
         {
             self.sync_system_ui(backend);
@@ -3553,6 +3766,15 @@ impl Jwm {
             } else {
                 keysym
             };
+            if let Some(id) = self.features.system_ui.notice_clear_pending() {
+                use crate::backend::api::NoticeButton;
+                if keysym == keys::KEY_Escape {
+                    self.activate_notice_button(backend, NoticeButton::Cancel(id));
+                } else if keysym == keys::KEY_Return && !repeat && clean_state.is_empty() {
+                    self.activate_notice_button(backend, NoticeButton::Confirm(id));
+                }
+                return Ok(());
+            }
             if self.features.system_ui.is_notification_center()
                 && self.edit_notification_search(keysym, clean_state, repeat)
             {
@@ -3723,6 +3945,47 @@ impl Jwm {
                 return Ok(());
             }
             if self.features.system_ui.is_notification_center() {
+                use crate::backend::api::NoticeButton;
+                if !self.features.system_ui.searching_notifications() {
+                    let selected = self
+                        .features
+                        .system_ui
+                        .selected_notification_cursor()
+                        .map(|(id, _)| id);
+                    let button = match keysym {
+                        keys::KEY_g if clean_state.is_empty() => Some(NoticeButton::Group),
+                        keys::KEY_e if clean_state.is_empty() => selected.map(NoticeButton::Expand),
+                        keys::KEY_Delete if clean_state == Mods::CONTROL => {
+                            selected.map(NoticeButton::Clear)
+                        }
+                        _ => None,
+                    };
+                    if let Some(button) = button {
+                        if !repeat {
+                            self.activate_notice_button(backend, button);
+                        }
+                        return Ok(());
+                    }
+                }
+                // A held confirmation must never also invoke or dismiss the
+                // next message. Arrow navigation still repeats normally.
+                if (repeat || self.system_ui_dirty)
+                    && matches!(
+                        keysym,
+                        keys::KEY_Return
+                            | keys::KEY_space
+                            | keys::KEY_Delete
+                            | keys::KEY_BackSpace
+                            | keys::KEY_d
+                            | keys::KEY_c
+                            | keys::KEY_1..=keys::KEY_6
+                    )
+                {
+                    if self.system_ui_dirty {
+                        self.sync_system_ui(backend);
+                    }
+                    return Ok(());
+                }
                 if keysym == keys::KEY_m {
                     // Search already consumed printable input. A replacement
                     // may have changed the sender since the last panel sync.
@@ -4283,6 +4546,9 @@ impl Jwm {
         }
 
         if self.features.expose_active {
+            if self.expose_transfer_key(backend, keysym, clean_state, repeat)? {
+                return Ok(());
+            }
             if keysym == keys::KEY_Escape {
                 return self.apply_expose_action(backend, expose_plan::plan_escape());
             }
@@ -4773,14 +5039,14 @@ impl Jwm {
             return Ok(PointerPressDisposition::Consumed);
         }
 
-        // Expose mode intercept: route clicks to compositor. Left / right /
-        // other non-wheel buttons commit exactly as they always have — a hit
-        // focuses the clicked window; hit or miss, expose exits. A middle
-        // click instead closes the clicked cell's window, browser-tab style,
-        // and never commits: on a miss it is a no-op and the gesture stays
-        // up. The vertical wheel browses the highlight (Up/Down) like the
-        // arrows; a horizontal wheel browses Left/Right (tags-overview twin).
+        // Only a left press on a cell can start a transfer. Keep the
+        // existing middle-click close, wheel navigation and scrim dismissal.
         if self.features.expose_active {
+            let (x, y) = self.last_mouse_root;
+            let point = [x as f32, y as f32];
+            if self.intercept_expose_press(detail_btn, point) {
+                return Ok(PointerPressDisposition::Consumed);
+            }
             match expose_plan::expose_press(detail_btn) {
                 expose_plan::ExposePress::Close => {
                     let (rx, ry) = self.last_mouse_root;
@@ -4797,6 +5063,12 @@ impl Jwm {
                 expose_plan::ExposePress::Commit => {
                     let (rx, ry) = self.last_mouse_root;
                     let hit = backend.compositor_expose_click(rx as f32, ry as f32);
+                    if detail_btn == 1
+                        && let Some(window) = hit
+                        && self.start_expose_press(backend, window, point)
+                    {
+                        return Ok(PointerPressDisposition::Consumed);
+                    }
                     return self
                         .apply_expose_action(backend, expose_plan::plan_click(hit))
                         .map(|()| PointerPressDisposition::Consumed);
@@ -10621,6 +10893,121 @@ mod tests {
         jwm.remember_expose_grid(backend, windows.iter().map(|&(win, ..)| win));
         backend.compositor_set_expose_mode(true, windows);
         backend.compositor_expose_select(Some(selected));
+    }
+
+    fn expose_drag_fixture(
+        count: usize,
+    ) -> (
+        Jwm,
+        ConfigureReplyBackend,
+        Vec<crate::core::models::ClientKey>,
+    ) {
+        let (mut jwm, mut backend, _) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        let m = &mut jwm.state.monitors[monitor];
+        m.geometry.m_x = 0;
+        m.geometry.m_y = 0;
+        m.geometry.m_w = 1280;
+        m.geometry.m_h = 800;
+        m.geometry.w_x = 0;
+        m.geometry.w_y = 0;
+        m.geometry.w_w = 1280;
+        m.geometry.w_h = 800;
+        m.view_tag(1, false);
+        jwm.s_w = 1280;
+        jwm.s_h = 800;
+        backend.expose_size = Some((1280, 800));
+        let windows: Vec<_> = (0..count)
+            .map(|i| WindowId::from_raw(0x8e00 + i as u64))
+            .collect();
+        let clients = windows
+            .iter()
+            .map(|&win| add_floating_configure_client(&mut jwm, win, monitor, 0, false))
+            .collect();
+        open_expose(&mut jwm, &mut backend, &windows, windows[0]);
+        (jwm, backend, clients)
+    }
+
+    fn expose_drop_point(jwm: &Jwm, tag: usize) -> [f32; 2] {
+        let rect = jwm
+            .features
+            .expose_client_keys
+            .shelf
+            .as_ref()
+            .unwrap()
+            .geometry
+            .cells[tag]
+            .cell;
+        [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5]
+    }
+
+    #[test]
+    fn expose_drag_retags_without_following_and_keeps_survivors() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(2);
+        let monitor = jwm.state.monitor_order[0];
+        let window = jwm.state.clients[clients[0]].win;
+        let other = jwm.state.clients[clients[1]].win;
+        let drop = expose_drop_point(&jwm, 1);
+        assert!(jwm.start_expose_press(&mut backend, window, [400., 350.]));
+        jwm.move_expose_pointer(&mut backend, drop);
+        jwm.release_expose_press(&mut backend, drop).unwrap();
+        assert_eq!(jwm.state.clients[clients[0]].state.tags, 2);
+        assert_eq!(jwm.state.monitors[monitor].get_active_tags(), 1);
+        assert!(jwm.features.expose_active);
+        assert_eq!(backend.expose_windows, vec![other]);
+    }
+
+    #[test]
+    fn expose_drag_last_window_finishes_overview_without_following() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(1);
+        let monitor = jwm.state.monitor_order[0];
+        let window = jwm.state.clients[clients[0]].win;
+        let drop = expose_drop_point(&jwm, 1);
+        assert!(jwm.start_expose_press(&mut backend, window, [400., 350.]));
+        jwm.move_expose_pointer(&mut backend, drop);
+        jwm.release_expose_press(&mut backend, drop).unwrap();
+        assert_eq!(jwm.state.clients[clients[0]].state.tags, 2);
+        assert_eq!(jwm.state.monitors[monitor].get_active_tags(), 1);
+        assert!(!jwm.features.expose_active);
+        assert!(backend.expose_windows.is_empty());
+    }
+
+    #[test]
+    fn expose_drag_outside_and_owned_tag_preserve_membership() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(2);
+        let key = clients[0];
+        let window = jwm.state.clients[key].win;
+        jwm.state.clients[key].state.tags = 3;
+        for drop in [[-20., -20.], expose_drop_point(&jwm, 1)] {
+            assert!(jwm.start_expose_press(&mut backend, window, [400., 350.]));
+            jwm.move_expose_pointer(&mut backend, drop);
+            jwm.release_expose_press(&mut backend, drop).unwrap();
+            assert_eq!(jwm.state.clients[key].state.tags, 3);
+            assert!(jwm.features.expose_active);
+        }
+    }
+
+    #[test]
+    fn expose_drag_rejects_sticky_and_replaced_sources() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(2);
+        let key = clients[0];
+        let window = jwm.state.clients[key].win;
+        jwm.state.clients[key].state.is_sticky = true;
+        let drop = expose_drop_point(&jwm, 1);
+        // A sticky thumbnail may still be selected, but cannot be retagged.
+        jwm.start_expose_press(&mut backend, window, [400., 350.]);
+        jwm.move_expose_pointer(&mut backend, drop);
+        jwm.release_expose_press(&mut backend, drop).unwrap();
+        assert_eq!(jwm.state.clients[key].state.tags, 1);
+        jwm.state.clients[key].state.is_sticky = false;
+        assert!(jwm.start_expose_press(&mut backend, window, [400., 350.]));
+        jwm.move_expose_pointer(&mut backend, drop);
+        let monitor = jwm.state.monitor_order[0];
+        jwm.unmanage(&mut backend, Some(key), true).unwrap();
+        let replacement = add_floating_configure_client(&mut jwm, window, monitor, 0, false);
+        assert_ne!(replacement, key);
+        jwm.release_expose_press(&mut backend, drop).unwrap();
+        assert_eq!(jwm.state.clients[replacement].state.tags, 1);
     }
 
     #[test]

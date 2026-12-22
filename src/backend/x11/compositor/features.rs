@@ -279,24 +279,17 @@ impl<C: CompositorConnection> Compositor<C> {
                     || old.locked != new.locked
                     || old.monitor_lock != new.monitor_lock
         );
-        let text_changed = match (self.system_ui.as_deref(), overlay.as_ref()) {
-            (Some(old), Some(new)) => {
-                old.title != new.title
-                    || old.query != new.query
-                    || old.query_prompt != new.query_prompt
-                    || old.picker_metrics() != new.picker_metrics()
-                    || old.reserved_digits != new.reserved_digits
-                    || old.row_details != new.row_details
-                    || old.preview_actions != new.preview_actions
-                    || old.items != new.items
-                    || old.hint != new.hint
-                    || viewport_changed
-            }
-            (None, None) => false,
-            _ => true,
-        };
+        let (text_changed, detail_changed) =
+            crate::backend::compositor_common::panel_text::invalidations(
+                self.system_ui.as_deref(),
+                overlay.as_ref(),
+                viewport_changed,
+            );
+        self.sysui_detail_dirty |= detail_changed;
         self.sysui_text_dirty |= text_changed;
-        if text_changed {
+        if text_changed
+            || (detail_changed && overlay.as_ref().is_some_and(|ui| ui.notices().is_some()))
+        {
             self.system_ui_hit_geometry = None;
             self.system_ui_hovered = None;
             self.system_ui_buttons = Default::default();
@@ -346,18 +339,24 @@ impl<C: CompositorConnection> Compositor<C> {
         // a close or an identity change drops every texture — the GL context
         // is always live here — and the dropped decode receivers turn
         // in-flight workers into no-ops.
-        if overlay.is_none() || identity_changed {
-            for (texture, _, _) in self.system_ui_row_icon_cache.clear() {
-                unsafe { self.gl.delete_texture(texture) };
-            }
-        }
         // The band is picked up only when it provably belongs to this overlay
         // (a synthesized row set replaces the items after the parts were
         // built); otherwise the panel keeps the text-only layout.
         let had_row_icons = self.system_ui_row_icons.is_some();
-        self.system_ui_row_icons = overlay
+        let next_icons = overlay
             .as_ref()
             .and_then(|ui| crate::backend::compositor_common::row_icons::icons_for(&ui.items));
+        // Artwork is local to the current track. Retire even an in-flight
+        // decode when the player replaces its path without changing the title.
+        let cover_changed = overlay.as_ref().is_some_and(|ui| ui.hub().is_some())
+            && self.system_ui_row_icons != next_icons;
+        self.sysui_text_dirty |= cover_changed;
+        if overlay.is_none() || identity_changed || cover_changed {
+            for (texture, _, _) in self.system_ui_row_icon_cache.clear() {
+                unsafe { self.gl.delete_texture(texture) };
+            }
+        }
+        self.system_ui_row_icons = next_icons;
         if self.system_ui_row_icons.is_some() != had_row_icons {
             // The icon column changes the width the items text must fit, so
             // the text re-rasterizes even when the strings are unchanged.
@@ -454,9 +453,10 @@ impl<C: CompositorConnection> Compositor<C> {
 
         match self
             .system_ui_hit_geometry
-            .map(|geometry| geometry.hit_test(x, y))
+            .map(|geometry| geometry.panel_hit(x, y, self.system_ui.as_deref()))
         {
             Some(Hit::Panel) => SystemUiHitTarget::Panel,
+            Some(Hit::Notice(button)) => SystemUiHitTarget::Notice(button),
             Some(Hit::Query) => SystemUiHitTarget::Query,
             Some(Hit::QueryClear) => SystemUiHitTarget::QueryClear,
             Some(Hit::PreviewAction(action)) => SystemUiHitTarget::PreviewAction(action),
@@ -738,6 +738,13 @@ impl<C: CompositorConnection> Compositor<C> {
     pub(crate) fn set_monitor_shades(&mut self, shades: &[crate::backend::api::MonitorShade]) {
         if self.monitor_shades == shades {
             return;
+        }
+        // A grid returning to its origins must not carry pixels from a
+        // newly locked output across a different, still unlocked one.
+        if !shades.is_empty() && !self.expose_active {
+            self.expose_entries.clear();
+            self.expose_opacity = 0.;
+            self.expose_start = None;
         }
         self.monitor_shades = shades.to_vec();
         self.force_full_redraw();

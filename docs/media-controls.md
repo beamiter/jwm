@@ -22,6 +22,20 @@ player --MPRIS--> jwm-bridge --set_media_status--> jwm --> control center row
                              <--media/command----          media OSD card
 ```
 
+## Now playing in Control Center
+
+The wide Hub displays a local cover, title, artist and transport controls.
+When the player reports both position and duration, the card shows the
+elapsed time and a progress line. Click the time or line to seek when the
+player supports it. On a compact display the existing media row remains
+available.
+
+The bridge accepts local `file:///` artwork in PNG, JPEG, WebP, GIF or BMP
+format. A background worker reads a bounded regular file (up to 8 MiB and
+4096 pixels per side) and prepares a square thumbnail. Missing or unsupported
+artwork uses the music symbol. The Hub does not fetch network artwork.
+Artwork paths stay out of `get_media_status` and media change events.
+
 ## Keys
 
 | Key | Action |

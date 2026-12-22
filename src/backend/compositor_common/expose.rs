@@ -6,6 +6,9 @@
 //! twice (X11 tree and an inline Wayland copy) and had already drifted; this
 //! module is the single canonical implementation.
 
+pub(crate) mod label;
+pub mod shelf;
+
 use crate::backend::api::ExposeNavDirection;
 
 /// Entry for Expose/Mission Control mode.
@@ -154,6 +157,113 @@ pub(crate) fn brightened_title_ink(ink: [u8; 4]) -> [u8; 4] {
     [brighten(ink[0]), brighten(ink[1]), brighten(ink[2]), ink[3]]
 }
 
+/// Small per-motion payload. Indices always refer to the published
+/// Exposé grid and shelf. Client and monitor identities stay with the WM.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransferCue {
+    pub source: usize,
+    pub target: Option<usize>,
+    pub pointer: Option<[f32; 2]>,
+}
+
+/// The shelf miniatures, large cells and pointer proxy all sample the
+/// same live textures. A faint original stays behind as a visual anchor.
+/// Only the original cells participate in window hit testing.
+pub(crate) fn paint_order<'a, Id>(
+    entries: &'a [ExposeEntry<Id>],
+    cue: Option<TransferCue>,
+    shelf: Option<&'a shelf::Shelf>,
+    screen: [f32; 2],
+) -> impl Iterator<Item = (usize, Option<[f32; 4]>)> + 'a {
+    let live = shelf
+        .into_iter()
+        .flat_map(|s| s.live.iter())
+        .filter(|(i, _)| *i < entries.len())
+        .map(|&(i, rect)| (i, Some(rect)));
+    let proxy = cue.and_then(|c| {
+        let entry = entries.get(c.source)?;
+        let rect = transfer_rect(entry, c.source, cue, shelf, screen)?;
+        Some((c.source, Some(rect)))
+    });
+    live.chain((0..entries.len()).map(|i| (i, None)))
+        .chain(proxy)
+}
+
+pub(crate) fn transfer_rect<Id>(
+    entry: &ExposeEntry<Id>,
+    index: usize,
+    cue: Option<TransferCue>,
+    shelf: Option<&shelf::Shelf>,
+    screen: [f32; 2],
+) -> Option<[f32; 4]> {
+    let cue = cue.filter(|c| c.source == index)?;
+    let shelf = shelf?;
+    let frame = if let Some(cell) = cue.target.and_then(|i| shelf.geometry.cells.get(i)) {
+        cell.frame
+    } else {
+        let [x, y] = cue.pointer?;
+        let w = (entry.target_w * 0.6).clamp(80., 210.).min(screen[0]);
+        let h = (entry.target_h * 0.6).clamp(52., 138.).min(screen[1]);
+        [
+            (x - w * 0.5).clamp(0., (screen[0] - w).max(0.)),
+            (y - h - 12.).clamp(0., (screen[1] - h).max(0.)),
+            w,
+            h,
+        ]
+    };
+    super::system_ui_panel::letterbox(frame, entry.target_w, entry.target_h)
+}
+
+/// Preserve surviving windows' in-flight positions across a move or a
+/// close. A reduced-motion frame starts at its final geometry.
+pub(crate) fn rebuild<Id: Copy + Eq + std::hash::Hash>(
+    screen: [f32; 2],
+    gap: f32,
+    windows: Vec<(Id, i32, i32, u32, u32, String)>,
+    previous: &[ExposeEntry<Id>],
+    shelf: Option<&shelf::Shelf>,
+    motion: bool,
+) -> Vec<ExposeEntry<Id>> {
+    let [w, h] = screen;
+    let top = shelf.map_or(h, |s| s.geometry.panel[1].clamp(h * 0.25, h));
+    let mut entries = layout(w, top, expose_grid_cols(windows.len(), w, h), gap, windows);
+    let old: std::collections::HashMap<_, _> = previous.iter().map(|e| (e.id, e)).collect();
+    for entry in &mut entries {
+        let rect = if !motion {
+            [
+                entry.target_x,
+                entry.target_y,
+                entry.target_w,
+                entry.target_h,
+            ]
+        } else if let Some(e) = old.get(&entry.id) {
+            [e.current_x, e.current_y, e.current_w, e.current_h]
+        } else {
+            continue;
+        };
+        [
+            entry.current_x,
+            entry.current_y,
+            entry.current_w,
+            entry.current_h,
+        ] = rect;
+    }
+    entries
+}
+
+pub(crate) fn hit<Id: Copy>(entries: &[ExposeEntry<Id>], x: f32, y: f32) -> Option<Id> {
+    entries
+        .iter()
+        .rev()
+        .find(|entry| {
+            x >= entry.current_x
+                && x < entry.current_x + entry.current_w
+                && y >= entry.current_y
+                && y < entry.current_y + entry.current_h
+        })
+        .map(|entry| entry.id)
+}
+
 /// Compute Expose/Mission Control targets for a set of window rectangles.
 ///
 /// Takes the windows by value so each entry can own its title without a
@@ -161,6 +271,22 @@ pub(crate) fn brightened_title_ink(ink: [u8; 4]) -> [u8; 4] {
 pub fn build_expose_entries<Id: Copy>(
     screen_w: f32,
     screen_h: f32,
+    gap: f32,
+    windows: Vec<(Id, i32, i32, u32, u32, String)>,
+) -> Vec<ExposeEntry<Id>> {
+    layout(
+        screen_w,
+        screen_h,
+        expose_grid_cols(windows.len(), screen_w, screen_h),
+        gap,
+        windows,
+    )
+}
+
+fn layout<Id: Copy>(
+    screen_w: f32,
+    screen_h: f32,
+    cols: u32,
     gap: f32,
     windows: Vec<(Id, i32, i32, u32, u32, String)>,
 ) -> Vec<ExposeEntry<Id>> {
@@ -179,7 +305,6 @@ pub fn build_expose_entries<Id: Copy>(
     } else {
         1.0
     };
-    let cols = expose_grid_cols(n, screen_w, screen_h);
     let rows = (n as u32).div_ceil(cols).max(1);
 
     // Leave at least one pixel for every row and column. A configured gap is
@@ -338,6 +463,30 @@ fn tick_entry_towards<Id>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expose_reflows_survivors_without_restarting_the_fly_in() {
+        let windows = vec![
+            (10, 60, 30, 400, 300, "A".into()),
+            (20, 300, 100, 300, 200, "B".into()),
+        ];
+        let first = rebuild([1280., 800.], 20., windows.clone(), &[], None, false);
+        let remaining = vec![windows[1].clone()];
+        let live = rebuild([1280., 800.], 20., remaining.clone(), &first, None, true);
+        assert_eq!(live[0].current_x, first[1].target_x);
+        assert_ne!(live[0].current_x, live[0].target_x);
+        let reduced = rebuild([1280., 800.], 20., remaining, &first, None, false);
+        assert_eq!(reduced[0].current_x, reduced[0].target_x);
+        assert_eq!(reduced[0].current_h, reduced[0].target_h);
+        assert_eq!(
+            hit(
+                &reduced,
+                reduced[0].target_x + reduced[0].target_w,
+                reduced[0].target_y
+            ),
+            None
+        );
+    }
 
     #[test]
     fn expose_layout_preserves_aspect_and_count() {

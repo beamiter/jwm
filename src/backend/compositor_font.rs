@@ -273,7 +273,7 @@ fn remember_fallback_miss(ch: char) {
     }
 }
 
-fn rgba_texture_len(width: u32, height: u32) -> Option<usize> {
+pub(crate) fn rgba_texture_len(width: u32, height: u32) -> Option<usize> {
     if width > MAX_TEXT_TEXTURE_DIMENSION || height > MAX_TEXT_TEXTURE_DIMENSION {
         return None;
     }
@@ -681,6 +681,19 @@ pub(crate) fn wrap_ui_text_lines(
     pixel_size: f32,
     max_width: u32,
 ) -> Vec<String> {
+    wrap_paragraph(text, font_description, pixel_size, max_width, false)
+}
+
+/// Prefer natural breaks for prose, falling back to a glyph boundary for
+/// long URLs, code and scripts without spaces. Protected values retain
+/// their exact original line-breaking policy.
+pub(crate) fn wrap_paragraph(
+    text: &str,
+    font_description: &str,
+    pixel_size: f32,
+    max_width: u32,
+    prefer_words: bool,
+) -> Vec<String> {
     let Some(primary) = load_ui_font(font_description) else {
         let columns = (max_width / (GLYPH_W * 2)).clamp(1, 256) as usize;
         let chars: Vec<_> = text.chars().collect();
@@ -694,6 +707,7 @@ pub(crate) fn wrap_ui_text_lines(
     let mut sources = Vec::new();
     let mut lines = Vec::new();
     let mut line = String::new();
+    let mut word_start = None;
     let mut count = 0;
     let mut width = (TEXT_PAD * 2) as f32;
     let mut previous: Option<(usize, GlyphId)> = None;
@@ -724,10 +738,27 @@ pub(crate) fn wrap_ui_text_lines(
             .filter(|(old, _)| *old == index)
             .map_or(0.0, |(_, old)| scaled.kern(old, id));
         if !line.is_empty() && (count >= 256 || width + advance + kern > max_width as f32) {
-            lines.push(std::mem::take(&mut line));
-            count = 0;
-            width = (TEXT_PAD * 2) as f32;
-            previous = None;
+            if let Some((at, before, chars)) = word_start
+                .take()
+                .filter(|_| !ch.is_whitespace() && !line.ends_with(char::is_whitespace))
+            {
+                let tail = line.split_off(at);
+                lines.push(std::mem::replace(&mut line, tail));
+                width -= before;
+                count -= chars;
+            } else {
+                lines.push(std::mem::take(&mut line));
+                count = 0;
+                width = (TEXT_PAD * 2) as f32;
+                previous = None;
+            }
+        }
+        if prefer_words
+            && !ch.is_whitespace()
+            && line.ends_with(char::is_whitespace)
+            && !line.trim().is_empty()
+        {
+            word_start = Some((line.len(), width - (TEXT_PAD * 2) as f32 + kern, count));
         }
         let kern = previous
             .filter(|(old, _)| *old == index)

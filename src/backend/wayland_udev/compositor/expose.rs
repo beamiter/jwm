@@ -222,7 +222,33 @@ impl WaylandCompositor {
                 1.0
             };
 
-            for entry in &self.expose_entries {
+            if self.expose_active
+                && let Some(shelf) = &self.expose_shelf
+            {
+                let ui = ui_theme::palette();
+                let style = crate::backend::compositor_common::system_ui_panel::ControlStyle {
+                    ui,
+                    accent: ui.panel_accent(self.border_gradient_color_a),
+                    opacity: self.expose_opacity,
+                };
+                gl.UseProgram(self.border_program);
+                self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
+                gl.Uniform1i(
+                    self.border_uniforms.scene_linear,
+                    i32::from(tail_scene_linear),
+                );
+                for control in shelf.controls(&style, self.expose_transfer.and_then(|c| c.target)) {
+                    self.paint_panel_control(gl, control);
+                }
+                gl.UseProgram(self.program);
+            }
+            for (index, miniature) in crate::backend::compositor_common::expose::paint_order(
+                &self.expose_entries,
+                self.expose_transfer,
+                self.expose_shelf.as_deref(),
+                [self.screen_w as f32, self.screen_h as f32],
+            ) {
+                let entry = &self.expose_entries[index];
                 let win = match self.windows.get(&entry.id) {
                     Some(w) => w,
                     None => continue,
@@ -234,39 +260,49 @@ impl WaylandCompositor {
 
                 // Apply the eased hover scale: the hovered window grows
                 // toward 1.05x, centred, as its cue arrives.
-                let (x, y, w, h) = expose_thumb_rect(entry, hover_scale);
-
-                // Draw shadow behind each window. The shadow color is fixed
-                // black, whose RGB is identical in the encoded and linear
-                // domains; only the blend follows the bound target's domain,
-                // which is the pipeline's defined linear-blend semantic.
-                gl.UseProgram(self.shadow_program);
-                gl.UniformMatrix4fv(
-                    self.shadow_uniforms.projection,
-                    1,
-                    ffi::FALSE as u8,
-                    projection.as_ptr(),
-                );
-                let spread = 15.0f32;
-                gl.Uniform4f(
-                    self.shadow_uniforms.rect,
-                    x - spread,
-                    y - spread,
-                    w + spread * 2.0,
-                    h + spread * 2.0,
-                );
-                gl.Uniform4f(
-                    self.shadow_uniforms.shadow_color,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.5 * self.expose_opacity,
-                );
-                gl.Uniform2f(self.shadow_uniforms.size, w, h);
-                gl.Uniform1f(self.shadow_uniforms.radius, 6.0);
-                gl.Uniform1f(self.shadow_uniforms.spread, spread);
-                self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
-
+                let (x, y, w, h) = miniature
+                    .map(|[x, y, w, h]| (x, y, w, h))
+                    .unwrap_or_else(|| expose_thumb_rect(entry, hover_scale));
+                let anchor = miniature.is_none()
+                    && self.expose_transfer.is_some_and(|cue| cue.source == index);
+                let opacity = if anchor { opacity * 0.46 } else { opacity };
+                let radius = if miniature.is_some() {
+                    6.0_f32.min(w.min(h) * 0.09)
+                } else {
+                    6.
+                };
+                if miniature.is_none() {
+                    // Draw shadow behind each window. The shadow color is fixed
+                    // black, whose RGB is identical in the encoded and linear
+                    // domains; only the blend follows the bound target's domain,
+                    // which is the pipeline's defined linear-blend semantic.
+                    gl.UseProgram(self.shadow_program);
+                    gl.UniformMatrix4fv(
+                        self.shadow_uniforms.projection,
+                        1,
+                        ffi::FALSE as u8,
+                        projection.as_ptr(),
+                    );
+                    let spread = 15.0f32;
+                    gl.Uniform4f(
+                        self.shadow_uniforms.rect,
+                        x - spread,
+                        y - spread,
+                        w + spread * 2.0,
+                        h + spread * 2.0,
+                    );
+                    gl.Uniform4f(
+                        self.shadow_uniforms.shadow_color,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.5 * self.expose_opacity,
+                    );
+                    gl.Uniform2f(self.shadow_uniforms.size, w, h);
+                    gl.Uniform1f(self.shadow_uniforms.radius, 6.0);
+                    gl.Uniform1f(self.shadow_uniforms.spread, spread);
+                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                }
                 // Draw window content
                 gl.UseProgram(self.program);
                 gl.UniformMatrix4fv(
@@ -281,7 +317,7 @@ impl WaylandCompositor {
                     self.win_uniforms.opacity,
                     window_shader_opacity(win.has_alpha, opacity),
                 );
-                gl.Uniform1f(self.win_uniforms.radius, 6.0);
+                gl.Uniform1f(self.win_uniforms.radius, radius);
                 gl.Uniform2f(self.win_uniforms.size, w, h);
                 gl.Uniform1f(self.win_uniforms.dim, 1.0);
 
@@ -318,7 +354,7 @@ impl WaylandCompositor {
 
                 // Highlight border while hovered (blue, 3px), fading in with
                 // the same envelope as the scale and snapping off with it.
-                if entry.is_hovered && hover_p > 0.0 {
+                if entry.is_hovered && hover_p > 0.0 && miniature.is_none() {
                     gl.UseProgram(self.border_program);
                     gl.UniformMatrix4fv(
                         self.border_uniforms.projection,
@@ -443,6 +479,32 @@ impl WaylandCompositor {
                     gl.Uniform1f(text_opacity, opacity);
                 }
             }
+            if self.expose_active
+                && let Some(shelf) = &self.expose_shelf
+            {
+                gl.Uniform1f(text_opacity, self.expose_opacity);
+                for (index, [cx, cy]) in shelf.label_positions(self.expose_transfer) {
+                    let Some(&(texture, w, h)) = self
+                        .expose_title_textures
+                        .get(self.expose_entries.len() + index)
+                    else {
+                        continue;
+                    };
+                    if texture == 0 {
+                        continue;
+                    }
+                    self.set_rect_uniform(
+                        gl,
+                        text_rect,
+                        (cx - w as f32 * 0.5).round(),
+                        (cy - h as f32 * 0.5).round(),
+                        w as f32,
+                        h as f32,
+                    );
+                    gl.BindTexture(ffi::TEXTURE_2D, texture);
+                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                }
+            }
         }
     }
 
@@ -502,14 +564,16 @@ impl WaylandCompositor {
         let config = crate::config::CONFIG.load();
         let font = config.system_ui_font();
         let size = compositor_font::ui_font_pixel_size(font);
-        let text = compositor_font::fit_ui_text(&entry.title, font, size, budget);
+        let text = &entry.title;
         let mut bright_slot = (0u32, 0u32, 0u32);
         if !text.is_empty() {
-            let (pixels, w, h) = compositor_font::render_ui_text_to_rgba(
-                &text,
+            let (pixels, w, h) = crate::backend::compositor_common::expose::label::raster(
+                text,
                 font,
                 size,
                 brightened_title_ink(ui.title_ink),
+                ui.panel,
+                budget,
             );
             if w != 0 && h != 0 {
                 let mut texture = 0u32;
@@ -613,10 +677,16 @@ impl WaylandCompositor {
             // nothing rather than an empty box.
             let mut slot = (0u32, 0u32, 0u32);
             let budget = window_tabs::title_budget(entry.target_w);
-            let text = compositor_font::fit_ui_text(&entry.title, font, size, budget);
+            let text = &entry.title;
             if !text.is_empty() {
-                let (pixels, w, h) =
-                    compositor_font::render_ui_text_to_rgba(&text, font, size, ui.title_ink);
+                let (pixels, w, h) = crate::backend::compositor_common::expose::label::raster(
+                    text,
+                    font,
+                    size,
+                    ui.title_ink,
+                    ui.panel,
+                    budget,
+                );
                 if w != 0 && h != 0 {
                     let mut texture = 0u32;
                     unsafe {
@@ -665,6 +735,14 @@ impl WaylandCompositor {
             cache.push(slot);
         }
         self.expose_title_bright_textures = vec![None; cache.len()];
+        if let Some(shelf) = &self.expose_shelf {
+            for (pixels, w, h) in shelf.labels(font, size) {
+                cache.push(
+                    unsafe { super::render::upload_toast_texture(gl, &pixels, w, h) }
+                        .unwrap_or((0, 0, 0)),
+                );
+            }
+        }
         self.expose_title_textures = cache;
     }
 
@@ -1596,19 +1674,13 @@ impl WaylandCompositor {
 
     #[allow(dead_code)]
     pub(crate) fn expose_hit_test(&self, x: f32, y: f32) -> Option<u64> {
-        for entry in &self.expose_entries {
-            if x >= entry.current_x
-                && x <= entry.current_x + entry.current_w
-                && y >= entry.current_y
-                && y <= entry.current_y + entry.current_h
-            {
-                return Some(entry.id);
-            }
-        }
-        None
+        crate::backend::compositor_common::expose::hit(&self.expose_entries, x, y)
     }
 
     pub(crate) fn set_expose_hover(&mut self, x: f32, y: f32) {
+        if self.expose_transfer.is_some() {
+            return;
+        }
         let hit_id = self.expose_hit_test(x, y);
         self.expose_select_id(hit_id);
     }

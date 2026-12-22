@@ -5823,6 +5823,25 @@ impl CompositorWorkspaceEffects for UdevBackend {
         }
     }
 
+    fn compositor_set_expose_shelf(
+        &mut self,
+        shelf: Option<std::sync::Arc<crate::backend::compositor_common::expose::shelf::Shelf>>,
+    ) {
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.set_expose_shelf(shelf);
+        }
+    }
+
+    fn compositor_set_expose_transfer(
+        &mut self,
+        cue: Option<crate::backend::compositor_common::expose::TransferCue>,
+    ) {
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.set_expose_transfer(cue);
+            self.request_render();
+        }
+    }
+
     fn compositor_set_expose_mode(
         &mut self,
         active: bool,

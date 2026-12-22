@@ -21,9 +21,9 @@ and validation gates ([`CONTRIBUTING.md`](../CONTRIBUTING.md#ui-changes)).
 
 ### Concrete gaps relative to macOS & ChromeOS (verified in tree)
 
-1. **Modal panels are still single-column text lists (`system_ui_panel.rs`, `panel_text.rs`)**:
-   - Shell Hub / Control Center, Launcher, Clipboard, Notifications, and Calendar share one vertical list layout.
-   - macOS Control Center and ChromeOS Quick Settings organize frequent toggles into spatial **2D Bento tiles** (2×2 connectivity pills, rich media artwork card, capsule sliders) and give Spotlight/Clipboard a **dual-pane live preview** (currently only Wallpaper has `side_preview`).
+1. **Modal panel layout at the start of the roadmap (`system_ui_panel.rs`, `panel_text.rs`)**:
+   - Shell Hub / Control Center, Launcher, Clipboard, Notifications and Calendar originally shared one vertical list layout.
+   - macOS Control Center and ChromeOS Quick Settings organize frequent toggles into spatial **2D Bento tiles** (2×2 connectivity pills, rich media artwork card, capsule sliders) and give Spotlight/Clipboard a **dual-pane live preview** (originally only Wallpaper had `side_preview`).
 2. **Asymmetric modal motion (`dynamic_island.rs`, X11/Wayland `render.rs`)**:
    - Opening a modal panel springs out of the status bar, but closing it is instant (`system_ui_island.close()` clears state immediately), creating an abrupt visual pop-out compared to macOS/ChromeOS symmetric retract/scale-out motion.
 3. **Wallpaper-adaptive accent stopped at compositor borders (`ui_theme.rs`, `ipc_handler.rs`)**:
@@ -34,7 +34,7 @@ and validation gates ([`CONTRIBUTING.md`](../CONTRIBUTING.md#ui-changes)).
    - High-signal live states (recording timer, waiting/running Agent sessions, Eva voice state, active phone/desktop remote session, media playback, DND/Caffeine) are scattered across separate pills instead of one priority-ranked **Desktop Dynamic Island Live Activity** surface.
 5. **Pointer multitasking ergonomics (`expose.rs`, `tags_grid.rs`, `window_animation.rs`)**:
    - Tiled layout reflows snap rather than spring-interpolating between geometries.
-   - Pointer users lack visual snap-zone overlay previews for JWM's multi-layout tiling / window-tabbing drop zones, and direct drag-to-workspace inside Exposé.
+   - Pointer users originally lacked morphing snap previews and direct drag-to-workspace in Exposé. Phases C3 and C4 address these interactions.
 
 ---
 
@@ -58,12 +58,16 @@ flowchart TD
 ### Pillar A — Modular Glass Bento Control Center & Dual-Pane System Panels
 - **Phase A1 (Foundational Geometry — Landed in this cycle)**:
   - Add pure, deterministic `BentoGridLayout` / `BentoTileSpan` and `DualPaneLayout` geometry resolvers to `crates/xbar_core/src/components.rs`, keeping X11, Wayland, `jwm-shell`, and bar frontends pixel-identical.
-- **Phase A2 (Control Center Glass Section Cards Landed; Full 2D Bento Tiles Next)**:
-  - Shell Hub sections now render inside subtle rounded translucent glass card containers (`PanelContents::section_card_rects`) with crisp rim outlines on both X11 and Wayland while preserving row hit-testing, scrolling clip, and WCAG 4.5:1 contrast.
-  - Next: promote Quick Settings toggles into multi-column `BentoGridLayout` tiles + rich album-art Media card.
-- **Phase A3 (Dual-Pane Rich Previews — Clipboard Color Swatches Landed)**:
+- **Phase A2 (Bento Control Center)**:
+  - The [Shell Hub](control-center.md) places shortcuts and session actions beside a two-column grid of quick settings, system readings, sound and display controls. It uses `DualPaneLayout` and `BentoGridLayout` on both compositors. The complete scrolling list stays available when controls cannot fit.
+  - Keyboard navigation, pointer targets and hover use the same tile rectangles. Volume and brightness span both columns. The selection animates across columns and snaps into place with reduced motion.
+  - [Now playing](media-controls.md#now-playing-in-control-center) uses local MPRIS artwork, playback controls, track position and seeking. Cover decoding runs on the existing bounded worker pool.
+- **Phase A3 (Dual-Pane Rich Previews — Launcher and Clipboard)**:
   - Live hex/RGB(A) color-swatch previews now render natively on visible Clipboard History rows on both X11 and Wayland (`clipboard::parse_color_literal` + `SystemUiState::clipboard_color_swatches`), and Theme picker swatches now reflect live wallpaper/configured accents.
-  - Next: extend `DualPaneLayout` to Launcher (app metadata, calculator breakdown, live window thumbnail), Clipboard (text/code/image side preview), and Notifications (grouped app cards with inline action pills).
+  - Ranked [Launcher](launcher.md) and [Clipboard](clipboard.md) results now use `DualPaneLayout` on wide displays. The selected row supplies app and window metadata, settings and scene details, agent status, multiline excerpts, color values or a shared in-memory PNG thumbnail. A narrow or short viewport, empty selection, confirmation or lock keeps a single column.
+  - Both compositors share text budgets, clipping and hit geometry. Selection changes update the detail textures separately from the result list. The read-only pane never activates a row.
+  - [Notification Center](notifications.md#notification-center) now shares the two-pane layout. Recent cards can group by sender, expand one stack, invoke an action or dismiss one sender’s notifications after confirmation. Search still covers every individual message. Compact layouts retain the linear list.
+  - Remaining work includes calculator breakdowns and live window thumbnails inside Launcher.
 
 ### Pillar B — Adaptive Dynamic Color & Cross-Toolkit Visual Cohesion
 - **Phase B1 (Live Accent Pipeline — Landed in this cycle)**:
@@ -82,6 +86,10 @@ flowchart TD
 - **Phase C3 (Spring-Morphing Snap Zones Landed)**:
   - Upgraded X11 and Wayland window snap previews (`expose.rs`, `config.rs`, `effects.rs`, `damage.rs`) with critically damped `RectSpring` zone morphing so dragging between half, quarter, and maximize snap zones glides smoothly while first appearance, capture veil selection, and reduced-motion stay instant and preserve existing pixel oracles.
   - Upgraded `jwm-shell` bottom Dock with accent-harmonized media artwork gradients, live playing equalizer cues, and right-sidebar Agent-waiting attention badges.
+
+- **Phase C4 (Exposé workspace transfers)**:
+  - [Exposé](expose.md) now supports dragging live windows to workspaces across unlocked displays. Press `M` for the keyboard equivalent. Both paths recheck the original client, tag membership, display identity and geometry before a move.
+  - The strip shares workspace snapshots with Tags overview. The current workspace shows live thumbnails and other workspaces retain outlines. X11 and Wayland reuse cached title capsules and hints, preserve surviving positions during reflow and honor reduced motion.
 
 ### Pillar D — Desktop Dynamic Island Live Activities (AI & Cross-Device Unfair Advantage)
 - **Phase D1 (Unified Live Activity Model — Landed in this cycle)**:

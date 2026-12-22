@@ -45,6 +45,21 @@ pub struct SenderMute {
 }
 
 impl SenderMute {
+    pub(crate) fn sender_name(&self) -> &str {
+        &self.app
+    }
+
+    pub(crate) fn quiet_label(&self) -> Option<String> {
+        let deadline = self
+            .until_ms
+            .and_then(|until| i64::try_from(until).ok())
+            .and_then(chrono::DateTime::from_timestamp_millis)?;
+        Some(format!(
+            "Quiet until {}",
+            deadline.with_timezone(&chrono::Local).format("%H:%M")
+        ))
+    }
+
     pub(crate) fn hint(&self) -> &'static str {
         if self.until_ms.is_some() {
             "m unmute"
@@ -469,6 +484,10 @@ pub fn system_toast_allowed(do_not_disturb: bool, urgency: u8) -> bool {
     !do_not_disturb || urgency >= 2
 }
 
+pub(super) fn groupable_sender(app: &str) -> bool {
+    !app.is_empty() && !(app.ends_with('…') && app.chars().count() == MAX_TEXT_CHARS)
+}
+
 impl NotificationCenter {
     #[must_use]
     pub fn new() -> Self {
@@ -489,7 +508,7 @@ impl NotificationCenter {
     ) -> Option<SenderMute> {
         let app = &record.app;
         // Truncated sender names could alias unrelated applications.
-        if app.is_empty() || (app.ends_with('…') && app.chars().count() == MAX_TEXT_CHARS) {
+        if !groupable_sender(app) {
             return None;
         }
         Some(SenderMute {
@@ -648,6 +667,26 @@ impl NotificationCenter {
     /// Newest first — the order the notification center lists them.
     pub fn recent(&self) -> impl Iterator<Item = &NotificationRecord> {
         self.records.iter().rev()
+    }
+
+    /// Groups follow their newest member. Unidentified senders stay separate.
+    pub(crate) fn grouped_recent(&self) -> Vec<&NotificationRecord> {
+        let recent: Vec<_> = self.recent().collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut grouped = Vec::with_capacity(recent.len());
+        for record in &recent {
+            if !groupable_sender(&record.app) {
+                grouped.push(*record);
+            } else if seen.insert(record.app.as_str()) {
+                grouped.extend(
+                    recent
+                        .iter()
+                        .copied()
+                        .filter(|other| other.app == record.app),
+                );
+            }
+        }
+        grouped
     }
 
     /// Read the history back from disk. A missing file is an empty history,
@@ -846,13 +885,8 @@ pub(crate) fn panel_row_plain(
     sender: Option<&SenderMute>,
 ) -> String {
     let row = panel_row_style(record, now_unix_ms, true);
-    if let Some(deadline) = sender
-        .and_then(|mute| mute.until_ms)
-        .and_then(|until| i64::try_from(until).ok())
-        .and_then(chrono::DateTime::from_timestamp_millis)
-    {
-        let local = deadline.with_timezone(&chrono::Local);
-        return format!("[quiet until {}] {row}", local.format("%H:%M"));
+    if let Some(label) = sender.and_then(SenderMute::quiet_label) {
+        return format!("[{}] {row}", label.to_lowercase());
     }
     row
 }
@@ -1402,6 +1436,9 @@ impl crate::jwm::Jwm {
         suppressed: bool,
         artifact: Option<RecordingArtifact>,
     ) -> u32 {
+        if self.features.system_ui.is_notification_center() {
+            self.features.system_ui_button_down = None;
+        }
         let id = self
             .features
             .notifications
@@ -1481,12 +1518,18 @@ impl crate::jwm::Jwm {
         if !self.features.notifications.close(id) {
             return false;
         }
+        if self.features.system_ui.is_notification_center() {
+            self.features.system_ui_button_down = None;
+        }
         self.features.notifications.save();
         self.broadcast_ipc_event(
             "notification/closed",
             serde_json::json!({ "id": id, "reason": reason.code() }),
         );
-        if reason != CloseReason::Dismissed && self.features.system_ui.searching_notifications() {
+        if self.features.system_ui.notifications_grouped()
+            || (reason != CloseReason::Dismissed
+                && self.features.system_ui.searching_notifications())
+        {
             self.refresh_open_notification_center();
         } else {
             self.features.system_ui.remove_notification(id);
@@ -1496,9 +1539,70 @@ impl crate::jwm::Jwm {
         true
     }
 
+    /// The caller confirms the exact sender shown by the selected record.
+    pub(crate) fn dismiss_notification_group(&mut self, id: u32) -> usize {
+        use super::system_ui::{ListKind, RowData, SystemUiState};
+        let SystemUiState::ListPanel {
+            kind: ListKind::Notifications(_),
+            rows,
+            selected,
+            ..
+        } = &self.features.system_ui
+        else {
+            return 0;
+        };
+        let Some(RowData::Notification {
+            id: shown_id,
+            sender: Some(sender),
+            ..
+        }) = rows.get(*selected).map(|row| &row.data)
+        else {
+            return 0;
+        };
+        if *shown_id != id {
+            return 0;
+        }
+        let app = sender.sender_name();
+        if !groupable_sender(app)
+            || self
+                .features
+                .notifications
+                .get(id)
+                .is_none_or(|record| record.app != app)
+        {
+            return 0;
+        }
+        let ids: Vec<_> = self
+            .features
+            .notifications
+            .recent()
+            .filter(|record| record.app == app)
+            .map(|r| r.id)
+            .collect();
+        if self.features.system_ui.is_notification_center() {
+            self.features.system_ui_button_down = None;
+        }
+        let count = ids.len();
+        for id in ids {
+            if self.features.notifications.close(id) {
+                self.broadcast_ipc_event(
+                    "notification/closed",
+                    serde_json::json!({ "id": id, "reason": CloseReason::Dismissed.code() }),
+                );
+            }
+        }
+        self.features.notifications.save();
+        self.refresh_open_notification_center();
+        self.refresh_open_control_center();
+        count
+    }
+
     /// Drop the whole history, emitting one close event per notification so
     /// senders waiting on `NotificationClosed` are not left hanging.
     pub(crate) fn clear_notifications(&mut self) -> usize {
+        if self.features.system_ui.is_notification_center() {
+            self.features.system_ui_button_down = None;
+        }
         let ids: Vec<u32> = self
             .features
             .notifications
@@ -3009,6 +3113,68 @@ mod tests {
         ) -> Result<(), crate::backend::error::BackendError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn grouped_history_preserves_sender_identity_and_newest_group_order() {
+        let mut center = NotificationCenter::new();
+        let mut ids = Vec::new();
+        for (i, app) in ["Mail", "Build", "", "Mail", "mail", "Build"]
+            .into_iter()
+            .enumerate()
+        {
+            ids.push(center.push(
+                &NotificationRequest {
+                    app: app.into(),
+                    summary: format!("Message {i}"),
+                    ..Default::default()
+                },
+                i as u64,
+                false,
+            ));
+        }
+        assert_eq!(
+            center
+                .grouped_recent()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            [ids[5], ids[1], ids[4], ids[3], ids[0], ids[2]]
+        );
+        assert!(!groupable_sender(""));
+        let truncated = format!("{}…", "x".repeat(MAX_TEXT_CHARS - 1));
+        assert!(!groupable_sender(&truncated));
+        assert!(groupable_sender("Mail…"));
+    }
+
+    #[test]
+    fn group_dismissal_validates_selected_sender_and_leaves_other_apps() {
+        let mut backend = ToastCaptureBackend::new();
+        let mut jwm = crate::Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        jwm.features.notifications = NotificationCenter::new();
+        for app in ["Mail", "Build", "Mail"] {
+            jwm.features.notifications.push(
+                &NotificationRequest {
+                    app: app.into(),
+                    summary: "Ready".into(),
+                    ..Default::default()
+                },
+                1,
+                false,
+            );
+        }
+        jwm.features.system_ui = crate::jwm::features::SystemUiState::notification_center(
+            &jwm.features.notifications,
+            2,
+        );
+        let id = jwm.features.system_ui.selected_notification().unwrap().0;
+        assert_eq!(jwm.dismiss_notification_group(id + 1), 0);
+        assert_eq!(jwm.dismiss_notification_group(id), 2);
+        assert_eq!(jwm.features.notifications.len(), 1);
+        assert_eq!(
+            jwm.features.notifications.recent().next().unwrap().app,
+            "Build"
+        );
     }
 
     #[test]

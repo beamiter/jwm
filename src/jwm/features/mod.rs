@@ -20,6 +20,7 @@ pub mod clipboard;
 pub mod connectivity;
 pub mod deferred_grab;
 pub mod expose_plan;
+mod expose_transfer;
 pub(crate) mod gif_recording;
 pub(crate) use crate::external_command;
 pub mod idle;

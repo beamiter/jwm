@@ -9,6 +9,13 @@ history and its character count, line count or image size. Pinned copies
 keep their pin icon even when the column is hidden. If the icon font
 is unavailable, an asterisk marks a pinned copy.
 
+On wider displays, use the arrow keys to preview a copy beside the list.
+The detail pane preserves line breaks and indentation in a short excerpt.
+Searching brings the matching passage into view, including matches deep
+inside a long copy. A color literal shows a swatch, hex, RGB and opacity.
+Images show a larger thumbnail when available. The preview is read-only.
+Click a row or press `Enter` to copy the full original.
+
 | Key | Action |
 | --- | --- |
 | `Up` / `Down` or `Shift+Tab` / `Tab` | move the selection |
@@ -120,17 +127,12 @@ query and selection. A second Escape follows the usual close / return-to-Hub
 path. If the history changes while the question is open, the confirmation is
 cancelled so newly copied entries are never cleared by an older confirmation.
 
-Each text row shows its position, how much was copied (`31c` for a single
-line of 31 characters, `3L` for three lines), and a one-line preview with
-whitespace collapsed. PNG rows show a decoded thumbnail in the list's icon
-column (in memory only — never written to disk) plus position and a label
-like `PNG 1920×1080  1.2M`; while the thumbnail is still decoding the
-FontAwesome image glyph stands in.
-
-Rebuilding or filtering the list reuses encoded PNG bytes already registered
-for thumbnails, instead of copying every image again on each query change.
-The content hash still verifies the image identity; decoding stays on the
-existing thumbnail worker.
+The list collapses whitespace into a single line. PNG rows show dimensions
+when known. A background worker decodes each visible image into a thumbnail
+with a maximum long edge of 256 pixels. Both panes share that texture.
+The thumbnail worker only needs copies of the encoded bytes for visible
+rows, including the extra row used for smooth scrolling. The original
+images stay in the bounded, memory-only history.
 
 Copying something already in the history moves it back to the top instead of
 adding a duplicate — the list is "what I might paste next", so recency is the

@@ -526,6 +526,7 @@ where
     /// Text/font/theme or screen-width changes require a new raster. Geometry
     /// changes such as selection motion deliberately do not.
     sysui_text_dirty: bool,
+    sysui_detail_dirty: bool,
 
     // --- Toast notifications (cards stacked below the bar dock) ---
     toast_stack: crate::backend::compositor_common::toast::ToastStack,
@@ -818,6 +819,8 @@ where
 
     // --- Phase 5: Expose/Mission Control ---
     expose_active: bool,
+    expose_shelf: Option<std::sync::Arc<crate::backend::compositor_common::expose::shelf::Shelf>>,
+    expose_transfer: Option<crate::backend::compositor_common::expose::TransferCue>,
     expose_enabled: bool,
     expose_gap: f32,
     expose_entries: Vec<ExposeEntry>,

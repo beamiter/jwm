@@ -229,6 +229,56 @@ impl ClipboardHistory {
         })
     }
 
+    pub(super) fn entry_by_id(&self, id: u64) -> Option<&ClipboardEntry> {
+        self.entries
+            .iter()
+            .find(|copy| copy.id == id)
+            .map(|copy| &copy.payload)
+    }
+
+    /// Resolve against the stored identity. Recopying or pinning can
+    /// change both the history index and the row's position in the picker.
+    pub(super) fn detail(
+        &self,
+        id: u64,
+        start: usize,
+    ) -> Option<crate::backend::api::PickerDetail> {
+        use crate::backend::api::PickerDetail;
+        let copy = self.entries.iter().find(|copy| copy.id == id)?;
+        let pin = if copy.pinned { "Pinned  ·  " } else { "" };
+        let caption = format!("{pin}{}", format_byte_size(copy.payload.payload_bytes()));
+        Some(match &copy.payload {
+            ClipboardEntry::Text { text, .. } => {
+                if let Some(color @ [r, g, b, a]) = parse_color_literal(text) {
+                    let [r, g, b] = [r, g, b].map(|v| (v * 255.).round() as u8);
+                    PickerDetail {
+                        category: "Color",
+                        title: format!("#{r:02X}{g:02X}{b:02X}"),
+                        body: format!("rgb({r}, {g}, {b})"),
+                        caption: format!("{pin}{:.0}% opacity", a * 100.),
+                        color: Some(color),
+                    }
+                } else {
+                    PickerDetail {
+                        category: if web_link(text) { "Link" } else { "Text" },
+                        body: detail_text(text.get(start..)?, start > 0),
+                        caption,
+                        ..Default::default()
+                    }
+                }
+            }
+            ClipboardEntry::Png { width, height, .. } => PickerDetail {
+                category: "PNG image",
+                title: match (width, height) {
+                    (Some(w), Some(h)) => format!("{w} × {h}"),
+                    _ => String::new(),
+                },
+                caption,
+                ..Default::default()
+            },
+        })
+    }
+
     pub(crate) fn toggle_pin(&mut self, index: usize) -> Result<bool, &'static str> {
         let copy = self.entries.get(index).ok_or("Copy no longer available")?;
         if !copy.pinned {
@@ -282,6 +332,29 @@ impl ClipboardHistory {
     }
 }
 
+/// Bounded display copy with line structure retained and directional controls removed.
+fn detail_text(text: &str, clipped: bool) -> String {
+    const LIMIT: usize = 512;
+    let mut input = text.chars();
+    let clean = input.by_ref().take(LIMIT * 2).filter_map(|ch| match ch {
+        '\n' => Some(ch),
+        '\t' => Some(' '),
+        '\u{061c}'
+        | '\u{200e}'
+        | '\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}' => None,
+        ch if ch.is_control() => None,
+        ch => Some(ch),
+    });
+    let mut chars = clipped.then_some('…').into_iter().chain(clean);
+    let mut output: String = chars.by_ref().take(LIMIT - 1).collect();
+    if chars.next().is_some() || input.next().is_some() {
+        output.push('…');
+    }
+    output
+}
+
 /// The text renderer needs one line without embedded NULs or control codes.
 /// Keep the original payload untouched for re-offer and deduplication.
 fn preview_separator(ch: char) -> bool {
@@ -289,7 +362,7 @@ fn preview_separator(ch: char) -> bool {
 }
 
 /// One line, whitespace collapsed, ellipsized — clipboard text is routinely
-/// multi-line and the panel does not wrap.
+/// multi-line and the list rows do not wrap.
 #[must_use]
 pub fn preview(text: &str) -> String {
     preview_chars(text.chars())
@@ -429,6 +502,8 @@ pub fn picker_row(entry: &ClipboardEntry, index: usize) -> String {
 /// The trailing column contains only facts derived from the entry, never
 /// text taken from the preview. A copy can contain arbitrary separators.
 pub(super) struct ClipboardRow {
+    /// Byte offset near a search hit. Reuse the original scan on selection.
+    pub(super) detail_start: usize,
     pub(super) text: String,
     pub(super) details: String,
 }
@@ -659,10 +734,20 @@ impl ClipboardQuery {
         }) {
             return None;
         }
+        let mut detail_start = 0;
         let excerpt = match entry {
             _ if self.phrase.is_empty() => None,
             ClipboardEntry::Text { text, .. } => {
                 let hit = text_match(text, &self.phrase)?;
+                // A match can be thousands of lines into a copy. Show its
+                // own line with a little preceding context, even on a short card.
+                detail_start = text[..hit]
+                    .char_indices()
+                    .rev()
+                    .take(24)
+                    .take_while(|(_, ch)| *ch != '\n')
+                    .last()
+                    .map_or(hit, |(offset, _)| offset);
                 Some(matched_preview(text, hit, &self.phrase))
             }
             ClipboardEntry::Png { .. } if matches_normalized_query(entry, &self.phrase) => None,
@@ -701,6 +786,7 @@ impl ClipboardQuery {
         };
         let marker = if pinned { "Pinned  ·  " } else { "" };
         Some(ClipboardRow {
+            detail_start,
             text,
             details: format!("{marker}{}  ·  {shape}", index + 1),
         })
@@ -2082,5 +2168,17 @@ mod tests {
         assert_eq!(parse_color_literal("color: #ffffff"), None);
         assert_eq!(parse_color_literal("rgb(300, 0, 0)"), None);
         assert_eq!(parse_color_literal("rgba(0, 0, 0, 1.5)"), None);
+    }
+
+    #[test]
+    fn detail_preserves_lines_and_bounds_untrusted_text() {
+        assert_eq!(
+            detail_text("fn main() {\n\tgo();\n}\r\u{202e}\0", false),
+            "fn main() {\n go();\n}"
+        );
+        let long = detail_text(&"界".repeat(700), false);
+        assert_eq!(long.chars().count(), 512);
+        assert!(long.ends_with('…'));
+        assert_eq!(detail_text(&"a".repeat(511), false).len(), 511);
     }
 }

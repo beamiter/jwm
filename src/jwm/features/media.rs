@@ -22,6 +22,26 @@ const MAX_METADATA_BYTES: usize = 4 * 1024;
 /// garbage list from an untrusted bridge from lingering in the state.
 const MAX_PLAYERS: usize = 32;
 
+/// Validate the optional bridge path without opening it.
+fn valid_art_path(path: &str) -> Option<String> {
+    if path.len() > 4096
+        || !path.starts_with('/')
+        || path.starts_with("//")
+        || path.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let extension = std::path::Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    )
+    .then(|| path.to_owned())
+}
+
 fn bounded_text(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
         return value.to_string();
@@ -167,6 +187,7 @@ pub struct MediaState {
     pub status: PlaybackStatus,
     pub title: String,
     pub artist: String,
+    pub art_path: Option<String>,
     pub can_go_next: bool,
     pub can_go_previous: bool,
     /// Whether the bridge reported `CanSeek`. Without it the position
@@ -875,6 +896,10 @@ pub fn parse_state_args(args: &serde_json::Value) -> Option<MediaState> {
         ),
         title: text("title"),
         artist: text("artist"),
+        art_path: args
+            .get("art_path")
+            .and_then(serde_json::Value::as_str)
+            .and_then(valid_art_path),
         can_go_next: flag("can_go_next"),
         can_go_previous: flag("can_go_previous"),
         can_seek: flag("can_seek"),
@@ -922,6 +947,7 @@ mod tests {
             status: PlaybackStatus::Playing,
             title: title.into(),
             artist: artist.into(),
+            art_path: None,
             can_go_next: true,
             can_go_previous: true,
             can_seek: false,
@@ -1981,5 +2007,38 @@ mod tests {
         assert!(jwm.select_media_player("mpv").is_ok());
         // Cycle rides the same path.
         assert!(jwm.cycle_media_player().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod art_tests {
+    use super::*;
+    #[test]
+    fn artwork_updates_clear_without_reopening_track_osd() {
+        let mut status = MediaStatus::default();
+        let mut current = MediaState {
+            player: "demo".into(),
+            title: "Track".into(),
+            ..Default::default()
+        };
+        assert!(status.update(Some(current.clone())));
+        current.art_path = valid_art_path("/tmp/cover.png");
+        assert!(!status.update(Some(current.clone())));
+        assert_eq!(
+            status.get().unwrap().art_path.as_deref(),
+            Some("/tmp/cover.png")
+        );
+        current.art_path = None;
+        assert!(!status.update(Some(current)));
+        assert!(status.get().unwrap().art_path.is_none());
+        for path in [
+            "https://host/a.png",
+            "relative.png",
+            "//host/a.png",
+            "/a.svg",
+            "/a\0.png",
+        ] {
+            assert!(valid_art_path(path).is_none());
+        }
     }
 }

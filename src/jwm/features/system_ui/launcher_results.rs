@@ -146,7 +146,165 @@ pub(super) enum RefreshSource<'a> {
     Windows,
 }
 
+// Bound untrusted catalog fields before they reach the shared text rasterizer.
+pub(super) fn detail_line(value: &str, limit: usize) -> String {
+    let mut chars = value.chars().take(limit * 2).filter(|ch| !ch.is_control() && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+    let mut out: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
 impl SystemUiState {
+    /// Details follow the selected typed result without resolving icons or reading files.
+    pub(crate) fn launcher_detail(&self) -> Option<crate::backend::api::PickerDetail> {
+        use crate::backend::api::PickerDetail;
+        let Self::Launcher {
+            entries,
+            windows,
+            sessions,
+            scenes,
+            matches,
+            selected,
+            inline: None,
+            restore_targets: None,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let (category, title, body, caption) = match matches.get(*selected)? {
+            LauncherRow::App(index) => {
+                let entry = entries.get(*index)?;
+                let mut lines = Vec::new();
+                if let Some(comment) = &entry.description {
+                    lines.push(comment.clone());
+                } else if let Some(id) = entry.desktop_id.as_deref().filter(|id| !id.contains('/'))
+                {
+                    lines.push(format!("App ID   {}", detail_line(id, 100)));
+                }
+                if let Some(class) = entry
+                    .startup_wm_class
+                    .as_deref()
+                    .filter(|value| !value.contains('/'))
+                {
+                    lines.push(format!("Window class   {}", detail_line(class, 80)));
+                }
+                if entry.terminal {
+                    lines.push("Opens in a terminal".into());
+                }
+                (
+                    "Application",
+                    entry.label(),
+                    lines.join("\n"),
+                    "Enter to open",
+                )
+            }
+            LauncherRow::Window(index) => {
+                let entry = windows.get(*index)?;
+                let location = entry.tag.map_or_else(
+                    || "All workspaces".into(),
+                    |tag| format!("Workspace {}", tag + 1),
+                );
+                (
+                    "Window",
+                    entry.title.as_str(),
+                    format!(
+                        "{}\n{} · Display {}\n{}",
+                        detail_line(&entry.class, 80),
+                        location,
+                        entry.monitor,
+                        if entry.minimized {
+                            "Minimized"
+                        } else if entry.visible {
+                            "Visible"
+                        } else {
+                            "On another workspace"
+                        }
+                    ),
+                    "Enter to focus",
+                )
+            }
+            LauncherRow::Setting(route) => {
+                use crate::jwm::features::shell_hub::ShellHubRoute;
+                let description = match route {
+                    ShellHubRoute::Applications => {
+                        "Search installed applications and open windows."
+                    }
+                    ShellHubRoute::Notifications => {
+                        "Review notifications and their available actions."
+                    }
+                    ShellHubRoute::Clipboard => {
+                        "Search copied text and images, pin items, and manage history."
+                    }
+                    ShellHubRoute::Calendar => "Browse the month and manage reminders.",
+                    ShellHubRoute::Wallpaper => "Browse images and preview the desktop background.",
+                    ShellHubRoute::Theme => {
+                        "Preview appearance themes before keeping or saving a choice."
+                    }
+                    ShellHubRoute::AgentSessions => {
+                        "Browse registered terminal sessions and reveal their terminals."
+                    }
+                    ShellHubRoute::RemoteControl => {
+                        "Choose a computer for remote viewing and control."
+                    }
+                    ShellHubRoute::Music => "Browse your music library and control playback.",
+                    ShellHubRoute::Video => "Browse your video library and open the player.",
+                };
+                (
+                    "Setting",
+                    route.label(),
+                    format!(
+                        "{description}\nShell Hub shortcut   {}",
+                        route.shortcut().to_ascii_uppercase()
+                    ),
+                    "Enter to open",
+                )
+            }
+            LauncherRow::Scene(index) => {
+                let scene = scenes.get(*index)?;
+                (
+                    "Work scene",
+                    scene.name.as_str(),
+                    format!(
+                        "{} display layouts\n{} applications · {} agent sessions\nReview layout and recovery actions before applying.",
+                        scene.outputs.len(),
+                        scene.applications.len(),
+                        scene.sessions.len()
+                    ),
+                    "Enter to review scene",
+                )
+            }
+            LauncherRow::Session(index) => {
+                let session = sessions.get(*index)?;
+                // Session titles can contain prompts and paths. Keep the preview to state.
+                (
+                    "Agent session",
+                    session.status.as_str(),
+                    if session.can_reveal {
+                        "Terminal available"
+                    } else {
+                        "Terminal unavailable"
+                    }
+                    .into(),
+                    if session.can_reveal {
+                        "Enter to reveal"
+                    } else {
+                        ""
+                    },
+                )
+            }
+        };
+        Some(PickerDetail {
+            category,
+            title: detail_line(title, 120),
+            body,
+            caption: caption.into(),
+            color: None,
+        })
+    }
+
     /// Only ranked results have numbered actions. Inline commands, copied
     /// answers and restore previews keep their explicit confirmation step.
     pub(crate) fn launcher_shortcuts_enabled(&self) -> bool {
@@ -296,6 +454,74 @@ impl SystemUiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_fields_are_bounded_and_cannot_add_lines() {
+        assert_eq!(detail_line("Editor\n\r\tTools", 80), "EditorTools");
+        assert_eq!(detail_line("中文应用程序", 4), "中文应用…");
+        assert_eq!(detail_line("Editor", 6), "Editor");
+        assert!(SystemUiState::default().launcher_detail().is_none());
+    }
+
+    #[test]
+    fn launcher_detail_tracks_selection_and_excludes_inline_responses() {
+        let mut state = SystemUiState::Launcher {
+            list_scroll: None,
+            query: String::new(),
+            entries: vec![LaunchEntry::new(
+                "Editor".into(),
+                vec!["editor".into(), "/private/file".into()],
+                true,
+                None,
+                "editor".into(),
+            )]
+            .into(),
+            windows: vec![crate::jwm::features::launcher::WindowEntry {
+                id: 1,
+                client_key: None,
+                title: "Document".into(),
+                class: "Editor".into(),
+                instance: String::new(),
+                tag: Some(0),
+                tag_mask: 1,
+                monitor: 0,
+                visible: true,
+                on_selected_monitor: true,
+                minimized: false,
+            }],
+            sessions: Vec::new(),
+            scenes: Vec::new(),
+            matches: vec![LauncherRow::App(0), LauncherRow::Window(0)],
+            selected: 0,
+            usage: crate::jwm::features::launcher::UsageStore::parse(""),
+            inline: None,
+            indexing: false,
+            restore_targets: None,
+        };
+        let app = state.launcher_detail().unwrap();
+        assert_eq!(app.title, "Editor");
+        assert_eq!(app.body, "Opens in a terminal");
+        if let SystemUiState::Launcher { selected, .. } = &mut state {
+            *selected = 1;
+        }
+        let window = state.launcher_detail().unwrap();
+        assert_eq!(window.title, "Document");
+        assert!(window.body.contains("Workspace 1"));
+        if let SystemUiState::Launcher { windows, .. } = &mut state {
+            windows[0].tag = None;
+        }
+        assert!(
+            state
+                .launcher_detail()
+                .unwrap()
+                .body
+                .contains("All workspaces")
+        );
+        if let SystemUiState::Launcher { inline, .. } = &mut state {
+            *inline = Some(LauncherInline::Answer("2".into()));
+        }
+        assert!(state.launcher_detail().is_none());
+    }
 
     fn parse_direct_launcher_command(
         query: &str,

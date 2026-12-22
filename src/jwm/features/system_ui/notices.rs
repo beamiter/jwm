@@ -1,0 +1,452 @@
+//! Presentation state for notification history. The history remains in
+//! delivery order. Only this panel groups or collapses its borrowed records.
+
+use super::{ListKind, ListRow, RowData, SystemUiState};
+use crate::backend::compositor_common::system_ui_panel::notices::{
+    Metrics, NoticeBoard, NoticeDetail, NoticeRow,
+};
+use crate::jwm::features::notifications::{self, NotificationCenter, NotificationRecord};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoticeView {
+    pub(super) capacity: Option<usize>,
+    pub(super) grouped: bool,
+    pub(super) expanded: Option<u32>,
+    pub(super) confirm: Option<u32>,
+}
+
+impl ListKind {
+    pub(super) fn notices(self) -> Option<NoticeView> {
+        match self {
+            Self::Notifications(v) | Self::NotificationSearch(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub(super) fn notice_cards(self) -> bool {
+        self.notices().is_some_and(|view| view.capacity.is_some())
+    }
+}
+
+impl NoticeView {
+    pub(super) fn records<'a>(
+        &self,
+        center: &'a NotificationCenter,
+        search: bool,
+        keep: Option<u32>,
+    ) -> Vec<&'a NotificationRecord> {
+        if !self.grouped || search {
+            return center.recent().collect();
+        }
+        let expanded = self.expanded.and_then(|id| center.get(id));
+        let selected = keep.and_then(|id| center.get(id));
+        let mut previous = None;
+        let mut records = center.grouped_recent();
+        records.retain(|record| {
+            if !notifications::groupable_sender(&record.app)
+                || expanded.is_some_and(|r| r.app == record.app)
+            {
+                return true;
+            }
+            // Retain the actual selected member if a newer post lands in
+            // its stack. Enter must not silently change its target.
+            if let Some(current) = selected.filter(|r| r.app == record.app) {
+                return current.id == record.id;
+            }
+            let first = previous != Some(record.app.as_str());
+            previous = Some(record.app.as_str());
+            first
+        });
+        records
+    }
+}
+
+impl SystemUiState {
+    pub(super) fn notice_view(&self) -> Option<NoticeView> {
+        self.list_panel()?.0.notices()
+    }
+
+    fn notice_view_mut(&mut self) -> Option<&mut NoticeView> {
+        match self {
+            Self::ListPanel {
+                kind: ListKind::Notifications(view) | ListKind::NotificationSearch(view),
+                ..
+            } => Some(view),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn notifications_grouped(&self) -> bool {
+        matches!(self, Self::ListPanel { kind: ListKind::Notifications(v), .. } if v.grouped)
+    }
+
+    pub(crate) fn notice_clear_pending(&self) -> Option<u32> {
+        self.notice_view()?.confirm
+    }
+
+    pub(crate) fn cancel_notice_clear(&mut self) -> bool {
+        self.notice_view_mut()
+            .and_then(|v| v.confirm.take())
+            .is_some()
+    }
+
+    pub(crate) fn selected_notice_group(
+        &self,
+        center: &NotificationCenter,
+    ) -> Option<(u32, usize)> {
+        if self.searching_notifications() {
+            return None;
+        }
+        let RowData::Notification {
+            id,
+            sender: Some(sender),
+            ..
+        } = &self.selected_notification_row()?.data
+        else {
+            return None;
+        };
+        let app = sender.sender_name();
+        if center.get(*id)?.app != app {
+            return None;
+        }
+        let count = center.recent().filter(|r| r.app == app).count();
+        (count > 1).then_some((*id, count))
+    }
+
+    pub(crate) fn request_notice_clear(&mut self, center: &NotificationCenter, id: u32) {
+        if let Some((selected, _)) = self.selected_notice_group(center)
+            && selected == id
+            && let Some(view) = self.notice_view_mut()
+            && view.capacity.is_some()
+        {
+            view.confirm = Some(id);
+        }
+    }
+
+    pub(crate) fn toggle_notice_groups(
+        &mut self,
+        center: &NotificationCenter,
+        expand: Option<u32>,
+    ) {
+        if self.searching_notifications() {
+            return;
+        }
+        let Some(view) = self.notice_view() else {
+            return;
+        };
+        if view.capacity.is_none() || view.confirm.is_some() {
+            return;
+        }
+        let mut open = None;
+        if let Some(id) = expand {
+            if self
+                .selected_notice_group(center)
+                .is_none_or(|(selected, _)| selected != id)
+            {
+                return;
+            }
+            let Some(record) = center.get(id) else {
+                return;
+            };
+            if !view
+                .expanded
+                .and_then(|id| center.get(id))
+                .is_some_and(|r| r.app == record.app)
+            {
+                open = Some(id);
+            }
+        }
+        if let Some(view) = self.notice_view_mut() {
+            view.grouped = expand.is_some() || !view.grouped;
+            view.expanded = open;
+        }
+        self.resume_keyboard_viewport();
+        self.rebuild_notification_rows(center, notifications::now_unix_ms(), false);
+    }
+
+    /// The disclosure arrow only selects a card. It never invokes the
+    /// application's default action or closes an action-less record.
+    pub(crate) fn read_notice(&mut self, id: u32) {
+        if let Self::ListPanel { rows, selected, .. } = self
+            && let Some(index) = rows.iter().position(
+                |r| matches!(r.data, RowData::Notification { id: other, .. } if id == other),
+            )
+        {
+            *selected = index;
+            self.resume_keyboard_viewport();
+        }
+    }
+
+    pub(crate) fn prepare_notices(
+        &mut self,
+        center: &NotificationCenter,
+        viewport: [f32; 2],
+        font: f32,
+    ) -> Option<NoticeBoard> {
+        let view = self.notice_view()?;
+        let searching = self.searching_notifications();
+        let Some(metrics) = Metrics::new(viewport, font, searching, self.list_panel()?.1.len())
+        else {
+            if let Some(v) = self.notice_view_mut() {
+                *v = NoticeView::default();
+            }
+            if view.grouped {
+                self.rebuild_notification_rows(center, notifications::now_unix_ms(), false);
+            }
+            return None;
+        };
+        if view.capacity != Some(metrics.capacity) {
+            if let Some(v) = self.notice_view_mut() {
+                v.capacity = Some(metrics.capacity);
+            }
+            self.resume_keyboard_viewport();
+        }
+        let Self::ListPanel {
+            rows,
+            selected,
+            message,
+            ..
+        } = &*self
+        else {
+            return None;
+        };
+        if rows.is_empty() {
+            return None;
+        }
+        let slice = self.pointer_list_slice()?;
+        let now = notifications::now_unix_ms();
+        let grouped = view.grouped && !searching;
+        let expanded = view
+            .expanded
+            .and_then(|id| center.get(id))
+            .filter(|_| grouped);
+        let make_row = |row: &ListRow| {
+            let RowData::Notification { id, sender, .. } = &row.data else {
+                return None;
+            };
+            let r = center.get(*id)?;
+            let count =
+                if grouped && sender.is_some() && expanded.is_none_or(|item| item.app != r.app) {
+                    center.recent().filter(|other| other.app == r.app).count()
+                } else {
+                    1
+                };
+            Some(NoticeRow {
+                id: *id,
+                app: if r.app.is_empty() {
+                    "Notification".into()
+                } else {
+                    r.app.clone()
+                },
+                title: if r.summary.is_empty() {
+                    r.body.clone()
+                } else {
+                    r.summary.clone()
+                },
+                urgency: r.urgency,
+                suppressed: r.suppressed,
+                age: notifications::format_age(now, r.posted_unix_ms),
+                count,
+            })
+        };
+        let current = rows.get(*selected).and_then(|selected| {
+            let RowData::Notification {
+                id,
+                sender,
+                actions,
+                cursor,
+            } = &selected.data
+            else {
+                return None;
+            };
+            let r = center.get(*id)?;
+            // The list borrows a body-only message for its headline. Keep
+            // the reading pane's entire body budget for that message.
+            let mut row = make_row(selected)?;
+            row.title.clone_from(&r.summary);
+            Some(NoticeDetail {
+                row,
+                body: r.body.clone(),
+                actions: actions.iter().map(|a| a.label.clone()).collect(),
+                cursor: *cursor,
+                group_size: self
+                    .selected_notice_group(center)
+                    .map_or(usize::from(sender.is_some()), |(_, n)| n),
+                expanded: expanded.is_some_and(|other| other.app == r.app),
+                quiet: sender.as_ref().and_then(|sender| sender.quiet_label()),
+            })
+        });
+        let visible = rows[slice.first..slice.first + slice.rendered]
+            .iter()
+            .map(make_row)
+            .collect::<Option<Vec<_>>>()?;
+        let confirming = current
+            .as_ref()
+            .is_some_and(|d| view.confirm == Some(d.row.id));
+        let message = if let Some(d) = current.as_ref().filter(|_| confirming) {
+            format!(
+                "Remove all {} notifications from {}?",
+                d.group_size, d.row.app
+            )
+        } else {
+            message.clone()
+        };
+        Some(NoticeBoard {
+            metrics,
+            rows: visible,
+            current,
+            grouped,
+            searching,
+            confirming,
+            message,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jwm::features::notifications::{NotificationAction, NotificationRequest};
+    use crate::jwm::features::system_ui::NotificationEdit;
+
+    fn post(center: &mut NotificationCenter, app: &str, id: u32) -> u32 {
+        center.push(
+            &NotificationRequest {
+                app: app.into(),
+                summary: "Build done".into(),
+                body: "Review the result".into(),
+                replaces_id: id,
+                actions: (0..6)
+                    .map(|i| NotificationAction {
+                        key: i.to_string(),
+                        label: format!("Choice {i}"),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            1000,
+            false,
+        )
+    }
+
+    #[test]
+    fn body_only_card_uses_the_body_region_in_the_reading_pane() {
+        let mut center = NotificationCenter::new();
+        let body = "单独的正文".repeat(18);
+        center.push(
+            &NotificationRequest {
+                app: "Messages".into(),
+                body: body.clone(),
+                ..Default::default()
+            },
+            1000,
+            false,
+        );
+        let mut panel = SystemUiState::notification_center(&center, 2000);
+        let board = panel.prepare_notices(&center, [1280., 800.], 18.).unwrap();
+        assert_eq!(board.rows[0].title, body);
+        let reading = board.current.unwrap();
+        assert!(reading.row.title.is_empty());
+        assert_eq!(reading.body, body);
+    }
+
+    #[test]
+    fn group_and_expand_keep_selected_id_and_action_through_live_arrivals() {
+        let mut center = NotificationCenter::new();
+        let old = post(&mut center, "Mail", 0);
+        post(&mut center, "Chat", 0);
+        let newest = post(&mut center, "Mail", 0);
+        let mut panel = SystemUiState::notification_center(&center, 2000);
+        let view = |panel: &mut SystemUiState, history: &NotificationCenter| {
+            panel.prepare_notices(history, [1280., 800.], 18.).unwrap()
+        };
+        assert_eq!(view(&mut panel, &center).rows.len(), 3);
+        panel.move_notification_action(2);
+        panel.toggle_notice_groups(&center, None);
+        let grouped = view(&mut panel, &center);
+        assert_eq!(grouped.rows.len(), 2);
+        assert_eq!(grouped.rows[0].count, 2);
+        assert_eq!(panel.selected_notification_cursor(), Some((newest, 2)));
+        panel.toggle_notice_groups(&center, Some(newest));
+        let expanded = view(&mut panel, &center);
+        assert_eq!(expanded.rows[1].id, old);
+        assert!(expanded.current.unwrap().expanded);
+        panel.read_notice(old);
+        panel.toggle_notice_groups(&center, Some(old));
+        post(&mut center, "Mail", 0);
+        panel.refresh_notification_center(&center, 3000);
+        let grouped = view(&mut panel, &center);
+        assert_eq!(grouped.rows[0].id, old);
+        assert_eq!(grouped.rows[0].count, 3);
+        assert_eq!(panel.selected_notification_cursor().unwrap().0, old);
+        assert_eq!(center.len(), 4);
+        assert!(panel.prepare_notices(&center, [500., 420.], 18.).is_none());
+        assert!(!panel.notifications_grouped());
+        assert_eq!(
+            panel.overlay_parts().scroll.unwrap().total,
+            5,
+            "four notices and the compact action strip"
+        );
+    }
+
+    #[test]
+    fn group_clear_excludes_search_and_cancels_for_live_changes() {
+        let mut center = NotificationCenter::new();
+        let older = post(&mut center, "Build", 0);
+        let current = post(&mut center, "Build", 0);
+        let mut panel = SystemUiState::notification_center(&center, 2000);
+        panel.prepare_notices(&center, [1280., 800.], 18.).unwrap();
+        panel.request_notice_clear(&center, current);
+        assert!(panel.is_prompting());
+        assert!(!panel.seek_scroll(1.));
+        post(&mut center, "Other", older);
+        panel.refresh_notification_center(&center, 3000);
+        assert_eq!(panel.notice_clear_pending(), None);
+        assert!(panel.selected_notice_group(&center).is_none());
+        post(&mut center, "Build", 0);
+        panel.refresh_notification_center(&center, 4000);
+        panel.edit_notification_query(&center, NotificationEdit::Search);
+        panel.request_notice_clear(&center, current);
+        assert_eq!(panel.notice_clear_pending(), None);
+        let board = panel.prepare_notices(&center, [740., 650.], 17.6).unwrap();
+        assert!(board.searching);
+        assert_eq!(
+            board.detail_buttons().count(),
+            7,
+            "six offered actions and dismiss"
+        );
+        assert_eq!(board.toolbar_buttons().count(), 1, "only end search");
+        assert_eq!(center.len(), 3);
+    }
+
+    #[test]
+    fn all_action_hits_survive_scaling_without_a_seventh_or_hidden_target() {
+        use crate::backend::api::NoticeButton;
+        let mut center = NotificationCenter::new();
+        let id = post(&mut center, "Files", 0);
+        let mut panel = SystemUiState::notification_center(&center, 2000);
+        for (width, height, px) in [(740., 650., 17.6), (1280., 800., 18.), (1440., 900., 24.)] {
+            let board = panel.prepare_notices(&center, [width, height], px).unwrap();
+            let m = board.metrics;
+            let card = [0., 0., width, height];
+            let frame = [width - m.detail_width - 20., 88., m.detail_width, m.height];
+            let mut count = 0;
+            for (button, [x, y, w, h], _) in board.detail_buttons() {
+                assert!(x >= 0. && y >= 0. && x + w <= m.detail_width && y + h <= m.height);
+                assert_eq!(
+                    board.button_hit(card, frame, frame[0] + x + w * 0.5, frame[1] + y + h * 0.5),
+                    Some(button)
+                );
+                assert_eq!(
+                    board.button_hit(card, frame, frame[0] + x - 3., frame[1] + y + h * 0.5),
+                    None
+                );
+                if let NoticeButton::Action(actual, i) = button {
+                    assert_eq!((actual, i), (id, count));
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 6);
+        }
+    }
+}

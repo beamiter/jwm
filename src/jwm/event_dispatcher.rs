@@ -701,6 +701,15 @@ impl WMController for Jwm {
         if swallowed_capture_release {
             return;
         }
+        if self.features.expose_active {
+            if detail == 1 {
+                let (x, y) = self.last_mouse_root;
+                if let Err(error) = self.release_expose_press(backend, [x as f32, y as f32]) {
+                    error!("Exposé release failed: {error}");
+                }
+            }
+            return;
+        }
         if self.features.system_ui.is_tags_overview() {
             // Only the left press can arm the gesture. Wheel and secondary
             // releases are swallowed without settling the held click or drag.
@@ -734,6 +743,9 @@ impl WMController for Jwm {
                             self.sync_system_ui(backend);
                         }
                         SystemUiButton::QueryClear => {}
+                        SystemUiButton::Notice(button) => {
+                            self.activate_notice_button(backend, button)
+                        }
                     }
                 }
             }
@@ -1069,6 +1081,12 @@ impl WMController for Jwm {
             self.move_wallpaper_drag(backend, root_x, root_y);
             return;
         }
+        if self.features.expose_active {
+            self.last_mouse_root = (root_x, root_y);
+            backend.compositor_set_mouse_position(root_x as f32, root_y as f32);
+            self.move_expose_pointer(backend, [root_x as f32, root_y as f32]);
+            return;
+        }
         if self.features.system_ui.is_active() {
             let pointer_moved = self.last_mouse_root != (root_x, root_y);
             self.last_mouse_root = (root_x, root_y);
@@ -1126,6 +1144,19 @@ impl WMController for Jwm {
                 if pressed.is_some() {
                     // Dragging off a button never selects an adjacent row.
                     return;
+                }
+                if let crate::backend::api::SystemUiHitTarget::Notice(
+                    crate::backend::api::NoticeButton::Action(id, index),
+                ) = hit
+                    && !self.system_ui_dirty
+                    && self
+                        .features
+                        .system_ui
+                        .selected_notification_cursor()
+                        .is_some_and(|(selected, _)| selected == id)
+                    && self.features.system_ui.hover_notification_action(index)
+                {
+                    self.sync_system_ui(backend);
                 }
                 // The hover wants the row and, for the notification action
                 // strip's chips, the pointer's x inside the row's text.
@@ -1911,11 +1942,13 @@ impl Jwm {
             if self.system_ui_dirty {
                 let ui = &self.features.system_ui;
                 let stale_target = match (detail, hit) {
+                    (1 | 2 | 4..=7, SystemUiHitTarget::Item(..)) if ui.is_control_center() => true,
                     (1 | 2, SystemUiHitTarget::Item(..)) => {
                         ui.is_launcher() || ui.is_clipboard_picker() || ui.is_notification_center()
                     }
                     (3, SystemUiHitTarget::Item(..)) => ui.is_clipboard_picker(),
                     (1, SystemUiHitTarget::Preview) => ui.is_restore_preview(),
+                    (1, SystemUiHitTarget::Notice(_)) => true,
                     _ => false,
                 };
                 if stale_target {
@@ -1993,7 +2026,9 @@ impl Jwm {
                         let _ = self.features.system_ui.seek_scroll(t);
                         self.sync_system_ui(backend);
                     }
-                    SystemUiHitTarget::PreviewAction(_) | SystemUiHitTarget::QueryClear => {
+                    SystemUiHitTarget::Notice(_)
+                    | SystemUiHitTarget::PreviewAction(_)
+                    | SystemUiHitTarget::QueryClear => {
                         let pressed = hit.button();
                         self.cancel_pointer_scroll(backend);
                         self.features.system_ui_button_down = pressed;
@@ -7521,6 +7556,7 @@ mod tests {
             armed: false,
             shell_hub: true,
             visible_lines: SHELL_HUB_VISIBLE_LINES,
+            grid: None,
         };
         jwm.sync_system_ui(&mut backend);
         let initial = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
@@ -7768,6 +7804,7 @@ mod tests {
             armed: false,
             shell_hub: false,
             visible_lines: crate::jwm::features::system_ui::SHELL_HUB_VISIBLE_LINES,
+            grid: None,
         };
         backend.system_ui_hit = SystemUiHitTarget::Item(0, 0.0);
         send_test_scroll(
@@ -17954,6 +17991,23 @@ impl EventHandler for Jwm {
             {
                 backend.request_render();
                 return Ok(());
+            }
+        }
+        // A release can arrive after an output has been replaced. Retire
+        // the original geometry and its grab before processing the new map.
+        if self.features.expose_active
+            && matches!(
+                &event,
+                BackendEvent::OutputAdded(_)
+                    | BackendEvent::OutputRemoved(_)
+                    | BackendEvent::OutputChanged(_)
+                    | BackendEvent::ScreenLayoutChanged
+            )
+        {
+            if let Err(error) =
+                self.apply_expose_action(backend, crate::jwm::features::expose_plan::plan_escape())
+            {
+                error!("Could not retire Exposé on output change: {error}");
             }
         }
         // Lifecycle changes end our grab before another subsystem can take it.

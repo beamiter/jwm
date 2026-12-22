@@ -5946,7 +5946,7 @@ impl Jwm {
 
     pub(crate) fn remember_expose_grid(
         &mut self,
-        backend: &dyn Backend,
+        backend: &mut dyn Backend,
         windows: impl Iterator<Item = WindowId>,
     ) {
         let order: Vec<_> = windows.collect();
@@ -5966,7 +5966,9 @@ impl Jwm {
             order,
             cols,
             clients,
+            ..Default::default()
         };
+        self.publish_expose_shelf(backend);
     }
 
     pub(crate) fn live_expose_client(&self, window: WindowId) -> Option<ClientKey> {

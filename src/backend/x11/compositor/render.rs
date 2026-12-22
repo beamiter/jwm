@@ -1517,18 +1517,19 @@ impl<C: CompositorConnection> Compositor<C> {
 
     /// Upload the shared system-panel sections when their contents change.
     fn update_system_ui_textures(&mut self, overlay: &crate::backend::api::SystemUiOverlay) {
-        if !self.sysui_text_dirty {
+        if !self.sysui_text_dirty && !self.sysui_detail_dirty {
             return;
         }
         let viewport = overlay.effective_viewport(self.screen_w as i32, self.screen_h as i32);
-        let sections = panel_text::rasterize(
+        let sections = panel_text::updates(
             overlay,
             viewport,
             1.0,
             self.system_ui_row_icons.as_deref(),
             |path| self.system_ui_row_icon_cache.get(path).is_some(),
+            self.sysui_text_dirty,
         );
-        for (slot, (pixels, w, h)) in sections.enumerate() {
+        for (slot, (pixels, w, h)) in sections {
             unsafe {
                 if let Some((old, _, _)) = self.sysui_textures[slot].take() {
                     self.gl.delete_texture(old);
@@ -1561,6 +1562,7 @@ impl<C: CompositorConnection> Compositor<C> {
             }
         }
         self.sysui_text_dirty = false;
+        self.sysui_detail_dirty = false;
     }
 
     /// Capture a blurred copy of the frame for the frosted-glass panels to
@@ -1881,7 +1883,7 @@ impl<C: CompositorConnection> Compositor<C> {
     }
 
     /// The border program and panel projection must already be bound.
-    unsafe fn paint_panel_control(&self, control: panel::Control) {
+    pub(super) unsafe fn paint_panel_control(&self, control: panel::Control) {
         unsafe {
             let [x, y, w, h] = control.rect;
             self.sysui_fill_rounded(x, y, w, h, control.radius, control.fill);
@@ -3040,6 +3042,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let query_w = panel_text::field_width(overlay, query.0, trailing.0);
         let (items_w, items_h) = dims(2);
         let picker = panel_text::PickerLabels::new(&dims);
+        let detail_sizes = panel_text::Detail::sizes(&dims);
         let button_sizes = std::array::from_fn(|i| dims(panel_text::BUTTON_START + i));
         let footer = panel::PreviewButtons::size(button_sizes).unwrap_or_else(|| dims(3));
 
@@ -3056,7 +3059,7 @@ impl<C: CompositorConnection> Compositor<C> {
             hint: footer,
             // The column is reserved from the payload's first frame, so an
             // icon arriving later never moves the text.
-            row_icons: if self.system_ui_row_icons.is_some() {
+            row_icons: if self.system_ui_row_icons.is_some() && overlay.hub().is_none() {
                 panel::row_icon_slot(viewport_w)
             } else {
                 0.0
@@ -3071,7 +3074,8 @@ impl<C: CompositorConnection> Compositor<C> {
         } else {
             self.system_ui_width_floor
         };
-        let (panel_w, panel_h) = panel::target_size(&sizes, viewport_w, width_floor);
+        let panes = panel::PickerPanes::new(overlay, viewport);
+        let (panel_w, panel_h) = panes.target_size(&sizes, viewport_w, width_floor);
         if !overlay.locked {
             self.system_ui_width_floor = panel_w;
         }
@@ -3247,33 +3251,13 @@ impl<C: CompositorConnection> Compositor<C> {
                 );
             }
 
-            let layout = panel::contents_scrolled(
-                [x, y, panel_w, panel_h],
-                &raw_sizes,
-                overlay.items.len(),
-                overlay.selected,
-                overlay.scroll.map(|s| panel::Scroll {
-                    first: s.first,
-                    visible: s.visible,
-                    total: s.total,
-                }),
-                overlay.list_viewport,
-            )
-            .with_scroll_drag_t(overlay.scroll_drag_t);
+            let card = [x, y, panel_w, panel_h];
+            let layout = panes.layout(card, &raw_sizes, overlay, overlay.selected);
             let hover_row = self
                 .system_ui_hovered
                 .filter(|row| overlay.selected != Some(*row));
-            let hover_selection = hover_row.and_then(|row| {
-                panel::contents_scrolled(
-                    [x, y, panel_w, panel_h],
-                    &raw_sizes,
-                    overlay.items.len(),
-                    Some(row),
-                    None,
-                    overlay.list_viewport,
-                )
-                .selection
-            });
+            let hover_selection = hover_row
+                .and_then(|row| panes.layout(card, &raw_sizes, overlay, Some(row)).selection);
             // The wallpaper picker's side preview: purely additive, off the
             // card's right edge. Its painted frame registers as a dead zone
             // so a press there is swallowed like one on the card's body
@@ -3317,6 +3301,11 @@ impl<C: CompositorConnection> Compositor<C> {
             if let Some(caret) = field.caret {
                 self.paint_panel_control(caret);
             }
+            if let (Some(board), Some(frame)) = (overlay.notices(), layout.detail_frame) {
+                for control in board.controls(card, frame, &style, self.system_ui_buttons) {
+                    self.paint_panel_control(control);
+                }
+            }
             self.needs_render |= field.blink;
             // A spring may cross the viewport edge between two clipped row
             // targets. Clip the actual highlight draw as well as its target.
@@ -3329,6 +3318,18 @@ impl<C: CompositorConnection> Compositor<C> {
                 highlight_scissor,
                 highlight_scissor_enabled,
             );
+            if let Some(board) = overlay.notices() {
+                for control in board.row_controls(&layout, &style, self.system_ui_buttons) {
+                    self.paint_panel_control(control);
+                }
+            }
+            if let (Some(grid), Some(origin)) = (overlay.hub(), layout.items) {
+                for tile in &grid.tiles {
+                    for control in tile.controls(origin, &style).into_iter().flatten() {
+                        self.paint_panel_control(control);
+                    }
+                }
+            }
             if overlay.control_center && !overlay.locked && !overlay.section_rules.is_empty() {
                 let card_radius = panel::selection_radius(layout.row_height) + 2.0;
                 let group_fill = UiPalette::faded(ui.field, 0.34 * content_a);
@@ -3360,13 +3361,14 @@ impl<C: CompositorConnection> Compositor<C> {
                 // The pill slides between rows rather than teleporting, so the
                 // list reads as one object being moved through. It only asks
                 // for another frame while it is actually travelling.
-                let pill = self.system_ui_highlight.advance_with_motion(
+                let pill = self.system_ui_highlight.advance_panel(
                     std::time::Instant::now(),
                     target,
                     motion_enabled
                         && overlay
                             .list_viewport
                             .is_none_or(|view| view.fraction == 0.0),
+                    overlay.hub().is_some(),
                 );
                 if self.system_ui_highlight.animating(target) {
                     self.needs_render = true;
@@ -3457,6 +3459,7 @@ impl<C: CompositorConnection> Compositor<C> {
                         [x, y, panel_w, panel_h],
                         swatch.row,
                         swatch.label_width,
+                        picker.reserved_width(),
                     ) {
                         self.sysui_fill_rounded(
                             sx,
@@ -3517,8 +3520,13 @@ impl<C: CompositorConnection> Compositor<C> {
                     switch_seen[slot] = true;
                     let (progress, moving) =
                         self.system_ui_switches[slot].sample(now, switch.on, motion_enabled);
-                    let Some(geom) = layout.toggle_switch_glass([x, y, panel_w, panel_h], *switch)
-                    else {
+                    let geometry = match overlay.hub() {
+                        Some(grid) => layout
+                            .items
+                            .and_then(|origin| grid.switch(origin, switch.row)),
+                        None => layout.toggle_switch_glass(card, *switch),
+                    };
+                    let Some(geom) = geometry else {
                         continue;
                     };
                     self.needs_render |= moving;
@@ -3605,7 +3613,18 @@ impl<C: CompositorConnection> Compositor<C> {
                 .filter(|_| buttons.is_none())
                 .map(|[hx, hy]| (hx, hy));
             let button_positions = buttons.map_or([None; 3], |b| b.positions(button_sizes));
-            let labels = picker.layout(&layout, [x, y, panel_w, panel_h], &raw_sizes, overlay);
+            let image = panel_text::selected_image(
+                overlay,
+                &layout,
+                self.system_ui_row_icons.as_deref(),
+                &self.system_ui_row_icon_cache,
+            );
+            let detail =
+                panel_text::Detail::layout(&layout, overlay, &style, detail_sizes, image.is_some());
+            for control in detail.controls.into_iter().flatten() {
+                self.paint_panel_control(control);
+            }
+            let labels = picker.layout(&layout, card, &raw_sizes, overlay);
             for keycap in labels.keycaps(&style) {
                 self.paint_panel_control(keycap);
             }
@@ -3692,12 +3711,13 @@ impl<C: CompositorConnection> Compositor<C> {
                     target_level,
                     motion_enabled && !rail.pressed,
                 );
-                let Some(geom) = layout.control_glass_at_level(
-                    [x, y, panel_w, panel_h],
-                    rail,
-                    level,
-                    motion_enabled,
-                ) else {
+                let geometry = match overlay.hub() {
+                    Some(grid) => layout
+                        .items
+                        .and_then(|origin| grid.slider(origin, rail.row, level, rail.pressed)),
+                    None => layout.control_glass_at_level(card, rail, level, motion_enabled),
+                };
+                let Some(geom) = geometry else {
                     continue;
                 };
                 self.needs_render |= moving;
@@ -3784,6 +3804,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 .into_iter()
                 .chain(button_positions)
                 .chain(labels.positions)
+                .chain(detail.positions)
                 .enumerate()
             {
                 let (Some((tex, w, h)), Some((tx, ty))) = (self.sysui_textures[slot], pos) else {
@@ -3813,7 +3834,7 @@ impl<C: CompositorConnection> Compositor<C> {
                         );
                         self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                     };
-                    if slot == 2 {
+                    if slot == 2 && overlay.hub().is_none() {
                         let cutouts = [
                             controls[0].as_ref().map(|(geom, _)| geom.ink_cutout),
                             controls[1].as_ref().map(|(geom, _)| geom.ink_cutout),
@@ -3832,6 +3853,14 @@ impl<C: CompositorConnection> Compositor<C> {
                 }
             }
             self.sysui_apply_list_clip(None, previous_scissor, previous_scissor_enabled);
+            if let (Some(frame), Some((tex, w, h))) = (detail.image, image)
+                && let Some([ix, iy, iw, ih]) = panel::letterbox(frame, w as f32, h as f32)
+            {
+                self.gl
+                    .uniform_4_f32(self.hud_text_uniforms.rect.as_ref(), ix, iy, iw, ih);
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
             // Row icons of the launcher and the switcher, in the same pass:
             // same program, same content alpha as the text. A row drawn here
             // has already lost its generic glyph from the rasterized text
@@ -3853,8 +3882,17 @@ impl<C: CompositorConnection> Compositor<C> {
                         continue;
                     };
                     self.sysui_apply_list_clip(clip, previous_scissor, previous_scissor_enabled);
-                    let frame =
-                        panel::row_icon_frame(origin, layout.row_height, row, layout.row_icons);
+                    let frame = if let Some(grid) = overlay.hub() {
+                        let Some((media_row, tile)) = grid.media() else {
+                            continue;
+                        };
+                        if media_row != row {
+                            continue;
+                        }
+                        tile.art_frame(origin)
+                    } else {
+                        panel::row_icon_frame(origin, layout.row_height, row, layout.row_icons)
+                    };
                     let Some([ix, iy, iw, ih]) =
                         panel::letterbox(frame, img_w as f32, img_h as f32)
                     else {

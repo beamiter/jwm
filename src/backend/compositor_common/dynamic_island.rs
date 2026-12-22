@@ -541,6 +541,8 @@ pub(crate) fn open_envelope(spring_width: f32, panel_width: f32) -> f32 {
 /// panel would be motion that describes nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RowHighlight {
+    x: Spring,
+    width: Spring,
     y: Spring,
     height: Spring,
     shown: bool,
@@ -567,20 +569,25 @@ impl RowHighlight {
         target: [f32; 4],
         motion_enabled: bool,
     ) -> [f32; 4] {
+        self.advance_panel(now, target, motion_enabled, false)
+    }
+
+    /// A tile can move across columns and change span. Rows still track
+    /// panel width directly while the top-level opening spring runs.
+    pub(crate) fn advance_panel(
+        &mut self,
+        now: Instant,
+        target: [f32; 4],
+        motion_enabled: bool,
+        spatial: bool,
+    ) -> [f32; 4] {
         let [x, y, w, h] = target;
         let y = finite_clamp(y, f32::MIN, f32::MAX, 0.0);
         let h = finite_clamp(h, 0.0, f32::MAX, 0.0);
-
-        if !motion_enabled {
+        if !motion_enabled || !self.shown {
             self.shown = true;
-            self.y = Spring::at(y);
-            self.height = Spring::at(h);
-            self.last_tick = Some(now);
-            return [x, y, w, h];
-        }
-
-        if !self.shown {
-            self.shown = true;
+            self.x = Spring::at(x);
+            self.width = Spring::at(w);
             self.y = Spring::at(y);
             self.height = Spring::at(h);
             self.last_tick = Some(now);
@@ -593,15 +600,31 @@ impl RowHighlight {
         // The springs clamp their value at zero, which is right for a size but
         // wrong for a screen coordinate, so y travels as an offset from the
         // target and is added back.
+        if spatial {
+            self.x.advance_signed(x, dt);
+            self.width.advance(w, dt);
+        } else {
+            self.x = Spring::at(x);
+            self.width = Spring::at(w);
+        }
         self.y.advance_signed(y, dt);
         self.height.advance(h, dt);
-        [x, self.y.value, w, self.height.value]
+        [
+            self.x.value,
+            self.y.value,
+            self.width.value,
+            self.height.value,
+        ]
     }
 
     /// Whether the pill is still travelling toward `target`.
     #[must_use]
     pub(crate) fn animating(&self, target: [f32; 4]) -> bool {
-        self.shown && !(self.y.settled(target[1]) && self.height.settled(target[3]))
+        self.shown
+            && !(self.x.settled(target[0])
+                && self.width.settled(target[2])
+                && self.y.settled(target[1])
+                && self.height.settled(target[3]))
     }
 
     /// Forget where the pill was, so the next one appears where it belongs
@@ -1045,6 +1068,21 @@ mod tests {
 
         assert_eq!(pill.advance_with_motion(now + FRAME, target, false), target);
         assert!(!pill.animating(target));
+    }
+
+    #[test]
+    fn hub_highlight_springs_across_columns_and_resets_with_reduced_motion() {
+        let mut pill = RowHighlight::default();
+        let now = Instant::now();
+        let first = [-800., 100., 280., 36.];
+        let end = [-470., 100., 540., 36.];
+        assert_eq!(pill.advance_panel(now, first, true, true), first);
+        let mid = pill.advance_panel(now + FRAME, end, true, true);
+        assert!(mid[0] > first[0] && mid[0] < end[0]);
+        assert!(mid[2] > first[2] && mid[2] < end[2]);
+        assert!(pill.animating(end));
+        assert_eq!(pill.advance_panel(now + FRAME * 2, end, false, true), end);
+        assert!(!pill.animating(end));
     }
 
     #[test]

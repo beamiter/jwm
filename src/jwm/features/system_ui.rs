@@ -1,6 +1,9 @@
 //! Backend-independent modal system UI state.
 
 mod appearance;
+mod hub;
+mod notices;
+pub use notices::NoticeView;
 mod launcher_results;
 pub use launcher_results::LauncherInline;
 use launcher_results::RefreshSource;
@@ -77,6 +80,8 @@ pub struct LaunchEntry {
     /// Stable, untranslated name for deduplication and launch history.
     pub name: String,
     display_name: Option<String>,
+    /// Localized desktop-entry Comment, kept out of command matching.
+    description: Option<String>,
     pub command: Vec<String>,
     /// `Terminal=true` in the desktop entry: the program draws no window of
     /// its own and has to be given one.
@@ -110,6 +115,7 @@ impl LaunchEntry {
         Self {
             name,
             display_name: None,
+            description: None,
             command,
             terminal,
             icon,
@@ -369,6 +375,7 @@ pub enum SystemUiState {
         /// flat control list by leaving this false.
         shell_hub: bool,
         visible_lines: usize,
+        grid: Option<Arc<crate::backend::compositor_common::system_ui_panel::hub::HubGrid>>,
     },
     /// Notifications, Wi-Fi networks, Bluetooth devices, and wallpapers are
     /// all the same panel: a scrolling list with a status line and an
@@ -514,8 +521,8 @@ impl PromptKind {
 /// hint, and how many rows fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListKind {
-    Notifications,
-    NotificationSearch,
+    Notifications(NoticeView),
+    NotificationSearch(NoticeView),
     Clipboard,
     Wifi,
     Bluetooth,
@@ -557,12 +564,12 @@ impl ListKind {
     }
 
     fn notifications(self) -> bool {
-        matches!(self, Self::Notifications | Self::NotificationSearch)
+        matches!(self, Self::Notifications(_) | Self::NotificationSearch(_))
     }
 
     fn title(self) -> &'static str {
         match self {
-            Self::Notifications | Self::NotificationSearch => "!  NOTIFICATIONS",
+            Self::Notifications(_) | Self::NotificationSearch(_) => "!  NOTIFICATIONS",
             Self::Clipboard => "\u{f0ea}  Clipboard",
             Self::Wifi => "\u{f1eb}  WI-FI",
             Self::Bluetooth => "\u{f293}  BLUETOOTH",
@@ -604,10 +611,10 @@ impl ListKind {
             };
         }
         match self {
-            Self::Notifications => {
+            Self::Notifications(_) => {
                 "Esc close  / search  d dismiss  c clear  Click/Enter  Left/Right  1-6"
             }
-            Self::NotificationSearch => {
+            Self::NotificationSearch(_) => {
                 "Esc end search   \u{f060}/\u{f061} select   Enter activate   Del dismiss   Ctrl+U clear filter"
             }
             Self::Clipboard => {
@@ -646,7 +653,10 @@ impl ListKind {
     /// the one list users scroll rather than pick from.
     fn window(self) -> usize {
         match self {
-            Self::Notifications | Self::NotificationSearch | Self::Clipboard => 14,
+            Self::Notifications(view) | Self::NotificationSearch(view) => {
+                view.capacity.unwrap_or(14)
+            }
+            Self::Clipboard => 14,
             Self::Appearance { visible_rows, .. } => visible_rows.max(1),
             Self::Theme => {
                 let cfg = crate::config::CONFIG.load();
@@ -675,6 +685,7 @@ pub enum RowData {
     /// Position in the history, which is what the caller acts on.
     Clipboard {
         index: usize,
+        detail_start: usize,
         /// Right-aligned pin, history position and size for this copy.
         details: String,
     },
@@ -1528,12 +1539,14 @@ impl Clone for SystemUiState {
                 armed,
                 shell_hub,
                 visible_lines,
+                grid,
             } => Self::ControlCenter {
                 entries: entries.clone(),
                 selected: *selected,
                 armed: *armed,
                 shell_hub: *shell_hub,
                 visible_lines: *visible_lines,
+                grid: grid.clone(),
             },
             Self::ListPanel {
                 list_scroll,
@@ -1614,7 +1627,9 @@ impl SystemUiState {
             } => "monitor_lock",
             Self::ControlCenter { .. } => "control_center",
             Self::ListPanel { kind, .. } => match kind {
-                ListKind::Notifications | ListKind::NotificationSearch => "notification_center",
+                ListKind::Notifications(_) | ListKind::NotificationSearch(_) => {
+                    "notification_center"
+                }
                 ListKind::Clipboard => "clipboard_picker",
                 ListKind::Wifi => "wifi_picker",
                 ListKind::Bluetooth => "bluetooth_picker",
@@ -2179,6 +2194,7 @@ impl SystemUiState {
             armed: false,
             shell_hub,
             visible_lines: SHELL_HUB_VISIBLE_LINES,
+            grid: None,
         }
     }
 
@@ -2344,10 +2360,21 @@ impl SystemUiState {
         now_unix_ms: u64,
         search: Option<String>,
     ) -> Self {
+        Self::build_notices(center, now_unix_ms, search, NoticeView::default(), None)
+    }
+
+    fn build_notices(
+        center: &super::NotificationCenter,
+        now_unix_ms: u64,
+        search: Option<String>,
+        view: NoticeView,
+        keep: Option<u32>,
+    ) -> Self {
+        let records = view.records(center, search.is_some(), keep);
         let kind = if search.is_some() {
-            ListKind::NotificationSearch
+            ListKind::NotificationSearch(view)
         } else {
-            ListKind::Notifications
+            ListKind::Notifications(view)
         };
         let query = search.unwrap_or_default();
         let normalized = query.to_lowercase();
@@ -2356,8 +2383,8 @@ impl SystemUiState {
             .map(super::notifications::SearchTerm::parse)
             .collect();
         let mut row_icons: Vec<Option<String>> = Vec::new();
-        let rows = center
-            .recent()
+        let rows = records
+            .into_iter()
             .filter(|record| super::notifications::matches_search(record, &terms))
             .map(|record| {
                 row_icons.push(notification_row_icon(&record.app));
@@ -2399,7 +2426,13 @@ impl SystemUiState {
     }
 
     pub(crate) fn searching_notifications(&self) -> bool {
-        self.is_list(ListKind::NotificationSearch)
+        matches!(
+            self,
+            Self::ListPanel {
+                kind: ListKind::NotificationSearch(_),
+                ..
+            }
+        )
     }
 
     /// Search is explicit so single-key actions still work in normal mode.
@@ -2413,12 +2446,12 @@ impl SystemUiState {
             return;
         };
         match edit {
-            NotificationEdit::Search if *kind == ListKind::Notifications => {
-                *kind = ListKind::NotificationSearch;
+            NotificationEdit::Search if matches!(kind, ListKind::Notifications(_)) => {
+                *kind = ListKind::NotificationSearch(kind.notices().unwrap());
             }
-            _ if *kind != ListKind::NotificationSearch => return,
+            _ if !matches!(kind, ListKind::NotificationSearch(_)) => return,
             NotificationEdit::Cancel => {
-                *kind = ListKind::Notifications;
+                *kind = ListKind::Notifications(kind.notices().unwrap());
                 query.clear();
             }
             NotificationEdit::Type(ch) => {
@@ -2457,13 +2490,33 @@ impl SystemUiState {
             return;
         }
         let viewport = self.list_viewport_anchor();
-        let mut next =
-            Self::notification_rows(center, now_unix_ms, self.search_query().map(str::to_owned));
+        let mut view = self.notice_view().unwrap();
+        view.confirm = None;
+        if let Some(id) = view.expanded {
+            let same_sender = self.list_panel().is_some_and(|(_, rows, _)| {
+                rows.iter().any(|r| {
+                    matches!(&r.data,RowData::Notification{id:old,sender:Some(sender),..}
+                    if *old==id && center.get(id).is_some_and(|n|n.app==sender.sender_name()))
+                })
+            });
+            if !same_sender {
+                view.expanded = None;
+            }
+        }
+        let keep = self.selected_notification_cursor().map(|(id, _)| id);
+        let mut next = Self::build_notices(
+            center,
+            now_unix_ms,
+            self.search_query().map(str::to_owned),
+            view,
+            keep,
+        );
         // A replacement can move the selected message out of a search.
         // Keep Enter and Delete inactive through later arrivals until the
         // user picks another result or edits the filter.
         if refreshing
-            && let Some((ListKind::NotificationSearch, rows, old)) = self.list_panel()
+            && (self.searching_notifications() || self.notifications_grouped())
+            && let Some((_, rows, old)) = self.list_panel()
             && (!rows.is_empty() || old != 0)
             && let Self::ListPanel { rows, selected, .. } = &mut next
         {
@@ -2497,7 +2550,13 @@ impl SystemUiState {
         center: &mut super::notifications::NotificationCenter,
         now_ms: u64,
     ) {
-        if !self.is_list(ListKind::Notifications) {
+        if !matches!(
+            self,
+            Self::ListPanel {
+                kind: ListKind::Notifications(_),
+                ..
+            }
+        ) {
             return;
         }
         let Some(ListRow {
@@ -2514,8 +2573,12 @@ impl SystemUiState {
         };
         let result = center.toggle_sender_mute(*id, sender, now_ms);
         self.refresh_notification_center(center, now_ms);
-        if let Err(message) = result {
-            self.set_list_message(ListKind::Notifications, message);
+        if let Err(message) = result
+            && let Self::ListPanel {
+                message: status, ..
+            } = self
+        {
+            *status = message.into();
         }
     }
 
@@ -2629,6 +2692,9 @@ impl SystemUiState {
 
     /// The strip drawn under the selected row, when it has buttons to show.
     fn selected_action_strip(&self) -> Option<String> {
+        if self.notice_view().is_some_and(|v| v.capacity.is_some()) {
+            return None;
+        }
         match &self.selected_notification_row()?.data {
             RowData::Notification {
                 actions, cursor, ..
@@ -2646,6 +2712,7 @@ impl SystemUiState {
     /// when the selected row itself goes does the row that slid into its
     /// place take the highlight.
     pub fn remove_notification(&mut self, id: u32) {
+        self.cancel_notice_clear();
         let viewport = self.list_viewport_anchor();
         let Self::ListPanel {
             kind,
@@ -2687,6 +2754,7 @@ impl SystemUiState {
 
     /// Empty the open notification center after a clear-all.
     pub fn clear_notifications(&mut self) {
+        self.cancel_notice_clear();
         if let Self::ListPanel {
             kind,
             rows,
@@ -2713,9 +2781,7 @@ impl SystemUiState {
         history: &crate::jwm::features::ClipboardHistory,
         query: &str,
     ) -> (Vec<ListRow>, Vec<Option<String>>) {
-        use crate::backend::compositor_common::row_icons::{
-            memory_icon_key, register_memory_icon_bytes,
-        };
+        use crate::backend::compositor_common::row_icons::memory_icon_key;
         use crate::jwm::features::ClipboardEntry;
 
         let filter = crate::jwm::features::clipboard::ClipboardQuery::parse(query);
@@ -2727,9 +2793,7 @@ impl SystemUiState {
             };
             let icon = match entry {
                 ClipboardEntry::Png { bytes, .. } if !bytes.is_empty() => {
-                    let key = memory_icon_key(bytes);
-                    register_memory_icon_bytes(key.clone(), bytes.as_slice());
-                    Some(key)
+                    Some(memory_icon_key(bytes))
                 }
                 _ => None,
             };
@@ -2739,6 +2803,7 @@ impl SystemUiState {
                 text: row.text,
                 data: RowData::Clipboard {
                     index,
+                    detail_start: row.detail_start,
                     details: row.details,
                 },
             });
@@ -2884,6 +2949,49 @@ impl SystemUiState {
         }
     }
 
+    pub(crate) fn clipboard_detail(
+        &self,
+        history: &crate::jwm::features::ClipboardHistory,
+    ) -> Option<crate::backend::api::PickerDetail> {
+        if self.clipboard_clear_pending() {
+            return None;
+        }
+        let row = self.selected_row(ListKind::Clipboard)?;
+        let RowData::Clipboard { detail_start, .. } = row.data else {
+            return None;
+        };
+        history.detail(row.key.parse().ok()?, detail_start)
+    }
+
+    /// Publish only the visible images. The side band discards payloads as
+    /// they scroll out, so a newly visible row may need its bytes again.
+    pub(crate) fn register_clipboard_icons(
+        &self,
+        history: &crate::jwm::features::ClipboardHistory,
+        icons: &[Option<String>],
+    ) {
+        use crate::backend::compositor_common::row_icons::register_memory_icon_bytes;
+        let Self::ListPanel {
+            kind: ListKind::Clipboard,
+            rows,
+            selected,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let slice = self.rendered_panel_slice(ListKind::Clipboard, *selected, rows.len());
+        for (row, key) in rows[slice.first..].iter().zip(icons) {
+            if let Some(key) = key
+                && let Ok(id) = row.key.parse()
+                && let Some(crate::jwm::features::ClipboardEntry::Png { bytes, .. }) =
+                    history.entry_by_id(id)
+            {
+                register_memory_icon_bytes(key.clone(), bytes);
+            }
+        }
+    }
+
     /// One trailing label per rendered copy, including a fractional scroll's
     /// guard row. Prompts, messages and empty-state lines have no metadata.
     #[must_use]
@@ -2996,7 +3104,7 @@ impl SystemUiState {
             | Self::ListPanel {
                 kind:
                     ListKind::Appearance { .. }
-                    | ListKind::NotificationSearch
+                    | ListKind::NotificationSearch(_)
                     | ListKind::Clipboard
                     | ListKind::Wallpaper
                     | ListKind::Music
@@ -3026,7 +3134,7 @@ impl SystemUiState {
                 ..
             } => "Search clipboard · type:link  is:multiline  is:pinned  type:image",
             Self::ListPanel {
-                kind: ListKind::NotificationSearch,
+                kind: ListKind::NotificationSearch(_),
                 ..
             } => "Search notifications · app:  title:  body:  is:critical",
             Self::ListPanel {
@@ -3212,13 +3320,14 @@ impl SystemUiState {
     /// Whether any prompt is up — while one is, list navigation stays put so
     /// Home/End/Page keys cannot slide the rows out from under the question.
     pub fn is_prompting(&self) -> bool {
-        matches!(
-            self,
-            Self::ListPanel {
-                prompt: Some(_),
-                ..
-            }
-        )
+        self.notice_clear_pending().is_some()
+            || matches!(
+                self,
+                Self::ListPanel {
+                    prompt: Some(_),
+                    ..
+                }
+            )
     }
 
     /// Take the typed passphrase, clearing the prompt. The caller owns the
@@ -4299,12 +4408,9 @@ impl SystemUiState {
             let Some(target) = self.visible_row_target(visual_row) else {
                 continue;
             };
-            let Some(RowData::Clipboard { index, .. }) = rows.get(target).map(|row| &row.data)
-            else {
-                continue;
-            };
-            let Some(crate::jwm::features::ClipboardEntry::Text { text: raw, .. }) =
-                history.get(*index)
+            let Some(crate::jwm::features::ClipboardEntry::Text { text: raw, .. }) = rows
+                .get(target)
+                .and_then(|row| history.entry_by_id(row.key.parse().ok()?))
             else {
                 continue;
             };
@@ -4525,6 +4631,14 @@ impl SystemUiState {
             return None;
         };
         let entry = entries.get(self.visible_row_target(visual_row)?)?;
+        if let Some(grid) = self.hub_grid() {
+            if !matches!(entry.kind, ControlKind::Brightness | ControlKind::Volume) {
+                return None;
+            }
+            return grid
+                .slider_value(text_x, false)
+                .map(|value| (entry.kind, value));
+        }
         let value = slider_value_from_x(
             entry.kind,
             entry.percent,
@@ -4554,16 +4668,21 @@ impl SystemUiState {
             if entry.kind != kind {
                 return None;
             }
-            let (start, span) = slider_track_span(
-                entry.kind,
-                entry.percent,
-                entry.enabled,
-                font_description,
-                pixel_size,
-            )?;
+            let span = if let Some(grid) = self.hub_grid() {
+                grid.rail
+            } else {
+                let (start, span) = slider_track_span(
+                    entry.kind,
+                    entry.percent,
+                    entry.enabled,
+                    font_description,
+                    pixel_size,
+                )?;
+                [start, span]
+            };
             Some(crate::backend::api::SystemUiControlRail {
                 row,
-                span: [start, span],
+                span,
                 percent: if kind == ControlKind::Volume && entry.enabled {
                     0
                 } else {
@@ -4590,6 +4709,9 @@ impl SystemUiState {
             return None;
         };
         let entry = entries.iter().find(|entry| entry.kind == kind)?;
+        if let Some(grid) = self.hub_grid() {
+            return grid.slider_value(text_x, true);
+        }
         slider_value_from_x(
             kind,
             entry.percent,
@@ -5305,6 +5427,7 @@ impl SystemUiState {
                 }
                 let virtual_row = slice.first.checked_add(visual_row)?;
                 let has_action_strip = kind.notifications()
+                    && !kind.notice_cards()
                     && matches!(
                         rows.get(*selected).map(|row| &row.data),
                         Some(RowData::Notification { actions, .. }) if !actions.is_empty()
@@ -5350,7 +5473,7 @@ impl SystemUiState {
         else {
             return None;
         };
-        if !kind.notifications() || prompt.is_some() || rows.is_empty() {
+        if !kind.notifications() || kind.notice_cards() || prompt.is_some() || rows.is_empty() {
             return None;
         }
         if !matches!(
@@ -5639,6 +5762,7 @@ impl SystemUiState {
                 armed,
                 shell_hub,
                 visible_lines,
+                ..
             } => {
                 *armed = false;
                 let rows = if *shell_hub {
@@ -6035,24 +6159,16 @@ impl SystemUiState {
     /// headline, optional search field, list rows with an optional highlighted
     /// row, and a footer hint.
     ///
-    /// Building the parts also publishes their row icons into the compositor's
-    /// side band (`compositor_common::row_icons`): every system-UI sync calls
-    /// this on the same thread immediately before handing the overlay to the
-    /// backend, so the band always describes the payload in flight — and a
-    /// panel without icons publishes `None`, which is what keeps a stale band
-    /// from ever attaching to a text-only overlay.
+    /// The event handler publishes the icon band after applying font
+    /// fallbacks, so it corresponds to the exact rows the backend receives.
     pub fn overlay_parts(&self) -> OverlayParts {
         self.overlay_parts_with_compact_shell_hub(false)
     }
 
-    pub(crate) fn overlay_parts_with_compact_shell_hub(&self, compact: bool) -> OverlayParts {
-        let parts = self.build_overlay_parts(compact);
-        crate::backend::compositor_common::row_icons::publish(&parts.items, parts.icons.as_deref());
-        parts
-    }
-
-    /// Structured overlay content: the pure half of [`Self::overlay_parts`].
-    fn build_overlay_parts(&self, compact_shell_hub: bool) -> OverlayParts {
+    pub(crate) fn overlay_parts_with_compact_shell_hub(
+        &self,
+        compact_shell_hub: bool,
+    ) -> OverlayParts {
         match self {
             Self::Inactive => OverlayParts::default(),
             // The film strip draws its own panel. Only the words come from
@@ -6311,6 +6427,7 @@ impl SystemUiState {
                 armed,
                 shell_hub,
                 visible_lines,
+                ..
             } => {
                 let (items, visual_selection, scroll) = if *shell_hub {
                     shell_hub_rows(entries, *selected, *armed, *visible_lines)
@@ -6399,7 +6516,7 @@ impl SystemUiState {
                         "No matching media files"
                     } else if !message.is_empty() {
                         message.as_str()
-                    } else if !query.trim().is_empty() && *kind == ListKind::NotificationSearch {
+                    } else if !query.trim().is_empty() && matches!(kind,ListKind::NotificationSearch(_)) {
                         "No matching notifications"
                     } else if !query.is_empty() && *kind == ListKind::Clipboard {
                         "No matching entries"
@@ -6523,7 +6640,7 @@ impl SystemUiState {
                 let forget_armed =
                     prompt.is_none() && rows.iter().any(|row| row.data.forget_armed());
                 OverlayParts {
-                    title: if matches!(kind, ListKind::NotificationSearch | ListKind::Wallpaper | ListKind::Music | ListKind::Video) {
+                    title: if matches!(kind, ListKind::NotificationSearch(_) | ListKind::Wallpaper | ListKind::Music | ListKind::Video) {
                         let position = if *selected < rows.len() { selected + 1 } else { 0 };
                         format!("{}  ·  {position}/{}", kind.title(), rows.len())
                     } else {
@@ -6531,7 +6648,7 @@ impl SystemUiState {
                     },
                     // Searchable pickers share the launcher's query bar and
                     // caret. Other kinds never collect a query.
-                    query: (self.is_appearance_picker() || matches!(kind, ListKind::NotificationSearch | ListKind::Clipboard | ListKind::Wallpaper | ListKind::Music | ListKind::Video))
+                    query: (self.is_appearance_picker() || matches!(kind, ListKind::NotificationSearch(_) | ListKind::Clipboard | ListKind::Wallpaper | ListKind::Music | ListKind::Video))
                         .then(|| query.clone()),
                     selected: if prompt.is_none() { slice.selected(*selected) } else { None },
                     items,
@@ -6567,7 +6684,7 @@ impl SystemUiState {
                             (false, false) => "↑/↓ select a copy   Ctrl+U clear filter   Esc close",
                         }.into()
                     } else if kind.notifications() && prompt.is_none() {
-                        let searching = *kind == ListKind::NotificationSearch;
+                        let searching = matches!(kind,ListKind::NotificationSearch(_));
                         let selected_row = rows.get(*selected).map(|row| &row.data);
                         let mut hint = match selected_row {
                             None if searching && !rows.is_empty() => "Up/Down select a result   Esc end search   Ctrl+U clear filter",
@@ -6686,7 +6803,7 @@ impl SystemUiState {
         {
             return monitor_layout_overlay(entries, *selected, *reference, message);
         }
-        let parts = self.build_overlay_parts(false);
+        let parts = self.overlay_parts();
         if !parts.title.is_empty() || !parts.items.is_empty() {
             let mut out = format!("{}\n\n", parts.title);
             if let Some(query) = &parts.query {
@@ -6699,6 +6816,23 @@ impl SystemUiState {
                     " "
                 };
                 let _ = writeln!(out, "{marker} {item}");
+                if parts.selected == Some(row)
+                    && self.notice_view().is_some_and(|v| v.capacity.is_some())
+                    && let Some(ListRow {
+                        data:
+                            RowData::Notification {
+                                actions, cursor, ..
+                            },
+                        ..
+                    }) = self.selected_notification_row()
+                    && !actions.is_empty()
+                {
+                    let _ = writeln!(
+                        out,
+                        "  {}",
+                        super::notifications::action_strip(actions, *cursor)
+                    );
+                }
             }
             let _ = write!(out, "\n{}", parts.hint);
             out
@@ -7213,6 +7347,7 @@ fn scan_desktop_dir(
             if seen.contains(&name) {
                 continue;
             }
+            let comment = labels.comment;
             let (label, aliases) = labels.resolve(&name);
             if label.trim().is_empty() {
                 continue;
@@ -7230,6 +7365,10 @@ fn scan_desktop_dir(
                 entry.sort_key = label.to_lowercase();
                 entry.display_name = Some(label);
             }
+            entry.description = comment.map(|(_, raw)| {
+                let value = decode_desktop_string_escapes(raw);
+                launcher_results::detail_line(value.trim(), 160)
+            });
             entry.aliases = aliases;
             entry.desktop_id = desktop_id;
             entry.startup_wm_class = startup_wm_class;
@@ -7279,6 +7418,7 @@ fn desktop_locale_order(locale: &str) -> Vec<String> {
 struct DesktopLabels<'a> {
     name: Option<(usize, &'a str)>,
     generic: Option<(usize, &'a str)>,
+    comment: Option<(usize, &'a str)>,
     keywords: Option<(usize, &'a str)>,
     aliases: Vec<String>,
 }
@@ -7295,11 +7435,15 @@ impl<'a> DesktopLabels<'a> {
             }
             // Untranslated GenericName and Keywords are the last fallback
             // if the requested language has no matching field.
-            None => (key, (!locales.is_empty()).then_some(locales.len())),
+            None => (
+                key,
+                (key == "Comment" || !locales.is_empty()).then_some(locales.len()),
+            ),
         };
         let selected = match field {
             "Name" => &mut self.name,
             "GenericName" => &mut self.generic,
+            "Comment" => &mut self.comment,
             "Keywords" => &mut self.keywords,
             _ => return,
         };
@@ -7309,7 +7453,7 @@ impl<'a> DesktopLabels<'a> {
         {
             *selected = Some((rank, value));
         }
-        if self.aliases.len() < MAX_DESKTOP_SEARCH_ALIASES {
+        if field != "Comment" && self.aliases.len() < MAX_DESKTOP_SEARCH_ALIASES {
             if field == "Keywords" {
                 push_desktop_keyword_aliases(&mut self.aliases, value);
             } else {
@@ -7958,7 +8102,7 @@ mod tests {
             .collect();
         let mut panel = SystemUiState::ListPanel {
             list_scroll: None,
-            kind: ListKind::Notifications,
+            kind: ListKind::Notifications(Default::default()),
             rows,
             source_rows: None,
             row_icons: (0..30).map(|i| Some(format!("icon-{i}"))).collect(),
@@ -9225,6 +9369,7 @@ mod tests {
             armed: false,
             shell_hub: true,
             visible_lines: SHELL_HUB_VISIBLE_LINES,
+            grid: None,
         };
 
         let wide = panel.overlay_parts();
@@ -9263,6 +9408,7 @@ mod tests {
             armed: false,
             shell_hub: true,
             visible_lines: SHELL_HUB_VISIBLE_LINES,
+            grid: None,
         };
 
         // SOUND & DISPLAY heading, Volume, SYSTEM heading, Battery.
@@ -9290,7 +9436,7 @@ mod tests {
         };
         let mut panel = SystemUiState::ListPanel {
             list_scroll: None,
-            kind: ListKind::Notifications,
+            kind: ListKind::Notifications(Default::default()),
             rows: vec![
                 row(
                     1,
@@ -9358,7 +9504,7 @@ mod tests {
             .collect();
         let mut panel = SystemUiState::ListPanel {
             list_scroll: None,
-            kind: ListKind::Notifications,
+            kind: ListKind::Notifications(Default::default()),
             rows,
             row_icons: Vec::new(),
             source_rows: None,
@@ -10951,6 +11097,7 @@ mod tests {
             length_us: Some(245_000_000),
             players: Vec::new(),
             player_details: Vec::new(),
+            art_path: None,
         };
         let state = SystemUiState::control_center(&ControlCenterInputs {
             media: Some(&media),
@@ -11649,7 +11796,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(
             root.join("tool.desktop"),
-            "[Desktop Entry]\nName=Original\nName[fr]=Éditeur\\s%k\nGenericName=Writer\nExec=tool %c\n",
+            "[Desktop Entry]\nName=Original\nName[fr]=Éditeur\\s%k\nGenericName=Writer\nComment[fr]=Écrire ici\nComment=Write here\nExec=tool %c\n",
         )
         .unwrap();
         let mut entries = Vec::new();
@@ -11670,6 +11817,7 @@ mod tests {
                 state.push_char(ch);
             }
             assert_eq!(state.overlay_parts().items[0], "Éditeur %k");
+            assert_eq!(state.launcher_detail().unwrap().body, "Écrire ici");
             let choice = state.selected_launch().unwrap();
             assert_eq!(choice.id, "Original");
             assert_eq!(choice.command, ["tool", "Éditeur %k"]);
@@ -12708,7 +12856,7 @@ Keywords=action-only;
             .collect();
         let mut panel = SystemUiState::ListPanel {
             list_scroll: None,
-            kind: ListKind::Notifications,
+            kind: ListKind::Notifications(Default::default()),
             rows,
             row_icons: icons,
             source_rows: None,
@@ -12802,7 +12950,7 @@ Keywords=action-only;
         // Newest first: [N3, N2, N1], with N2 highlighted on its "Later" button.
         let mut panel = SystemUiState::ListPanel {
             list_scroll: None,
-            kind: ListKind::Notifications,
+            kind: ListKind::Notifications(Default::default()),
             rows: vec![row(3), row(2), row(1)],
             row_icons: vec![None, None, None],
             source_rows: None,
@@ -13456,6 +13604,7 @@ Keywords=action-only;
             length_us: Some(245_000_000),
             players: Vec::new(),
             player_details: Vec::new(),
+            art_path: None,
         }
     }
 
@@ -13985,6 +14134,7 @@ Keywords=action-only;
             position_us: None,
             length_us: None,
             players: vec!["spotify".into(), "mpv".into(), "firefox".into()],
+            art_path: None,
             player_details: vec![
                 crate::jwm::features::PlayerDetail {
                     player: "spotify".into(),
@@ -14066,6 +14216,7 @@ Keywords=action-only;
             length_us: None,
             players: vec!["spotify".into(), "mpv".into()],
             player_details: Vec::new(),
+            art_path: None,
         };
         let panel = SystemUiState::media_players_picker(&state);
         let parts = panel.overlay_parts();
@@ -14141,5 +14292,53 @@ Keywords=action-only;
         assert!((swatches[0].surface[2] - 246.0 / 255.0).abs() < 1e-5);
         assert_eq!(swatches[1].row, 1);
         assert_eq!(swatches[1].surface[0], 1.0);
+    }
+
+    #[test]
+    fn clipboard_detail_follows_deep_search_hits_without_changing_the_copy() {
+        let text = format!("{}\n  target 项目\n  next line", "先前的文字\n".repeat(256));
+        let history = clipboard_history(&[&text]);
+        let mut picker = SystemUiState::clipboard_picker(&history);
+        for ch in "项目".chars() {
+            picker.push_clipboard_query(ch, &history);
+        }
+        assert_eq!(
+            picker.clipboard_detail(&history).unwrap().body,
+            "…  target 项目\n  next line"
+        );
+        picker.clear_clipboard_query(&history);
+        assert!(
+            picker
+                .clipboard_detail(&history)
+                .unwrap()
+                .body
+                .starts_with("先前的文字")
+        );
+        assert_eq!(picker.selected_clipboard(), Some(0));
+    }
+
+    #[test]
+    fn clipboard_detail_tracks_identity_and_hides_for_confirmation() {
+        use crate::jwm::features::{ClipboardHistory, clipboard::ClipboardClearScope};
+        let mut history = ClipboardHistory::new();
+        history.record("older copy", 1);
+        history.record("#3b82f6", 2);
+        let mut picker = SystemUiState::clipboard_picker(&history);
+        assert_eq!(picker.clipboard_detail(&history).unwrap().category, "Color");
+        history.record("new arrival", 3);
+        assert_eq!(picker.clipboard_detail(&history).unwrap().category, "Color");
+        history.remove(1);
+        assert!(picker.clipboard_detail(&history).is_none());
+        picker.refresh_clipboard(&history);
+        assert!(picker.clipboard_detail(&history).is_none());
+        picker.move_selection(1);
+        assert!(picker.clipboard_detail(&history).is_some());
+        picker.request_clipboard_clear(&history, ClipboardClearScope::All);
+        assert!(picker.clipboard_detail(&history).is_none());
+        assert!(
+            SystemUiState::clipboard_picker(&ClipboardHistory::new())
+                .clipboard_detail(&history)
+                .is_none()
+        );
     }
 }

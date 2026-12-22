@@ -951,6 +951,8 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         if disabling_expose {
             self.expose_active = false;
+            self.expose_shelf = None;
+            self.expose_transfer = None;
             self.expose_entries.clear();
             self.expose_opacity = 0.0;
             self.expose_start = None;

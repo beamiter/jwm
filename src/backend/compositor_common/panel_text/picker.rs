@@ -101,6 +101,7 @@ impl PickerLabels {
                 (ty + (sizes.title.1 - ch) * 0.5).round(),
             ));
         }
+        let right = layout.list_right.unwrap_or(right);
         let pitch = layout.row_height;
         let (kw, kh) = self.keys;
         let metadata = kind == SystemUiPicker::Clipboard;

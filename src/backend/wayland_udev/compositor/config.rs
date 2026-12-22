@@ -341,6 +341,9 @@ impl WaylandCompositor {
         if self.monitor_shades == shades {
             return;
         }
+        if !shades.is_empty() && !self.expose_active {
+            self.clear_expose_state_immediate();
+        }
         self.monitor_shades = shades.to_vec();
         self.force_full_redraw();
     }
@@ -363,24 +366,17 @@ impl WaylandCompositor {
                     || old.locked != new.locked
                     || old.monitor_lock != new.monitor_lock
         );
-        let text_changed = match (self.system_ui.as_deref(), overlay.as_ref()) {
-            (Some(old), Some(new)) => {
-                old.title != new.title
-                    || old.query != new.query
-                    || old.query_prompt != new.query_prompt
-                    || old.picker_metrics() != new.picker_metrics()
-                    || old.reserved_digits != new.reserved_digits
-                    || old.row_details != new.row_details
-                    || old.preview_actions != new.preview_actions
-                    || old.items != new.items
-                    || old.hint != new.hint
-                    || viewport_changed
-            }
-            (None, None) => false,
-            _ => true,
-        };
+        let (text_changed, detail_changed) =
+            crate::backend::compositor_common::panel_text::invalidations(
+                self.system_ui.as_deref(),
+                overlay.as_ref(),
+                viewport_changed,
+            );
+        self.sysui_detail_dirty |= detail_changed;
         self.sysui_text_dirty |= text_changed;
-        if text_changed {
+        if text_changed
+            || (detail_changed && overlay.as_ref().is_some_and(|ui| ui.notices().is_some()))
+        {
             self.system_ui_hit_geometry = None;
             self.system_ui_hovered = None;
             self.system_ui_buttons = Default::default();
@@ -430,7 +426,19 @@ impl WaylandCompositor {
         // A close or an identity change retires every texture without a GL
         // context: the next polled frame deletes them, and the dropped decode
         // receivers turn in-flight workers into no-ops.
-        if overlay.is_none() || identity_changed {
+        // The band is picked up only when it provably belongs to this overlay
+        // (a synthesized row set replaces the items after the parts were
+        // built); otherwise the panel keeps the text-only layout.
+        let had_row_icons = self.system_ui_row_icons.is_some();
+        let next_icons = overlay
+            .as_ref()
+            .and_then(|ui| crate::backend::compositor_common::row_icons::icons_for(&ui.items));
+        // Artwork is local to the current track. Retire even an in-flight
+        // decode when the player replaces its path without changing the title.
+        let cover_changed = overlay.as_ref().is_some_and(|ui| ui.hub().is_some())
+            && self.system_ui_row_icons != next_icons;
+        self.sysui_text_dirty |= cover_changed;
+        if overlay.is_none() || identity_changed || cover_changed {
             self.retired_system_ui_row_icons.extend(
                 self.system_ui_row_icon_cache
                     .clear()
@@ -438,13 +446,7 @@ impl WaylandCompositor {
                     .map(|(texture, _, _)| texture),
             );
         }
-        // The band is picked up only when it provably belongs to this overlay
-        // (a synthesized row set replaces the items after the parts were
-        // built); otherwise the panel keeps the text-only layout.
-        let had_row_icons = self.system_ui_row_icons.is_some();
-        self.system_ui_row_icons = overlay
-            .as_ref()
-            .and_then(|ui| crate::backend::compositor_common::row_icons::icons_for(&ui.items));
+        self.system_ui_row_icons = next_icons;
         if self.system_ui_row_icons.is_some() != had_row_icons {
             // The icon column changes the width the items text must fit, so
             // the text re-rasterizes even when the strings are unchanged.
@@ -566,9 +568,10 @@ impl WaylandCompositor {
         };
         match self
             .system_ui_hit_geometry
-            .map(|geometry| geometry.hit_test(x, y))
+            .map(|geometry| geometry.panel_hit(x, y, self.system_ui.as_deref()))
         {
             Some(Hit::Panel) => SystemUiHitTarget::Panel,
+            Some(Hit::Notice(button)) => SystemUiHitTarget::Notice(button),
             Some(Hit::Query) => SystemUiHitTarget::Query,
             Some(Hit::QueryClear) => SystemUiHitTarget::QueryClear,
             Some(Hit::PreviewAction(action)) => SystemUiHitTarget::PreviewAction(action),
@@ -1286,6 +1289,8 @@ impl WaylandCompositor {
 
     fn clear_expose_state_immediate(&mut self) {
         self.expose_active = false;
+        self.expose_shelf = None;
+        self.expose_transfer = None;
         self.expose_opacity = 0.0;
         self.expose_entries.clear();
         self.expose_start = None;
@@ -1390,6 +1395,24 @@ impl WaylandCompositor {
         self.overview_monitor = (x, y, w, h);
     }
 
+    pub(crate) fn set_expose_shelf(
+        &mut self,
+        shelf: Option<std::sync::Arc<crate::backend::compositor_common::expose::shelf::Shelf>>,
+    ) {
+        self.expose_shelf = shelf;
+        self.expose_transfer = None;
+    }
+
+    pub(crate) fn set_expose_transfer(
+        &mut self,
+        cue: Option<crate::backend::compositor_common::expose::TransferCue>,
+    ) {
+        if self.expose_active && self.expose_transfer != cue {
+            self.expose_transfer = cue;
+            self.needs_render = true;
+        }
+    }
+
     pub(crate) fn set_expose_mode(
         &mut self,
         active: bool,
@@ -1408,11 +1431,26 @@ impl WaylandCompositor {
                 return;
             }
 
-            self.expose_entries = crate::backend::compositor_common::expose::build_expose_entries(
-                self.screen_w as f32,
-                self.screen_h as f32,
+            let motion = crate::config::CONFIG.load().motion_enabled();
+            let previous = if self.expose_active {
+                self.expose_entries.as_slice()
+            } else {
+                &[]
+            };
+            self.expose_opacity = if !motion {
+                1.
+            } else if previous.is_empty() {
+                0.
+            } else {
+                self.expose_opacity
+            };
+            self.expose_entries = crate::backend::compositor_common::expose::rebuild(
+                [self.screen_w as f32, self.screen_h as f32],
                 self.expose_gap,
                 windows,
+                previous,
+                self.expose_shelf.as_deref(),
+                motion,
             );
             // A new entry set is the only thing that can invalidate a label:
             // the text lives in the entry and the raster is fitted to the
@@ -1422,10 +1460,16 @@ impl WaylandCompositor {
             self.expose_titles_dirty = true;
 
             self.expose_active = true;
-            self.expose_opacity = 0.0;
             self.expose_start = Some(std::time::Instant::now());
         } else {
             self.expose_active = false;
+            self.expose_shelf = None;
+            self.expose_transfer = None;
+            if !crate::config::CONFIG.load().motion_enabled() {
+                self.expose_entries.clear();
+                self.expose_opacity = 0.;
+                self.force_full_damage_next = true;
+            }
             self.expose_start = Some(std::time::Instant::now());
         }
         self.needs_render = true;
@@ -3014,16 +3058,7 @@ impl WaylandCompositor {
 
     /// Expose click - find which window was clicked
     pub(crate) fn expose_click(&self, x: f32, y: f32) -> Option<u64> {
-        for entry in &self.expose_entries {
-            if x >= entry.current_x
-                && x <= entry.current_x + entry.current_w
-                && y >= entry.current_y
-                && y <= entry.current_y + entry.current_h
-            {
-                return Some(entry.id);
-            }
-        }
-        None
+        self.expose_hit_test(x, y)
     }
 
     /// Tick expose animation via the shared platform-neutral implementation.

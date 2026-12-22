@@ -10289,6 +10289,374 @@ fn wayland_appearance_actions_have_visible_labels_and_retire_their_targets() {
     }
 }
 
+#[test]
+fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_texture() {
+    use crate::backend::api::{
+        PickerDetail, ScrollWindow, SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiPicker,
+        SystemUiViewport,
+    };
+    use crate::backend::compositor_common::{
+        dynamic_island::IslandDock, panel_text, system_ui_panel as panel,
+    };
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = smithay::backend::renderer::gles::ffi::Gles2::load_with(|symbol| {
+        egl::get_proc_address(symbol) as *const c_void
+    });
+    const W: i32 = 1440;
+    const H: i32 = 1080;
+    const SCALE: f32 = 1.5;
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+        let mut overlay = SystemUiOverlay {
+            title: "Clipboard".into(),
+            query: Some(String::new()),
+            query_prompt: Some("Search copies"),
+            items: vec!["Red".into(), "Blue".into()],
+            selected: Some(0),
+            hint: "Enter copy".into(),
+            picker: Some(SystemUiPicker::Clipboard),
+            scroll: Some(ScrollWindow {
+                first: 0,
+                visible: 2,
+                total: 2,
+            }),
+            viewport: SystemUiViewport::fullscreen(W, H),
+            content_scale: Some(SCALE),
+            picker_detail: Some(PickerDetail {
+                category: "Color",
+                title: "Red".into(),
+                body: "#FF0000".into(),
+                caption: "100% opacity".into(),
+                color: Some([1., 0., 0., 1.]),
+            }),
+            ..Default::default()
+        };
+        let render = |compositor: &mut super::WaylandCompositor| {
+            compositor.force_full_redraw();
+            assert!(compositor.render_frame(&gl, &[], None, false, false, false, None, false));
+            read_fbo_frame(&gl, compositor.output_fbo, W, H)
+        };
+        compositor.set_system_ui(Some(overlay.clone()));
+        render(&mut compositor);
+        let dims = |slot: usize| {
+            compositor.sysui_textures[slot]
+                .map_or((0., 0.), |(_, w, h)| (w as f32 / SCALE, h as f32 / SCALE))
+        };
+        let raw = panel::SectionSizes {
+            title: dims(0),
+            query: (
+                panel_text::field_width(&overlay, dims(1).0, dims(panel_text::TRAILING).0),
+                dims(1).1,
+            ),
+            items: dims(2),
+            hint: dims(3),
+            row_icons: 0.,
+        };
+        let viewport = [0., 0., W as f32 / SCALE, H as f32 / SCALE];
+        let panes = panel::PickerPanes::new(&overlay, viewport);
+        assert!(panes.detail_width().is_some());
+        let (width, height) = panes.target_size(&raw, viewport[2], 0.);
+        compositor.system_ui_island.advance_with_motion(
+            std::time::Instant::now(),
+            width,
+            height,
+            false,
+        );
+        let before = render(&mut compositor);
+        let cached_list = compositor.sysui_textures[2];
+        let card = IslandDock::for_bar(None, viewport).contained_rect(width, height, 0.);
+        let layout = panes.layout(card, &raw, &overlay, overlay.selected);
+        let detail = layout.detail_frame.expect("visible detail pane");
+        let center = (
+            (detail[0] + detail[2] * 0.5) * SCALE,
+            (detail[1] + detail[3] * 0.5) * SCALE,
+        );
+        assert_eq!(
+            compositor.system_ui_hit_test(center.0 as f64, center.1 as f64),
+            Hit::Panel
+        );
+        let [ix, iy] = layout.items.unwrap();
+        assert!(matches!(
+            compositor.system_ui_hit_test(
+                ((ix + 20.) * SCALE) as f64,
+                ((iy + layout.row_height * 0.5) * SCALE) as f64,
+            ),
+            Hit::Item(0, _)
+        ));
+        overlay.selected = Some(1);
+        overlay.picker_detail.as_mut().unwrap().color = Some([0., 0., 1., 1.]);
+        overlay.picker_detail.as_mut().unwrap().title = "Blue".into();
+        overlay.picker_detail.as_mut().unwrap().body = "#0000FF".into();
+        compositor.set_system_ui(Some(overlay));
+        let after = render(&mut compositor);
+        assert_eq!(compositor.sysui_textures[2], cached_list);
+        let mut changed = 0;
+        for y in (detail[1] * SCALE) as usize..((detail[1] + detail[3]) * SCALE) as usize {
+            for x in (detail[0] * SCALE) as usize..((detail[0] + detail[2]) * SCALE) as usize {
+                changed += usize::from(
+                    frame_pixel(&before, W as usize, H as usize, x, y)
+                        != frame_pixel(&after, W as usize, H as usize, x, y),
+                );
+            }
+        }
+        assert!(
+            changed > 100,
+            "selected detail did not update in the GLES frame"
+        );
+        assert!(
+            compositor
+                .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
+        );
+    }
+}
+
+#[test]
+fn wayland_notice_actions_keep_list_texture_at_fractional_scale() {
+    use crate::backend::api::{SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiViewport};
+    use crate::backend::compositor_common::{panel_text, system_ui_panel as panel};
+    use crate::jwm::features::notifications::{NotificationAction, NotificationRequest};
+    use crate::jwm::features::{NotificationCenter, SystemUiState};
+    use panel::notices::NoticeButton;
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = smithay::backend::renderer::gles::ffi::Gles2::load_with(|symbol| {
+        egl::get_proc_address(symbol) as *const c_void
+    });
+    const W: i32 = 1920;
+    const H: i32 = 1200;
+    const SCALE: f32 = 1.5;
+    let mut center = NotificationCenter::new();
+    let id = center.push(
+        &NotificationRequest {
+            app: "Build".into(),
+            summary: "Build complete".into(),
+            body: "The workspace is ready for review.".into(),
+            actions: vec![
+                NotificationAction {
+                    key: "open".into(),
+                    label: "Open".into(),
+                },
+                NotificationAction {
+                    key: "later".into(),
+                    label: "Later".into(),
+                },
+            ],
+            ..Default::default()
+        },
+        1,
+        false,
+    );
+    let config = crate::config::CONFIG.load();
+    let px = crate::backend::compositor_font::ui_font_pixel_size(config.system_ui_font());
+    let mut state = SystemUiState::notification_center(&center, 2);
+    let board = state.prepare_notices(&center, [1280., 800.], px).unwrap();
+    let parts = state.overlay_parts();
+    let mut overlay = SystemUiOverlay {
+        title: parts.title,
+        query: parts.query,
+        query_prompt: state.search_prompt(),
+        items: parts.items,
+        selected: parts.selected,
+        scroll: parts.scroll,
+        list_viewport: state.list_viewport(),
+        hint: board.hint(),
+        notice_board: Some(Box::new(board)),
+        viewport: SystemUiViewport::fullscreen(W, H),
+        content_scale: Some(SCALE),
+        ..Default::default()
+    };
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+        let render = |compositor: &mut super::WaylandCompositor| {
+            compositor.force_full_redraw();
+            assert!(compositor.render_frame(&gl, &[], None, false, false, false, None, false));
+            read_fbo_frame(&gl, compositor.output_fbo, W, H)
+        };
+        compositor.set_system_ui(Some(overlay.clone()));
+        render(&mut compositor);
+        let dims = |i: usize| {
+            compositor.sysui_textures[i]
+                .map_or((0., 0.), |(_, w, h)| (w as f32 / SCALE, h as f32 / SCALE))
+        };
+        let raw = panel::SectionSizes {
+            title: dims(0),
+            query: (
+                panel_text::field_width(&overlay, dims(1).0, dims(panel_text::TRAILING).0),
+                dims(1).1,
+            ),
+            items: dims(2),
+            hint: dims(3),
+            row_icons: 0.,
+        };
+        let sizes = panel::visible_section_sizes(raw, overlay.items.len(), overlay.list_viewport);
+        let panes = panel::PickerPanes::new(&overlay, [0., 0., 1280., 800.]);
+        let (w, h) = panes.target_size(&sizes, 1280., 0.);
+        compositor
+            .system_ui_island
+            .advance_with_motion(std::time::Instant::now(), w, h, false);
+        let before = render(&mut compositor);
+        let cached = compositor.sysui_textures[2];
+        let mut targets = [None, None];
+        for y in 0..H {
+            for x in 0..W {
+                if let Hit::Notice(NoticeButton::Action(actual, index)) =
+                    compositor.system_ui_hit_test(x as f64, y as f64)
+                {
+                    if actual == id && index < 2 {
+                        targets[index].get_or_insert((x, y));
+                    }
+                }
+            }
+        }
+        let (x, y) = targets[0].expect("first action target");
+        let (other, _) = targets[1].expect("second action target");
+        let mut gap = false;
+        for px in x..other {
+            gap |= compositor.system_ui_hit_test(px as f64, (y + 5) as f64) == Hit::Panel;
+        }
+        assert!(gap, "buttons have an inert gutter");
+        overlay
+            .notice_board
+            .as_mut()
+            .unwrap()
+            .current
+            .as_mut()
+            .unwrap()
+            .cursor = 1;
+        compositor.set_system_ui(Some(overlay));
+        let after = render(&mut compositor);
+        assert_eq!(cached, compositor.sysui_textures[2]);
+        assert!(
+            before.iter().zip(&after).filter(|(a, b)| a != b).count() > 100,
+            "action focus must change pixels"
+        );
+        assert!(
+            compositor
+                .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
+        );
+    }
+}
+
+/// Real GLES output uses the same logical tile map at fractional scale.
+#[test]
+fn wayland_hub_tiles_keep_hits_and_textures_at_fractional_scale() {
+    use crate::backend::api::{SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiViewport};
+    use crate::backend::compositor_common::system_ui_panel::hub::Role;
+    use crate::backend::compositor_common::{dynamic_island::IslandDock, system_ui_panel as panel};
+    use crate::jwm::features::system_ui::{ControlCenterInputs, SystemUiState};
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = smithay::backend::renderer::gles::ffi::Gles2::load_with(|symbol| {
+        egl::get_proc_address(symbol) as *const c_void
+    });
+    const SCALE: f32 = 1.5;
+    const W: i32 = 1920;
+    const H: i32 = 1200;
+    let config = crate::config::CONFIG.load();
+    let font = config.system_ui_font();
+    let px = crate::backend::compositor_font::ui_font_pixel_size(font);
+    let mut state = SystemUiState::control_center(&ControlCenterInputs {
+        shell_hub: true,
+        volume: Some((55, false)),
+        brightness: Some(80),
+        ..Default::default()
+    });
+    state.prepare_hub_grid([1280., 800.], SCALE, font, px, None);
+    let grid = state.hub_grid().expect("room for the hub").clone();
+    let parts = state.overlay_parts();
+    let mut overlay = SystemUiOverlay {
+        title: parts.title,
+        items: parts.items,
+        selected: parts.selected,
+        hint: "Arrow keys navigate".into(),
+        control_center: true,
+        hub_grid: Some(grid.clone()),
+        viewport: SystemUiViewport::fullscreen(W, H),
+        content_scale: Some(SCALE),
+        ..Default::default()
+    };
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+        let render = |compositor: &mut super::WaylandCompositor| {
+            compositor.force_full_redraw();
+            assert!(compositor.render_frame(&gl, &[], None, false, false, false, None, false));
+            read_fbo_frame(&gl, compositor.output_fbo, W, H)
+        };
+        compositor.set_system_ui(Some(overlay.clone()));
+        render(&mut compositor);
+        let dims = |slot: usize| {
+            compositor.sysui_textures[slot]
+                .map_or((0., 0.), |(_, w, h)| (w as f32 / SCALE, h as f32 / SCALE))
+        };
+        let raw = panel::SectionSizes {
+            title: dims(0),
+            items: dims(2),
+            hint: dims(3),
+            ..Default::default()
+        };
+        let (width, height) = panel::target_size(&raw, 1280., 0.);
+        compositor.system_ui_island.advance_with_motion(
+            std::time::Instant::now(),
+            width,
+            height,
+            false,
+        );
+        let before = render(&mut compositor);
+        let cached = compositor.sysui_textures[2];
+        let card =
+            IslandDock::for_bar(None, [0., 0., 1280., 800.]).contained_rect(width, height, 0.);
+        let origin = panel::contents(card, &raw, overlay.items.len(), overlay.selected, None)
+            .items
+            .unwrap();
+        let hit = |x: f32, y: f32| {
+            compositor.system_ui_hit_test(
+                ((origin[0] + x) * SCALE) as f64,
+                ((origin[1] + y) * SCALE) as f64,
+            )
+        };
+        let mut columns = [false; 2];
+        let mut first = None;
+        for (index, tile) in grid
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, tile)| tile.role != Role::Heading)
+        {
+            let [x, y, w, h] = tile.rect;
+            assert!(matches!(hit(x+w*0.5,y+h*0.5),Hit::Item(actual,_) if actual==index));
+            columns[usize::from(x > 0.)] = true;
+            if overlay.selected != Some(index) {
+                first.get_or_insert(index);
+            }
+        }
+        assert_eq!(columns, [true, true]);
+        let left = grid
+            .tiles
+            .iter()
+            .find(|tile| matches!(tile.role, Role::Route(_)))
+            .unwrap()
+            .rect;
+        assert_eq!(
+            hit(left[0] + left[2] + 10., left[1] + left[3] * 0.5),
+            Hit::Panel
+        );
+        overlay.selected = first;
+        compositor.set_system_ui(Some(overlay));
+        let after = render(&mut compositor);
+        assert_eq!(compositor.sysui_textures[2], cached);
+        assert!(before.chunks_exact(4).any(|pixel| pixel[0] != pixel[2]));
+        assert_eq!(before.len(), after.len());
+        assert!(
+            compositor
+                .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
+        );
+    }
+}
+
 /// Fractional list motion reuses the text bitmap, clips the moving rows, and
 /// leaves the query, status row and footer at exactly the same screen pixels.
 #[test]
@@ -10568,6 +10936,99 @@ fn wayland_recording_veil_blends_after_the_capture_disabled_blending() {
 /// An exposé thumbnail of a transparent `has_alpha` client must show the
 /// scrim through it. Drawn with a positive (alpha-forcing) opacity, the
 /// window program painted it as an opaque black card.
+/// Transfer cues reuse labels while moving the live texture into the painted destination.
+#[test]
+fn wayland_expose_transfer_paints_shelf_without_rebuilding_labels() {
+    use crate::backend::api::TagsGridCell;
+    use crate::backend::compositor_common::expose::{TransferCue, shelf::Shelf};
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = smithay::backend::renderer::gles::ffi::Gles2::load_with(|symbol| {
+        egl::get_proc_address(symbol) as *const c_void
+    });
+    const W: i32 = 960;
+    const H: i32 = 720;
+    let cells = (0..4)
+        .map(|i| TagsGridCell {
+            tag_index: i,
+            output_number: Some(0),
+            windows: Vec::new(),
+            occupied: i == 0,
+            urgent: false,
+            active: i == 0,
+        })
+        .collect();
+    let shelf =
+        std::sync::Arc::new(Shelf::new([0., 0., W as f32, H as f32], cells, 4, 18.).unwrap());
+    let destination = shelf.geometry.cells[1].frame;
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+        compositor.expose_enabled = true;
+        compositor.inactive_dim = 1.;
+        compositor.inactive_desaturate = 0.;
+        compositor.border_enabled = false;
+        compositor.shadow_enabled = false;
+        let red = create_element_texture(&gl, 32, 24, &[220u8, 30, 40, 255].repeat(32 * 24));
+        let blue = create_element_texture(&gl, 32, 24, &[30u8, 50, 220, 255].repeat(32 * 24));
+        insert_opaque_test_window(&mut compositor, 1, red, 32, 24);
+        insert_opaque_test_window(&mut compositor, 2, blue, 32, 24);
+        compositor.set_expose_shelf(Some(shelf));
+        compositor.set_expose_mode(
+            true,
+            vec![
+                (1, 50, 50, 320, 240, "Red document".into()),
+                (2, 400, 50, 320, 240, "Blue document".into()),
+            ],
+        );
+        compositor.expose_opacity = 1.;
+        for entry in &mut compositor.expose_entries {
+            entry.current_x = entry.target_x;
+            entry.current_y = entry.target_y;
+            entry.current_w = entry.target_w;
+            entry.current_h = entry.target_h;
+        }
+        let render = |compositor: &mut super::WaylandCompositor| {
+            compositor.force_full_redraw();
+            assert!(compositor.render_frame(&gl, &[], None, false, false, false, None, false));
+            read_fbo_frame(&gl, compositor.output_fbo, W, H)
+        };
+        let before = render(&mut compositor);
+        let titles = compositor.expose_title_textures.clone();
+        assert_eq!(
+            titles.len(),
+            9,
+            "two titles, four destinations and three interaction hints"
+        );
+        assert!(titles.iter().all(|slot| slot.0 != 0));
+        compositor.set_expose_transfer(Some(TransferCue {
+            source: 0,
+            target: Some(1),
+            pointer: None,
+        }));
+        let after = render(&mut compositor);
+        assert_eq!(titles, compositor.expose_title_textures);
+        let [x, y, w, h] = destination;
+        let point = ((x + w * 0.5) as usize, (y + h * 0.5) as usize);
+        let old = frame_pixel(&before, W as usize, H as usize, point.0, point.1);
+        let new = frame_pixel(&after, W as usize, H as usize, point.0, point.1);
+        assert_ne!(old, new, "destination receives the live proxy");
+        assert!(
+            new[0] > new[2] + 40,
+            "red source must be visible at its target: {new:?}"
+        );
+        compositor.set_expose_mode(false, Vec::new());
+        assert!(compositor.expose_transfer.is_none());
+        assert!(compositor.expose_shelf.is_none());
+        gl.DeleteTextures(1, &red);
+        gl.DeleteTextures(1, &blue);
+        assert!(
+            compositor
+                .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
+        );
+    }
+}
+
 #[test]
 fn wayland_expose_thumbnail_of_a_transparent_window_is_not_black() {
     let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {

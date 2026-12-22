@@ -757,7 +757,7 @@ fn srgb_luminance(rgb: [f32; 3]) -> f32 {
     0.2126 * decode(rgb[0]) + 0.7152 * decode(rgb[1]) + 0.0722 * decode(rgb[2])
 }
 
-fn ink_luminance(ink: [u8; 4]) -> f32 {
+pub(super) fn ink_luminance(ink: [u8; 4]) -> f32 {
     srgb_luminance([
         f32::from(ink[0]) / 255.0,
         f32::from(ink[1]) / 255.0,

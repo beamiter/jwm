@@ -2,9 +2,14 @@
 //! texture lifetime and upload; fitting, typography and field affordances
 //! are shared. Positions and text budgets always use logical pixels.
 
+mod detail;
+mod hub;
+mod notices;
 mod picker;
 mod search;
+mod surface;
 
+pub(crate) use detail::{Detail, selected_image};
 pub(crate) use picker::PickerLabels;
 
 use super::{row_icons, system_ui_panel as panel, ui_theme};
@@ -14,7 +19,8 @@ use panel::{PanelContents, Size};
 pub(crate) const TRAILING: usize = 4;
 pub(crate) const BUTTON_START: usize = TRAILING + 1;
 pub(crate) const ROW_LABELS: usize = BUTTON_START + 3;
-pub(crate) const SLOTS: usize = ROW_LABELS + 2;
+const DETAIL_START: usize = ROW_LABELS + 2;
+pub(crate) const SLOTS: usize = DETAIL_START + detail::SLOTS;
 type Bitmap = (Vec<u8>, u32, u32);
 
 fn has_clear(overlay: &SystemUiOverlay) -> bool {
@@ -170,6 +176,58 @@ fn row_pitch(overlay: &SystemUiOverlay, height: f32, size: f32, ui: &ui_theme::U
         .max(1.0)
 }
 
+/// A new split changes the row width and hit map. Moving within it
+/// changes the independent detail textures only.
+pub(crate) fn invalidations(
+    old: Option<&SystemUiOverlay>,
+    new: Option<&SystemUiOverlay>,
+    viewport_changed: bool,
+) -> (bool, bool) {
+    match (old, new) {
+        (Some(old), Some(new)) => {
+            let full = viewport_changed
+                || old.title != new.title
+                || old.query != new.query
+                || old.query_prompt != new.query_prompt
+                || old.picker_metrics() != new.picker_metrics()
+                || old.picker_detail.is_some() != new.picker_detail.is_some()
+                || old.reserved_digits != new.reserved_digits
+                || old.row_details != new.row_details
+                || old.preview_actions != new.preview_actions
+                || old.hub_grid != new.hub_grid
+                || old.notices().map(|b| (&b.metrics, &b.rows))
+                    != new.notices().map(|b| (&b.metrics, &b.rows))
+                || old.items != new.items
+                || old.hint != new.hint;
+            let notices = match (old.notices(), new.notices()) {
+                (Some(a), Some(b)) => !a.same_detail(b),
+                (None, None) => false,
+                _ => true,
+            };
+            (full, old.picker_detail != new.picker_detail || notices)
+        }
+        (None, None) => (false, false),
+        _ => (true, true),
+    }
+}
+
+/// Changing the highlight must not invalidate the list, hit map, or
+/// search-field textures. Empty slots retire superseded details.
+pub(crate) fn updates<F: Fn(&str) -> bool>(
+    overlay: &SystemUiOverlay,
+    viewport: panel::Rect,
+    scale: f32,
+    icons: Option<&[Option<String>]>,
+    uploaded: F,
+    full: bool,
+) -> impl Iterator<Item = (usize, Bitmap)> + use<F> {
+    full.then(|| rasterize(overlay, viewport, scale, icons, uploaded))
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .chain((DETAIL_START..SLOTS).zip(detail::rasterize(overlay, viewport, scale)))
+}
+
 /// Upload one bitmap at a time. Large lists keep the rasterizer's allocation
 /// limit, and selection/scroll-only frames never reach this path.
 pub(crate) fn rasterize<F: Fn(&str) -> bool>(
@@ -193,17 +251,24 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     } else {
         (size, size, size)
     };
-    let content_width = panel::max_content_width(viewport[2]);
+    let mut content_width = panel::max_content_width(viewport[2]);
     let mut query_width = panel::max_query_text_width(viewport[2]);
+    if let Some(board) = overlay.notices() {
+        content_width = board.metrics.content_width() as u32;
+        query_width = query_width.min(content_width.saturating_sub(24));
+    }
     let clear = has_clear(overlay) && content_width >= 2 * panel::QUERY_CLEAR_SLOT as u32;
     if clear {
         query_width = query_width.saturating_sub(panel::QUERY_CLEAR_SLOT as u32);
     }
-    let items_width = content_width.saturating_sub(if icons.is_some() {
-        panel::ROW_ICON_SLOT as u32
-    } else {
-        0
-    });
+    let panes = panel::PickerPanes::new(overlay, viewport);
+    let items_width = panes
+        .list_width(content_width)
+        .saturating_sub(if icons.is_some() {
+            panel::ROW_ICON_SLOT as u32
+        } else {
+            0
+        });
     let fit = |s: &str, px: f32, width: u32| font::fit_ui_text_lines(s, &description, px, width);
     let title = fit(&overlay.title, title_size, content_width);
     let query = overlay.query.clone();
@@ -253,8 +318,30 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     let count_bitmap = raster_label(&count, hint_size, 0.0);
     let label_width = picker::reserved_width(label_bitmap.1 as f32 / scale);
     let items_width = items_width.saturating_sub(label_width.ceil() as u32);
-    let items = row_icons::items_text(&overlay.items, icons, uploaded);
-    let items = fit(&items, size, items_width);
+    let mut grid_bitmap = overlay.hub().map(|grid| {
+        let cover_loaded = grid
+            .media()
+            .and_then(|(i, _)| icons?.get(i)?.as_deref())
+            .is_some_and(&uploaded);
+        hub::raster(grid, &description, size, scale, cover_loaded)
+    });
+    if let Some(board) = overlay.notices() {
+        let icon_slot = if icons.is_some() {
+            panel::ROW_ICON_SLOT
+        } else {
+            0.
+        };
+        grid_bitmap = Some(notices::rows(board, &description, size, scale, icon_slot));
+    }
+    let items = if grid_bitmap.is_some() {
+        String::new()
+    } else {
+        fit(
+            &row_icons::items_text(&overlay.items, icons, uploaded),
+            size,
+            items_width,
+        )
+    };
     // The footer uses a full-text fallback on extremely narrow displays.
     // Never abbreviate a destructive decision to an ambiguous ellipsis.
     let labels = [
@@ -276,14 +363,20 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         };
         (label.to_owned(), hint_size, ui.item_ink, 0.)
     });
-    let hint = if overlay.picker == Some(crate::backend::api::SystemUiPicker::Clipboard)
-        && overlay.hint.starts_with("Ctrl+Tab ")
+    let hint = if (overlay.picker == Some(crate::backend::api::SystemUiPicker::Clipboard)
+        && overlay.hint.starts_with("Ctrl+Tab "))
+        || overlay.notices().is_some()
     {
         // Show only complete commands. A clipped bulk-delete label can lose
         // the distinction between keeping pins and clearing all history.
         let mut text = overlay.hint.as_str();
         while font::measure_ui_text_width(text, &description, hint_size) > content_width {
-            let Some((shorter, _)) = text.rsplit_once("  ") else {
+            let gap = if overlay.notices().is_some() {
+                "    "
+            } else {
+                "  "
+            };
+            let Some((shorter, _)) = text.rsplit_once(gap) else {
                 text = "";
                 break;
             };
@@ -305,7 +398,11 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     .chain(buttons)
     .enumerate()
     .map(move |(slot, (text, px, ink, pitch))| {
-        if slot == 1 && has_query {
+        if slot == 2
+            && let Some(bitmap) = grid_bitmap.take()
+        {
+            bitmap
+        } else if slot == 1 && has_query {
             search::raster(&text, &description, px, scale, query_width, ink)
         } else if slot == TRAILING && clear {
             clear_icon(ink, scale)
@@ -404,7 +501,7 @@ mod tests {
         for scale in [1.0, 1.5, 2.0] {
             let sections: Vec<_> =
                 rasterize(&overlay, [0.0, 0.0, 800.0, 600.0], scale, None, |_| false).collect();
-            assert_eq!(sections.len(), SLOTS);
+            assert_eq!(sections.len(), DETAIL_START);
             let (rgba, width, height) = &sections[TRAILING];
             assert_eq!(*width, (18.0 * scale) as u32);
             assert_eq!(width, height);

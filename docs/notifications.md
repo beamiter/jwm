@@ -89,16 +89,32 @@ card. A hovered card being replaced stays frozen under the pointer.
 
 ## Notification center
 
-`Alt+F11` (`notification_center`) opens the history as a material card, newest
-first: urgency icon, sending application, summary, body preview, and a compact
-age. The `[muted]` marker identifies notifications whose toast was suppressed
-when they arrived. A row may also lead with the sender's icon —
-the record's app name run through the same cached icon resolver the
-switcher's window rows use. App names are free-form sender strings rather
-than desktop ids, so misses are common; they are also safe, leaving the row
-text-only exactly as before.
+`Alt+F11` (`notification_center`) opens recent notifications, newest first.
+When the output has room, each card shows the sender, title and age beside
+a reading pane. Click **›** on a card to read it without opening or dismissing
+it. Clicking the card body still invokes its selected action or dismisses
+a notification with no actions. The reading pane shows the message kept in
+history, subject to the same text limits as before.
 
-Press `/` or `Ctrl+F` to search by sender, title and message. For example,
+Choose **Group by app** or press `G` to collect notifications by exact sender
+name. Groups follow the newest message in each group. Unknown or truncated
+sender names stay separate. The count beside a sender includes the messages
+hidden in its stack. Choose **Show** or press `E` to expand one sender,
+then **Collapse** or `E` to fold it again. **Recent** or `G` restores
+chronological order. The history on disk keeps its original order.
+
+Choose **Dismiss** for one notification. **Clear group** or `Ctrl+Delete`
+asks before removing every notification from the selected sender. Check
+the name and count, then confirm or press `Esc` to cancel. A history change
+cancels the question. Clearing a group is unavailable in search. The
+existing `C` shortcut clears the entire history immediately outside search.
+
+Short or narrow outputs use the compact scrolling list and its numbered
+action strip. The sender's app icon appears when the icon resolver finds
+one. A quiet marker identifies notifications whose toast was suppressed.
+
+Choose **Search** or press `/` or `Ctrl+F` to search individual messages
+by sender, title and body. For example,
 `backup completed` finds a message saying “Completed” from “Backup”.
 Terms match in any order, ignoring case. New and updated notifications
 are checked against the current filter. Use `Up` and `Down` to select a
@@ -155,13 +171,11 @@ the vertical or horizontal wheel browses history (Up/Down twins), and left-click
 click on a notification row selects that row and dismisses it in one shot —
 the pointer twin of `d` / `Delete`, not of `Enter`. A middle click on blank
 space (panel chrome, outside, or a miss) is inert. The numbered action strip
-is left-click only: a left click on a chip invokes that action directly —
-through the same pipeline as its digit key — with the hit geometry measured
-off the exact drawn string in the configured UI font, so the gutter and the
-gaps between chips are deliberate no-ops rather than near-misses that fire a
-neighbour. A middle click on the strip is likewise inert (chips do not
-dismiss). Hovering a chip moves the row's ✓ cursor onto it, so a following
-`Enter` or digit acts on what the pointer was over.
+is left-click only. In the reading pane, press and release the same
+button to run it. Dragging off the button or releasing over a different
+one cancels the action. The gaps between buttons are inert. A middle click on the strip is likewise inert (chips do not
+dismiss). Hovering a button moves the action cursor onto it, so a following
+`Enter` invokes it. Digit keys always refer to the numbered action.
 
 `Up`/`Down` always move *between* rows and `Left`/`Right` always move *within*
 the highlighted one — the same rule the control center and the calendar follow.

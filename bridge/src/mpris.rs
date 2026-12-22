@@ -51,6 +51,7 @@ pub struct PlayerSnapshot {
     pub status: String,
     pub title: String,
     pub artist: String,
+    pub art_path: Option<String>,
     pub can_go_next: bool,
     pub can_go_previous: bool,
     /// Whether the player reports `CanSeek` — the shell only offers a
@@ -94,6 +95,7 @@ impl PlayerSnapshot {
             "status": self.status,
             "title": self.title,
             "artist": self.artist,
+            "art_path": self.art_path,
             "can_go_next": self.can_go_next,
             "can_go_previous": self.can_go_previous,
             // Append-only wire fields: an old jwm ignores them, and a new jwm
@@ -187,6 +189,41 @@ fn publish_args(players: &[PlayerSnapshot], pinned: Option<&str>) -> (Value, Opt
         None => serde_json::json!({ "player": Value::Null }),
     };
     (args, pin)
+}
+
+/// Local artwork only. This conversion performs no filesystem or network I/O.
+fn local_art_path(uri: &str) -> Option<String> {
+    if uri.len() > 4096 || uri.contains(['?', '#']) {
+        return None;
+    }
+    let path = uri.strip_prefix("file://")?;
+    if !path.starts_with('/') || path.starts_with("//") {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut source = path.bytes();
+    while let Some(byte) = source.next() {
+        bytes.push(if byte == b'%' {
+            let hi = (source.next()? as char).to_digit(16)?;
+            let lo = (source.next()? as char).to_digit(16)?;
+            (hi * 16 + lo) as u8
+        } else {
+            byte
+        });
+    }
+    let path = String::from_utf8(bytes).ok()?;
+    if path.chars().any(char::is_control) || path.starts_with("//") {
+        return None;
+    }
+    let extension = std::path::Path::new(&path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    )
+    .then_some(path)
 }
 
 /// `xesam:title` from an MPRIS metadata dict.
@@ -328,6 +365,9 @@ async fn snapshot(connection: &Connection, name: &OwnedBusName) -> Option<Player
             .unwrap_or_default(),
         title: title_from_metadata(&metadata),
         artist: artist_from_metadata(&metadata),
+        art_path: metadata
+            .get("mpris:artUrl")
+            .and_then(|value| local_art_path(&string_of(value))),
         can_go_next: player.get("CanGoNext").is_some_and(bool_of),
         can_go_previous: player.get("CanGoPrevious").is_some_and(bool_of),
         can_seek: player.get("CanSeek").is_some_and(bool_of),
@@ -2252,5 +2292,28 @@ mod tests {
         assert_eq!(read_stored_pin(&path), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod local_art_tests {
+    use super::*;
+    #[test]
+    fn accepts_only_local_raster_urls() {
+        assert_eq!(
+            local_art_path("file:///tmp/a%20b.PNG"),
+            Some("/tmp/a b.PNG".into())
+        );
+        for uri in [
+            "https://example/a.png",
+            "file://host/a.png",
+            "file:////host/a.png",
+            "file:///a%00.png",
+            "file:///a%GG.png",
+            "file:///a.svg",
+            "file:///a.png?x",
+        ] {
+            assert!(local_art_path(uri).is_none(), "{uri}");
+        }
     }
 }

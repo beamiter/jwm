@@ -1271,11 +1271,8 @@ pub fn fuzzy_score(haystack: &str, needle: &str) -> Option<usize> {
 // Row icons
 // -------------------------------------------------------------------------
 
-/// Pixel size the panels draw row icons at, handed to the resolver as a hint:
-/// the closest theme size at or above it wins, and a larger source is
-/// preferred to a smaller one because downscaling keeps more of the artwork.
-/// Matches `compositor_common::system_ui_panel::ROW_ICON_PX`.
-pub(crate) const ROW_ICON_PIXELS: u32 = 24;
+// Resolve the artwork once at preview resolution and downsample for the list.
+use crate::backend::compositor_common::row_icons::ROW_ICON_DECODE_EDGE;
 
 thread_local! {
     /// One resolver per calling thread — in practice the event thread, which
@@ -1283,7 +1280,7 @@ thread_local! {
     /// cache (hits and misses alike) is what makes a per-keystroke re-resolve
     /// cheap; the directory walk a cold answer costs happens once per identity.
     static ROW_ICON_RESOLVER: std::cell::RefCell<xbar_core::app_icon::AppIconResolver> =
-        std::cell::RefCell::new(xbar_core::app_icon::AppIconResolver::new(ROW_ICON_PIXELS));
+        std::cell::RefCell::new(xbar_core::app_icon::AppIconResolver::new(ROW_ICON_DECODE_EDGE));
 }
 
 /// Resolve a desktop entry's `Icon=` value to a raster file the compositor can

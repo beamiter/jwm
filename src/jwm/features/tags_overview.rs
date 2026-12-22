@@ -889,7 +889,7 @@ impl Jwm {
     }
 
     /// Snapshot all unlocked outputs and open on the selected monitor.
-    fn tags_overview_state(&self, mon_key: MonitorKey) -> TagsOverviewState {
+    pub(super) fn tags_overview_state(&self, mon_key: MonitorKey) -> TagsOverviewState {
         let tags_length = CONFIG.load().tags_length();
         let mut desktop = TagsOverviewState {
             monitor: Some(mon_key),

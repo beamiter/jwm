@@ -5,7 +5,7 @@ use crate::backend::compositor_common::ui_theme;
 use crate::backend::compositor_common::window_tabs::{self, TabGroup};
 use crate::backend::compositor_font;
 use crate::backend::x11::compositor_common::expose::{
-    build_expose_entries, expose_grid_cols, move_expose_selection, tick_expose_entries,
+    expose_grid_cols, move_expose_selection, tick_expose_entries,
 };
 use glow::HasContext;
 
@@ -15,6 +15,24 @@ impl<C: CompositorConnection> Compositor<C> {
     // =========================================================================
     // 5.1 Expose / Mission Control mode
     // =========================================================================
+
+    pub(crate) fn set_expose_shelf(
+        &mut self,
+        shelf: Option<std::sync::Arc<crate::backend::compositor_common::expose::shelf::Shelf>>,
+    ) {
+        self.expose_shelf = shelf;
+        self.expose_transfer = None;
+    }
+
+    pub(crate) fn set_expose_transfer(
+        &mut self,
+        cue: Option<crate::backend::compositor_common::expose::TransferCue>,
+    ) {
+        if self.expose_active && self.expose_transfer != cue {
+            self.expose_transfer = cue;
+            self.needs_render = true;
+        }
+    }
 
     /// Activate or deactivate expose mode.
     /// `windows` contains (x11_win, x, y, w, h, title) for each window to
@@ -33,16 +51,33 @@ impl<C: CompositorConnection> Compositor<C> {
             let n = windows.len();
             if n == 0 {
                 self.expose_active = false;
+                self.expose_transfer = None;
+                self.expose_shelf = None;
                 self.expose_entries.clear();
                 self.needs_render = true;
                 return;
             }
 
-            self.expose_entries = build_expose_entries(
-                self.screen_w as f32,
-                self.screen_h as f32,
+            let motion = crate::config::CONFIG.load().motion_enabled();
+            let previous = if self.expose_active {
+                self.expose_entries.as_slice()
+            } else {
+                &[]
+            };
+            self.expose_opacity = if !motion {
+                1.
+            } else if previous.is_empty() {
+                0.
+            } else {
+                self.expose_opacity
+            };
+            self.expose_entries = crate::backend::compositor_common::expose::rebuild(
+                [self.screen_w as f32, self.screen_h as f32],
                 self.expose_gap,
                 windows,
+                previous,
+                self.expose_shelf.as_deref(),
+                motion,
             );
             // A new entry set is a new grid: the hover cue starts over from
             // nothing rather than resuming at full strength on a cell the
@@ -54,11 +89,16 @@ impl<C: CompositorConnection> Compositor<C> {
             self.refresh_expose_title_textures();
 
             self.expose_active = true;
-            self.expose_opacity = 0.0;
             self.expose_start = Some(std::time::Instant::now());
         } else {
             // Deactivating - animate back to original positions
             self.expose_active = false;
+            self.expose_shelf = None;
+            self.expose_transfer = None;
+            if !crate::config::CONFIG.load().motion_enabled() {
+                self.expose_entries.clear();
+                self.expose_opacity = 0.;
+            }
             self.expose_start = Some(std::time::Instant::now());
         }
         self.needs_render = true;
@@ -153,7 +193,47 @@ impl<C: CompositorConnection> Compositor<C> {
                 1.0
             };
 
-            for entry in &self.expose_entries {
+            if self.expose_active
+                && let Some(shelf) = &self.expose_shelf
+            {
+                let ui = ui_theme::palette();
+                let style = crate::backend::compositor_common::system_ui_panel::ControlStyle {
+                    ui,
+                    accent: ui.panel_accent(self.border_gradient_color_a),
+                    opacity: self.expose_opacity,
+                };
+                self.gl.use_program(Some(self.border_program));
+                self.gl.uniform_matrix_4_f32_slice(
+                    self.border_uniforms.projection.as_ref(),
+                    false,
+                    proj,
+                );
+                for control in shelf.controls(&style, self.expose_transfer.and_then(|c| c.target)) {
+                    self.paint_panel_control(control);
+                }
+                self.gl.use_program(Some(self.program));
+            }
+            for (index, miniature) in crate::backend::compositor_common::expose::paint_order(
+                &self.expose_entries,
+                self.expose_transfer,
+                self.expose_shelf.as_deref(),
+                [self.screen_w as f32, self.screen_h as f32],
+            ) {
+                let entry = &self.expose_entries[index];
+                let [x, y, w, h] = miniature.unwrap_or([
+                    entry.current_x,
+                    entry.current_y,
+                    entry.current_w,
+                    entry.current_h,
+                ]);
+                let anchor = miniature.is_none()
+                    && self.expose_transfer.is_some_and(|cue| cue.source == index);
+                let opacity = if anchor { opacity * 0.46 } else { opacity };
+                let radius = if miniature.is_some() {
+                    self.corner_radius.min(w.min(h) * 0.09)
+                } else {
+                    self.corner_radius
+                };
                 let wt = match self.windows.get(&entry.id) {
                     Some(wt) => wt,
                     None => continue,
@@ -162,26 +242,17 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.gl
                     .uniform_1_f32(self.win_uniforms.opacity.as_ref(), opacity);
                 self.gl
-                    .uniform_1_f32(self.win_uniforms.radius.as_ref(), self.corner_radius);
+                    .uniform_1_f32(self.win_uniforms.radius.as_ref(), radius);
                 self.gl.uniform_1_f32(self.win_uniforms.dim.as_ref(), 1.0);
-                self.gl.uniform_2_f32(
-                    self.win_uniforms.size.as_ref(),
-                    entry.current_w,
-                    entry.current_h,
-                );
-                self.gl.uniform_4_f32(
-                    self.win_uniforms.rect.as_ref(),
-                    entry.current_x,
-                    entry.current_y,
-                    entry.current_w,
-                    entry.current_h,
-                );
+                self.gl.uniform_2_f32(self.win_uniforms.size.as_ref(), w, h);
+                self.gl
+                    .uniform_4_f32(self.win_uniforms.rect.as_ref(), x, y, w, h);
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(wt.gl_texture));
                 self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
 
                 // Highlight border while hovered, fading in with the ease
                 // above and snapping off with it.
-                if entry.is_hovered && hover_p > 0.0 {
+                if entry.is_hovered && hover_p > 0.0 && miniature.is_none() {
                     self.gl.use_program(Some(self.border_program));
                     self.gl.uniform_matrix_4_f32_slice(
                         self.border_uniforms.projection.as_ref(),
@@ -197,19 +268,11 @@ impl<C: CompositorConnection> Compositor<C> {
                         1.0,
                         opacity * hover_p,
                     );
-                    self.set_border_radii(self.corner_radius, self.corner_radius);
-                    self.gl.uniform_2_f32(
-                        self.border_uniforms.size.as_ref(),
-                        entry.current_w,
-                        entry.current_h,
-                    );
-                    self.gl.uniform_4_f32(
-                        self.border_uniforms.rect.as_ref(),
-                        entry.current_x,
-                        entry.current_y,
-                        entry.current_w,
-                        entry.current_h,
-                    );
+                    self.set_border_radii(radius, radius);
+                    self.gl
+                        .uniform_2_f32(self.border_uniforms.size.as_ref(), w, h);
+                    self.gl
+                        .uniform_4_f32(self.border_uniforms.rect.as_ref(), x, y, w, h);
                     self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
 
                     // Restore window program
@@ -289,6 +352,28 @@ impl<C: CompositorConnection> Compositor<C> {
                             .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), opacity);
                     }
                 }
+                if self.expose_active
+                    && let Some(shelf) = &self.expose_shelf
+                {
+                    for (index, [cx, cy]) in shelf.label_positions(self.expose_transfer) {
+                        let Some(&Some((tex, w, h))) = self
+                            .expose_title_textures
+                            .get(self.expose_entries.len() + index)
+                        else {
+                            continue;
+                        };
+                        let (w, h) = (w as f32, h as f32);
+                        self.gl.uniform_4_f32(
+                            self.hud_text_uniforms.rect.as_ref(),
+                            (cx - w * 0.5).round(),
+                            (cy - h * 0.5).round(),
+                            w,
+                            h,
+                        );
+                        self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                        self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                    }
+                }
             }
 
             self.gl.bind_vertex_array(None);
@@ -328,12 +413,18 @@ impl<C: CompositorConnection> Compositor<C> {
             // for even the ellipsis, or a failed upload all draw nothing
             // rather than an empty box.
             let budget = window_tabs::title_budget(entry.target_w);
-            let text = compositor_font::fit_ui_text(&entry.title, font, size, budget);
+            let text = &entry.title;
             let slot = if text.is_empty() {
                 None
             } else {
-                let (pixels, w, h) =
-                    compositor_font::render_ui_text_to_rgba(&text, font, size, ui.title_ink);
+                let (pixels, w, h) = crate::backend::compositor_common::expose::label::raster(
+                    text,
+                    font,
+                    size,
+                    ui.title_ink,
+                    ui.panel,
+                    budget,
+                );
                 if w == 0 || h == 0 {
                     None
                 } else {
@@ -343,8 +434,19 @@ impl<C: CompositorConnection> Compositor<C> {
             };
             cache.push(slot);
         }
+        self.expose_title_bright_textures = vec![None; cache.len()];
+        if let Some(shelf) = &self.expose_shelf {
+            for (pixels, w, h) in shelf.labels(font, size) {
+                let texture = if w == 0 || h == 0 {
+                    None
+                } else {
+                    unsafe { self.upload_text_texture(&pixels, w, h) }
+                        .map(|texture| (texture, w, h))
+                };
+                cache.push(texture);
+            }
+        }
         self.expose_title_textures = cache;
-        self.expose_title_bright_textures = vec![None; self.expose_title_textures.len()];
     }
 
     /// Rasterise the hovered entry's brighter title copy on first use.
@@ -380,15 +482,17 @@ impl<C: CompositorConnection> Compositor<C> {
         let config = crate::config::CONFIG.load();
         let font = config.system_ui_font();
         let size = compositor_font::ui_font_pixel_size(font);
-        let text = compositor_font::fit_ui_text(&entry.title, font, size, budget);
+        let text = &entry.title;
         let uploaded = if text.is_empty() {
             None
         } else {
-            let (pixels, w, h) = compositor_font::render_ui_text_to_rgba(
-                &text,
+            let (pixels, w, h) = crate::backend::compositor_common::expose::label::raster(
+                text,
                 font,
                 size,
                 brightened_title_ink(ui.title_ink),
+                ui.panel,
+                budget,
             );
             if w == 0 || h == 0 {
                 None
@@ -404,16 +508,10 @@ impl<C: CompositorConnection> Compositor<C> {
     /// Handle mouse hover in expose mode.
     #[allow(dead_code)]
     pub(super) fn expose_set_hover(&mut self, x: f32, y: f32) {
-        let hit_id = self
-            .expose_entries
-            .iter()
-            .find(|entry| {
-                x >= entry.current_x
-                    && x <= entry.current_x + entry.current_w
-                    && y >= entry.current_y
-                    && y <= entry.current_y + entry.current_h
-            })
-            .map(|entry| entry.id);
+        if self.expose_transfer.is_some() {
+            return;
+        }
+        let hit_id = self.expose_click(x, y);
         self.expose_select_id(hit_id);
     }
 
@@ -454,23 +552,9 @@ impl<C: CompositorConnection> Compositor<C> {
             .map(|entry| entry.id)
     }
 
-    /// Handle click in expose mode. Returns the x11_win of the clicked window.
-    pub(crate) fn expose_click(&mut self, x: f32, y: f32) -> Option<u32> {
-        let result = self.expose_entries.iter().find_map(|entry| {
-            if x >= entry.current_x
-                && x <= entry.current_x + entry.current_w
-                && y >= entry.current_y
-                && y <= entry.current_y + entry.current_h
-            {
-                Some(entry.id)
-            } else {
-                None
-            }
-        });
-        if result.is_some() {
-            self.set_expose_mode(false, Vec::new());
-        }
-        result
+    /// A hit is a probe. Only the WM can end a pending click or drag.
+    pub(crate) fn expose_click(&self, x: f32, y: f32) -> Option<u32> {
+        crate::backend::compositor_common::expose::hit(&self.expose_entries, x, y)
     }
 
     // =========================================================================

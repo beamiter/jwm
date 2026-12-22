@@ -1262,6 +1262,17 @@ pub enum SystemUiPicker {
     Clipboard,
 }
 
+/// Bounded, read-only content for the current picker selection. Images use
+/// the existing row-icon channel and never travel in this snapshot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PickerDetail {
+    pub category: &'static str,
+    pub title: String,
+    pub body: String,
+    pub caption: String,
+    pub color: Option<[f32; 4]>,
+}
+
 /// Backend-neutral compositor UI drawn above every client. Input and policy
 /// live in JWM; backends only present this snapshot as a styled panel:
 /// headline, optional search field, list rows (one optionally highlighted),
@@ -1286,12 +1297,18 @@ pub struct SystemUiOverlay {
     /// screen.
     pub scroll: Option<ScrollWindow>,
     pub picker: Option<SystemUiPicker>,
+    pub picker_detail: Option<PickerDetail>,
+    pub notice_board:
+        Option<Box<crate::backend::compositor_common::system_ui_panel::notices::NoticeBoard>>,
     /// Bindings with priority over numbered rows. Bit zero represents digit 1.
     pub reserved_digits: u16,
     /// Secondary text for the visible results, including any scrolling guard.
     pub row_details: Vec<String>,
     /// This panel can use the optional Control Center material.
     pub control_center: bool,
+    /// Whole-card grid with the same visual indices as the linear control list.
+    pub hub_grid:
+        Option<std::sync::Arc<crate::backend::compositor_common::system_ui_panel::hub::HubGrid>>,
     /// A lock overlay is opaque; other system UI dims the current desktop.
     pub locked: bool,
     /// Whether this lock card is one monitor's unlock prompt rather than the
@@ -1422,10 +1439,13 @@ impl PreviewAction {
     }
 }
 
+pub use crate::backend::compositor_common::system_ui_panel::notices::NoticeButton;
+
 /// Buttons live outside the scrolling rows. Their identities are stable
 /// across scaling and independent of the keyboard selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemUiButton {
+    Notice(NoticeButton),
     QueryClear,
     Preview(PreviewAction),
 }
@@ -1479,6 +1499,7 @@ pub enum SystemUiHitTarget {
     /// Clear the search while retaining the active panel and keyboard focus.
     QueryClear,
     PreviewAction(PreviewAction),
+    Notice(NoticeButton),
     /// The windowed-list scroll track. `t` is `0.0..=1.0` along its height.
     Scrollbar(f32),
 }
@@ -1487,6 +1508,7 @@ impl SystemUiHitTarget {
     pub(crate) fn button(self) -> Option<SystemUiButton> {
         match self {
             Self::QueryClear => Some(SystemUiButton::QueryClear),
+            Self::Notice(button) => Some(SystemUiButton::Notice(button)),
             Self::PreviewAction(action) => Some(SystemUiButton::Preview(action)),
             _ => None,
         }
@@ -1494,6 +1516,25 @@ impl SystemUiHitTarget {
 }
 
 impl SystemUiOverlay {
+    pub(crate) fn notices(
+        &self,
+    ) -> Option<&crate::backend::compositor_common::system_ui_panel::notices::NoticeBoard> {
+        let board = self.notice_board.as_deref()?;
+        (!self.locked
+            && !self.preview_actions
+            && !self.items.is_empty()
+            && board.rows.len() == self.items.len())
+        .then_some(board)
+    }
+
+    pub(crate) fn hub(
+        &self,
+    ) -> Option<&crate::backend::compositor_common::system_ui_panel::hub::HubGrid> {
+        let grid = self.hub_grid.as_deref()?;
+        (self.control_center && !self.locked && grid.tiles.len() == self.items.len())
+            .then_some(grid)
+    }
+
     /// Key labels depend on the visible extent, not selection or scroll origin.
     #[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
     pub(crate) fn picker_metrics(&self) -> Option<(SystemUiPicker, usize, usize)> {
@@ -4193,12 +4234,27 @@ pub trait CompositorWorkspaceEffects: Send {
     ) {
     }
 
+    /// Publish the shared workspace geometry before the matching grid.
+    fn compositor_set_expose_shelf(
+        &mut self,
+        _shelf: Option<std::sync::Arc<crate::backend::compositor_common::expose::shelf::Shelf>>,
+    ) {
+    }
+
+    /// Pointer and keyboard movement reuse every texture from the grid.
+    fn compositor_set_expose_transfer(
+        &mut self,
+        _cue: Option<crate::backend::compositor_common::expose::TransferCue>,
+    ) {
+    }
+
     /// Framebuffer dimensions used to lay out a new Expose grid. Backends
     /// whose grid matches the root window can use the default.
     fn compositor_expose_size(&self) -> Option<(u32, u32)> {
         None
     }
 
+    /// Hit-test only. The window manager decides when to commit and exit.
     fn compositor_expose_click(&mut self, _x: f32, _y: f32) -> Option<WindowId> {
         None
     }

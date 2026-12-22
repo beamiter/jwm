@@ -24,6 +24,9 @@
 //! hit-test dead zone — because both renderers must place it identically and
 //! its arithmetic is exactly as pure as the card's.
 
+pub(crate) mod hub;
+pub(crate) mod notices;
+
 /// A rectangle in screen pixels: `[x, y, w, h]`.
 pub(crate) type Rect = [f32; 4];
 
@@ -217,9 +220,8 @@ pub(crate) fn preview_radius(w: f32, h: f32) -> f32 {
     }
 }
 
-/// Edge of the square a row icon draws in. The bar's app icons are 24 px and
-/// the resolver is asked for that size, so the launcher and the switcher agree
-/// with what the user already reads on the bar.
+/// Edge of a row icon, matching the bar. The same texture can also
+/// supply a larger icon in the selected item's detail pane.
 pub(crate) const ROW_ICON_PX: f32 = 24.0;
 /// Breathing room between a row's icon and its text.
 pub(crate) const ROW_ICON_GAP: f32 = 8.0;
@@ -348,6 +350,9 @@ pub(crate) struct PanelContents {
     /// offset, and the renderer places the column's icons with it.
     pub(crate) row_icons: f32,
     pub(crate) selection: Option<Rect>,
+    /// The same list edge constrains the keycaps, row decorations and hits.
+    pub(crate) list_right: Option<f32>,
+    pub(crate) detail_frame: Option<Rect>,
     /// Hairline between the list and the footer.
     pub(crate) divider: Option<Rect>,
     pub(crate) hint: Option<[f32; 2]>,
@@ -535,6 +540,7 @@ impl PanelContents {
         card: Rect,
         row: usize,
         text_width: u32,
+        metadata_width: f32,
     ) -> Option<Rect> {
         let (origin, clip) = self.row_origin(row)?;
         const WIDTH: f32 = 38.0;
@@ -549,7 +555,8 @@ impl PanelContents {
             } else {
                 0.0
             };
-        let x = (card[0] + card[2] - right_inset - WIDTH).round();
+        let right = self.list_right.unwrap_or(card[0] + card[2] - right_inset);
+        let x = (right - metadata_width - WIDTH).round();
         let label_end = origin[0] + text_width as f32 + 12.0;
         if x < label_end {
             return None;
@@ -560,12 +567,13 @@ impl PanelContents {
             WIDTH,
             HEIGHT,
         ];
-        if !rect.into_iter().all(f32::is_finite)
-            || clip_rect(rect, card) != Some(rect)
-            || clip.is_some_and(|bounds| {
-                let full_row = [rect[0], row_y, WIDTH, self.row_height];
-                clip_rect(full_row, bounds) != Some(full_row)
-            })
+        // Compare edges directly. Reconstructing a fractional row height
+        // from clipped coordinates can round by one ULP and hide the chip.
+        let inside = |[x, y, w, h]: Rect, [left, top, width, height]: Rect| {
+            x >= left && y >= top && x + w <= left + width && y + h <= top + height
+        };
+        if !inside(rect, card)
+            || clip.is_some_and(|bounds| !inside([x, row_y, WIDTH, self.row_height], bounds))
         {
             return None;
         }
@@ -972,11 +980,11 @@ fn theme_swatch_and_section_rule_stay_clear_of_labels_and_card_edges() {
         ..PanelContents::default()
     };
     let card = [10.0, 10.0, 320.0, 120.0];
-    let swatch = layout.theme_swatch_rect(card, 0, 120).unwrap();
+    let swatch = layout.theme_swatch_rect(card, 0, 120, 0.).unwrap();
     assert_eq!(swatch[2..], [38.0, 14.0]);
     assert!(swatch[0] >= 20.0 + 120.0 + 12.0);
     assert!(swatch[0] + swatch[2] <= card[0] + card[2] - 18.0 + 0.5);
-    assert!(layout.theme_swatch_rect(card, 0, 260).is_none());
+    assert!(layout.theme_swatch_rect(card, 0, 260, 0.).is_none());
 
     let rule = layout.section_rule_rect(card, 1, 90).unwrap();
     assert_eq!(rule[3], 1.0);
@@ -1072,6 +1080,7 @@ pub(crate) struct HitGeometry {
     query_field: Option<Rect>,
     query_clear: bool,
     preview_buttons: Option<PreviewButtons>,
+    detail_frame: Option<Rect>,
     scroll_track: Option<Rect>,
     list_viewport: Option<crate::backend::api::SystemUiListViewport>,
     list_clip: Option<Rect>,
@@ -1093,6 +1102,7 @@ pub(crate) enum Hit {
     Query,
     QueryClear,
     PreviewAction(PreviewAction),
+    Notice(notices::NoticeButton),
     /// The windowed-list scroll track; `t` is 0..=1 along its height.
     Scrollbar(f32),
 }
@@ -1102,11 +1112,12 @@ impl HitGeometry {
     pub(crate) fn new(panel: Rect, contents: &PanelContents, rows: usize) -> Self {
         let pad = card_pad(panel[2]);
         let bleed = SELECTION_BLEED.min(pad);
+        let right = contents.list_right.unwrap_or(panel[0] + panel[2] - pad);
         let items = contents.items.and_then(|[_, y]| {
             (rows > 0 && contents.row_height > 0.0).then_some([
                 panel[0] + pad - bleed,
                 y,
-                (panel[2] - 2.0 * pad + 2.0 * bleed).max(0.0),
+                (right - panel[0] - pad + 2.0 * bleed).max(0.0),
                 contents.row_height
                     * (rows
                         - contents
@@ -1126,6 +1137,7 @@ impl HitGeometry {
             query_field: contents.query_field,
             query_clear: false,
             preview_buttons: None,
+            detail_frame: contents.detail_frame,
             scroll_track: contents.scroll_track,
             list_viewport: contents.list_viewport,
             list_clip: contents.list_clip,
@@ -1155,6 +1167,57 @@ impl HitGeometry {
     pub(crate) fn with_side_preview(mut self, frame: Option<Rect>) -> Self {
         self.side_preview = frame;
         self
+    }
+
+    pub(crate) fn panel_hit(
+        self,
+        x: f64,
+        y: f64,
+        overlay: Option<&crate::backend::api::SystemUiOverlay>,
+    ) -> Hit {
+        if let Some(board) = overlay.and_then(|ui| ui.notices()) {
+            let (px, py) = (x as f32, y as f32);
+            if !contains(self.panel, px, py) {
+                return Hit::Outside;
+            }
+            let Some(frame) = self.detail_frame else {
+                return Hit::Panel;
+            };
+            if let Some(button) = board.button_hit(self.panel, frame, px, py) {
+                return Hit::Notice(button);
+            }
+            if board.confirming {
+                return Hit::Panel;
+            }
+            let hit = self.hit_test(x, y);
+            if let Hit::Item(i, _) = hit
+                && let Some(row) = board.rows.get(i)
+            {
+                let right = frame[0] - PickerPanes::GAP;
+                if let (Some(clip), Some(view)) = (self.list_clip, self.list_viewport) {
+                    let local_y = py - clip[1] - (i as f32 - view.fraction) * self.row_height;
+                    if local_y < 2. || local_y >= self.row_height - 2. {
+                        return Hit::Panel;
+                    }
+                }
+                if px >= right - 30. {
+                    return Hit::Notice(notices::NoticeButton::Read(row.id));
+                }
+            }
+            return hit;
+        }
+        let Some(grid) = overlay.and_then(|ui| ui.hub()) else {
+            return self.hit_test(x, y);
+        };
+        if !contains(self.panel, x as f32, y as f32) {
+            return Hit::Outside;
+        }
+        let Some(items) = self.items else {
+            return Hit::Panel;
+        };
+        let left = self.panel[0] + card_pad(self.panel[2]);
+        grid.hit(x as f32 - left, y as f32 - items[1])
+            .map_or(Hit::Panel, |(i, offset)| Hit::Item(i, offset))
     }
 
     #[must_use]
@@ -1611,6 +1674,173 @@ pub(crate) fn list_scissor(
             .saturating_sub(y)
             .max(0),
     ]
+}
+
+/// Resolve the split once in logical pixels. Text is fitted to these same
+/// columns before uploading it. The list keeps its actual row pitch even
+/// when a short result set leaves extra space below the final row.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PickerPanes {
+    split: Option<xbar_core::components::DualPaneLayout>,
+    pub(crate) min_height: f32,
+}
+
+impl PickerPanes {
+    const GAP: f32 = 30.;
+
+    pub(crate) fn new(overlay: &crate::backend::api::SystemUiOverlay, viewport: Rect) -> Self {
+        use crate::backend::api::SystemUiPicker;
+        if let Some(board) = overlay.notices() {
+            let m = board.metrics;
+            return Self {
+                split: Some(xbar_core::components::DualPaneLayout {
+                    list: [0., 0., m.list_width, m.height],
+                    preview: Some([m.list_width + Self::GAP, 0., m.detail_width, m.height]),
+                }),
+                min_height: m.height,
+            };
+        }
+        if !matches!(
+            overlay.picker,
+            Some(SystemUiPicker::Launcher | SystemUiPicker::Clipboard)
+        ) || overlay.picker_detail.is_none()
+            || overlay.locked
+            || overlay.preview_actions
+            || overlay.query_prompt.is_none()
+            || overlay.scroll.is_none_or(|s| s.total == 0)
+        {
+            return Self::default();
+        }
+        let config = crate::config::CONFIG.load();
+        let size = crate::backend::compositor_font::ui_font_pixel_size(config.system_ui_font());
+        let width = (max_content_width(viewport[2]) as f32).min((size * 48.).clamp(864., 1080.));
+        let min_height = (10.5 * size).ceil().max(184.);
+        let available = ListBands {
+            title: !overlay.title.is_empty(),
+            query: overlay.query.is_some(),
+            preview_actions: false,
+            hint: !overlay.hint.is_empty(),
+        }
+        .available_height(viewport[3], size, ui_theme::palette());
+        if width < (size * 36.).max(660.) || available < min_height {
+            return Self::default();
+        }
+        let split = xbar_core::components::DualPaneLayout::compute(
+            [0., 0., width, min_height],
+            Self::GAP,
+            0.54,
+        );
+        Self {
+            split: Some(split),
+            min_height,
+        }
+    }
+
+    pub(crate) fn list_width(self, full: u32) -> u32 {
+        self.split.map_or(full, |split| split.list[2] as u32)
+    }
+
+    pub(crate) fn detail_width(self) -> Option<f32> {
+        self.split?.preview.map(|rect| rect[2])
+    }
+
+    pub(crate) fn target_size(self, sizes: &SectionSizes, screen_w: f32, floor: f32) -> Size {
+        let Some(width) = self.detail_width() else {
+            return target_size(sizes, screen_w, floor);
+        };
+        let mut target = *sizes;
+        target.items.1 = target.items.1.max(self.min_height);
+        let width = self.list_width(0) as f32
+            + Self::GAP
+            + width
+            + 2. * card_pad(max_panel_width(screen_w));
+        target_size(&target, screen_w, floor.max(width))
+    }
+
+    pub(crate) fn layout(
+        self,
+        card: Rect,
+        sizes: &SectionSizes,
+        overlay: &crate::backend::api::SystemUiOverlay,
+        selected: Option<usize>,
+    ) -> PanelContents {
+        let mut layout = contents_scrolled(
+            card,
+            sizes,
+            overlay.items.len(),
+            selected,
+            overlay.scroll.map(|s| Scroll {
+                first: s.first,
+                visible: s.visible,
+                total: s.total,
+            }),
+            overlay.list_viewport,
+        )
+        .with_scroll_drag_t(overlay.scroll_drag_t);
+        if let Some(grid) = overlay.hub()
+            && let Some(origin) = layout.items
+        {
+            // Suppress pixels and hits together while the opening spring is
+            // still smaller than the pre-fitted grid.
+            if origin[0] + grid.size[0] > card[0] + card[2]
+                || origin[1] + grid.size[1] > card[1] + card[3]
+            {
+                layout.items = None;
+                layout.selection = None;
+                layout.divider = None;
+                layout.hint = None;
+            } else {
+                layout.selection = selected
+                    .and_then(|index| grid.tiles.get(index))
+                    .map(|tile| tile.position(origin));
+            }
+            return layout;
+        }
+        let (Some(width), Some([_, top])) = (self.detail_width(), layout.items) else {
+            return layout;
+        };
+        let visible = visible_section_sizes(*sizes, overlay.items.len(), overlay.list_viewport);
+        let height = visible.items.1.max(self.min_height);
+        let extra = height - visible.items.1;
+        if let Some(hint) = &mut layout.hint {
+            hint[1] += extra;
+        }
+        if let Some(divider) = &mut layout.divider {
+            divider[1] += extra;
+        }
+
+        // During the opening spring the frame can be smaller than its
+        // target. Never paint the preview over a row or the footer.
+        let [x, y, w, h] = card;
+        let pad = card_pad(w);
+        // A wide query can grow the card's retained width. Give any
+        // surplus to the list so the detail stays against the right inset.
+        let list_w = (w - 2. * pad - width - Self::GAP).max(self.list_width(0) as f32);
+        let right = (x + pad + list_w).min(x + w - pad);
+        layout.list_right = Some(right);
+        let edge = right + SELECTION_BLEED.min(pad);
+        for rect in [
+            &mut layout.selection,
+            &mut layout.list_clip,
+            &mut layout.fixed_items_clip,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            rect[2] = rect[2].min((edge - rect[0]).max(0.));
+        }
+        for track in [&mut layout.scroll_track, &mut layout.scroll_thumb]
+            .into_iter()
+            .flatten()
+        {
+            track[0] = track[0].min(edge + 6.);
+        }
+        let left = right + Self::GAP;
+        if left + width <= x + w - pad + 1. && top + height <= y + h {
+            layout.detail_frame = Some([left, top, width, height]);
+        }
+        layout
+    }
 }
 
 pub(crate) fn contents_scrolled(
@@ -2807,6 +3037,7 @@ mod query_clear_tests {
             query_field: Some([10.0, 10.0, 180.0, 32.0]),
             query_clear: false,
             preview_buttons: None,
+            detail_frame: None,
             scroll_track: None,
             list_viewport: None,
             list_clip: None,

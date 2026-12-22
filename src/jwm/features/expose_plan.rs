@@ -19,13 +19,16 @@ pub(crate) struct ExposeGrid {
     pub(crate) order: Vec<WindowId>,
     pub(crate) cols: u32,
     pub(crate) clients: HashMap<WindowId, ClientKey>,
+    pub(crate) shelf:
+        Option<std::sync::Arc<crate::backend::compositor_common::expose::shelf::Shelf>>,
+    pub(super) destinations: Vec<(crate::core::models::MonitorKey, usize)>,
+    pub(super) outputs: Vec<(crate::core::models::MonitorKey, [i32; 8])>,
+    pub(super) transfer: Option<super::expose_transfer::Gesture>,
 }
 
 impl ExposeGrid {
     pub(crate) fn clear(&mut self) {
-        self.order.clear();
-        self.cols = 0;
-        self.clients.clear();
+        *self = Self::default();
     }
 }
 
@@ -105,7 +108,7 @@ fn eligible(&(_, _, _, w, h, _): &ExposeCandidate) -> bool {
 /// 过滤并清洗出网格条目（尺寸为正、标题已清洗）。三条路径——进入、
 /// 高亮关闭、点中关闭——共用同一份，所以关闭后重建出的网格与重新
 /// 进入排出的那个逐字节相同。
-fn grid_windows(
+pub(super) fn grid_windows(
     candidates: impl IntoIterator<Item = ExposeCandidate>,
 ) -> Vec<(WindowId, i32, i32, u32, u32, String)> {
     candidates

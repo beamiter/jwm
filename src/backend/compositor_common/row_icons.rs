@@ -36,10 +36,10 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use crate::sync_ext::MutexExt as _;
 
-/// Long-edge decode bound for a row icon: twice the drawn slot
-/// ([`super::system_ui_panel::ROW_ICON_PX`]), so the texture lands sharp when
-/// the source is larger and is never upscaled at decode time when it is not.
+/// A single upload serves both the 24px row and the larger detail pane.
+/// The bounded cache holds at most 16 MiB even if every slot is a PNG.
 pub(crate) const ROW_ICON_DECODE_EDGE: u32 = 48;
+const CLIPBOARD_DECODE_EDGE: u32 = 256;
 
 /// Prefix of every in-memory PNG key the clipboard picker registers. The
 /// decode worker treats these as byte bags, never as filesystem paths.
@@ -127,6 +127,14 @@ fn spawn_decode<T: Send + 'static>(
     Some(rx)
 }
 
+/// Include track identity so a player reusing a cover filename cannot
+/// show a late result from a different song.
+pub(crate) fn cover_key(path: &str, player: &str, title: &str, artist: &str) -> String {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (player, title, artist).hash(&mut hash);
+    format!("jwm-cover:{:016x}:{path}", hash.finish())
+}
+
 /// Decode one icon on a background thread. Same worker pattern as the
 /// wallpaper picker's side preview — decode gate, bounded thumbnail, channel
 /// back. Saturated admission returns None for a later poll to retry; an actual
@@ -136,7 +144,21 @@ fn spawn_decode<T: Send + 'static>(
 pub(crate) fn decode_async(path: &str) -> Option<mpsc::Receiver<RowIconData>> {
     let path = path.to_string();
     spawn_decode(decode_gate(), move || {
-        let img = if let Some(bytes) = memory_icon_bytes(&path) {
+        let memory = path.starts_with(MEMORY_ICON_PREFIX);
+        let cover = path
+            .strip_prefix("jwm-cover:")
+            .and_then(|key| key.split_once(':'))
+            .map(|(_, path)| path);
+        let img = if let Some(path) = cover {
+            crate::backend::compositor_common::image_source::open_regular_image_bounded(
+                path,
+                4096,
+                4096,
+                8 * 1024 * 1024,
+            )
+            .ok()?
+        } else if memory {
+            let bytes = memory_icon_bytes(&path)?;
             match image::load_from_memory(&bytes) {
                 Ok(img) => img,
                 Err(e) => {
@@ -153,12 +175,42 @@ pub(crate) fn decode_async(path: &str) -> Option<mpsc::Receiver<RowIconData>> {
                 }
             }
         };
-        let img = if img.width() > ROW_ICON_DECODE_EDGE || img.height() > ROW_ICON_DECODE_EDGE {
-            img.resize(
-                ROW_ICON_DECODE_EDGE,
-                ROW_ICON_DECODE_EDGE,
-                image::imageops::FilterType::Lanczos3,
-            )
+        if cover.is_some() {
+            // Crop before resampling so an extreme aspect ratio cannot
+            // inflate the intermediate image. Round corners at decode size.
+            let edge = img.width().min(img.height());
+            if edge == 0 {
+                return None;
+            }
+            let side = edge.min(192);
+            let mut art = img
+                .crop_imm(
+                    (img.width() - edge) / 2,
+                    (img.height() - edge) / 2,
+                    edge,
+                    edge,
+                )
+                .resize_exact(side, side, image::imageops::FilterType::Triangle)
+                .to_rgba8();
+            let r = side as f32 * 0.18;
+            for (x, y, p) in art.enumerate_pixels_mut() {
+                let delta = |i: u32| (r - i.min(side - i - 1) as f32 - 0.5).max(0.);
+                let mask = (r + 0.5 - delta(x).hypot(delta(y))).clamp(0., 1.);
+                p[3] = (p[3] as f32 * mask).round() as u8;
+            }
+            return Some(RowIconData {
+                rgba: art.into_raw(),
+                width: side,
+                height: side,
+            });
+        }
+        let edge = if memory {
+            CLIPBOARD_DECODE_EDGE
+        } else {
+            ROW_ICON_DECODE_EDGE
+        };
+        let img = if img.width() > edge || img.height() > edge {
+            img.resize(edge, edge, image::imageops::FilterType::Lanczos3)
         } else {
             img
         };

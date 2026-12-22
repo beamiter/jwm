@@ -18,7 +18,22 @@ surface opacity or reduced motion, and does not affect the status bar or
 lock screen. Use the Appearance preview's save or cancel action as usual.
 The persisted key is `appearance.control_center_solid`.
 
-The first section routes to the shell's pages:
+## Finding controls
+
+When the active output has enough logical space, shortcuts and session
+actions sit on the left. The right side groups quick settings, media,
+sound and display controls, and system readings. Volume and brightness
+span both columns. The Hub measures the available space again when a
+device appears, the font changes, or you move to a different output.
+When the complete grid would not fit, it uses the scrolling list.
+
+The arrow keys move between tiles. Controls with an existing horizontal
+action keep it. For example, on Volume the left and right arrows adjust
+the level. Use `Ctrl+Left` or `Ctrl+Right` to move sideways without
+changing the control. `Tab` and `Shift+Tab` step through the same controls
+in both layouts. Headings and gaps are inert.
+
+The shortcuts open these pages.
 
 | Key | Page | Live status |
 | --- | --- | --- |
@@ -29,9 +44,10 @@ The first section routes to the shell's pages:
 | `W` | Wallpaper | current image name |
 | `T` | Theme | current `appearance.ui_theme` |
 | `R` | [Remote Control](remote-control.md#remote-control-hub) | saved and recently seen computers |
+| `U` | Music | browse and play music |
+| `V` | Video | browse and play videos |
 
-Shell section order is Applications → Notifications → Clipboard (optional) →
-Calendar → Wallpaper → Theme → Remote Control. Theme opens the searchable
+Theme opens the searchable
 [Appearance settings](ui-theme.md#appearance-settings). Try `motion`,
 `font 18` or `密度`. Press `Space` to preview a choice, or `Shift+Space`
 when filtering. `Enter` on a named theme saves it immediately. Other presets
@@ -57,9 +73,8 @@ vertical or horizontal wheel browses the current list — except over a Volume o
 where it adjusts that value by 5% per click, and over Power Profile, where it
 cycles one notch per click (both the pointer counterpart of `Left`/`Right`, and
 the selection pill follows so a later keypress stays on the
-row you scrolled). A slider's 20-cell bar itself takes press-and-drag: pressing
-on the bar sets the value to the pointed position and tracks the pointer until
-release, while pressing anywhere else on the row keeps the row's `Enter`
+row you scrolled). Pressing the slider track sets the value at the pointer and follows
+the drag until release. Clicking beside the track keeps the row's `Enter`
 action — so a click beside the bar still toggles mute on Volume, and setting a
 level on a muted sink unmutes it. Middle click on the Volume row selects that
 row and mutes through the same path as `m` / `Enter`, even when the press
@@ -78,10 +93,9 @@ under middle click.
 On the Input row, a click on the
 microphone glyph toggles mic mute (the pointer twin of `m`); a click on
 the label or device name still opens the input picker. On the Media row,
-with more than one player, a click on `· p ‹next›` cycles players and a
-click on trailing `· o` opens the Players picker (the pointer twins of
-`p` and `o`); transport glyphs and the title keep their skip / play-pause
-roles. However a change is made, the row and the
+with several players, click **P** to cycle or **O** to open the Players
+picker. Click the title to play or pause. For a seekable track, clicking
+the elapsed time or the progress line seeks to that fraction of the track. However a change is made, the row and the
 OSD redraw instantly from an optimistic estimate while the real adjustment
 runs on a background controls worker that coalesces to the newest level — a
 full drag sweep costs a couple of tool invocations, not two per percent —

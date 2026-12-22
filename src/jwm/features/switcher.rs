@@ -768,7 +768,7 @@ mod tests {
 
         let mut notifications = SystemUiState::ListPanel {
             list_scroll: None,
-            kind: ListKind::Notifications,
+            kind: ListKind::Notifications(Default::default()),
             rows: vec![ListRow {
                 key: "1".to_string(),
                 text: "notification".to_string(),
