@@ -788,6 +788,13 @@ extension. A size condition requires a regular file with a known size.
 Time windows use elapsed 24-hour days measured when the search starts.
 They exclude unknown or future timestamps.
 
+Collapse **更多条件** to see the active size, time and tag filters. Click
+a condition’s × or focus the button and press Space to remove just that
+condition. In the search field, press Shift+Esc to keep the name query,
+remove type and metadata filters and turn on **仅显示匹配**. If those
+filters exclude every matching name, the empty view offers the same action
+with the exact number of matches. Esc still closes the search.
+
 The list and icon view share results. Enter, Shift+Enter and **全选匹配项**
 work within the displayed matches. Sorting and watched refreshes keep selected
 items that still match their original names and identities. **清除筛选**

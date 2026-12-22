@@ -1,5 +1,7 @@
 use gtk4::{self as gtk, prelude::*};
 
+const NO_MATCH_HINT: &str = "尝试修改关键字或清除当前筛选条件";
+
 pub(super) struct EmptyFolder {
     pub(super) panel: gtk::Box,
     title: gtk::Label,
@@ -7,6 +9,7 @@ pub(super) struct EmptyFolder {
     icon: gtk::Image,
     actions: gtk::Box,
     pub(super) clear_filter: gtk::Button,
+    pub(super) names_only: gtk::Button,
     show_hidden: gtk::Button,
 }
 
@@ -59,11 +62,38 @@ impl EmptyFolder {
         });
         panel.append(&show_hidden);
 
+        let recovery = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        recovery.set_halign(gtk::Align::Center);
+        let names_only = gtk::Button::new();
+        names_only.set_widget_name("jwm-files-empty-name-only");
+        names_only.set_tooltip_text(Some("保留查找文字，移除类型和其他条件（Shift+Esc）"));
+        names_only.add_css_class("suggested-action");
+        names_only.set_visible(false);
+        recovery.append(&names_only);
         let clear_filter = gtk::Button::with_label("清除筛选");
         clear_filter.set_widget_name("jwm-files-empty-clear-filter");
         clear_filter.add_css_class("suggested-action");
-        clear_filter.set_halign(gtk::Align::Center);
-        panel.append(&clear_filter);
+        recovery.append(&clear_filter);
+        // The finder hides the previous count immediately when the user edits
+        // the query. Retire the corresponding explanation at the same time.
+        names_only.connect_visible_notify({
+            let subtitle = subtitle.clone();
+            let clear_filter = clear_filter.clone();
+            move |button| {
+                if button.get_visible() {
+                    subtitle.set_text("文件名有匹配，移除其他条件即可查看");
+                    clear_filter.remove_css_class("suggested-action");
+                } else {
+                    subtitle.set_text(NO_MATCH_HINT);
+                    clear_filter.add_css_class("suggested-action");
+                }
+            }
+        });
+        clear_filter
+            .bind_property("visible", &recovery, "visible")
+            .sync_create()
+            .build();
+        panel.append(&recovery);
 
         overlay.add_overlay(&panel);
         overlay.set_clip_overlay(&panel, true);
@@ -74,6 +104,7 @@ impl EmptyFolder {
             icon,
             actions,
             clear_filter,
+            names_only,
             show_hidden,
         }
     }
@@ -82,10 +113,16 @@ impl EmptyFolder {
         self.panel.set_visible(false);
     }
 
-    pub(super) fn show_no_matches(&self) {
+    pub(super) fn show_no_matches(&self, name_matches: usize) {
         self.icon.set_icon_name(Some("edit-find-symbolic"));
         self.title.set_text("没有符合条件的项目");
-        self.subtitle.set_text("尝试修改关键字或清除当前筛选条件");
+        if name_matches > 0 {
+            self.names_only
+                .set_label(&format!("仅按名称显示 {name_matches} 项"));
+        } else {
+            self.subtitle.set_text(NO_MATCH_HINT);
+        }
+        self.names_only.set_visible(name_matches > 0);
         self.actions.set_visible(false);
         self.show_hidden.set_visible(false);
         self.clear_filter.set_visible(true);
@@ -96,6 +133,7 @@ impl EmptyFolder {
         self.icon.set_icon_name(Some("folder-symbolic"));
         self.actions.set_visible(true);
         self.clear_filter.set_visible(false);
+        self.names_only.set_visible(false);
         if includes_hidden {
             self.title.set_text("此文件夹为空");
             self.subtitle
