@@ -694,15 +694,13 @@ fn copies_review(name: &str, session: &Profile) -> String {
         crate::ClipboardDirection::FromHost => {
             "New remote copies replace your clipboard. Nothing on your clipboard is sent back."
         }
-        crate::ClipboardDirection::Both => {
-            "Your current clipboard may be sent immediately. New copies replace the other computer’s clipboard."
-        }
+        crate::ClipboardDirection::Both => "Your current clipboard may be sent immediately.",
         crate::ClipboardDirection::ToHost => {
             unreachable!("one-session shortcuts always request receiving")
         }
     };
     format!(
-        "{scope}\n{notice}\n\n{name} · {access}\n{} · {}\n\nThe desktop must allow sharing. Your saved settings stay unchanged.",
+        "{notice}\n{scope}\n\n{name} · {access}\n{} · {}\n\nThe desktop must allow sharing. Your saved settings stay unchanged.",
         target.label(),
         target.address(),
     )
@@ -1473,7 +1471,7 @@ mod tests {
             ));
             let review = copies_review("study", &session);
             assert!(review.contains("Both ways"));
-            assert!(review.contains("current clipboard may be sent"));
+            assert!(review.starts_with("Your current clipboard may be sent"));
             assert!(!review.contains("Nothing on your clipboard"));
             assert_eq!(review.contains("1.0 KiB"), expected == All);
         }
