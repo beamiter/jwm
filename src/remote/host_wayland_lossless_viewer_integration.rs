@@ -8,8 +8,12 @@ use crate::remote::{
     wayland_capture::WaylandCapture,
     wayland_viewer::{with_wayland_control_frame_observer, with_wayland_presented_time_observer},
 };
+use jwm_remote_pixels::squared_error as sse;
+use smithay::backend::renderer::gles::GlesRenderbuffer;
 use std::{
+    fs::File,
     io::Write,
+    os::unix::fs::FileExt,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -160,35 +164,66 @@ fn observe_blink_presentation(
     }
     *observed = Some(generation);
 }
-fn repaint(server: &mut Server, app: &mut App, bytes: &[u8]) {
+fn stage_source(server: &mut Server, app: &mut App, bytes: &[u8]) -> u32 {
     let (buffer, mut file) = shm_buffer_file(server, &mut app.client, [0, 0, 0, 255]);
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(bytes).unwrap();
+    buffer
+}
+fn commit_source(server: &mut Server, app: &mut App, buffer: u32) {
     app.client.request(app.surface, 1, &[buffer, 0, 0]);
     app.client.request(app.surface, 2, &[0, 0, 800, 600]);
     app.client.request(app.surface, 6, &[]);
     server.roundtrip();
     server.roundtrip();
 }
-fn read_pixels(
+fn repaint(server: &mut Server, app: &mut App, bytes: &[u8]) {
+    let buffer = stage_source(server, app, bytes);
+    commit_source(server, app, buffer);
+}
+struct ViewerReadback {
+    capture: Capture,
+    buffer: u32,
+    file: File,
+    bytes: Vec<u8>,
+    offscreen: Option<(i32, i32, GlesRenderbuffer)>,
+}
+
+fn read_pixels<'a>(
     local: &mut Server,
     gl: &mut HeadlessSmithayGles,
-    reader: &mut Option<Capture>,
-) -> Vec<u8> {
-    if reader.is_none() {
-        *reader = Some(Capture::new(local));
+    reader: &'a mut Option<ViewerReadback>,
+) -> &'a [u8] {
+    const BYTES: usize = 800 * 600 * 4;
+    const SENTINEL: u8 = 0x5a;
+    if let Some(target) = reader {
+        // Ready returns ownership of the buffer. Poison all bytes before
+        // requesting full damage so a partial write cannot reuse old pixels.
+        target.bytes.fill(SENTINEL);
+        target.file.write_all_at(&target.bytes, 0).unwrap();
+    } else {
+        let mut capture = Capture::new(local);
+        let (buffer, file) = shm_buffer_file(local, &mut capture.client, [SENTINEL; 4]);
+        *reader = Some(ViewerReadback {
+            capture,
+            buffer,
+            file,
+            bytes: vec![SENTINEL; BYTES],
+            offscreen: None,
+        });
     }
-    let capture = reader.as_mut().unwrap();
-    let (buffer, mut file) = shm_buffer_file(local, &mut capture.client, [0x5a; 4]);
+    let target = reader.as_mut().unwrap();
+    let capture = &mut target.capture;
     let frame = capture.client.new_id();
     capture.client.request(capture.session, 0, &[frame]);
-    capture.client.request(frame, 1, &[buffer]);
+    capture.client.request(frame, 1, &[target.buffer]);
+    capture.client.request(frame, 2, &[0, 0, 800, 600]);
     capture.client.request(frame, 3, &[]);
     local.roundtrip();
     local.roundtrip();
     fulfill_test_toplevel_capture(
         &mut gl.renderer,
-        &mut None,
+        &mut target.offscreen,
         &local.state,
         local.state.image_capture_pending.as_ref().unwrap(),
     );
@@ -197,24 +232,30 @@ fn read_pixels(
     let events = capture.client.events();
     assert!(!events.iter().any(|e| e.sender == 1 && e.opcode == 0));
     assert!(events.iter().any(|e| e.sender == frame && e.opcode == 3));
-    file.seek(SeekFrom::Start(0)).unwrap();
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).unwrap();
-    assert_eq!(bytes.len(), 800 * 600 * 4);
+    assert_eq!(target.file.metadata().unwrap().len(), BYTES as u64);
+    assert_eq!(target.bytes.len(), BYTES);
+    target.file.read_exact_at(&mut target.bytes, 0).unwrap();
     capture.client.request(frame, 0, &[]);
     local.roundtrip();
-    bytes
+    &target.bytes
 }
-fn sse(actual: &[u8], expected: &[u8]) -> u64 {
+
+fn first_mismatch(actual: &[u8], expected: &[u8]) -> Option<(usize, u8, u8)> {
+    // Skip equal scanlines in bulk, especially as the remaining lossless
+    // debt approaches the bottom of the frame. Still report the first byte.
+    const ROW: usize = 800 * 4;
     assert_eq!(actual.len(), expected.len());
     actual
-        .iter()
-        .zip(expected)
-        .map(|(&a, &b)| {
-            let d = i64::from(a) - i64::from(b);
-            (d * d) as u64
+        .chunks(ROW)
+        .zip(expected.chunks(ROW))
+        .enumerate()
+        .find_map(|(row, (a, b))| {
+            if a == b {
+                return None;
+            }
+            let col = a.iter().zip(b).position(|(x, y)| x != y).unwrap();
+            Some((row * ROW + col, a[col], b[col]))
         })
-        .sum()
 }
 fn pump(native: &mut Server, local: &mut Server, gl: &mut HeadlessSmithayGles) {
     native.roundtrip();
@@ -295,8 +336,17 @@ fn exercise_workload(host_permission: bool, client_permission: bool, blinking: b
     } else {
         pattern(false)
     };
+    // Both states are immutable. Stage them before starting the fixed clock
+    // so generating 480,000 pixels and allocating SHM cannot delay a source
+    // update. Every transition still attaches, damages and commits a buffer.
+    let mut current_buffer = stage_source(&mut native, &mut target, &expected);
+    let mut alternate = blinking.then(|| {
+        let other = blink_pattern(1);
+        let buffer = stage_source(&mut native, &mut target, &other);
+        (other, buffer)
+    });
     let initial_repaint_started = Instant::now();
-    repaint(&mut native, &mut target, &expected);
+    commit_source(&mut native, &mut target, current_buffer);
     let initial_repaint_completed = Instant::now();
     let (server, stream) = UnixStream::pair().unwrap();
     native
@@ -493,9 +543,11 @@ fn exercise_workload(host_permission: bool, client_permission: bool, blinking: b
                 blink_generation < 28,
                 "static region failed to converge under continuous blinking"
             );
-            expected = blink_pattern(blink_generation);
             let repaint_started = Instant::now();
-            repaint(&mut native, &mut target, &expected);
+            let (other, buffer) = alternate.as_mut().unwrap();
+            std::mem::swap(&mut expected, other);
+            std::mem::swap(&mut current_buffer, buffer);
+            commit_source(&mut native, &mut target, current_buffer);
             let repaint_completed = Instant::now();
             if let Some(trace) = diagnostic.as_mut() {
                 trace
@@ -536,9 +588,9 @@ fn exercise_workload(host_permission: bool, client_permission: bool, blinking: b
             let feedback_completed = Instant::now();
             let check_started = Instant::now();
             let error = if blinking {
-                static_sse(&pixels, &expected)
+                static_sse(pixels, &expected)
             } else {
-                sse(&pixels, &expected)
+                sse(pixels, &expected)
             };
             if blinking {
                 if static_recovered {
@@ -547,18 +599,13 @@ fn exercise_workload(host_permission: bool, client_permission: bool, blinking: b
                         "static exact pixels regressed during one-tile blink"
                     );
                 }
-                if blink_candidate.is_none() && blink_matches(&pixels, blink_generation) {
+                if blink_candidate.is_none() && blink_matches(pixels, blink_generation) {
                     blink_candidate = Some((blink_generation, seq));
                 }
             }
             last_sse = Some(error);
             minimum_sse = minimum_sse.min(error);
-            first_difference = pixels
-                .iter()
-                .zip(&expected)
-                .enumerate()
-                .find(|(_, (actual, expected))| actual != expected)
-                .map(|(index, (&actual, &expected))| (index, actual, expected));
+            first_difference = first_mismatch(pixels, &expected);
             eprintln!(
                 "static-lossless GL phase={phase} elapsed={:?} sequence={seq} png={is_png} sse={error} first_difference={first_difference:?}",
                 phase_started.elapsed()
@@ -742,6 +789,17 @@ fn blink_exclusion_is_exactly_one_tile_not_neighboring_edges() {
     assert_eq!(static_sse(&a, &b), 2);
     assert!(blink_matches(&a, 0));
     assert!(!blink_matches(&a, 1));
+}
+
+#[test]
+fn first_mismatch_preserves_offsets_at_row_boundaries_and_tail() {
+    let mut bytes = vec![0; 800 * 4 * 2 + 3];
+    let reference = bytes.clone();
+    assert_eq!(first_mismatch(&bytes, &reference), None);
+    for index in [bytes.len() - 1, 800 * 4, 800 * 4 - 1, 0] {
+        bytes[index] = 42;
+        assert_eq!(first_mismatch(&bytes, &reference), Some((index, 42, 0)));
+    }
 }
 
 #[test]

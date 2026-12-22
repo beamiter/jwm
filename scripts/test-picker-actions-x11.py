@@ -159,6 +159,19 @@ mv "$HOME/args.tmp" "$HOME/args"
     link = "https://example.test/" + "x" * 90 + "/Guide"
     FIXTURE.command(ipc, "clipboard_record", {"text": link})
     FIXTURE.command(ipc, "clipboard_record", {"text": "Guide notes"})
+    # Switch categories without rewriting the phrase. The clipboard stays
+    # untouched as the filter passes through an empty list and back.
+    type_text("guide")
+    key("ctrl+Tab")  # pinned
+    key("ctrl+Tab")  # links
+    key("ctrl+p")
+    wait(lambda: copies()[1]["pinned"], "pin link via filter cycling")
+    assert not copies()[0]["pinned"] and selection_owned(original)
+    key("ctrl+shift+Tab")  # pinned
+    key("ctrl+p")
+    wait(lambda: not copies()[1]["pinned"], "unpin via reverse filter cycling")
+    assert panel() == "clipboard_picker" and selection_owned(original)
+    key("ctrl+u")
     type_text("type:link guide")
     key("ctrl+p")
     wait(lambda: len(copies()) == 3 and copies()[1]["pinned"], "pin matching web link")
@@ -182,6 +195,20 @@ mv "$HOME/args.tmp" "$HOME/args"
     wait(lambda: not panel(), "accepted conversion")
     wait(lambda: selection_owned("120"), "numeric conversion without the unit")
     assert copies()[0]["preview"] == "120"
+
+    # A slash belongs to the speed unit here. In the volume query the
+    # first exponent belongs to the number and the second to the unit.
+    previous = "120"
+    for query, expected in [("90 km/h to m/s", "25"), ("2^3 ft^3 to L", "226.534772736")]:
+        key("alt+r")
+        wait(lambda: panel() == "launcher", f"open launcher for {query}")
+        type_text(query)
+        assert panel() == "launcher" and selection_owned(previous), query
+        key("Return")
+        wait(lambda: not panel(), f"close launcher after {query}")
+        wait(lambda: selection_owned(expected), f"copy numeric result of {query}")
+        assert copies()[0]["preview"] == expected, query
+        previous = expected
 
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)

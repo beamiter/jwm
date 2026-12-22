@@ -388,6 +388,8 @@ pub(super) struct Finder {
     select_matches: gtk::Button,
     filter_mode: gtk::ToggleButton,
     clear_filter: gtk::Button,
+    names_only: gtk::Button,
+    summary: gtk::Box,
     kind_filter: Cell<KindFilter>,
     chips: Vec<(KindFilter, gtk::ToggleButton)>,
     extra: filters::Controls,
@@ -443,7 +445,7 @@ impl Finder {
         self.extra.toggle.set_active(saved.expanded);
         self.entry.set_text(&saved.text);
         self.clearing.set(false);
-        self.sync_clear_button();
+        self.sync_filter_actions();
         self.info.set_text("请等待目录加载完成。");
     }
 
@@ -483,6 +485,7 @@ impl Finder {
         self.prev.set_sensitive(false);
         self.select_matches.set_sensitive(false);
         self.info.remove_css_class("jwm-find-empty");
+        self.names_only.set_visible(false);
         generation
     }
 
@@ -497,7 +500,18 @@ impl Finder {
         self.remember_tab();
         self.restore_unfiltered();
         self.info.set_text("输入文件名中的文字。");
-        self.sync_clear_button();
+        self.sync_filter_actions();
+    }
+
+    fn keep_name(self: &Rc<Self>) {
+        self.clearing.set(true);
+        self.filter_mode.set_active(true);
+        self.select_kind(KindFilter::All);
+        self.extra.clear();
+        self.clearing.set(false);
+        self.filter_changed();
+        self.entry.grab_focus();
+        self.entry.set_position(-1);
     }
 
     fn close(&self) {
@@ -507,7 +521,9 @@ impl Finder {
         self.focus_primary();
     }
 
-    fn sync_clear_button(&self) {
+    fn sync_filter_actions(&self) {
+        self.summary
+            .set_visible(!self.extra.toggle.is_active() && self.filter().has_extra());
         self.clear_filter
             .set_visible(self.filtering_active() || !self.entry.text().is_empty());
     }
@@ -530,7 +546,7 @@ impl Finder {
         }
         self.remember_tab();
         self.extra.sync();
-        self.sync_clear_button();
+        self.sync_filter_actions();
         self.reset();
         self.query(None);
     }
@@ -557,8 +573,8 @@ impl Finder {
                 None => (browser.entries.clone(), selected, None),
             };
             if !full.is_empty() {
-                if next.as_ref().is_some_and(|result| result.rows.is_empty()) {
-                    browser.empty_folder.show_no_matches();
+                if let Some(result) = next.as_ref().filter(|result| result.rows.is_empty()) {
+                    browser.empty_folder.show_no_matches(result.name_matches);
                 } else {
                     browser.empty_folder.hide();
                 }
@@ -994,12 +1010,14 @@ pub(super) fn install(
     let entry = gtk::SearchEntry::new();
     entry.set_hexpand(true);
     entry.set_placeholder_text(Some("文件名或组合：预算 2026 -草稿"));
-    entry.set_tooltip_text(Some(NAME_SEARCH_HINT));
+    entry.set_tooltip_text(Some(&format!(
+        "{NAME_SEARCH_HINT} Shift+Esc 保留查找文字并移除其他条件。"
+    )));
     crate::browser_chrome::accessible_text(
         &entry,
         "查找文件名",
         Some(&format!(
-            "Enter 下一个，Shift+Enter 上一个，Ctrl+Shift+A 全选匹配项。{NAME_SEARCH_HINT}"
+            "Enter 下一个，Shift+Enter 上一个，Ctrl+Shift+A 全选匹配项，Shift+Esc 仅按名称显示。{NAME_SEARCH_HINT}"
         )),
     );
     entry.set_widget_name("jwm-files-folder-find-input");
@@ -1081,6 +1099,8 @@ pub(super) fn install(
     clear_filter.set_visible(false);
     wrapper.append(&chips_row);
     let extra = filters::Controls::new(&wrapper);
+    let summary = extra.summary(&entry);
+    wrapper.append(&summary);
     chips_row.append(&extra.toggle);
     chips_row.append(&clear_filter);
     chips_row.append(&info);
@@ -1097,6 +1117,8 @@ pub(super) fn install(
         select_matches,
         filter_mode,
         clear_filter,
+        names_only: state.borrow().empty_folder.names_only.clone(),
+        summary,
         kind_filter: Cell::new(KindFilter::All),
         chips: chip_buttons,
         extra,
@@ -1117,6 +1139,16 @@ pub(super) fn install(
             }
         });
     }
+    finder.names_only.connect_clicked({
+        let weak = Rc::downgrade(&finder);
+        move |button| {
+            if button.is_mapped()
+                && let Some(finder) = weak.upgrade()
+            {
+                finder.keep_name();
+            }
+        }
+    });
     let escape = gtk::EventControllerKey::new();
     escape.connect_key_pressed({
         let weak = Rc::downgrade(&finder);
@@ -1156,6 +1188,7 @@ pub(super) fn install(
         move |_| {
             if let Some(finder) = weak.upgrade() {
                 finder.remember_tab();
+                finder.sync_filter_actions();
             }
         }
     });
@@ -1196,7 +1229,7 @@ pub(super) fn install(
         let weak = Rc::downgrade(&finder);
         move |_, key, _, modifiers| {
             use gtk::gdk::{Key, ModifierType};
-            if matches!(key, Key::Return | Key::KP_Enter)
+            if matches!(key, Key::Return | Key::KP_Enter | Key::Escape)
                 && modifiers.contains(ModifierType::SHIFT_MASK)
                 && !modifiers.intersects(
                     ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK,
@@ -1204,7 +1237,13 @@ pub(super) fn install(
                 && let Some(finder) = weak.upgrade()
                 && finder.bar.reveals_child()
             {
-                finder.step(Direction::Previous);
+                if key == Key::Escape {
+                    if NameQuery::parse_search(finder.entry.text().trim()).is_some() {
+                        finder.keep_name();
+                    }
+                } else {
+                    finder.step(Direction::Previous);
+                }
                 return glib::Propagation::Stop;
             }
             if matches!(key, Key::a | Key::A)
@@ -1227,7 +1266,7 @@ pub(super) fn install(
                 && !finder.clearing.get()
             {
                 finder.remember_tab();
-                finder.sync_clear_button();
+                finder.sync_filter_actions();
                 finder.reset_requests(true);
                 finder.info.set_text(if finder.needs_projection() {
                     "正在筛选…"

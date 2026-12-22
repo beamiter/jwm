@@ -6,6 +6,15 @@
 close. Direct Unicode keysyms are accepted, so an international keyboard can
 search with the characters it produces.
 
+Use `Ctrl+1` through `Ctrl+9` to open a numbered result directly. Numbering
+starts at the first fully visible row and follows the list as you scroll.
+Keypad keys work when the keyboard layout reports a digit. An unused
+number leaves the search unchanged. If a custom panel or screenshot
+shortcut owns a digit, its label is omitted and the other results keep
+their numbers.
+Calculator results, commands typed with `>` and restore previews still
+require explicit confirmation. Digits without Ctrl remain search text.
+
 Search and command input accept up to 256 Unicode characters. Further typing
 is ignored until characters are removed; multibyte characters count as one.
 
@@ -198,6 +207,12 @@ before the source unit supplies the quantity.
 | `＝９８．６℉转摄氏度` | 37 °C |
 | `1.5 hours in minutes` | 90 min |
 | `2^10 MiB → GiB` | 1 GiB |
+| `90 km/h to m/s` | 25 m/s |
+| `60 mph转公里/小时` | 96.56064 km/h |
+| `3亩转平方米` | 2000 m² |
+| `144 in2 in square feet` | 1 ft² |
+| `2^3 ft^3 to L` | 226.534772736 L |
+| `2.5升转立方厘米` | 2500 cm³ |
 
 The answer appears in place of the list. Click it or press `Enter` to
 copy the number alone, ready for a spreadsheet. Typing keeps the
@@ -207,10 +222,22 @@ use the same [clipboard history](clipboard.md) as arithmetic.
 | Quantity | Supported symbols |
 | --- | --- |
 | Length | mm, cm, m, km, in, ft, yd, mi |
+| Area | All length symbols squared, ha, 亩, acre |
+| Volume | All length symbols cubed, µL, mL, cL, dL, L, US gal, imp gal, US fl oz, imp fl oz |
+| Speed | m/s, km/h, mph, ft/s, kn |
 | Mass | mg, g, kg, oz, lb |
 | Temperature | C, F, °C, °F, K |
 | Duration | ms, s, min, h, d |
 | Bytes | B, kB, MB, GB, TB, KiB, MiB, GiB, TiB |
+
+Type `m2`, `m^2` or `m²` for square metres, and `ft3`, `ft^3` or `ft³`
+for cubic feet. Words such as `sq ft`, `cubic yards`, `平方米` and `立方米`
+also work. One hectare equals 15 亩. For speed, `kph` and `公里每小时`
+both mean km/h. A knot (`kn` or `节`) is 1.852 km/h.
+
+Specify the gallon or fluid ounce system explicitly. One `US gal` (美制加仑)
+is 3.785411784 L and one `imp gal` (英制加仑) is 4.54609 L. Use `US fl oz`
+or `imp fl oz` for fluid ounces. Plain `oz` measures mass.
 
 Use a capital `B` for bytes. `1 MB` is 1,000,000 bytes and `1 MiB` is
 1,048,576 bytes. Conversions require compatible quantities and absolute

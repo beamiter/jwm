@@ -41,6 +41,19 @@ pub(crate) fn release_commit_mods() -> Mods {
     Mods::ALT | Mods::SUPER | Mods::CONTROL
 }
 
+/// Use the same modifiers that own the gesture, even when the user has
+/// rebound the switcher. Releasing any of several held modifiers commits.
+pub(crate) fn keyboard_hint(held: Mods) -> String {
+    let release = match held & release_commit_mods() {
+        Mods::ALT => "Release Alt",
+        Mods::SUPER => "Release Super",
+        Mods::CONTROL => "Release Ctrl",
+        mods if mods.is_empty() => "Enter",
+        _ => "Release a modifier",
+    };
+    format!("1–9  select   {release}  switch    Del  close    Esc  cancel")
+}
+
 /// Which modifier a released key stands for, when it is one the gesture can
 /// be committed by. Anything else — Tab included — is not a commit signal.
 pub(crate) fn modifier_of_keysym(keysym: u32) -> Option<Mods> {
@@ -244,6 +257,36 @@ pub(crate) fn commit_disposition<T: Copy>(
 }
 
 impl SystemUiState {
+    /// Point at a numbered window without committing. Keep the displayed
+    /// page steady: otherwise pressing 1 after End could scroll the list up
+    /// and a repeated key would select a different window each time.
+    pub(crate) fn select_switcher_row(&mut self, ordinal: usize) -> bool {
+        if ordinal >= 9 {
+            return false;
+        }
+        // Like the launcher, start at the first fully visible row.
+        let visual_row = ordinal + usize::from(self.pointer_scroll_fraction() > 0.0);
+        let Some(target) = self.visible_row_target(visual_row) else {
+            return false;
+        };
+        let Self::ListPanel {
+            kind,
+            selected,
+            list_scroll,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if !kind.is_switcher() || *selected == target {
+            return false;
+        }
+        // Switchers have one visual row per window, with no action strips.
+        list_scroll.get_or_insert((target - visual_row) as f64);
+        *selected = target;
+        true
+    }
+
     /// Drop the highlighted row because Delete closed its window mid-gesture.
     /// The highlight keeps its index, so the next-oldest window slides under
     /// it — a highlight on the closed tail clamps onto the new tail — and
@@ -527,6 +570,21 @@ mod tests {
     }
 
     #[test]
+    fn switcher_hint_names_the_commit_modifier_even_on_reverse_chords() {
+        for (held, label) in [
+            (Mods::ALT, "Release Alt"),
+            (Mods::SUPER | Mods::SHIFT, "Release Super"),
+            (Mods::CONTROL, "Release Ctrl"),
+            (Mods::CONTROL | Mods::ALT, "Release a modifier"),
+            (Mods::empty(), "Enter"),
+        ] {
+            let hint = keyboard_hint(held);
+            assert!(hint.contains(label));
+            assert!(hint.contains("1–9"));
+        }
+    }
+
+    #[test]
     fn releasing_one_of_two_physical_modifier_keys_keeps_the_switcher_open() {
         let alt = Mods::ALT;
         assert!(!release_commits(alt, keys::KEY_Alt_L, || Some(alt)));
@@ -540,6 +598,49 @@ mod tests {
         // Control still commits when Alt remains held.
         let chord = Mods::ALT | Mods::CONTROL;
         assert!(release_commits(chord, keys::KEY_Control_L, || Some(alt)));
+    }
+
+    #[test]
+    fn switcher_numbering_stays_on_the_visible_page_until_browsing_resumes() {
+        let mut panel = switcher_panel(20, 19);
+        assert_eq!(panel.visible_row_target(0), Some(8));
+        assert!(panel.select_switcher_row(0));
+        assert_eq!(selected_window(&panel), Some(8));
+        assert!(!panel.select_switcher_row(0));
+        assert_eq!(panel.visible_row_target(0), Some(8));
+        assert!(panel.select_switcher_row(8));
+        assert_eq!(selected_window(&panel), Some(16));
+        assert_eq!(panel.remove_selected_switcher_row(), Some((16, false)));
+        assert_eq!(selected_window(&panel), Some(17));
+        assert!(panel.select_switcher_row(0));
+        assert_eq!(selected_window(&panel), Some(7));
+        panel.move_selection(-1);
+        assert_eq!(selected_window(&panel), Some(6));
+        assert_eq!(panel.visible_row_target(0), Some(0));
+    }
+
+    #[test]
+    fn switcher_numbering_skips_the_clipped_row_and_preserves_partial_scroll() {
+        let mut panel = switcher_panel(20, 0);
+        assert_eq!(panel.scroll_list(2.25), Some(true));
+        assert!(panel.select_switcher_row(0));
+        assert_eq!(selected_window(&panel), Some(3));
+        assert!(panel.select_switcher_row(8));
+        assert!(!panel.select_switcher_row(9));
+        assert_eq!(selected_window(&panel), Some(11));
+        assert_eq!(panel.pointer_scroll_fraction(), 0.25);
+    }
+
+    #[test]
+    fn same_app_numbering_ignores_missing_rows() {
+        let SystemUiState::ListPanel { rows, .. } = switcher_panel(3, 1) else {
+            unreachable!()
+        };
+        let mut panel =
+            SystemUiState::switcher_with_icons(ListKind::ApplicationSwitcher, rows, Vec::new(), 1);
+        assert!(panel.select_switcher_row(2));
+        assert!(!panel.select_switcher_row(3));
+        assert_eq!(selected_window(&panel), Some(2));
     }
 
     #[test]

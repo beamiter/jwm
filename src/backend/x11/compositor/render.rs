@@ -2961,6 +2961,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let trailing = dims(panel_text::TRAILING);
         let query_w = panel_text::field_width(overlay, query.0, trailing.0);
         let (items_w, items_h) = dims(2);
+        let picker = panel_text::PickerLabels::new(&dims);
         let button_sizes = std::array::from_fn(|i| dims(panel_text::BUTTON_START + i));
         let footer = panel::PreviewButtons::size(button_sizes).unwrap_or_else(|| dims(3));
 
@@ -2973,7 +2974,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let raw_sizes = panel::SectionSizes {
             title: (title_w, title_h),
             query: (query_w, query.1),
-            items: (items_w, items_h),
+            items: (items_w + picker.reserved_width(), items_h),
             hint: footer,
             // The column is reserved from the payload's first frame, so an
             // icon arriving later never moves the text.
@@ -3513,6 +3514,10 @@ impl<C: CompositorConnection> Compositor<C> {
                 .filter(|_| buttons.is_none())
                 .map(|[hx, hy]| (hx, hy));
             let button_positions = buttons.map_or([None; 3], |b| b.positions(button_sizes));
+            let labels = picker.layout(&layout, [x, y, panel_w, panel_h], &raw_sizes, overlay);
+            for keycap in labels.keycaps(&style) {
+                self.paint_panel_control(keycap);
+            }
 
             // The ring is a circular rounded rect, so a theme whose surfaces are
             // squircles asks for none of it and relies on the shader's own rim.
@@ -3684,12 +3689,19 @@ impl<C: CompositorConnection> Compositor<C> {
                 hint_pos,
                 field.trailing_pos,
             ];
-            for (slot, pos) in positions.into_iter().chain(button_positions).enumerate() {
+            for (slot, pos) in positions
+                .into_iter()
+                .chain(button_positions)
+                .chain(labels.positions)
+                .enumerate()
+            {
                 let (Some((tex, w, h)), Some((tx, ty))) = (self.sysui_textures[slot], pos) else {
                     continue;
                 };
                 let passes = if slot == 2 {
                     layout.texture_passes()
+                } else if slot == panel_text::ROW_LABELS {
+                    vec![([tx, ty], labels.clip)]
                 } else {
                     vec![([tx, ty], None)]
                 };

@@ -15,6 +15,42 @@ pub(super) enum ControlCommand {
     RepairRequest(super::super::pointer_repair_phase::Token),
     RepairDecline(super::super::pointer_repair_phase::Token),
 }
+// Only pointer edges that start an interaction consume a new Ready.
+// Keys and in-progress drags are tied to their original scope.
+pub(super) fn check_action_order(
+    sources: &SourceControl,
+    action: ControlAction,
+) -> RemoteResult<()> {
+    match action.kind {
+        ControlActionKind::Key { .. }
+        | ControlActionKind::DragMotion { .. }
+        | ControlActionKind::DragRelease => Ok(()),
+        _ => InputProof::require_ready(sources, action.scope),
+    }
+}
+
+pub(super) fn check_resumable_order(
+    sources: &SourceControl,
+    message: &ResumableMessage,
+) -> RemoteResult<()> {
+    match message {
+        ResumableMessage::Lifecycle(record) if record.kind == ResumableKind::Resume => {
+            let scope = DrawnScope {
+                source_epoch: record.binding.source_epoch,
+                geometry_epoch: record.binding.geometry_epoch,
+                frame_sequence: record.proof,
+            };
+            InputProof::Native.check_request(sources, scope)?;
+            InputProof::require_ready(sources, scope)
+        }
+        ResumableMessage::Lifecycle(_) => Ok(()),
+        ResumableMessage::Action(envelope) => check_action_order(
+            sources,
+            ControlAction::decode(envelope.control_action_bytes())?,
+        ),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct HostControl {
     request: Option<ControlRequest>,
@@ -130,6 +166,9 @@ pub(super) fn process(
     if !sources.control_enabled.load(Ordering::Acquire) {
         return Ok(());
     }
+    let (command, tracked, drawn) = InputProof::Native.poll(sources, || {
+        sources.control_queue.lock().unwrap().pop_front()
+    });
     let now = Instant::now();
     let gestures = sources.control_gestures.load(Ordering::Acquire);
     if let Some((_, deadline)) = capture.control_budget_bounds() {
@@ -150,9 +189,6 @@ pub(super) fn process(
         stop(sources, capture, writer, state)?;
         return Err(error.into());
     }
-    let tracked = *sources.pointer_frame.lock().unwrap();
-    let drawn = sources.state.lock().unwrap().presented_native_proof;
-    let command = sources.control_queue.lock().unwrap().pop_front();
     if let Some(command) = command {
         let command = match control_repair::intercept(sources, capture, writer, state, command) {
             Ok(Some(command)) => command,

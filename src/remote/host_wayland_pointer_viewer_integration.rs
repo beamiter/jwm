@@ -22,6 +22,7 @@ use std::{
     fs::File,
     io::Write,
     os::fd::AsRawFd,
+    os::unix::fs::FileExt,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -153,6 +154,11 @@ struct Readback {
     client: Client,
     session: u32,
 }
+struct ReadbackTarget {
+    buffer: u32,
+    file: File,
+    bytes: Vec<u8>,
+}
 impl Readback {
     fn new(s: &mut Server, size: (u32, u32)) -> Self {
         let mut c = s.connect();
@@ -184,11 +190,31 @@ impl Readback {
             size,
         }
     }
+    fn target(&mut self, s: &mut Server) -> ReadbackTarget {
+        let (w, h) = self.size;
+        let (buffer, file) = shm(s, &mut self.client, [0x5a; 4], w, h);
+        ReadbackTarget {
+            buffer,
+            file,
+            bytes: vec![0; (w * h * 4) as usize],
+        }
+    }
     fn pixels(&mut self, s: &mut Server, gl: &mut HeadlessSmithayGles) -> Vec<u8> {
-        let (buffer, mut file) = shm(s, &mut self.client, [0x5a; 4], self.size.0, self.size.1);
+        let mut target = self.target(s);
+        self.read_into(s, gl, &mut target);
+        target.bytes
+    }
+    fn read_into(
+        &mut self,
+        s: &mut Server,
+        gl: &mut HeadlessSmithayGles,
+        target: &mut ReadbackTarget,
+    ) {
         let frame = self.client.new_id();
         self.client.request(self.session, 0, &[frame]);
-        self.client.request(frame, 1, &[buffer]);
+        self.client.request(frame, 1, &[target.buffer]);
+        self.client
+            .request(frame, 2, &[0, 0, self.size.0, self.size.1]);
         self.client.request(frame, 3, &[]);
         s.roundtrip();
         s.roundtrip();
@@ -207,13 +233,13 @@ impl Readback {
                 .any(|e| e.sender == frame && e.opcode == 3),
             "production GL ready"
         );
-        file.seek(SeekFrom::Start(0)).unwrap();
-        let mut pixels = Vec::new();
-        file.read_to_end(&mut pixels).unwrap();
-        assert_eq!(pixels.len(), (self.size.0 * self.size.1 * 4) as usize);
+        assert_eq!(
+            target.file.metadata().unwrap().len(),
+            target.bytes.len() as u64
+        );
+        target.file.read_exact_at(&mut target.bytes, 0).unwrap();
         self.client.request(frame, 0, &[]);
         s.roundtrip();
-        pixels
     }
 }
 struct Harness {
@@ -227,7 +253,7 @@ struct Harness {
     other_pointer: u32,
     pointer: Option<WlPointer>,
     feedback: Vec<PresentationFeedbackCallback>,
-    readback: Option<Readback>,
+    readback: Option<(Readback, ReadbackTarget)>,
     events: Vec<(u16, Vec<u32>)>,
     unexpected: Vec<(u16, Vec<u32>)>,
     wire_events: Vec<(u16, Vec<u32>)>,
@@ -573,18 +599,27 @@ impl Harness {
             self.feedback.extend(take_feedback(&surface));
         }
         if drawn && !self.feedback.is_empty() {
-            if self.readback.is_none() {
-                self.readback = Some(Readback::new(&mut self.local, self.viewer_size));
+            if let Some((_, target)) = &mut self.readback {
+                // Ready permits reuse. Poison every byte before the next
+                // full-damage GL request so stale pixels cannot pass.
+                target.bytes.fill(0x5a);
+                target.file.write_all_at(&target.bytes, 0).unwrap();
+            } else {
+                let mut reader = Readback::new(&mut self.local, self.viewer_size);
+                let target = reader.target(&mut self.local);
+                self.readback = Some((reader, target));
             }
             let sequence = frame_snapshot.0.expect("actual committed viewer sequence");
-            let pixels = self.readback.as_mut().unwrap().pixels(&mut self.local, gl);
+            let (reader, target) = self.readback.as_mut().unwrap();
+            reader.read_into(&mut self.local, gl, target);
+            let pixels = target.bytes.as_slice();
             assert_eq!(
                 frame_snapshot.0,
                 Some(sequence),
                 "readback must describe the same commit"
             );
             let allow_feedback = if let Some(inspect) = inspector.as_mut() {
-                inspect(&pixels, sequence)
+                inspect(pixels, sequence)
             } else {
                 let blue = pixels
                     .chunks_exact(4)

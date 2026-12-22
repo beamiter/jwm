@@ -153,14 +153,7 @@ fn exercise_800x600_multibatch_exact_then_opposite_notch(horizontal: bool) {
         }
         assert_eq!(h.frames.lock().unwrap().1, Some(proof));
         floor = proof;
-        let sse: u64 = repaired_pixels
-            .iter()
-            .zip(&expected)
-            .map(|(a, b)| {
-                let d = i64::from(*a) - i64::from(*b);
-                (d * d) as u64
-            })
-            .sum();
+        let sse = jwm_remote_pixels::squared_error(&repaired_pixels, &expected);
         assert_eq!(repaired_pixels.len(), expected.len());
         eprintln!(
             "pointer_lossless_800x600 batch={batches} repair={repair} proof={proof} sse={sse} elapsed_ms={}",

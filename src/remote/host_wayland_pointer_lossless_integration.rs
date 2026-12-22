@@ -18,7 +18,13 @@ fn sized_pattern(source: (u32, u32), viewer: (u32, u32)) -> (Vec<u8>, Vec<u8>) {
             Rgb([211, 37, 173])
         }
     });
-    let source = rgb.pixels().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+    let unscaled = source == viewer;
+    let source: Vec<u8> = rgb.pixels().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+    if unscaled {
+        // Native-size tests require precisely the source bytes. Do not run
+        // a second full image conversion on the compositor's dispatch thread.
+        return (source.clone(), source);
+    }
     let scaled = image::imageops::resize(
         &rgb,
         viewer.0,
@@ -84,7 +90,9 @@ fn checked_tick(
         panic!("{phase}: unexpected client end {result:?}");
     }
     assert!(h.unexpected_wire.is_empty());
-    thread::yield_now();
+    // Use the same pacing as Harness::wait. Busy polling the two displays
+    // between frames competes with the actual capture and viewer threads.
+    thread::sleep(Duration::from_millis(1));
 }
 fn click(h: &mut Harness) {
     h.button(true);
@@ -652,15 +660,8 @@ fn actual_pointer_lossless_800x600_multibatch_reaches_exact_and_remains_clickabl
         }
         assert_eq!(h.frames.lock().unwrap().1, Some(proof));
         floor = proof;
-        let sse: u64 = repaired_pixels
-            .iter()
-            .zip(&expected)
-            .map(|(a, b)| {
-                let d = i64::from(*a) - i64::from(*b);
-                (d * d) as u64
-            })
-            .sum();
         assert_eq!(repaired_pixels.len(), expected.len());
+        let sse = jwm_remote_pixels::squared_error(&repaired_pixels, &expected);
         eprintln!(
             "pointer_lossless_800x600 batch={batches} repair={repair} proof={proof} sse={sse} elapsed_ms={}",
             started.elapsed().as_millis()

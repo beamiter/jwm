@@ -11,6 +11,8 @@ pub(super) struct NativeControl {
     pub(super) global: Option<u32>,
     pub(super) enabled: bool,
     pub(super) revoked: bool,
+    #[cfg(test)]
+    revocation_reason: Option<u32>,
     requested: bool,
     resumable: bool,
     permission: Option<Negotiated>,
@@ -289,6 +291,14 @@ impl WaylandCapture {
             self.expire_control();
             self.state.check()?;
             if self.state.control.revoked {
+                #[cfg(test)]
+                eprintln!(
+                    "native control revoked: compositor_reason={:?} expected_sequence={:?} accepted_sequence={} proof_age={:?}",
+                    self.state.control.revocation_reason,
+                    self.state.control.expected,
+                    self.state.control.accepted,
+                    self.pointer_ready_at.map(|at| at.elapsed()),
+                );
                 return Err(invalid("native control lease revoked").into());
             }
             if done(&self.state.control) {
@@ -611,6 +621,10 @@ impl Dispatch<JwmRemoteControlLeaseV1, ()> for State {
         let keyboard = &mut state.control;
         if keyboard.revoked {
             return;
+        }
+        #[cfg(test)]
+        if let control_lease::Event::Revoked { reason } = &event {
+            keyboard.revocation_reason = Some(*reason);
         }
         match event {
             control_lease::Event::Keymap { format, fd, size } => {

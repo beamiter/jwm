@@ -6,10 +6,57 @@ use super::{MAX_EXPRESSION_CHARS, QueryMode, evaluate_quantity, math_char};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dimension {
     Length,
+    Area,
+    Volume,
+    Speed,
     Mass,
     Time,
     Storage,
     Temperature,
+}
+
+// Derive square and cubic measures from the same definitions as lengths.
+// Restrict powers to lengths so e.g. "ms2" never means square metres.
+fn spatial_unit(name: &str) -> Option<(Dimension, &'static str, f64)> {
+    let (power, base) = if let Some(base) = name
+        .strip_suffix("^2")
+        .or_else(|| name.strip_suffix(['2', '²']))
+        .or_else(|| name.strip_prefix("平方"))
+        .or_else(|| name.strip_prefix("square "))
+        .or_else(|| name.strip_prefix("sq "))
+        .or_else(|| name.strip_prefix("sq. "))
+    {
+        (2, base)
+    } else if let Some(base) = name
+        .strip_suffix("^3")
+        .or_else(|| name.strip_suffix(['3', '³']))
+        .or_else(|| name.strip_prefix("立方"))
+        .or_else(|| name.strip_prefix("cubic "))
+        .or_else(|| name.strip_prefix("cu "))
+        .or_else(|| name.strip_prefix("cu. "))
+    {
+        (3, base)
+    } else {
+        (1, name)
+    };
+    let (metres, length, area, volume) = match base {
+        "mm" | "毫米" => (0.001, "mm", "mm²", "mm³"),
+        "cm" | "厘米" => (0.01, "cm", "cm²", "cm³"),
+        "m" | "meter" | "meters" | "metre" | "metres" | "米" => (1.0, "m", "m²", "m³"),
+        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" | "千米" | "公里" => {
+            (1000.0, "km", "km²", "km³")
+        }
+        "in" | "inch" | "inches" | "英寸" => (0.0254, "in", "in²", "in³"),
+        "ft" | "foot" | "feet" | "英尺" => (0.3048, "ft", "ft²", "ft³"),
+        "yd" | "yard" | "yards" | "码" => (0.9144, "yd", "yd²", "yd³"),
+        "mi" | "mile" | "miles" | "英里" => (1609.344, "mi", "mi²", "mi³"),
+        _ => return None,
+    };
+    Some(match power {
+        2 => (Dimension::Area, area, metres * metres),
+        3 => (Dimension::Volume, volume, metres * metres * metres),
+        _ => (Dimension::Length, length, metres),
+    })
 }
 
 struct Unit {
@@ -20,19 +67,50 @@ struct Unit {
 
 fn unit(name: &str) -> Option<Unit> {
     use Dimension::*;
-    // Factors relative to metres, grams, seconds and bytes. Preserve the
-    // capital B so a bit quantity like "Mb" never becomes megabytes.
+    const US_GALLON: f64 = 0.003785411784;
+    const IMPERIAL_GALLON: f64 = 0.00454609;
+    // Use m², m³ and m/s for area, volume and speed. Preserve the capital
+    // B so a bit quantity like "Mb" never becomes megabytes.
     let (dimension, symbol, scale) = match name {
-        "mm" | "毫米" => (Length, "mm", 0.001),
-        "cm" | "厘米" => (Length, "cm", 0.01),
-        "m" | "meter" | "meters" | "metre" | "metres" | "米" => (Length, "m", 1.0),
-        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" | "千米" | "公里" => {
-            (Length, "km", 1000.0)
+        "㎡" | "平米" => (Area, "m²", 1.0),
+        "ha" | "hectare" | "hectares" | "公顷" => (Area, "ha", 10_000.0),
+        "亩" | "市亩" => (Area, "亩", 10_000.0 / 15.0),
+        "ac" | "acre" | "acres" | "英亩" => (Area, "acre", 4046.8564224),
+        "㎥" => (Volume, "m³", 1.0),
+        "L" | "l" | "liter" | "liters" | "litre" | "litres" | "升" => (Volume, "L", 0.001),
+        "mL" | "ml" | "milliliter" | "milliliters" | "millilitre" | "millilitres" | "毫升"
+        | "cc" => (Volume, "mL", 1e-6),
+        "cL" | "cl" | "厘升" => (Volume, "cL", 1e-5),
+        "dL" | "dl" | "分升" => (Volume, "dL", 1e-4),
+        "µL" | "μL" | "uL" | "微升" => (Volume, "µL", 1e-9),
+        // Unqualified gallons and fluid ounces have multiple definitions.
+        "US gal" | "us gal" | "US gallon" | "US gallons" | "us gallon" | "us gallons"
+        | "美制加仑" => (Volume, "US gal", US_GALLON),
+        "imp gal" | "imperial gallon" | "imperial gallons" | "英制加仑" => {
+            (Volume, "imp gal", IMPERIAL_GALLON)
         }
-        "in" | "inch" | "inches" | "英寸" => (Length, "in", 0.0254),
-        "ft" | "foot" | "feet" | "英尺" => (Length, "ft", 0.3048),
-        "yd" | "码" => (Length, "yd", 0.9144),
-        "mi" | "mile" | "miles" | "英里" => (Length, "mi", 1609.344),
+        "US fl oz" | "us fl oz" | "美制液量盎司" => (Volume, "US fl oz", US_GALLON / 128.0),
+        "imp fl oz" | "英制液量盎司" => (Volume, "imp fl oz", IMPERIAL_GALLON / 160.0),
+        "m/s" | "meter per second" | "meters per second" | "metre per second"
+        | "metres per second" | "米/秒" | "米每秒" => (Speed, "m/s", 1.0),
+        "km/h"
+        | "kmh"
+        | "kph"
+        | "kilometer per hour"
+        | "kilometers per hour"
+        | "kilometre per hour"
+        | "kilometres per hour"
+        | "公里/小时"
+        | "公里每小时"
+        | "千米/小时"
+        | "千米每小时" => (Speed, "km/h", 1000.0 / 3600.0),
+        "mph" | "mi/h" | "mile per hour" | "miles per hour" | "英里/小时" | "英里每小时" => {
+            (Speed, "mph", 1609.344 / 3600.0)
+        }
+        "ft/s" | "foot per second" | "feet per second" | "英尺/秒" | "英尺每秒" => {
+            (Speed, "ft/s", 0.3048)
+        }
+        "kn" | "kt" | "knot" | "knots" | "节" | "海里/小时" => (Speed, "kn", 1852.0 / 3600.0),
         "mg" | "毫克" => (Mass, "mg", 0.001),
         "g" | "克" => (Mass, "g", 1.0),
         "kg" | "kilogram" | "kilograms" | "公斤" | "千克" => (Mass, "kg", 1000.0),
@@ -55,7 +133,7 @@ fn unit(name: &str) -> Option<Unit> {
         "C" | "c" | "°C" | "°c" | "℃" | "摄氏度" => (Temperature, "°C", 1.0),
         "F" | "f" | "°F" | "°f" | "℉" | "华氏度" => (Temperature, "°F", 1.8),
         "K" | "开尔文" => (Temperature, "K", 1.0),
-        _ => return None,
+        _ => spatial_unit(name)?,
     };
     Some(Unit {
         dimension,
@@ -96,12 +174,13 @@ fn convert(text: &str) -> Result<QueryMode, &'static str> {
         .iter()
         .find_map(|separator| normalized.rsplit_once(*separator))
         .ok_or(EXAMPLE)?;
-    // A complete arithmetic expression ends with an ASCII digit, ')' or '.'.
-    // This also handles "1e-3km" without treating e as part of the unit.
+    // Find the first unit character from the left. A suffix like ft^3 has
+    // digits of its own. Keep scientific notation and the 'x' multiplication
+    // alias in the expression, then let the arithmetic parser validate it.
     let end = quantity
-        .rfind(|c: char| c.is_ascii_digit() || matches!(c, ')' | '.'))
+        .find(|c: char| !c.is_ascii() || (c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E' | 'x')))
         .ok_or(EXAMPLE)?;
-    let (expression, name) = quantity.split_at(end + 1);
+    let (expression, name) = quantity.split_at(end);
     let from = unit(name.trim()).ok_or(UNITS)?;
     let to = unit(destination.trim()).ok_or(UNITS)?;
     if from.dimension != to.dimension {
@@ -182,6 +261,28 @@ mod tests {
             ("1 B to GiB", "9.3132257461548e-10", "GiB"),
             ("1000 mi to in", "63360000", "in"),
             ("100 TB to B", "100000000000000", "B"),
+            ("90 km/h to m/s", "25", "m/s"),
+            ("＝６０ｍｐｈ转公里／小时", "96.56064", "km/h"),
+            ("3x4米每秒转千米每小时", "43.2", "km/h"),
+            ("10 knots in kph", "18.52", "km/h"),
+            ("1 mile per hour to ft/s", "1.4666666666667", "ft/s"),
+            ("1 ft/s in metres per second", "0.3048", "m/s"),
+            ("1e-3km2 to m^2", "1000", "m²"),
+            ("＝（２＋１）ｆｔ＾２转平方厘米", "2787.0912", "cm²"),
+            ("144 sq. in in square feet", "1", "ft²"),
+            ("640 acres to mi2", "1", "mi²"),
+            ("1 ha to 亩", "15", "亩"),
+            ("3市亩转㎡", "2000", "m²"),
+            ("2^3 ft^3 to L", "226.534772736", "L"),
+            ("1 cubic yard to cu ft", "27", "ft³"),
+            ("2.5升转立方厘米", "2500", "cm³"),
+            ("1 cm³ in mL", "1", "mL"),
+            ("1 mm3 to 微升", "1", "µL"),
+            ("1 uL to ㎥", "1e-9", "m³"),
+            ("1 US gal to litres", "3.785411784", "L"),
+            ("1英制加仑转升", "4.54609", "L"),
+            ("1 US gal to US fl oz", "128", "US fl oz"),
+            ("1 imp gal to imp fl oz", "160", "imp fl oz"),
         ] {
             let QueryMode::Conversion { value, unit } = parse_query(query) else {
                 panic!("expected conversion for {query}");
@@ -191,6 +292,27 @@ mod tests {
                 (number, symbol),
                 "{query}"
             );
+        }
+    }
+
+    #[test]
+    fn powered_units_keep_their_dimension_and_can_be_typed_with_ascii_keys() {
+        for base in ["mm", "cm", "m", "km", "in", "ft", "yd", "mi"] {
+            for (exponent, suffix) in [(2, '²'), (3, '³')] {
+                let expected = format!("{base}{suffix}");
+                for source in [
+                    format!("{base}^{exponent}"),
+                    format!("{base}{exponent}"),
+                    expected.clone(),
+                ] {
+                    let query = format!("2^3 {source} in {expected}");
+                    let QueryMode::Conversion { value, unit } = parse_query(&query) else {
+                        panic!("expected conversion for {query}");
+                    };
+                    assert_eq!(value, 8.0, "{query}");
+                    assert_eq!(unit, expected, "{query}");
+                }
+            }
         }
     }
 
@@ -237,6 +359,19 @@ mod tests {
             "5km to mi extra",
             "5 km to m to cm",
             "1 m + 1 m to cm",
+            "1 m/s to m",
+            "1 km/h to km²",
+            "1 ft2 to ft3",
+            "1 ft^3 to acre",
+            "1 km^2 + 1 m^2 to ha",
+            "1 ms2 to m²",
+            "1 m22 to m2",
+            "1 m^3^2 to cm³",
+            "1 gal to L",
+            "1 oz to mL",
+            "1 L to fl oz",
+            "1 ML to mL",
+            "1e308 km³ to mL",
             "0/0",
             "editor report",
         ] {

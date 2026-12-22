@@ -731,13 +731,14 @@ impl Harness {
                 native.state.image_capture_pending.as_ref().unwrap(),
             );
             native.roundtrip();
-            match selected.try_recv() {
+            match selected.recv_timeout(Duration::from_millis(1)) {
                 Ok(()) => break,
-                Err(mpsc::TryRecvError::Disconnected) => panic!("capture selection worker ended"),
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("capture selection worker ended: {:?}", host_done.try_recv())
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             assert!(Instant::now() < deadline, "owned target selection deadline");
-            thread::sleep(Duration::from_millis(1));
         }
         // Add a different, green app only after the real capture selected red.
         // Neither red nor the click-triggered blue phase can be this bystander.
@@ -1118,6 +1119,24 @@ impl Harness {
             "bundle must not acquire a separate pointer lease"
         );
     }
+    #[cold]
+    fn progress(&self, start: Instant) -> String {
+        // Never block on a worker during failure reporting. Keep only counts
+        // and frame progress here, not the recorded input or image data.
+        format!(
+            "elapsed={:?} committed_and_drawn={:?} presented={:?} ready={:?} pending_feedback={} native_active={} native_attempts={} pointer_events={} keys={} wheel_groups={}",
+            start.elapsed(),
+            self.frames.try_lock().ok().map(|s| *s),
+            self.presented_sequence,
+            self.ready.try_lock().ok().map(|s| *s),
+            self.feedback.len(),
+            remote_control::active(&self.native.state),
+            remote_control::attempts_for_test(&self.native.state),
+            self.received.pointer_wire.len(),
+            self.received.keys.len(),
+            self.scroll_frames.load(Ordering::Acquire),
+        )
+    }
     fn wait(
         &mut self,
         gl: &mut HeadlessSmithayGles,
@@ -1125,22 +1144,30 @@ impl Harness {
         drawn: bool,
         done: impl Fn(&Self) -> bool,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while !done(self) {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(8);
+        if done(self) {
+            return;
+        }
+        loop {
             self.tick(gl, drawn);
             match self.client_done.try_recv() {
                 Ok(r) => {
                     let host = self.host_done.try_recv();
-                    panic!("{phase}: viewer ended prematurely: {r:?}; host result: {host:?}");
+                    panic!(
+                        "{phase}: viewer ended prematurely: {r:?}; host result: {host:?}; {}",
+                        self.progress(start)
+                    );
                 }
-                Err(mpsc::TryRecvError::Disconnected) => panic!("{phase}: viewer worker panicked"),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("{phase}: viewer worker panicked; {}", self.progress(start))
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
             assert!(
                 Instant::now() < deadline,
-                "{phase}: timed out; recipient={:?}, ready={:?}, handoff_registered={}, handoff_active={}, local_pointer_focus={:?}, local_keyboard_focus={:?}, native_attempts={}",
-                self.received,
-                self.ready.lock().unwrap(),
+                "{phase}: timed out; {} handoff_registered={}, handoff_active={}, local_pointer_focus={:?}, local_keyboard_focus={:?}",
+                self.progress(start),
                 crate::backend::wayland_udev::viewer_handoff::registered_for_test(
                     &self.local.state
                 ),
@@ -1152,8 +1179,12 @@ impl Harness {
                     .get_keyboard()
                     .unwrap()
                     .current_focus(),
-                remote_control::attempts_for_test(&self.native.state),
             );
+            // Do not spend an extra polling turn sleeping after the exact
+            // presentation we needed has already arrived.
+            if done(self) {
+                return;
+            }
             thread::sleep(Duration::from_millis(1));
         }
     }

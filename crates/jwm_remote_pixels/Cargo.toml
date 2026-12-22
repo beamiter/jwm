@@ -1,0 +1,10 @@
+[package]
+name = "jwm_remote_pixels"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

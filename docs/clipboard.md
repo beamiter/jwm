@@ -3,9 +3,16 @@
 `Alt+Ctrl+V` (`clipboard_picker`) lists pinned copies first, followed by
 recent copies. Choose an entry to put it back on the clipboard.
 
+Each row shows a preview beside a text, link, image or pin icon. When
+space allows, the right column shows the copy’s position in the full
+history and its character count, line count or image size. Pinned copies
+keep their pin icon even when the column is hidden. If the icon font
+is unavailable, an asterisk marks a pinned copy.
+
 | Key | Action |
 | --- | --- |
-| `Up` / `Down` | move the selection |
+| `Up` / `Down` or `Shift+Tab` / `Tab` | move the selection |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | cycle filters forward / backward and keep your search words |
 | type (including `c`, `d`, and spaces) | [filter the list](#find-a-copy) by phrase, pin state, content type or image dimensions |
 | `BackSpace` | delete one character from the filter |
 | `Ctrl+BackSpace` or `Ctrl+W` | delete the last word and trailing spaces |
@@ -36,6 +43,19 @@ pinned, the shortcut leaves history alone. After confirmation the picker
 keeps your filter and the system clipboard stays unchanged.
 
 ## Find a copy
+
+Press **Ctrl+Tab** to show pinned copies, then press it again to show
+links. Keep going for images, multiline text, all text, unpinned copies
+and finally all copies. **Ctrl+Shift+Tab** goes back one filter. The active
+field appears in the search box, so you can keep typing. For example,
+type `guide` and press **Ctrl+Tab** twice to see just links containing
+“guide”. Cycling keeps the same highlighted copy when it still matches
+and leaves the system clipboard untouched.
+
+The shortcut cycles a single field at the start of the query. Literal
+searches, fields after your search words and combinations of fields stay
+intact. Press **Ctrl+U** for a fresh search. The shortcut never cuts off
+your words to fit the field.
 
 Type `is:pinned type:text project notes` to find pinned text containing
 “project notes”. Try `type:image 1920x1080` for screenshots of that size.

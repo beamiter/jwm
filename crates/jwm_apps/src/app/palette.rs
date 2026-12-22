@@ -1,9 +1,13 @@
-//! Modal command and outline searches share navigation, focus, and stale-hit checks.
-use super::{Action, App, Document};
+//! Command and document navigation panels share focus and stale-hit checks.
+use super::{Action, App, Document, Hit};
 use crate::editor::Editor;
+use crate::ui::{self, Icon, Rect};
 use gio::prelude::FileExt;
 use jwm_content_core::commands::{Command, matching};
 use std::path::PathBuf;
+use unicode_segmentation::UnicodeSegmentation;
+
+pub(super) const LINE_BREAKS: [char; 5] = ['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'];
 
 #[derive(PartialEq)]
 pub(super) enum Scope {
@@ -34,8 +38,115 @@ pub(super) struct Section {
     pub offset: usize,
 }
 
+// A checkpoint every 128 lines bounds the index even for an 8 MiB document
+// consisting entirely of newlines. Editing the address scans only one block.
+const LINE_STRIDE: usize = 128;
+
+fn line_breaks(text: &str) -> impl Iterator<Item = usize> {
+    text.match_indices(['\r', '\n']).filter_map(|(i, ch)| {
+        (ch == "\n" || text.as_bytes().get(i + 1) != Some(&b'\n')).then_some(i + 1)
+    })
+}
+
+pub(super) struct LineJump {
+    pub source: Box<str>,
+    checkpoints: Vec<usize>,
+    lines: usize,
+    total: String,
+    pub status: String,
+    pub target: Option<usize>,
+}
+
+impl LineJump {
+    pub fn new(text: &str) -> Self {
+        let mut checkpoints = vec![0];
+        let mut lines = 1usize;
+        for offset in line_breaks(text) {
+            if lines.is_multiple_of(LINE_STRIDE) {
+                checkpoints.push(offset);
+            }
+            lines += 1;
+        }
+        let total = format!("共 {lines} 行");
+        Self {
+            source: text.into(),
+            checkpoints,
+            lines,
+            total,
+            status: String::new(),
+            target: None,
+        }
+    }
+
+    fn resolve(&self, query: &str) -> Result<(usize, usize, usize), String> {
+        const FORMAT: &str = "请输入行号或行号和列号，例如 12:3";
+        if query.len() > 64 {
+            return Err(FORMAT.into());
+        }
+        let number = |s: &str| {
+            s.trim()
+                .chars()
+                .try_fold(0usize, |n, digit| {
+                    let d = match digit {
+                        '0'..='9' => digit as usize - '0' as usize,
+                        '０'..='９' => digit as usize - '０' as usize,
+                        _ => return None,
+                    };
+                    n.checked_mul(10)?.checked_add(d)
+                })
+                .filter(|&n| n > 0)
+                .ok_or(FORMAT)
+        };
+        let (line, column) = match query.split_once([':', '：']) {
+            Some((line, column)) => (number(line)?, number(column)?),
+            None => (number(query)?, 1),
+        };
+        if line > self.lines {
+            return Err(format!("行号超出范围，{}", self.total));
+        }
+        let block_start = self.checkpoints[(line - 1) / LINE_STRIDE];
+        let start = block_start
+            + std::iter::once(0)
+                .chain(line_breaks(&self.source[block_start..]))
+                .nth((line - 1) % LINE_STRIDE)
+                .expect("indexed line in the same immutable document");
+        // Include the legal insertion point after the last grapheme. Never
+        // cross into another line, split a CRLF or bisect an emoji sequence.
+        let mut offset = start;
+        let mut last = 1;
+        for grapheme in self.source[start..].graphemes(true) {
+            if last == column || matches!(grapheme, "\r" | "\n" | "\r\n") {
+                break;
+            }
+            offset += grapheme.len();
+            last += 1;
+        }
+        if column == last {
+            Ok((line, column, offset))
+        } else {
+            Err(format!("列号超出范围，第 {line} 行最后可用的列号是 {last}"))
+        }
+    }
+
+    pub fn update(&mut self, query: &str) {
+        self.target = None;
+        self.status = if query.trim().is_empty() {
+            format!("{}，行号和列号从 1 开始", self.total)
+        } else {
+            match self.resolve(query) {
+                Ok((line, column, offset)) => {
+                    self.target = Some(offset);
+                    format!("第 {line} 行 · 第 {column} 列")
+                }
+                Err(message) => message,
+            }
+        };
+    }
+}
+
 pub(super) enum Catalog {
     Commands(Vec<Command<Action>>),
+    LineJump(LineJump),
     Outline {
         // A reload can replace the editor and reset its revision to zero.
         source: Box<str>,
@@ -57,12 +168,7 @@ impl Catalog {
         for heading in outline.headings {
             // The parser yields offsets in document order. Count each logical
             // line ending once, including CRLF, without rescanning prefixes.
-            let prefix = &text.as_bytes()[previous..heading.offset];
-            for (i, byte) in prefix.iter().enumerate() {
-                if *byte == b'\n' || (*byte == b'\r' && prefix.get(i + 1) != Some(&b'\n')) {
-                    line += 1;
-                }
-            }
+            line += line_breaks(&text[previous..heading.offset]).count();
             previous = heading.offset;
             let detail = format!("H{} · 第 {line} 行", heading.level);
             sections.push(Section {
@@ -80,9 +186,13 @@ impl Catalog {
         })
     }
 
-    fn matches(&self, query: &str) -> Vec<usize> {
+    fn matches(&mut self, query: &str) -> Vec<usize> {
         match self {
             Self::Commands(commands) => matching(commands, query),
+            Self::LineJump(jump) => {
+                jump.update(query);
+                jump.target.map(|_| 0).into_iter().collect()
+            }
             Self::Outline { sections, .. } => {
                 let query = query
                     .trim()
@@ -106,7 +216,7 @@ impl Catalog {
 
     pub fn depth(&self, index: usize) -> u8 {
         match self {
-            Self::Commands(_) => 0,
+            Self::Commands(_) | Self::LineJump(_) => 0,
             Self::Outline { sections, .. } => sections[index].level.saturating_sub(1),
         }
     }
@@ -114,6 +224,7 @@ impl Catalog {
     pub fn row(&self, index: usize) -> (&str, Option<&str>) {
         match self {
             Self::Commands(commands) => (commands[index].title, commands[index].shortcut),
+            Self::LineJump(jump) => (&jump.status, Some(&jump.total)),
             Self::Outline { sections, .. } => {
                 (&sections[index].title, Some(&sections[index].detail))
             }
@@ -123,6 +234,7 @@ impl Catalog {
     pub fn title(&self) -> &'static str {
         match self {
             Self::Commands(_) => "命令面板",
+            Self::LineJump(_) => "跳转到行",
             Self::Outline {
                 truncated: true, ..
             } => "文档大纲 · 仅显示前 256 个标题",
@@ -133,13 +245,32 @@ impl Catalog {
     pub fn field_label(&self) -> &'static str {
         match self {
             Self::Commands(_) => "搜索命令",
+            Self::LineJump(_) => "行号或行号和列号",
             Self::Outline { .. } => "搜索标题",
         }
     }
 
-    pub fn empty_label(&self) -> &'static str {
+    pub fn placeholder(&self) -> &'static str {
+        match self {
+            Self::Commands(_) => "搜索命令名称、关键词或快捷键",
+            Self::Outline { .. } => "搜索标题、级别或行号",
+            Self::LineJump(_) => "输入行号或行号:列号，例如 12:3",
+        }
+    }
+
+    pub fn hint(&self) -> &'static str {
+        match self {
+            Self::Commands(_) => "↑ ↓  选择    Enter  执行",
+            Self::Outline { .. } => "↑ ↓  选择    Enter  跳转",
+            Self::LineJump(jump) if jump.target.is_none() => "列按字素计算",
+            Self::LineJump(_) => "Enter  跳转    列按字素计算",
+        }
+    }
+
+    pub fn empty_label(&self) -> &str {
         match self {
             Self::Commands(_) => "没有匹配的命令",
+            Self::LineJump(jump) => &jump.status,
             Self::Outline { sections, .. } if sections.is_empty() => "当前文档没有 Markdown 标题",
             Self::Outline { .. } => "没有匹配的标题",
         }
@@ -153,11 +284,12 @@ pub(super) struct Palette {
     pub selected: usize,
     pub offset: usize,
     pub page_size: usize,
+    pub pointer_active: bool,
     pub session: u64,
     pub scope: Scope,
 }
 impl Palette {
-    pub fn new(app: &App, session: u64, catalog: Catalog) -> Self {
+    pub fn new(app: &App, session: u64, mut catalog: Catalog) -> Self {
         let matches = catalog.matches("");
         let selected = match (&catalog, &app.document) {
             (Catalog::Outline { sections, .. }, Document::Notes(notes)) => sections
@@ -172,20 +304,47 @@ impl Palette {
             selected,
             offset: 0,
             page_size: 4,
+            pointer_active: false,
             session,
             scope: Scope::current(app),
         }
     }
     pub fn refresh(&mut self) {
+        self.pointer_active = false;
         self.matches = self.catalog.matches(&self.query.text);
         self.selected = 0;
         self.offset = 0;
     }
+    // Single-line editors normally remove line breaks, which could turn
+    // two separate line numbers into a valid but unintended destination.
+    pub fn paste_position(&mut self, input: &str) {
+        let Catalog::LineJump(jump) = &mut self.catalog else {
+            return;
+        };
+        let input = input.trim();
+        if input.contains(LINE_BREAKS) {
+            jump.status = "请一次只输入一个位置。".into();
+            jump.target = None;
+            // Preserve the field and selection for correction, but don't
+            // let Enter or an old pointer hit execute the previous address.
+            self.matches.clear();
+            return;
+        }
+        self.query.insert(input);
+        self.refresh();
+    }
     pub fn move_selection(&mut self, delta: isize) {
+        if delta != 0 {
+            self.pointer_active = false;
+        }
         self.selected = self
             .selected
             .saturating_add_signed(delta)
             .min(self.matches.len().saturating_sub(1));
+        // Growing the window at the last result should reveal the preceding rows.
+        self.offset = self
+            .offset
+            .min(self.matches.len().saturating_sub(self.page_size));
         if self.selected < self.offset {
             self.offset = self.selected;
         }
@@ -193,12 +352,249 @@ impl Palette {
             self.offset = self.selected + 1 - self.page_size;
         }
     }
+    pub fn clear_action(&self) -> Option<Action> {
+        (!self.query.text.is_empty() && self.query.preedit.is_empty())
+            .then_some(Action::PaletteClear(self.session, self.query.revision))
+    }
+
+    pub fn position(&self) -> String {
+        if self.matches.is_empty() {
+            "0 项结果".into()
+        } else {
+            format!("{} / {}", self.selected + 1, self.matches.len())
+        }
+    }
+
     pub fn action(&self) -> Option<Action> {
         self.matches
             .get(self.selected)
             .map(|index| Action::PaletteExecute(*index, self.session, self.query.revision))
     }
 }
+
+// Reserve just the space the trailing label needs, leaving the remainder for
+// long titles. Command shortcuts share the same edge as outline line numbers.
+fn trailing(cr: &cairo::Context, area: Rect, label: &str, key: bool, selected: bool) -> f64 {
+    let padding = if key { 9. } else { 0. };
+    let limit = area.w * 0.45;
+    let layout = ui::layout(cr, label, 12., limit, false);
+    let (width, height) = layout.pixel_size();
+    let x = area.x + area.w - 12. - f64::from(width) - padding;
+    let y = area.y + (area.h - f64::from(height)) / 2.;
+    if key {
+        ui::rounded(
+            cr,
+            Rect::new(
+                x - padding,
+                y - 2.,
+                f64::from(width) + 2. * padding,
+                f64::from(height) + 4.,
+            ),
+            ui::canvas(),
+        );
+    }
+    ui::color(
+        cr,
+        if selected || key {
+            ui::text_color()
+        } else {
+            ui::muted()
+        },
+    );
+    cr.move_to(x, y);
+    pangocairo::functions::show_layout(cr, &layout);
+    x - padding - 12.
+}
+
+impl App {
+    pub(super) fn draw_palette(&mut self, cr: &cairo::Context, r: Rect, view: &mut Palette) {
+        let jump = matches!(view.catalog, Catalog::LineJump(_));
+        let commands = matches!(view.catalog, Catalog::Commands(_));
+        let rect = |y, h| Rect::new(r.x + 20., r.y + y, r.w - 40., h);
+        let mut header = rect(12., 32.);
+        header.x += 4.;
+        header.w -= 4.;
+        if !jump {
+            header.w = trailing(cr, header, &view.position(), false, false) - header.x;
+        }
+        ui::text(cr, view.catalog.title(), header, 17., ui::text_color());
+
+        let line_height = f64::from(ui::layout(cr, "文Ag", 13., 256., false).pixel_size().1);
+        let field = rect(54., (line_height + 14.).clamp(40., 50.));
+        ui::rounded(cr, field, ui::accent());
+        ui::rounded(
+            cr,
+            Rect::new(field.x + 1.5, field.y + 1.5, field.w - 3., field.h - 3.),
+            ui::canvas(),
+        );
+        let mut hit = field;
+        let clear = view.clear_action();
+        if clear.is_some() {
+            hit.w -= field.h;
+        }
+        let left = if jump {
+            14.
+        } else {
+            ui::icon(
+                cr,
+                Icon::Search,
+                field.x + 11.,
+                field.y + (field.h - 19.2) / 2.,
+            );
+            40.
+        };
+        let h = line_height.min(field.h - 4.);
+        let input = Rect::new(
+            hit.x + left,
+            hit.y + (field.h - h) / 2.,
+            hit.w - left - 8.,
+            h,
+        );
+        view.query.draw(cr, input, true, self.caret, false);
+        if view.query.text.is_empty() && view.query.preedit.is_empty() {
+            ui::text(
+                cr,
+                view.catalog.placeholder(),
+                Rect {
+                    x: input.x + 4.,
+                    w: input.w - 4.,
+                    ..input
+                },
+                13.,
+                ui::muted(),
+            );
+        }
+        self.hits.push(Hit {
+            rect: hit,
+            action: Action::PaletteField,
+            label: view.catalog.field_label().into(),
+        });
+        if let Some(action) = clear {
+            self.button(
+                cr,
+                Rect::new(hit.x + hit.w, hit.y + 4., field.h - 6., field.h - 8.),
+                Icon::Close,
+                action,
+                "清空输入 (Ctrl+U)",
+                true,
+            );
+        }
+
+        let top = field.y + field.h + 10.;
+        let space = r.y + r.h - 58. - top;
+        let min_step = (34. * ui::density()).max(line_height + 10.).max(32.);
+        view.page_size = (space / min_step).floor().max(1.) as usize;
+        let step = (space / view.page_size as f64).min(min_step + 6.).floor();
+        view.move_selection(0);
+        let rows = view
+            .matches
+            .iter()
+            .enumerate()
+            .skip(view.offset)
+            .take(view.page_size);
+        for (row, &index) in rows {
+            let area = Rect::new(
+                field.x,
+                top + (row - view.offset) as f64 * step,
+                field.w,
+                step - 2.,
+            );
+            let selected = row == view.selected;
+            if selected {
+                ui::rounded(cr, area, ui::select());
+                ui::rounded(
+                    cr,
+                    Rect::new(area.x + 5., area.y + 8., 3., area.h - 16.),
+                    ui::accent(),
+                );
+            } else if view.pointer_active && area.contains(self.pointer.0, self.pointer.1) {
+                ui::rounded(cr, area, ui::hover());
+            }
+            let (title, detail) = view.catalog.row(index);
+            let indent = (f64::from(view.catalog.depth(index)) * 14.).min(area.w * 0.25);
+            let start = area.x + 16. + indent;
+            let end = detail.map_or(area.x + area.w - 12., |label| {
+                trailing(cr, area, label, commands, selected)
+            });
+            ui::text(
+                cr,
+                title,
+                Rect::new(start, area.y, end - start, area.h),
+                13.,
+                ui::text_color(),
+            );
+            self.hits.push(Hit {
+                rect: area,
+                action: Action::PaletteExecute(index, view.session, view.query.revision),
+                label: if let (false, Some(detail)) = (commands, detail) {
+                    format!("{title} · {detail}")
+                } else {
+                    title.into()
+                },
+            });
+        }
+        if view.matches.is_empty() {
+            ui::text(
+                cr,
+                view.catalog.empty_label(),
+                Rect::new(field.x + 4., top, field.w - 8., step),
+                14.,
+                ui::text_color(),
+            );
+        } else if view.matches.len() > view.page_size {
+            let track = step * view.page_size as f64 - 4.;
+            let height = (track * view.page_size as f64 / view.matches.len() as f64).max(16.);
+            let offset = (track - height) * view.offset as f64
+                / (view.matches.len() - view.page_size) as f64;
+            ui::rounded(
+                cr,
+                Rect::new(field.x + field.w + 6., top + 2. + offset, 3., height),
+                ui::muted(),
+            );
+        }
+
+        let hint = if view.matches.is_empty() && !jump {
+            if view.clear_action().is_some() {
+                "Ctrl+U  清空输入"
+            } else {
+                ""
+            }
+        } else {
+            view.catalog.hint()
+        };
+        let cancel = "取消  Esc";
+        let cancel_width = f64::from(
+            ui::layout(cr, cancel, 13., field.w * 0.35, false)
+                .pixel_size()
+                .0,
+        ) + 24.;
+        ui::text(
+            cr,
+            hint,
+            Rect::new(
+                field.x + 4.,
+                r.y + r.h - 50.,
+                field.w - cancel_width - 20.,
+                32.,
+            ),
+            12.,
+            ui::muted(),
+        );
+        self.text_button(
+            cr,
+            Rect::new(
+                field.x + field.w - cancel_width,
+                r.y + r.h - 50.,
+                cancel_width,
+                32.,
+            ),
+            cancel,
+            Action::Cancel,
+            false,
+        );
+    }
+}
+
 fn command(
     id: Action,
     title: &'static str,
@@ -270,6 +666,12 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                     "跳转到文档标题",
                     &["outline", "heading", "markdown", "大纲", "目录", "章节"],
                     Some("Ctrl+Shift+O"),
+                ),
+                command(
+                    Action::GoToLine,
+                    "跳转到行或列",
+                    &["go to line", "goto", "column", "行号", "列号", "定位"],
+                    Some("Ctrl+G"),
                 ),
             ]);
             if notes.managed {

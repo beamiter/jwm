@@ -2,7 +2,10 @@
 //! texture lifetime and upload; fitting, typography and field affordances
 //! are shared. Positions and text budgets always use logical pixels.
 
+mod picker;
 mod search;
+
+pub(crate) use picker::PickerLabels;
 
 use super::{row_icons, system_ui_panel as panel, ui_theme};
 use crate::backend::{api::SystemUiOverlay, compositor_font as font};
@@ -10,7 +13,8 @@ use panel::{PanelContents, Size};
 
 pub(crate) const TRAILING: usize = 4;
 pub(crate) const BUTTON_START: usize = TRAILING + 1;
-pub(crate) const SLOTS: usize = BUTTON_START + 3;
+pub(crate) const ROW_LABELS: usize = BUTTON_START + 3;
+pub(crate) const SLOTS: usize = ROW_LABELS + 2;
 type Bitmap = (Vec<u8>, u32, u32);
 
 fn has_clear(overlay: &SystemUiOverlay) -> bool {
@@ -212,6 +216,43 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     } else {
         String::new()
     };
+    let pitch = row_pitch(overlay, viewport[3], size, ui);
+    let pitch = if overlay.picker_metrics().is_some() {
+        pitch.max(font::ui_line_height(&description, size))
+    } else {
+        pitch
+    };
+    let label_size = (size * 0.82).round().max(13.);
+    let (labels, count) = picker::labels(overlay, pitch, items_width);
+    let raster_label = |text: &str, px, spacing| {
+        if text.is_empty() {
+            Bitmap::default()
+        } else {
+            font::render_ui_rows(text, &description, px, scale, ui.hint_ink, spacing)
+        }
+    };
+    let label_bitmap = if !labels.is_empty() && !overlay.row_details.is_empty() {
+        let bitmap = font::render_aligned_rows(
+            &labels,
+            &description,
+            label_size,
+            scale,
+            ui.hint_ink,
+            pitch,
+            true,
+        );
+        // A short viewport should still show the copy's content first.
+        if bitmap.1 as f32 / scale > items_width as f32 * 0.43 {
+            Bitmap::default()
+        } else {
+            bitmap
+        }
+    } else {
+        raster_label(&labels, label_size, pitch)
+    };
+    let count_bitmap = raster_label(&count, hint_size, 0.0);
+    let label_width = picker::reserved_width(label_bitmap.1 as f32 / scale);
+    let items_width = items_width.saturating_sub(label_width.ceil() as u32);
     let items = row_icons::items_text(&overlay.items, icons, uploaded);
     let items = fit(&items, size, items_width);
     // The footer uses a full-text fallback on extremely narrow displays.
@@ -235,8 +276,23 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         };
         (label.to_owned(), hint_size, ui.item_ink, 0.)
     });
-    let hint = fit(&overlay.hint, hint_size, content_width);
-    let pitch = row_pitch(overlay, viewport[3], size, ui);
+    let hint = if overlay.picker == Some(crate::backend::api::SystemUiPicker::Clipboard)
+        && overlay.hint.starts_with("Ctrl+Tab ")
+    {
+        // Show only complete commands. A clipped bulk-delete label can lose
+        // the distinction between keeping pins and clearing all history.
+        let mut text = overlay.hint.as_str();
+        while font::measure_ui_text_width(text, &description, hint_size) > content_width {
+            let Some((shorter, _)) = text.rsplit_once("  ") else {
+                text = "";
+                break;
+            };
+            text = shorter;
+        }
+        text.to_owned()
+    } else {
+        fit(&overlay.hint, hint_size, content_width)
+    };
     let has_query = overlay.query.is_some();
     [
         (title, title_size, ui.panel_title_ink, 0.0),
@@ -259,6 +315,7 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             font::render_ui_rows(&text, &description, px, scale, ink, pitch)
         }
     })
+    .chain([label_bitmap, count_bitmap])
 }
 
 #[cfg(test)]

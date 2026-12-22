@@ -788,6 +788,13 @@ extension. A size condition requires a regular file with a known size.
 Time windows use elapsed 24-hour days measured when the search starts.
 They exclude unknown or future timestamps.
 
+Collapse **更多条件** to see the active size, time and tag filters. Click
+a condition’s × or focus the button and press Space to remove just that
+condition. In the search field, press Shift+Esc to keep the name query,
+remove type and metadata filters and turn on **仅显示匹配**. If those
+filters exclude every matching name, the empty view offers the same action
+with the exact number of matches. Esc still closes the search.
+
 The list and icon view share results. Enter, Shift+Enter and **全选匹配项**
 work within the displayed matches. Sorting and watched refreshes keep selected
 items that still match their original names and identities. **清除筛选**
@@ -1334,7 +1341,10 @@ Select **复制完整路径** to copy the path as text, or as a lossless local
 file URI for names unsuitable for single-line UTF-8. For a regular file or
 folder, **在所在目录中显示** or **Ctrl+Enter** opens its containing folder
 in a new Files tab and selects the original entry. Use **Ctrl+Shift+F** to
-return to the retained search panel. Files checks the root, parent, entry type
+return to the retained search panel. A reveal from the keyboard keeps the
+selected row ready for navigation. If the query field had focus when the
+folder opened, it retains the selected text and caret position as well.
+Files checks the root, parent, entry type
 and identity against the selected search generation before opening or revealing
 the result. If the item was removed or replaced, refresh the search and select
 the current result.

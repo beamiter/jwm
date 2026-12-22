@@ -443,7 +443,10 @@ impl TileEncoder {
                 self.exact = vec![false; total_tiles as usize];
                 self.stable_since = vec![now; total_tiles as usize];
                 self.exact_changed = true;
-            } else {
+                self.observed = Some(frame.image.clone());
+            } else if self.observed.as_ref() != Some(&frame.image) {
+                // Static repair batches still advance the observation generation,
+                // but need neither per-tile comparisons nor a new RGB snapshot.
                 let mut changed = Vec::new();
                 let mut bits = vec![0; self.bitmap.len()];
                 collect_dirty(
@@ -460,8 +463,8 @@ impl TileEncoder {
                     self.exact[index as usize] = false;
                     self.stable_since[index as usize] = now;
                 }
+                self.observed = Some(frame.image.clone());
             }
-            self.observed = Some(frame.image.clone());
         }
         if keyframe {
             self.bitmap.iter_mut().for_each(|byte| *byte = 0xff);
@@ -476,19 +479,21 @@ impl TileEncoder {
             {
                 self.detection_scans += 1;
             }
-            collect_dirty(
-                &frame.image,
-                reference,
-                (grid_w, grid_h),
-                tile,
-                if request == TileEncodeRequest::FreshProof {
-                    0
-                } else {
-                    self.tolerance
-                },
-                &mut self.bitmap,
-                &mut self.dirty,
-            );
+            if frame.image.as_raw() != reference.as_raw() {
+                collect_dirty(
+                    &frame.image,
+                    reference,
+                    (grid_w, grid_h),
+                    tile,
+                    if request == TileEncodeRequest::FreshProof {
+                        0
+                    } else {
+                        self.tolerance
+                    },
+                    &mut self.bitmap,
+                    &mut self.dirty,
+                );
+            }
         }
 
         let mut scroll = None;
@@ -851,11 +856,11 @@ impl TileEncoder {
                     encoder.encode(&self.atlas, atlas_width, atlas_height, JpegColorType::Rgb)?;
                 }
                 #[cfg(not(feature = "remote-fast-jpeg"))]
-                image::codecs::jpeg::JpegEncoder::new_with_quality(writer, quality).encode(
+                writer.encode_rgb8(
                     &self.atlas,
                     u32::from(atlas_width),
                     u32::from(atlas_height),
-                    image::ExtendedColorType::Rgb8,
+                    quality,
                 )?;
             }
             let codec_elapsed = now().saturating_duration_since(jpeg_started);
@@ -2186,6 +2191,37 @@ mod tests {
                 .unwrap()
                 .keyframe
         );
+    }
+
+    #[test]
+    fn static_capture_reuses_rgb_but_still_advances_observation_and_detects_last_byte() {
+        let mut source = busy(33, 17);
+        let base = Instant::now();
+        let mut encoder = TileEncoder::new();
+        encoder.set_lossless_enabled(true);
+        encoder
+            .plan_at(&source, TileEncodeRequest::Keyframe, base)
+            .unwrap();
+        encoder
+            .encode_into(&mut Vec::new(), 1, &source, 75)
+            .unwrap();
+        encoder.commit(&source);
+        let pixels = encoder.observed.as_ref().unwrap().as_raw().as_ptr();
+        let generation = encoder.observation_generation;
+        let plan = encoder
+            .plan_at(&source, TileEncodeRequest::Delta, base)
+            .unwrap();
+        assert_eq!(plan.dirty_tiles, 0);
+        assert!(!encoder.detected_exact_change());
+        assert_eq!(encoder.observation_generation, generation + 1);
+        assert_eq!(encoder.observed.as_ref().unwrap().as_raw().as_ptr(), pixels);
+        source.image.get_pixel_mut(32, 16).0[2] ^= 1;
+        encoder
+            .plan_at(&source, TileEncodeRequest::FreshProof, base)
+            .unwrap();
+        assert!(encoder.detected_exact_change());
+        assert_eq!(encoder.observed.as_ref(), Some(&source.image));
+        assert_eq!(encoder.detected_dirty_tiles(), 1);
     }
 
     #[test]

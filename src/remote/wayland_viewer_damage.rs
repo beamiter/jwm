@@ -71,6 +71,62 @@ impl Layout {
             ),
         })
     }
+
+    /// Pack a validated destination rectangle into tightly spaced XRGB rows.
+    /// Full uploads and incremental patches share the same sampling and padding.
+    pub(super) fn pack_rows(
+        &self,
+        rgb: &[u8],
+        x: u16,
+        first_y: usize,
+        width: u16,
+        chunk: &mut [u8],
+    ) {
+        let stride = usize::from(self.source.0);
+        let row_bytes = usize::from(width) * 4;
+        debug_assert_eq!(chunk.len() % row_bytes, 0);
+        // A contiguous 1:1 upload can overwrite the entire scratch chunk.
+        if self.source == self.destination && width == self.destination.0 {
+            let start = first_y * stride * 3;
+            jwm_remote_pixels::rgb_to_xrgb(&rgb[start..start + chunk.len() / 4 * 3], chunk);
+            return;
+        }
+
+        chunk.fill(0);
+        let left = x.max(self.offset.0);
+        let right = (x + width).min(self.offset.0 + self.content.0);
+        if left >= right {
+            return;
+        }
+        let top = usize::from(self.offset.1);
+        let bottom = top + usize::from(self.content.1);
+        for (row, output) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            let dy = first_y + row;
+            if dy < top || dy >= bottom {
+                continue;
+            }
+            if self.source == self.content {
+                let start = ((dy - top) * stride + usize::from(left - self.offset.0)) * 3;
+                let count = usize::from(right - left);
+                let at = usize::from(left - x) * 4;
+                jwm_remote_pixels::rgb_to_xrgb(
+                    &rgb[start..start + count * 3],
+                    &mut output[at..at + count * 4],
+                );
+                continue;
+            }
+            let sy = (dy - top) * usize::from(self.source.1) / usize::from(self.content.1);
+            for dx in left..right {
+                let sx = usize::from(dx - self.offset.0) * stride / usize::from(self.content.0);
+                let at = (sy * stride + sx) * 3;
+                let pixel = (u32::from(rgb[at]) << 16)
+                    | (u32::from(rgb[at + 1]) << 8)
+                    | u32::from(rgb[at + 2]);
+                let out = usize::from(dx - x) * 4;
+                output[out..out + 4].copy_from_slice(&pixel.to_ne_bytes());
+            }
+        }
+    }
 }
 
 fn valid_rect((x, y, w, h): (u16, u16, u16, u16), size: (u16, u16)) -> bool {
@@ -152,29 +208,7 @@ pub(super) fn upload_regions(
         for first_row in (0..usize::from(h)).step_by(rows_per_chunk) {
             let rows = rows_per_chunk.min(usize::from(h) - first_row);
             let chunk = &mut scratch[..rows * row_bytes];
-            chunk.fill(0);
-            for row in 0..rows {
-                let dy = usize::from(y) + first_row + row;
-                if dy < usize::from(layout.offset.1)
-                    || dy >= usize::from(layout.offset.1 + layout.content.1)
-                {
-                    continue;
-                }
-                let sy = (dy - usize::from(layout.offset.1)) * usize::from(layout.source.1)
-                    / usize::from(layout.content.1);
-                let left = x.max(layout.offset.0);
-                let right = (x + w).min(layout.offset.0 + layout.content.0);
-                for dx in left..right {
-                    let sx = usize::from(dx - layout.offset.0) * usize::from(layout.source.0)
-                        / usize::from(layout.content.0);
-                    let at = (sy * usize::from(source.0) + sx) * 3;
-                    let pixel = (u32::from(rgb[at]) << 16)
-                        | (u32::from(rgb[at + 1]) << 8)
-                        | u32::from(rgb[at + 2]);
-                    let output = row * row_bytes + usize::from(dx - x) * 4;
-                    chunk[output..output + 4].copy_from_slice(&pixel.to_ne_bytes());
-                }
-            }
+            layout.pack_rows(rgb, x, usize::from(y) + first_row, w, chunk);
             let offset =
                 ((u64::from(y) + first_row as u64) * u64::from(destination.0) + u64::from(x)) * 4;
             writer.seek(SeekFrom::Start(offset))?;

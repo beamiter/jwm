@@ -1253,6 +1253,15 @@ impl MonitorShade {
     }
 }
 
+/// Result lists with a count in the header. The launcher and keyboard
+/// switcher also advertise their visible-row bindings alongside each item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemUiPicker {
+    Launcher,
+    Switcher,
+    Clipboard,
+}
+
 /// Backend-neutral compositor UI drawn above every client. Input and policy
 /// live in JWM; backends only present this snapshot as a styled panel:
 /// headline, optional search field, list rows (one optionally highlighted),
@@ -1276,6 +1285,11 @@ pub struct SystemUiOverlay {
     /// sending a slice of one. `None` means everything there is to show is on
     /// screen.
     pub scroll: Option<ScrollWindow>,
+    pub picker: Option<SystemUiPicker>,
+    /// Bindings with priority over numbered rows. Bit zero represents digit 1.
+    pub reserved_digits: u16,
+    /// Secondary text for the visible results, including any scrolling guard.
+    pub row_details: Vec<String>,
     /// This panel can use the optional Control Center material.
     pub control_center: bool,
     /// A lock overlay is opaque; other system UI dims the current desktop.
@@ -1480,6 +1494,20 @@ impl SystemUiHitTarget {
 }
 
 impl SystemUiOverlay {
+    /// Key labels depend on the visible extent, not selection or scroll origin.
+    #[cfg(any(test, feature = "x11-backends", feature = "backend-wayland-udev"))]
+    pub(crate) fn picker_metrics(&self) -> Option<(SystemUiPicker, usize, usize)> {
+        let scroll = self.scroll?;
+        if self.locked || self.preview_actions || scroll.total == 0 {
+            return None;
+        }
+        Some((
+            self.picker?,
+            scroll.total,
+            scroll.visible.min(self.items.len()).min(9),
+        ))
+    }
+
     /// Material eligibility stays separate from lock security and user preference.
     #[cfg(any(test, feature = "x11-backends", feature = "backend-wayland-udev"))]
     pub(crate) fn solid_control_center(&self, enabled: bool) -> bool {

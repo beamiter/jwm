@@ -1,0 +1,332 @@
+//! Picker metadata uses one texture for the count and one for the entire
+//! shortcut column. Scrolling changes their placement without re-shaping text.
+use super::{ROW_LABELS, Size, SystemUiOverlay, panel, ui_theme};
+use crate::backend::api::SystemUiPicker;
+
+const PAD: f32 = 6.0;
+const GAP: f32 = 14.0;
+
+pub(super) fn labels(overlay: &SystemUiOverlay, pitch: f32, width: u32) -> (String, String) {
+    let Some((kind, total, rows)) = overlay.picker_metrics() else {
+        return Default::default();
+    };
+    let noun = match (kind, total) {
+        (SystemUiPicker::Switcher, 1) => "window",
+        (SystemUiPicker::Switcher, _) => "windows",
+        (SystemUiPicker::Clipboard, 1) => "item",
+        (SystemUiPicker::Clipboard, _) => "items",
+        (_, 1) => "result",
+        _ => "results",
+    };
+    let mut keys = String::new();
+    // Keep the query and row labels readable on compact outputs.
+    if kind == SystemUiPicker::Clipboard {
+        if width >= 280 {
+            keys = overlay.row_details.join("\n");
+        }
+    } else if width >= 240 && pitch >= 21.0 {
+        let prefix = if kind == SystemUiPicker::Launcher {
+            "Ctrl "
+        } else {
+            ""
+        };
+        for n in 1..=rows {
+            if n > 1 {
+                keys.push('\n');
+            }
+            if overlay.reserved_digits & (1 << (n - 1)) == 0 {
+                keys.push_str(prefix);
+                keys.push(char::from(b'0' + n as u8));
+            }
+        }
+    }
+    if keys.trim().is_empty() {
+        keys.clear();
+    }
+    (keys, format!("{total} {noun}"))
+}
+
+pub(super) fn reserved_width(keys: f32) -> f32 {
+    if keys > 0.0 {
+        keys + 2.0 * PAD + GAP
+    } else {
+        0.0
+    }
+}
+
+pub(crate) struct PickerLabels {
+    keys: Size,
+    count: Size,
+}
+
+#[derive(Default)]
+pub(crate) struct Placement {
+    pub(crate) positions: [Option<(f32, f32)>; 2],
+    pub(crate) clip: Option<panel::Rect>,
+    pitch: f32,
+    rows: usize,
+    reserved: u16,
+}
+
+impl PickerLabels {
+    pub(crate) fn new(dims: &impl Fn(usize) -> Size) -> Self {
+        Self {
+            keys: dims(ROW_LABELS),
+            count: dims(ROW_LABELS + 1),
+        }
+    }
+
+    pub(crate) fn reserved_width(&self) -> f32 {
+        reserved_width(self.keys.0)
+    }
+
+    pub(crate) fn layout(
+        &self,
+        layout: &panel::PanelContents,
+        card: panel::Rect,
+        sizes: &panel::SectionSizes,
+        overlay: &SystemUiOverlay,
+    ) -> Placement {
+        let mut out = Placement::default();
+        let Some((kind, _, rows)) = overlay.picker_metrics() else {
+            return out;
+        };
+        let [x, y, w, h] = card;
+        let [tx, ty] = layout.title;
+        let right = x + w - (tx - x);
+        let (cw, ch) = self.count;
+        if cw > 0.0 && tx + sizes.title.0 + GAP <= right - cw && ch <= sizes.title.1 {
+            out.positions[1] = Some((
+                (right - cw).round(),
+                (ty + (sizes.title.1 - ch) * 0.5).round(),
+            ));
+        }
+        let pitch = layout.row_height;
+        let (kw, kh) = self.keys;
+        let metadata = kind == SystemUiPicker::Clipboard;
+        let rows = if metadata {
+            overlay.row_details.len()
+        } else {
+            rows
+        };
+        // Hide the column if the fallback font didn't honour the item pitch.
+        if kw <= 0.0 || rows == 0 || (kh - 2.0 * panel::TEXT_PAD - pitch * rows as f32).abs() > 1.0
+        {
+            return out;
+        }
+        let skip =
+            usize::from(!metadata && layout.list_viewport.is_some_and(|view| view.fraction > 0.0));
+        let Some(([ix, iy], clip)) = layout.row_origin(skip) else {
+            return out;
+        };
+        if ix + sizes.items.0 > right + 0.01 {
+            return out;
+        }
+        if metadata {
+            out.positions[0] = Some(((right - kw).round(), iy));
+            out.clip = clip;
+            return out;
+        }
+        out.reserved = overlay.reserved_digits;
+        // The key strip starts at the first full row. Cut off any last key
+        // whose row is only partially visible, including during the spring.
+        let top = iy + panel::TEXT_PAD + skip as f32 * pitch;
+        let visible = layout
+            .list_viewport
+            .map_or(rows, |view| view.visible_rows.saturating_sub(skip));
+        let bottom = layout
+            .list_clip
+            .map_or(y + h, |clip| (clip[1] + clip[3]).min(y + h));
+        let fits = ((bottom - top + 0.01) / pitch).floor() as usize;
+        out.rows = rows.min(visible).min(fits);
+        if out.rows > 0 {
+            let left = right - kw - 2.0 * PAD;
+            out.positions[0] = Some(((left + PAD).round(), top - panel::TEXT_PAD));
+            out.clip = Some([left, top, kw + 2.0 * PAD, pitch * out.rows as f32]);
+            out.pitch = pitch;
+        }
+        out
+    }
+}
+
+impl Placement {
+    pub(crate) fn keycaps(
+        &self,
+        style: &panel::ControlStyle<'_>,
+    ) -> impl Iterator<Item = panel::Control> {
+        let [x, y, width, _] = self.clip.unwrap_or_default();
+        let height = (self.pitch * 0.61).clamp(19.0, 32.0);
+        let ink = |alpha| ui_theme::UiPalette::ink(style.ui.hint_ink, alpha * style.opacity);
+        (0..self.rows)
+            .filter(|i| self.reserved & (1 << i) == 0)
+            .map(move |i| panel::Control {
+                rect: [
+                    x,
+                    (y + self.pitch * (i as f32 + 0.5) - height * 0.5).round(),
+                    width,
+                    height,
+                ],
+                radius: (height * 0.24).round(),
+                fill: ink(0.075),
+                stroke: Some(ink(0.20)),
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::api::{ScrollWindow, SystemUiListViewport};
+
+    fn fixture(kind: SystemUiPicker) -> SystemUiOverlay {
+        SystemUiOverlay {
+            title: "Example".into(),
+            picker: Some(kind),
+            items: vec!["An item".into(); 6],
+            selected: Some(1),
+            scroll: Some(ScrollWindow {
+                first: 3,
+                visible: 5,
+                total: 24,
+            }),
+            list_viewport: Some(SystemUiListViewport {
+                rows: 6,
+                visible_rows: 5,
+                fraction: 0.25,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn counts_exclude_guard_and_scroll_does_not_invalidate_text() {
+        let mut overlay = fixture(SystemUiPicker::Launcher);
+        let metrics = overlay.picker_metrics();
+        assert_eq!(
+            labels(&overlay, 36., 360),
+            (
+                "Ctrl 1\nCtrl 2\nCtrl 3\nCtrl 4\nCtrl 5".into(),
+                "24 results".into()
+            )
+        );
+        overlay.list_viewport.as_mut().unwrap().fraction = 0.;
+        overlay.scroll.as_mut().unwrap().first = 4;
+        overlay.selected = Some(0);
+        assert_eq!(metrics, overlay.picker_metrics());
+        overlay.scroll.as_mut().unwrap().total = 25;
+        assert_ne!(metrics, overlay.picker_metrics());
+        overlay.picker = Some(SystemUiPicker::Switcher);
+        assert_eq!(
+            labels(&overlay, 36., 360),
+            ("1\n2\n3\n4\n5".into(), "25 windows".into())
+        );
+        assert!(labels(&overlay, 36., 180).0.is_empty());
+        assert!(labels(&overlay, 18., 360).0.is_empty());
+        overlay.reserved_digits = 0b10110;
+        assert_eq!(labels(&overlay, 36., 360).0, "1\n\n\n4\n");
+        overlay.picker = Some(SystemUiPicker::Clipboard);
+        assert_eq!(
+            labels(&overlay, 36., 360),
+            (String::new(), "25 items".into())
+        );
+        overlay.locked = true;
+        assert_eq!(labels(&overlay, 36., 360), Default::default());
+    }
+
+    #[test]
+    fn key_strip_follows_only_complete_rows_and_never_overlaps_titles() {
+        let overlay = fixture(SystemUiPicker::Launcher);
+        let labels = PickerLabels {
+            keys: (38., 184.),
+            count: (78., 20.),
+        };
+        let sizes = panel::SectionSizes {
+            title: (140., 28.),
+            items: (280. + labels.reserved_width(), 220.),
+            row_icons: 30.,
+            ..Default::default()
+        };
+        let card = [25., 20., 480., 360.];
+        let layout =
+            panel::contents_scrolled(card, &sizes, 6, Some(1), None, overlay.list_viewport);
+        let placed = labels.layout(&layout, card, &sizes, &overlay);
+        let [ix, iy] = layout.items.unwrap();
+        let [x, y, w, h] = placed.clip.unwrap();
+        assert_eq!(y, iy + panel::TEXT_PAD + 0.75 * 36.);
+        assert_eq!(h, 4. * 36.);
+        assert!(x >= ix + 280. + GAP);
+        assert_eq!(x + w, card[0] + card[2] - (layout.title[0] - card[0]));
+        assert!(placed.positions[1].unwrap().0 >= layout.title[0] + sizes.title.0 + GAP);
+        let style = panel::ControlStyle {
+            ui: ui_theme::palette(),
+            accent: [0.; 4],
+            opacity: 1.,
+        };
+        assert_eq!(placed.keycaps(&style).count(), 4);
+        for (i, key) in placed.keycaps(&style).enumerate() {
+            let mid = key.rect[1] + key.rect[3] * 0.5;
+            assert!((mid - (y + (i as f32 + 0.5) * 36.)).abs() <= 0.5);
+        }
+        assert_eq!(
+            labels
+                .layout(&layout, [25., 20., 220., 360.], &sizes, &overlay)
+                .positions,
+            [None; 2]
+        );
+    }
+
+    #[test]
+    fn clipboard_metadata_moves_with_the_guard_row_and_ignores_fixed_status_lines() {
+        let mut overlay = fixture(SystemUiPicker::Clipboard);
+        overlay.items.push("Status".into());
+        overlay.row_details = (1..=6).map(|n| format!("{n}  ·  12 chars")).collect();
+        let column = labels(&overlay, 36., 400).0;
+        assert_eq!(column.lines().count(), 6);
+        assert!(column.ends_with("6  ·  12 chars"));
+        assert!(labels(&overlay, 36., 160).0.is_empty());
+        let sizes = panel::SectionSizes {
+            title: (140., 28.),
+            items: (390., 256.),
+            ..Default::default()
+        };
+        let card = [25., 20., 480., 360.];
+        let layout = panel::contents_scrolled(card, &sizes, 7, None, None, overlay.list_viewport);
+        let labels = PickerLabels {
+            keys: (90., 220.),
+            count: (78., 20.),
+        };
+        let placed = labels.layout(&layout, card, &sizes, &overlay);
+        assert_eq!(placed.rows, 0, "metadata has no keycaps");
+        assert_eq!(placed.clip, layout.list_clip);
+        assert_eq!(
+            placed.positions[0].unwrap().1,
+            layout.items.unwrap()[1] - 9.
+        );
+        assert!(
+            placed.clip.unwrap()[1] + placed.clip.unwrap()[3]
+                <= layout.fixed_items_clip.unwrap()[1] + panel::TEXT_PAD
+        );
+    }
+
+    #[test]
+    fn scaled_picker_textures_preserve_the_same_shortcut_mapping() {
+        let overlay = fixture(SystemUiPicker::Launcher);
+        let card = [0., 0., 720., 600.];
+        for scale in [1., 1.25, 1.5, 2.] {
+            let bitmaps: Vec<_> =
+                super::super::rasterize(&overlay, card, scale, None, |_| false).collect();
+            let dims = |i: usize| (bitmaps[i].1 as f32 / scale, bitmaps[i].2 as f32 / scale);
+            let labels = PickerLabels::new(&dims);
+            let sizes = panel::SectionSizes {
+                title: dims(0),
+                items: (dims(2).0 + labels.reserved_width(), dims(2).1),
+                ..Default::default()
+            };
+            let layout =
+                panel::contents_scrolled(card, &sizes, 6, Some(1), None, overlay.list_viewport);
+            let placed = labels.layout(&layout, card, &sizes, &overlay);
+            assert!(placed.positions.iter().all(Option::is_some));
+            assert_eq!(placed.rows, 4);
+        }
+    }
+}

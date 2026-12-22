@@ -255,7 +255,7 @@ fn actual_scroll_copy_preserves_exact_interior_and_repairs_exposed_edges() {
                     assert!(last.is_none_or(|previous| seq > previous));
                     let pixels = read_pixels(&mut local, &mut gl, &mut reader);
                     assert_eq!(frames.lock().unwrap().0, Some(seq));
-                    let error = sse(&pixels, &expected);
+                    let error = sse(pixels, &expected);
                     eprintln!("scroll exact phase={phase} seq={seq} sse={error}");
                     if error == 0 && baseline.is_none_or(|previous| seq > previous) {
                         exact = Some(seq);

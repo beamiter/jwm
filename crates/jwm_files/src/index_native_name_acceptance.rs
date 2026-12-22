@@ -1191,6 +1191,25 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         Some(&hidden_child)
     );
     let reveal: gtk::Button = named(&hidden_panel, "jwm-files-index-reveal");
+    // Button activation can leave the query editor focused. A reveal must
+    // let it finish editing before making the scan modal and insensitive.
+    assert!(query.grab_focus());
+    query.select_region(3, 1);
+    let query_focus = gtk::prelude::GtkWindowExt::focus(&hidden_panel).unwrap();
+    assert!(query_focus.is_ancestor(&query));
+    // GtkEntry reports the upper bound for either selection direction.
+    // Its focused editable delegate tracks the actual caret.
+    let editor = query_focus.downcast_ref::<gtk::Text>().unwrap();
+    assert_eq!(editor.position(), 1);
+    let lost_focus_while_enabled = Rc::new(std::cell::Cell::new(false));
+    let handler = hidden_panel.connect_focus_widget_notify({
+        let observed = lost_focus_while_enabled.clone();
+        move |window| {
+            if gtk::prelude::GtkWindowExt::focus(window).is_none() && window.is_sensitive() {
+                observed.set(true);
+            }
+        }
+    });
     reveal.emit_clicked();
     until(
         || {
@@ -1204,6 +1223,8 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
         },
         "a plain file beneath the hidden native parent was revealed exactly",
     );
+    hidden_panel.disconnect(handler);
+    assert!(lost_focus_while_enabled.get());
     let hidden_toggle = descendants(browser.upcast_ref())
         .into_iter()
         .find_map(|widget| {
@@ -1236,6 +1257,13 @@ fn native_recursive_search_distinguishes_escaped_names_and_reveals_renamed_inode
     action(&browser, "win.search-subdirectories");
     until(|| hidden_panel.is_mapped(), "the opted-in panel returned");
     assert!(show_hidden.is_active());
+    assert_eq!(
+        gtk::prelude::GtkWindowExt::focus(&hidden_panel),
+        Some(query_focus.clone())
+    );
+    assert_eq!(query.text().as_str(), "hit-");
+    assert_eq!(query.selection_bounds(), Some((1, 3)));
+    assert_eq!(editor.position(), 1, "preserve reverse selection direction");
     hidden_panel.close();
     action(&browser, "win.location");
     address.set_text(&crate::native_path::path_text(&root).0);

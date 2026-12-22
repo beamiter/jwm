@@ -779,6 +779,47 @@ fn toplevel_shm_layout(
     })
 }
 
+/// Write RGBA readback to a client's BGRA or opaque BGRX buffer. Keep the
+/// mapping as a raw pointer: the client may also access its shared memory.
+///
+/// # Safety
+/// `dst` must be writable for the range checked by `toplevel_shm_layout`
+/// and disjoint from the tightly packed readback in `pixels`.
+unsafe fn write_toplevel_pixels(dst: *mut u8, layout: &ToplevelShmLayout, pixels: &[u8]) {
+    debug_assert_eq!(pixels.len(), layout.height * layout.row_bytes);
+    let alpha = if layout.opaque {
+        0xff00_0000_ff00_0000_ff00_0000_ff00_0000_u128
+    } else {
+        0
+    };
+    for (row, src) in pixels.chunks_exact(layout.row_bytes).enumerate() {
+        // SAFETY: the checked layout covers each complete row. Byte arrays
+        // have alignment 1, even for an odd offset or a padded stride.
+        let mut out = unsafe { dst.add(layout.offset + row * layout.stride) };
+        let (blocks, tail) = src.as_chunks::<16>();
+        for block in blocks {
+            // Exchange R and B in four independent pixels, preserving G
+            // and the premultiplied alpha of ARGB windows.
+            let rgba = u128::from_le_bytes(*block);
+            let swap = (rgba ^ (rgba >> 16)) & 0x0000_00ff_0000_00ff_0000_00ff_0000_00ff;
+            let bgra = (rgba ^ swap ^ (swap << 16)) | alpha;
+            // SAFETY: this block fits fully within the checked row.
+            unsafe {
+                out.cast::<[u8; 16]>().write(bgra.to_le_bytes());
+                out = out.add(16);
+            }
+        }
+        for &[r, g, b, a] in tail.as_chunks::<4>().0 {
+            // SAFETY: the tail consists of complete four-byte pixels.
+            unsafe {
+                out.cast::<[u8; 4]>()
+                    .write([b, g, r, if layout.opaque { 255 } else { a }]);
+                out = out.add(4);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct OutputColorRegionCandidate {
     participating: bool,
@@ -8895,21 +8936,9 @@ impl KmsState {
                     if pixels.len() < source_len {
                         return Err(FailureReason::Unknown);
                     }
-                    for row in 0..layout.height {
-                        let src = row * layout.row_bytes;
-                        let dst = layout.offset + row * layout.stride;
-                        for col in (0..layout.row_bytes).step_by(4) {
-                            let si = src + col;
-                            let di = dst + col;
-                            // Complete source/destination ranges were checked before the first write.
-                            unsafe {
-                                *ptr.add(di) = pixels[si + 2];
-                                *ptr.add(di + 1) = pixels[si + 1];
-                                *ptr.add(di + 2) = pixels[si];
-                                *ptr.add(di + 3) = if layout.opaque { 255 } else { pixels[si + 3] };
-                            }
-                        }
-                    }
+                    // SAFETY: layout was checked against this pool above.
+                    // The GL readback is a separate mapping of source_len bytes.
+                    unsafe { write_toplevel_pixels(ptr, &layout, &pixels[..source_len]) };
                     Ok(())
                 });
 
@@ -13734,6 +13763,48 @@ mod compositor_texture_ownership_tests {
             .expect("the frame loop fails unservable captures");
         let early_return = body.find("return;").expect("the frame loop's early return");
         assert!(drain < early_return);
+    }
+
+    #[test]
+    fn toplevel_capture_pixel_conversion_preserves_alpha_padding_and_tails() {
+        use smithay::reexports::wayland_server::protocol::wl_shm::Format;
+        use smithay::wayland::shm::BufferData;
+        for width in 1..=19 {
+            for format in [Format::Argb8888, Format::Xrgb8888] {
+                for (offset, padding) in [(0, 0), (1, 3), (7, 17)] {
+                    let stride = width * 4 + padding;
+                    let data = BufferData {
+                        offset,
+                        stride,
+                        width,
+                        height: 3,
+                        format,
+                    };
+                    let size = (offset + 2 * stride + width * 4) as usize;
+                    let layout = super::toplevel_shm_layout((width, 3), &data, size).unwrap();
+                    let src = (0..width * 4 * 3)
+                        .map(|n| (n * 53 + 7) as u8)
+                        .collect::<Vec<_>>();
+                    let mut actual = vec![0x5a; size + 16];
+                    let mut expected = actual.clone();
+                    for (index, pixel) in src.chunks_exact(4).enumerate() {
+                        let row = index / width as usize;
+                        let col = index % width as usize;
+                        let dst = offset as usize + row * stride as usize + col * 4;
+                        let alpha = if format == Format::Argb8888 {
+                            pixel[3]
+                        } else {
+                            255
+                        };
+                        expected[dst..dst + 4]
+                            .copy_from_slice(&[pixel[2], pixel[1], pixel[0], alpha]);
+                    }
+                    // SAFETY: checked exact layout, separate source and destination buffers.
+                    unsafe { super::write_toplevel_pixels(actual.as_mut_ptr(), &layout, &src) };
+                    assert_eq!(actual, expected, "width={width} {format:?} offset={offset}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -133,6 +133,57 @@ impl Controls {
         Self { toggle, fields }
     }
 
+    // Keep the actual dropdowns as the single source of truth. Removing one
+    // condition follows exactly the same path as selecting its first item.
+    pub(super) fn summary(&self, entry: &gtk::SearchEntry) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        let caption = gtk::Label::new(Some("条件："));
+        caption.add_css_class("dim-label");
+        row.append(&caption);
+        let fields = [("size", "大小"), ("modified", "修改时间"), ("tag", "标签")];
+        for (field, (key, title)) in self.fields.iter().zip(fields) {
+            let button = gtk::Button::new();
+            button.set_widget_name(&format!("jwm-files-filter-remove-{key}"));
+            button.add_css_class("jwm-filter-remove");
+            button.set_visible(false);
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+            let text = gtk::Label::new(None);
+            text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let close = gtk::Image::from_icon_name("window-close-symbolic");
+            close.set_pixel_size(12);
+            content.append(&text);
+            content.append(&close);
+            button.set_child(Some(&content));
+            row.append(&button);
+            let input = entry.downgrade();
+            let target = field.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(field) = target.upgrade() {
+                    field.set_selected(0);
+                }
+                if let Some(entry) = input.upgrade() {
+                    entry.grab_focus();
+                    entry.set_position(-1);
+                }
+            });
+            field.connect_selected_notify(move |field| {
+                let selected = field.selected_item().and_downcast::<gtk::StringObject>();
+                if let Some(value) = selected.filter(|_| field.selected() != 0) {
+                    let value = value.string();
+                    text.set_text(&format!("{title} · {value}"));
+                    let action = format!("移除{title}条件“{value}”");
+                    button.set_tooltip_text(Some(&action));
+                    crate::browser_chrome::accessible_text(&button, &action, None);
+                    button.set_visible(true);
+                } else {
+                    button.set_visible(false);
+                }
+            });
+        }
+        row.set_visible(false);
+        row
+    }
+
     pub fn sync(&self) {
         let active = self
             .fields
@@ -270,6 +321,9 @@ impl Criteria {
         candidates: Option<Vec<usize>>,
         cancel: &Cancellation,
     ) -> Result<Projection, ListError> {
+        // Count the name query before intersecting with metadata. No query
+        // means we cannot offer a narrower alternative to clearing everything.
+        let name_matches = candidates.as_ref().map_or(0, Vec::len);
         let mut rows = Vec::new();
         let mut check = |i: usize, row: usize| -> Result<(), ListError> {
             if i.is_multiple_of(128) {
@@ -301,11 +355,16 @@ impl Criteria {
             Arc::new(entries)
         };
         cancel.check()?;
-        Ok(Projection { entries, rows })
+        Ok(Projection {
+            entries,
+            rows,
+            name_matches,
+        })
     }
 }
 
 pub(super) struct Projection {
+    pub name_matches: usize,
     pub entries: Arc<Vec<FileEntry>>,
     pub rows: Vec<usize>,
 }

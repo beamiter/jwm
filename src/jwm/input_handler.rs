@@ -3,7 +3,7 @@
 use crate::Jwm;
 use crate::backend::api::{
     Backend, ExposeNavDirection, HitTarget, LayoutFilmCell, LayoutFilmstrip, PreviewAction,
-    SystemUiOverlay, SystemUiViewport, TagsGrid, WindowChanges, WindowType,
+    SystemUiOverlay, SystemUiPicker, SystemUiViewport, TagsGrid, WindowChanges, WindowType,
 };
 use crate::backend::common_define::{ConfigWindowBits, Mods, MouseButton, WindowId, keys};
 use crate::backend::compositor_common::annotation_overlay::{AnnotationLabel, AnnotationQuad};
@@ -99,6 +99,25 @@ pub(crate) fn toast_press(button: MouseButton) -> ToastPress {
     }
 }
 
+/// The first nine displayed rows use the same keycaps in the switcher
+/// and launcher. Only numeric keysyms count on the keypad.
+fn numbered_row_shortcut(keysym: u32) -> Option<usize> {
+    match keysym {
+        keys::KEY_1..=keys::KEY_9 => Some((keysym - keys::KEY_1) as usize),
+        keys::KEY_KP_1..=keys::KEY_KP_9 => Some((keysym - keys::KEY_KP_1) as usize),
+        _ => None,
+    }
+}
+
+fn binding_modifiers() -> Mods {
+    Mods::SHIFT | Mods::CONTROL | Mods::ALT | Mods::SUPER | Mods::MOD2 | Mods::MOD3 | Mods::MOD5
+}
+
+fn is_switcher_binding(func: WMFuncType) -> bool {
+    std::ptr::fn_addr_eq(func, Jwm::window_switcher as WMFuncType)
+        || std::ptr::fn_addr_eq(func, Jwm::application_switcher as WMFuncType)
+}
+
 /// The argument of the `window_switcher` binding a chord stands for, if it
 /// is one. While the switcher is up every key is routed to the panel, so
 /// the "re-trigger steps the list" branch in `Jwm::window_switcher` is only
@@ -111,22 +130,13 @@ pub(crate) fn switcher_binding_step(
     keysym: u32,
     mods: Mods,
 ) -> Option<WMArgEnum> {
-    let key_mods = Mods::SHIFT
-        | Mods::CONTROL
-        | Mods::ALT
-        | Mods::SUPER
-        | Mods::MOD2
-        | Mods::MOD3
-        | Mods::MOD5;
+    let key_mods = binding_modifiers();
     bindings
         .iter()
         .find(|binding| {
             keysym == binding.key_sym
                 && (binding.mask & key_mods) == (mods & key_mods)
-                && binding.func_opt.is_some_and(|func| {
-                    std::ptr::fn_addr_eq(func, Jwm::window_switcher as WMFuncType)
-                        || std::ptr::fn_addr_eq(func, Jwm::application_switcher as WMFuncType)
-                })
+                && binding.func_opt.is_some_and(is_switcher_binding)
         })
         .map(|binding| binding.arg.clone())
 }
@@ -204,6 +214,79 @@ fn choose_system_ui_viewport(
     panel_monitor
         .and_then(|(x, y, width, height)| SystemUiViewport::new(x, y, width, height))
         .unwrap_or(fullscreen)
+}
+
+/// An unavailable icon must not become a question mark in front of every
+/// result. Only inspect the shell's decoration, never replace glyphs inside
+/// copied text, command arguments or client titles.
+fn use_picker_icon_fallback(
+    title: &mut String,
+    items: &mut [String],
+    clipboard: bool,
+    mut has_glyph: impl FnMut(char) -> bool,
+) {
+    if let Some(icon @ '\u{e000}'..='\u{f8ff}') = title.chars().next()
+        && title[icon.len_utf8()..].starts_with("  ")
+        && !has_glyph(icon)
+    {
+        title.drain(..icon.len_utf8() + 2);
+    }
+    for row in items {
+        let Some(icon) = row.chars().next() else {
+            continue;
+        };
+        let fallback = match icon {
+            '\u{f08d}' if clipboard => "*  ",
+            '\u{f0ea}' | '\u{f1c5}' | '\u{f0c1}' if clipboard => "",
+            '\u{f2d0}' if !clipboard => "",
+            '\u{f120}' if !clipboard && row.starts_with("\u{f120}  Run command  ") => "",
+            '\u{e000}'..='\u{f8ff}'
+                if !clipboard && row[icon.len_utf8()..].starts_with("  [Setting] ") =>
+            {
+                ""
+            }
+            _ => continue,
+        };
+        let end = icon.len_utf8() + 2;
+        if row[icon.len_utf8()..].starts_with("  ") {
+            if icon == '\u{f1c5}'
+                && row[end..].starts_with("\u{f08d}  PNG")
+                && !has_glyph('\u{f08d}')
+            {
+                row.replace_range(end..end + '\u{f08d}'.len_utf8(), "*");
+            }
+            if !has_glyph(icon) {
+                row.replace_range(..end, fallback);
+            }
+        }
+    }
+}
+
+#[test]
+fn picker_fallback_keeps_content_and_pins_without_icon_fonts() {
+    let mut title = "\u{f0ec}  Switch windows".to_owned();
+    let mut windows = ["\u{f2d0}  Draft \u{f2d0}".into()];
+    use_picker_icon_fallback(&mut title, &mut windows, false, |_| true);
+    assert!(windows[0].starts_with('\u{f2d0}'));
+    use_picker_icon_fallback(&mut title, &mut windows, false, |_| false);
+    assert_eq!(title, "Switch windows");
+    assert_eq!(windows[0], "Draft \u{f2d0}");
+    let mut copies = [
+        "\u{f1c5}  \u{f08d}  PNG 32×32".into(),
+        "\u{f08d}  pinned".into(),
+        "\u{f0ea}  \u{f08d}  copied".into(),
+        "\u{f0c1}  https://example.test".into(),
+    ];
+    use_picker_icon_fallback(&mut title, &mut copies, true, |_| false);
+    assert_eq!(
+        copies,
+        [
+            "*  PNG 32×32",
+            "*  pinned",
+            "\u{f08d}  copied",
+            "https://example.test"
+        ]
+    );
 }
 
 fn use_control_center_title_fallback(title: &mut String, has_glyph: impl FnOnce(char) -> bool) {
@@ -659,6 +742,39 @@ impl Jwm {
         }
     }
 
+    /// A custom binding can own a displayed digit before row selection
+    /// runs. Match the exact chord advertised by the picker, ignoring locks.
+    /// Keypad-only bindings leave the number row available.
+    pub(crate) fn reserved_picker_digits(&self) -> u16 {
+        let launcher = self.features.system_ui.launcher_shortcuts_enabled();
+        let mods = if launcher {
+            Mods::CONTROL
+        } else if self.features.system_ui.is_window_switcher() && !self.touchpad_switcher_active() {
+            self.features.window_switcher_mods
+        } else {
+            return 0;
+        };
+        let mask = binding_modifiers();
+        let mut reserved = 0;
+        for binding in &self.key_bindings {
+            if !(keys::KEY_1..=keys::KEY_9).contains(&binding.key_sym)
+                || (binding.mask & mask) != mods
+            {
+                continue;
+            }
+            if binding.func_opt.is_some_and(|func| {
+                if launcher {
+                    Self::is_native_screenshot(func) || Self::opens_system_ui_panel(func)
+                } else {
+                    is_switcher_binding(func)
+                }
+            }) {
+                reserved |= 1 << (binding.key_sym - keys::KEY_1);
+            }
+        }
+        reserved
+    }
+
     pub(crate) fn sync_system_ui(&mut self, backend: &mut dyn Backend) {
         if self.dismiss_stale_layout_picker(backend) {
             return;
@@ -748,11 +864,27 @@ impl Jwm {
                     );
                 }
             }
+            if self.features.system_ui.is_launcher()
+                || self.features.system_ui.is_window_switcher()
+                || self.features.system_ui.is_clipboard_picker()
+            {
+                let config = CONFIG.load();
+                use_picker_icon_fallback(
+                    &mut parts.title,
+                    &mut parts.items,
+                    self.features.system_ui.is_clipboard_picker(),
+                    crate::backend::compositor_font::ui_glyph_coverage(config.system_ui_font()),
+                );
+            }
             if let Some(hint) = self.features.dynamic_wallpaper.preview_hint() {
                 parts.hint = hint;
             }
             if self.touchpad_switcher_active() {
                 parts.hint = "Slide to choose    Lift to switch    Pull back / Esc  cancel".into();
+            } else if self.features.system_ui.is_window_switcher() {
+                parts.hint = crate::jwm::features::switcher::keyboard_hint(
+                    self.features.window_switcher_mods,
+                );
             }
             let config = CONFIG.load();
             let font = config.system_ui_font();
@@ -806,8 +938,19 @@ impl Jwm {
             if !preview_actions {
                 self.features.system_ui.set_preview_focus(None);
             }
+            let reserved_digits = self.reserved_picker_digits();
+            if reserved_digits != 0 {
+                // The remaining badges show the exact bindings still available.
+                if self.features.system_ui.launcher_shortcuts_enabled() {
+                    parts.hint = parts.hint.replace(" or Ctrl+1–9", "");
+                } else if self.features.system_ui.is_window_switcher() {
+                    parts.hint = parts.hint.replace("1–9  select", "↑/↓  select");
+                }
+            }
             SystemUiOverlay {
                 title: parts.title,
+                reserved_digits,
+                row_details: self.features.system_ui.clipboard_details(),
                 query: parts.query,
                 query_prompt: self.features.system_ui.search_prompt(),
                 preview_actions,
@@ -816,6 +959,17 @@ impl Jwm {
                 selected: parts.selected,
                 hint: parts.hint,
                 scroll: parts.scroll,
+                picker: if self.features.system_ui.launcher_shortcuts_enabled() {
+                    Some(SystemUiPicker::Launcher)
+                } else if self.features.system_ui.is_window_switcher()
+                    && !self.touchpad_switcher_active()
+                {
+                    Some(SystemUiPicker::Switcher)
+                } else if self.features.system_ui.is_clipboard_picker() {
+                    Some(SystemUiPicker::Clipboard)
+                } else {
+                    None
+                },
                 control_center: self.features.system_ui.is_control_center(),
                 locked: self.features.system_ui.is_locked(),
                 monitor_lock: self.features.system_ui.monitor_lock_target().is_some(),
@@ -1749,12 +1903,9 @@ impl Jwm {
         self.sync_system_ui(backend);
     }
 
-    /// Key handling while the notification center is open: Up/Down select,
-    /// Return invokes the sender's default action, `d`/Delete dismisses one
-    /// row, `c` clears the history.
-    /// Key handling while the Alt+Tab switcher is up: Tab and the arrows
-    /// walk the list (wrapping), Home/End jump to the ends, Page Up/Down
-    /// step by one visible page without wrapping, Return commits,
+    /// While the switcher is up, Tab and the arrows walk the list (wrapping),
+    /// Home/End jump to the ends, Page Up/Down step by one visible page
+    /// without wrapping, 1–9 select a visible row, Return commits,
     /// Delete or BackSpace closes the highlighted window without leaving the
     /// gesture, Escape cancels, and every other key is swallowed — the
     /// modifier is still down, so nothing else may fire.
@@ -1809,9 +1960,14 @@ impl Jwm {
             _ => {
                 // The binding that opened the panel, pressed again, steps the
                 // list — for a custom key (Mod4+j, Mod1+grave, ...) just as
-                // for the Tab default above. Anything else stays swallowed.
+                // for the Tab default above. A custom digit binding also
+                // takes precedence over the numbered row shortcut.
                 if let Some(arg) = switcher_binding_step(&self.key_bindings, keysym, mods) {
                     self.window_switcher(backend, &arg)?;
+                } else if let Some(row) = numbered_row_shortcut(keysym)
+                    && self.features.system_ui.select_switcher_row(row)
+                {
+                    self.sync_system_ui(backend);
                 }
             }
         }
@@ -2968,13 +3124,7 @@ impl Jwm {
                 (u64::from(clean_state.bits()) << 32) | u64::from(keysym),
             );
         }
-        let key_mods = Mods::SHIFT
-            | Mods::CONTROL
-            | Mods::ALT
-            | Mods::SUPER
-            | Mods::MOD2
-            | Mods::MOD3
-            | Mods::MOD5;
+        let key_mods = binding_modifiers();
 
         // Auxiliary commands carry local intent. Undo includes the exact
         // current permit; retry creates a fresh one, and diagnostics only
@@ -3355,6 +3505,37 @@ impl Jwm {
                     return Ok(());
                 }
             }
+            // Control and its digit can arrive in one batch. A modifier-only
+            // press must not clear a pending launcher refresh before the digit.
+            if self.features.system_ui.is_launcher()
+                && matches!(keysym, keys::KEY_Control_L | keys::KEY_Control_R)
+            {
+                return Ok(());
+            }
+            // Bindings above have priority. Never type a reserved chord into
+            // the query or commit a result the user hasn't seen yet.
+            if clean_state == Mods::CONTROL && self.features.system_ui.is_launcher() {
+                if matches!(keysym, keys::KEY_0 | keys::KEY_KP_0) {
+                    return Ok(());
+                }
+                if let Some(ordinal) = numbered_row_shortcut(keysym) {
+                    if repeat {
+                        return Ok(());
+                    }
+                    if self.system_ui_dirty {
+                        self.sync_system_ui(backend);
+                        return Ok(());
+                    }
+                    if let Some(changed) = self.features.system_ui.select_launcher_shortcut(ordinal)
+                    {
+                        if changed {
+                            self.sync_system_ui(backend);
+                        }
+                        self.activate_launcher_selection(backend)?;
+                    }
+                    return Ok(());
+                }
+            }
             // Keypad Enter is the same activation key on every native panel.
             // Keep the original keysym through the configured-toggle lookup
             // above so a user's explicit keypad binding still has priority.
@@ -3478,6 +3659,26 @@ impl Jwm {
                         self.features
                             .system_ui
                             .delete_search_word(&self.features.clipboard);
+                    }
+                    self.sync_system_ui(backend);
+                }
+                return Ok(());
+            }
+            // Keep ordinary Tab and Shift+Tab for row navigation. Configured
+            // panel toggles and the clear-history prompt have priority above.
+            if self.features.system_ui.is_clipboard_picker()
+                && (clean_state - Mods::SHIFT) == Mods::CONTROL
+                && matches!(keysym, keys::KEY_Tab | keys::KEY_ISO_Left_Tab)
+            {
+                if !repeat {
+                    let backwards =
+                        clean_state.contains(Mods::SHIFT) || keysym == keys::KEY_ISO_Left_Tab;
+                    if self
+                        .features
+                        .system_ui
+                        .cycle_clipboard_filter(&self.features.clipboard, backwards)
+                    {
+                        self.system_ui_query_replace = false;
                     }
                     self.sync_system_ui(backend);
                 }
@@ -7029,6 +7230,55 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_filter_cycle_preserves_text_and_copy_identity_and_never_publishes() {
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        jwm.features.clipboard.record("https://example.test/cd", 6);
+        jwm.features.clipboard.record("cd plan", 7);
+        jwm.features.clipboard.toggle_pin(3).unwrap();
+        let before = jwm.clipboard_json();
+        let panel = &mut jwm.features.system_ui;
+        panel.refresh_clipboard(&jwm.features.clipboard);
+        panel.push_clipboard_query('C', &jwm.features.clipboard);
+        jwm.arm_system_ui_query_replace();
+        let ctrl = Mods::CONTROL | Mods::CAPS | Mods::NUMLOCK;
+        for (key, mods, repeat, query, selected) in [
+            (keys::KEY_Tab, ctrl, false, "is:pinned C", Some(3)),
+            (keys::KEY_Tab, ctrl, true, "is:pinned C", Some(3)),
+            (keys::KEY_d, Mods::empty(), false, "is:pinned Cd", Some(3)),
+            (keys::KEY_Tab, ctrl, false, "type:link Cd", Some(1)),
+            (keys::KEY_Tab, ctrl, false, "type:image Cd", None),
+            (keys::KEY_ISO_Left_Tab, ctrl, false, "type:link Cd", Some(1)),
+            (
+                keys::KEY_Tab,
+                ctrl | Mods::SHIFT,
+                false,
+                "is:pinned Cd",
+                Some(3),
+            ),
+            (keys::KEY_Tab, ctrl | Mods::SHIFT, false, "Cd", Some(3)),
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, repeat);
+            assert_eq!(jwm.features.system_ui.clipboard_query(), Some(query));
+            assert_eq!(jwm.features.system_ui.selected_clipboard(), selected);
+            assert!(!jwm.system_ui_query_replace);
+            assert!(jwm.features.system_ui.is_clipboard_picker());
+            assert_eq!(jwm.clipboard_json(), before);
+        }
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Delete,
+            ctrl,
+            false,
+        );
+        dispatch_shell_test_key(&mut jwm, &mut backend, &input, keys::KEY_Tab, ctrl, false);
+        assert!(jwm.features.system_ui.clipboard_clear_pending());
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("Cd"));
+        assert_eq!(jwm.clipboard_json(), before);
+    }
+
+    #[test]
     fn clipboard_pin_follows_the_copy_across_filtering_recopies_and_new_arrivals() {
         let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
         for key in [keys::KEY_c, keys::KEY_d, keys::KEY_Down] {
@@ -8004,6 +8254,95 @@ mod tests {
             indexing: false,
             restore_targets: None,
         }
+    }
+
+    #[test]
+    fn launcher_digits_type_normally_and_never_commit_inline_actions() {
+        use crate::jwm::features::SystemUiState;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui = repeat_test_launcher();
+        for ch in "2+".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_3,
+            Mods::empty(),
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.computed_result(), Some("5"));
+        for key in [keys::KEY_0, keys::KEY_1, keys::KEY_KP_1] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::CONTROL, false);
+            assert!(matches!(
+                &jwm.features.system_ui,
+                SystemUiState::Launcher { query, .. } if query == "2+3"
+            ));
+        }
+    }
+
+    #[test]
+    fn launcher_shortcuts_focus_the_numbered_window_only_on_fresh_presses() {
+        use crate::core::models::WMClient;
+        use crate::jwm::features::SystemUiState;
+
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        for index in 0..2 {
+            let mut client = WMClient::new(WindowId::from_raw(0x991 + index));
+            client.mon = Some(monitor);
+            client.state.tags = 1;
+            client.name = format!("Document {index}");
+            client.geometry.w = 400;
+            client.geometry.h = 300;
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, monitor);
+        }
+        jwm.features.system_ui =
+            SystemUiState::open_launcher(Default::default(), jwm.launcher_window_snapshot(), false);
+        jwm.features.system_ui.push_char('/');
+        assert_eq!(jwm.features.system_ui.select_visible_row(1), Some(true));
+        let target = jwm.features.system_ui.selected_window().unwrap();
+        let expected = jwm.wintoclient(WindowId::from_raw(target)).unwrap();
+        assert_eq!(jwm.features.system_ui.select_visible_row(0), Some(true));
+        let first = jwm.features.system_ui.selected_window().unwrap();
+        jwm.sync_system_ui(&mut backend);
+
+        for (key, repeat) in [(keys::KEY_2, true), (keys::KEY_9, false)] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::CONTROL, repeat);
+            assert_eq!(jwm.features.system_ui.selected_window(), Some(first));
+        }
+        // X11 reports the mask before the modifier goes down. Other
+        // backends can already include Control on the modifier press.
+        for (key, mods) in [
+            (keys::KEY_Control_L, Mods::empty()),
+            (keys::KEY_Control_R, Mods::CONTROL),
+        ] {
+            jwm.mark_system_ui_dirty();
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, false);
+            assert!(jwm.system_ui_dirty);
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                keys::KEY_2,
+                Mods::CONTROL,
+                false,
+            );
+            assert!(!jwm.system_ui_dirty);
+            assert_eq!(jwm.features.system_ui.selected_window(), Some(first));
+        }
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_KP_2,
+            Mods::CONTROL,
+            false,
+        );
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(jwm.get_selected_client_key(), Some(expected));
     }
 
     #[test]
@@ -9934,6 +10273,73 @@ mod tests {
             })
             .collect();
         jwm.features.system_ui = SystemUiState::window_switcher(rows, selected);
+    }
+
+    #[test]
+    fn picker_digit_labels_yield_only_to_bindings_that_own_the_displayed_chord() {
+        use crate::jwm::features::SystemUiState;
+        use crate::jwm::types::{WMFuncType, WMKey};
+
+        let (mut jwm, _, _) = repeat_dispatch_fixture();
+        let bind =
+            |mods, key, func: WMFuncType| WMKey::new(mods, key, Some(func), WMArgEnum::Int(1));
+        jwm.key_bindings = vec![
+            bind(Mods::CONTROL, keys::KEY_1, Jwm::app_launcher),
+            bind(
+                Mods::CONTROL | Mods::CAPS,
+                keys::KEY_9,
+                Jwm::take_screenshot,
+            ),
+            bind(Mods::CONTROL | Mods::SHIFT, keys::KEY_2, Jwm::app_launcher),
+            bind(Mods::CONTROL, keys::KEY_3, Jwm::view),
+            bind(Mods::CONTROL, keys::KEY_KP_4, Jwm::app_launcher),
+            bind(Mods::CONTROL, keys::KEY_5, Jwm::window_switcher),
+            bind(Mods::ALT, keys::KEY_6, Jwm::application_switcher),
+            bind(Mods::ALT, keys::KEY_7, Jwm::take_screenshot_fullscreen),
+            bind(Mods::ALT, keys::KEY_8, Jwm::window_switcher),
+        ];
+        assert_eq!(jwm.reserved_picker_digits(), 0);
+        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        assert_eq!(jwm.reserved_picker_digits(), 0);
+        jwm.features.system_ui = repeat_test_launcher();
+        for ch in "settings: theme".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        assert_eq!(jwm.reserved_picker_digits(), 1 | (1 << 8));
+        open_switcher(&mut jwm, &[11, 12, 13], 0);
+        jwm.features.window_switcher_mods = Mods::ALT;
+        assert_eq!(jwm.reserved_picker_digits(), (1 << 5) | (1 << 7));
+        jwm.features.window_switcher_mods = Mods::CONTROL;
+        assert_eq!(jwm.reserved_picker_digits(), 1 << 4);
+    }
+
+    #[test]
+    fn switcher_digits_preview_without_committing_and_respect_custom_bindings() {
+        use crate::jwm::types::{WMFuncType, WMKey};
+
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.key_bindings = vec![WMKey::new(
+            Mods::ALT,
+            keys::KEY_1,
+            Some(Jwm::window_switcher as WMFuncType),
+            WMArgEnum::Int(-1),
+        )];
+        let previous_focus = jwm.get_selected_client_key();
+        open_switcher(&mut jwm, &[11, 12, 13], 0);
+        for (key, expected) in [
+            (keys::KEY_KP_2, 12),
+            (keys::KEY_3, 13),
+            (keys::KEY_0, 13),
+            (keys::KEY_9, 13),
+            (keys::KEY_1, 12), // The custom chord steps backwards.
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::ALT, false);
+            assert_eq!(
+                jwm.features.system_ui.selected_switcher_window(),
+                Some(expected)
+            );
+            assert_eq!(jwm.get_selected_client_key(), previous_focus);
+        }
     }
 
     #[test]

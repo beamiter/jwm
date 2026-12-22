@@ -190,6 +190,7 @@ pub(crate) enum Icon {
     Trash,
     Previous,
     Next,
+    Search,
     ZoomIn,
     ZoomOut,
     Actual,
@@ -286,10 +287,12 @@ pub fn icon(cr: &Context, kind: Icon, x: f64, y: f64) {
         }
         Icon::Previous => path(&[(15., 5.), (8., 12.), (15., 19.)]),
         Icon::Next => path(&[(9., 5.), (16., 12.), (9., 19.)]),
-        Icon::ZoomIn | Icon::ZoomOut => {
+        Icon::Search | Icon::ZoomIn | Icon::ZoomOut => {
             cr.arc(10., 10., 6.5, 0., std::f64::consts::TAU);
             path(&[(15., 15.), (21., 21.)]);
-            path(&[(7., 10.), (13., 10.)]);
+            if !matches!(kind, Icon::Search) {
+                path(&[(7., 10.), (13., 10.)]);
+            }
             if matches!(kind, Icon::ZoomIn) {
                 path(&[(10., 7.), (10., 13.)]);
             }
@@ -364,7 +367,7 @@ mod tests {
 
     #[test]
     fn circular_icons_do_not_stroke_the_previous_text_position() {
-        for kind in [Icon::Reload, Icon::ZoomIn, Icon::Information] {
+        for kind in [Icon::Reload, Icon::Search, Icon::ZoomIn, Icon::Information] {
             let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 80, 24).unwrap();
             let cr = Context::new(&surface).unwrap();
             cr.move_to(1., 3.);

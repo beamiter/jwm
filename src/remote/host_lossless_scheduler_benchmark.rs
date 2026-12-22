@@ -376,14 +376,14 @@ fn run_session_workload(arm: &str, report: &mut Value, continuous: bool, feedbac
             let gl_completed = Instant::now();
             assert_eq!(frames.lock().unwrap().0, Some(seq));
             let generation = if continuous {
-                marker_id_with_columns(&bytes, 4)
+                marker_id_with_columns(bytes, 4)
             } else {
-                marker_id(&bytes)
+                marker_id(bytes)
             };
             let error = if continuous {
-                continuous_static_sse(&bytes, &expected)
+                continuous_static_sse(bytes, &expected)
             } else {
-                static_sse(&bytes, &expected)
+                static_sse(bytes, &expected)
             };
             let validated = Instant::now();
             let png = codecs
