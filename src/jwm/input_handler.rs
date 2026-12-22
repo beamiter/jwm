@@ -915,7 +915,16 @@ impl Jwm {
                 self.features.system_ui.theme_swatches(
                     &parts.items,
                     config.ui_theme(),
-                    [0.08, 0.43, 0.94, 1.0],
+                    crate::backend::compositor_common::ui_theme::UiPalette::configured_accent(
+                        &config,
+                    ),
+                    font,
+                    pixels,
+                )
+            } else if self.features.system_ui.is_clipboard_picker() {
+                self.features.system_ui.clipboard_color_swatches(
+                    &self.features.clipboard,
+                    &parts.items,
                     font,
                     pixels,
                 )

@@ -710,6 +710,8 @@ pub struct CairoBar {
     dock_reporter: DockReporter,
     background_material: Option<(Option<f64>, bool)>,
     last_background_frosted: bool,
+    live_activity: Option<crate::live_activity::LiveActivityQueue>,
+    semantic_tokens: Option<crate::shell_palette::SemanticTokens>,
 }
 
 impl CairoBar {
@@ -740,6 +742,27 @@ impl CairoBar {
             dock_reporter: DockReporter::new(),
             background_material: None,
             last_background_frosted: false,
+            live_activity: None,
+            semantic_tokens: None,
+        }
+    }
+
+    /// Supply priority-ranked live activities (recording, remote sharing,
+    /// Agent attention, Eva voice, media, focus modes) to project a Dynamic
+    /// Island capsule into horizontal bar scenes.
+    pub fn set_live_activity(&mut self, queue: Option<crate::live_activity::LiveActivityQueue>) {
+        if self.live_activity != queue {
+            self.live_activity = queue;
+            self.renderer_dirty = true;
+        }
+    }
+
+    /// Supply JWM's live semantic tokens so Dynamic Island capsules adopt the
+    /// active desktop/wallpaper accent and surface tones.
+    pub fn set_semantic_tokens(&mut self, tokens: Option<crate::shell_palette::SemanticTokens>) {
+        if self.semantic_tokens != tokens {
+            self.semantic_tokens = tokens;
+            self.renderer_dirty = true;
         }
     }
 
@@ -880,6 +903,11 @@ impl CairoBar {
             viewport,
             &next_interaction,
         );
+        if !self.config.edge.is_vertical()
+            && let Some(queue) = self.live_activity.as_ref()
+        {
+            next_scene.add_live_activity(queue, self.runtime.view().theme, self.semantic_tokens);
+        }
         if let Some(point) = self.last_pointer
             && next_interaction.update_hover(&next_scene, point)
         {
@@ -890,6 +918,15 @@ impl CairoBar {
                 viewport,
                 &next_interaction,
             );
+            if !self.config.edge.is_vertical()
+                && let Some(queue) = self.live_activity.as_ref()
+            {
+                next_scene.add_live_activity(
+                    queue,
+                    self.runtime.view().theme,
+                    self.semantic_tokens,
+                );
+            }
         }
         next_scene.adapt_text_to_background(
             self.runtime.view().theme,
@@ -3826,5 +3863,49 @@ mod tests {
                 _ => None,
             })
             .expect("scene background")
+    }
+
+    #[test]
+    fn cairo_bar_projects_live_activity_capsule_and_clears_when_inactive() {
+        let runtime = BarRuntime::new(crate::model::ModelConfig::default()).unwrap();
+        let mut bar = CairoBar::new(
+            runtime,
+            crate::presentation::PresentationConfig::default(),
+            FontDescription::from_string("DejaVu Sans 11"),
+        );
+        let queue = crate::live_activity::LiveActivityQueue::resolve(
+            crate::live_activity::LiveActivityInput {
+                recording_active: true,
+                recording_elapsed_secs: Some(90),
+                agents_waiting: 1,
+                ..Default::default()
+            },
+        );
+        bar.set_live_activity(Some(queue));
+        let mut frame = vec![0u8; 1280 * 42 * 4];
+        bar.render_into_bgra(&mut frame, 1280, 42, 1280 * 4, 1.0)
+            .unwrap();
+        let hit = bar
+            .scene()
+            .hits
+            .iter()
+            .find(|hit| hit.id == NodeId::LiveActivity)
+            .expect("live activity capsule hit region");
+        assert_eq!(
+            hit.primary,
+            Some(crate::model::UserAction::OpenShellHub(
+                crate::model::ShellRoute::Hub
+            ))
+        );
+
+        bar.set_live_activity(None);
+        bar.render_into_bgra(&mut frame, 1280, 42, 1280 * 4, 1.0)
+            .unwrap();
+        assert!(
+            bar.scene()
+                .hits
+                .iter()
+                .all(|hit| hit.id != NodeId::LiveActivity)
+        );
     }
 }

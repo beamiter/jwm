@@ -689,6 +689,7 @@ fn node_class(id: NodeId) -> &'static str {
         NodeId::DockShelf => "dock-shelf",
         NodeId::MinimizedWindow(_) => "minimized-window",
         NodeId::ShellHub(route) => shell_class(route),
+        NodeId::LiveActivity => "live-activity",
     }
 }
 

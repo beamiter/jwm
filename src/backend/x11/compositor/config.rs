@@ -242,8 +242,11 @@ impl<C: CompositorConnection> Compositor<C> {
                 return true;
             }
         }
-        // Need render if scale animation active
+        // Need render if scale or tiled-reflow animation active
         if self.window_animation {
+            if self.window_reflow.is_animating() {
+                return true;
+            }
             for wt in self.windows.values() {
                 if (wt.anim_scale - wt.anim_scale_target).abs() > 0.001 {
                     return true;
@@ -954,6 +957,8 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         if disabling_snap_preview {
             self.snap_target = None;
+            self.snap_preview_spring = None;
+            self.snap_preview_spring_tick = None;
         }
         if disabling_peek {
             self.peek_active = false;

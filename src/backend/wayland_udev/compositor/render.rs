@@ -3725,7 +3725,42 @@ impl WaylandCompositor {
             }
         }
 
-        let visible_scene = &scene[first_visible..];
+        let reflow_enabled = self.window_animation_enabled
+            && crate::config::CONFIG.load().motion_enabled()
+            && !self.transition_active
+            && !self.overview_active
+            && !self.expose_active;
+        let (reflowed_scene, reflow_animating) = if reflow_enabled {
+            let windows = &self.windows;
+            let override_redirect = &self.override_redirect_windows;
+            self.window_reflow
+                .resolve_scene(scene, std::time::Instant::now(), true, |win_id| {
+                    is_auxiliary_window_id(win_id)
+                        || override_redirect.contains(&win_id)
+                        || windows.get(&win_id).is_none_or(|wt| {
+                            wt.is_fullscreen
+                                || wt.is_moving
+                                || wt.wobbly.is_some()
+                                || wt.is_shaped
+                                || wt.is_genie_minimizing
+                                || wt.is_genie_restoring
+                                || wt.scale != 1.0
+                        })
+                })
+        } else {
+            self.window_reflow.clear();
+            (Vec::new(), false)
+        };
+        if reflow_animating {
+            self.needs_render = true;
+            self.force_full_damage_next = true;
+        }
+        let scene_for_draw: &[(u64, i32, i32, u32, u32)] = if reflow_enabled {
+            reflowed_scene.as_slice()
+        } else {
+            scene
+        };
+        let visible_scene = &scene_for_draw[first_visible..];
         let glow_settings = WindowGlowSettings::from_behavior(frame_behavior);
 
         // =================================================================
@@ -5130,6 +5165,10 @@ impl WaylandCompositor {
                 // texture follows the same rule.
                 self.clear_tags_grid_labels(gl);
                 self.clear_system_ui_preview(gl);
+                if self.system_ui_dismiss.is_some() {
+                    gl.BindFramebuffer(ffi::FRAMEBUFFER, chrome_target);
+                    self.render_system_ui_dismiss(gl, &projection, tail_draws_linear);
+                }
             }
         }
 
@@ -7783,6 +7822,95 @@ impl WaylandCompositor {
         self.system_ui = Some(overlay);
     }
 
+    /// Symmetric retract ghost for a recently dismissed non-lock system-UI
+    /// card. Draws only the shrinking card shell and fading scrim in the same
+    /// content space as the open panel and clears itself when finished.
+    unsafe fn render_system_ui_dismiss(
+        &mut self,
+        gl: &ffi::Gles2,
+        projection: &[f32; 16],
+        scene_linear: bool,
+    ) {
+        let Some(dismiss) = self.system_ui_dismiss else {
+            return;
+        };
+        let motion_enabled = crate::config::CONFIG.load().motion_enabled();
+        let Some(frame) = dismiss.sample(std::time::Instant::now(), motion_enabled) else {
+            self.system_ui_dismiss = None;
+            return;
+        };
+        let physical_viewport = dismiss.viewport;
+        let physical_projection = projection;
+        let space = crate::backend::compositor_common::panel_scale::PanelSpace::for_viewport(
+            physical_viewport,
+            dismiss.content_scale,
+        );
+        let local_projection = space.map(|space| space.projection(physical_projection));
+        let projection = local_projection.as_ref().unwrap_or(physical_projection);
+        let [viewport_x, viewport_y, viewport_w, viewport_h] =
+            space.map_or(physical_viewport, |space| space.local_rect());
+        let ui = ui_theme::palette();
+        let dock = self.island_dock_in_space(physical_viewport, space);
+        let [x, y, ..] = dock.contained_rect(frame.width, frame.height, 0.0);
+        let (radius_top, radius) = dock.radii(frame.height, ui.panel_radius, 0.0);
+
+        unsafe {
+            gl.BindVertexArray(self.quad_vao);
+            let rect = super::get_uniform_loc(gl, self.hud_program, "u_rect");
+            let proj = super::get_uniform_loc(gl, self.hud_program, "u_projection");
+            let bg = super::get_uniform_loc(gl, self.hud_program, "u_bg_color");
+            let size = super::get_uniform_loc(gl, self.hud_program, "u_size");
+            let scrim = UiPalette::faded(ui.scrim, frame.scrim_alpha);
+            self.use_hud_program(gl, scene_linear);
+            gl.UniformMatrix4fv(proj, 1, ffi::FALSE as u8, projection.as_ptr());
+            gl.Uniform4f(bg, scrim[0], scrim[1], scrim[2], scrim[3]);
+            gl.Uniform2f(size, viewport_w, viewport_h);
+            gl.Uniform4f(rect, viewport_x, viewport_y, viewport_w, viewport_h);
+            self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+        }
+
+        if !dismiss.solid {
+            self.capture_glass_backdrop(gl, ui, physical_projection, scene_linear);
+        }
+
+        unsafe {
+            gl.BindVertexArray(self.quad_vao);
+            if dismiss.solid {
+                let mut fill = ui.panel;
+                fill[3] = frame.alpha;
+                gl.UseProgram(self.border_program);
+                self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
+                gl.Uniform1i(self.border_uniforms.scene_linear, i32::from(scene_linear));
+                self.sysui_fill_island(
+                    gl,
+                    x,
+                    y,
+                    frame.width,
+                    frame.height,
+                    radius,
+                    radius_top,
+                    fill,
+                );
+            } else {
+                self.ui_fill_island(
+                    gl,
+                    projection,
+                    ui,
+                    x,
+                    y,
+                    frame.width,
+                    frame.height,
+                    radius,
+                    radius_top,
+                    ui.panel,
+                    frame.alpha,
+                    scene_linear,
+                );
+            }
+        }
+        self.needs_render = true;
+    }
+
     /// The list-card panel of the system UI: sections, the selection pill and
     /// hover cue, the scrollbar, and the launcher/switcher row icons. The
     /// filmstrip and the tags grid branch off in
@@ -8098,6 +8226,19 @@ impl WaylandCompositor {
                 highlight_scissor,
                 highlight_scissor_enabled,
             );
+            if overlay.control_center && !overlay.locked && !overlay.section_rules.is_empty() {
+                let card_radius = panel::selection_radius(layout.row_height) + 2.0;
+                let group_fill = UiPalette::faded(ui.field, 0.34 * content_a);
+                let group_rim = UiPalette::ink(ui.hint_ink, 0.16 * content_a);
+                for [gx, gy, gw, gh] in layout.section_card_rects(
+                    [x, y, panel_w, panel_h],
+                    &overlay.section_rules,
+                    overlay.items.len(),
+                ) {
+                    self.sysui_fill_rounded(gl, gx, gy, gw, gh, card_radius, group_fill);
+                    self.sysui_stroke_rounded(gl, gx, gy, gw, gh, card_radius, 1.0, group_rim);
+                }
+            }
             // The quiet cue eases in where the pointer lands instead of
             // popping on beside the springing keyboard pill; the hover
             // leaving clears it the same frame (JWM draws no fade-outs).

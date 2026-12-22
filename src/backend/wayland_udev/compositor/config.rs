@@ -385,8 +385,29 @@ impl WaylandCompositor {
             self.system_ui_hovered = None;
             self.system_ui_buttons = Default::default();
         }
-        // Opening a panel springs it out of the bar; closing one forgets its
-        // geometry so the next open springs again rather than resuming.
+        // Opening a panel springs it out of the bar; closing a non-lock card
+        // captures a short retract ghost before forgetting the open spring so
+        // the next open springs cleanly from the seed.
+        if overlay.is_some() {
+            self.system_ui_dismiss = None;
+        } else if let Some(old) = self.system_ui.as_deref() {
+            let cfg = crate::config::CONFIG.load();
+            let (w, h) = self.system_ui_island.size();
+            self.system_ui_dismiss =
+                if !old.locked && old.filmstrip.is_none() && old.tags_grid.is_none() {
+                    crate::backend::compositor_common::dynamic_island::IslandDismiss::begin(
+                        std::time::Instant::now(),
+                        old.effective_viewport(self.screen_w as i32, self.screen_h as i32),
+                        old.content_scale,
+                        w,
+                        h,
+                        old.solid_control_center(cfg.control_center_solid()),
+                        cfg.motion_enabled(),
+                    )
+                } else {
+                    None
+                };
+        }
         if self.system_ui.is_none() || overlay.is_none() {
             self.system_ui_island.close();
         }
@@ -1273,6 +1294,7 @@ impl WaylandCompositor {
 
     fn clear_snap_preview_state_immediate(&mut self) {
         self.snap_preview = None;
+        self.snap_preview_spring = None;
         self.snap_preview_target_visible = false;
         self.snap_preview_opacity = 0.0;
         self.force_full_damage_next = true;
@@ -1418,6 +1440,13 @@ impl WaylandCompositor {
 
         match preview {
             Some(rect) => {
+                let first_or_snap = self.snap_preview.is_none()
+                    || self.capture_selection_active
+                    || !crate::config::CONFIG.load().motion_enabled();
+                if first_or_snap {
+                    self.snap_preview_spring =
+                        Some(RectSpring::at([rect.0, rect.1, rect.2, rect.3]));
+                }
                 self.snap_preview = Some(rect);
                 self.snap_preview_target_visible = true;
             }

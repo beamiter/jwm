@@ -206,7 +206,8 @@ use math::ortho;
 use transitions_common::TransitionMode;
 
 use crate::backend::compositor_common::window_animation::{
-    WindowAnimationFrame, WindowAnimationStyle, scale_carrier_progress, window_animation_frame,
+    RectSpring, WindowAnimationFrame, WindowAnimationStyle, WindowReflowTracker,
+    scale_carrier_progress, window_animation_frame,
 };
 
 // ---------------------------------------------------------------------------
@@ -574,6 +575,8 @@ where
     system_ui: Option<Arc<crate::backend::api::SystemUiOverlay>>,
     /// Open/morph spring for the docked system-UI card.
     system_ui_island: crate::backend::compositor_common::dynamic_island::IslandMotion,
+    /// Symmetric retract ghost for a dismissed non-lock system-UI card.
+    system_ui_dismiss: Option<crate::backend::compositor_common::dynamic_island::IslandDismiss>,
     /// Slide of the selection pill between rows of the open list.
     system_ui_highlight: crate::backend::compositor_common::dynamic_island::RowHighlight,
     system_ui_switches: [crate::backend::compositor_common::dynamic_island::SwitchSlide; 3],
@@ -678,6 +681,7 @@ where
     window_animation: bool,
     window_animation_scale: f32,
     window_animation_style: WindowAnimationStyle,
+    window_reflow: WindowReflowTracker<u32>,
 
     // --- Dim inactive ---
     inactive_dim: f32,
@@ -835,6 +839,8 @@ where
     snap_preview_color: [f32; 4],
     snap_animation_duration_ms: u64,
     snap_target: Option<SnapPreview>,
+    snap_preview_spring: Option<RectSpring>,
+    snap_preview_spring_tick: Option<std::time::Instant>,
 
     // Interactive screenshot mode keeps this GPU scene copy above live
     // windows, so the desktop appears frozen while the user annotates it.

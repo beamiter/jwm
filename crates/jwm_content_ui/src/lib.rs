@@ -3,6 +3,7 @@
 pub mod accessibility;
 pub mod forms;
 pub mod menu;
+pub mod theme_bridge;
 
 use gtk::{gdk, glib, prelude::*};
 pub use jwm_content_core::commands::Command;
@@ -499,6 +500,7 @@ fn install_styles(widget: &impl IsA<gtk::Widget>) {
         );
         styled.set(Some(&display));
     });
+    theme_bridge::sync_display_from_jwm(widget);
 }
 
 /// Open a modal command palette over its owning window.

@@ -516,6 +516,9 @@ impl WaylandCompositor {
         if self.osd_slot.needs_frames(std::time::Instant::now()) {
             return true;
         }
+        if self.system_ui_dismiss.is_some() || self.window_reflow.is_animating() {
+            return true;
+        }
         // A rotating gradient border needs continuous frames while a border
         // can actually be drawn (a lone counted client still has a ring),
         // matching the X11 compositor's needs_render gate.
@@ -578,6 +581,13 @@ impl WaylandCompositor {
             return true;
         }
         if !self.snap_preview_target_visible && self.snap_preview_opacity > 0.0 {
+            return true;
+        }
+        if let (Some((tx, ty, tw, th)), Some(spring)) =
+            (self.snap_preview, self.snap_preview_spring)
+            && !self.capture_selection_active
+            && spring.is_animating([tx, ty, tw, th])
+        {
             return true;
         }
         // Wallpaper crossfade in progress

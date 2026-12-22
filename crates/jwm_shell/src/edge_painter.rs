@@ -440,6 +440,12 @@ impl Painter<'_> {
             "♧",
             Action::Model(UserAction::OpenShellHub(ShellRoute::Notifications)),
         )?;
+        if self.agents.is_some_and(|agents| agents.waiting > 0) {
+            color(self.ctx, self.palette().accent);
+            self.ctx
+                .arc(bx + size - 7.0, cy + 7.0, 3.5, 0.0, std::f64::consts::TAU);
+            self.ctx.fill()?;
+        }
         cy += 48.0;
         self.rule(x + 18.0, cy, (w - 36.0).max(1.0))?;
         cy += 16.0;
@@ -600,16 +606,38 @@ impl Painter<'_> {
                 "",
                 Action::MediaOpen,
             )?;
-            // No fabricated album image: show an explicit music tile until
-            // the shared now-playing model supplies artwork in a future API.
+            // Harmonize the music tile with the live desktop/wallpaper accent
+            // while keeping dark lower depth so the white note glyph pops.
+            let accent = self.palette().accent;
             rounded(self.ctx, ax, ay, art, art, 9.0);
             let gradient = LinearGradient::new(ax, ay, ax + art, ay + art);
-            gradient.add_color_stop_rgb(0.0, 0.19, 0.48, 0.73);
-            gradient.add_color_stop_rgb(1.0, 0.05, 0.16, 0.32);
+            gradient.add_color_stop_rgb(
+                0.0,
+                f64::from((accent[0] * 0.85 + 0.12).min(1.0)),
+                f64::from((accent[1] * 0.85 + 0.12).min(1.0)),
+                f64::from((accent[2] * 0.85 + 0.12).min(1.0)),
+            );
+            gradient.add_color_stop_rgb(
+                1.0,
+                f64::from(accent[0] * 0.28),
+                f64::from(accent[1] * 0.28),
+                f64::from(accent[2] * 0.28),
+            );
             self.ctx.set_source(&gradient)?;
             self.ctx.fill()?;
-            self.ctx.set_source_rgba(0.92, 0.97, 1.0, 0.96);
+            self.ctx.set_source_rgba(0.96, 0.98, 1.0, 0.96);
             symbol(self.ctx, "♫", [ax + 4.0, ay + 4.0, art - 8.0, art - 8.0])?;
+            if self.snapshot.media.playback == xbar_core::model::MediaPlayback::Playing
+                && art >= 24.0
+            {
+                // Subtle 3-bar playing equalizer cue inside the artwork corner.
+                for (i, bh) in [(0, 4.5_f64), (1, 7.5), (2, 5.5)] {
+                    let bar_x = ax + art - 10.5 + f64::from(i) * 2.8;
+                    let bar_y = ay + art - 3.5 - bh;
+                    rounded(self.ctx, bar_x, bar_y, 1.8, bh, 0.9);
+                    self.ctx.fill()?;
+                }
+            }
             let tx = ax + art + 12.0;
             let tw = (controls_x - tx - 10.0).max(1.0);
             let has_player = self
@@ -715,6 +743,12 @@ impl Painter<'_> {
             )?;
             cx += 154.0;
         }
+        let first_task_hit = self.panel.hits.len();
+        let hovered_task_axis = self.panel.hovered.and_then(|hovered| {
+            let rel = hovered.checked_sub(first_task_hit)?;
+            (rel < task_count).then_some((cx + rel as f64 * stride + task_width * 0.5) as f32)
+        });
+        let motion_enabled = self.tokens.is_none_or(|tokens| tokens.motion_ms > 0);
         for task in self
             .tasks
             .iter()
@@ -722,7 +756,13 @@ impl Painter<'_> {
             .skip(self.panel.task_offset % self.tasks.len().max(1))
             .take(task_count)
         {
-            self.task_button([cx, cy, task_width, size], task)?;
+            let item_axis = (cx + task_width * 0.5) as f32;
+            let scale = xbar_core::components::DockMagnification::DEFAULT.scale_for_item(
+                item_axis,
+                hovered_task_axis,
+                motion_enabled,
+            );
+            self.task_button([cx, cy, task_width, size], task, scale)?;
             cx += stride;
         }
         // A typed overflow action rotates the live inventory. No window is
@@ -785,7 +825,12 @@ impl Painter<'_> {
         Ok(())
     }
 
-    fn task_button(&mut self, rect: [f64; 4], task: &crate::ipc::Task) -> Result<()> {
+    fn task_button(
+        &mut self,
+        rect: [f64; 4],
+        task: &crate::ipc::Task,
+        icon_scale: f32,
+    ) -> Result<()> {
         let [x, y, w, h] = rect;
         let action = self
             .snapshot
@@ -811,9 +856,17 @@ impl Painter<'_> {
             });
         self.button(rect, "", action, task.is_focused)?;
         let compact = w < 96.0;
-        let icon_size = 24.0_f64.min((h - 8.0).max(1.0)).min((w - 8.0).max(1.0));
-        let ix = x + if compact { (w - icon_size) / 2.0 } else { 10.0 };
-        let iy = y + (h - icon_size) / 2.0;
+        let base_icon = 24.0_f64.min((h - 8.0).max(1.0)).min((w - 8.0).max(1.0));
+        let max_icon = (h - 3.0).max(base_icon).min((w - 4.0).max(base_icon));
+        let icon_size = (base_icon * f64::from(icon_scale)).min(max_icon);
+        let lift =
+            f64::from(xbar_core::components::DockMagnification::DEFAULT.lift_px(icon_scale, 2.5));
+        let ix = x + if compact {
+            (w - icon_size) / 2.0
+        } else {
+            (10.0 - (icon_size - base_icon) * 0.35).max(4.0)
+        };
+        let iy = (y + (h - icon_size) / 2.0 - lift).max(y + 1.0);
         app_icon(
             self.ctx,
             &task.class,
@@ -831,14 +884,21 @@ impl Painter<'_> {
             text(
                 self.ctx,
                 &task.name,
-                x + icon_size + 20.0,
+                x + base_icon + 20.0,
                 y + (h - 18.0) / 2.0,
-                w - icon_size - 32.0,
+                w - base_icon - 32.0,
                 11.0,
                 false,
             )?;
         }
-        if task.is_minimized {
+        if task.is_focused {
+            let pill_w = 14.0_f64.min((w * 0.35).max(4.0));
+            let pill_x = x + (w - pill_w) / 2.0;
+            let pill_y = y + h - 3.5;
+            rounded(self.ctx, pill_x, pill_y, pill_w, 2.2, 1.1);
+            color(self.ctx, self.palette().button(true, Interaction::Rest).ink);
+            self.ctx.fill()?;
+        } else if task.is_minimized {
             color(self.ctx, self.palette().muted_ink);
             self.ctx
                 .arc(x + w - 9.0, y + h - 8.0, 1.8, 0.0, std::f64::consts::TAU);

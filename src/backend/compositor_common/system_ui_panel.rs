@@ -607,6 +607,66 @@ impl PanelContents {
         Some(rect)
     }
 
+    /// Grouped translucent glass card rectangles wrapping each Shell Hub
+    /// section's rows between consecutive headings (`rules`). Keeps headings
+    /// outside the card and fits strictly inside the panel's horizontal
+    /// margins and scrollbar gutter.
+    pub(crate) fn section_card_rects(
+        &self,
+        card: Rect,
+        rules: &[crate::backend::api::SystemUiSectionRule],
+        row_count: usize,
+    ) -> Vec<Rect> {
+        if rules.is_empty() || row_count == 0 || self.row_height < 10.0 {
+            return Vec::new();
+        }
+        let Some((origin, _)) = self.row_origin(0) else {
+            return Vec::new();
+        };
+        let pad_x = card_pad(card[2]);
+        let right_inset = pad_x.max(18.0)
+            + if self.scroll_track.is_some() {
+                10.0
+            } else {
+                0.0
+            };
+        let x = (origin[0] - SELECTION_BLEED.min(pad_x * 0.5)).max(card[0] + 4.0);
+        let right =
+            (card[0] + card[2] - right_inset + SELECTION_BLEED * 0.4).min(card[0] + card[2] - 4.0);
+        let width = right - x;
+        if !(width.is_finite() && width >= 40.0) {
+            return Vec::new();
+        }
+
+        let mut headings: Vec<usize> = rules
+            .iter()
+            .map(|r| r.row)
+            .filter(|&row| row < row_count)
+            .collect();
+        headings.sort_unstable();
+        headings.dedup();
+
+        let mut rects = Vec::with_capacity(headings.len());
+        for (idx, &heading_row) in headings.iter().enumerate() {
+            let start_row = heading_row + 1;
+            let end_row = headings
+                .get(idx + 1)
+                .copied()
+                .unwrap_or(row_count)
+                .min(row_count);
+            if start_row >= end_row {
+                continue;
+            }
+            let y = (origin[1] + TEXT_PAD + start_row as f32 * self.row_height - 2.0).round();
+            let h = ((end_row - start_row) as f32 * self.row_height + 4.0).round();
+            let rect = [x.round(), y, width.round(), h];
+            if rect.into_iter().all(f32::is_finite) && rect[3] >= self.row_height {
+                rects.push(rect);
+            }
+        }
+        rects
+    }
+
     /// A guard or partially clipped row keeps its text rail. Do not replace
     /// any ink until a complete visual control can fit inside the panel.
     #[cfg(test)]
@@ -2943,5 +3003,33 @@ mod button_feedback_tests {
             assert_ne!(hover.stroke, press.stroke);
             assert!(style.query_clear([0.0, 0.0, 20.0, 40.0], Hover).is_none());
         }
+    }
+
+    #[test]
+    fn section_card_rects_group_rows_between_headings_without_overlap() {
+        let sizes = SectionSizes {
+            title: (120.0, 24.0),
+            query: (0.0, 0.0),
+            items: (360.0, 8.0 * 32.0 + 2.0 * TEXT_PAD),
+            hint: (200.0, 18.0),
+            row_icons: 0.0,
+        };
+        let card = [40.0, 42.0, 440.0, 380.0];
+        let layout = contents(card, &sizes, 8, Some(1), None);
+        let rules = [
+            crate::backend::api::SystemUiSectionRule {
+                row: 0,
+                label_width: 60,
+            },
+            crate::backend::api::SystemUiSectionRule {
+                row: 4,
+                label_width: 80,
+            },
+        ];
+        let cards = layout.section_card_rects(card, &rules, 8);
+        assert_eq!(cards.len(), 2);
+        assert!(cards[0][0] >= card[0] && cards[0][0] + cards[0][2] <= card[0] + card[2]);
+        assert!(cards[0][1] + cards[0][3] < cards[1][1]);
+        assert!((cards[0][3] - cards[1][3]).abs() <= 1.0);
     }
 }

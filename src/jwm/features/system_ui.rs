@@ -4277,6 +4277,58 @@ impl SystemUiState {
         out
     }
 
+    /// Collect live color preview swatches for visible Clipboard rows whose
+    /// copied text is a hex or RGB(A) color literal.
+    pub(crate) fn clipboard_color_swatches(
+        &self,
+        history: &crate::jwm::features::ClipboardHistory,
+        items: &[String],
+        font_description: &str,
+        pixel_size: f32,
+    ) -> Vec<crate::backend::api::SystemUiThemeSwatch> {
+        let Self::ListPanel {
+            kind: ListKind::Clipboard,
+            rows,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (visual_row, text) in items.iter().enumerate() {
+            let Some(target) = self.visible_row_target(visual_row) else {
+                continue;
+            };
+            let Some(RowData::Clipboard { index, .. }) = rows.get(target).map(|row| &row.data)
+            else {
+                continue;
+            };
+            let Some(crate::jwm::features::ClipboardEntry::Text { text: raw, .. }) =
+                history.get(*index)
+            else {
+                continue;
+            };
+            let Some(rgba) = crate::jwm::features::clipboard::parse_color_literal(raw) else {
+                continue;
+            };
+            let label_width = crate::backend::compositor_font::measure_ui_text_width(
+                text,
+                font_description,
+                pixel_size,
+            );
+            out.push(crate::backend::api::SystemUiThemeSwatch {
+                row: visual_row,
+                label_width,
+                surface: rgba,
+                accent: rgba,
+                ink: [rgba[0], rgba[1], rgba[2], 0.0],
+                is_glass: rgba[3] < 0.99,
+                is_current: false,
+            });
+        }
+        out
+    }
+
     /// Collect horizontal section-header rules for visible Shell Hub headings.
     pub(crate) fn section_rules(
         &self,
@@ -14072,5 +14124,22 @@ Keywords=action-only;
 
         let locked = SystemUiState::lock();
         assert!(!locked.uses_output_scale());
+    }
+
+    #[test]
+    fn clipboard_color_swatches_render_for_hex_and_rgb_entries_only() {
+        let mut history = crate::jwm::features::ClipboardHistory::new();
+        history.record("plain note", 1_000);
+        history.record("rgb(255, 107, 107)", 2_000);
+        history.record("#3b82f6", 3_000);
+        let picker = SystemUiState::clipboard_picker(&history);
+        let parts = picker.overlay_parts();
+        let swatches =
+            picker.clipboard_color_swatches(&history, &parts.items, "DejaVu Sans 11", 15.0);
+        assert_eq!(swatches.len(), 2);
+        assert_eq!(swatches[0].row, 0);
+        assert!((swatches[0].surface[2] - 246.0 / 255.0).abs() < 1e-5);
+        assert_eq!(swatches[1].row, 1);
+        assert_eq!(swatches[1].surface[0], 1.0);
     }
 }

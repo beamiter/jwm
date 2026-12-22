@@ -433,6 +433,93 @@ pub(super) struct ClipboardRow {
     pub(super) details: String,
 }
 
+/// Parse a standalone CSS/design color literal (`#RGB`, `#RGBA`, `#RRGGBB`,
+/// `#RRGGBBAA`, `rgb(r, g, b)`, or `rgba(r, g, b, a)`) for live Clipboard
+/// color-swatch previews. Rejects long or embedded text in O(1).
+#[must_use]
+pub fn parse_color_literal(text: &str) -> Option<[f32; 4]> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        let nibble = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        let bytes = hex.as_bytes();
+        let (r, g, b, a) = match bytes.len() {
+            3 => {
+                let r = nibble(bytes[0])?;
+                let g = nibble(bytes[1])?;
+                let b = nibble(bytes[2])?;
+                ((r << 4) | r, (g << 4) | g, (b << 4) | b, 255)
+            }
+            4 => {
+                let r = nibble(bytes[0])?;
+                let g = nibble(bytes[1])?;
+                let b = nibble(bytes[2])?;
+                let a = nibble(bytes[3])?;
+                ((r << 4) | r, (g << 4) | g, (b << 4) | b, (a << 4) | a)
+            }
+            6 => (
+                (nibble(bytes[0])? << 4) | nibble(bytes[1])?,
+                (nibble(bytes[2])? << 4) | nibble(bytes[3])?,
+                (nibble(bytes[4])? << 4) | nibble(bytes[5])?,
+                255,
+            ),
+            8 => (
+                (nibble(bytes[0])? << 4) | nibble(bytes[1])?,
+                (nibble(bytes[2])? << 4) | nibble(bytes[3])?,
+                (nibble(bytes[4])? << 4) | nibble(bytes[5])?,
+                (nibble(bytes[6])? << 4) | nibble(bytes[7])?,
+            ),
+            _ => return None,
+        };
+        return Some([
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            f32::from(a) / 255.0,
+        ]);
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let (inner, has_alpha) = if let Some(rest) = lower.strip_prefix("rgb(") {
+        (rest.strip_suffix(')')?, false)
+    } else if let Some(rest) = lower.strip_prefix("rgba(") {
+        (rest.strip_suffix(')')?, true)
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if (!has_alpha && parts.len() != 3) || (has_alpha && parts.len() != 4) {
+        return None;
+    }
+    let r = parts[0].parse::<u8>().ok()?;
+    let g = parts[1].parse::<u8>().ok()?;
+    let b = parts[2].parse::<u8>().ok()?;
+    let a = if has_alpha {
+        let raw = parts[3].parse::<f32>().ok()?;
+        if !raw.is_finite() || !(0.0..=1.0).contains(&raw) {
+            return None;
+        }
+        raw
+    } else {
+        1.0
+    };
+    Some([
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        a,
+    ])
+}
+
 /// Plain content matching. Text matches a case-insensitive substring of
 /// the full payload; PNG matches a synthetic haystack (`png`, `image`, and
 /// dimension tokens). An empty query matches everything.
@@ -1971,5 +2058,29 @@ mod tests {
             .find("publish_png_bytes_via_wl_copy")
             .expect("wl-copy");
         assert!(sender_at < set_at && set_at < wl_at);
+    }
+
+    #[test]
+    fn parses_hex_and_rgb_color_literals_for_clipboard_swatches() {
+        assert_eq!(parse_color_literal("#fff"), Some([1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(
+            parse_color_literal(" #00ff80 "),
+            Some([0.0, 1.0, 128.0 / 255.0, 1.0])
+        );
+        let rgba = parse_color_literal("#3b82f680").unwrap();
+        assert!((rgba[0] - 59.0 / 255.0).abs() < 1e-6);
+        assert!((rgba[3] - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(
+            parse_color_literal("RGB(255, 0, 128)"),
+            Some([1.0, 0.0, 128.0 / 255.0, 1.0])
+        );
+        assert_eq!(
+            parse_color_literal("rgba(0, 128, 255, 0.5)"),
+            Some([0.0, 128.0 / 255.0, 1.0, 0.5])
+        );
+        assert_eq!(parse_color_literal("#12345"), None);
+        assert_eq!(parse_color_literal("color: #ffffff"), None);
+        assert_eq!(parse_color_literal("rgb(300, 0, 0)"), None);
+        assert_eq!(parse_color_literal("rgba(0, 0, 0, 1.5)"), None);
     }
 }

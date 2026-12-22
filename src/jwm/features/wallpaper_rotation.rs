@@ -107,7 +107,14 @@ impl Jwm {
             if crate::backend::compositor_common::dynamic_wallpaper::is_heif(std::path::Path::new(
                 &self.features.themed_wallpaper,
             )) {
-                self.force_refresh_wallpaper_theme();
+                let day_minutes = CONFIG.load().behavior().wallpaper_heic_day_minutes;
+                if self
+                    .features
+                    .dynamic_theme_cadence
+                    .should_retheme(now, day_minutes)
+                {
+                    self.force_refresh_wallpaper_theme();
+                }
             }
             backend.request_render();
         }

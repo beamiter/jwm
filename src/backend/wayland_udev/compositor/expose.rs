@@ -683,7 +683,16 @@ impl WaylandCompositor {
             tail_domain::TailOverlayDomain::CommonLinearAware
         );
         let (x, y, w, h) = match self.snap_preview {
-            Some(rect) => rect,
+            Some(rect) => {
+                if !self.capture_selection_active
+                    && let Some(spring) = self.snap_preview_spring
+                {
+                    let [sx, sy, sw, sh] = spring.current();
+                    (sx, sy, sw, sh)
+                } else {
+                    rect
+                }
+            }
             None => return,
         };
         if self.snap_preview_opacity <= 0.0 {

@@ -129,6 +129,205 @@ pub fn scale_carrier_progress(anim_scale: f32, scale_from: f32) -> f32 {
     ((anim_scale - scale_from) / span).clamp(0.0, 1.0)
 }
 
+/// Critically damped 4-axis rectangle spring (`[x, y, w, h]`) for smooth
+/// tiled layout reflow, window swap, snap, and maximize transitions.
+///
+/// Uses critical damping (`2 * sqrt(k)`) so tiled windows glide swiftly into
+/// their new slots without overshooting into neighboring tiles. Interactive
+/// pointer drags and reduced-motion (`motion_enabled == false`) snap directly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RectSpring {
+    pos: [f32; 4],
+    vel: [f32; 4],
+}
+
+impl RectSpring {
+    const STIFFNESS: f32 = 420.0;
+    /// `2.0 * sqrt(420.0)` ≈ 40.988 (critically damped: crisp, zero oscillation).
+    const DAMPING: f32 = 40.987_804;
+    const MAX_STEP: f32 = 1.0 / 240.0;
+    const MAX_DT: f32 = 0.05;
+    const SETTLE_PX: f32 = 0.35;
+    const SETTLE_VEL: f32 = 2.0;
+
+    /// Construct a settled spring at `rect`.
+    #[must_use]
+    pub fn at(rect: [f32; 4]) -> Self {
+        Self {
+            pos: Self::sanitize_rect(rect),
+            vel: [0.0; 4],
+        }
+    }
+
+    /// Snap immediately to `rect` with zero velocity (for drags, fullscreen,
+    /// or disabled animations).
+    pub fn snap(&mut self, rect: [f32; 4]) {
+        self.pos = Self::sanitize_rect(rect);
+        self.vel = [0.0; 4];
+    }
+
+    /// Current interpolated rectangle `[x, y, w, h]`.
+    #[must_use]
+    pub const fn current(&self) -> [f32; 4] {
+        self.pos
+    }
+
+    /// Advance the spring toward `target` over `dt` seconds.
+    pub fn advance(&mut self, target: [f32; 4], dt: f32, motion_enabled: bool) -> [f32; 4] {
+        let target = Self::sanitize_rect(target);
+        if !motion_enabled {
+            self.snap(target);
+            return self.pos;
+        }
+        if !dt.is_finite() || dt <= 0.0 {
+            return self.pos;
+        }
+        let dt = dt.min(Self::MAX_DT);
+        let substeps = ((dt / Self::MAX_STEP).ceil() as usize).clamp(1, 32);
+        let step = dt / substeps as f32;
+        for _ in 0..substeps {
+            for i in 0..4 {
+                let disp = self.pos[i] - target[i];
+                let accel = -Self::STIFFNESS * disp - Self::DAMPING * self.vel[i];
+                self.vel[i] += accel * step;
+                self.pos[i] += self.vel[i] * step;
+            }
+        }
+        // Keep dimensions strictly non-negative and clamp any numeric edge.
+        self.pos[2] = self.pos[2].max(1.0);
+        self.pos[3] = self.pos[3].max(1.0);
+        if !self.is_animating(target) {
+            self.snap(target);
+        }
+        self.pos
+    }
+
+    /// True while the spring still needs follow-up frames to settle at `target`.
+    #[must_use]
+    pub fn is_animating(&self, target: [f32; 4]) -> bool {
+        let target = Self::sanitize_rect(target);
+        (0..4).any(|i| {
+            (self.pos[i] - target[i]).abs() > Self::SETTLE_PX
+                || self.vel[i].abs() > Self::SETTLE_VEL
+        })
+    }
+
+    fn sanitize_rect(rect: [f32; 4]) -> [f32; 4] {
+        [
+            if rect[0].is_finite() { rect[0] } else { 0.0 },
+            if rect[1].is_finite() { rect[1] } else { 0.0 },
+            if rect[2].is_finite() {
+                rect[2].max(1.0)
+            } else {
+                1.0
+            },
+            if rect[3].is_finite() {
+                rect[3].max(1.0)
+            } else {
+                1.0
+            },
+        ]
+    }
+}
+
+/// Per-scene critically damped tiled-reflow tracker shared by X11 and Wayland
+/// compositors.
+///
+/// Newly appearing windows snap to their target rectangle; already-visible
+/// windows whose target rectangle changes (tiled reflow, master resize, snap,
+/// maximize) glide smoothly into place without overshooting. Windows excluded
+/// by `should_snap` (interactive drags, fullscreen, wobbly, status bars) and
+/// disabled-motion sessions snap directly with zero lingering frames.
+#[derive(Clone, Debug)]
+pub struct WindowReflowTracker<Id: Copy + Eq + std::hash::Hash> {
+    springs: std::collections::HashMap<Id, (RectSpring, [f32; 4])>,
+    last_tick: Option<std::time::Instant>,
+}
+
+impl<Id: Copy + Eq + std::hash::Hash> Default for WindowReflowTracker<Id> {
+    fn default() -> Self {
+        Self {
+            springs: std::collections::HashMap::new(),
+            last_tick: None,
+        }
+    }
+}
+
+impl<Id: Copy + Eq + std::hash::Hash> WindowReflowTracker<Id> {
+    /// Resolve animated window rectangles for `scene` at `now`.
+    /// Returns `(animated_scene, any_animating)`.
+    pub fn resolve_scene(
+        &mut self,
+        scene: &[(Id, i32, i32, u32, u32)],
+        now: std::time::Instant,
+        motion_enabled: bool,
+        mut should_snap: impl FnMut(Id) -> bool,
+    ) -> (Vec<(Id, i32, i32, u32, u32)>, bool) {
+        let dt = self.last_tick.replace(now).map_or(0.0, |last| {
+            now.saturating_duration_since(last).as_secs_f32()
+        });
+
+        // Prune windows that left the scene so hidden/destroyed windows never
+        // retain stale spring coordinates across workspaces.
+        self.springs
+            .retain(|id, _| scene.iter().any(|(sid, ..)| sid == id));
+
+        let mut out = Vec::with_capacity(scene.len());
+        let mut any_animating = false;
+
+        for &(id, x, y, w, h) in scene {
+            let target = [x as f32, y as f32, w.max(1) as f32, h.max(1) as f32];
+            if !motion_enabled || should_snap(id) {
+                self.springs.insert(id, (RectSpring::at(target), target));
+                out.push((id, x, y, w, h));
+                continue;
+            }
+            match self.springs.get_mut(&id) {
+                Some((spring, last_target)) => {
+                    *last_target = target;
+                    let cur = spring.advance(target, dt, true);
+                    let active = spring.is_animating(target);
+                    any_animating |= active;
+                    if active {
+                        out.push((
+                            id,
+                            cur[0].round() as i32,
+                            cur[1].round() as i32,
+                            cur[2].round().max(1.0) as u32,
+                            cur[3].round().max(1.0) as u32,
+                        ));
+                    } else {
+                        out.push((id, x, y, w, h));
+                    }
+                }
+                None => {
+                    self.springs.insert(id, (RectSpring::at(target), target));
+                    out.push((id, x, y, w, h));
+                }
+            }
+        }
+
+        if !any_animating && scene.is_empty() {
+            self.last_tick = None;
+        }
+        (out, any_animating)
+    }
+
+    /// True if any tracked window is still gliding toward its last target.
+    #[must_use]
+    pub fn is_animating(&self) -> bool {
+        self.springs
+            .values()
+            .any(|(spring, target)| spring.is_animating(*target))
+    }
+
+    /// Forget all tracked spring states (for workspace switches or resets).
+    pub fn clear(&mut self) {
+        self.springs.clear();
+        self.last_tick = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +521,73 @@ mod tests {
                 assert!((frame.scale - carrier).abs() < 1.0e-5);
             }
         }
+    }
+
+    #[test]
+    fn rect_spring_glides_critically_damped_without_overshoot_and_snaps_on_reduced_motion() {
+        let start = [0.0, 42.0, 1920.0, 1038.0];
+        let target = [964.0, 42.0, 956.0, 1038.0];
+        let mut spring = RectSpring::at(start);
+        assert!(!spring.is_animating(start));
+        assert!(spring.is_animating(target));
+
+        let mut prev_x = start[0];
+        for _ in 0..40 {
+            let cur = spring.advance(target, 1.0 / 60.0, true);
+            assert!(
+                cur[0] >= prev_x - 1e-3,
+                "must move monotonically toward target"
+            );
+            assert!(
+                cur[0] <= target[0] + 1.0,
+                "critically damped must not overshoot: {}",
+                cur[0]
+            );
+            assert!(cur[2] >= target[2] - 1.0);
+            prev_x = cur[0];
+        }
+        assert!(!spring.is_animating(target));
+        assert_eq!(spring.current(), target);
+
+        // Reduced motion snaps immediately and clears velocity.
+        let mut instant = RectSpring::at(start);
+        assert_eq!(instant.advance(target, 1.0 / 60.0, false), target);
+        assert!(!instant.is_animating(target));
+
+        // Non-finite inputs never poison state.
+        let mut guarded = RectSpring::at([f32::NAN, 0.0, -10.0, f32::INFINITY]);
+        let next = guarded.advance([100.0, 50.0, 800.0, 600.0], f32::NAN, true);
+        assert!(next.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn reflow_tracker_glides_existing_windows_snaps_new_and_dragged_and_prunes_closed() {
+        let mut tracker = WindowReflowTracker::<u32>::default();
+        let t0 = std::time::Instant::now();
+        let frame = std::time::Duration::from_millis(16);
+
+        // First appearance snaps directly with zero animation.
+        let (s0, anim0) = tracker.resolve_scene(&[(1, 0, 42, 1920, 1038)], t0, true, |_| false);
+        assert_eq!(s0, vec![(1, 0, 42, 1920, 1038)]);
+        assert!(!anim0);
+        assert!(!tracker.is_animating());
+
+        // Second tiled window opens: window 1 reflows smoothly, window 2 snaps.
+        let target_scene = [(1, 0, 42, 956, 1038), (2, 964, 42, 956, 1038)];
+        let (s1, anim1) = tracker.resolve_scene(&target_scene, t0 + frame, true, |_| false);
+        assert!(anim1);
+        assert!(tracker.is_animating());
+        assert!(s1[0].3 < 1920 && s1[0].3 > 956, "window 1 smoothly shrinks");
+        assert_eq!(s1[1], (2, 964, 42, 956, 1038), "new window 2 snaps");
+
+        // Dragged window snaps immediately.
+        let (s_drag, _) = tracker.resolve_scene(&target_scene, t0 + frame * 2, true, |id| id == 1);
+        assert_eq!(s_drag[0], (1, 0, 42, 956, 1038));
+
+        // Closed windows are pruned cleanly.
+        let (s_empty, anim_empty) = tracker.resolve_scene(&[], t0 + frame * 3, true, |_| false);
+        assert!(s_empty.is_empty());
+        assert!(!anim_empty);
+        assert!(!tracker.is_animating());
     }
 }

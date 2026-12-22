@@ -821,23 +821,35 @@ impl WaylandCompositor {
         }
     }
 
-    /// Tick snap preview opacity animation
+    /// Tick snap preview opacity and zone-morph spring animation
     pub(crate) fn tick_snap_preview(&mut self, dt: f32) {
-        if self.snap_preview.is_none() {
+        let Some((tx, ty, tw, th)) = self.snap_preview else {
+            self.snap_preview_spring = None;
             self.snap_preview_target_visible = false;
             self.snap_preview_opacity = 0.0;
             return;
-        }
+        };
 
-        let (opacity, animating) = advance_overlay_opacity(
+        let (opacity, mut animating) = advance_overlay_opacity(
             self.snap_preview_opacity,
             self.snap_preview_target_visible,
             dt,
             self.snap_animation_duration_ms,
         );
         self.snap_preview_opacity = opacity;
+        let morph_enabled =
+            !self.capture_selection_active && crate::config::CONFIG.load().motion_enabled();
+        if let Some(spring) = self.snap_preview_spring.as_mut() {
+            let target = [tx, ty, tw, th];
+            spring.advance(target, dt, morph_enabled);
+            if spring.is_animating(target) {
+                animating = true;
+                self.force_full_damage_next = true;
+            }
+        }
         if !self.snap_preview_target_visible && !animating {
             self.snap_preview = None;
+            self.snap_preview_spring = None;
             self.force_full_damage_next = true;
         }
         if animating {

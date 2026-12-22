@@ -481,6 +481,8 @@ impl<C: CompositorConnection> Compositor<C> {
     /// Instantly remove the snap preview (no fade-out animation).
     pub(crate) fn clear_snap_preview_immediate(&mut self) {
         self.snap_target = None;
+        self.snap_preview_spring = None;
+        self.snap_preview_spring_tick = None;
         self.needs_render = true;
     }
 
@@ -489,10 +491,20 @@ impl<C: CompositorConnection> Compositor<C> {
             return;
         }
 
+        let now = std::time::Instant::now();
+        let first_or_snap = self.snap_target.is_none()
+            || self.capture_selection_active
+            || !crate::config::CONFIG.load().motion_enabled();
+        if let Some((x, y, w, h)) = preview
+            && first_or_snap
+        {
+            self.snap_preview_spring = Some(super::RectSpring::at([x, y, w, h]));
+            self.snap_preview_spring_tick = Some(now);
+        }
         update_snap_preview_state(
             &mut self.snap_target,
             preview,
-            std::time::Instant::now(),
+            now,
             self.snap_animation_duration_ms.max(1) as f32,
         );
         self.needs_render = true;
@@ -502,18 +514,36 @@ impl<C: CompositorConnection> Compositor<C> {
     pub(super) fn tick_snap_preview(&mut self) -> bool {
         let duration_ms = self.snap_animation_duration_ms.max(1) as f32;
         if let Some(ref mut sp) = self.snap_target {
+            let now = std::time::Instant::now();
             let elapsed = sp.start.elapsed().as_millis() as f32;
-            let (opacity, still_animating) =
+            let (opacity, mut still_animating) =
                 snap_preview_animation_state(elapsed, duration_ms, sp.fading_out, sp.start_opacity);
             sp.opacity = opacity;
-            if sp.fading_out {
-                if !still_animating {
-                    self.snap_target = None;
-                    return false;
+            let morph_enabled =
+                !self.capture_selection_active && crate::config::CONFIG.load().motion_enabled();
+            if let Some(spring) = self.snap_preview_spring.as_mut() {
+                let dt = self
+                    .snap_preview_spring_tick
+                    .replace(now)
+                    .map_or(0.0, |last| {
+                        now.saturating_duration_since(last).as_secs_f32()
+                    });
+                let target = [sp.x, sp.y, sp.w, sp.h];
+                spring.advance(target, dt, morph_enabled);
+                if spring.is_animating(target) {
+                    still_animating = true;
                 }
+            }
+            if sp.fading_out && !still_animating {
+                self.snap_target = None;
+                self.snap_preview_spring = None;
+                self.snap_preview_spring_tick = None;
+                return false;
             }
             still_animating
         } else {
+            self.snap_preview_spring = None;
+            self.snap_preview_spring_tick = None;
             false
         }
     }
@@ -547,18 +577,25 @@ impl<C: CompositorConnection> Compositor<C> {
             let [r, g, b, a] = self.snap_preview_color;
             let alpha = a * sp.opacity;
 
+            let (sx, sy, sw, sh) = if let Some(spring) = self.snap_preview_spring {
+                let [rx, ry, rw, rh] = spring.current();
+                (rx, ry, rw, rh)
+            } else {
+                (sp.x, sp.y, sp.w, sp.h)
+            };
+
             // Draw a filled rectangle using a very large border width
             // (effectively fills the entire rect as a "border")
-            let fill_size = sp.w.max(sp.h);
+            let fill_size = sw.max(sh);
             self.gl
                 .uniform_1_f32(self.border_uniforms.border_width.as_ref(), fill_size);
             self.gl
                 .uniform_4_f32(self.border_uniforms.border_color.as_ref(), r, g, b, alpha);
             self.set_border_radii(self.corner_radius, self.corner_radius);
             self.gl
-                .uniform_2_f32(self.border_uniforms.size.as_ref(), sp.w, sp.h);
+                .uniform_2_f32(self.border_uniforms.size.as_ref(), sw, sh);
             self.gl
-                .uniform_4_f32(self.border_uniforms.rect.as_ref(), sp.x, sp.y, sp.w, sp.h);
+                .uniform_4_f32(self.border_uniforms.rect.as_ref(), sx, sy, sw, sh);
             self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
 
             // Draw a brighter border outline on top

@@ -436,17 +436,43 @@ impl UiPalette {
     pub(crate) fn effective_gap(&self) -> f32 {
         self.gap * crate::config::CONFIG.load().ui_density()
     }
+    /// Resolve the live configured desktop accent (updated by wallpaper color
+    /// extraction or explicit border config) into a sanitized opaque sRGB color
+    /// safe for IPC `SemanticTokens`.
+    pub(crate) fn configured_accent(cfg: &crate::config::Config) -> [f32; 4] {
+        const FALLBACK: [f32; 4] = [0.08, 0.43, 0.94, 1.0];
+        let sanitize = |c: [f32; 4]| -> Option<[f32; 4]> {
+            if c.iter().all(|v| v.is_finite()) && c[3] > 0.0 {
+                Some([
+                    c[0].clamp(0.0, 1.0),
+                    c[1].clamp(0.0, 1.0),
+                    c[2].clamp(0.0, 1.0),
+                    1.0,
+                ])
+            } else {
+                None
+            }
+        };
+        sanitize(cfg.behavior().border_gradient_color_a)
+            .or_else(|| sanitize(cfg.behavior().border_color_focused))
+            .unwrap_or(FALLBACK)
+    }
+
     /// One adapter shared by native applications, diagnostics, and future
     /// frontends. Values come from the active authored palette, not its name.
     pub(crate) fn semantic_tokens(&self) -> xbar_core::shell_palette::SemanticTokens {
-        self.semantic_tokens_with_opacity(crate::config::CONFIG.load().ui_surface_opacity())
+        let cfg = crate::config::CONFIG.load();
+        self.semantic_tokens_with_config(cfg.ui_surface_opacity(), Self::configured_accent(&cfg))
     }
-    fn semantic_tokens_with_opacity(
+
+    pub(crate) fn semantic_tokens_with_config(
         &self,
         opacity: f32,
+        configured_accent: [f32; 4],
     ) -> xbar_core::shell_palette::SemanticTokens {
+        let cfg = crate::config::CONFIG.load();
         let ink = |rgba: [u8; 4]| rgba.map(|channel| f32::from(channel) / 255.0);
-        let accent = self.panel_accent([0.08, 0.43, 0.94, 1.0]);
+        let accent = self.panel_accent(configured_accent);
         xbar_core::shell_palette::SemanticTokens {
             surface: Self::faded(self.panel, opacity),
             text: ink(self.item_ink),
@@ -456,11 +482,9 @@ impl UiPalette {
             warning: METER_WARN,
             radius: self.panel_radius,
             spacing: self.pad,
-            density: crate::config::CONFIG.load().ui_density(),
-            motion_ms: if crate::config::CONFIG.load().motion_enabled() {
-                crate::config::CONFIG
-                    .load()
-                    .animation_duration()
+            density: cfg.ui_density(),
+            motion_ms: if cfg.motion_enabled() {
+                cfg.animation_duration()
                     .as_millis()
                     .min(u128::from(u32::MAX)) as u32
             } else {
@@ -468,6 +492,14 @@ impl UiPalette {
             },
             glass_quality: if self.glass.is_some() { 2 } else { 0 },
         }
+    }
+
+    #[cfg(test)]
+    fn semantic_tokens_with_opacity(
+        &self,
+        opacity: f32,
+    ) -> xbar_core::shell_palette::SemanticTokens {
+        self.semantic_tokens_with_config(opacity, [0.08, 0.43, 0.94, 1.0])
     }
 
     /// Menus opened from the default shell retain its accent. Alternate themes
@@ -1753,5 +1785,35 @@ mod surface_opacity_tests {
         assert!(UiTheme::Glass.palette().swatch_surface()[0] > 0.6);
         assert!(UiTheme::GlassDark.palette().swatch_surface()[0] < 0.4);
         assert!(UiTheme::Paper.palette().swatch_surface()[0] > 0.8);
+    }
+
+    #[test]
+    fn semantic_tokens_propagate_live_wallpaper_accent_for_adaptive_themes() {
+        let custom = [0.92, 0.34, 0.18, 1.0];
+        for theme in [
+            UiTheme::Aurora,
+            UiTheme::Material,
+            UiTheme::Nord,
+            UiTheme::TokyoNight,
+            UiTheme::Paper,
+        ] {
+            let tokens = theme.palette().semantic_tokens_with_config(1.0, custom);
+            assert_eq!(tokens.accent, custom, "{theme:?} should adopt live accent");
+            assert_eq!(tokens.focus, custom, "{theme:?} focus should match accent");
+        }
+        assert_eq!(
+            UiTheme::Glass
+                .palette()
+                .semantic_tokens_with_config(1.0, custom)
+                .accent,
+            ShellPalette::LIGHT.accent
+        );
+        assert_eq!(
+            UiTheme::GlassDark
+                .palette()
+                .semantic_tokens_with_config(1.0, custom)
+                .accent,
+            ShellPalette::DARK.accent
+        );
     }
 }

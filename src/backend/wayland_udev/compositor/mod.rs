@@ -102,7 +102,8 @@ pub(crate) fn is_auxiliary_window_id(window_id: u64) -> bool {
 
 use crate::backend::compositor_common::transitions::TransitionMode;
 use crate::backend::compositor_common::window_animation::{
-    WindowAnimationFrame, WindowAnimationStyle, scale_carrier_progress, window_animation_frame,
+    RectSpring, WindowAnimationFrame, WindowAnimationStyle, WindowReflowTracker,
+    scale_carrier_progress, window_animation_frame,
 };
 use crate::backend::compositor_common::wobbly::WobblyState;
 
@@ -1281,6 +1282,7 @@ pub(crate) struct WaylandCompositor {
     fading_enabled: bool,
     window_animation_enabled: bool,
     window_animation_style: WindowAnimationStyle,
+    window_reflow: WindowReflowTracker<u64>,
     edge_glow_enabled: bool,
     attention_animation_enabled: bool,
     wobbly_enabled: bool,
@@ -1346,6 +1348,7 @@ pub(crate) struct WaylandCompositor {
     // Snap preview
     snap_preview_enabled: bool,
     snap_preview: Option<(f32, f32, f32, f32)>,
+    snap_preview_spring: Option<RectSpring>,
     /// Desired visibility.  The rectangle remains retained while fading out.
     snap_preview_target_visible: bool,
     snap_preview_opacity: f32,
@@ -1756,6 +1759,8 @@ pub(crate) struct WaylandCompositor {
     system_ui: Option<Arc<crate::backend::api::SystemUiOverlay>>,
     /// Open/morph spring for the docked system-UI card.
     system_ui_island: crate::backend::compositor_common::dynamic_island::IslandMotion,
+    /// Symmetric retract ghost for a dismissed non-lock system-UI card.
+    system_ui_dismiss: Option<crate::backend::compositor_common::dynamic_island::IslandDismiss>,
     /// Slide of the selection pill between rows of the open list.
     system_ui_highlight: crate::backend::compositor_common::dynamic_island::RowHighlight,
     system_ui_switches: [crate::backend::compositor_common::dynamic_island::SwitchSlide; 3],
@@ -2905,6 +2910,7 @@ impl WaylandCompositor {
                 fading_enabled: false,
                 window_animation_enabled: false,
                 window_animation_style: WindowAnimationStyle::Scale,
+                window_reflow: WindowReflowTracker::default(),
                 edge_glow_enabled: false,
                 attention_animation_enabled: false,
                 wobbly_enabled: false,
@@ -2951,6 +2957,7 @@ impl WaylandCompositor {
                 // Snap preview
                 snap_preview_enabled: false,
                 snap_preview: None,
+                snap_preview_spring: None,
                 snap_preview_target_visible: false,
                 snap_preview_opacity: 0.0,
 
@@ -3226,6 +3233,7 @@ impl WaylandCompositor {
                 monitor_shades: Vec::new(),
                 system_ui: None,
                 system_ui_island: Default::default(),
+                system_ui_dismiss: None,
                 system_ui_highlight: Default::default(),
                 system_ui_switches: Default::default(),
                 system_ui_rail_springs: Default::default(),
@@ -4474,6 +4482,8 @@ impl WaylandCompositor {
             // held volume key's repeats included — arrives as an input
             // event that sets the flag itself.
             || self.osd_slot.needs_frames(Instant::now())
+            || self.system_ui_dismiss.is_some()
+            || self.window_reflow.is_animating()
             || self.eva_overlay.needs_frame(Instant::now())
             // Start and stop both run inside render_frame, where the GL context
             // is current. Without this a stop requested after the encoder pipe

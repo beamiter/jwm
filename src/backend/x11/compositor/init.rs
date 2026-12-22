@@ -1101,6 +1101,7 @@ impl<C: CompositorConnection> Compositor<C> {
             monitor_shades: Vec::new(),
             system_ui: None,
             system_ui_island: Default::default(),
+            system_ui_dismiss: None,
             system_ui_highlight: Default::default(),
             system_ui_switches: Default::default(),
             system_ui_rail_springs: Default::default(),
@@ -1156,6 +1157,7 @@ impl<C: CompositorConnection> Compositor<C> {
             window_animation_style: WindowAnimationStyle::from_name(
                 &behavior.window_animation_style,
             ),
+            window_reflow: WindowReflowTracker::default(),
             // Dim inactive
             inactive_dim: finite_clamp(behavior.inactive_dim, 0.0, 1.0, 1.0),
             inactive_desaturate: finite_clamp(behavior.inactive_desaturate, 0.0, 1.0, 0.0),
@@ -1281,6 +1283,8 @@ impl<C: CompositorConnection> Compositor<C> {
             snap_preview_color: behavior.snap_preview_color,
             snap_animation_duration_ms: behavior.snap_animation_duration_ms,
             snap_target: None,
+            snap_preview_spring: None,
+            snap_preview_spring_tick: None,
             screenshot_freeze_pending: false,
             screenshot_freeze_fbo: None,
             screenshot_freeze_size: None,

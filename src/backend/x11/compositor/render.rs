@@ -2941,6 +2941,84 @@ impl<C: CompositorConnection> Compositor<C> {
         self.system_ui = Some(overlay);
     }
 
+    /// Symmetric retract ghost for a recently dismissed non-lock system-UI
+    /// card. Draws only the shrinking card shell and fading scrim — never
+    /// text or sensitive content — and drops itself as soon as the 140 ms
+    /// envelope finishes or motion is turned off.
+    fn render_system_ui_dismiss(&mut self, proj: &[f32; 16]) {
+        let Some(dismiss) = self.system_ui_dismiss else {
+            return;
+        };
+        let motion_enabled = crate::config::CONFIG.load().motion_enabled();
+        let Some(frame) = dismiss.sample(std::time::Instant::now(), motion_enabled) else {
+            self.system_ui_dismiss = None;
+            return;
+        };
+        let ui = ui_theme::palette();
+        let [viewport_x, viewport_y, viewport_w, viewport_h] = dismiss.viewport;
+        let dock = self.island_dock_in(dismiss.viewport);
+        let [x, y, ..] = dock.contained_rect(frame.width, frame.height, 0.0);
+        let (radius_top, radius) = dock.radii(frame.height, ui.panel_radius, 0.0);
+
+        unsafe {
+            self.gl.bind_vertex_array(Some(self.quad_vao));
+            let scrim = UiPalette::faded(ui.scrim, frame.scrim_alpha);
+            self.gl.use_program(Some(self.hud_program));
+            self.gl
+                .uniform_matrix_4_f32_slice(self.hud_uniforms.projection.as_ref(), false, proj);
+            self.gl.uniform_4_f32(
+                self.hud_uniforms.bg_color.as_ref(),
+                scrim[0],
+                scrim[1],
+                scrim[2],
+                scrim[3],
+            );
+            self.gl
+                .uniform_2_f32(self.hud_uniforms.size.as_ref(), viewport_w, viewport_h);
+            self.gl.uniform_4_f32(
+                self.hud_uniforms.rect.as_ref(),
+                viewport_x,
+                viewport_y,
+                viewport_w,
+                viewport_h,
+            );
+            self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+
+        if !dismiss.solid {
+            self.capture_glass_backdrop(ui);
+        }
+
+        unsafe {
+            self.gl.bind_vertex_array(Some(self.quad_vao));
+            if dismiss.solid {
+                let mut fill = ui.panel;
+                fill[3] = frame.alpha;
+                self.gl.use_program(Some(self.border_program));
+                self.gl.uniform_matrix_4_f32_slice(
+                    self.border_uniforms.projection.as_ref(),
+                    false,
+                    proj,
+                );
+                self.sysui_fill_island(x, y, frame.width, frame.height, radius, radius_top, fill);
+            } else {
+                self.ui_fill_island(
+                    proj,
+                    ui,
+                    x,
+                    y,
+                    frame.width,
+                    frame.height,
+                    radius,
+                    radius_top,
+                    ui.panel,
+                    frame.alpha,
+                );
+            }
+        }
+        self.needs_render = true;
+    }
+
     /// The list-card panel of the system UI: sections, the selection pill and
     /// hover cue, the scrollbar, and the launcher/switcher row icons. The
     /// filmstrip and the tags grid branch off in
@@ -3251,6 +3329,19 @@ impl<C: CompositorConnection> Compositor<C> {
                 highlight_scissor,
                 highlight_scissor_enabled,
             );
+            if overlay.control_center && !overlay.locked && !overlay.section_rules.is_empty() {
+                let card_radius = panel::selection_radius(layout.row_height) + 2.0;
+                let group_fill = UiPalette::faded(ui.field, 0.34 * content_a);
+                let group_rim = UiPalette::ink(ui.hint_ink, 0.16 * content_a);
+                for [gx, gy, gw, gh] in layout.section_card_rects(
+                    [x, y, panel_w, panel_h],
+                    &overlay.section_rules,
+                    overlay.items.len(),
+                ) {
+                    self.sysui_fill_rounded(gx, gy, gw, gh, card_radius, group_fill);
+                    self.sysui_stroke_rounded(gx, gy, gw, gh, card_radius, 1.0, group_rim);
+                }
+            }
             // The quiet cue eases in where the pointer lands instead of
             // popping on beside the springing keyboard pill; the hover
             // leaving clears it the same frame (JWM draws no fade-outs).
@@ -5029,6 +5120,8 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.screenshot_freeze_fbo.is_some(),
             )
             || self.system_ui.is_some()
+            || self.system_ui_dismiss.is_some()
+            || self.window_reflow.is_animating()
             || self.eva_overlay.visible() || self.companion_node.is_some()
             || self.debug_hud
             || self.recording_active
@@ -6321,6 +6414,8 @@ impl<C: CompositorConnection> Compositor<C> {
             || self.osd_slot.needs_frames(std::time::Instant::now())
             || self.eva_overlay.needs_frame(std::time::Instant::now())
             || self.system_ui.is_some()
+            || self.system_ui_dismiss.is_some()
+            || self.window_reflow.is_animating()
             || explicit_render;
         let hash = Self::scene_hash(scene, focused);
         let scene_changed = hash != self.last_scene_hash;
@@ -7108,13 +7203,45 @@ impl<C: CompositorConnection> Compositor<C> {
         // reverse Genie mesh. Filtering once here covers shadows, blur,
         // borders and the main pass without sprinkling state checks through
         // every renderer stage.
+        let reflow_enabled = self.window_animation
+            && frame_cfg.motion_enabled()
+            && !self.transition_active()
+            && !self.overview_active
+            && !self.expose_active;
+        let (reflowed_scene, reflow_animating) = if reflow_enabled {
+            let windows = &self.windows;
+            let genie_active = &self.genie_active;
+            self.window_reflow
+                .resolve_scene(scene, std::time::Instant::now(), true, |win| {
+                    genie_active.iter().any(|g| g.x11_win == win)
+                        || windows.get(&win).is_none_or(|wt| {
+                            wt.is_fullscreen
+                                || wt.wobbly.is_some()
+                                || wt.is_shaped
+                                || wt.scale != 1.0
+                                || wt.class_name == frame_status_bar_name
+                                || wt.class_name.contains(frame_status_bar_name)
+                        })
+                })
+        } else {
+            self.window_reflow.clear();
+            (Vec::new(), false)
+        };
+        if reflow_animating {
+            self.needs_render = true;
+        }
+        let scene_for_draw: &[(u32, i32, i32, u32, u32)] = if reflow_enabled {
+            reflowed_scene.as_slice()
+        } else {
+            scene
+        };
         let restoring_scene;
         let has_restoring = self
             .genie_active
             .iter()
             .any(|animation| animation.direction == GenieDirection::Restore);
         let visible_scene = if has_restoring {
-            restoring_scene = scene[first_visible..]
+            restoring_scene = scene_for_draw[first_visible..]
                 .iter()
                 .copied()
                 .filter(|(window, ..)| {
@@ -7126,7 +7253,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 .collect::<Vec<_>>();
             restoring_scene.as_slice()
         } else {
-            &scene[first_visible..]
+            &scene_for_draw[first_visible..]
         };
 
         // When overview is active, skip rendering windows that belong to the
@@ -9279,6 +9406,8 @@ impl<C: CompositorConnection> Compositor<C> {
         // drawn on an output that is not locked.
         if self.system_ui.is_some() {
             self.render_system_ui(&proj);
+        } else if self.system_ui_dismiss.is_some() {
+            self.render_system_ui_dismiss(&proj);
         }
 
         // Keep the repair scissor active through post-processing and overlays,

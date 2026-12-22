@@ -59,6 +59,47 @@ pub struct CurrentColors {
     pub glow: [f32; 4],
 }
 
+/// Debounces automatic palette re-extraction as a 24-hour Dynamic Desktop
+/// HEIC advances through minute-by-minute crossfade steps.
+///
+/// At real-time speed (`1440` min/day) re-extracts at most once every 15 min
+/// (96 solar lighting steps/day) instead of decoding the full HEIC bundle
+/// every minute; accelerated preview clocks scale the interval proportionally
+/// with a 10 s floor so fast previews still showcase adaptive tinting smoothly.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DynamicThemeCadence {
+    last_retheme: Option<std::time::Instant>,
+}
+
+impl DynamicThemeCadence {
+    /// Minimum cooldown for automatic HEIC dynamic-wallpaper accent updates.
+    #[must_use]
+    pub fn cooldown_for_day_minutes(day_minutes: u32) -> std::time::Duration {
+        let effective = if day_minutes == 0 { 1440 } else { day_minutes };
+        // 15 minutes at 1440 min/day (= 1/96th of a simulated day), floored at 10 s.
+        let secs = ((u64::from(effective) * 60) / 96).clamp(10, 900);
+        std::time::Duration::from_secs(secs)
+    }
+
+    /// Returns `true` and records `now` when enough time has elapsed for a new
+    /// automatic dynamic-wallpaper accent extraction.
+    pub fn should_retheme(&mut self, now: std::time::Instant, day_minutes: u32) -> bool {
+        let cooldown = Self::cooldown_for_day_minutes(day_minutes);
+        let due = self
+            .last_retheme
+            .is_none_or(|last| now.saturating_duration_since(last) >= cooldown);
+        if due {
+            self.last_retheme = Some(now);
+        }
+        due
+    }
+
+    /// Clear any pending cooldown (called on explicit wallpaper switch/reload).
+    pub fn reset(&mut self) {
+        self.last_retheme = None;
+    }
+}
+
 /// Configuration keys a retheme writes, in the order [`color_changes`]
 /// reports them.
 pub const THEMED_KEYS: [&str; 4] = [
@@ -586,6 +627,9 @@ impl crate::jwm::Jwm {
         }
         if self.features.themed_wallpaper == wallpaper {
             return ThemeReconcile::Unchanged;
+        }
+        if !self.features.themed_wallpaper.is_empty() {
+            self.features.dynamic_theme_cadence.reset();
         }
         let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
         let path = super::wallpaper::expand_home(&wallpaper, &home);
@@ -1828,5 +1872,33 @@ mod tests {
             ..current
         };
         assert!(color_changes(&palette, &settled).is_empty());
+    }
+
+    #[test]
+    fn dynamic_theme_cadence_debounces_heic_minute_blends_and_scales_fast_previews() {
+        let mut cadence = DynamicThemeCadence::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            DynamicThemeCadence::cooldown_for_day_minutes(1440),
+            std::time::Duration::from_secs(900)
+        );
+        assert_eq!(
+            DynamicThemeCadence::cooldown_for_day_minutes(0),
+            std::time::Duration::from_secs(900)
+        );
+        assert_eq!(
+            DynamicThemeCadence::cooldown_for_day_minutes(60),
+            std::time::Duration::from_secs(37)
+        );
+        assert_eq!(
+            DynamicThemeCadence::cooldown_for_day_minutes(1),
+            std::time::Duration::from_secs(10)
+        );
+
+        assert!(cadence.should_retheme(t0, 1440));
+        assert!(!cadence.should_retheme(t0 + std::time::Duration::from_secs(60), 1440));
+        assert!(cadence.should_retheme(t0 + std::time::Duration::from_secs(900), 1440));
+        cadence.reset();
+        assert!(cadence.should_retheme(t0 + std::time::Duration::from_secs(901), 1440));
     }
 }

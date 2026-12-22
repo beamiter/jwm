@@ -62,6 +62,9 @@ const SETTLE_VELOCITY: f32 = 4.0;
 /// enough that the pointer never waits on its own feedback.
 const HOVER_EASE_IN: f32 = 0.12;
 
+/// Duration of a dismissed non-lock modal card's retract-to-bar envelope.
+const DISMISS_DURATION_SECS: f32 = 0.14;
+
 /// Where docked panels attach: the strip they drop out of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct IslandDock {
@@ -421,6 +424,90 @@ impl IslandMotion {
     #[must_use]
     pub(crate) fn animating(&self, target_width: f32, target_height: f32) -> bool {
         self.open && !(self.width.settled(target_width) && self.height.settled(target_height))
+    }
+}
+
+/// One sampled frame of a dismissed modal card retracting into its bar dock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DismissFrame {
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) alpha: f32,
+    pub(crate) scrim_alpha: f32,
+}
+
+/// Symmetric retract ghost for a dismissed non-lock system-UI card.
+///
+/// Captures only geometry, viewport, scale and material mode — never text or
+/// sensitive content — so dismissing a launcher, Control Center or picker
+/// smoothly contracts back into the bar instead of popping out instantly.
+/// Lock cards never construct one, and reduced-motion snaps immediately.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct IslandDismiss {
+    pub(crate) viewport: [f32; 4],
+    pub(crate) content_scale: Option<f32>,
+    pub(crate) solid: bool,
+    start_width: f32,
+    start_height: f32,
+    started_at: Instant,
+}
+
+impl IslandDismiss {
+    /// Start a retract ghost from the card's last painted logical size.
+    #[must_use]
+    pub(crate) fn begin(
+        now: Instant,
+        viewport: [f32; 4],
+        content_scale: Option<f32>,
+        start_width: f32,
+        start_height: f32,
+        solid: bool,
+        motion_enabled: bool,
+    ) -> Option<Self> {
+        if !motion_enabled
+            || !start_width.is_finite()
+            || !start_height.is_finite()
+            || start_width < 2.0
+            || start_height < 2.0
+        {
+            return None;
+        }
+        Some(Self {
+            viewport: normalized_viewport(viewport),
+            content_scale,
+            solid,
+            start_width,
+            start_height,
+            started_at: now,
+        })
+    }
+
+    /// Sample the retracting shell at `now`. Returns `None` once complete or
+    /// when motion is disabled so the caller drops the ghost immediately.
+    #[must_use]
+    pub(crate) fn sample(&self, now: Instant, motion_enabled: bool) -> Option<DismissFrame> {
+        if !motion_enabled {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at).as_secs_f32();
+        if !elapsed.is_finite() || elapsed >= DISMISS_DURATION_SECS {
+            return None;
+        }
+        let p = (elapsed / DISMISS_DURATION_SECS).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - p).powi(3);
+        let seed_w = SEED_WIDTH.min(self.start_width);
+        let width = self.start_width + (seed_w - self.start_width) * ease;
+        let height = self.start_height * (1.0 - ease);
+        if height < 1.0 {
+            return None;
+        }
+        let fade = (1.0 - p) * (1.0 - p);
+        Some(DismissFrame {
+            width,
+            height,
+            alpha: fade,
+            scrim_alpha: fade,
+        })
     }
 }
 
@@ -1244,5 +1331,41 @@ mod tests {
             assert!((0.0..=1.0).contains(&p), "{p}");
         }
         assert_eq!(ease.advance(t + FRAME * 200, Some(0)), 1.0);
+    }
+
+    #[test]
+    fn dismiss_ghost_contracts_smoothly_and_respects_reduced_motion() {
+        let start = Instant::now();
+        let vp = [0.0, 0.0, 1920.0, 1080.0];
+        assert!(IslandDismiss::begin(start, vp, None, 480.0, 320.0, false, false).is_none());
+        assert!(IslandDismiss::begin(start, vp, None, 1.0, 320.0, false, true).is_none());
+        assert!(IslandDismiss::begin(start, vp, None, f32::NAN, 320.0, false, true).is_none());
+
+        let ghost = IslandDismiss::begin(start, vp, Some(1.5), 480.0, 320.0, false, true).unwrap();
+        let f0 = ghost.sample(start, true).unwrap();
+        assert_eq!(f0.width, 480.0);
+        assert_eq!(f0.height, 320.0);
+        assert_eq!(f0.alpha, 1.0);
+
+        let f_mid = ghost
+            .sample(start + Duration::from_millis(70), true)
+            .unwrap();
+        assert!(f_mid.width < f0.width && f_mid.width > SEED_WIDTH);
+        assert!(f_mid.height < f0.height && f_mid.height > 0.0);
+        assert!(f_mid.alpha < 1.0 && f_mid.alpha > 0.0);
+        assert_eq!(f_mid.scrim_alpha, f_mid.alpha);
+
+        // Reduced motion mid-flight immediately drops the ghost.
+        assert!(
+            ghost
+                .sample(start + Duration::from_millis(70), false)
+                .is_none()
+        );
+        // Past the dismiss duration it finishes cleanly.
+        assert!(
+            ghost
+                .sample(start + Duration::from_millis(145), true)
+                .is_none()
+        );
     }
 }

@@ -41,6 +41,7 @@ pub mod icon_font;
 pub mod input;
 #[cfg(feature = "runtime-linux")]
 pub mod linux;
+pub mod live_activity;
 #[cfg(feature = "logging-flexi")]
 pub mod logging;
 pub mod model;
@@ -99,6 +100,12 @@ pub use input::{
     ADJUSTMENT_SCROLL_PIXELS, ControlScroll, NAVIGATION_SCROLL_PIXELS, SCROLL_GESTURE_IDLE,
     ScrollAccumulator, ScrollDelta, ScrollMode, ScrollPhase, ScrollPolicy, ScrollStep,
 };
+pub use live_activity::{
+    LiveActivity, LiveActivityInput, LiveActivityKind, LiveActivityQueue, LiveActivitySnapshot,
+    LiveActivityTone, MAX_ACTIVITY_LABEL_BYTES,
+};
+#[cfg(feature = "theme-ipc")]
+pub use live_activity::{LiveActivityWatcher, fetch_live_activity_from_path};
 pub use model::{
     AudioDeviceInfo, AudioState, BarEffect, BarEvent, BarModel, BarSnapshot, BarView, BatteryState,
     BrightnessState, ClockState, DockItemGeometry, LayoutId, MAX_MODEL_CLOCK_FORMAT_BYTES,

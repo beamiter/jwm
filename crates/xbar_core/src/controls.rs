@@ -190,6 +190,7 @@ impl ControlSpec {
                 ShellRoute::Theme => "Theme settings",
                 ShellRoute::AgentSessions => "Agent sessions",
             },
+            NodeId::LiveActivity => "Live activity",
             NodeId::Background => "Status bar",
         };
         if self.value.is_empty() {

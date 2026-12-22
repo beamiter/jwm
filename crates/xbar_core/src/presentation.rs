@@ -232,6 +232,9 @@ pub enum NodeId {
     /// the route makes each page a distinct node, so hover, damage tracking
     /// and hit testing keep working when a bar shows several of them.
     ShellHub(ShellRoute),
+    /// Priority-ranked Dynamic Island live activity capsule (recording, remote
+    /// control, Agent attention, Eva voice, media, or focus mode).
+    LiveActivity,
 }
 
 /// State carried by scene nodes so every renderer applies interaction styling
