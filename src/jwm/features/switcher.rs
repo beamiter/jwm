@@ -724,6 +724,11 @@ impl Jwm {
     /// client can move off-tag or onto a locked head while the gesture is
     /// open, so validate its current eligibility as well as its identity.
     pub(crate) fn live_switcher_client(&self, window: u64, key: ClientKey) -> Option<ClientKey> {
+        if let Some(plan) = self.features.snap_assist
+            && !self.snap_assist_candidate(&plan, key)
+        {
+            return None;
+        }
         let window = crate::backend::common_define::WindowId::from_raw(window);
         let client = self.state.clients.get(key)?;
         if client.win != window || self.wintoclient(window) != Some(key) {

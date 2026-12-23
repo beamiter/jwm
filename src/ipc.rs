@@ -793,6 +793,9 @@ pub struct RuntimeStatusV1 {
     /// Compact twin of expose activity (from effect / feature state).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expose: Option<Value>,
+    /// Placement choices only. Candidate titles and identities stay private.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snap_assist: Option<Value>,
     /// Compact twin of `get_gesture`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gesture: Option<Value>,
@@ -3628,6 +3631,7 @@ mod tests {
             magnifier: None,
             peek: None,
             expose: None,
+            snap_assist: None,
             gesture: None,
             wayland: None,
             dnd: None,

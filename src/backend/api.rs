@@ -1351,6 +1351,16 @@ pub struct SwitcherCards {
     pub release: String,
 }
 
+/// A placement choice paired with the switcher's live candidate cards.
+/// Rectangles use global compositor coordinates. Ratio is left to right.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SnapAssist {
+    pub work_area: CompositorRect,
+    pub anchor: CompositorRect,
+    pub companion: CompositorRect,
+    pub ratio: u8,
+}
+
 /// Backend-neutral compositor UI drawn above every client. Input and policy
 /// live in JWM; backends only present this snapshot as a styled panel:
 /// headline, optional search field, list rows (one optionally highlighted),
@@ -1377,6 +1387,7 @@ pub struct SystemUiOverlay {
     pub picker: Option<SystemUiPicker>,
     /// The keyboard switcher shares the list's visible indices and actions.
     pub switcher: Option<SwitcherCards>,
+    pub snap_assist: Option<SnapAssist>,
     pub picker_detail: Option<PickerDetail>,
     pub activity_rows: Vec<ActivityRow>,
     pub notice_board:
@@ -1526,6 +1537,7 @@ pub use crate::backend::compositor_common::system_ui_panel::notices::NoticeButto
 /// across scaling and independent of the keyboard selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemUiButton {
+    SnapRatio(u8),
     Notice(NoticeButton),
     QueryClear,
     Preview(PreviewAction),
@@ -1558,6 +1570,7 @@ impl SystemUiButtonState {
 /// without moving any policy into a renderer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SystemUiHitTarget {
+    SnapRatio(u8),
     /// No system-UI frame has been painted yet (or this backend has no
     /// compositor hit map). Input should be left untouched.
     #[default]
@@ -1588,6 +1601,7 @@ pub enum SystemUiHitTarget {
 impl SystemUiHitTarget {
     pub(crate) fn button(self) -> Option<SystemUiButton> {
         match self {
+            Self::SnapRatio(ratio) => Some(SystemUiButton::SnapRatio(ratio)),
             Self::QueryClear => Some(SystemUiButton::QueryClear),
             Self::Notice(button) => Some(SystemUiButton::Notice(button)),
             Self::PreviewAction(action) => Some(SystemUiButton::Preview(action)),
@@ -1612,7 +1626,16 @@ impl SystemUiOverlay {
         {
             return None;
         }
-        crate::backend::compositor_common::switcher_cards::geometry(viewport, strip.cards.len())
+        if let Some(assist) = &self.snap_assist {
+            crate::backend::compositor_common::switcher_cards::assist_geometry(
+                viewport,
+                strip.cards.len(),
+                assist,
+                self.viewport.rect(),
+            )
+        } else {
+            crate::backend::compositor_common::switcher_cards::geometry(viewport, strip.cards.len())
+        }
     }
 
     /// Launcher previews belong inside the read-only pane. A compact

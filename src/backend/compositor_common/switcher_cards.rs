@@ -30,6 +30,13 @@ pub(crate) struct Card {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Assist {
+    pub(crate) ratios: [Rect; 3],
+    pub(crate) selected: u8,
+    pub(crate) anchor_on_right: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Geometry {
     pub(crate) panel: Rect,
     pub(crate) cards: Vec<Card>,
@@ -38,6 +45,7 @@ pub(crate) struct Geometry {
     pub(crate) header: Rect,
     pub(crate) footer: Rect,
     pub(crate) counter: Rect,
+    pub(crate) assist: Option<Assist>,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +111,68 @@ pub(crate) fn capacity(viewport_width: f32) -> usize {
 /// still advertises. A caller can retain its ordinary list presentation.
 pub(crate) fn geometry(viewport: Rect, count: usize) -> Option<Geometry> {
     layout(viewport, count, Metrics::current())
+}
+
+/// The card page uses the remaining space when that space can show the
+/// configured font. A narrow third falls back to the full output.
+pub(crate) fn assist_capacity(viewport_width: f32, companion_width: f32) -> usize {
+    capacity(if companion_width >= 340. {
+        companion_width
+    } else {
+        viewport_width
+    })
+}
+
+pub(crate) fn assist_geometry(
+    viewport: Rect,
+    count: usize,
+    assist: &crate::backend::api::SnapAssist,
+    physical: Rect,
+) -> Option<Geometry> {
+    assist.work_area.normalized()?;
+    let companion = assist.companion.normalized()?;
+    assist.anchor.normalized()?;
+    let scale = if physical[2] > 0. && viewport[2] > 0. {
+        physical[2] / viewport[2]
+    } else {
+        1.
+    };
+    let companion = [
+        viewport[0] + (companion.x - physical[0]) / scale,
+        viewport[1] + (companion.y - physical[1]) / scale,
+        companion.width / scale,
+        companion.height / scale,
+    ];
+    let area = if companion[2] >= 340. && companion[3] >= 300. {
+        super::system_ui_panel::clip_rect(companion, viewport)?
+    } else {
+        viewport
+    };
+    let metrics = Metrics::current();
+    let reserve = (metrics.font * 2.5 + 24.).min(area[3] * 0.25);
+    let mut geo = layout(
+        [area[0], area[1] + reserve, area[2], area[3] - reserve],
+        count,
+        metrics,
+    )?;
+    geo.panel[1] -= reserve;
+    geo.panel[3] += reserve;
+    geo.header[1] -= reserve;
+    geo.counter[1] -= reserve;
+    geo.title[1] -= reserve;
+    let gap = metrics.gap.min(12.);
+    let x = geo.header[0];
+    let width = geo.panel[2] - 2. * (x - geo.panel[0]);
+    let y = geo.header[1] + geo.header[3] + 6.;
+    let h = (reserve - gap).max(1.);
+    let w = (width - 2. * gap) / 3.;
+    geo.assist = Some(Assist {
+        ratios: std::array::from_fn(|i| [x + i as f32 * (w + gap), y, w, h]),
+        selected: assist.ratio.min(2),
+        anchor_on_right: assist.anchor.x + assist.anchor.width * 0.5
+            > assist.companion.x + assist.companion.width * 0.5,
+    });
+    Some(geo)
 }
 
 fn layout(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
@@ -179,6 +249,7 @@ fn layout(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
     let hint = [x + pad, top + card_height + gap];
     Some(Geometry {
         panel: [x, y, panel_width, panel_height],
+        assist: None,
         title: [x + pad, y + pad],
         hint,
         header: [
@@ -203,6 +274,19 @@ fn layout(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
     })
 }
 
+/// The schematic and its label form one centred group in each ratio button.
+pub(crate) fn ratio_parts([x, y, w, h]: Rect, font: f32) -> (Rect, Rect) {
+    let label = (font * 0.98).min(h * 0.40);
+    let diagram = (h - label - 12.).clamp(1., 25.);
+    let gap = 6.;
+    let top = y + (h - label - diagram - gap) * 0.5;
+    let width = (w - 24.).clamp(1., 74.);
+    (
+        [x + (w - width) * 0.5, top, width, diagram],
+        [x + 8., top + diagram + gap, (w - 16.).max(0.), label],
+    )
+}
+
 impl Geometry {
     pub(crate) fn indicator(&self, index: usize) -> Option<Rect> {
         let card = self.cards.get(index)?;
@@ -218,9 +302,61 @@ impl Geometry {
         overlay: &SystemUiOverlay,
         style: &ControlStyle<'_>,
         hovered: Option<usize>,
+        buttons: crate::backend::api::SystemUiButtonState,
     ) -> Vec<Control> {
         let mut controls = Vec::with_capacity(self.cards.len() * 5);
         let ui = style.ui;
+        if let Some(assist) = &self.assist {
+            for (index, &rect) in assist.ratios.iter().enumerate() {
+                let selected = index == usize::from(assist.selected);
+                let button = crate::backend::api::SystemUiButton::SnapRatio(index as u8);
+                controls.push(style.choice_button(rect, selected, buttons.interaction(button)));
+                let frame = ratio_parts(rect, Metrics::current().font).0;
+                let left = frame[2] * [1. / 3., 0.5, 2. / 3.][index];
+                controls.push(Control {
+                    rect: frame,
+                    radius: 3.,
+                    fill: UiPalette::faded(ui.track, style.opacity),
+                    stroke: Some(UiPalette::ink(ui.hint_ink, style.opacity * 0.5)),
+                });
+                controls.push(Control {
+                    rect: [
+                        frame[0] + 1.,
+                        frame[1] + 1.,
+                        (left - 2.).max(0.),
+                        (frame[3] - 2.).max(0.),
+                    ],
+                    radius: 2.,
+                    fill: if assist.anchor_on_right {
+                        UiPalette::ink(ui.hint_ink, style.opacity * 0.35)
+                    } else {
+                        UiPalette::faded(
+                            style.accent,
+                            style.opacity * if selected { 0.95 } else { 0.45 },
+                        )
+                    },
+                    stroke: None,
+                });
+                controls.push(Control {
+                    rect: [
+                        frame[0] + left + 1.,
+                        frame[1] + 1.,
+                        (frame[2] - left - 2.).max(0.),
+                        (frame[3] - 2.).max(0.),
+                    ],
+                    radius: 2.,
+                    fill: if assist.anchor_on_right {
+                        UiPalette::faded(
+                            style.accent,
+                            style.opacity * if selected { 0.95 } else { 0.45 },
+                        )
+                    } else {
+                        UiPalette::ink(ui.hint_ink, style.opacity * 0.35)
+                    },
+                    stroke: None,
+                });
+            }
+        }
         for card in &self.cards {
             let selected = overlay.selected == Some(card.index);
             let hover = hovered == Some(card.index);
@@ -329,6 +465,58 @@ mod tests {
             && inner[1] >= outer[1] - 0.02
             && inner[0] + inner[2] <= outer[0] + outer[2] + 0.02
             && inner[1] + inner[3] <= outer[1] + outer[3] + 0.02
+    }
+
+    #[test]
+    fn assist_page_and_ratio_targets_share_the_scaled_remaining_space() {
+        use crate::backend::api::{CompositorRect, SnapAssist};
+        use crate::backend::compositor_common::system_ui_panel::{Hit, HitGeometry};
+        for (physical, local, companion) in [
+            (
+                [0., 0., 1280., 800.],
+                [0., 0., 1280., 800.],
+                [640., 52., 640., 748.],
+            ),
+            (
+                [-1280., 80., 1280., 800.],
+                [0., 0., 640., 400.],
+                [-640., 132., 640., 748.],
+            ),
+            (
+                [0., 0., 380., 650.],
+                [0., 0., 380., 650.],
+                [253., 52., 127., 598.],
+            ),
+        ] {
+            let rect = |[x, y, w, h]: [f32; 4]| CompositorRect::new(x, y, w, h);
+            let assist = SnapAssist {
+                work_area: rect(physical),
+                anchor: rect(physical),
+                companion: rect(companion),
+                ratio: 1,
+            };
+            let scale = physical[2] / local[2];
+            let count = assist_capacity(local[2], companion[2] / scale);
+            let geometry = assist_geometry(local, count, &assist, physical).unwrap();
+            assert!(inside(local, geometry.panel));
+            let targets = geometry.assist.as_ref().unwrap();
+            let hit = HitGeometry::for_switcher(&geometry);
+            for (i, &[x, y, w, h]) in targets.ratios.iter().enumerate() {
+                assert!(inside(geometry.panel, [x, y, w, h]));
+                assert_eq!(
+                    hit.hit_test(f64::from(x + w / 2.), f64::from(y + h / 2.)),
+                    Hit::SnapRatio(i as u8)
+                );
+            }
+            for card in &geometry.cards {
+                assert!(inside(geometry.panel, card.rect));
+                assert_eq!(
+                    hit.hit_test(f64::from(card.rect[0] + 5.), f64::from(card.rect[1] + 5.)),
+                    Hit::Item(card.index, 0.)
+                );
+                assert!(targets.ratios.iter().all(|r| r[1] + r[3] < card.rect[1]));
+            }
+        }
     }
 
     #[test]

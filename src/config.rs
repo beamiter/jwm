@@ -1185,6 +1185,9 @@ pub struct BehaviorConfig {
     // --- Smart Snap Preview ---
     #[serde(default = "default_true")]
     pub snap_preview: bool,
+    /// Offer a second window after a floating split is dropped.
+    #[serde(default = "default_true")]
+    pub snap_assist: bool,
     #[serde(default = "default_snap_preview_color")]
     pub snap_preview_color: [f32; 4],
     #[serde(default = "default_snap_animation_duration_ms")]
@@ -2612,6 +2615,7 @@ impl Default for Config {
                     expose_gap: default_expose_gap(),
                     tags_overview_enabled: default_true(),
                     snap_preview: default_true(),
+                    snap_assist: default_true(),
                     snap_preview_color: default_snap_preview_color(),
                     snap_animation_duration_ms: default_snap_animation_duration_ms(),
                     peek_enabled: default_true(),

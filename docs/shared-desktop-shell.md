@@ -122,6 +122,15 @@ The left and right edges offer two thirds of the work area. Release to
 place the window or press `Esc` to restore it. Custom mouse bindings
 continue to control which action starts the move.
 
+After a left or right full-height split, [Snap Assist](window-placement.md#snap-assist)
+offers compatible floating windows for the remaining space. Pick a live
+card and confirm with `Enter`, or press and release on that card. The
+`1 : 2`, `1 : 1` and `2 : 1` controls preview the two slots before
+confirmation. `Esc` skips the offer while keeping the first window in
+place. A confirmed pair responds together to same-side fractional snap
+commands while both windows keep their recorded placement. Set
+`behavior.snap_assist = false` to turn off this continuation.
+
 Press `Alt+E` for the [live window overview](expose.md). Type part of a
 title or application name to filter the grid. Drag a matching window to
 the workspace strip to move it without following. Press `Esc` to cancel

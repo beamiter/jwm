@@ -8,6 +8,9 @@
 // resulting rect contains the pointer. Fibonacci's bottom-right spiral cell,
 // grid cells, bstack columns … all fall out of the same mechanism.
 
+mod assist;
+pub(crate) use assist::{SnapPair, SnapPairLayout, SnapPairRatio};
+
 use super::helpers::tiled_client_border_width;
 use crate::backend::api::{Backend, MaximizeAxes, NetWmAction};
 use crate::backend::common_define::Mods;
@@ -1115,6 +1118,13 @@ impl Jwm {
             return Ok(());
         }
         let Some(mon_key) = client.mon.or(self.state.sel_mon) else {
+            return Ok(());
+        };
+
+        if self.apply_linked_snap(backend, client_key, direction)? {
+            return Ok(());
+        }
+        let Some(client) = self.state.clients.get(client_key) else {
             return Ok(());
         };
 

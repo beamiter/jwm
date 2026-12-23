@@ -636,6 +636,32 @@ impl Jwm {
             & switcher::release_commit_mods();
         self.features.window_switcher_mods = held;
 
+        self.install_window_cards(
+            backend,
+            &entries,
+            kind == ListKind::ApplicationSwitcher,
+            selected,
+        );
+
+        if held.is_empty() {
+            // No commit modifier is down — a tap faster than the grab, or an
+            // IPC call with no key held at all. The gesture is over before it
+            // began: commit the row the direction picked and leave no panel
+            // behind.
+            self.commit_window_switcher(backend)?;
+        }
+        Ok(())
+    }
+
+    /// One candidate snapshot and one set of pointer and keyboard actions
+    /// serve both modifier switching and the post-drop placement picker.
+    pub(super) fn install_window_cards(
+        &mut self,
+        backend: &mut dyn Backend,
+        entries: &[switcher::SwitcherEntry],
+        application_only: bool,
+        selected: usize,
+    ) {
         let rows = entries
             .iter()
             .map(|entry| ListRow {
@@ -661,7 +687,7 @@ impl Jwm {
         );
         self.features.system_ui = crate::jwm::features::SystemUiState::switcher_with_icons(
             ListKind::SwitcherCards {
-                application_only: kind == ListKind::ApplicationSwitcher,
+                application_only,
                 capacity,
                 decision: None,
             },
@@ -670,15 +696,6 @@ impl Jwm {
             selected,
         );
         self.sync_system_ui(backend);
-
-        if held.is_empty() {
-            // No commit modifier is down — a tap faster than the grab, or an
-            // IPC call with no key held at all. The gesture is over before it
-            // began: commit the row the direction picked and leave no panel
-            // behind.
-            self.commit_window_switcher(backend)?;
-        }
-        Ok(())
     }
 
     /// End the gesture on the highlighted row: close the panel, hand the
@@ -700,7 +717,27 @@ impl Jwm {
             .system_ui
             .selected_switcher_target()
             .and_then(|(window, key)| self.live_switcher_client(window, key));
+        let proposal = self.features.snap_assist;
         self.close_system_ui(backend);
+        if let Some(plan) = proposal {
+            let Some(partner) = selected else {
+                return Ok(());
+            };
+            if !CONFIG.load().behavior().snap_assist {
+                return Ok(());
+            }
+            if !self.apply_snap_assist_pair(backend, &plan, partner, plan.left_share)? {
+                backend.compositor_push_toast(crate::backend::api::ToastNotification {
+                    title: "Cannot fit both windows".into(),
+                    body: "Try another split or a different window.".into(),
+                    urgency: 1,
+                    timeout_ms: 2400,
+                    ..Default::default()
+                });
+                return Ok(());
+            }
+            self.remember_snap_pair(backend, plan.anchor, partner);
+        }
         self.apply_switcher_selection(backend, selected)
     }
 

@@ -576,6 +576,7 @@ impl WaylandCompositor {
             Some(Hit::Panel) => SystemUiHitTarget::Panel,
             Some(Hit::Notice(button)) => SystemUiHitTarget::Notice(button),
             Some(Hit::Query) => SystemUiHitTarget::Query,
+            Some(Hit::SnapRatio(ratio)) => SystemUiHitTarget::SnapRatio(ratio),
             Some(Hit::QueryClear) => SystemUiHitTarget::QueryClear,
             Some(Hit::PreviewAction(action)) => SystemUiHitTarget::PreviewAction(action),
             Some(Hit::Scrollbar(t)) => SystemUiHitTarget::Scrollbar(t),

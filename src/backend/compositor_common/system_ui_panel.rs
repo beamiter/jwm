@@ -1069,6 +1069,7 @@ pub(crate) struct HitGeometry {
     panel: Rect,
     /// Actual visible card rectangles of the submitted MRU page.
     switcher: Option<[Rect; super::switcher_cards::MAX_CARDS]>,
+    snap_ratios: Option<[Rect; 3]>,
     items: Option<Rect>,
     row_height: f32,
     rows: usize,
@@ -1103,6 +1104,7 @@ pub(crate) enum Hit {
     /// The search field — not a row and not a dismiss.
     Query,
     QueryClear,
+    SnapRatio(u8),
     PreviewAction(PreviewAction),
     Notice(notices::NoticeButton),
     /// The windowed-list scroll track; `t` is 0..=1 along its height.
@@ -1116,6 +1118,7 @@ impl HitGeometry {
             &PanelContents::default(),
             geometry.cards.len(),
         );
+        hit.snap_ratios = geometry.assist.as_ref().map(|a| a.ratios);
         hit.switcher = Some(std::array::from_fn(|i| {
             geometry.cards.get(i).map_or([0.; 4], |card| card.rect)
         }));
@@ -1144,6 +1147,7 @@ impl HitGeometry {
         Self {
             panel,
             switcher: None,
+            snap_ratios: None,
             items,
             row_height: contents.row_height,
             rows,
@@ -1244,6 +1248,11 @@ impl HitGeometry {
                 Some(frame) if contains(frame, x, y) => Hit::Preview,
                 _ => Hit::Outside,
             };
+        }
+        if let Some(ratios) = self.snap_ratios
+            && let Some(i) = ratios.iter().position(|&r| contains(r, x, y))
+        {
+            return Hit::SnapRatio(i as u8);
         }
         if let Some(cards) = self.switcher {
             return cards
@@ -1449,7 +1458,16 @@ impl ControlStyle<'_> {
         action: PreviewAction,
         interaction: xbar_core::components::Interaction,
     ) -> Control {
-        let primary = action == PreviewAction::Save;
+        self.choice_button(rect, action == PreviewAction::Save, interaction)
+    }
+
+    /// Panel choices and preview commands share hover and press feedback.
+    pub(crate) fn choice_button(
+        &self,
+        rect: Rect,
+        primary: bool,
+        interaction: xbar_core::components::Interaction,
+    ) -> Control {
         let fill = query_field_fill(self.ui.field, self.accent, self.ui.selection_alpha, primary);
         let wash = self.interaction_wash(interaction);
         Control {
@@ -3095,6 +3113,7 @@ mod query_clear_tests {
         let geometry = HitGeometry {
             panel: [0.0, 0.0, 200.0, 100.0],
             switcher: None,
+            snap_ratios: None,
             items: None,
             row_height: 0.0,
             rows: 0,

@@ -3308,6 +3308,7 @@ impl Jwm {
                 // which is exactly what a hand-over must never do.
                 return Err(format!("could not grab pointer for {label}").into());
             }
+            self.features.snap_assist = None;
             log::info!("Shell: {label} takes over from the panel on screen");
             self.features.deferred_grab = None;
             self.hand_over_system_ui(backend);
@@ -3441,6 +3442,7 @@ impl Jwm {
     /// Drop the panel, release its grabs, and restore a temporarily enabled
     /// compositor to the user's previous off state.
     pub(crate) fn close_system_ui(&mut self, backend: &mut dyn Backend) {
+        self.features.snap_assist = None;
         self.cancel_theme_preview(backend);
         self.features.workscene_preview = None;
         self.features.touchpad.detach_switcher();

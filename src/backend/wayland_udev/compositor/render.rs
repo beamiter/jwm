@@ -8185,7 +8185,12 @@ impl WaylandCompositor {
                 return;
             };
             self.system_ui_hit_geometry = Some(panel::HitGeometry::for_switcher(geometry));
-            for control in geometry.controls(overlay, style, self.system_ui_hovered) {
+            for control in geometry.controls(
+                overlay,
+                style,
+                self.system_ui_hovered,
+                self.system_ui_buttons,
+            ) {
                 self.paint_panel_control(gl, control);
             }
             for (card, entry) in geometry.cards.iter().zip(&strip.cards) {

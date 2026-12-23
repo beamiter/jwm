@@ -459,6 +459,59 @@ unmaximizes it before placing it at its centered floating position on the
 selected monitor and tags. If exiting fullscreen fails, the scratchpad stays
 in its previous state without moving or being revealed.
 
+### Snap Assist
+
+After dropping a floating window into a full-height left or right half,
+third or two-thirds slot, Snap Assist offers another window for the
+remaining space. The candidates appear as live window cards. A middle
+third, a quarter or a maximized window does not start this choice.
+The `snap_window` command places a window directly without opening the
+candidate panel.
+
+Use `Tab`, the arrow keys or a displayed number to choose a window, then
+press `Enter` to fill the remaining space. A pointer press and release on
+the same card also confirms it. Choose `1 : 2`, `1 : 1` or `2 : 1` with
+the ratio controls, or use `[` and `]` to move between those choices.
+The ratio always describes the left window followed by the right window,
+regardless of which one was snapped first.
+
+Changing the ratio previews both proposed slots. Neither window moves
+until a candidate is confirmed. `Esc` or a click outside the panel skips
+the choice, leaving the first window in its snapped position. Delete,
+BackSpace and middle-click do not close windows in this panel.
+
+Candidates must be resizable floating application windows on the same
+unlocked display, sharing an active workspace with the first window.
+Tiled, minimized, fixed-size, sticky, fullscreen, picture-in-picture,
+scratchpad, swallowed and transient windows are excluded, as are docks
+and desktop layers. New windows wait until the next offer. Confirmation
+rechecks the original window identities and both size constraints. If
+either window cannot fill its proposed slot, the choice leaves their
+geometry unchanged. With no eligible candidate, the drop simply finishes.
+
+Once confirmed, the two windows form a pair. A same-side `snap_window`
+command adjusts both windows to complementary fractions. For example,
+focus the left member and use `left-two-thirds`, or focus the right member
+and use `right-third`, to choose a `2 : 1` split. Both halves keep using
+the same integer boundary on odd output sizes.
+
+An opposite-side, quarter or maximize command returns that window to
+independent placement. Linked changes also stop when either window's
+recorded geometry, display, visibility or eligibility no longer matches,
+including after a manual move or resize. These pairs belong to the
+current session.
+
+Snap Assist is enabled by default. Disable the candidate panel and linked
+fraction commands with
+
+```toml
+[behavior]
+snap_assist = false
+```
+
+The ordinary snapping actions remain available. The separate
+`snap_preview` setting controls the landing outline and size badge.
+
 ### Fullscreen and picture-in-picture
 
 Fullscreen and PiP suspend maximize. The window keeps its maximize state and

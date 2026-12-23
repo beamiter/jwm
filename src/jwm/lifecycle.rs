@@ -1540,6 +1540,12 @@ impl Jwm {
             let _ = backend.key_ops().ungrab_keyboard();
             info!("[config] closed overview after overview_enabled=false");
         }
+        if !cfg.behavior().snap_assist {
+            self.features.snap_pair = None;
+            if self.features.snap_assist.is_some() {
+                self.close_system_ui(backend);
+            }
+        }
         if self.features.expose_active && !cfg.behavior().expose_enabled {
             self.features.expose_active = false;
             self.features.expose_client_keys.clear();

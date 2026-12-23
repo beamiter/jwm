@@ -664,7 +664,12 @@ impl Painter<'_> {
         let mut base = Canvas::new(bounds, self.scale, self.labels)?;
         let mut top = Canvas::new(bounds, self.scale, self.labels)?;
         base.surface(geo.panel, self.ui, self.style.accent, false, self.blurred);
-        for control in geo.controls(self.overlay, &self.style, self.state.hovered) {
+        for control in geo.controls(
+            self.overlay,
+            &self.style,
+            self.state.hovered,
+            self.state.buttons,
+        ) {
             base.control(control);
         }
         for control in geo.foreground(self.overlay, &self.style) {

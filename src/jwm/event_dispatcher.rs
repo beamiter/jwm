@@ -780,6 +780,7 @@ impl WMController for Jwm {
                 backend.compositor_set_system_ui_buttons(Default::default());
                 if end == Some(origin) {
                     match origin {
+                        SystemUiButton::SnapRatio(index) => self.choose_snap_ratio(backend, index),
                         SystemUiButton::Preview(action) => {
                             self.finish_appearance_preview(backend, action)
                         }
@@ -1015,6 +1016,7 @@ impl WMController for Jwm {
                             let (rx, ry) = self.last_mouse_root;
                             let rx = rx.floor() as i32;
                             let ry = ry.floor() as i32;
+                            let mut offer_pair = false;
                             match ctl.mode {
                                 // Snap: releasing a move-drag near a monitor edge
                                 // re-attaches the window into the current layout at
@@ -1033,6 +1035,10 @@ impl WMController for Jwm {
                                             ctl.client, mk, rx, ry, snap_mods,
                                         )
                                     {
+                                        offer_pair = matches!(
+                                            &plan,
+                                            crate::jwm::layout::DragSnapPlan::Float { .. }
+                                        );
                                         self.apply_drag_snap(backend, ctl.client, plan);
                                     }
                                 }
@@ -1060,6 +1066,9 @@ impl WMController for Jwm {
                             if !matches!(ctl.mode, DragMode::Reorder) {
                                 self.settle_released_drag(backend, ctl.client);
                                 self.remember_scratchpad_size(ctl.client);
+                            }
+                            if offer_pair {
+                                self.offer_snap_assist(backend, ctl.client);
                             }
                         }
                         // Legacy path: a backend interaction without a drag
@@ -1914,7 +1923,9 @@ impl Jwm {
         // on every other panel, because a scroll asks for the next row, not
         // for the switch in flight to be thrown away.
         if self.features.system_ui.is_window_switcher() {
-            if self.switcher_pointer_decision(backend, detail) {
+            if self.snap_assist_press(backend, detail)
+                || self.switcher_pointer_decision(backend, detail)
+            {
                 return PointerPressDisposition::Consumed;
             }
             use crate::backend::api::SystemUiHitTarget;
@@ -2136,7 +2147,8 @@ impl Jwm {
                         let _ = self.features.system_ui.seek_scroll(t);
                         self.sync_system_ui(backend);
                     }
-                    SystemUiHitTarget::Notice(_)
+                    SystemUiHitTarget::SnapRatio(_)
+                    | SystemUiHitTarget::Notice(_)
                     | SystemUiHitTarget::PreviewAction(_)
                     | SystemUiHitTarget::QueryClear => {
                         let pressed = hit.button();

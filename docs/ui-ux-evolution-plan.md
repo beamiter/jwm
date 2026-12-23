@@ -132,6 +132,11 @@ flowchart TD
   - The preview uses the actual drop rectangle. It shows the pixel dimensions and, where space permits, a diagram of the partition. Keyboard bindings, IPC and drag gestures use the same integer boundaries.
   - Nested Wayland hosts track the initiating window through release, keep ordinary application clicks available and share the compositor's preview controls. Reduced motion places the preview directly at its target.
 
+- **Phase C12 (Snap Assist)**
+  - [Snap Assist](window-placement.md#snap-assist) uses live switcher cards to choose a second floating window after a full-height edge drop. It offers three left-to-right ratios and keeps the first drop in place when the user skips the offer.
+  - The picker rechecks candidate identities, active workspaces and both clients' size constraints before placement. It removes unavailable candidates and exits when none remain.
+  - The last confirmed pair can respond to a same-side snap command as a unit. Independent moves and layout changes invalidate the stored geometry. Pointer and keyboard input share the same confirmation controls.
+
 ### Pillar D — Desktop Dynamic Island Live Activities (AI & Cross-Device Unfair Advantage)
 - **Phase D1 (Unified Live Activity Model — Landed in this cycle)**:
   - Introduce `crates/xbar_core/src/live_activity.rs`: a pure, priority-ordered `LiveActivityQueue` that synthesizes Recording, Agent Waiting/Running, Remote Sharing, Eva Voice, Active Media, and Focus Modes (DND / Caffeine) into bounded compact/expanded island capsules with accessible labels, semantic tones, and typed `UserAction` routes.

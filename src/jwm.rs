@@ -32,6 +32,7 @@ pub(crate) mod scratchpad_pending;
 pub(crate) mod scroll_input;
 pub mod session;
 pub(crate) mod shortcut_passthrough;
+mod snap_assist;
 pub mod stacking;
 pub mod statusbar;
 pub mod strut_manager;

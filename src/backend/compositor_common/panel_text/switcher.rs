@@ -96,7 +96,17 @@ pub(super) fn raster(
         return Bitmap::default();
     };
     let origin = [x, y];
-    let title = if switcher.application_only {
+    let title = if let Some(assist) = overlay.snap_assist {
+        if geo.header[2] < 240. {
+            "Fill space"
+        } else if assist.companion.x + assist.companion.width * 0.5
+            > assist.anchor.x + assist.anchor.width * 0.5
+        {
+            "Fill the right side"
+        } else {
+            "Fill the left side"
+        }
+    } else if switcher.application_only {
         "App Windows"
     } else {
         "Windows"
@@ -113,7 +123,19 @@ pub(super) fn raster(
     let total = overlay
         .scroll
         .map_or(switcher.cards.len(), |scroll| scroll.total);
-    let count = format!("{total} {}", if total == 1 { "window" } else { "windows" });
+    let count = if overlay.snap_assist.is_some()
+        && let Some(page) = overlay.scroll
+        && page.visible < total
+    {
+        let first = page.first + 1;
+        if page.visible == 1 {
+            format!("{first} / {total}")
+        } else {
+            format!("{first}–{} / {total}", page.first + page.visible)
+        }
+    } else {
+        format!("{total} {}", if total == 1 { "window" } else { "windows" })
+    };
     label(
         &mut surface,
         &count,
@@ -124,7 +146,15 @@ pub(super) fn raster(
         Align::Right,
     );
     let release = switcher.release.trim();
-    let hint = if release.is_empty() || release == "Enter" {
+    let hint = if overlay.snap_assist.is_some() {
+        if geo.footer[2] < 500. && total > 1 {
+            "Tab next · Enter fill · Esc skip".into()
+        } else if geo.footer[2] < 500. {
+            "Enter fills · Esc skips".into()
+        } else {
+            "Tab chooses · [ ] ratio · Enter fills · Esc skips".into()
+        }
+    } else if release.is_empty() || release == "Enter" {
         "Enter to switch  ·  Esc to cancel".to_owned()
     } else if geo.footer[2] < 550. {
         format!("Release {release} to switch  ·  Esc to cancel")
@@ -140,6 +170,23 @@ pub(super) fn raster(
         ui.hint_ink,
         Align::Left,
     );
+    if let Some(assist) = &geo.assist {
+        for (i, &rect) in assist.ratios.iter().enumerate() {
+            label(
+                &mut surface,
+                ["1 : 2", "1 : 1", "2 : 1"][i],
+                px * 0.80,
+                switcher_cards::ratio_parts(rect, px).1,
+                origin,
+                if i == usize::from(assist.selected) {
+                    ui.item_ink
+                } else {
+                    ui.hint_ink
+                },
+                Align::Center,
+            );
+        }
+    }
     for (card, data) in geo.cards.iter().zip(&switcher.cards) {
         let title = if data.title.trim().is_empty() {
             "Untitled window"

@@ -798,7 +798,7 @@ impl Jwm {
     }
 
     pub(crate) fn sync_system_ui(&mut self, backend: &mut dyn Backend) {
-        if self.dismiss_stale_layout_picker(backend) {
+        if self.reconcile_snap_assist(backend) || self.dismiss_stale_layout_picker(backend) {
             return;
         }
         self.refresh_layout_picker_context();
@@ -815,11 +815,15 @@ impl Jwm {
             None
         };
         if self.features.system_ui.is_window_switcher() {
-            self.features.system_ui.set_switcher_card_capacity(
-                crate::backend::compositor_common::switcher_cards::capacity(
-                    viewport.width as f32 / content_scale.unwrap_or(1.),
-                ),
-            );
+            use crate::backend::compositor_common::switcher_cards;
+            let scale = content_scale.unwrap_or(1.);
+            let width = viewport.width as f32 / scale;
+            let capacity = if let Some(plan) = self.features.snap_assist {
+                switcher_cards::assist_capacity(width, plan.partner_rect.w as f32 / scale)
+            } else {
+                switcher_cards::capacity(width)
+            };
+            self.features.system_ui.set_switcher_card_capacity(capacity);
             self.refresh_switcher_metadata();
         }
         if self.features.system_ui.shell_hub_uses_output_scale()
@@ -1067,6 +1071,7 @@ impl Jwm {
             }
             let switcher = self.switcher_cards();
             SystemUiOverlay {
+                snap_assist: self.snap_assist_overlay(),
                 switcher,
                 title: parts.title,
                 reserved_digits,
@@ -3520,6 +3525,9 @@ impl Jwm {
         // exception below has to wait.
         if self.features.system_ui.is_window_switcher() {
             if self.switcher_key_decision(backend, keycode, keysym, repeat) {
+                return Ok(());
+            }
+            if self.snap_assist_key(backend, keysym) {
                 return Ok(());
             }
             // Closing advances the highlight to another application. A held

@@ -192,6 +192,7 @@ pub(crate) fn invalidations(
                 || old.query != new.query
                 || old.query_prompt != new.query_prompt
                 || old.picker != new.picker
+                || old.snap_assist != new.snap_assist
                 || old.switcher != new.switcher
                 || (old.switcher.is_some() && old.scroll != new.scroll)
                 || old.picker_metrics() != new.picker_metrics()

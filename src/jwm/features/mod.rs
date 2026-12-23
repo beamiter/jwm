@@ -137,6 +137,10 @@ pub(crate) struct PendingRecordingStart {
 /// 所有特性的组合状态
 #[derive(Debug, Default)]
 pub struct FeatureStates {
+    /// A proposal exists only while the switcher is choosing a partner.
+    pub(crate) snap_assist: Option<crate::jwm::layout::SnapPairLayout>,
+    /// The last confirmed pair is revalidated against both live frames.
+    pub(crate) snap_pair: Option<crate::jwm::layout::SnapPair>,
     pub(crate) agent_sessions: agent_sessions::AgentSessions,
     pub(crate) pointer_scroll: crate::jwm::scroll_input::WmScrollState,
     pub touchpad: touchpad::TouchpadGestures,
