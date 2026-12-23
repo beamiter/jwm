@@ -78,9 +78,10 @@ jobs:
                   log = (root / f"{trial}-{arm}" / "driver.log").read_text()
                   source = re.findall(r"^TIMELINE_SOURCE_SHA256 ([0-9a-f]{64})$", log, re.M)
                   result = re.findall(r"^TIMELINE_COMPARISON during_motion=([01]) (.+)$", log, re.M)
-                  cadence = re.findall(r"^TIMELINE_COMPARISON_INPUT count=120 max_gap_ms=([0-9.]+)$", log, re.M)
+                  cadence = re.findall(r"^TIMELINE_COMPARISON_INPUT count=120 max_gap_ms=([0-9.]+) span_ms=([0-9.]+)$", log, re.M)
                   assert len(source) == len(result) == len(cadence) == 1, (trial, arm)
-                  assert float(cadence[0]) < 120, (trial, arm)
+                  gap, span = map(float, cadence[0])
+                  assert 0 < gap < 120 and 0 < span <= 119 * gap + .12, (trial, arm)
                   calibration = re.findall(r"^TIMELINE_JITTER_CALIBRATION (.+)$", log, re.M)
                   assert len(calibration) == 1, (trial, arm)
                   points = ast.literal_eval(calibration[0])[-2:]
@@ -90,12 +91,23 @@ jobs:
                   active = result[0][0] == "1"
                   assert arm == "baseline" or active, (trial, arm)
                   numbers = dict(re.findall(r"([a-z_]+)=([0-9.]+)", result[0][1]))
-                  output[arm].append((active, {key: float(value) for key, value in numbers.items()}))
+                  times = {key: float(value) for key, value in numbers.items()}
+                  assert 0 < times["caption_ms"] <= times["pixels_observed_ms"], (trial, arm)
+                  if not active:
+                      assert 0 <= times["idle_caption_ms"] <= times["idle_pixels_observed_ms"], (trial, arm)
+                      for key in ("caption_ms", "pixels_observed_ms"):
+                          assert abs(times[key] - times["idle_" + key] - span) < .004, (trial, arm, key)
+                  output[arm].append((active, times))
               assert calibrated_pairs["baseline"] == calibrated_pairs["candidate"], (trial, calibrated_pairs)
           assert len(source_hashes) == 1, "fixture content differs"
           for arm, results in output.items():
-              visible = [x["caption_ms"] for active, x in results if active]
-              print(f"{arm}: in-motion observation {len(visible)}/5; caption median_ms={statistics.median(visible) if visible else 'censored'}; samples={results}")
+              visible = sum(active for active, _ in results)
+              caption = statistics.median(x["caption_ms"] for _, x in results)
+              pixels = statistics.median(x["pixels_observed_ms"] for _, x in results)
+              print(f"{arm}: in-motion observation {visible}/5; first-input caption median_ms={caption}; first-input pixel observation median_ms={pixels}; samples={results}")
+          for key in ("caption_ms", "pixels_observed_ms"):
+              ratios = [old[1][key] / new[1][key] for old, new in zip(output["baseline"], output["candidate"])]
+              print(f"first-input {key}: median paired ratio={statistics.median(ratios):.3f}; ratios={ratios}")
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.1
         if: always()

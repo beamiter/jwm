@@ -246,19 +246,24 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
                 assert args.observe_baseline and observed=="idle"
                 assert len(motion_times)==120 and not motion_errors
                 wait(lambda: preview_caption()==endpoints[0])
-                idle_caption_ms=(time.monotonic()-motion_times[-1])*1000
+                caption_observed=time.monotonic()
+                idle_caption_ms=(caption_observed-motion_times[-1])*1000
+                first_caption_ms=(caption_observed-motion_times[0])*1000
                 jitter_pixels=desktop_blue("hover-after-idle",timeout=2)
-                idle_pixels_ms=(time.monotonic()-motion_times[-1])*1000
+                pixels_observed=time.monotonic()
+                idle_pixels_ms=(pixels_observed-motion_times[-1])*1000
+                pixels_observed_ms=(pixels_observed-motion_times[0])*1000
                 assert jitter_pixels[0]-baseline[0]>10_000 and jitter_pixels[1]>50_000,(baseline,jitter_pixels)
                 assert preview_caption()==endpoints[0],"idle preview vanished"
                 assert_unchanged("after same-timestamp motion")
-                print(f"TIMELINE_COMPARISON during_motion=0 idle_caption_ms={idle_caption_ms:.3f} idle_pixels_observed_ms={idle_pixels_ms:.3f}",flush=True)
+                print(f"TIMELINE_COMPARISON during_motion=0 caption_ms={first_caption_ms:.3f} pixels_observed_ms={pixels_observed_ms:.3f} idle_caption_ms={idle_caption_ms:.3f} idle_pixels_observed_ms={idle_pixels_ms:.3f}",flush=True)
             motion.join(timeout=8)
             assert not motion.is_alive() and not motion_errors,motion_errors
             assert len(motion_times)==120,"incomplete motion trace"
             maximum_gap=max(b-a for a,b in zip(motion_times,motion_times[1:]))
             assert maximum_gap<.12,"completed motion trace has a debounce-length gap"
-            print(f"TIMELINE_COMPARISON_INPUT count={len(motion_times)} max_gap_ms={maximum_gap*1000:.3f}",flush=True)
+            span_ms=(motion_times[-1]-motion_times[0])*1000
+            print(f"TIMELINE_COMPARISON_INPUT count={len(motion_times)} max_gap_ms={maximum_gap*1000:.3f} span_ms={span_ms:.3f}",flush=True)
         finally:
             motion_stop.set()
             motion.join(timeout=2)
