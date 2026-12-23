@@ -1,0 +1,389 @@
+//! The guide describes configured bindings without ever dispatching them.
+use super::SystemUiState;
+use crate::backend::api::ShortcutRow;
+use crate::backend::compositor_common::system_ui_panel::ShortcutLayout;
+use crate::jwm::features::launcher::fuzzy_score;
+use std::cmp::Reverse;
+
+pub(super) const NO_MATCH: &str = "No matching shortcuts";
+
+impl SystemUiState {
+    pub(crate) fn fit_shortcuts(&mut self, viewport: [f32; 2], font: f32) {
+        let Self::Info {
+            visible_rows,
+            matches,
+            offset,
+            list_scroll,
+            ..
+        } = self
+        else {
+            return;
+        };
+        *visible_rows = ShortcutLayout::new(viewport, font).capacity;
+        let last = matches.len().saturating_sub(*visible_rows);
+        *offset = (*offset).min(last);
+        if let Some(scroll) = list_scroll {
+            *scroll = scroll.clamp(0., last as f64);
+        }
+    }
+
+    pub(crate) fn shortcut_rows(&self) -> Vec<ShortcutRow> {
+        let Self::Info { lines, matches, .. } = self else {
+            return Vec::new();
+        };
+        if matches.is_empty() {
+            return vec![ShortcutRow {
+                keys: String::new(),
+                action: NO_MATCH.into(),
+            }];
+        }
+        let slice = self.pointer_list_slice().expect("shortcut window");
+        matches
+            .iter()
+            .skip(slice.first)
+            .take(slice.rendered)
+            .map(|&i| lines[i].display())
+            .collect()
+    }
+}
+
+impl ShortcutRow {
+    pub(crate) fn plain_text(&self) -> String {
+        if self.keys.is_empty() {
+            self.action.clone()
+        } else {
+            format!("{:<28} {}", self.keys, self.action)
+        }
+    }
+
+    fn display(&self) -> Self {
+        let keys = self
+            .keys
+            .split(" then ")
+            .map(|step| {
+                step.split('+')
+                    .map(|k| key_name(k).into_owned())
+                    .collect::<Vec<_>>()
+                    .join("+")
+            })
+            .collect::<Vec<_>>()
+            .join(" then ");
+        let mut action = match self.action.as_str() {
+            "eva_toggle" => "Toggle EVA".to_owned(),
+            "eva_wake_toggle" => "Toggle EVA wake word".to_owned(),
+            "wifi_picker" => "Wi-Fi networks".to_owned(),
+            "bluetooth_picker" => "Bluetooth devices".to_owned(),
+            "clipboard_picker" => "Clipboard history".to_owned(),
+            "wallpaper_picker" => "Choose wallpaper".to_owned(),
+            "app_launcher" => "App launcher".to_owned(),
+            "togglebar" => "Toggle status bar".to_owned(),
+            "togglefloating" => "Toggle floating window".to_owned(),
+            "togglemaximize" => "Toggle maximized window".to_owned(),
+            "killclient" => "Close window".to_owned(),
+            "zoom" => "Promote window to master".to_owned(),
+            "snap_window maximize" => "Maximize or restore window".to_owned(),
+            "loopview" => "Cycle workspaces".to_owned(),
+            "setgaps" => "Adjust window gaps".to_owned(),
+            "togglescratchpad" => "Toggle scratchpad".to_owned(),
+            "togglecompositor" => "Toggle compositor".to_owned(),
+            "togglepartialdamage" => "Toggle partial redraw".to_owned(),
+            "setcfact" => "Adjust window size factor".to_owned(),
+            "movestack" => "Reorder window".to_owned(),
+            "focusmon" => "Focus monitor".to_owned(),
+            "cyclelayout" => "Cycle layouts".to_owned(),
+            "tagmon" => "Send to monitor".to_owned(),
+            "toggle_expose" => "Window overview".to_owned(),
+            "toggle_tags_overview" => "Workspace overview".to_owned(),
+            "toggle_peek" => "Peek at desktop".to_owned(),
+            "toggle_recording" => "Start or stop screen recording".to_owned(),
+            "toggle_audio_recording" => "Start or stop audio recording".to_owned(),
+            "show_keybindings" => "Keyboard shortcuts".to_owned(),
+            s if s.starts_with("spawn ") => format!("Launch {}", &s[6..]),
+            s if s.starts_with("layout: ") => s.to_owned(),
+            s => s.replace('_', " "),
+        };
+        if let Some(first) = action.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        let keys = match keys.split_once("f ") {
+            Some((count, direction)) if count.parse::<u8>().is_ok() => {
+                format!("{count}-finger swipe {direction}")
+            }
+            _ => keys,
+        };
+        Self { keys, action }
+    }
+}
+
+fn key_name(key: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow::*;
+    if key.len() == 1 {
+        return Owned(key.to_ascii_uppercase());
+    }
+    Borrowed(match key {
+        "Mod1" => "Alt",
+        "Control" => "Ctrl",
+        "Mod4" | "Win" => "Super",
+        "Escape" => "Esc",
+        "Return" => "Enter",
+        "slash" => "/",
+        "comma" => ",",
+        "period" => ".",
+        "minus" => "-",
+        "equal" => "=",
+        "space" => "Space",
+        "XF86AudioRaiseVolume" => "Volume up",
+        "XF86AudioLowerVolume" => "Volume down",
+        "XF86AudioMute" => "Mute",
+        "XF86AudioMicMute" => "Mute mic",
+        "XF86MonBrightnessUp" => "Brightness up",
+        "XF86MonBrightnessDown" => "Brightness down",
+        "XF86AudioPlay" => "Play / Pause",
+        "XF86AudioPrev" => "Previous track",
+        "XF86AudioNext" => "Next track",
+        "XF86AudioStop" => "Stop",
+        other => other,
+    })
+}
+
+fn aliases(action: &str) -> &'static str {
+    match action {
+        "show_keybindings" => "快捷键 帮助",
+        "control_center" => "控制中心 设置",
+        "notification_center" => "通知中心",
+        "app_launcher" => "启动器 搜索",
+        "calendar" => "日历 日期",
+        "clipboard_picker" => "剪贴板 历史",
+        "toggle_tags_overview" => "工作区 桌面",
+        "toggle_expose" => "窗口 总览",
+        "wallpaper_picker" => "壁纸",
+        "take_screenshot" | "take_screenshot_fullscreen" => "截图",
+        "toggle_recording" | "adjust_recording_region" => "录屏",
+        "toggle_audio_recording" => "录音",
+        "volume_adjust" | "volume_mute" => "音量",
+        "brightness_adjust" => "亮度",
+        "lock_screen" => "锁屏",
+        "bluetooth_picker" => "蓝牙",
+        "wifi_picker" => "无线网络",
+        _ => "",
+    }
+}
+
+fn canonical(key: &str) -> &str {
+    match key {
+        "mod1" => "alt",
+        "mod4" | "win" => "super",
+        "control" => "ctrl",
+        "return" => "enter",
+        "escape" => "esc",
+        "slash" => "/",
+        other => other,
+    }
+}
+
+// A complete combination is an exact lookup. In particular Alt+R must not
+// suggest Ctrl+Alt+R. Each half of a leader sequence is independently searchable.
+fn combination(step: &str, words: &[&str]) -> bool {
+    let query = words[0];
+    let Some((modifiers, key)) = step.rsplit_once('+') else {
+        return false;
+    };
+    let Some((wanted, suffix)) = query.rsplit_once('+') else {
+        return false;
+    };
+    let mut actual: Vec<_> = modifiers.split('+').map(canonical).collect();
+    for part in wanted.split('+') {
+        let Some(index) = actual.iter().position(|&m| m == canonical(part)) else {
+            return false;
+        };
+        actual.swap_remove(index);
+    }
+    if suffix.is_empty() {
+        return true;
+    }
+    if actual.contains(&canonical(suffix)) {
+        // A modifier-only search such as "ctrl+alt" is still being composed.
+        return true;
+    }
+    if !actual.is_empty() {
+        return false;
+    }
+    if let Some(last) = key.strip_prefix("[1-").and_then(|s| s.strip_suffix(']')) {
+        return suffix == key || (suffix.len() == 1 && ("1"..=last).contains(&suffix));
+    }
+    // Multiword keycaps such as "Volume up" must match as a unit.
+    let mut name = key.split_whitespace();
+    name.next()
+        .is_some_and(|first| canonical(first) == canonical(suffix))
+        && name
+            .enumerate()
+            .all(|(index, part)| words.get(index + 1) == Some(&part))
+}
+
+pub(super) fn search(lines: &[ShortcutRow], query: &str) -> Vec<usize> {
+    let query = query.to_lowercase().replace(" + ", "+");
+    let words: Vec<_> = query.split_whitespace().collect();
+    if words.is_empty() {
+        return (0..lines.len()).collect();
+    }
+    let mut scored: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let display = line.display();
+            let keys = display.keys.to_lowercase();
+            // Do not match across fields. For example "record" used to
+            // match pieces of "Control" and "clipboard" across both labels.
+            let fields = [
+                line.keys.to_lowercase(),
+                line.action.to_lowercase(),
+                display.action.to_lowercase(),
+            ];
+            // Compare the weakest term, avoiding overflow from the launcher's
+            // very high scores for literal substrings.
+            let mut score = usize::MAX;
+            for (index, &word) in words.iter().enumerate() {
+                if word.contains('+') && !word.starts_with('+') {
+                    if !keys
+                        .split(" then ")
+                        .chain(fields[0].split(" then "))
+                        .any(|step| combination(step, &words[index..]))
+                    {
+                        return None;
+                    }
+                } else if matches!(canonical(word), "alt" | "ctrl" | "shift" | "super") {
+                    if !keys
+                        .split(" then ")
+                        .flat_map(|step| step.split('+'))
+                        .any(|k| k == canonical(word))
+                    {
+                        return None;
+                    }
+                } else {
+                    let best = fields
+                        .iter()
+                        .map(String::as_str)
+                        .chain([keys.as_str(), aliases(&line.action)])
+                        // Keep fuzzy single-term search. Each term of a compound
+                        // query has to appear in at least one field.
+                        .filter(|field| words.len() == 1 || field.contains(word))
+                        .filter_map(|field| fuzzy_score(field, word))
+                        .max()?;
+                    score = score.min(best);
+                }
+            }
+            Some((Reverse(score), i))
+        })
+        .collect();
+    scored.sort_unstable();
+    scored.into_iter().map(|(_, i)| i).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(keys: &str, action: &str) -> ShortcutRow {
+        ShortcutRow {
+            keys: keys.to_string(),
+            action: action.to_string(),
+        }
+    }
+
+    #[test]
+    fn modifier_order_and_key_aliases_match_without_extra_modifiers() {
+        let rows = [
+            row("Mod1+Control+v", "clipboard_picker"),
+            row("Mod1+v", "app_launcher"),
+            row("Mod4+Shift+Return", "spawn term"),
+            row("Mod1+Shift+slash", "show_keybindings"),
+            row("Mod1+[1-5]", "view tag 1-5"),
+            row("Mod1+Control+[1-5]", "toggle view tag 1-5"),
+            row("Mod4+x then Control+e", "calendar"),
+        ];
+        for (query, index) in [
+            ("CTRL+alt+V", 0),
+            ("Alt+v", 1),
+            ("shift+win+enter", 2),
+            ("alt+shift+/", 3),
+            ("alt+5", 4),
+            ("ctrl+alt+1", 5),
+            ("ctrl+e", 6),
+            ("mod4+x", 6),
+        ] {
+            assert_eq!(search(&rows, query), vec![index], "{query}");
+        }
+        for query in ["Alt+0", "Alt+6", "super+enter", "alt+alt+v", "Ctrl+V"] {
+            assert!(search(&rows, query).is_empty(), "{query}");
+        }
+        assert_eq!(search(&rows, "ctrl+alt+"), vec![0, 5]);
+        assert_eq!(search(&rows, "Ctrl + Alt"), vec![0, 5]);
+        assert_eq!(search(&rows, "Ctrl + Alt + V"), vec![0]);
+        assert_eq!(rows[6].display().keys, "Super+X then Ctrl+E");
+        assert_eq!(
+            rows[3].plain_text(),
+            format!("{:<28} show_keybindings", "Mod1+Shift+slash")
+        );
+    }
+
+    #[test]
+    fn named_media_keys_match_the_entire_displayed_label_or_configured_symbol() {
+        let rows = [
+            row("Control+XF86AudioRaiseVolume", "togglebar"),
+            row("Control+XF86AudioLowerVolume", "volume_adjust"),
+            row("Mod4+Control+XF86AudioRaiseVolume", "volume_adjust"),
+        ];
+        for term in ["ctrl+volume up", "control+XF86AudioRaiseVolume"] {
+            assert_eq!(search(&rows, term), vec![0]);
+        }
+        assert_eq!(search(&rows, "ctrl+volume down"), vec![1]);
+        assert_eq!(search(&rows, "Ctrl+Win+Volume up"), vec![2]);
+    }
+
+    #[test]
+    fn shortcut_queries_mix_actions_keys_and_words_in_any_order() {
+        let rows = [
+            row("Mod1+Control+r", "toggle_recording"),
+            row("Control+Print", "toggle_recording"),
+            row("Mod1+Control+v", "clipboard_picker"),
+            row("3f left", "custom_swipe"),
+        ];
+        assert_eq!(search(&rows, "录屏 ctrl"), vec![0, 1]);
+        assert_eq!(search(&rows, "record alt"), vec![0]);
+        assert_eq!(search(&rows, "剪贴板"), vec![2]);
+        assert_eq!(search(&rows, "clipboard_picker"), vec![2]);
+        assert_eq!(search(&rows, "custom left"), vec![3]);
+        assert_eq!(search(&rows, "swipe 3"), vec![3]);
+        assert_eq!(search(&rows, "   "), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn shortcut_pages_preserve_guard_alignment_and_clamp_after_resize() {
+        let rows: Vec<_> = (0..60)
+            .map(|n| row(&format!("Mod1+F{n}"), "calendar"))
+            .collect();
+        let mut guide = SystemUiState::shortcut_guide("Help", rows);
+        guide.fit_shortcuts([400., 570.], 18.);
+        let visible = guide.overlay_parts().scroll.unwrap().visible;
+        assert!((1..28).contains(&visible));
+        assert!(guide.page_selection(1));
+        assert_eq!(guide.overlay_parts().scroll.unwrap().first, visible);
+        assert_eq!(guide.scroll_list(0.5), Some(true));
+        assert_eq!(guide.shortcut_rows().len(), visible + 1);
+        assert_eq!(guide.shortcut_rows()[0].keys, format!("Alt+F{visible}"));
+        assert_eq!(guide.scroll_list(1e6), Some(true));
+        guide.fit_shortcuts([1600., 1200.], 18.);
+        let end = guide.overlay_parts().scroll.unwrap();
+        assert!(end.visible > visible);
+        assert_eq!(end.first + end.visible, 60);
+        assert_eq!(guide.shortcut_rows().last().unwrap().keys, "Alt+F59");
+        for ch in "alt+f1".chars() {
+            guide.push_char(ch);
+        }
+        assert_eq!(guide.overlay_parts().title, "Help  ·  1 of 60");
+        assert_eq!(guide.shortcut_rows()[0].keys, "Alt+F1");
+        guide.push_char('x');
+        assert_eq!(guide.shortcut_rows()[0].action, NO_MATCH);
+        assert!(guide.overlay_parts().scroll.is_none());
+    }
+}

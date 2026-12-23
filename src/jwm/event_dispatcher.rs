@@ -803,6 +803,9 @@ impl WMController for Jwm {
                 backend.compositor_set_system_ui_buttons(Default::default());
                 if end == Some(origin) {
                     match origin {
+                        SystemUiButton::CopyColor(id, format) => {
+                            self.copy_clipboard_color(backend, Some(id), format)
+                        }
                         SystemUiButton::Calendar(action) => self.activate_calendar(backend, action),
                         SystemUiButton::SnapRatio(index) => self.choose_snap_ratio(backend, index),
                         SystemUiButton::Preview(action) => {
@@ -817,6 +820,9 @@ impl WMController for Jwm {
                         SystemUiButton::QueryClear => {}
                         SystemUiButton::SearchScope(SearchScope::Launcher(scope)) => {
                             self.select_launcher_scope(backend, scope)
+                        }
+                        SystemUiButton::SearchScope(SearchScope::Appearance(scope)) => {
+                            self.select_appearance_scope(backend, scope)
                         }
                         SystemUiButton::SearchScope(SearchScope::Clipboard(scope)) => {
                             if self.features.system_ui.clipboard_scope().is_some() {
@@ -2130,7 +2136,7 @@ impl Jwm {
                     }
                     (3, SystemUiHitTarget::Item(..)) => ui.is_clipboard_picker(),
                     (1, SystemUiHitTarget::Preview) => ui.is_restore_preview(),
-                    (1, SystemUiHitTarget::Notice(_)) => true,
+                    (1, SystemUiHitTarget::Notice(_) | SystemUiHitTarget::CopyColor(..)) => true,
                     _ => false,
                 };
                 if stale_target {
@@ -2209,6 +2215,7 @@ impl Jwm {
                         self.sync_system_ui(backend);
                     }
                     SystemUiHitTarget::SnapRatio(_)
+                    | SystemUiHitTarget::CopyColor(..)
                     | SystemUiHitTarget::Notice(_)
                     | SystemUiHitTarget::Calendar(_)
                     | SystemUiHitTarget::PreviewAction(_)
@@ -3363,6 +3370,7 @@ mod tests {
         dock_geometry_updates: Vec<(WindowId, Option<CompositorRect>)>,
         dock_preview_updates: Vec<(Option<WindowId>, Option<CompositorRect>)>,
         window_groups_pushes: Vec<Vec<crate::backend::compositor_common::window_tabs::TabGroup>>,
+        clipboard_offers: Vec<String>,
         system_ui_hit: SystemUiHitTarget,
         scroll_epoch: u64,
         system_ui_scroll_t: Option<f32>,
@@ -3439,6 +3447,7 @@ mod tests {
                 dock_geometry_updates: Vec::new(),
                 dock_preview_updates: Vec::new(),
                 window_groups_pushes: Vec::new(),
+                clipboard_offers: Vec::new(),
                 system_ui_hit: SystemUiHitTarget::Unavailable,
                 scroll_epoch: 0,
                 system_ui_scroll_t: None,
@@ -3750,6 +3759,11 @@ mod tests {
     }
 
     impl Backend for RenderSpyBackend {
+        fn set_clipboard_text(&mut self, text: &str) -> bool {
+            self.clipboard_offers.push(text.into());
+            true
+        }
+
         fn capabilities(&self) -> Capabilities {
             Capabilities {
                 supports_client_list: self.x11_client_list,
@@ -4586,6 +4600,49 @@ mod tests {
     }
 
     #[test]
+    fn appearance_scope_buttons_require_matching_release_and_work_with_a_bound_shortcut() {
+        use crate::backend::api::{
+            AppearanceScope::{All, Motion, Text},
+            SearchScope::Appearance,
+        };
+        use crate::jwm::features::SystemUiState;
+        use crate::jwm::types::WMKey;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.s_w = 1280;
+        jwm.s_h = 800;
+        jwm.features.system_ui =
+            SystemUiState::appearance_picker(&crate::config::Config::default());
+        jwm.features.system_ui.prefill_appearance_query("motion");
+        jwm.key_bindings.push(WMKey::new(
+            Mods::CONTROL,
+            keys::KEY_Tab,
+            Some(Jwm::control_center),
+            WMArgEnum::Int(0),
+        ));
+        jwm.sync_system_ui(&mut backend);
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert_eq!(overlay.search_tabs.unwrap().active, Appearance(All));
+        assert!(!overlay.hint.contains("Ctrl+Tab"));
+        jwm.arm_system_ui_query_replace();
+        backend.system_ui_hit = SystemUiHitTarget::SearchScope(Appearance(Motion));
+        capture_press(&mut jwm, &mut backend, 40., 30.);
+        backend.system_ui_hit = SystemUiHitTarget::SearchScope(Appearance(Text));
+        capture_release(&mut jwm, &mut backend, 100., 30.);
+        assert_eq!(jwm.features.system_ui.appearance_scope(), Some(All));
+        capture_press(&mut jwm, &mut backend, 100., 30.);
+        capture_release(&mut jwm, &mut backend, 100., 30.);
+        assert_eq!(jwm.features.system_ui.appearance_scope(), Some(Text));
+        assert_eq!(jwm.features.system_ui.search_query(), Some("motion"));
+        assert_eq!(jwm.features.system_ui.selected_appearance_choice(), None);
+        assert!(!jwm.system_ui_query_replace);
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert_eq!(overlay.search_tabs.unwrap().active, Appearance(Text));
+        assert!(!overlay.hint.contains("Ctrl+Tab"));
+        assert!(overlay.hint.contains("Ctrl+U clear"));
+    }
+
+    #[test]
     fn launcher_scope_click_commits_on_same_button_release_and_preserves_focus() {
         use crate::backend::api::{
             LauncherScope::{Apps, Windows},
@@ -4810,6 +4867,93 @@ mod tests {
         assert!(!jwm.do_not_disturb);
         assert!(jwm.features.notifications.quiet_until().is_none());
         assert!(jwm.features.system_ui.is_notification_center());
+    }
+
+    #[test]
+    fn clipboard_color_click_requires_the_same_format_and_live_copy_on_release() {
+        use crate::backend::api::ColorFormat::{Hex, Rgb};
+        use crate::jwm::features::{SystemUiState, clipboard::ClipboardClearScope};
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features.clipboard.record("#000", 1);
+        jwm.features.clipboard.record("rgba(255, 0, 0, 0.5)", 2);
+        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        let id = jwm
+            .features
+            .system_ui
+            .clipboard_detail(&jwm.features.clipboard)
+            .unwrap()
+            .color
+            .unwrap()
+            .id;
+        let hex = SystemUiHitTarget::CopyColor(id, Hex);
+        backend.system_ui_hit = hex;
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        backend.system_ui_hit = SystemUiHitTarget::CopyColor(id, Rgb);
+        capture_release(&mut jwm, &mut backend, 60., 50.);
+
+        backend.system_ui_hit = hex;
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        jwm.features.system_ui.move_selection(1);
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        jwm.features.system_ui.move_selection(-1);
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        jwm.features
+            .system_ui
+            .request_clipboard_clear(&jwm.features.clipboard, ClipboardClearScope::All);
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert!(jwm.features.system_ui.cancel_clipboard_clear());
+
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        jwm.features.clipboard.record("#123", 3);
+        jwm.on_clipboard_history_changed();
+        jwm.sync_system_ui(&mut backend);
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert!(backend.clipboard_offers.is_empty());
+
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        assert!(backend.clipboard_offers.is_empty());
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert_eq!(backend.clipboard_offers, ["#FF000080"]);
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(jwm.features.clipboard.len(), 4);
+    }
+
+    #[test]
+    fn clipboard_color_hides_reserved_shortcuts_and_preserves_the_pointer_action() {
+        use crate::jwm::{features::SystemUiState, types::WMKey};
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features.clipboard.record("#fff", 1);
+        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        for (mods, key) in [
+            (Mods::CONTROL, keys::KEY_Tab),
+            (Mods::empty(), keys::KEY_F2),
+        ] {
+            jwm.key_bindings.push(WMKey::new(
+                mods,
+                key,
+                Some(Jwm::app_launcher),
+                WMArgEnum::Int(0),
+            ));
+        }
+        jwm.sync_system_ui(&mut backend);
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert!(overlay.hint.contains("F1 HEX") && overlay.hint.contains("F3 HSL"));
+        assert!(!overlay.hint.contains("Ctrl+Tab") && !overlay.hint.contains("F2"));
+        let color = overlay
+            .picker_detail
+            .as_ref()
+            .unwrap()
+            .color
+            .as_ref()
+            .unwrap();
+        assert_eq!(color.shortcuts, [true, false, true]);
+        backend.system_ui_hit =
+            SystemUiHitTarget::CopyColor(color.id, crate::backend::api::ColorFormat::Rgb);
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert_eq!(backend.clipboard_offers, ["rgb(255, 255, 255)"]);
     }
 
     #[test]

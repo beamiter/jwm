@@ -7,6 +7,7 @@
 //! tested, rather than tangled into the panel that draws them.
 
 mod conversion;
+mod dates;
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -836,6 +837,9 @@ pub fn split_layout_rows(mode: &QueryMode) -> Vec<LauncherRow> {
 pub enum QueryMode {
     /// Arithmetic: the answer replaces the list.
     Answer(f64),
+    /// An ISO calendar date or the signed number of days between two dates.
+    Date(chrono::NaiveDate),
+    DateSpan(i64),
     /// Display the target unit but copy only the number.
     Conversion {
         value: f64,
@@ -902,6 +906,9 @@ fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<Calculati
         LauncherScope::All => {}
     }
     let trimmed = query.trim();
+    if let Some(response) = dates::parse(trimmed, explain) {
+        return response;
+    }
     let mut steps = Vec::new();
     if let Some(value) = evaluate_expression(query, explain.then_some(&mut steps)) {
         let details =
@@ -1171,6 +1178,8 @@ pub(super) fn rank_rows_with_controls(
 ) -> Vec<LauncherRow> {
     let (needle, want_apps, want_windows) = match mode {
         QueryMode::Answer(_)
+        | QueryMode::Date(_)
+        | QueryMode::DateSpan(_)
         | QueryMode::Conversion { .. }
         | QueryMode::CalculatorHint(_)
         | QueryMode::Scenes(_)

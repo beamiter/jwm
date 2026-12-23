@@ -16,6 +16,7 @@ pub enum LauncherInline {
     Calculation {
         result: String,
         unit: Option<&'static str>,
+        weekday: Option<chrono::Weekday>,
         detail: Option<Box<PickerDetail>>,
     },
     CalculatorHint(&'static str),
@@ -51,9 +52,18 @@ impl LauncherInline {
             }),
             result,
             unit,
+            weekday: match mode {
+                QueryMode::Date(date) => Some(chrono::Datelike::weekday(date)),
+                _ => None,
+            },
         };
         match mode {
             QueryMode::Answer(value) => Some(calculation(format_result(*value), None)),
+            QueryMode::Date(date) => Some(calculation(date.to_string(), None)),
+            QueryMode::DateSpan(days) => Some(calculation(
+                days.to_string(),
+                Some(if days.abs() == 1 { "day" } else { "days" }),
+            )),
             QueryMode::Conversion { value, unit } => {
                 Some(calculation(format_conversion(*value), Some(*unit)))
             }
@@ -86,6 +96,15 @@ impl LauncherInline {
 
     pub(super) fn parts(&self, query: &str) -> OverlayParts {
         let (title, item, hint) = match self {
+            Self::Calculation {
+                result,
+                weekday: Some(weekday),
+                ..
+            } => (
+                "\u{f1ec}  Calculator",
+                format!("=  {result}  ·  {weekday}"),
+                "Click/Enter  copy date    Esc  close",
+            ),
             Self::Calculation {
                 result, unit: None, ..
             } => (

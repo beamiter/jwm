@@ -63,6 +63,32 @@ impl<'a> Surface<'a> {
         }
     }
 
+    pub(super) fn rounded_label(
+        &mut self,
+        [x, y, w, h]: [f32; 4],
+        radius: f32,
+        ink: [u8; 4],
+        [fill, stroke]: [u8; 2],
+    ) {
+        let scale = self.scale;
+        for py in (y * scale).floor().max(0.) as u32..((y + h) * scale).ceil() as u32 {
+            for px in (x * scale).floor().max(0.) as u32..((x + w) * scale).ceil() as u32 {
+                if px >= self.image.1 || py >= self.image.2 {
+                    continue;
+                }
+                let dx = ((px as f32 + 0.5) / scale - x - w * 0.5).abs() - (w * 0.5 - radius);
+                let dy = ((py as f32 + 0.5) / scale - y - h * 0.5).abs() - (h * 0.5 - radius);
+                let dist = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - radius;
+                if dist > 0.5 {
+                    continue;
+                }
+                let at = ((py * self.image.1 + px) * 4) as usize;
+                self.image.0[at..at + 3].copy_from_slice(&ink[..3]);
+                self.image.0[at + 3] = if dist > -1. { stroke } else { fill };
+            }
+        }
+    }
+
     pub(super) fn label(&self, text: &str, px: f32, width: f32, ink: [u8; 4]) -> Bitmap {
         let fitted = font::fit_ui_text(text, self.font, px, (width - 1.).max(0.) as u32);
         font::render_ui_rows(&fitted, self.font, px, self.scale, ink, 0.)

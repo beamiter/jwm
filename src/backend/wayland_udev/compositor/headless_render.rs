@@ -10341,7 +10341,16 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
                 title: "Red".into(),
                 body: "#FF0000".into(),
                 caption: "100% opacity".into(),
-                color: Some([1., 0., 0., 1.]),
+                color: Some(Box::new(crate::backend::api::ClipboardColor {
+                    id: 3,
+                    rgba: [1., 0., 0., 1.],
+                    shortcuts: [true; 3],
+                    literals: [
+                        "#FF0000".into(),
+                        "rgb(255, 0, 0)".into(),
+                        "hsl(0, 100%, 50%)".into(),
+                    ],
+                })),
             }),
             ..Default::default()
         };
@@ -10390,14 +10399,21 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
             );
         }
         let detail = layout.detail_frame.expect("visible detail pane");
-        let center = (
-            (detail[0] + detail[2] * 0.5) * SCALE,
-            (detail[1] + detail[3] * 0.5) * SCALE,
-        );
-        assert_eq!(
-            compositor.system_ui_hit_test(center.0 as f64, center.1 as f64),
-            Hit::Panel
-        );
+        let center_x = (detail[0] + detail[2] * 0.5) * SCALE;
+        let color_hits = |compositor: &super::WaylandCompositor, id| {
+            let mut hits = Vec::new();
+            for y in (detail[1] * SCALE) as i32..((detail[1] + detail[3]) * SCALE) as i32 {
+                if let Hit::CopyColor(entry, format) =
+                    compositor.system_ui_hit_test(center_x as f64, y as f64)
+                {
+                    assert_eq!(entry, id);
+                    hits.push(format);
+                }
+            }
+            hits.dedup();
+            assert_eq!(hits, crate::backend::api::ColorFormat::ALL);
+        };
+        color_hits(&compositor, 3);
         let [ix, iy] = layout.items.unwrap();
         assert!(matches!(
             compositor.system_ui_hit_test(
@@ -10407,11 +10423,22 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
             Hit::Item(0, _)
         ));
         overlay.selected = Some(1);
-        overlay.picker_detail.as_mut().unwrap().color = Some([0., 0., 1., 1.]);
+        overlay.picker_detail.as_mut().unwrap().color =
+            Some(Box::new(crate::backend::api::ClipboardColor {
+                id: 4,
+                rgba: [0., 0., 1., 1.],
+                shortcuts: [true; 3],
+                literals: [
+                    "#0000FF".into(),
+                    "rgb(0, 0, 255)".into(),
+                    "hsl(240, 100%, 50%)".into(),
+                ],
+            }));
         overlay.picker_detail.as_mut().unwrap().title = "Blue".into();
         overlay.picker_detail.as_mut().unwrap().body = "#0000FF".into();
         compositor.set_system_ui(Some(overlay));
         let after = render(&mut compositor);
+        color_hits(&compositor, 4);
         assert_eq!(compositor.sysui_textures[2], cached_list);
         let mut changed = 0;
         for y in (detail[1] * SCALE) as usize..((detail[1] + detail[3]) * SCALE) as usize {

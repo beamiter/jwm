@@ -748,6 +748,17 @@ impl Jwm {
         }
     }
 
+    pub(crate) fn select_appearance_scope(
+        &mut self,
+        backend: &mut dyn Backend,
+        scope: crate::backend::api::AppearanceScope,
+    ) {
+        if self.features.system_ui.set_appearance_scope(scope) {
+            self.system_ui_query_replace = false;
+            self.sync_system_ui(backend);
+        }
+    }
+
     pub(crate) fn select_clipboard_filter(
         &mut self,
         backend: &mut dyn Backend,
@@ -851,6 +862,18 @@ impl Jwm {
         } else {
             None
         };
+        if self.features.system_ui.is_keybindings() {
+            let font_px =
+                crate::backend::compositor_font::ui_font_pixel_size(CONFIG.load().system_ui_font());
+            let scale = content_scale.unwrap_or(1.);
+            self.features.system_ui.fit_shortcuts(
+                [
+                    viewport.width as f32 / scale,
+                    viewport.height as f32 / scale,
+                ],
+                font_px,
+            );
+        }
         if self.features.system_ui.is_window_switcher() {
             use crate::backend::compositor_common::switcher_cards;
             let scale = content_scale.unwrap_or(1.);
@@ -1137,19 +1160,50 @@ impl Jwm {
                         .system_ui
                         .clipboard_scope()
                         .map(SearchScope::Clipboard)
+                })
+                .or_else(|| {
+                    self.features
+                        .system_ui
+                        .appearance_scope()
+                        .map(SearchScope::Appearance)
                 });
+            let bound = |key, mods| {
+                self.key_bindings.iter().any(|binding| {
+                    binding.key_sym == key
+                        && (binding.mask & binding_modifiers()) == mods
+                        && binding.func_opt.is_some_and(|func| {
+                            Self::opens_system_ui_panel(func) || Self::is_native_screenshot(func)
+                        })
+                })
+            };
+            let mut clipboard_detail = self
+                .features
+                .system_ui
+                .clipboard_detail(&self.features.clipboard);
+            if let Some(color) = clipboard_detail
+                .as_mut()
+                .and_then(|detail| detail.color.as_mut())
+            {
+                parts.hint.clear();
+                for (i, format) in crate::backend::api::ColorFormat::ALL
+                    .into_iter()
+                    .enumerate()
+                {
+                    color.shortcuts[i] = !bound(keys::KEY_F1 + i as u32, Mods::empty());
+                    if color.shortcuts[i] {
+                        parts
+                            .hint
+                            .push_str(&format!("F{} {}   ", i + 1, format.name()));
+                    }
+                }
+                parts
+                    .hint
+                    .push_str("Enter original   Ctrl+P pin   Ctrl+Tab filter");
+            }
             // Custom searches cannot cycle. A panel toggle or screenshot
             // binding can also own Ctrl+Tab without disabling the buttons.
             if parts.hint.contains("Ctrl+Tab ")
-                && (scope.is_none()
-                    || self.key_bindings.iter().any(|binding| {
-                        binding.key_sym == keys::KEY_Tab
-                            && (binding.mask & binding_modifiers()) == Mods::CONTROL
-                            && binding.func_opt.is_some_and(|func| {
-                                Self::opens_system_ui_panel(func)
-                                    || Self::is_native_screenshot(func)
-                            })
-                    }))
+                && (scope.is_none() || bound(keys::KEY_Tab, Mods::CONTROL))
             {
                 parts.hint = parts
                     .hint
@@ -1166,6 +1220,12 @@ impl Jwm {
                     pixels,
                 )
             });
+            if search_tabs.is_none()
+                && let Some(SearchScope::Appearance(category)) = scope
+            {
+                // Extremely narrow cards still identify the keyboard filter.
+                parts.title = format!("{} · Appearance", category.label());
+            }
             let calendar = self
                 .features
                 .system_ui
@@ -1226,6 +1286,7 @@ impl Jwm {
             };
             let switcher = self.switcher_cards();
             SystemUiOverlay {
+                shortcuts: self.features.system_ui.shortcut_rows(),
                 calendar,
                 search_tabs,
                 snap_assist: self.snap_assist_overlay(),
@@ -1247,11 +1308,7 @@ impl Jwm {
                         }
                         detail
                     })
-                    .or_else(|| {
-                        self.features
-                            .system_ui
-                            .clipboard_detail(&self.features.clipboard)
-                    }),
+                    .or(clipboard_detail),
                 query: parts.query,
                 query_prompt: self.features.system_ui.search_prompt(),
                 preview_actions,
@@ -4306,10 +4363,22 @@ impl Jwm {
                 self.sync_system_ui(backend);
                 return Ok(());
             }
-            if self.features.system_ui.is_appearance_picker()
-                && self.handle_preview_focus_key(backend, keysym, clean_state, repeat)
-            {
-                return Ok(());
+            if let Some(scope) = self.features.system_ui.appearance_scope() {
+                // Leave the preview footer and refilter in one repaint. A
+                // held shortcut must not move either the category or focus.
+                if (clean_state - Mods::SHIFT) == Mods::CONTROL
+                    && matches!(keysym, keys::KEY_Tab | keys::KEY_ISO_Left_Tab)
+                {
+                    if !repeat {
+                        let backward =
+                            clean_state.contains(Mods::SHIFT) || keysym == keys::KEY_ISO_Left_Tab;
+                        self.select_appearance_scope(backend, scope.adjacent(backward));
+                    }
+                    return Ok(());
+                }
+                if self.handle_preview_focus_key(backend, keysym, clean_state, repeat) {
+                    return Ok(());
+                }
             }
             // Configured panel toggles have priority. A word edit repeats
             // like BackSpace, but an empty field consumes the shortcut
@@ -4535,6 +4604,13 @@ impl Jwm {
                     if !repeat {
                         self.copy_selected_clipboard(backend);
                     }
+                } else if plain
+                    && !repeat
+                    && matches!(keysym, keys::KEY_F1 | keys::KEY_F2 | keys::KEY_F3)
+                {
+                    let format =
+                        crate::backend::api::ColorFormat::ALL[(keysym - keys::KEY_F1) as usize];
+                    self.copy_clipboard_color(backend, None, format);
                 } else if keysym == keys::KEY_p && clean_state == Mods::CONTROL {
                     if !repeat {
                         self.toggle_clipboard_pin(backend);
@@ -7939,6 +8015,56 @@ mod tests {
     }
 
     #[test]
+    fn appearance_scope_cycle_preserves_preview_and_respects_custom_toggles() {
+        use crate::backend::api::{
+            AppearanceScope::{All, Effects, Motion, Themes},
+            PreviewAction,
+        };
+        use crate::jwm::features::{SystemUiState, theme_preview::ThemePreview};
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let current = crate::config::CONFIG.load_full();
+        jwm.features.system_ui = SystemUiState::appearance_picker(&current);
+        jwm.features.system_ui.prefill_appearance_query("motion");
+        jwm.features.theme_preview = Some(ThemePreview::new(current.ui_theme().into(), current));
+        backend.preview_buttons_visible = true;
+        jwm.features
+            .system_ui
+            .set_preview_focus(Some(PreviewAction::Save));
+        jwm.arm_system_ui_query_replace();
+        let ctrl = Mods::CONTROL | Mods::CAPS | Mods::NUMLOCK;
+        for (key, mods, repeat, scope) in [
+            (keys::KEY_Tab, ctrl, false, Themes),
+            (keys::KEY_Tab, ctrl, true, Themes),
+            (keys::KEY_ISO_Left_Tab, ctrl, false, All),
+            (keys::KEY_Tab, ctrl | Mods::SHIFT, false, Effects),
+            (keys::KEY_Tab, ctrl | Mods::SHIFT, false, Motion),
+            (keys::KEY_Tab, Mods::empty(), false, Motion),
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, repeat);
+            assert_eq!(jwm.features.system_ui.appearance_scope(), Some(scope));
+            assert_eq!(jwm.features.system_ui.search_query(), Some("motion"));
+            assert_eq!(jwm.features.system_ui.preview_focus(), None);
+            assert!(jwm.features.theme_preview.is_some());
+            assert!(!jwm.system_ui_query_replace);
+        }
+        assert_eq!(
+            jwm.features.system_ui.selected_appearance_choice(),
+            Some("@motion:normal")
+        );
+        jwm.features.theme_preview = None;
+        jwm.features.system_ui_return_to_hub = true;
+        jwm.key_bindings.push(WMKey::new(
+            Mods::CONTROL,
+            keys::KEY_Tab,
+            Some(Jwm::control_center),
+            WMArgEnum::Int(0),
+        ));
+        dispatch_shell_test_key(&mut jwm, &mut backend, &input, keys::KEY_Tab, ctrl, false);
+        assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
     fn appearance_keyboard_focus_uses_painted_actions_without_moving_the_filtered_cursor() {
         use crate::backend::api::PreviewAction::{Keep, Revert, Save};
         use crate::jwm::features::{SystemUiState, theme_preview::ThemePreview};
@@ -8954,6 +9080,32 @@ mod tests {
             false,
         );
         assert_eq!(jwm.features.clipboard.len(), 4);
+    }
+
+    #[test]
+    fn clipboard_color_shortcuts_reject_repeat_modifiers_stale_and_non_color_rows() {
+        use crate::jwm::features::SystemUiState;
+        for key in [keys::KEY_F1, keys::KEY_F2, keys::KEY_F3] {
+            let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+            let attempted = |jwm: &Jwm| matches!(&jwm.features.system_ui, SystemUiState::ListPanel {message, ..} if message == "Could not copy color");
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::empty(), false);
+            assert!(!attempted(&jwm));
+            jwm.features.clipboard.record("#abc", 4);
+            jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+            let before = jwm.clipboard_json();
+            jwm.mark_system_ui_dirty();
+            for (mods, repeat) in [
+                (Mods::empty(), false),
+                (Mods::SHIFT, false),
+                (Mods::empty(), true),
+            ] {
+                dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, repeat);
+                assert!(!attempted(&jwm));
+            }
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::empty(), false);
+            assert!(attempted(&jwm));
+            assert_eq!(before, jwm.clipboard_json());
+        }
     }
 
     #[test]
@@ -10035,14 +10187,10 @@ mod tests {
             Some("a")
         );
 
-        jwm.features.system_ui = SystemUiState::Info {
-            title: "Repeat navigation".into(),
-            list_scroll: None,
-            lines: (0..40).map(|index| format!("Row {index}")).collect(),
-            query: String::new(),
-            matches: (0..40).collect(),
-            offset: 0,
-        };
+        jwm.features.system_ui = SystemUiState::info(
+            "Repeat navigation",
+            (0..40).map(|index| format!("Row {index}")).collect(),
+        );
         input.select(keys::KEY_Down);
         for _ in 0..2 {
             jwm.on_key_press_internal_with_repeat(&mut backend, 1, 0, true)

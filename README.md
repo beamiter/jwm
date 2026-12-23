@@ -67,6 +67,10 @@ not a new tiling paradigm and not a feature-count race.
 
 | Task | How to do it |
 | --- | --- |
+| [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and type `ctrl+alt+v`, `alt record` or `剪贴板`. |
+| [Count days or shift a date](docs/launcher.md#calendar-dates) | Press **Alt+R** and enter `date: today + 2w` or `日期：今天到明天`. **Enter** copies the result. |
+| [Copy a color](docs/clipboard.md#copy-a-color-in-another-format) | In **Ctrl+Alt+V**, select a color and use **F1** for HEX, **F2** for RGB or **F3** for HSL. **Enter** keeps the original text. |
+| [Compare appearance settings](docs/ui-theme.md#appearance-settings) | Press **Alt+F10**, then **T**. Use **Ctrl+Tab** to switch categories and **Space** to preview a choice. |
 | [Go to a setting](docs/launcher.md#find-a-control) | In **Alt+R**, search for `settings: bar size` and press **Enter**. Use the arrow keys to adjust it or **Esc** to return to your search. |
 | [Find a workspace](docs/tags-overview.md#find-a-workspace) | Open **Alt+O**, type a window title or app name, then press **Tab** to compare matches and **Enter** to switch. |
 | [Pause alerts for a meeting](docs/notifications.md#do-not-disturb) | In **Alt+F11**, press **F2** for 30 minutes of quiet. Press **Q** in the same panel to end it early. |

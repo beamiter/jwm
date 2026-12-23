@@ -1353,7 +1353,35 @@ pub enum SystemUiPicker {
     Clipboard,
 }
 
-/// Bounded, read-only content for the current picker selection. Image
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorFormat {
+    Hex,
+    Rgb,
+    Hsl,
+}
+
+impl ColorFormat {
+    pub(crate) const ALL: [Self; 3] = [Self::Hex, Self::Rgb, Self::Hsl];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Hex => "HEX",
+            Self::Rgb => "RGB",
+            Self::Hsl => "HSL",
+        }
+    }
+}
+
+/// A rendered color action belongs to the history entry, never its list position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipboardColor {
+    pub id: u64,
+    pub rgba: [f32; 4],
+    pub literals: [String; 3],
+    pub shortcuts: [bool; 3],
+}
+
+/// Bounded content for the current picker selection. Image
 /// pixels stay in the compositor's icon cache or window textures.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PickerDetail {
@@ -1361,7 +1389,7 @@ pub struct PickerDetail {
     pub title: String,
     pub body: String,
     pub caption: String,
-    pub color: Option<[f32; 4]>,
+    pub color: Option<Box<ClipboardColor>>,
 }
 
 /// One read-only presentation of an activity. The WM owns its action
@@ -1410,6 +1438,13 @@ pub struct SnapAssist {
     pub ratio: u8,
 }
 
+/// Key sequence and its action stay separate, independent of font metrics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutRow {
+    pub keys: String,
+    pub action: String,
+}
+
 /// Backend-neutral compositor UI drawn above every client. Input and policy
 /// live in JWM; backends only present this snapshot as a styled panel:
 /// headline, optional search field, list rows (one optionally highlighted),
@@ -1438,6 +1473,8 @@ pub struct SystemUiOverlay {
     pub search_tabs: Option<SearchTabs>,
     /// Six weeks of day targets and fixed navigation controls.
     pub calendar: Option<CalendarGrid>,
+    /// Friendly labels for exactly the visible shortcut lines and scroll guard.
+    pub shortcuts: Vec<ShortcutRow>,
     /// The keyboard switcher shares the list's visible indices and actions.
     pub switcher: Option<SwitcherCards>,
     pub snap_assist: Option<SnapAssist>,
@@ -1595,13 +1632,14 @@ pub use crate::backend::compositor_common::system_ui_panel::calendar::{
 };
 pub use crate::backend::compositor_common::system_ui_panel::notices::NoticeButton;
 pub use crate::backend::compositor_common::system_ui_panel::scopes::{
-    ClipboardScope, LauncherScope, SearchScope, SearchTabs,
+    AppearanceScope, ClipboardScope, LauncherScope, SearchScope, SearchTabs,
 };
 
 /// Buttons live outside the scrolling rows. Their identities are stable
 /// across scaling and independent of the keyboard selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemUiButton {
+    CopyColor(u64, ColorFormat),
     SearchScope(SearchScope),
     Calendar(CalendarAction),
     SnapRatio(u8),
@@ -1637,6 +1675,7 @@ impl SystemUiButtonState {
 /// without moving any policy into a renderer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SystemUiHitTarget {
+    CopyColor(u64, ColorFormat),
     SearchScope(SearchScope),
     Calendar(CalendarAction),
     SnapRatio(u8),
@@ -1675,6 +1714,7 @@ impl SystemUiHitTarget {
             Self::SearchScope(scope) => Some(SystemUiButton::SearchScope(scope)),
             Self::Calendar(action) => Some(SystemUiButton::Calendar(action)),
             Self::Notice(button) => Some(SystemUiButton::Notice(button)),
+            Self::CopyColor(id, format) => Some(SystemUiButton::CopyColor(id, format)),
             Self::PreviewAction(action) => Some(SystemUiButton::Preview(action)),
             _ => None,
         }

@@ -2508,6 +2508,52 @@ impl Jwm {
         Ok(())
     }
 
+    /// Resolve the selected history ID again on release. A stale frame must
+    /// never turn a click into a copy of the next color in the list.
+    pub(crate) fn copy_clipboard_color(
+        &mut self,
+        backend: &mut dyn Backend,
+        expected: Option<u64>,
+        format: crate::backend::api::ColorFormat,
+    ) {
+        use super::clipboard::{ClipboardEntry, color_literal, parse_color_literal};
+        if self.system_ui_dirty {
+            self.sync_system_ui(backend);
+            return;
+        }
+        let Some((id, _)) = self.features.system_ui.clipboard_target() else {
+            return;
+        };
+        if expected.is_some_and(|target| target != id) {
+            return;
+        }
+        let Some(ClipboardEntry::Text { text, .. }) = self.features.clipboard.entry_by_id(id)
+        else {
+            return;
+        };
+        let Some(color) = parse_color_literal(text) else {
+            return;
+        };
+        let literal = color_literal(color, format);
+        if backend.set_clipboard_text(&literal) {
+            self.record_clipboard(&literal);
+            self.close_system_ui(backend);
+            self.push_system_toast(
+                backend,
+                crate::backend::api::ToastNotification {
+                    title: format!("Color copied as {}", format.name()),
+                    timeout_ms: 1800,
+                    ..Default::default()
+                },
+            );
+        } else {
+            self.features
+                .system_ui
+                .set_clipboard_message("Could not copy color");
+            self.sync_system_ui(backend);
+        }
+    }
+
     /// Put the selected entry back on the clipboard and close the picker.
     pub(crate) fn copy_selected_clipboard(&mut self, backend: &mut dyn Backend) {
         let Some(index) = self.features.system_ui.selected_clipboard() else {

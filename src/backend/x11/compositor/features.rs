@@ -456,6 +456,7 @@ impl<C: CompositorConnection> Compositor<C> {
             .map(|geometry| geometry.panel_hit(x, y, self.system_ui.as_deref()))
         {
             Some(Hit::Panel) => SystemUiHitTarget::Panel,
+            Some(Hit::CopyColor(id, format)) => SystemUiHitTarget::CopyColor(id, format),
             Some(Hit::Notice(button)) => SystemUiHitTarget::Notice(button),
             Some(Hit::Query) => SystemUiHitTarget::Query,
             Some(Hit::SnapRatio(ratio)) => SystemUiHitTarget::SnapRatio(ratio),

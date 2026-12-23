@@ -823,6 +823,7 @@ impl Painter<'_> {
                 panel_text::Detail::sizes(&dims),
                 image.is_some(),
                 overlay.launcher_preview().is_some(),
+                self.state.buttons,
             );
             if let Some((month, origin)) = overlay.calendar.zip(layout.items) {
                 for control in month.controls(origin, &self.style, self.state.buttons) {
@@ -849,6 +850,7 @@ impl Painter<'_> {
             hit = Some(
                 HitGeometry::new(card, &layout, overlay.items.len())
                     .with_search_tabs(tabs)
+                    .with_color_buttons(detail.color_buttons)
                     .with_quiet_bar(quiet_bar)
                     .with_calendar(overlay.calendar, &layout)
                     .with_query_clear(field.clear)

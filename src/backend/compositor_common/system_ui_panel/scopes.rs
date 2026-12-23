@@ -1,4 +1,4 @@
-//! Search scopes share the launcher's and clipboard's title slot. The label sheet, hover
+//! Search scopes share the picker's title slot. The label sheet, hover
 //! effects and release targets use the same logical rectangles on every output.
 
 use super::{Control, ControlStyle, PanelContents, Rect, Size, contains, max_content_width};
@@ -80,6 +80,45 @@ impl ClipboardScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppearanceScope {
+    All,
+    Themes,
+    Text,
+    Density,
+    Surfaces,
+    Motion,
+    Effects,
+}
+
+impl AppearanceScope {
+    pub(crate) const ORDER: [Self; 7] = [
+        Self::All,
+        Self::Themes,
+        Self::Text,
+        Self::Density,
+        Self::Surfaces,
+        Self::Motion,
+        Self::Effects,
+    ];
+
+    pub(crate) fn adjacent(self, backward: bool) -> Self {
+        adjacent(&Self::ORDER, self, backward)
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Themes => "Themes",
+            Self::Text => "Text",
+            Self::Density => "Density",
+            Self::Surfaces => "Surfaces",
+            Self::Motion => "Motion",
+            Self::Effects => "Effects",
+        }
+    }
+}
+
 fn adjacent<T: Copy + Eq>(order: &[T], current: T, backward: bool) -> T {
     let index = order.iter().position(|&s| s == current).unwrap();
     let step = if backward { order.len() - 1 } else { 1 };
@@ -91,17 +130,18 @@ fn adjacent<T: Copy + Eq>(order: &[T], current: T, backward: bool) -> T {
 pub enum SearchScope {
     Launcher(LauncherScope),
     Clipboard(ClipboardScope),
+    Appearance(AppearanceScope),
 }
 
 impl SearchScope {
     const CAPACITY: usize = {
-        let launcher = LauncherScope::ORDER.len();
-        let clipboard = ClipboardScope::ORDER.len();
-        if launcher > clipboard {
-            launcher
-        } else {
-            clipboard
+        const fn larger(a: usize, b: usize) -> usize {
+            if a > b { a } else { b }
         }
+        larger(
+            larger(LauncherScope::ORDER.len(), ClipboardScope::ORDER.len()),
+            AppearanceScope::ORDER.len(),
+        )
     };
 
     fn at(self, index: usize) -> Option<Self> {
@@ -111,6 +151,10 @@ impl SearchScope {
                 .get(index)
                 .copied()
                 .map(Self::Clipboard),
+            Self::Appearance(_) => AppearanceScope::ORDER
+                .get(index)
+                .copied()
+                .map(Self::Appearance),
         }
     }
 
@@ -118,6 +162,7 @@ impl SearchScope {
         match self {
             Self::Launcher(s) => Self::Launcher(s.adjacent(backward)),
             Self::Clipboard(s) => Self::Clipboard(s.adjacent(backward)),
+            Self::Appearance(s) => Self::Appearance(s.adjacent(backward)),
         }
     }
 
@@ -125,6 +170,7 @@ impl SearchScope {
         match self {
             Self::Launcher(s) => s.label(),
             Self::Clipboard(s) => s.label(),
+            Self::Appearance(s) => s.label(),
         }
     }
 }

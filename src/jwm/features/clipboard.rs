@@ -15,7 +15,7 @@
 //! HEIC/HEIF and JPEG XL are skipped: the bundled `image` crate has no
 //! decoder for those formats.
 
-use crate::backend::api::ClipboardScope;
+use crate::backend::api::{ClipboardColor, ClipboardScope, ColorFormat};
 use crate::config::CONFIG;
 use std::collections::VecDeque;
 
@@ -250,14 +250,17 @@ impl ClipboardHistory {
         let caption = format!("{pin}{}", format_byte_size(copy.payload.payload_bytes()));
         Some(match &copy.payload {
             ClipboardEntry::Text { text, .. } => {
-                if let Some(color @ [r, g, b, a]) = parse_color_literal(text) {
-                    let [r, g, b] = [r, g, b].map(|v| (v * 255.).round() as u8);
+                if let Some(rgba) = parse_color_literal(text) {
                     PickerDetail {
                         category: "Color",
-                        title: format!("#{r:02X}{g:02X}{b:02X}"),
-                        body: format!("rgb({r}, {g}, {b})"),
-                        caption: format!("{pin}{:.0}% opacity", a * 100.),
-                        color: Some(color),
+                        caption: format!("{pin}{:.0}% opacity", rgba[3] * 100.),
+                        color: Some(Box::new(ClipboardColor {
+                            id,
+                            rgba,
+                            shortcuts: [true; 3],
+                            literals: ColorFormat::ALL.map(|format| color_literal(rgba, format)),
+                        })),
+                        ..Default::default()
                     }
                 } else {
                     PickerDetail {
@@ -510,8 +513,8 @@ pub(super) struct ClipboardRow {
 }
 
 /// Parse a standalone CSS/design color literal (`#RGB`, `#RGBA`, `#RRGGBB`,
-/// `#RRGGBBAA`, `rgb(r, g, b)`, or `rgba(r, g, b, a)`) for live Clipboard
-/// color-swatch previews. Rejects long or embedded text in O(1).
+/// `#RRGGBBAA` or comma-separated RGB(A) / HSL(A)) for live Clipboard
+/// previews. The generated function forms can be copied again.
 #[must_use]
 pub fn parse_color_literal(text: &str) -> Option<[f32; 4]> {
     let trimmed = text.trim();
@@ -565,20 +568,16 @@ pub fn parse_color_literal(text: &str) -> Option<[f32; 4]> {
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    let (inner, has_alpha) = if let Some(rest) = lower.strip_prefix("rgb(") {
-        (rest.strip_suffix(')')?, false)
-    } else if let Some(rest) = lower.strip_prefix("rgba(") {
-        (rest.strip_suffix(')')?, true)
-    } else {
-        return None;
+    let (function, args) = lower.split_once('(')?;
+    let has_alpha = match function {
+        "rgba" | "hsla" => true,
+        "rgb" | "hsl" => false,
+        _ => return None,
     };
-    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    if (!has_alpha && parts.len() != 3) || (has_alpha && parts.len() != 4) {
+    let parts: Vec<&str> = args.strip_suffix(')')?.split(',').map(str::trim).collect();
+    if parts.len() != 3 + usize::from(has_alpha) {
         return None;
     }
-    let r = parts[0].parse::<u8>().ok()?;
-    let g = parts[1].parse::<u8>().ok()?;
-    let b = parts[2].parse::<u8>().ok()?;
     let a = if has_alpha {
         let raw = parts[3].parse::<f32>().ok()?;
         if !raw.is_finite() || !(0.0..=1.0).contains(&raw) {
@@ -588,12 +587,51 @@ pub fn parse_color_literal(text: &str) -> Option<[f32; 4]> {
     } else {
         1.0
     };
-    Some([
-        f32::from(r) / 255.0,
-        f32::from(g) / 255.0,
-        f32::from(b) / 255.0,
-        a,
-    ])
+    let [r, g, b] = if matches!(function, "hsl" | "hsla") {
+        let hue = parts[0].parse::<f32>().ok()?;
+        if !hue.is_finite() {
+            return None;
+        }
+        let percent = |text: &str| {
+            let value = text.strip_suffix('%')?.parse::<f32>().ok()?;
+            (0.0..=100.).contains(&value).then_some(value / 100.)
+        };
+        super::wallpaper_colors::hsl_to_rgb([hue, percent(parts[1])?, percent(parts[2])?])
+    } else {
+        let channel = |text: &str| text.parse::<u8>().ok().map(|v| f32::from(v) / 255.);
+        [channel(parts[0])?, channel(parts[1])?, channel(parts[2])?]
+    };
+    Some([r, g, b, a])
+}
+
+/// Only HEX quantizes alpha to a byte. The function forms keep the
+/// original precision, including fully transparent colors.
+pub(super) fn color_literal([r, g, b, a]: [f32; 4], format: ColorFormat) -> String {
+    let [red, green, blue, alpha] = [r, g, b, a].map(|v| (v * 255.).round() as u8);
+    let opaque = a == 1.;
+    // Keep even a subnormal input within the 64-byte literal budget.
+    let opacity = || {
+        if a > 0. && a < 0.000001 {
+            format!("{a:e}")
+        } else {
+            a.to_string()
+        }
+    };
+    match format {
+        ColorFormat::Hex if opaque => format!("#{red:02X}{green:02X}{blue:02X}"),
+        ColorFormat::Hex => format!("#{red:02X}{green:02X}{blue:02X}{alpha:02X}"),
+        ColorFormat::Rgb if opaque => format!("rgb({red}, {green}, {blue})"),
+        ColorFormat::Rgb => format!("rgba({red}, {green}, {blue}, {})", opacity()),
+        ColorFormat::Hsl => {
+            let [h, s, l] = super::wallpaper_colors::rgb_to_hsl([r, g, b]);
+            let [h, s, l] = [h, s * 100., l * 100.].map(|v| (v * 100.).round() / 100.);
+            if opaque {
+                format!("hsl({h}, {s}%, {l}%)")
+            } else {
+                format!("hsla({h}, {s}%, {l}%, {})", opacity())
+            }
+        }
+    }
 }
 
 /// Plain content matching. Text matches a case-insensitive substring of
@@ -992,6 +1030,14 @@ impl crate::jwm::Jwm {
 
     fn refresh_open_clipboard_picker(&mut self) {
         if self.features.system_ui.is_clipboard_picker() {
+            // An external copy invalidates a held format button even if a
+            // repaint happens to preserve the highlight and its position.
+            if matches!(
+                self.features.system_ui_button_down,
+                Some(crate::backend::api::SystemUiButton::CopyColor(..))
+            ) {
+                self.features.system_ui_button_down = None;
+            }
             self.features
                 .system_ui
                 .refresh_clipboard(&self.features.clipboard);
@@ -2162,6 +2208,47 @@ mod tests {
             .find("publish_png_bytes_via_wl_copy")
             .expect("wl-copy");
         assert!(sender_at < set_at && set_at < wl_at);
+    }
+
+    #[test]
+    fn clipboard_color_formats_keep_alpha_and_canonicalize_opaque_values() {
+        let convert = |text: &str| {
+            let rgba = parse_color_literal(text).unwrap();
+            ColorFormat::ALL.map(|f| color_literal(rgba, f))
+        };
+        assert_eq!(
+            convert(" #F0a "),
+            ["#FF00AA", "rgb(255, 0, 170)", "hsl(320, 100%, 50%)"]
+        );
+        assert_eq!(
+            convert("#0000"),
+            ["#00000000", "rgba(0, 0, 0, 0)", "hsla(0, 0%, 0%, 0)"]
+        );
+        assert_eq!(
+            convert("RGBA(0, 255, 255, 0.5)"),
+            [
+                "#00FFFF80",
+                "rgba(0, 255, 255, 0.5)",
+                "hsla(180, 100%, 50%, 0.5)"
+            ]
+        );
+        assert_eq!(
+            convert("rgb(255, 255, 255)"),
+            ["#FFFFFF", "rgb(255, 255, 255)", "hsl(0, 0%, 100%)"]
+        );
+        assert_eq!(convert("HSLA(240, 100%, 50%, 0.25)")[0], "#0000FF40");
+        let tiny = convert("rgba(144, 167, 195, 1e-40)");
+        assert_eq!(parse_color_literal(&tiny[2]).unwrap()[3], 1e-40);
+        assert_eq!(parse_color_literal("hsl(NaN, 100%, 50%)"), None);
+        assert_eq!(parse_color_literal("hsla(0, 110%, 0%, 0.5)"), None);
+        assert_eq!(parse_color_literal("hsl(0, 100, 0)"), None);
+        for alpha in 0u8..=255 {
+            let original = format!("#ABCDEF{alpha:02X}");
+            let [hex, rgb, hsl] = convert(&original);
+            assert_eq!(convert(&hsl)[0], hex);
+            assert_eq!(parse_color_literal(&hex), parse_color_literal(&original));
+            assert_eq!(parse_color_literal(&rgb), parse_color_literal(&original));
+        }
     }
 
     #[test]

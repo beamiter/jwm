@@ -2766,21 +2766,8 @@ impl Jwm {
         info!("[show_keybindings]");
 
         let cfg = CONFIG.load();
-        let mut key_configs = cfg.key_configs().to_vec();
-        if let Some(fallback) = cfg.restore_preview_fallback_key() {
-            key_configs.push(fallback);
-        }
-        if let Some(fallback) = cfg.shortcut_passthrough_fallback_key() {
-            key_configs.push(fallback);
-        }
-        if let Some(fallback) = cfg.spawn_placement_fallback_key() {
-            key_configs.push(fallback);
-        }
-        key_configs.extend(cfg.media_player_fallback_keys());
-        key_configs.extend(cfg.monitor_swap_fallback_keys());
-        key_configs.extend(cfg.desktop_shell_mode_fallback_keys());
-        key_configs.extend(cfg.remote_control_fallback_keys());
-        let lines = keybinding_viewer_lines(
+        let key_configs = cfg.effective_key_configs();
+        let lines = keybinding_viewer_rows(
             &key_configs,
             cfg.tags_length(),
             &cfg.behavior().gesture_swipe,
@@ -2794,7 +2781,7 @@ impl Jwm {
             crate::jwm::features::toggles::SystemUiPointerGrab::ButtonsAndMotion,
         )?;
         self.features.system_ui =
-            crate::jwm::features::SystemUiState::info("JWM KEYBINDINGS", lines);
+            crate::jwm::features::SystemUiState::shortcut_guide("Keyboard shortcuts", lines);
         self.sync_system_ui(backend);
         Ok(())
     }
@@ -3179,10 +3166,42 @@ fn keybinding_action_desc(function: &str, argument: &crate::config::ArgumentConf
             }
             _ => "setmfact".to_string(),
         },
-        "view" | "tag" | "toggleview" | "toggletag" => match argument {
-            crate::config::ArgumentConfig::UInt(u) => format!("{} tag {}", function, u),
-            _ => function.to_string(),
+        "snap_window" => match argument {
+            crate::config::ArgumentConfig::String(direction)
+                if direction.len() <= 20
+                    && direction
+                        .bytes()
+                        .all(|c| c.is_ascii_alphabetic() || c == b'-') =>
+            {
+                format!("snap_window {}", direction.to_ascii_lowercase())
+            }
+            _ => function.to_owned(),
         },
+        "view" | "tag" | "toggleview" | "toggletag" => {
+            let crate::config::ArgumentConfig::UInt(mask) = argument else {
+                return function.to_owned();
+            };
+            let verb = match function {
+                "view" => "view",
+                "tag" => "move window to",
+                "toggleview" => "toggle view of",
+                _ => "toggle window on",
+            };
+            match *mask {
+                0 => function.to_owned(),
+                u32::MAX => format!("{verb} all workspaces"),
+                bits if bits.is_power_of_two() => {
+                    format!("{verb} workspace {}", bits.trailing_zeros() + 1)
+                }
+                bits => {
+                    let names = (0..u32::BITS)
+                        .filter(|n| bits & (1 << n) != 0)
+                        .map(|n| (n + 1).to_string())
+                        .collect::<Vec<_>>();
+                    format!("{verb} workspaces {}", names.join(", "))
+                }
+            }
+        }
         other => other.to_string(),
     }
 }
@@ -3192,15 +3211,16 @@ fn keybinding_action_desc(function: &str, argument: &crate::config::ArgumentConf
 /// any `behavior.gesture_swipe` rows (`3f left` style). An empty swipe /
 /// chord table adds nothing so the viewer stays byte-identical when those
 /// are unset.
-fn keybinding_viewer_lines(
+fn keybinding_viewer_rows(
     keys: &[crate::config::KeyConfig],
     tags_len: usize,
     gestures: &[crate::config::GestureSwipeConfig],
     modkey: &str,
     chord: &crate::config::ChordConfig,
-) -> Vec<String> {
+) -> Vec<crate::backend::api::ShortcutRow> {
+    use crate::backend::api::ShortcutRow;
     let modkey = if modkey.is_empty() { "Mod1" } else { modkey };
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
     for kc in keys {
         let mods = kc.modifier.join("+");
         let shortcut = if mods.is_empty() {
@@ -3209,7 +3229,10 @@ fn keybinding_viewer_lines(
             format!("{}+{}", mods, kc.key)
         };
         let desc = keybinding_action_desc(&kc.function, &kc.argument);
-        lines.push(format!("{:<28} {}", shortcut, desc));
+        lines.push(ShortcutRow {
+            keys: shortcut,
+            action: desc,
+        });
     }
 
     let tag_count = tags_len.clamp(1, 9);
@@ -3220,10 +3243,10 @@ fn keybinding_viewer_lines(
         ("+Ctrl", "toggle view tag"),
         ("+Ctrl+Shift", "toggle tag"),
     ] {
-        lines.push(format!(
-            "{:<28} {action} 1-{tag_count}",
-            format!("{modkey}{modifiers}+{tag_keys}"),
-        ));
+        lines.push(ShortcutRow {
+            keys: format!("{modkey}{modifiers}+{tag_keys}"),
+            action: format!("{action} 1-{tag_count}"),
+        });
     }
     // Zero is not generated by Config::get_keys. Any configured all-tag
     // binding already appears above, with its actual modifier and action.
@@ -3244,21 +3267,41 @@ fn keybinding_viewer_lines(
             };
             let shortcut = format!("{leader} then {second}");
             let desc = keybinding_action_desc(&binding.function, &binding.argument);
-            lines.push(format!("{:<28} {}", shortcut, desc));
+            lines.push(ShortcutRow {
+                keys: shortcut,
+                action: desc,
+            });
         }
     }
 
     for g in gestures {
         let shortcut = format!("{}f {}", g.fingers, g.direction);
         let desc = keybinding_action_desc(&g.function, &g.argument);
-        lines.push(format!("{:<28} {}", shortcut, desc));
+        lines.push(ShortcutRow {
+            keys: shortcut,
+            action: desc,
+        });
     }
     lines
 }
 
 #[cfg(test)]
 mod keybinding_viewer_tests {
-    use super::{keybinding_action_desc, keybinding_viewer_lines};
+    use super::{keybinding_action_desc, keybinding_viewer_rows};
+
+    // Check the original text representation independently of compositor labels.
+    fn keybinding_viewer_lines(
+        keys: &[KeyConfig],
+        tags_len: usize,
+        gestures: &[GestureSwipeConfig],
+        modkey: &str,
+        chord: &ChordConfig,
+    ) -> Vec<String> {
+        keybinding_viewer_rows(keys, tags_len, gestures, modkey, chord)
+            .iter()
+            .map(|row| row.plain_text())
+            .collect()
+    }
     use crate::config::{ArgumentConfig, ChordConfig, GestureSwipeConfig, KeyConfig};
 
     fn sample_key() -> KeyConfig {
@@ -3320,6 +3363,30 @@ mod keybinding_viewer_tests {
                     .all(|line| line.ends_with(&format!("1-{expected}")))
             );
             assert!(lines.iter().all(|line| !line.contains("+0")));
+        }
+    }
+
+    #[test]
+    fn shortcut_guide_explains_workspace_masks_and_snap_directions() {
+        use ArgumentConfig::{String as Text, UInt};
+        assert_eq!(
+            keybinding_action_desc("view", &UInt(u32::MAX)),
+            "view all workspaces"
+        );
+        assert_eq!(
+            keybinding_action_desc("tag", &UInt(u32::MAX)),
+            "move window to all workspaces"
+        );
+        assert_eq!(keybinding_action_desc("view", &UInt(4)), "view workspace 3");
+        assert_eq!(
+            keybinding_action_desc("tag", &UInt(5)),
+            "move window to workspaces 1, 3"
+        );
+        for direction in ["left", "right", "maximize"] {
+            assert_eq!(
+                keybinding_action_desc("snap_window", &Text(direction.into())),
+                format!("snap_window {direction}")
+            );
         }
     }
 

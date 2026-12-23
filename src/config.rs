@@ -4181,9 +4181,23 @@ impl Config {
     }
 
     pub fn get_keys(&self) -> Vec<WMKey> {
-        let mut keys = self.configured_keys();
-        self.append_fallback_keys(&mut keys);
+        let mut keys = self.compile_keys(|_| {});
         keys.extend(self.tag_bindings());
+        keys
+    }
+
+    /// Use the same accepted bindings as dispatch, including migrations and
+    /// fallbacks. The guide summarizes generated workspace keys separately.
+    pub(crate) fn effective_key_configs(&self) -> Vec<KeyConfig> {
+        let mut configs = Vec::with_capacity(self.key_configs().len());
+        self.compile_keys(|config| configs.push(config.clone()));
+        configs
+    }
+
+    // Only the guide needs source labels. Runtime key grabs never clone them.
+    fn compile_keys(&self, mut accepted: impl FnMut(&KeyConfig)) -> Vec<WMKey> {
+        let mut keys = self.configured_keys(&mut accepted);
+        self.append_fallback_keys(&mut keys, accepted);
         keys
     }
 
@@ -4191,7 +4205,7 @@ impl Config {
         (0..self.tags_length()).flat_map(|i| self.generate_tag_keys(i))
     }
 
-    fn configured_keys(&self) -> Vec<WMKey> {
+    fn configured_keys(&self, mut accepted: impl FnMut(&KeyConfig)) -> Vec<WMKey> {
         let mut keys = Vec::new();
 
         let chord_is_occupied = |modifiers: Mods, key: &str| {
@@ -4244,13 +4258,14 @@ impl Config {
             };
             let effective = migrated.as_ref().unwrap_or(key_config);
             if let Some(key) = self.convert_key_config(effective) {
+                accepted(effective);
                 keys.push(key);
             }
         }
         keys
     }
 
-    fn append_fallback_keys(&self, keys: &mut Vec<WMKey>) {
+    fn append_fallback_keys(&self, keys: &mut Vec<WMKey>, mut accepted: impl FnMut(&KeyConfig)) {
         // Existing config files contain a full snapshot of the key list, so
         // newly introduced defaults are not picked up automatically. Add the
         // recorder binding only when the user has neither configured the
@@ -4280,6 +4295,7 @@ impl Config {
                     log::info!(
                         "[config] legacy key list detected; enabling audio recorder on Alt+Ctrl+M"
                     );
+                    accepted(&fallback);
                     keys.push(binding);
                 }
             }
@@ -4311,6 +4327,7 @@ impl Config {
                     log::info!(
                         "[config] legacy key list detected; enabling display layout on Alt+Ctrl+O"
                     );
+                    accepted(&fallback);
                     keys.push(binding);
                 }
             }
@@ -4340,6 +4357,7 @@ impl Config {
                     log::info!(
                         "[config] legacy key list detected; enabling tags overview on Alt+O"
                     );
+                    accepted(&fallback);
                     keys.push(binding);
                 }
             }
@@ -4379,6 +4397,7 @@ impl Config {
                     log::info!(
                         "[config] legacy key list detected; enabling monitor lock on Alt+Ctrl+Shift+Escape"
                     );
+                    accepted(&fallback);
                     keys.push(binding);
                 }
             }
@@ -4387,43 +4406,22 @@ impl Config {
             && let Some(binding) = self.convert_key_config(&fallback)
         {
             log::info!("[config] legacy key list detected; enabling restore preview on Alt+Ctrl+N");
+            accepted(&fallback);
             keys.push(binding);
-        }
-        if let Some(fallback) = self.shortcut_passthrough_fallback_key()
-            && let Some(binding) = self.convert_key_config(&fallback)
-        {
-            keys.push(binding);
-        }
-        if let Some(fallback) = self.spawn_placement_fallback_key()
-            && let Some(binding) = self.convert_key_config(&fallback)
-        {
-            keys.push(binding);
-        }
-        for fallback in self.media_player_fallback_keys() {
-            if let Some(binding) = self.convert_key_config(&fallback) {
-                keys.push(binding);
-            }
-        }
-        for fallback in self.monitor_swap_fallback_keys() {
-            if let Some(binding) = self.convert_key_config(&fallback) {
-                keys.push(binding);
-            }
         }
         for fallback in self
-            .eva_toggle_fallback_keys()
+            .shortcut_passthrough_fallback_key()
             .into_iter()
+            .chain(self.spawn_placement_fallback_key())
+            .chain(self.media_player_fallback_keys())
+            .chain(self.monitor_swap_fallback_keys())
+            .chain(self.eva_toggle_fallback_keys())
             .chain(self.eva_wake_toggle_fallback_keys())
-        {
-            if let Some(binding) = self.convert_key_config(&fallback) {
-                keys.push(binding);
-            }
-        }
-        for fallback in self
-            .desktop_shell_mode_fallback_keys()
-            .into_iter()
+            .chain(self.desktop_shell_mode_fallback_keys())
             .chain(self.remote_control_fallback_keys())
         {
             if let Some(binding) = self.convert_key_config(&fallback) {
+                accepted(&fallback);
                 keys.push(binding);
             }
         }
@@ -6762,7 +6760,7 @@ fn template_with_added_shortcuts(
     };
     let identity = |mask: Mods, sym| ((mask & !(Mods::CAPS | Mods::NUMLOCK)).bits(), sym);
     let mut occupied: std::collections::HashSet<_> = next
-        .configured_keys()
+        .configured_keys(|_| {})
         .into_iter()
         .chain(next.tag_bindings())
         .map(|key| identity(key.mask, key.key_sym))
@@ -11476,6 +11474,42 @@ argument = ["duplicate"]
     }
 
     #[test]
+    fn effective_key_configs_follow_dispatch_order_except_for_generated_tag_keys() {
+        let mut cfg = Config::default();
+        cfg.inner.keybindings.keys.retain(|key| {
+            !matches!(
+                key.function.as_str(),
+                "toggle_audio_recording"
+                    | "monitor_layout"
+                    | "toggle_tags_overview"
+                    | "lock_monitor"
+            )
+        });
+        cfg.inner.keybindings.keys.push(KeyConfig {
+            modifier: vec!["Mod1".into()],
+            key: "not_a_keysym".into(),
+            function: "spawn".into(),
+            argument: ArgumentConfig::StringVec(vec!["true".into()]),
+        });
+
+        let guide = cfg.effective_key_configs();
+        assert!(!guide.iter().any(|key| key.key == "not_a_keysym"));
+        let keys = cfg.get_keys();
+        assert_eq!(guide.len() + cfg.tag_bindings().count(), keys.len());
+        for (source, runtime) in guide.iter().zip(&keys) {
+            let displayed = cfg.convert_key_config(source).expect("valid shortcut");
+            assert_eq!(
+                (displayed.mask, displayed.key_sym),
+                (runtime.mask, runtime.key_sym)
+            );
+            assert!(std::ptr::fn_addr_eq(
+                displayed.func_opt.unwrap(),
+                runtime.func_opt.unwrap()
+            ));
+        }
+    }
+
+    #[test]
     fn legacy_key_list_gets_non_conflicting_audio_recording_fallback() {
         let mut cfg = Config::default();
         cfg.inner
@@ -11483,6 +11517,16 @@ argument = ["duplicate"]
             .keys
             .retain(|key| key.function != "toggle_audio_recording");
 
+        let guide = cfg.effective_key_configs();
+        let audio = guide
+            .iter()
+            .find(|key| key.function == "toggle_audio_recording")
+            .unwrap();
+        assert_eq!(audio.key, "m");
+        assert_eq!(
+            cfg.parse_modifiers(&audio.modifier),
+            Mods::ALT | Mods::CONTROL
+        );
         let key_sym = cfg.parse_keysym("m").unwrap();
         let keys = cfg.get_keys();
         assert!(
@@ -11505,6 +11549,15 @@ argument = ["duplicate"]
             argument: ArgumentConfig::StringVec(vec!["true".into()]),
         });
 
+        let guide = cfg.effective_key_configs();
+        assert!(
+            !guide
+                .iter()
+                .any(|key| key.function == "toggle_audio_recording")
+        );
+        assert!(guide.iter().any(|key| key.function == "spawn"
+            && key.key == "m"
+            && cfg.parse_modifiers(&key.modifier) == (Mods::ALT | Mods::CONTROL)));
         let key_sym = cfg.parse_keysym("m").unwrap();
         let matches = cfg
             .get_keys()
@@ -11662,6 +11715,17 @@ argument = ["duplicate"]
             .unwrap()
             .modifier = vec!["Mod1".into(), "Shift".into()];
 
+        let guide = config.effective_key_configs();
+        for (action, key) in [("togglescratchpad", "c"), ("togglesticky", "s")] {
+            let binding = guide
+                .iter()
+                .find(|binding| binding.function == action && binding.key == key)
+                .unwrap();
+            assert_eq!(
+                config.parse_modifiers(&binding.modifier),
+                Mods::ALT | Mods::CONTROL
+            );
+        }
         let c = config.parse_keysym("c").unwrap();
         let s = config.parse_keysym("s").unwrap();
         let keys = config.get_keys();

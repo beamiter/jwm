@@ -1,7 +1,7 @@
 //! The appearance catalog stays independent of the filtered viewport. Only
 //! the preset key crosses the preview boundary, never a displayed row number.
 use super::{ListKind, ListRow, RowData, SystemUiState};
-use crate::backend::api::PreviewAction;
+use crate::backend::api::{AppearanceScope, PreviewAction};
 use crate::config::{Config, KNOWN_UI_THEMES};
 use crate::jwm::features::theme_preview::{PRESETS, matches_choice};
 
@@ -33,15 +33,56 @@ fn aliases(key: &str) -> &'static str {
     }
 }
 
+const CURRENT: &str = "  [current]";
+
 fn matches_filter(key: &str, label: &str, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
     // The badge is not a keyword. A preview must not remove its own result.
-    let label = label.trim_end_matches("  [current]").to_lowercase();
+    let label = label.trim_end_matches(CURRENT).to_lowercase();
     query
         .split_whitespace()
         .all(|word| key.contains(word) || label.contains(word) || aliases(key).contains(word))
+}
+
+/// Scope decisions use canonical keys, independent of labels and badges.
+/// The three preview decisions remain at the end of All and in the footer.
+fn category(key: &str) -> AppearanceScope {
+    match key.split_once(':').map_or(key, |(prefix, _)| prefix) {
+        "@font" => AppearanceScope::Text,
+        "@density" => AppearanceScope::Density,
+        "@surface" | "@control-center" => AppearanceScope::Surfaces,
+        "@motion" => AppearanceScope::Motion,
+        "@effects" => AppearanceScope::Effects,
+        _ if KNOWN_UI_THEMES.contains(&key) => AppearanceScope::Themes,
+        _ => AppearanceScope::All,
+    }
+}
+
+/// Leave room for the current badge on narrow cards. Only the visible
+/// rows lose redundant category names. Search still uses the full catalog.
+fn scoped_row(row: &ListRow, scope: AppearanceScope) -> ListRow {
+    let mut row = row.clone();
+    if scope != AppearanceScope::All
+        && let Some((_, choice)) = row.text.split_once(" · ")
+    {
+        let badge = if choice.ends_with(CURRENT) {
+            CURRENT
+        } else {
+            ""
+        };
+        row.text = match row.key.as_str() {
+            "@control-center:solid" => format!("Control Center · Solid{badge}"),
+            "@control-center:theme" => format!("Control Center · Theme{badge}"),
+            key if key.starts_with("@surface:") => {
+                let opacity = choice.split_once(" · ").map_or(choice, |(value, _)| value);
+                format!("Opacity · {opacity}{badge}")
+            }
+            _ => choice.to_owned(),
+        };
+    }
+    row
 }
 
 fn catalog(config: &Config) -> Vec<ListRow> {
@@ -66,7 +107,7 @@ fn catalog(config: &Config) -> Vec<ListRow> {
                 format!("Theme · {name}")
             };
             if matches_choice(&values, key) {
-                text.push_str("  [current]");
+                text.push_str(CURRENT);
             }
             ListRow {
                 key: key.into(),
@@ -87,6 +128,8 @@ impl SystemUiState {
         Self::ListPanel {
             list_scroll: None,
             kind: ListKind::Appearance {
+                scope: AppearanceScope::All,
+                remembered: [None; AppearanceScope::ORDER.len()],
                 visible_rows: 12,
                 focus: None,
             },
@@ -97,18 +140,37 @@ impl SystemUiState {
             message: config.appearance_persistence_label().into(),
             prompt: None,
             query: String::new(),
-            empty: "No matching settings · Ctrl+U clears the search".into(),
+            empty: "No matching settings · Ctrl+U clear".into(),
         }
     }
 
     pub(crate) fn is_appearance_picker(&self) -> bool {
-        matches!(
-            self,
+        self.appearance_scope().is_some()
+    }
+
+    pub(crate) fn appearance_scope(&self) -> Option<AppearanceScope> {
+        match self {
             Self::ListPanel {
-                kind: ListKind::Appearance { .. },
+                kind: ListKind::Appearance { scope, .. },
                 ..
-            }
-        )
+            } => Some(*scope),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_appearance_scope(&mut self, next: AppearanceScope) -> bool {
+        if let Self::ListPanel {
+            kind: ListKind::Appearance { scope, focus, .. },
+            ..
+        } = self
+            && *scope != next
+        {
+            *scope = next;
+            *focus = None;
+            self.refresh_matches();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn preview_focus(&self) -> Option<PreviewAction> {
@@ -194,7 +256,9 @@ impl SystemUiState {
 
     pub(super) fn filter_appearance(&mut self) {
         let Self::ListPanel {
-            kind: ListKind::Appearance { .. },
+            kind: ListKind::Appearance {
+                scope, remembered, ..
+            },
             rows,
             selected,
             source_rows: Some(source),
@@ -204,17 +268,28 @@ impl SystemUiState {
         else {
             return;
         };
-        let previous = rows.get(*selected).map(|row| row.key.clone());
+        // A query can leave several consecutive categories empty. Keep the
+        // last key in each one, including All, until a real row replaces it.
+        const { assert!(KNOWN_UI_THEMES.len() + PRESETS.len() <= u8::MAX as usize) };
+        if let Some(previous) = rows.get(*selected)
+            && let Some(index) = source.iter().position(|row| row.key == previous.key)
+        {
+            remembered[AppearanceScope::All as usize] = Some(index as u8);
+            remembered[category(&previous.key) as usize] = Some(index as u8);
+        }
         let query = query.to_lowercase();
         rows.clear();
-        for row in source.iter() {
-            if matches_filter(&row.key, &row.text, &query) {
-                rows.push(row.clone());
+        *selected = 0;
+        for (index, row) in source.iter().enumerate() {
+            if (*scope == AppearanceScope::All || category(&row.key) == *scope)
+                && matches_filter(&row.key, &row.text, &query)
+            {
+                if remembered[*scope as usize] == Some(index as u8) {
+                    *selected = rows.len();
+                }
+                rows.push(scoped_row(row, *scope));
             }
         }
-        *selected = previous
-            .and_then(|key| rows.iter().position(|row| row.key == key))
-            .unwrap_or(0);
     }
 }
 
@@ -227,6 +302,84 @@ mod tests {
         for ch in query.chars() {
             panel.push_char(ch);
         }
+    }
+
+    #[test]
+    fn appearance_scopes_cover_the_catalog_and_leave_decisions_in_all() {
+        use AppearanceScope::*;
+        let mut panel = SystemUiState::appearance_picker(&Config::default());
+        assert_eq!(panel.appearance_scope(), Some(All));
+        assert!(!panel.set_appearance_scope(All));
+        let mut total = 0;
+        for (scope, count) in [
+            (Themes, KNOWN_UI_THEMES.len()),
+            (Text, 4),
+            (Density, 3),
+            (Surfaces, 5),
+            (Motion, 2),
+            (Effects, 3),
+        ] {
+            assert!(panel.set_appearance_scope(scope));
+            let parts = panel.overlay_parts();
+            assert_eq!(parts.scroll.unwrap().total, count);
+            assert_eq!(panel.visible_row_target(count), None);
+            assert!(parts.hint.contains("Ctrl+Tab category"));
+            total += count;
+        }
+        assert_eq!(total + 3, KNOWN_UI_THEMES.len() + PRESETS.len());
+        assert!(panel.set_appearance_scope(All));
+        assert!(panel.jump_selection(true));
+        assert_eq!(panel.selected_appearance_choice(), Some("@cancel"));
+        assert!(!SystemUiState::theme_picker("glass").set_appearance_scope(Text));
+    }
+
+    #[test]
+    fn appearance_scope_keeps_each_choice_through_preview_and_empty_search() {
+        use AppearanceScope::*;
+        let mut config = Config::default();
+        let mut panel = SystemUiState::appearance_picker(&config);
+        panel.set_appearance_scope(Surfaces);
+        type_query(&mut panel, "authored");
+        assert_eq!(panel.overlay_parts().items[0], "Opacity · 100%  [current]");
+        panel.clear_search_query();
+        panel.select_visible_row(3).unwrap();
+        assert_eq!(
+            panel.selected_appearance_choice(),
+            Some("@control-center:solid")
+        );
+        panel.set_appearance_scope(Text);
+        panel.select_visible_row(2).unwrap();
+        config
+            .set_values(&changes_for_choice("@font:18").unwrap())
+            .unwrap();
+        panel.refresh_appearance(&config, "Preview");
+        assert!(panel.overlay_parts().items[2].contains("[current]"));
+        type_query(&mut panel, "字体");
+        panel.set_preview_focus(Some(PreviewAction::Keep));
+        for scope in [Density, Surfaces] {
+            assert!(panel.set_appearance_scope(scope));
+            assert_eq!(panel.search_query(), Some("字体"));
+            assert_eq!(panel.preview_focus(), None);
+            assert_eq!(panel.selected_appearance_choice(), None);
+            assert_eq!(panel.select_visible_row(0), None);
+            assert!(panel.overlay_parts().items[1].contains("Preview"));
+        }
+        panel.set_appearance_scope(Text);
+        assert_eq!(panel.selected_appearance_choice(), Some("@font:18"));
+        panel.set_appearance_scope(Surfaces);
+        panel.clear_search_query();
+        assert_eq!(panel.overlay_parts().scroll.unwrap().total, 5);
+        assert_eq!(
+            panel.selected_appearance_choice(),
+            Some("@control-center:solid")
+        );
+        panel.set_appearance_scope(All);
+        assert_eq!(
+            panel.selected_appearance_choice(),
+            Some("@control-center:solid")
+        );
+        panel.set_appearance_scope(Text);
+        assert_eq!(panel.selected_appearance_choice(), Some("@font:18"));
     }
 
     #[test]

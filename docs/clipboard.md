@@ -12,8 +12,7 @@ is unavailable, an asterisk marks a pinned copy.
 On wider displays, use the arrow keys to preview a copy beside the list.
 The detail pane preserves line breaks and indentation in a short excerpt.
 Searching brings the matching passage into view, including matches deep
-inside a long copy. A color literal shows a swatch, hex, RGB and opacity.
-Images show a larger thumbnail when available. The preview is read-only.
+inside a long copy. Images show a larger thumbnail when available.
 Click a row or press `Enter` to copy the full original.
 
 | Key | Action |
@@ -25,11 +24,31 @@ Click a row or press `Enter` to copy the full original.
 | `Ctrl+BackSpace` or `Ctrl+W` | delete the last word and trailing spaces |
 | `Ctrl+U` | clear the filter and show the full history |
 | `Enter` / keypad `Enter` / left click | copy the entry back |
+| `F1` / `F2` / `F3` | copy the selected color as HEX / RGB / HSL |
 | `Ctrl+P` / right click on a row | pin or unpin a copy for this session |
 | `Delete` / middle click | forget the selected (or pointed) entry |
 | `Ctrl+Shift+Delete`, then `Enter` | clear unpinned copies across the whole history and keep pins |
 | `Ctrl+Delete`, then `Enter` | clear the whole history, including pins and filtered-out entries |
 | `Esc` or `Alt+Ctrl+V` | close — the key that opened the list also dismisses it |
+
+## Copy a color in another format
+
+Select a standalone color to see its swatch and opacity. Click one of
+the three values under the swatch, or use **F1** for HEX, **F2** for RGB
+or **F3** for HSL. The keys also work when the screen is too narrow for
+the preview. A custom panel or screenshot shortcut takes precedence.
+
+For example, select `rgba(255, 0, 0, 0.5)` and press **F1** to copy
+`#FF000080`, or **F3** to copy `hsla(0, 100%, 50%, 0.5)`. HEX rounds
+opacity to the nearest byte. RGB and HSL include alpha for translucent
+and fully transparent colors. The picker accepts three, four, six or
+eight hex digits after `#`, comma-separated RGB(A) with integer channels,
+and HSL(A) with numeric degrees and percentage saturation and lightness.
+
+A successful conversion closes the picker and records the result in
+history. The original follows the usual retention rules. Press and release
+on the same format to copy it. Moving to another format, typing or a new
+clipboard entry arriving during the click cancels it.
 
 ## Keep a copy handy
 

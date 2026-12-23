@@ -411,6 +411,51 @@ def run_case(binary, backend, work, children):
     xdo("key", "Escape")
     wait(lambda: not panel(), "close calendar")
 
+    # A lookup in the shortcut guide is read-only even if Enter is pressed.
+    xdo("key", "alt+shift+slash")
+    wait(lambda: panel() == "keybindings", "shortcut guide")
+    xdo("key", "End", "Page_Up", "Home")
+    xdo("type", "--clearmodifiers", "--delay", 40, "ctrl+alt+v")
+    xdo("key", "Return")
+    require(panel() == "keybindings", "shortcut lookup dismissed the guide")
+    xdo("key", "ctrl+u", "Escape")
+    wait(lambda: not panel(), "close shortcut guide")
+
+    # Changing category preserves the last selection, without applying it.
+    initial_font = query("get_ui_theme")["font"]
+    xdo("key", "alt+F10")
+    wait(lambda: panel() == "control_center", "open hub for appearance")
+    xdo("key", "t")
+    wait(lambda: panel() == "theme_picker", "appearance")
+    xdo("key", "ctrl+Tab", "ctrl+Tab", "Down")
+    wait(lambda: query("get_ui_theme")["appearance_selection"] == "@font:14", "font choice")
+    xdo("key", "ctrl+Tab")
+    wait(lambda: query("get_ui_theme")["appearance_selection"] == "@density:compact", "density")
+    xdo("key", "ctrl+shift+Tab")
+    wait(lambda: query("get_ui_theme")["appearance_selection"] == "@font:14", "restored font choice")
+    require(query("get_ui_theme")["font"] == initial_font, "changed font without previewing")
+    xdo("key", "Escape", "Escape")
+    wait(lambda: not panel(), "close appearance")
+
+    def newest():
+        return query("get_clipboard")["entries"][0]["preview"]
+
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "date calculator")
+    xdo("type", "--clearmodifiers", "--delay", 40, "date: 2023-02-29")
+    xdo("key", "Return")
+    require(panel() == "launcher" and newest() in expected, "invalid date replaced clipboard")
+    xdo("key", "ctrl+u")
+    xdo("type", "--clearmodifiers", "--delay", 40, "date: 2024-03-01 - 1d")
+    xdo("key", "Return")
+    wait(lambda: not panel() and newest() == "2024-02-29", "calendar arithmetic")
+
+    FIXTURE.command(ipc, "clipboard_record", {"text": "rgba(255, 0, 0, 0.5)"})
+    xdo("key", "ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "color actions")
+    xdo("key", "F1")
+    wait(lambda: not panel() and newest() == "#FF000080", "HEX with alpha")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -422,7 +467,8 @@ def main():
             try:
                 run_case(args.jwm.resolve(), backend, Path(tmp), children)
                 print(f"PASS {backend} focus, tabs, workspace search, switcher, Expose, "
-                      "launcher, controls, layouts, timed quiet and calendar")
+                      "launcher, controls, layouts, timed quiet, calendar, shortcuts, "
+                      "appearance, date arithmetic and clipboard colors")
             except Exception:
                 log = Path(tmp) / "jwm.log"
                 if log.exists():

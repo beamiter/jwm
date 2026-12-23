@@ -175,6 +175,12 @@ impl PickerLabels {
     }
 }
 
+/// Shared by the shortcut guide texture and compositor drawn digit keys.
+pub(super) const KEYCAP_ALPHA: [u8; 2] = [19, 51];
+pub(super) fn keycap_radius(height: f32) -> f32 {
+    (height * 0.24).round()
+}
+
 impl Placement {
     pub(crate) fn keycaps(
         &self,
@@ -192,9 +198,9 @@ impl Placement {
                     width,
                     height,
                 ],
-                radius: (height * 0.24).round(),
-                fill: ink(0.075),
-                stroke: Some(ink(0.20)),
+                radius: keycap_radius(height),
+                fill: ink(KEYCAP_ALPHA[0] as f32 / 255.),
+                stroke: Some(ink(KEYCAP_ALPHA[1] as f32 / 255.)),
             })
     }
 }
@@ -330,7 +336,18 @@ mod tests {
 
     #[test]
     fn clipboard_search_tabs_use_the_same_hit_map_in_compact_and_wide_layouts() {
-        use crate::backend::api::{ClipboardScope, SearchScope::Clipboard, SearchTabs};
+        use crate::backend::api::{ClipboardScope, SearchScope::Clipboard};
+        check_search_tabs(&ClipboardScope::ORDER.map(Clipboard));
+    }
+
+    #[test]
+    fn appearance_search_tabs_use_the_same_hit_map_in_compact_and_wide_layouts() {
+        use crate::backend::api::{AppearanceScope, SearchScope::Appearance};
+        check_search_tabs(&AppearanceScope::ORDER.map(Appearance));
+    }
+
+    fn check_search_tabs(order: &[crate::backend::api::SearchScope]) {
+        use crate::backend::api::SearchTabs;
         use ui_theme::UiTheme;
         let font = "monospace 11";
         for (screen, px, scale, theme) in [
@@ -338,8 +355,8 @@ mod tests {
             (360., 22., 1.5, UiTheme::Glass),
         ] {
             let mut previous = None;
-            for active in ClipboardScope::ORDER {
-                let tabs = SearchTabs::new(Clipboard(active), screen, font, px).unwrap();
+            for (i, &active) in order.iter().enumerate() {
+                let tabs = SearchTabs::new(active, screen, font, px).unwrap();
                 let (_, tw, th) = scope_labels(tabs, font, scale, theme.palette()).unwrap();
                 let sizes = panel::SectionSizes {
                     title: tabs.size,
@@ -356,9 +373,13 @@ mod tests {
                     panel::HitGeometry::new(card, &layout, 0).with_search_tabs(Some(placed));
                 let buttons: Vec<_> = tabs.buttons(layout.title).collect();
                 let expected = if screen == 360. {
-                    vec![active.adjacent(true), active, active.adjacent(false)]
+                    vec![
+                        order[(i + order.len() - 1) % order.len()],
+                        active,
+                        order[(i + 1) % order.len()],
+                    ]
                 } else {
-                    ClipboardScope::ORDER.to_vec()
+                    order.to_vec()
                 };
                 assert_eq!(buttons.len(), expected.len());
                 let rects: Vec<_> = buttons.iter().map(|b| b.2).collect();
@@ -368,7 +389,7 @@ mod tests {
                 for ((_, _, [x, y, width, height]), target) in buttons.into_iter().zip(expected) {
                     assert_eq!(
                         geometry.hit_test((x + 0.5 * width).into(), (y + 0.5 * height).into()),
-                        panel::Hit::SearchScope(Clipboard(target)),
+                        panel::Hit::SearchScope(target),
                     );
                 }
             }

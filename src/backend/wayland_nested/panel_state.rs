@@ -120,6 +120,7 @@ impl PanelState {
             Hit::Calendar(action) => SystemUiHitTarget::Calendar(action),
             Hit::SearchScope(scope) => SystemUiHitTarget::SearchScope(scope),
             Hit::PreviewAction(action) => SystemUiHitTarget::PreviewAction(action),
+            Hit::CopyColor(id, format) => SystemUiHitTarget::CopyColor(id, format),
             Hit::Notice(button) => SystemUiHitTarget::Notice(button),
             Hit::Scrollbar(t) => SystemUiHitTarget::Scrollbar(t),
         }

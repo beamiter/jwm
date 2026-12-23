@@ -131,6 +131,40 @@ pub(crate) struct ListBands {
     pub(crate) hint: bool,
 }
 
+/// Size the guide once in logical pixels, including the split into two
+/// lines on a narrow display. Paging and pointer scroll use this pitch too.
+pub(crate) struct ShortcutLayout {
+    pub(crate) width: f32,
+    pub(crate) pitch: f32,
+    pub(crate) stacked: bool,
+    pub(crate) capacity: usize,
+}
+
+impl ShortcutLayout {
+    pub(crate) fn new([w, h]: [f32; 2], size: f32) -> Self {
+        let bands = ListBands {
+            title: true,
+            query: true,
+            preview_actions: false,
+            hint: true,
+        };
+        let ui = ui_theme::palette();
+        let available = bands.available_height(h, size, ui);
+        let width =
+            (max_content_width(w) as f32).min((size * 36. / WIDTH_STEP).ceil() * WIDTH_STEP);
+        let stacked = width < size * 27.;
+        let row = ui.semantic_tokens().list_row_height(size, f32::MAX, 1);
+        let pitch = if stacked { row + size.ceil() + 6. } else { row };
+        let capacity = ((available / pitch.max(1.)).floor() as usize).clamp(1, 28);
+        Self {
+            width,
+            pitch,
+            stacked,
+            capacity,
+        }
+    }
+}
+
 impl ListBands {
     pub(crate) fn available_height(&self, height: f32, size: f32, ui: &ui_theme::UiPalette) -> f32 {
         // Keep the header and Dock clear on a desktop. Short outputs can
@@ -1061,6 +1095,13 @@ pub(crate) fn lock_card_origin(viewport: Rect, panel_w: f32, panel_h: f32) -> [f
     [vx + (vw - pw).max(0.0) * 0.5, vy + (vh - ph).max(0.0) * 0.5]
 }
 
+/// Hit targets from the last painted color preview, keyed to its copy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ColorButtons {
+    pub(crate) id: u64,
+    pub(crate) rects: [Rect; 3],
+}
+
 /// The input geometry paired with one painted card frame.
 ///
 /// This is cached by each compositor after layout. Pointer handling then asks
@@ -1085,6 +1126,7 @@ pub(crate) struct HitGeometry {
     query_field: Option<Rect>,
     query_clear: bool,
     preview_buttons: Option<PreviewButtons>,
+    color_buttons: Option<ColorButtons>,
     search_tabs: Option<scopes::PlacedTabs>,
     quiet_bar: Option<notices::QuietBar>,
     calendar: Option<(calendar::CalendarGrid, [f32; 2])>,
@@ -1096,6 +1138,7 @@ pub(crate) struct HitGeometry {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Hit {
+    CopyColor(u64, crate::backend::api::ColorFormat),
     SearchScope(scopes::SearchScope),
     Calendar(calendar::CalendarAction),
     Outside,
@@ -1163,6 +1206,7 @@ impl HitGeometry {
             query_field: contents.query_field,
             query_clear: false,
             preview_buttons: None,
+            color_buttons: None,
             search_tabs: None,
             quiet_bar: None,
             calendar: None,
@@ -1192,6 +1236,12 @@ impl HitGeometry {
         layout: &PanelContents,
     ) -> Self {
         self.calendar = month.zip(layout.items);
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_color_buttons(mut self, buttons: Option<ColorButtons>) -> Self {
+        self.color_buttons = buttons;
         self
     }
 
@@ -1313,6 +1363,11 @@ impl HitGeometry {
             && let Some(scope) = tabs.hit(x, y)
         {
             return Hit::SearchScope(scope);
+        }
+        if let Some(buttons) = self.color_buttons
+            && let Some(index) = buttons.rects.iter().position(|r| contains(*r, x, y))
+        {
+            return Hit::CopyColor(buttons.id, crate::backend::api::ColorFormat::ALL[index]);
         }
         if let Some(buttons) = self.preview_buttons
             && let Some(action) = buttons.hit(x, y)
@@ -3184,6 +3239,7 @@ mod query_clear_tests {
             query_field: Some([10.0, 10.0, 180.0, 32.0]),
             query_clear: false,
             preview_buttons: None,
+            color_buttons: None,
             search_tabs: None,
             quiet_bar: None,
             calendar: None,

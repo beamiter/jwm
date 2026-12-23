@@ -1,9 +1,9 @@
-//! Read-only picker detail. Only these four small textures change on a
+//! Picker detail. Only these four small textures change on a
 //! selection move. Images reuse the selected row's asynchronous upload
 //! or the window source already managed by the compositor.
 
 use super::{Bitmap, SystemUiOverlay, font, panel, row_icons, ui_theme};
-use crate::backend::api::SystemUiPicker;
+use crate::backend::api::{ColorFormat, SystemUiButton, SystemUiButtonState, SystemUiPicker};
 use panel::{Control, ControlStyle, Rect, Size};
 use ui_theme::UiPalette;
 
@@ -85,10 +85,57 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
         let text = font::fit_ui_text(text, desc, px, budget);
         font::render_ui_rows(&text, desc, px, scale, ink, 0.)
     };
-    let category = render(detail.category, small, inner / 2, ui.item_ink);
+    let heading_text = if detail.color.is_some() {
+        "Copy color as"
+    } else {
+        detail.category
+    };
+    let category = render(heading_text, small, inner / 2, ui.item_ink);
     let remaining =
         inner.saturating_sub((category.1 as f32 / scale + DOT_SLOT + 12.).ceil() as u32);
     let caption = render(&detail.caption, small, remaining, ui.hint_ink);
+    if let Some(color) = &detail.color {
+        // Each label has its own slot. A hover only repaints the underlying
+        // choice control, leaving the transparent text textures intact.
+        let mut slots: [Bitmap; SLOTS] = Default::default();
+        let width = inner as f32;
+        let height = (category.2.max(caption.2) as f32 / scale).ceil() + 2.;
+        let Some(mut header) = super::surface::Surface::new(width, height, desc, scale) else {
+            return slots;
+        };
+        header.put(category, DOT_SLOT, height * 0.5);
+        let right = width - caption.1 as f32 / scale;
+        header.put(caption, right, height * 0.5);
+        slots[0] = header.image;
+        let row_h = (small * 2.15).round().max(height + 6.);
+        for (i, format) in ColorFormat::ALL.into_iter().enumerate() {
+            let Some(mut row) = super::surface::Surface::new(width, row_h, desc, scale) else {
+                return Default::default();
+            };
+            let mut left = 10.;
+            if color.shortcuts[i] {
+                let glyph = row.label(&format!("F{}", i + 1), small, width * 0.2, ui.item_ink);
+                let w = (glyph.1 as f32 / scale).ceil() + 10.;
+                let h = (small + 8.).min(row_h - 4.);
+                row.rounded_label(
+                    [left, (row_h - h) * 0.5, w, h],
+                    super::picker::keycap_radius(h),
+                    ui.hint_ink,
+                    super::picker::KEYCAP_ALPHA,
+                );
+                row.over(glyph, left + 5., row_h * 0.5);
+                left += w + 8.;
+            }
+            let label = row.label(format.name(), small, width * 0.25, ui.item_ink);
+            let budget = width - left - label.1 as f32 / scale - 20.;
+            let value = row.label(&color.literals[i], small, budget, ui.panel_title_ink);
+            let right = width - 10. - value.1 as f32 / scale;
+            row.put(label, left, row_h * 0.5);
+            row.put(value, right, row_h * 0.5);
+            slots[i + 1] = row.image;
+        }
+        return slots;
+    }
     if overlay.picker == Some(SystemUiPicker::Calculator) {
         // Keep one operation per line, including when numbers are long.
         let body = font::fit_ui_text_lines(&detail.body, desc, size, inner);
@@ -123,7 +170,8 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
 #[derive(Default)]
 pub(crate) struct Detail {
     pub(crate) positions: [Option<(f32, f32)>; SLOTS],
-    pub(crate) controls: [Option<Control>; 4],
+    pub(crate) controls: [Option<Control>; 7],
+    pub(crate) color_buttons: Option<panel::ColorButtons>,
     pub(crate) image: Option<Rect>,
     pub(crate) window: Option<Rect>,
 }
@@ -140,6 +188,7 @@ impl Detail {
         [category, caption, title, body]: [Size; SLOTS],
         has_image: bool,
         has_window: bool,
+        buttons: SystemUiButtonState,
     ) -> Self {
         let mut out = Self::default();
         if let (Some(board), Some(frame)) = (overlay.notices(), layout.detail_frame) {
@@ -167,6 +216,50 @@ impl Detail {
             fill: UiPalette::faded(style.ui.field, style.opacity * 0.76),
             stroke: Some(ink(0.14)),
         });
+        if let Some(color) = &detail.color {
+            // The button map comes from the submitted textures and carries
+            // the selected ID. Never expose a hit for a clipped/missing row.
+            let row_h = caption.1.max(title.1).max(body.1).ceil();
+            let stride = row_h + 6.;
+            let first = (y + h - 12. - row_h - 2. * stride).floor();
+            let top = (y + 12.).round();
+            if [category, caption, title, body]
+                .iter()
+                .any(|&(w, h)| w <= 0. || w > width || h <= 0.)
+                || first < top + category.1 + 6.
+            {
+                return out;
+            }
+            out.positions[0] = Some((left, top));
+            out.controls[1] = Some(Control {
+                rect: [left + 2., (top + category.1 * 0.5 - 4.).round(), 8., 8.],
+                radius: 4.,
+                fill: UiPalette::faded(style.accent, style.opacity),
+                stroke: None,
+            });
+            let swatch_y = top + category.1 + 8.;
+            if first > swatch_y + 12. {
+                out.controls[3] = Some(Control {
+                    rect: [left, swatch_y, width, first - swatch_y - 8.],
+                    radius: panel::SELECTION_RADIUS,
+                    fill: UiPalette::faded(color.rgba, style.opacity),
+                    stroke: Some(ink(0.28)),
+                });
+            }
+            let rects = std::array::from_fn(|i| {
+                let rect = [left, first + stride * i as f32, width, row_h];
+                let key = SystemUiButton::CopyColor(color.id, ColorFormat::ALL[i]);
+                out.controls[4 + i] =
+                    Some(style.choice_button(rect, false, buttons.interaction(key)));
+                out.positions[1 + i] = Some((left, rect[1]));
+                rect
+            });
+            out.color_buttons = Some(panel::ColorButtons {
+                id: color.id,
+                rects,
+            });
+            return out;
+        }
         out.controls[1] = Some(Control {
             rect: [left + 2., (top + header_h * 0.5 - 4.).round(), 8., 8.],
             radius: 4.,
@@ -200,7 +293,7 @@ impl Detail {
         } else {
             240.
         });
-        let media = (has_window || has_image || detail.color.is_some()) && media_h >= 24.;
+        let media = (has_window || has_image) && media_h >= 24.;
         if is_launcher || overlay.picker == Some(SystemUiPicker::Calculator) {
             cursor += (room - if media { media_h + MEDIA_GAP } else { 0. }).max(0.) * 0.5;
         }
@@ -208,13 +301,6 @@ impl Detail {
             let rect = [left, cursor.round(), width, media_h.floor()];
             if has_window {
                 out.window = Some(rect);
-            } else if let Some(color) = detail.color {
-                out.controls[3] = Some(Control {
-                    rect,
-                    radius: panel::SELECTION_RADIUS,
-                    fill: UiPalette::faded(color, style.opacity),
-                    stroke: Some(ink(0.28)),
-                });
             } else {
                 out.image = Some(rect);
             }
@@ -281,7 +367,16 @@ mod tests {
                 title: "#123456".into(),
                 body: "rgb(18, 52, 86)".into(),
                 caption: "100% opacity".into(),
-                color: Some([0.07, 0.20, 0.34, 1.]),
+                color: Some(Box::new(crate::backend::api::ClipboardColor {
+                    id: 42,
+                    rgba: [0.07, 0.20, 0.34, 1.],
+                    shortcuts: [true; 3],
+                    literals: [
+                        "#123456".into(),
+                        "rgb(18, 52, 86)".into(),
+                        "hsl(210, 65%, 20%)".into(),
+                    ],
+                })),
             }),
             ..Default::default()
         }
@@ -355,10 +450,34 @@ mod tests {
                 Detail::sizes(&dims),
                 false,
                 false,
+                Default::default(),
             );
             assert!(detail.positions.iter().all(Option::is_some));
             let swatch = detail.controls[3].as_ref().unwrap().rect;
-            assert!(swatch[1] + swatch[3] < detail.positions[2].unwrap().1);
+            assert!(swatch[1] + swatch[3] < detail.positions[1].unwrap().1);
+            let hit = hit.with_color_buttons(detail.color_buttons);
+            for (i, format) in ColorFormat::ALL.into_iter().enumerate() {
+                let [x, y, w, h] = detail.controls[4 + i].as_ref().unwrap().rect;
+                assert_eq!(
+                    hit.hit_test((x + w * 0.5) as f64, (y + h * 0.5) as f64),
+                    panel::Hit::CopyColor(42, format)
+                );
+                assert_eq!(
+                    hit.hit_test((x + w * 0.5) as f64, (y - 2.) as f64),
+                    panel::Hit::Panel
+                );
+                assert!(y + h <= frame[1] + frame[3]);
+            }
+            let blank = Detail::layout(
+                &layout,
+                &overlay,
+                &style,
+                [(0., 0.); SLOTS],
+                false,
+                false,
+                Default::default(),
+            );
+            assert!(blank.color_buttons.is_none());
             assert!(
                 panes
                     .layout([0., 0., w * 0.7, h], &raw, &overlay, None)
@@ -461,7 +580,15 @@ mod tests {
                 opacity: 1.,
             };
             let sizes = Detail::sizes(&|slot| textures[slot]);
-            let detail = Detail::layout(&layout, &overlay, &style, sizes, false, false);
+            let detail = Detail::layout(
+                &layout,
+                &overlay,
+                &style,
+                sizes,
+                false,
+                false,
+                Default::default(),
+            );
             let (_, top) = detail.positions[3].expect("all four steps fit");
             assert!(top + sizes[3].1 <= frame[1] + frame[3] - PAD + 1.);
         }

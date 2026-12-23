@@ -251,11 +251,21 @@ size, surface opacity, Control Center background, motion and effects.
 The Low cost effects preset also switches the theme to Paper. A
 `[current]` badge means every value in that preset matches the live session.
 
-Type to filter, or press `Alt+R` and enter `settings: motion` or
-`设置：字体 18` to open the matching choices directly. For a multiword query
-such as `glass dark`, every word must match the same choice. Clear with
-`Ctrl+U` or the clear button to return to the same choice in the full list.
-`Page Up` and `Page Down` move by the number of visible results.
+Choose a category across the top or cycle with `Ctrl+Tab` and
+`Ctrl+Shift+Tab`. **Text** groups font sizes. **Surfaces** includes opacity
+and the Control Center background. **Motion** controls animation, and
+**Effects** groups blur, shadows and glow. Narrow cards show the current
+category between two arrows. A custom panel or screenshot binding for
+`Ctrl+Tab` keeps priority, and the buttons remain available.
+
+Type to filter the current category, or press `Alt+R` and enter
+`settings: motion` or `设置：字体 18` to open matching choices in **All**.
+For a multiword query such as `glass dark`, every word must match the same
+choice. Switching categories keeps your search, previews and the last
+matching choice in each category. Use **All** to search every category,
+or clear with `Ctrl+U` or the clear button to see the entire current
+category. `Page Up` and `Page Down` move by the number of visible results.
+Even with no matches you can switch categories or use the preview buttons.
 
 | Action | Effect |
 | --- | --- |
@@ -278,7 +288,7 @@ or type to continue filtering. `Esc` still reverts the preview.
 The preview buttons stay below the scrolling list. Press and release on
 the same button to confirm. Dragging off and releasing elsewhere cancels
 the click, even over a different button. The preview stays open. The same
-decisions are available at the end of the unfiltered list.
+decisions are available at the end of **All** with an empty query.
 
 Clicking outside, replacing
 the page or locking also cancels a preview. A newer live configuration

@@ -1,6 +1,7 @@
 //! Backend-independent modal system UI state.
 
 mod activities;
+mod shortcuts;
 pub use activities::ActivityAction;
 mod appearance;
 mod hub;
@@ -12,7 +13,7 @@ pub use launcher_results::LauncherInline;
 use launcher_results::RefreshSource;
 pub(crate) use launcher_results::detail_line;
 
-use crate::backend::api::ClipboardScope;
+use crate::backend::api::{AppearanceScope, ClipboardScope};
 use crate::backend::compositor_common::switcher_cards::MAX_CARDS;
 use crate::core::models::ClientKey;
 use crate::jwm::features::clipboard::ClipboardClearScope;
@@ -44,7 +45,6 @@ pub(super) fn push_shell_query(query: &mut String, ch: char) -> bool {
     query.push(ch);
     true
 }
-use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
 use std::fmt::Write as _;
@@ -326,10 +326,11 @@ pub enum SystemUiState {
     Info {
         list_scroll: Option<f64>,
         title: String,
-        lines: Vec<String>,
+        lines: Vec<crate::backend::api::ShortcutRow>,
         query: String,
         matches: Vec<usize>,
         offset: usize,
+        visible_rows: usize,
     },
     /// The film strip of layout thumbnails. Its own panel rather than a list,
     /// so it carries only the picker state; see
@@ -554,6 +555,9 @@ pub enum ListKind {
     Theme,
     /// Full settings page. Its page size is also used for scrolling and hit tests.
     Appearance {
+        scope: AppearanceScope,
+        /// Last preset in each category, indexed in the fixed, unfiltered catalog.
+        remembered: [Option<u8>; AppearanceScope::ORDER.len()],
         visible_rows: usize,
         focus: Option<crate::backend::api::PreviewAction>,
     },
@@ -674,7 +678,7 @@ impl ListKind {
                 "type  filter    Click/Enter  apply    F5  refresh    PgUp/PgDn  page    Esc  close"
             }
             Self::Appearance { .. } => {
-                "Space preview   Enter choose   Ctrl+Enter session   Esc back"
+                "Space preview   Enter choose   Ctrl+Tab category   Ctrl+Enter session   Esc back"
             }
             Self::Theme => {
                 "Space preview · Enter choose · Home/End/Pg jump · Ctrl+Enter  session only · Esc"
@@ -1543,7 +1547,9 @@ impl Clone for SystemUiState {
                 query,
                 matches,
                 offset,
+                visible_rows,
             } => Self::Info {
+                visible_rows: *visible_rows,
                 list_scroll: *list_scroll,
                 title: title.clone(),
                 lines: lines.clone(),
@@ -3078,10 +3084,7 @@ impl SystemUiState {
         }
     }
 
-    pub(crate) fn clipboard_detail(
-        &self,
-        history: &crate::jwm::features::ClipboardHistory,
-    ) -> Option<crate::backend::api::PickerDetail> {
+    pub(super) fn clipboard_target(&self) -> Option<(u64, usize)> {
         if self.clipboard_clear_pending() {
             return None;
         }
@@ -3089,7 +3092,15 @@ impl SystemUiState {
         let RowData::Clipboard { detail_start, .. } = row.data else {
             return None;
         };
-        history.detail(row.key.parse().ok()?, detail_start)
+        Some((row.key.parse().ok()?, detail_start))
+    }
+
+    pub(crate) fn clipboard_detail(
+        &self,
+        history: &crate::jwm::features::ClipboardHistory,
+    ) -> Option<crate::backend::api::PickerDetail> {
+        let (id, start) = self.clipboard_target()?;
+        history.detail(id, start)
     }
 
     /// Publish only the visible images. The side band discards payloads as
@@ -3277,7 +3288,7 @@ impl SystemUiState {
             Self::ListPanel {
                 kind: ListKind::Appearance { .. },
                 ..
-            } => "Find themes, density, fonts or motion",
+            } => "Search appearance settings",
             Self::Launcher {
                 restore_targets: Some(_),
                 ..
@@ -3303,6 +3314,7 @@ impl SystemUiState {
                 kind: ListKind::Video,
                 ..
             } => "Search videos",
+            Self::Info { .. } => "Find an action or try Alt+R",
             _ => "Type to filter",
         })
     }
@@ -4598,7 +4610,7 @@ impl SystemUiState {
     }
 
     /// Collect live color preview swatches for visible Clipboard rows whose
-    /// copied text is a hex or RGB(A) color literal.
+    /// copied text is a supported color literal.
     pub(crate) fn clipboard_color_swatches(
         &self,
         history: &crate::jwm::features::ClipboardHistory,
@@ -4998,8 +5010,25 @@ impl SystemUiState {
     }
 
     pub fn info(title: impl Into<String>, lines: Vec<String>) -> Self {
+        Self::shortcut_guide(
+            title,
+            lines
+                .into_iter()
+                .map(|action| crate::backend::api::ShortcutRow {
+                    keys: String::new(),
+                    action,
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn shortcut_guide(
+        title: impl Into<String>,
+        lines: Vec<crate::backend::api::ShortcutRow>,
+    ) -> Self {
         let matches = (0..lines.len()).collect();
         Self::Info {
+            visible_rows: 28,
             list_scroll: None,
             title: title.into(),
             lines,
@@ -5390,8 +5419,14 @@ impl SystemUiState {
                 list_scroll,
                 matches,
                 offset,
+                visible_rows,
                 ..
-            } => Some(ListSlice::new(*list_scroll, *offset, matches.len(), 28)),
+            } => Some(ListSlice::new(
+                *list_scroll,
+                *offset,
+                matches.len(),
+                *visible_rows,
+            )),
             Self::ListPanel {
                 list_scroll,
                 kind,
@@ -5542,10 +5577,13 @@ impl SystemUiState {
                 (*selected as isize + delta).rem_euclid(matches.len() as isize) as usize
             };
         } else if let Self::Info {
-            matches, offset, ..
+            matches,
+            offset,
+            visible_rows,
+            ..
         } = self
         {
-            let max = matches.len().saturating_sub(28);
+            let max = matches.len().saturating_sub(*visible_rows);
             *offset = (*offset as isize + delta).clamp(0, max as isize) as usize;
         } else if let Self::ControlCenter {
             entries,
@@ -5778,10 +5816,13 @@ impl SystemUiState {
                 matches, selected, ..
             } => *selected = edge(matches.len()),
             Self::Info {
-                matches, offset, ..
+                matches,
+                offset,
+                visible_rows,
+                ..
             } => {
                 *offset = if to_end {
-                    matches.len().saturating_sub(28)
+                    matches.len().saturating_sub(*visible_rows)
                 } else {
                     0
                 }
@@ -5867,9 +5908,12 @@ impl SystemUiState {
                 changed
             }
             Self::Info {
-                matches, offset, ..
+                matches,
+                offset,
+                visible_rows,
+                ..
             } => {
-                let max = matches.len().saturating_sub(28);
+                let max = matches.len().saturating_sub(*visible_rows);
                 let next = pick(max.saturating_add(1));
                 let changed = *offset != next;
                 *offset = next.min(max);
@@ -5961,13 +6005,16 @@ impl SystemUiState {
                 matches, selected, ..
             } => *selected = stepped((*selected).min(matches.len()), matches.len(), 12, direction),
             Self::Info {
-                matches, offset, ..
+                matches,
+                offset,
+                visible_rows,
+                ..
             } => {
-                let max = matches.len().saturating_sub(28);
+                let max = matches.len().saturating_sub(*visible_rows);
                 *offset = if direction < 0 {
-                    offset.saturating_sub(28)
+                    offset.saturating_sub(*visible_rows)
                 } else {
-                    offset.saturating_add(28).min(max)
+                    offset.saturating_add(*visible_rows).min(max)
                 };
             }
             Self::ControlCenter {
@@ -6190,7 +6237,7 @@ impl SystemUiState {
         windows.get(index)
     }
 
-    /// The query's value when it is arithmetic rather than a search.
+    /// The exact text copied when the current calculation is confirmed.
     pub fn computed_result(&self) -> Option<&str> {
         match self {
             Self::Launcher {
@@ -6646,17 +6693,17 @@ impl SystemUiState {
                 lines,
                 query,
                 matches,
-                offset: _,
+                ..
             } => {
                 let slice = self.pointer_list_slice().expect("info list");
                 let items: Vec<String> = if matches.is_empty() {
-                    vec!["  No matching shortcuts".into()]
+                    vec![shortcuts::NO_MATCH.into()]
                 } else {
                     matches
                         .iter()
                         .skip(slice.first)
                         .take(slice.rendered)
-                        .map(|&index| lines[index].clone())
+                        .map(|&index| lines[index].plain_text())
                         .collect()
                 };
                 let scroll = (!matches.is_empty()).then(|| crate::backend::api::ScrollWindow {
@@ -6665,14 +6712,16 @@ impl SystemUiState {
                     total: matches.len(),
                 });
                 OverlayParts {
-                    title: title.clone(),
+                    title: if query.is_empty() {
+                        format!("{title}  ·  {}", lines.len())
+                    } else {
+                        format!("{title}  ·  {} of {}", matches.len(), lines.len())
+                    },
                     query: Some(query.clone()),
                     items,
                     icons: None,
                     selected: None,
-                    hint:
-                        "Type  search    Backspace  erase    Esc / click outside  close    \u{f062}/\u{f063}  scroll"
-                            .into(),
+                    hint: "Ctrl+U  Clear   Esc  Close   PgUp / PgDn  Browse".into(),
                     scroll,
                 }
             }
@@ -6914,14 +6963,16 @@ impl SystemUiState {
                     icons,
                     hint: if matches!(kind, ListKind::LiveActivities { .. }) {
                         self.activity_hint().into()
+                    } else if self.is_appearance_picker() && rows.is_empty() {
+                        "Ctrl+U clear   Ctrl+Tab category   Esc back".into()
                     } else if self.is_appearance_picker() && self.selected_theme().is_some() {
                         if query.is_empty() {
-                            "Space preview   Enter saves   Ctrl+Enter session   Esc back"
+                            "Space preview   Enter saves   Ctrl+Tab category   Ctrl+Enter session   Esc back"
                         } else {
-                            "Shift+Space preview   Enter saves   Ctrl+U clear"
+                            "Shift+Space preview   Enter saves   Ctrl+U clear   Ctrl+Tab category"
                         }.into()
                     } else if self.is_appearance_picker() && !query.is_empty() {
-                        "Shift+Space preview   Enter choose   Ctrl+U clear".into()
+                        "Shift+Space preview   Enter choose   Ctrl+U clear   Ctrl+Tab category".into()
                     } else if forget_armed {
                         "d / middle-click  confirm forget    Esc  close".to_string()
                     } else if matches!(kind, ListKind::Music | ListKind::Video)
@@ -7119,22 +7170,7 @@ impl SystemUiState {
                 ..
             } => {
                 *offset = 0;
-                matches.clear();
-                if query.is_empty() {
-                    matches.extend(0..lines.len());
-                    return;
-                }
-                let needle = query.to_lowercase();
-                let mut scored: Vec<(usize, usize)> = lines
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, line)| {
-                        crate::jwm::features::launcher::fuzzy_score(&line.to_lowercase(), &needle)
-                            .map(|score| (i, score))
-                    })
-                    .collect();
-                scored.sort_unstable_by_key(|&(i, score)| (Reverse(score), i));
-                matches.extend(scored.into_iter().map(|(i, _)| i));
+                *matches = shortcuts::search(lines, query);
             }
             Self::ListPanel {
                 kind: ListKind::Wallpaper | ListKind::Music | ListKind::Video,
@@ -13895,6 +13931,45 @@ Keywords=action-only;
         assert!(state.selected_window().is_none());
         state.push_char('n');
         assert_eq!(state.computed_result(), Some("120"));
+    }
+
+    #[test]
+    fn launcher_dates_only_activate_the_value_on_the_selected_row() {
+        let mut state = launcher_with_windows(
+            &[("date:", false)],
+            &[test_window("date: 2024-02-28 + 1d", "clock")],
+            "",
+        );
+        for ch in "date: 2024-02-28 + 1d".chars() {
+            state.push_char(ch);
+        }
+        let preview = state.launcher_detail().unwrap();
+        assert_eq!(preview.title, "2024-02-29");
+        assert!(preview.body.contains("Thursday"));
+        assert_eq!(state.overlay_parts().items, ["=  2024-02-29  ·  Thu"]);
+        assert_eq!(state.computed_result(), Some("2024-02-29"));
+        assert_eq!(state.select_visible_row(0), Some(false));
+        assert!(!state.launcher_shortcuts_enabled());
+        assert!(state.selected_launch().is_none());
+        assert!(state.selected_window().is_none());
+        assert!(state.launcher_command().is_none());
+
+        state.backspace();
+        state.set_launcher_entries(Arc::from([]));
+        assert!(state.overlay_parts().selected.is_none());
+        assert!(state.select_visible_row(0).is_none());
+        assert!(state.computed_result().is_none());
+        assert!(state.launcher_detail().is_none());
+        assert!(state.launcher_command().is_none());
+
+        let mut state = launcher_with(&[], "");
+        for ch in "日期：2026-10-01到2026-09-01".chars() {
+            state.push_char(ch);
+        }
+        let preview = state.launcher_detail().unwrap();
+        assert_eq!(preview.title, "-30 days");
+        assert!(preview.body.contains("4 weeks, 2 days earlier"));
+        assert_eq!(state.computed_result(), Some("-30"));
     }
 
     #[test]

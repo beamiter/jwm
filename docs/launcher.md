@@ -72,10 +72,11 @@ and the separate restore picker keep their own controls.
 | `sessions: project` or `会话：project` | Registered agent sessions |
 | `scenes: work` or `场景：work` | Saved work scenes |
 | `5 km to mi` or `5公里转英里` | Convert a quantity and copy the number with Enter |
+| `date: today + 2w` or `日期：今天加2周` | Find a [calendar date](#calendar-dates) and copy it with Enter |
 | `> xterm` | Run a program directly |
 
 English prefixes ignore case. Both `:` and `：` work after any named
-prefix. A prefix on its own lists that provider. Searches return up to
+prefix. A search scope on its own lists that provider. Searches return up to
 128 rows. For text with several words, the full phrase ranks highest within
 a provider, followed by matching all words in any order, then fuzzy letter
 matches. Each word can come from a different field on the same result.
@@ -242,6 +243,34 @@ Arithmetic requires an operator, so `42` remains a search. Queries like
 `＝` to keep the calculator open while editing. With this prefix an
 incomplete or invalid calculation, including division by zero, shows a
 hint and disables activation. Clear with `Ctrl+U` to search again.
+
+## Calendar dates
+
+In `Alt+R`, start with `date:` or `日期：` to look up a weekday, shift a
+date or count the days between two dates. Use `today`, `tomorrow` or
+`yesterday` (`今天`, `明天`, `昨天`) for local dates, or enter a date as
+`YYYY-MM-DD`. Without the prefix, `2026-09-01` is still subtraction.
+
+| Query | Text copied with Enter |
+| --- | --- |
+| `date: 2026-09-01 + 2 weeks` | `2026-09-15` |
+| `日期：２０２４－０３－０１减１天` | `2024-02-29` |
+| `date: 2026-09-01 to 2026-10-01` | `30` |
+| `日期：明天到今天` | `-1` |
+
+Use `+` or `-` (`加`, `减`) with a whole number of days (`d`, `day`, `days`,
+`天`, `日`) or weeks (`w`, `week`, `weeks`, `周`, `星期`). For a range, put
+`to` between spaces, or use `到` or `至`. The result counts calendar days
+from the first date to the second, so identical dates give zero and an
+earlier end date gives a negative number. A 23-hour or 25-hour day
+still counts as one day.
+
+On a wide screen the preview shows weekdays and ISO weeks. A single
+date also shows the day of the year and quarter. On a narrow screen
+the weekday appears beside the date. Click the answer or press `Enter`
+to copy only the date or signed day count. An unfinished query, invalid
+date or result outside years 0001–9999 shows a hint and leaves the
+clipboard unchanged. Press `Ctrl+U` to clear the query.
 
 ## Unit conversions
 

@@ -3448,16 +3448,6 @@ impl<C: CompositorConnection> Compositor<C> {
                     self.paint_panel_control(control);
                 }
             }
-            self.system_ui_hit_geometry = Some(
-                panel::HitGeometry::new([x, y, panel_w, panel_h], &layout, overlay.items.len())
-                    .with_search_tabs(tabs)
-                    .with_quiet_bar(quiet_bar)
-                    .with_calendar(overlay.calendar, &layout)
-                    .with_query_clear(field.clear)
-                    .with_preview_buttons(buttons)
-                    .with_side_preview(preview_frame),
-            );
-
             // Paint the caret before switching from the border to the text program.
             let clear_control = field.clear_control(
                 &layout,
@@ -3810,7 +3800,19 @@ impl<C: CompositorConnection> Compositor<C> {
                 detail_sizes,
                 image.is_some(),
                 preview.is_some(),
+                self.system_ui_buttons,
             );
+            self.system_ui_hit_geometry = Some(
+                panel::HitGeometry::new([x, y, panel_w, panel_h], &layout, overlay.items.len())
+                    .with_search_tabs(tabs)
+                    .with_color_buttons(detail.color_buttons)
+                    .with_quiet_bar(quiet_bar)
+                    .with_calendar(overlay.calendar, &layout)
+                    .with_query_clear(field.clear)
+                    .with_preview_buttons(buttons)
+                    .with_side_preview(preview_frame),
+            );
+
             for control in detail.controls.into_iter().flatten() {
                 self.paint_panel_control(control);
             }

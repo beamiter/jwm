@@ -10,6 +10,7 @@ mod hub;
 mod notices;
 mod picker;
 mod search;
+mod shortcuts;
 mod surface;
 mod switcher;
 
@@ -222,6 +223,7 @@ pub(crate) fn invalidations(
                 || old.preview_actions != new.preview_actions
                 || old.hub_grid != new.hub_grid
                 || old.calendar != new.calendar
+                || old.shortcuts != new.shortcuts
                 || grid_shape(old) != grid_shape(new)
                 || film_shape(old) != film_shape(new)
                 || old.notices().map(|b| (&b.metrics, &b.rows))
@@ -330,7 +332,15 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     if let Some((width, _)) = activities::metrics(overlay, viewport, size) {
         content_width = width as u32;
     }
+    let guide = (!overlay.shortcuts.is_empty()
+        && overlay.shortcuts.len() == overlay.items.len()
+        && !overlay.locked)
+        .then(|| panel::ShortcutLayout::new([viewport[2], viewport[3]], size));
     let mut query_width = panel::max_query_text_width(viewport[2]);
+    if let Some(layout) = &guide {
+        content_width = layout.width as u32;
+        query_width = query_width.min(content_width.saturating_sub(24));
+    }
     if let Some(board) = overlay.notices() {
         content_width = board.metrics.content_width() as u32;
         query_width = query_width.min(content_width.saturating_sub(24));
@@ -450,6 +460,9 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         };
         grid_bitmap = Some(notices::rows(board, &description, size, scale, icon_slot));
     }
+    if let Some(layout) = &guide {
+        grid_bitmap = shortcuts::raster(&overlay.shortcuts, layout, &description, size, scale);
+    }
     if let Some(month) = overlay.calendar {
         content_width = month.width as u32;
         grid_bitmap = Some(calendar::raster(
@@ -500,6 +513,7 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         || overlay.filmstrip.is_some()
         || overlay.search_tabs.is_some()
         || overlay.calendar.is_some()
+        || guide.is_some()
     {
         // Show only complete commands. A clipped bulk-delete label can lose
         // the distinction between keeping pins and clearing all history.

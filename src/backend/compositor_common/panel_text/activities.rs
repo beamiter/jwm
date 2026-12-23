@@ -47,15 +47,16 @@ pub(super) fn raster(
         let action = surface.label(row.action, small, 120., ui.hint_ink);
         let aw = action.1 as f32 / scale;
         let right = width - 14.;
-        pill(
-            &mut surface,
+        surface.rounded_label(
             [
                 right - aw - 10.,
                 cy - (small + 14.) * 0.5,
                 aw + 20.,
                 small + 14.,
             ],
+            9.,
             ui.hint_ink,
+            [9, 35],
         );
         surface.over(action, right - aw, cy);
         let budget = (right - aw - 42. - 62.).max(1.);
@@ -130,26 +131,6 @@ fn icon(
     if let Some(key) = shortcut {
         let symbol = symbols::raster(key, ink, scale);
         surface.over(symbol, 22., cy);
-    }
-}
-
-fn pill(surface: &mut Surface<'_>, [x, y, w, h]: [f32; 4], ink: [u8; 4]) {
-    let scale = surface.scale;
-    for py in (y * scale).floor().max(0.) as u32..((y + h) * scale).ceil() as u32 {
-        for px in (x * scale).floor().max(0.) as u32..((x + w) * scale).ceil() as u32 {
-            if px >= surface.image.1 || py >= surface.image.2 {
-                continue;
-            }
-            let dx = ((px as f32 + 0.5) / scale - x - w * 0.5).abs() - (w * 0.5 - 9.);
-            let dy = ((py as f32 + 0.5) / scale - y - h * 0.5).abs() - (h * 0.5 - 9.);
-            let dist = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - 9.;
-            if dist > 0.5 {
-                continue;
-            }
-            let at = ((py * surface.image.1 + px) * 4) as usize;
-            surface.image.0[at..at + 3].copy_from_slice(&ink[..3]);
-            surface.image.0[at + 3] = if dist > -1. { 35 } else { 9 };
-        }
     }
 }
 

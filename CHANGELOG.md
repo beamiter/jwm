@@ -118,6 +118,13 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- In **Alt+Shift+/**, type a combination such as `ctrl+alt+v` or search
+  actions by name. The guide shows keycaps, a match count and pages that
+  fit the display and font size.
+- In **Alt+F10**, press **T** to browse appearance categories. **Ctrl+Tab**
+  and **Ctrl+Shift+Tab** keep the search and recall each category's selection.
+- Select a color in **Ctrl+Alt+V** to copy it as HEX, RGB or HSL. Click a
+  format or press **F1**, **F2** or **F3**. **Enter** copies the original.
 - In **Alt+R**, search for `settings: dnd` or `设置：亮度` and press **Enter**
   to highlight the control. **Esc** returns to the same search result.
 - In **Alt+F11**, choose 15 minutes, 30 minutes or one hour of quiet.
@@ -155,6 +162,9 @@ monorepo use independent Semantic Versions.
 
 ### Launcher and shell search
 
+- In **Alt+R**, try `date: tomorrow + 2 weeks` or `日期：明天到今天`.
+  **Enter** copies an ISO date or a signed day count. Invalid dates leave
+  the clipboard unchanged.
 - In **Alt+R**, choose a search scope above the query or use **Ctrl+Tab**
   and **Ctrl+Shift+Tab** to change scopes while keeping the search text.
 - Find a specific open window by combining title, class and instance in
