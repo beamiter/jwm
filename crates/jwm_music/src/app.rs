@@ -2127,7 +2127,12 @@ fn open(app: &gtk::Application) -> ExternalOpen {
             .try_send(PlaybackJob::Open(external_generation.get(), path))
             .is_err()
         {
-            trace_transport("external-open-rejected", external_generation.get(), None, false);
+            trace_transport(
+                "external-open-rejected",
+                external_generation.get(),
+                None,
+                false,
+            );
             external_transport.set(None);
             external_status.set_text("Library is busy. Try opening the file again.");
         }
