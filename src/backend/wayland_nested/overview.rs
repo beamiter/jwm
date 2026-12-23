@@ -355,6 +355,8 @@ mod tests {
             editing: true,
             matches: 0,
             total: 3,
+            application: None,
+            application_shortcut: true,
         }));
         grid.set(true, Vec::new(), [800., 600.]);
         assert!(grid.active());

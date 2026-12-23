@@ -578,7 +578,7 @@ impl WaylandCompositor {
             Some(Hit::Query) => SystemUiHitTarget::Query,
             Some(Hit::SnapRatio(ratio)) => SystemUiHitTarget::SnapRatio(ratio),
             Some(Hit::QueryClear) => SystemUiHitTarget::QueryClear,
-            Some(Hit::LauncherScope(scope)) => SystemUiHitTarget::LauncherScope(scope),
+            Some(Hit::SearchScope(scope)) => SystemUiHitTarget::SearchScope(scope),
             Some(Hit::PreviewAction(action)) => SystemUiHitTarget::PreviewAction(action),
             Some(Hit::Scrollbar(t)) => SystemUiHitTarget::Scrollbar(t),
             Some(Hit::Preview) => SystemUiHitTarget::Preview,

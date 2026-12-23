@@ -1,5 +1,5 @@
 //! Search filters the opening Exposé snapshot without admitting new clients.
-use super::expose_plan;
+use super::{expose_plan, switcher};
 use crate::backend::{
     api::{Backend, ExposeSearch},
     common_define::{Mods, WindowId, keys},
@@ -13,6 +13,31 @@ pub(crate) struct Search {
     pub(super) editing: bool,
     pub(super) windows: Vec<(WindowId, ClientKey)>,
     pub(super) origin: Option<WindowId>,
+    pub(super) application: Option<Application>,
+}
+
+/// Zooming in suspends the original search. It never copies the opening
+/// client list, so returning cannot revive a retired or replaced window.
+#[derive(Clone, Debug)]
+pub(super) struct Application {
+    identity: String,
+    label: String,
+    total: usize,
+    query: String,
+    editing: bool,
+    origin: Option<WindowId>,
+    selected: WindowId,
+    refresh_pending: bool,
+}
+
+impl Search {
+    fn leave_application(&mut self) -> Option<WindowId> {
+        let app = self.application.take()?;
+        self.query = app.query;
+        self.editing = app.editing;
+        self.origin = app.origin;
+        Some(app.selected)
+    }
 }
 
 fn matches(query: &str, name: &str, class: &str, instance: &str) -> bool {
@@ -30,12 +55,12 @@ impl Jwm {
             .as_ref()
             .map_or(0, |s| s.windows.len())
     }
-    pub(crate) fn expose_search_has_query(&self) -> bool {
+    pub(crate) fn expose_search_filtered(&self) -> bool {
         self.features
             .expose_client_keys
             .search
             .as_ref()
-            .is_some_and(|s| !s.query.is_empty())
+            .is_some_and(|s| !s.query.is_empty() || s.application.is_some())
     }
 
     pub(crate) fn expose_search_has_windows(&self) -> bool {
@@ -47,16 +72,110 @@ impl Jwm {
     }
     pub(crate) fn publish_expose_search(&self, backend: &mut dyn Backend) {
         let grid = &self.features.expose_client_keys;
-        backend.compositor_set_expose_search(grid.search.as_ref().map(|search| ExposeSearch {
-            query: search.query.clone(),
-            editing: search.editing,
-            matches: grid.order.len(),
-            total: search.windows.len(),
+        backend.compositor_set_expose_search(grid.search.as_ref().map(|search| {
+            ExposeSearch {
+                query: search.query.clone(),
+                editing: search.editing,
+                matches: grid.order.len(),
+                total: search
+                    .application
+                    .as_ref()
+                    .map_or(search.windows.len(), |app| app.total),
+                application: search.application.as_ref().map(|app| app.label.clone()),
+                application_shortcut: self.expose_application_shortcut(),
+            }
         }));
+    }
+
+    pub(crate) fn toggle_expose_application(
+        &mut self,
+        backend: &mut dyn Backend,
+        target: Option<WindowId>,
+    ) {
+        let target = target.and_then(|win| self.live_expose_client(win).map(|key| (win, key)));
+        let grid = &mut self.features.expose_client_keys;
+        if grid.transfer.is_some() || grid.decision.is_some() {
+            return;
+        }
+        let Some(search) = &mut grid.search else {
+            return;
+        };
+        if let Some(previous) = search.leave_application() {
+            self.refresh_expose_selection(backend, Some(previous));
+            return;
+        }
+        let Some((window, key)) = target else {
+            return;
+        };
+        let client = &self.state.clients[key];
+        let label = switcher::card_application_label(&client.class, &client.instance);
+        search.application = Some(Application {
+            identity: switcher::card_application(&client.class, &client.instance, window.raw()),
+            label: if label.is_empty() {
+                "This window".into()
+            } else {
+                label
+            },
+            total: 0,
+            query: std::mem::take(&mut search.query),
+            editing: search.editing,
+            origin: search.origin.replace(window),
+            selected: window,
+            refresh_pending: false,
+        });
+        self.refresh_expose_selection(backend, Some(window));
+    }
+
+    /// The client may withdraw without a close request from the grid. A
+    /// configure unmap or the destroy following an earlier unmap is harmless.
+    pub(crate) fn expose_window_withdrawn(&mut self, window: WindowId) {
+        let Some(Search {
+            windows,
+            application: Some(app),
+            ..
+        }) = &mut self.features.expose_client_keys.search
+        else {
+            return;
+        };
+        let live = self.state.win_to_client.get(&window);
+        app.refresh_pending |= windows
+            .iter()
+            .any(|(id, key)| *id == window && live != Some(key));
+    }
+
+    /// Rebuilding the grid resets its gesture state. Wait for the original
+    /// drag, click or key-up decision to settle before changing hit targets.
+    pub(crate) fn flush_expose_application(&mut self, backend: &mut dyn Backend) {
+        let grid = &self.features.expose_client_keys;
+        if grid.transfer.is_some()
+            || grid.decision.is_some()
+            || !grid
+                .search
+                .as_ref()
+                .and_then(|s| s.application.as_ref())
+                .is_some_and(|app| app.refresh_pending)
+        {
+            return;
+        }
+        let selected = backend.compositor_expose_selected();
+        self.refresh_expose_selection(backend, selected);
+        if !self.expose_search_has_windows()
+            && let Err(error) = self.apply_expose_action(backend, expose_plan::plan_escape())
+        {
+            log::error!("Could not exit empty Exposé: {error}");
+        }
     }
 
     /// Rebuild from generation-checked opening identities, preserving their order.
     pub(crate) fn refresh_expose_search(&mut self, backend: &mut dyn Backend) {
+        self.refresh_expose_selection(backend, None);
+    }
+
+    fn refresh_expose_selection(
+        &mut self,
+        backend: &mut dyn Backend,
+        mut preferred: Option<WindowId>,
+    ) {
         let Some(mut search) = self.features.expose_client_keys.search.take() else {
             return;
         };
@@ -70,18 +189,36 @@ impl Jwm {
                     .get(key)
                     .is_some_and(|c| c.geometry.w > 0 && c.geometry.h > 0)
         });
-        let windows =
-            expose_plan::grid_windows(search.windows.iter().filter_map(|&(window, key)| {
+        let mut members = Vec::new();
+        if let Some(app) = &mut search.application {
+            members.extend(search.windows.iter().copied().filter(|&(window, key)| {
                 let client = &self.state.clients[key];
-                matches(&search.query, &client.name, &client.class, &client.instance)
-                    .then(|| self.expose_candidate(key))
-                    .filter(|candidate| candidate.0 == window)
+                switcher::card_application(&client.class, &client.instance, window.raw())
+                    == app.identity
             }));
-        let preferred = if search.query.is_empty() {
+            app.refresh_pending = false;
+            app.total = members.len();
+            if members.is_empty() {
+                preferred = search.leave_application();
+            }
+        }
+        let population = if search.application.is_some() {
+            &members
+        } else {
+            &search.windows
+        };
+        let windows = expose_plan::grid_windows(population.iter().filter_map(|&(window, key)| {
+            let client = &self.state.clients[key];
+            (search.query.is_empty()
+                || matches(&search.query, &client.name, &client.class, &client.instance))
+            .then(|| self.expose_candidate(key))
+            .filter(|candidate| candidate.0 == window)
+        }));
+        let preferred = preferred.or(if search.query.is_empty() {
             search.origin.or(current)
         } else {
             current
-        };
+        });
         let selected = preferred
             .filter(|id| windows.iter().any(|w| w.0 == *id))
             .or_else(|| windows.first().map(|w| w.0));
@@ -95,6 +232,9 @@ impl Jwm {
     pub(crate) fn retire_expose_search_window(&mut self, window: WindowId) {
         if let Some(search) = &mut self.features.expose_client_keys.search {
             search.windows.retain(|&(id, _)| id != window);
+            if let Some(app) = &mut search.application {
+                app.total = app.total.saturating_sub(1);
+            }
         }
     }
 
@@ -116,7 +256,11 @@ impl Jwm {
         }
         if key == keys::KEY_Escape {
             if search.query.is_empty() {
-                return false;
+                if search.application.is_none() {
+                    return false;
+                }
+                self.toggle_expose_application(backend, None);
+                return true;
             }
             search.query.clear();
             search.editing = false;

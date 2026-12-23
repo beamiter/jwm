@@ -1249,27 +1249,7 @@ pub fn rank_rows(
                 {
                     return Some((route, MatchScore::Alias(usize::MAX - 1)));
                 }
-                let keywords = match route {
-                    super::shell_hub::ShellHubRoute::Theme => {
-                        "theme appearance font color 主题 外观 字体 颜色"
-                    }
-                    super::shell_hub::ShellHubRoute::Wallpaper => "wallpaper background 壁纸 背景",
-                    super::shell_hub::ShellHubRoute::Notifications => "notifications 通知",
-                    super::shell_hub::ShellHubRoute::Clipboard => "clipboard 剪贴板",
-                    super::shell_hub::ShellHubRoute::Calendar => "calendar 日历",
-                    super::shell_hub::ShellHubRoute::Music => "music audio media 音乐 音频 媒体",
-                    super::shell_hub::ShellHubRoute::Video => "video player 视频 播放器",
-                    super::shell_hub::ShellHubRoute::LiveActivities => {
-                        "live activities island activity 灵动岛 实时活动"
-                    }
-                    super::shell_hub::ShellHubRoute::AgentSessions => {
-                        "agents sessions 会话 终端 智能体"
-                    }
-                    super::shell_hub::ShellHubRoute::RemoteControl => {
-                        "remote control desktop ssh 远程 远控 控制 桌面"
-                    }
-                    super::shell_hub::ShellHubRoute::Applications => unreachable!(),
-                };
+                let keywords = route.search_terms();
                 query
                     .score(keywords.split_whitespace(), &[])
                     .map(|score| (route, score))

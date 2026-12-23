@@ -57,6 +57,23 @@ impl ShellHubRoute {
         }
     }
 
+    /// Use the same vocabulary in launcher settings and Control Center.
+    pub(crate) const fn search_terms(self) -> &'static str {
+        match self {
+            Self::Theme => "theme appearance font color 主题 外观 字体 颜色",
+            Self::Wallpaper => "wallpaper background 壁纸 背景",
+            Self::Notifications => "notifications 通知",
+            Self::Clipboard => "clipboard 剪贴板",
+            Self::Calendar => "calendar 日历",
+            Self::Music => "music audio media 音乐 音频 媒体",
+            Self::Video => "video player 视频 播放器",
+            Self::LiveActivities => "live activities island activity 灵动岛 实时活动",
+            Self::AgentSessions => "agents sessions 会话 终端 智能体",
+            Self::RemoteControl => "remote control desktop ssh 远程 远控 控制 桌面",
+            Self::Applications => "applications launcher apps 应用 启动器",
+        }
+    }
+
     #[must_use]
     pub const fn icon(self) -> &'static str {
         match self {

@@ -28,14 +28,35 @@ impl SearchBar {
         })
     }
 
+    /// The complete application capsule is a back button. Leave enough
+    /// space beside it for the query and the count on narrow outputs.
+    pub(crate) fn application_rect(&self) -> Option<Rect> {
+        let [x, y, width, height] = self.rect;
+        if width < 280. || height < 46. {
+            return None;
+        }
+        let w = (self.font * 10.5).min(width * 0.33).round();
+        Some([x + width.round() - w - 7., y + 6., w, height.round() - 12.])
+    }
+
     /// Straight RGBA, with an opaque surface behind the glyphs. Callers cache
-    /// this bitmap until the query, counts, font, theme or viewport changes.
+    /// this bitmap until the search state, font, theme or viewport changes.
     pub(crate) fn raster(&self, state: &ExposeSearch, font: &str) -> (Vec<u8>, u32, u32) {
         let ui = ui_theme::palette();
         let width = self.rect[2].round().max(1.) as u32;
         let height = self.rect[3].round().max(1.) as u32;
         let mut pixels = vec![0; (width * height * 4) as usize];
         let radius = 15f32.min(height as f32 * 0.3);
+        let app = state
+            .application
+            .as_deref()
+            .zip(self.application_rect())
+            .map(|(name, [x, _, w, _])| {
+                let accent = ui.panel_accent(ui_theme::UiPalette::configured_accent(
+                    &crate::config::CONFIG.load(),
+                ));
+                (name, (x - self.rect[0]).round() as u32, w as u32, accent)
+            });
         for y in 0..height {
             for x in 0..width {
                 let dx = (radius - (x.min(width - x - 1) as f32 + 0.5)).max(0.);
@@ -49,10 +70,28 @@ impl SearchBar {
                         .round() as u8;
                 }
                 pixels[at + 3] = (coverage * 255.).round() as u8;
+                if let Some((_, left, w, accent)) = app
+                    && x >= left
+                    && x < left + w
+                    && y >= 6
+                    && y < height - 6
+                {
+                    let dx = (10. - (x - left).min(left + w - 1 - x) as f32 - 0.5).max(0.);
+                    let dy = (10. - (y - 6).min(height - 7 - y) as f32 - 0.5).max(0.);
+                    let edge = 10. - dx.hypot(dy);
+                    let tint =
+                        (edge + 0.5).clamp(0., 1.) * (0.15 + (1.5 - edge).clamp(0., 1.) * 0.30);
+                    for c in 0..3 {
+                        pixels[at + c] = (f32::from(pixels[at + c]) * (1. - tint)
+                            + accent[c] * 255. * tint)
+                            .round() as u8;
+                    }
+                }
             }
         }
         let inset = 18u32;
-        let compact = width < 520 || self.font > 26.;
+        let content_width = app.map_or(width, |(_, left, ..)| left);
+        let compact = content_width < 490 || self.font > 26.;
         let counter = if compact && state.query.is_empty() {
             state.total.to_string()
         } else if state.query.is_empty() {
@@ -69,11 +108,11 @@ impl SearchBar {
             format!("{} / {}", state.matches, state.total)
         };
         let counter_width =
-            (self.font * if compact { 3.5 } else { 6.2 }).min(self.rect[2] * 0.34) as u32;
+            (self.font * if compact { 3.5 } else { 6.2 }).min(content_width as f32 * 0.34) as u32;
         let icon_space = (self.font * 1.2 + 10.) as u32;
-        let main_width = width.saturating_sub(counter_width + inset * 2 + icon_space);
+        let main_width = content_width.saturating_sub(counter_width + inset * 2 + icon_space);
         let icon_radius = (self.font * 0.30).clamp(5., 9.);
-        let center = [inset as f32 + icon_radius + 1., 11. + icon_radius];
+        let center = [inset as f32 + icon_radius + 1., 11. + self.font * 0.47];
         let start = [
             center[0] + icon_radius * 0.70,
             center[1] + icon_radius * 0.70,
@@ -106,22 +145,36 @@ impl SearchBar {
         } else {
             state.query.clone()
         };
-        let hint = if state.matches == 0 {
+        let hint = if let Some(name) = state.application.as_deref().filter(|_| app.is_none()) {
+            name
+        } else if state.matches == 0 {
             if compact {
                 "No matching windows"
             } else {
                 "No matching windows · Esc to clear"
             }
-        } else if state.editing || !state.query.is_empty() {
+        } else if !state.query.is_empty() {
             if compact {
                 "Enter opens · Esc clears"
+            } else if app.is_none() && state.application_shortcut {
+                "Ctrl+Tab shows this app · Enter opens · Esc clears"
             } else {
                 "Arrows select · Enter opens · Esc clears"
             }
+        } else if app.is_some() {
+            if compact {
+                "Esc back"
+            } else {
+                "Type to search · Enter opens · Esc returns"
+            }
+        } else if !state.application_shortcut {
+            "Ctrl+click for this app · Esc exits"
         } else if compact {
-            "/ Search · M Move · Esc"
+            "Ctrl+Tab this app · Esc exits"
+        } else if state.editing {
+            "Ctrl+Tab shows this app · Arrows select · Enter opens"
         } else {
-            "Type to search · / to edit · M moves · Esc exits"
+            "Ctrl+Tab or Ctrl+click for this app · / Search · M Move · Esc Exit"
         };
         let mut blit = |text: &str, size: f32, x: u32, y: u32, budget: u32, ink, right: bool| {
             let fitted = if state.editing && text.ends_with('│') {
@@ -131,12 +184,12 @@ impl SearchBar {
             };
             let (data, tw, th) = compositor_font::render_ui_text_to_rgba(&fitted, font, size, ink);
             let x = if right {
-                width.saturating_sub(inset + tw)
+                x + budget.saturating_sub(tw)
             } else {
                 x
             };
             for row in 0..th.min(height.saturating_sub(y)) {
-                for col in 0..tw.min(width.saturating_sub(x)) {
+                for col in 0..tw.min(budget).min(width.saturating_sub(x)) {
                     let src = ((row * tw + col) * 4) as usize;
                     let dst = (((row + y) * width + col + x) * 4) as usize;
                     let alpha = f32::from(data[src + 3]) / 255.;
@@ -165,7 +218,7 @@ impl SearchBar {
         blit(
             &counter,
             self.font * 0.83,
-            width.saturating_sub(counter_width + inset),
+            content_width.saturating_sub(counter_width + inset),
             12,
             counter_width,
             ui.hint_ink,
@@ -176,10 +229,36 @@ impl SearchBar {
             (self.font * 0.76).max(12.),
             inset,
             (self.font * 1.45 + 15.) as u32,
-            width.saturating_sub(inset * 2),
+            content_width.saturating_sub(inset * 2),
             ui.hint_ink,
             false,
         );
+        if let Some((name, left, w, _)) = app {
+            let budget = w.saturating_sub(22);
+            blit(
+                name,
+                self.font * 0.94,
+                left + 11,
+                10,
+                budget,
+                ui.item_ink,
+                false,
+            );
+            let back = if state.application_shortcut && w as f32 >= self.font * 8. {
+                "×  Back · Ctrl+Tab"
+            } else {
+                "×  Back"
+            };
+            blit(
+                back,
+                (self.font * 0.76).max(12.),
+                left + 11,
+                (self.font * 1.45 + 15.) as u32,
+                budget,
+                ui.item_ink,
+                false,
+            );
+        }
         (pixels, width, height)
     }
 }
@@ -199,10 +278,22 @@ mod tests {
                     matches: 0,
                     total: 5,
                     editing: true,
+                    application: None,
+                    application_shortcut: true,
                 };
                 let (pixels, w, h) = bar.raster(&state, "DejaVu Sans 11");
                 assert_eq!(pixels.len(), (w * h * 4) as usize);
                 assert!(pixels.chunks_exact(4).any(|v| v[3] == 255));
+                let [x, y, cw, ch] = bar.application_rect().unwrap();
+                assert!(x > bar.rect[0] + bar.rect[2] * 0.5 && x + cw <= bar.rect[0] + bar.rect[2]);
+                assert!(y >= bar.rect[1] && y + ch <= bar.rect[1] + bar.rect[3]);
+                let scoped = ExposeSearch {
+                    application: Some("Application 中文 ".repeat(50)),
+                    ..state
+                };
+                let (active, aw, ah) = bar.raster(&scoped, "DejaVu Sans 11");
+                assert_eq!((aw, ah), (w, h));
+                assert_ne!(active, pixels);
             }
         }
         assert!(SearchBar::new([0., 0., 100., 100.], 18.).is_none());

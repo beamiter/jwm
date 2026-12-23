@@ -1,10 +1,19 @@
 # Layout picker
 
-`Alt+Space` (`cyclelayout`) steps to the next layout, exactly as it always did,
-and now brings up a strip of film while it does: one cell per layout, each
-holding a line-drawn thumbnail of what that layout does with a screenful of
-windows. `Alt+Shift+Space` steps the other way. The strip commits on its own a
-moment after you stop, so a single tap still behaves like a plain layout switch.
+`Alt+Space` previews the next layout on the desktop. A single tap applies
+it automatically after 2.6 seconds. Keep tapping to cycle through the strip,
+or use `Alt+Shift+Space` to step back. Each step resets the countdown.
+
+Press **P** to pause while you compare layouts. Press **1–9** to preview
+a numbered layout, for example **5** for Grid. Press **Enter** to keep the
+result, **Esc** to undo it, or **P** again to start a fresh 2.6-second countdown.
+
+With the mouse, move over the strip to pause. Hover over a thumbnail or
+its label to preview that layout, then click to apply it. Moving across
+the gaps keeps the strip open. Leaving the panel restarts the countdown
+unless you paused with **P**. Opening the strip under a stationary pointer
+still gives you the usual single-tap behavior.
+
 The dim behind the strip fades in on the same `opened²` envelope the other
 shell panels' scrims ride — instantly full when animations are disabled —
 while closing stays instant, since no panel fades out.
@@ -16,15 +25,16 @@ treated as if it began at `(0, 0)`.
 
 ```
     ┌───────────────────────────────────────────────────────────────┐
-    │  LAYOUT                                                        │
+    │  Layouts   ·   Auto-apply paused   ·   4 tiled   ·   1280×800  │
     │  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  │
     │  ░ ┌──┬─┐ ░ ┌──┬─┐ ░╔══╦══╗░ ┌────┐ ░ ┌──┬─┐ ░ ┌────┐ ░ ...  │
     │  ░ │  ├─┤ ░ │  ├┬┤ ░║  ║  ║░ ├─┬─┬┤ ░ │  │ │ ░ │    │ ░      │
     │  ░ └──┴─┘ ░ └──┴┴┘ ░╚══╩══╝░ └─┴─┴┘ ░ └──┴─┘ ░ └────┘ ░      │
     │  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  │
-    │                     |M|  Centered Master                      │
+    │   1 Tile    2 Fibonacci   3 Centered  4 B-Stack  5 Grid  ...  │
+    │                  3 / 13   ·   Centered Master                 │
     │  ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁                                   │
-    │  ←/→ browse    Enter / click  apply    Esc / right-click  cancel            │
+    │  P  resume    Enter  apply    Esc  cancel    1–9  preview    │
     └───────────────────────────────────────────────────────────────┘
 ```
 
@@ -43,39 +53,31 @@ If you switch monitors or tags while browsing, JWM cancels the old strip.
 A wheel or key step that reaches it during the switch cannot change the
 destination layout. Press `Alt+Space` again to browse on the new desktop.
 
-## Four ways to commit
+## Controls
 
-| | |
+| Input | Result |
 |---|---|
-| `Enter` / middle-click | apply the highlighted layout |
-| click | apply the layout under the pointer, or the highlighted one |
-| wait | after 2.6 s without interaction, the highlighted layout stands |
-| `Esc` / right-click | cancel, restoring the layout the picker opened on |
+| `P` | Pause or restart the countdown |
+| `1` through `9` | Preview that position in the strip |
+| Arrow keys, wheel, `Tab` / `Shift+Tab`, `Space` / `Shift+Space` | Step through layouts, wrapping at the ends |
+| `Home` / `End` | Preview the first or last layout |
+| `Page Up` / `Page Down` | Move a quarter of the strip, stopping at either end |
+| `Enter` or middle-click | Apply the highlighted layout |
+| Click | Apply the layout under the pointer, or the highlighted layout elsewhere |
+| `Esc` or right-click | Cancel and restore the previous state |
 
-Anything that moves the selection — a key, the wheel, the pointer crossing
-into another cell — restarts the delay. Someone still driving the picker
-has not finished choosing.
+The heading shows when auto-apply is paused. A progress bar tracks the
+running countdown. On narrow displays the strip shortens or hides individual
+labels and keeps the selected layout in the caption.
 
-Inside the picker: `←`/`→`, `↑`/`↓`, `Tab`/`Shift+Tab` and the vertical /
-horizontal wheel browse (Left/Right keyboard twins); `Home` / `End` jump to
-the ends and `Page Up` / `Page Down` page by a quarter of the strip
-(clamped, no wrap); `Space` steps forward and `Shift+Space` back, so holding
-`Alt` and tapping `Space` keeps cycling the way it did before the panel
-existed.
+## What the thumbnails show
 
-## The thumbnails are the real layouts
-
-Each cell is drawn by running that layout's own geometry function over a virtual
-monitor and normalising the result, so a thumbnail cannot describe an
-arrangement JWM would not produce. Fibonacci makes its real second turn; the
-scrolling strip runs off both edges of its frame because that is what it does on
-screen; Float shows the cascade you end up with by hand.
-
-The window count per layout is chosen to show that layout's signature — Tatami
-needs six windows before it stops looking like Grid. A rule across the top of a
-thumbnail is the status bar, which is what distinguishes Monocle from
-Fullscreen: both put one window over the whole screen, only Fullscreen takes the
-bar with it.
+The strip uses the current work area, gaps and tiled windows. It samples
+up to 64 clients and reports the total in the heading. Empty workspaces
+have empty frames. The caption estimates the smallest tile for the
+selected layout, with special notes for Deck, Scrolling and Float.
+A line above the frame shows whether the layout leaves room for the
+status bar.
 
 ## Configuration
 
@@ -111,7 +113,7 @@ which emits `monitor/bar` so occupancy subscribers see `layout` /
 
 ## Where it lives
 
-- `core/layout.rs` — `preview_frames`, the thumbnails, from the layout
+- `core/layout.rs` — `contextual_preview` builds the thumbnails from the layout
   functions themselves.
 - `jwm/features/layout_picker.rs` — selection, the auto-confirm clock.
 - `jwm/layout/picker.rs` — opening, stepping, committing, cancelling.

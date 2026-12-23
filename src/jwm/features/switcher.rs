@@ -424,7 +424,7 @@ pub(super) fn card_application_label(class: &str, instance: &str) -> String {
 
 /// Unknown applications each retain their own identity. Class and instance
 /// namespaces are distinct, matching the existing application switcher scope.
-fn card_application(class: &str, instance: &str, window: u64) -> String {
+pub(super) fn card_application(class: &str, instance: &str, window: u64) -> String {
     if let Some(class) = application_name(class) {
         format!("class:{}", class.to_ascii_lowercase())
     } else if let Some(instance) = application_name(instance) {

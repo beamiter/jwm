@@ -29,8 +29,9 @@ pub struct StripGeometry {
     pub panel: Rect,
     /// Text origin (top-left) of the panel title.
     pub title: [f32; 2],
-    /// Centre of the caption band under the strip, where the selected
-    /// layout's name goes.
+    /// Per-cell labels when space allows, otherwise zero height.
+    pub labels: Rect,
+    /// Centre of the combined labels and selection caption.
     pub caption_center: [f32; 2],
     /// Text origin (top-left) of the footer hint.
     pub hint: [f32; 2],
@@ -41,6 +42,12 @@ pub struct StripGeometry {
     pub sprockets: Vec<Rect>,
     /// Full auto-confirm countdown track; the renderer fills a fraction of it.
     pub countdown: Rect,
+}
+
+impl StripGeometry {
+    pub(crate) fn contains(&self, x: f32, y: f32) -> bool {
+        rect_contains(self.panel, x, y)
+    }
 }
 
 /// Corner radius of the panel (theme default; shrinks on a tiny viewport).
@@ -230,7 +237,12 @@ pub fn strip_geometry(viewport: Rect, count: usize) -> StripGeometry {
     let mut cell_h = frame_h + 2.0 * margin;
 
     let title_h = text_band(TITLE_H, screen_h);
-    let caption_h = text_band(CAPTION_H, screen_h);
+    let label_h = if screen_h >= 300. && cell_w >= 32. {
+        28.
+    } else {
+        0.
+    };
+    let caption_h = text_band(CAPTION_H, screen_h) + label_h;
     let hint_h = text_band(HINT_H, screen_h);
     let gap_y = gap_y(screen_h);
     let cd_h = countdown_h(screen_h);
@@ -273,6 +285,7 @@ pub fn strip_geometry(viewport: Rect, count: usize) -> StripGeometry {
     StripGeometry {
         panel: [panel_x, panel_y, panel_w, panel_h],
         title: [panel_x + pad, panel_y + pad],
+        labels: [strip_x, caption_y, strip_w, label_h],
         caption_center: [panel_x + panel_w * 0.5, caption_y + caption_h * 0.5],
         hint: [panel_x + pad, countdown_y + cd_h + gap_y],
         strip: [strip_x, strip_y, strip_w, cell_h],
@@ -371,7 +384,13 @@ pub fn cell_at(geometry: &StripGeometry, selected: Option<usize>, x: f32, y: f32
         .rev()
         .find_map(|(index, cell)| {
             let (film, _) = presented_cell(cell, Some(index) == selected);
-            rect_contains(film, x, y).then_some(index)
+            let label = [
+                cell.cell[0],
+                geometry.labels[1],
+                cell.cell[2],
+                geometry.labels[3],
+            ];
+            (rect_contains(film, x, y) || rect_contains(label, x, y)).then_some(index)
         })
 }
 
@@ -415,6 +434,21 @@ mod tests {
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
         a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    #[test]
+    fn filmstrip_labels_share_cell_targets_and_collapse_on_tiny_screens() {
+        let g = strip_geometry([-1600., 200., 1600., 900.], 13);
+        let [_, y] = center(g.labels);
+        for (i, cell) in g.cells.iter().enumerate() {
+            let [x, _] = center(cell.cell);
+            assert!(g.contains(x, y));
+            assert_eq!(cell_at(&g, Some(4), x, y), Some(i));
+        }
+        let tiny = strip_geometry([0., 0., 420., 270.], 13);
+        assert_eq!(tiny.labels[3], 0.);
+        let x = center(tiny.cells[3].cell)[0];
+        assert_eq!(cell_at(&tiny, None, x, tiny.labels[1]), None);
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub struct Tile {
     pub role: Role,
     pub title: String,
     pub status: String,
+    pub icon: Option<char>,
 }
 
 impl Tile {
@@ -35,6 +36,7 @@ impl Tile {
             role,
             title: title.into(),
             status: status.into(),
+            icon: None,
         }
     }
 
@@ -158,6 +160,65 @@ pub struct HubGrid {
 }
 
 impl HubGrid {
+    fn available_height(height: f32, px: f32) -> f32 {
+        ListBands {
+            title: true,
+            query: true,
+            preview_actions: false,
+            hint: true,
+        }
+        .available_height(height, px, ui_theme::palette())
+        .floor()
+    }
+
+    /// A short result set needs only a single column. Keep the original
+    /// tile controls, heading indices and pointer offsets even for one match.
+    pub(crate) fn results(
+        mut tiles: Vec<Tile>,
+        viewport: [f32; 2],
+        scale: f32,
+        px: f32,
+    ) -> Option<Self> {
+        let width = (max_content_width(viewport[0]) as f32).min((px * 33.).clamp(520., 780.));
+        if tiles.is_empty() || width < (px * 18.).max(340.) {
+            return None;
+        }
+        let mut y = 0.;
+        let gap = 6.;
+        for tile in &mut tiles {
+            let height = match &tile.role {
+                Role::Heading => (px * 1.16).ceil().max(20.),
+                Role::Route(_) => (px * 2.45).ceil().max(44.),
+                Role::Media(t) => {
+                    let h = (px * 3.9).ceil().max(64.);
+                    if t.start(width) - t.time_width - h < px * 5. {
+                        return None;
+                    }
+                    h
+                }
+                _ => (px + 24.).ceil().max(40.),
+            };
+            tile.rect = [0., y, width, height];
+            y += height + gap;
+        }
+        let body = y - gap;
+        if body > Self::available_height(viewport[1], px) {
+            return None;
+        }
+        crate::backend::compositor_font::rgba_texture_len(
+            (width * scale).ceil() as u32,
+            (body * scale).ceil() as u32,
+        )?;
+        let start = (px * 6.3).ceil() + INSET;
+        let rail = [start, width - start - (px * 4.6).ceil() - INSET];
+        (rail[1] >= 80.).then_some(Self {
+            tiles,
+            size: [width, body],
+            scale,
+            rail,
+        })
+    }
+
     /// Preserve every control. If the layout cannot provide a full control
     /// and legible label for each entry, use the scrollable list instead.
     pub(crate) fn build(
@@ -167,14 +228,7 @@ impl HubGrid {
         px: f32,
     ) -> Option<Self> {
         let ui = ui_theme::palette();
-        let available = ListBands {
-            title: true,
-            query: false,
-            preview_actions: false,
-            hint: true,
-        }
-        .available_height(viewport[1], px, ui)
-        .floor();
+        let available = Self::available_height(viewport[1], px);
         let width = (max_content_width(viewport[0]) as f32).min((px * 53.).clamp(920., 1160.));
         if width < (px * 43.).max(720.) || !available.is_finite() || available <= 0. {
             return None;
@@ -262,10 +316,13 @@ impl HubGrid {
             }
         }
         let plan = BentoGridLayout::compute([rx, 0.], rw, gap, &specs);
-        let body = plan
-            .total_height
-            .max(heading + (route_min + 2.) * routes as f32 + session_height);
-        if body > available {
+        // A laptop can often fit every route with its status on the same
+        // line. Reduce the row pitch before falling back to a scrolling list.
+        let fixed_left = heading + session_height;
+        let pitch_limit = ((available - fixed_left) / routes as f32).floor();
+        let pitch = (route_min + 2.).min(pitch_limit);
+        let body = plan.total_height.max(fixed_left + pitch * routes as f32);
+        if pitch < (px + 14.).ceil().max(34.) || body > available {
             return None;
         }
         crate::backend::compositor_font::rgba_texture_len(

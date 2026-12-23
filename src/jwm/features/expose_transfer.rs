@@ -192,7 +192,18 @@ impl Jwm {
             let [x, y, w, h] = bar.rect;
             if point[0] >= x && point[0] < x + w && point[1] >= y && point[1] < y + h {
                 if button == 1 {
-                    if let Some(search) = &mut self.features.expose_client_keys.search {
+                    if grid
+                        .search
+                        .as_ref()
+                        .is_some_and(|s| s.application.is_some())
+                        && let Some([x, y, w, h]) = bar.application_rect()
+                        && point[0] >= x
+                        && point[0] < x + w
+                        && point[1] >= y
+                        && point[1] < y + h
+                    {
+                        self.toggle_expose_application(backend, None);
+                    } else if let Some(search) = &mut self.features.expose_client_keys.search {
                         if !search.editing && search.query.is_empty() {
                             search.origin = backend.compositor_expose_selected();
                         }
@@ -330,7 +341,7 @@ impl Jwm {
         if self.live_expose_client(source.window).is_none() {
             self.retire_expose_search_window(source.window);
         }
-        if self.expose_search_has_query() {
+        if self.expose_search_filtered() {
             self.refresh_expose_search(backend);
             if !self.expose_search_has_windows() {
                 return self.apply_expose_action(backend, expose_plan::plan_escape());

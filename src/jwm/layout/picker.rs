@@ -89,7 +89,15 @@ impl Jwm {
             .map(|pertag| pertag.cur_tag)
             .ok_or("No pertag")?;
 
-        self.prepare_system_ui(backend, "layout picker", SystemUiPointerGrab::Buttons)?;
+        self.prepare_system_ui(
+            backend,
+            "layout picker",
+            SystemUiPointerGrab::ButtonsAndMotion,
+        )?;
+        // Grabbing the pointer can send a motion event at its old position.
+        if let Ok(point) = backend.input_ops().get_pointer_position() {
+            self.last_mouse_root = point;
+        }
         let mut picker = LayoutPickerState::new(&current);
         picker.owner = Some((sel_mon_key, owner_tag));
         picker.origin_previous = self.layout_picker_previous(sel_mon_key, owner_tag);
@@ -116,20 +124,20 @@ impl Jwm {
 
     /// Read the same visible, non-floating client set as the tiling pipeline.
     /// This is read-only: preview hints must never apply borders or size hints.
-    pub(crate) fn refresh_layout_picker_context(&mut self) {
+    pub(crate) fn refresh_layout_picker_context(&mut self) -> bool {
         let Some((monitor_key, _)) = self
             .features
             .system_ui
             .layout_picker()
             .and_then(|p| p.owner)
         else {
-            return;
+            return false;
         };
         let Some(area) = self.monitor_work_area(monitor_key) else {
-            return;
+            return false;
         };
         let Some(monitor) = self.state.monitors.get(monitor_key) else {
-            return;
+            return false;
         };
         // Count all eligible windows without allocating one entry per window.
         // Keep only the bounded geometry sample used by the thumbnail engine.
@@ -156,9 +164,10 @@ impl Jwm {
             gap: monitor.layout.gap,
             clients,
         };
-        if let Some(picker) = self.features.system_ui.layout_picker_mut() {
-            picker.update_context(context);
-        }
+        self.features
+            .system_ui
+            .layout_picker_mut()
+            .is_some_and(|picker| picker.update_context(context))
     }
 
     /// A step belongs to the picker that received it. Only an event that
@@ -219,23 +228,44 @@ impl Jwm {
         true
     }
 
-    /// Highlight the cell under the pointer, following the mouse.
+    pub(crate) fn toggle_layout_picker_pause(&mut self, backend: &mut dyn Backend) {
+        if self.dismiss_stale_layout_picker(backend) {
+            return;
+        }
+        if let Some(picker) = self.features.system_ui.layout_picker_mut() {
+            picker.toggle_pause();
+            self.sync_system_ui(backend);
+        }
+    }
+
+    pub(crate) fn preview_layout_picker_cell(&mut self, backend: &mut dyn Backend, index: usize) {
+        if self.dismiss_stale_layout_picker(backend) {
+            return;
+        }
+        let Some(picker) = self.features.system_ui.layout_picker_mut() else {
+            return;
+        };
+        if let Some(target) = picker.select(index) {
+            self.apply_picked_layout(backend, target);
+        }
+        self.sync_system_ui(backend);
+    }
+
+    /// Hover pauses across the whole panel, including gaps between cells.
     pub(crate) fn hover_layout_picker(&mut self, backend: &mut dyn Backend, x: f64, y: f64) {
         if self.dismiss_stale_layout_picker(backend) {
             return;
         }
-        let Some(index) = self.layout_picker_cell_at(x, y) else {
-            return;
-        };
+        let (inside, cell) = self.layout_picker_hit(x, y);
         let Some(picker) = self.features.system_ui.layout_picker_mut() else {
             return;
         };
-        let Some(target) = picker.select(index) else {
-            // Same cell: the pointer moving is still someone deciding, so the
-            // countdown restarts, but nothing needs re-applying or redrawing.
+        let changed = picker.pointer_inside(inside);
+        if let Some(target) = cell.and_then(|index| picker.select(index)) {
+            self.apply_picked_layout(backend, target);
+        } else if !changed {
             return;
-        };
-        self.apply_picked_layout(backend, target);
+        }
         self.sync_system_ui(backend);
     }
 
@@ -245,7 +275,7 @@ impl Jwm {
         if self.dismiss_stale_layout_picker(backend) {
             return;
         }
-        if let Some(index) = self.layout_picker_cell_at(x, y) {
+        if let (_, Some(index)) = self.layout_picker_hit(x, y) {
             if let Some(picker) = self.features.system_ui.layout_picker_mut() {
                 if let Some(target) = picker.select(index) {
                     self.apply_picked_layout(backend, target);
@@ -451,9 +481,9 @@ impl Jwm {
         };
         if picker.expired(now) {
             self.confirm_layout_picker(backend);
-        } else {
-            // The countdown is part of the panel, so it has to be pushed for
-            // the bar to advance.
+        } else if !picker.paused() || self.refresh_layout_picker_context() {
+            // When paused, refresh only if the desktop changed underneath it.
+            // Otherwise the countdown bar needs a fresh position every frame.
             self.mark_system_ui_dirty();
         }
     }
@@ -464,21 +494,28 @@ impl Jwm {
         self.features
             .system_ui
             .layout_picker()
+            .filter(|picker| !picker.paused())
             .map(|picker| picker.remaining(now))
     }
 
-    /// The cell a global pointer position sits on, if any. The hit-test reads
+    /// Whether a global point is on the panel and which cell it hits. The hit-test reads
     /// the same geometry the compositors draw: `strip_geometry` over the
     /// viewport `sync_system_ui` pushes with the overlay and the picker's own
     /// layout count, with the highlighted cell lifted the way it is painted
     /// (`layout_strip::presented_cell`). Passing the selection is what keeps
     /// a press on the lifted card from being tested against the film's
     /// resting place twelve percent smaller.
-    fn layout_picker_cell_at(&self, x: f64, y: f64) -> Option<usize> {
-        let picker = self.features.system_ui.layout_picker()?;
+    fn layout_picker_hit(&self, x: f64, y: f64) -> (bool, Option<usize>) {
+        let Some(picker) = self.features.system_ui.layout_picker() else {
+            return (false, None);
+        };
         let geometry =
             layout_strip::strip_geometry(self.system_ui_viewport().rect(), picker.layouts.len());
-        layout_strip::cell_at(&geometry, Some(picker.selected), x as f32, y as f32)
+        let (x, y) = (x as f32, y as f32);
+        (
+            geometry.contains(x, y),
+            layout_strip::cell_at(&geometry, Some(picker.selected), x, y),
+        )
     }
 
     /// Switch the selected monitor to `layout`. Re-selecting the highlighted

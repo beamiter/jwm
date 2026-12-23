@@ -6,7 +6,7 @@ use crate::backend::api::SystemUiPicker;
 /// All scope labels occupy the existing title slot. The selected pill and
 /// hover/press materials are composited independently below the glyphs.
 pub(super) fn scope_labels(
-    tabs: crate::backend::api::LauncherTabs,
+    tabs: crate::backend::api::SearchTabs,
     description: &str,
     scale: f32,
     ui: &ui_theme::UiPalette,
@@ -226,25 +226,35 @@ mod tests {
 
     #[test]
     fn launcher_scope_switch_keeps_the_width_floor_but_refreshes_content() {
-        use crate::backend::api::{LauncherScope, LauncherTabs};
+        use crate::backend::api::{LauncherScope, SearchScope, SearchTabs};
         let mut apps = fixture(SystemUiPicker::Launcher);
         apps.title = "Applications".into();
-        apps.launcher_tabs = LauncherTabs::new(LauncherScope::Apps, 1200., "monospace", 18.);
+        apps.search_tabs = SearchTabs::new(
+            SearchScope::Launcher(LauncherScope::Apps),
+            1200.,
+            "monospace",
+            18.,
+        );
         let mut windows = apps.clone();
         windows.title = "Windows".into();
-        windows.launcher_tabs = LauncherTabs::new(LauncherScope::Windows, 1200., "monospace", 18.);
+        windows.search_tabs = SearchTabs::new(
+            SearchScope::Launcher(LauncherScope::Windows),
+            1200.,
+            "monospace",
+            18.,
+        );
         windows.picker = None;
         windows.scroll = None;
         assert_eq!(apps.panel_identity(), windows.panel_identity());
         assert!(super::super::invalidations(Some(&apps), Some(&windows), false).0);
-        windows.launcher_tabs = None;
+        windows.search_tabs = None;
         assert_ne!(apps.panel_identity(), windows.panel_identity());
     }
 
     #[test]
     fn launcher_scope_labels_and_hits_share_the_title_across_scales_and_themes() {
         use crate::backend::api::{
-            LauncherScope, LauncherTabs, SystemUiButton, SystemUiButtonState,
+            LauncherScope, SearchScope, SearchTabs, SystemUiButton, SystemUiButtonState,
         };
         use ui_theme::UiTheme;
 
@@ -254,7 +264,13 @@ mod tests {
             (360., 22., 1.5, 3),
             (1280., 28., 2., 6),
         ] {
-            let tabs = LauncherTabs::new(LauncherScope::Windows, screen, font, px).unwrap();
+            let tabs = SearchTabs::new(
+                SearchScope::Launcher(LauncherScope::Windows),
+                screen,
+                font,
+                px,
+            )
+            .unwrap();
             let sizes = panel::SectionSizes {
                 title: tabs.size,
                 query: (200., 22.),
@@ -273,7 +289,7 @@ mod tests {
                     .place(card, &layout, (tw as f32 / scale, th as f32 / scale))
                     .unwrap();
                 let geometry =
-                    panel::HitGeometry::new(card, &layout, 0).with_launcher_tabs(Some(placed));
+                    panel::HitGeometry::new(card, &layout, 0).with_search_tabs(Some(placed));
                 let style = panel::ControlStyle {
                     ui,
                     opacity: 1.,
@@ -283,20 +299,20 @@ mod tests {
                 let buttons: Vec<_> = tabs.buttons(layout.title).collect();
                 assert_eq!(buttons.len(), count);
                 if count == 3 {
-                    assert_eq!(buttons[0].0, LauncherScope::Apps);
-                    assert_eq!(buttons[2].0, LauncherScope::Settings);
+                    assert_eq!(buttons[0].0, SearchScope::Launcher(LauncherScope::Apps));
+                    assert_eq!(buttons[2].0, SearchScope::Launcher(LauncherScope::Settings));
                 }
                 for (scope, _, rect @ [x, y, width, height]) in buttons {
                     assert_eq!(
                         geometry.hit_test((x + 0.5 * width).into(), (y + 0.5 * height).into()),
-                        panel::Hit::LauncherScope(scope),
+                        panel::Hit::SearchScope(scope),
                     );
                     assert_eq!(
                         geometry.hit_test((x + width + 1.).into(), (y + 2.).into()),
                         panel::Hit::Panel
                     );
                     let state = SystemUiButtonState {
-                        hovered: Some(SystemUiButton::LauncherScope(scope)),
+                        hovered: Some(SystemUiButton::SearchScope(scope)),
                         pressed: None,
                     };
                     assert!(
@@ -307,7 +323,56 @@ mod tests {
                 }
             }
         }
-        assert!(LauncherTabs::new(LauncherScope::All, 96., font, 32.).is_none());
+        assert!(
+            SearchTabs::new(SearchScope::Launcher(LauncherScope::All), 96., font, 32.).is_none()
+        );
+    }
+
+    #[test]
+    fn clipboard_search_tabs_use_the_same_hit_map_in_compact_and_wide_layouts() {
+        use crate::backend::api::{ClipboardScope, SearchScope::Clipboard, SearchTabs};
+        use ui_theme::UiTheme;
+        let font = "monospace 11";
+        for (screen, px, scale, theme) in [
+            (1280., 18., 1., UiTheme::GlassDark),
+            (360., 22., 1.5, UiTheme::Glass),
+        ] {
+            let mut previous = None;
+            for active in ClipboardScope::ORDER {
+                let tabs = SearchTabs::new(Clipboard(active), screen, font, px).unwrap();
+                let (_, tw, th) = scope_labels(tabs, font, scale, theme.palette()).unwrap();
+                let sizes = panel::SectionSizes {
+                    title: tabs.size,
+                    query: (200., 22.),
+                    ..Default::default()
+                };
+                let (w, h) = panel::target_size(&sizes, screen, 0.);
+                let card = [24., 50., w, h];
+                let layout = panel::contents(card, &sizes, 0, None, None);
+                let placed = tabs
+                    .place(card, &layout, (tw as f32 / scale, th as f32 / scale))
+                    .unwrap();
+                let geometry =
+                    panel::HitGeometry::new(card, &layout, 0).with_search_tabs(Some(placed));
+                let buttons: Vec<_> = tabs.buttons(layout.title).collect();
+                let expected = if screen == 360. {
+                    vec![active.adjacent(true), active, active.adjacent(false)]
+                } else {
+                    ClipboardScope::ORDER.to_vec()
+                };
+                assert_eq!(buttons.len(), expected.len());
+                let rects: Vec<_> = buttons.iter().map(|b| b.2).collect();
+                if let Some(previous) = previous.replace(rects.clone()) {
+                    assert_eq!(rects, previous, "switching scopes must keep targets still");
+                }
+                for ((_, _, [x, y, width, height]), target) in buttons.into_iter().zip(expected) {
+                    assert_eq!(
+                        geometry.hit_test((x + 0.5 * width).into(), (y + 0.5 * height).into()),
+                        panel::Hit::SearchScope(Clipboard(target)),
+                    );
+                }
+            }
+        }
     }
 
     #[test]

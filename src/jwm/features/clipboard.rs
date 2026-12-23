@@ -15,6 +15,7 @@
 //! HEIC/HEIF and JPEG XL are skipped: the bundled `image` crate has no
 //! decoder for those formats.
 
+use crate::backend::api::ClipboardScope;
 use crate::config::CONFIG;
 use std::collections::VecDeque;
 
@@ -635,24 +636,23 @@ pub(super) struct ClipboardQuery {
 }
 
 impl ClipboardQuery {
-    /// Cycle a single visible field, keeping the user's original phrase.
-    /// There is no parallel filter state to get out of sync on Backspace,
-    /// Ctrl+U, history changes or reopening the picker.
-    pub(super) fn cycle_filter(query: &str, backwards: bool) -> Result<String, &'static str> {
+    /// Read just the optional leading field. The query remains the only
+    /// state, so edits, pasted fields and both input paths always agree.
+    pub(super) fn scope(query: &str) -> Option<(ClipboardScope, &str)> {
         use ClipboardField::{Image, Link, Multiline, Pinned};
-
-        const FILTERS: [(Option<ClipboardField>, &str); 7] = [
-            (None, ""),
-            (Some(Pinned(true)), "is:pinned "),
-            (Some(Link), "type:link "),
-            (Some(Image(true)), "type:image "),
-            (Some(Multiline), "is:multiline "),
-            (Some(Image(false)), "type:text "),
-            (Some(Pinned(false)), "is:unpinned "),
-        ];
+        if !query.contains([':', '：']) {
+            return Some((ClipboardScope::All, query));
+        }
         let (first, rest) = query.split_once(preview_separator).unwrap_or((query, ""));
-        let current = Self::parse(first).fields.pop();
-        let phrase = if current.is_some() { rest } else { query };
+        let (scope, phrase) = match Self::parse(first).fields.pop() {
+            None => (ClipboardScope::All, query),
+            Some(Pinned(true)) => (ClipboardScope::Pinned, rest),
+            Some(Pinned(false)) => (ClipboardScope::Unpinned, rest),
+            Some(Image(true)) => (ClipboardScope::Images, rest),
+            Some(Image(false)) => (ClipboardScope::Text, rest),
+            Some(Link) => (ClipboardScope::Links, rest),
+            Some(Multiline) => (ClipboardScope::Multiline, rest),
+        };
         // Never reinterpret a literal search or silently change a custom
         // combination of fields. Only the leading field is a cycling slot.
         if matches!(
@@ -660,13 +660,31 @@ impl ClipboardQuery {
             Some(("literal" | "原文", _))
         ) || !Self::parse(phrase).fields.is_empty()
         {
-            return Err("Custom search. Ctrl+U clears it before cycling filters.");
+            return None;
         }
-        let Some(index) = FILTERS.iter().position(|(field, _)| *field == current) else {
-            return Err("Custom search. Ctrl+U clears it before cycling filters.");
+        Some((scope, phrase))
+    }
+
+    pub(super) fn with_scope(
+        query: &str,
+        select: impl FnOnce(ClipboardScope) -> ClipboardScope,
+    ) -> Result<String, &'static str> {
+        let (current, phrase) =
+            Self::scope(query).ok_or("Custom search. Ctrl+U clears it before cycling filters.")?;
+        let target = select(current);
+        if current == target {
+            // Preserve the spelling and separator of a hand-typed field.
+            return Ok(query.to_owned());
+        }
+        let prefix = match target {
+            ClipboardScope::All => "",
+            ClipboardScope::Pinned => "is:pinned ",
+            ClipboardScope::Links => "type:link ",
+            ClipboardScope::Images => "type:image ",
+            ClipboardScope::Multiline => "is:multiline ",
+            ClipboardScope::Text => "type:text ",
+            ClipboardScope::Unpinned => "is:unpinned ",
         };
-        let step = if backwards { FILTERS.len() - 1 } else { 1 };
-        let (_, prefix) = &FILTERS[(index + step) % FILTERS.len()];
         Ok(format!("{prefix}{phrase}"))
     }
 
@@ -1620,6 +1638,9 @@ mod tests {
 
     #[test]
     fn filter_shortcuts_roundtrip_real_fields_and_original_phrase() {
+        let cycle_filter = |query: &str, backwards| {
+            ClipboardQuery::with_scope(query, |scope| scope.adjacent(backwards))
+        };
         let phrase = "Guide  界İ ";
         let mut query = phrase.to_owned();
         for prefix in [
@@ -1631,22 +1652,19 @@ mod tests {
             "is:unpinned ",
             "",
         ] {
-            let next = ClipboardQuery::cycle_filter(&query, false).unwrap();
+            let next = cycle_filter(&query, false).unwrap();
             assert_eq!(next, format!("{prefix}{phrase}"));
-            assert_eq!(ClipboardQuery::cycle_filter(&next, true).unwrap(), query);
+            assert_eq!(cycle_filter(&next, true).unwrap(), query);
             query = next;
         }
         assert_eq!(query, phrase);
         assert_eq!(
-            ClipboardQuery::cycle_filter("类型：链接　项目", true).unwrap(),
+            cycle_filter("类型：链接　项目", true).unwrap(),
             "is:pinned 项目"
         );
+        assert_eq!(cycle_filter("TYPE:IMAGE", false).unwrap(), "is:multiline ");
         assert_eq!(
-            ClipboardQuery::cycle_filter("TYPE:IMAGE", false).unwrap(),
-            "is:multiline "
-        );
-        assert_eq!(
-            ClipboardQuery::cycle_filter("future:field", true).unwrap(),
+            cycle_filter("future:field", true).unwrap(),
             "is:unpinned future:field"
         );
         for custom in [
@@ -1656,8 +1674,8 @@ mod tests {
             "Guide 类型：文本",
             "is:unpinned 原文：内容",
         ] {
-            assert!(ClipboardQuery::cycle_filter(custom, false).is_err());
-            assert!(ClipboardQuery::cycle_filter(custom, true).is_err());
+            assert!(cycle_filter(custom, false).is_err());
+            assert!(cycle_filter(custom, true).is_err());
         }
     }
 

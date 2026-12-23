@@ -69,6 +69,12 @@ monorepo use independent Semantic Versions.
 
 ### Window navigation and workspaces
 
+- In **Alt+E**, press **Ctrl+Tab** or **Ctrl+click** a window to see
+  just that app’s windows. Press **Ctrl+Tab** again to restore the
+  previous search and selection.
+- In **Alt+Space**, press **P** to pause the layout countdown or hover
+  over the strip to compare previews. Use **1–9** to preview a numbered
+  layout, **Enter** to apply it or **Esc** to restore the original.
 - In **Alt+O**, identify workspaces by the frontmost application and
   window count. **Tab** and **Shift+Tab** skip unoccupied workspaces.
   Press **Enter** to open the selection.
@@ -108,6 +114,11 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- In **Alt+F10**, press **/** or **Ctrl+F** to find controls and shortcuts
+  in English or Chinese. Press **Esc** to return to the original selection.
+- In **Ctrl+Alt+V**, choose a filter above the search box or use the
+  arrows on narrow screens. Switching filters keeps your search words
+  and the highlighted copy when it still matches.
 - In **Alt+F11**, choose **Urgent** or **Actions** to find matching
   notifications inside collapsed groups. The shortcuts are **U** and **A**.
 - Find a pinned screenshot with `is:pinned type:image` in the clipboard

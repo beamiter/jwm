@@ -24,8 +24,14 @@ pub(super) fn raster(
     for tile in &grid.tiles {
         let [x, y, w, h] = tile.rect;
         let center = y + h * 0.5;
-        let left = x + INSET;
+        let mut left = x + INSET;
         let right = x + w - INSET;
+        if let Some(icon) = tile.icon
+            && w >= size * 13.
+        {
+            surface.put(icons::raster(icon, primary, scale), left, center);
+            left += 28.;
+        }
         match &tile.role {
             Role::Heading => {
                 let text = surface.label(&tile.title, small, w, secondary);
@@ -37,9 +43,21 @@ pub(super) fn raster(
                 let available = right - tx - 34.;
                 let title = surface.label(&tile.title, size, available, primary);
                 let sub = surface.label(&tile.status, small, available, secondary);
-                let shift = if sub.1 > 0 { (small + 3.) * 0.5 } else { 0. };
-                surface.put(title, tx, center - shift);
-                surface.put(sub, tx, center + (size + 3.) * 0.5);
+                // Keep both lines inside their own hit box. On compact
+                // routes, retain live counts and status alongside the title.
+                if (title.2 + sub.2) as f32 / scale + 2. > h {
+                    let budget = available - title.1 as f32 / scale - 12.;
+                    surface.put(title, tx, center);
+                    if budget > small * 2. {
+                        let status = surface.label(&tile.status, small, budget, secondary);
+                        let sx = tx + available - status.1 as f32 / scale;
+                        surface.put(status, sx, center);
+                    }
+                } else {
+                    let shift = if sub.1 > 0 { (small + 3.) * 0.5 } else { 0. };
+                    surface.put(title, tx, center - shift);
+                    surface.put(sub, tx, center + (size + 3.) * 0.5);
+                }
                 let key = surface.label(&key.to_string(), small.min(17.), 22., primary);
                 surface.centered(key, x + w - 24., center);
             }
@@ -81,7 +99,7 @@ pub(super) fn raster(
                 }
             }
             Role::Switch(_) => {
-                let title = surface.label(&tile.title, size, w - 2. * INSET - 44., primary);
+                let title = surface.label(&tile.title, size, right - left - 44., primary);
                 surface.put(title, left, center);
             }
             Role::Microphone(muted) => {
@@ -107,7 +125,7 @@ pub(super) fn raster(
                 let max = if tile.role == Role::Slider {
                     grid.rail[0] - INSET - 10.
                 } else {
-                    w - 2. * INSET
+                    right - left
                 };
                 let title = surface.label(&tile.title, size, max, primary);
                 let value = surface.label(

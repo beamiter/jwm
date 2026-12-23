@@ -5,7 +5,7 @@
 
 use crate::backend::api::{
     Backend, BackendEvent, EventHandler, ExposeNavDirection, HitTarget, InteractionAction,
-    MaximizeAxes, NetWmAction, NetWmState, PropertyKind, ResizeEdge, SystemUiButton,
+    MaximizeAxes, NetWmAction, NetWmState, PropertyKind, ResizeEdge, SearchScope, SystemUiButton,
     SystemUiButtonState, WindowChanges,
 };
 use crate::backend::common_define::{KeySym, Mods, OutputId, WindowId, keys};
@@ -440,6 +440,7 @@ impl WMController for Jwm {
         if let Err(e) = self.unmapnotify(backend, win, from_configure) {
             error!("Error handling UnmapNotify for {:?}: {:?}", win, e);
         }
+        self.expose_window_withdrawn(win);
     }
 
     fn on_destroy_notify(&mut self, backend: &mut dyn Backend, win: WindowId) {
@@ -451,6 +452,7 @@ impl WMController for Jwm {
         if let Err(e) = self.destroynotify(backend, win) {
             error!("Error handling DestroyNotify for {:?}: {:?}", win, e);
         }
+        self.expose_window_withdrawn(win);
     }
 
     fn on_window_configured(
@@ -812,8 +814,13 @@ impl WMController for Jwm {
                             self.sync_system_ui(backend);
                         }
                         SystemUiButton::QueryClear => {}
-                        SystemUiButton::LauncherScope(scope) => {
+                        SystemUiButton::SearchScope(SearchScope::Launcher(scope)) => {
                             self.select_launcher_scope(backend, scope)
+                        }
+                        SystemUiButton::SearchScope(SearchScope::Clipboard(scope)) => {
+                            if self.features.system_ui.clipboard_scope().is_some() {
+                                self.select_clipboard_filter(backend, |_| scope);
+                            }
                         }
                         SystemUiButton::Notice(button) => {
                             self.activate_notice_button(backend, button)
@@ -1216,7 +1223,11 @@ impl WMController for Jwm {
             // The film strip follows the pointer, so the cell under it is the
             // one a click would take.
             if self.features.system_ui.is_layout_picker() {
-                self.hover_layout_picker(backend, root_x, root_y);
+                // A synthetic motion at the old position must not pause a
+                // one-tap layout change or replace a keyboard preview.
+                if pointer_moved {
+                    self.hover_layout_picker(backend, root_x, root_y);
+                }
             } else if self.features.system_ui.is_tags_overview() {
                 // A stationary notification on open is not a tag choice.
                 if pointer_moved {
@@ -2042,10 +2053,8 @@ impl Jwm {
             return PointerPressDisposition::Consumed;
         }
         if self.features.system_ui.is_layout_picker() {
-            let (x, y) = backend
-                .input_ops()
-                .get_pointer_position()
-                .unwrap_or(self.last_mouse_root);
+            // A live query can already see a later motion over a different cell.
+            let (x, y) = self.last_mouse_root;
             match detail {
                 // Wheel: browse the strip without committing. Vertical and
                 // horizontal wheels both step (Left/Right keyboard twins).
@@ -2201,7 +2210,7 @@ impl Jwm {
                     SystemUiHitTarget::SnapRatio(_)
                     | SystemUiHitTarget::Notice(_)
                     | SystemUiHitTarget::PreviewAction(_)
-                    | SystemUiHitTarget::LauncherScope(_)
+                    | SystemUiHitTarget::SearchScope(_)
                     | SystemUiHitTarget::QueryClear => {
                         let pressed = hit.button();
                         self.cancel_pointer_scroll(backend);
@@ -2213,8 +2222,9 @@ impl Jwm {
                         });
                     }
                     SystemUiHitTarget::Query => {
+                        let focused = self.features.system_ui.begin_hub_search();
                         self.arm_system_ui_query_replace();
-                        if self.system_ui_query_replace {
+                        if focused || self.system_ui_query_replace {
                             self.sync_system_ui(backend);
                         }
                     }
@@ -4575,7 +4585,10 @@ mod tests {
 
     #[test]
     fn launcher_scope_click_commits_on_same_button_release_and_preserves_focus() {
-        use crate::backend::api::LauncherScope::{Apps, Windows};
+        use crate::backend::api::{
+            LauncherScope::{Apps, Windows},
+            SearchScope::Launcher,
+        };
         use crate::jwm::features::SystemUiState;
         let mut jwm = empty_jwm();
         let mut backend = RenderSpyBackend::new();
@@ -4583,10 +4596,10 @@ mod tests {
             SystemUiState::open_launcher(Default::default(), Vec::new(), false);
         jwm.features.system_ui.push_char('x');
         jwm.arm_system_ui_query_replace();
-        backend.system_ui_hit = SystemUiHitTarget::LauncherScope(Apps);
+        backend.system_ui_hit = SystemUiHitTarget::SearchScope(Launcher(Apps));
         capture_press(&mut jwm, &mut backend, 30., 14.);
         assert_eq!(jwm.features.system_ui.search_query(), Some("x"));
-        backend.system_ui_hit = SystemUiHitTarget::LauncherScope(Windows);
+        backend.system_ui_hit = SystemUiHitTarget::SearchScope(Launcher(Windows));
         capture_release(&mut jwm, &mut backend, 110., 14.);
         assert_eq!(jwm.features.system_ui.search_query(), Some("x"));
         capture_press(&mut jwm, &mut backend, 110., 14.);
@@ -4765,6 +4778,112 @@ mod tests {
             jwm.features.system_ui.is_locked(),
             "the lock screen must ignore scrim clicks"
         );
+    }
+
+    #[test]
+    fn clipboard_scope_buttons_survive_a_bound_shortcut_but_hide_for_custom_queries() {
+        use crate::jwm::features::SystemUiState;
+        use crate::jwm::types::WMKey;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.s_w = 1280;
+        jwm.s_h = 800;
+        jwm.features.clipboard.record("Guide", 1);
+        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        jwm.key_bindings.push(WMKey::new(
+            Mods::CONTROL,
+            keys::KEY_Tab,
+            Some(Jwm::app_launcher),
+            WMArgEnum::Int(0),
+        ));
+        jwm.sync_system_ui(&mut backend);
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert!(overlay.search_tabs.is_some());
+        assert!(!overlay.hint.contains("Ctrl+Tab"));
+        assert!(overlay.hint.contains("Enter copy"));
+
+        jwm.key_bindings.clear();
+        for ch in "literal:Guide".chars() {
+            jwm.features
+                .system_ui
+                .push_clipboard_query(ch, &jwm.features.clipboard);
+        }
+        jwm.sync_system_ui(&mut backend);
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert!(overlay.search_tabs.is_none());
+        assert!(!overlay.hint.contains("Ctrl+Tab"));
+        assert!(overlay.hint.contains("Enter copy"));
+    }
+
+    #[test]
+    fn clipboard_scope_click_preserves_the_copy_and_cannot_cross_a_prompt_or_picker() {
+        use crate::backend::api::{
+            ClipboardScope::{All, Links, Text},
+            LauncherScope, SearchScope,
+        };
+        use crate::jwm::features::{SystemUiState, clipboard::ClipboardClearScope};
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features
+            .clipboard
+            .record("https://example.test/Guide", 1);
+        jwm.features.clipboard.record("Guide notes", 2);
+        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        for ch in "Guide".chars() {
+            jwm.features
+                .system_ui
+                .push_clipboard_query(ch, &jwm.features.clipboard);
+        }
+        jwm.features.system_ui.move_selection(1);
+        jwm.arm_system_ui_query_replace();
+        let before = jwm.clipboard_json();
+        let tab = |scope| SystemUiHitTarget::SearchScope(SearchScope::Clipboard(scope));
+        backend.system_ui_hit = tab(Text);
+        capture_press(&mut jwm, &mut backend, 20., 14.);
+        backend.system_ui_hit = tab(Links);
+        capture_release(&mut jwm, &mut backend, 70., 14.);
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("Guide"));
+        capture_press(&mut jwm, &mut backend, 70., 14.);
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("Guide"));
+        capture_release(&mut jwm, &mut backend, 70., 14.);
+        assert_eq!(
+            jwm.features.system_ui.clipboard_query(),
+            Some("type:link Guide")
+        );
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(1));
+        assert!(!jwm.system_ui_query_replace);
+        assert_eq!(backend.system_ui_buttons, SystemUiButtonState::default());
+
+        // A stale hit must leave a bulk-delete confirmation intact.
+        backend.system_ui_hit = tab(All);
+        capture_press(&mut jwm, &mut backend, 10., 14.);
+        assert!(
+            jwm.features
+                .system_ui
+                .request_clipboard_clear(&jwm.features.clipboard, ClipboardClearScope::All)
+        );
+        capture_release(&mut jwm, &mut backend, 10., 14.);
+        assert!(jwm.features.system_ui.cancel_clipboard_clear());
+        assert_eq!(
+            jwm.features.system_ui.clipboard_query(),
+            Some("type:link Guide")
+        );
+
+        // The same label on another picker is a different control.
+        capture_press(&mut jwm, &mut backend, 10., 14.);
+        backend.system_ui_hit =
+            SystemUiHitTarget::SearchScope(SearchScope::Launcher(LauncherScope::All));
+        capture_release(&mut jwm, &mut backend, 10., 14.);
+        assert_eq!(
+            jwm.features.system_ui.clipboard_query(),
+            Some("type:link Guide")
+        );
+        backend.system_ui_hit = tab(All);
+        capture_press(&mut jwm, &mut backend, 10., 14.);
+        capture_release(&mut jwm, &mut backend, 10., 14.);
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("Guide"));
+        assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(1));
+        assert_eq!(jwm.clipboard_json(), before);
     }
 
     #[test]
@@ -7785,6 +7904,7 @@ mod tests {
             shell_hub: true,
             visible_lines: SHELL_HUB_VISIBLE_LINES,
             grid: None,
+            search: None,
         };
         jwm.sync_system_ui(&mut backend);
         let initial = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
@@ -8033,6 +8153,7 @@ mod tests {
             shell_hub: false,
             visible_lines: crate::jwm::features::system_ui::SHELL_HUB_VISIBLE_LINES,
             grid: None,
+            search: None,
         };
         backend.system_ui_hit = SystemUiHitTarget::Item(0, 0.0);
         send_test_scroll(
@@ -12915,6 +13036,37 @@ mod tests {
     }
 
     #[test]
+    fn layout_picker_hover_on_labels_holds_until_leave_and_keeps_cancel_available() {
+        use crate::backend::compositor_common::layout_strip;
+        use crate::jwm::features::layout_picker::AUTO_CONFIRM;
+
+        let mut jwm = jwm_with_monitor();
+        let mut backend = RenderSpyBackend::new();
+        let start = current_layout(&jwm);
+        jwm.cyclelayout(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        let picker = jwm.features.system_ui.layout_picker().unwrap();
+        let wanted = picker.layouts[4];
+        let geo = layout_strip::strip_geometry([0., 0., 1920., 1080.], picker.layouts.len());
+        let x = layout_strip::center(geo.cells[4].cell)[0] as f64;
+        let y = layout_strip::center(geo.labels)[1] as f64;
+        let now = std::time::Instant::now();
+        jwm.hover_layout_picker(&mut backend, x, y);
+        assert_eq!(&current_layout(&jwm), wanted);
+        assert!(jwm.layout_picker_wakeup(now).is_none());
+        jwm.tick_layout_picker(&mut backend, now + AUTO_CONFIRM * 2);
+        assert!(jwm.features.system_ui.is_layout_picker());
+        assert!(!jwm.system_ui_dirty);
+        let monitor = jwm.state.sel_mon.unwrap();
+        jwm.state.monitors[monitor].layout.gap += 1;
+        jwm.tick_layout_picker(&mut backend, now + AUTO_CONFIRM * 3);
+        assert!(jwm.system_ui_dirty);
+        jwm.hover_layout_picker(&mut backend, 0., 0.);
+        assert_eq!(jwm.layout_picker_wakeup(now), Some(AUTO_CONFIRM));
+        jwm.cancel_layout_picker(&mut backend);
+        assert_eq!(current_layout(&jwm), start);
+    }
+
+    #[test]
     fn the_strip_commits_by_itself_once_browsing_stops() {
         use crate::jwm::features::layout_picker::AUTO_CONFIRM;
 
@@ -12951,7 +13103,22 @@ mod tests {
             layout_strip::strip_geometry([0.0, 0.0, 1920.0, 1080.0], picker.layouts.len());
         let [x, y] = layout_strip::center(geometry.cells[target].cell);
 
-        jwm.click_layout_picker(&mut backend, x as f64, y as f64);
+        // The press was on the fifth cell, even though the pointer has
+        // already reached the sixth by the time the event is dispatched.
+        let [next_x, next_y] = layout_strip::center(geometry.cells[target + 1].cell);
+        *backend.input_ops.pointer.lock().unwrap() = (next_x as f64, next_y as f64);
+        jwm.handle_event(
+            &mut backend,
+            BackendEvent::ButtonPress {
+                target: HitTarget::Background { output: None },
+                state: 0,
+                detail: 1,
+                time: 0,
+                root_x: x as f64,
+                root_y: y as f64,
+            },
+        )
+        .unwrap();
 
         assert!(!jwm.features.system_ui.is_active());
         assert_eq!(&current_layout(&jwm), wanted);
@@ -18694,6 +18861,9 @@ impl EventHandler for Jwm {
             BackendEvent::GestureSwipe(event) => self.handle_touchpad_input(backend, event),
         }
 
+        if self.features.expose_active {
+            self.flush_expose_application(backend);
+        }
         self.sync_pair_divider(backend);
         backend.request_render();
         Ok(())
@@ -18814,7 +18984,7 @@ impl EventHandler for Jwm {
         // its settled presence alone needs no continuous policy updates.
         self.animations.has_active()
             || self.features.overview.active
-            || self.features.system_ui.is_layout_picker()
+            || self.layout_picker_wakeup(now).is_some()
             || self.has_deferred_grab()
             || self.maintenance_next_wakeup_at(now).is_zero()
     }

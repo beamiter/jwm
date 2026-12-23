@@ -1084,7 +1084,7 @@ pub(crate) struct HitGeometry {
     query_field: Option<Rect>,
     query_clear: bool,
     preview_buttons: Option<PreviewButtons>,
-    launcher_tabs: Option<scopes::PlacedTabs>,
+    search_tabs: Option<scopes::PlacedTabs>,
     detail_frame: Option<Rect>,
     scroll_track: Option<Rect>,
     list_viewport: Option<crate::backend::api::SystemUiListViewport>,
@@ -1093,7 +1093,7 @@ pub(crate) struct HitGeometry {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Hit {
-    LauncherScope(scopes::LauncherScope),
+    SearchScope(scopes::SearchScope),
     Outside,
     Panel,
     /// The wallpaper side-preview card — apply, do not dismiss or pick a row.
@@ -1159,7 +1159,7 @@ impl HitGeometry {
             query_field: contents.query_field,
             query_clear: false,
             preview_buttons: None,
-            launcher_tabs: None,
+            search_tabs: None,
             detail_frame: contents.detail_frame,
             scroll_track: contents.scroll_track,
             list_viewport: contents.list_viewport,
@@ -1180,8 +1180,8 @@ impl HitGeometry {
     }
 
     #[must_use]
-    pub(crate) fn with_launcher_tabs(mut self, tabs: Option<scopes::PlacedTabs>) -> Self {
-        self.launcher_tabs = tabs;
+    pub(crate) fn with_search_tabs(mut self, tabs: Option<scopes::PlacedTabs>) -> Self {
+        self.search_tabs = tabs;
         self
     }
 
@@ -1238,6 +1238,12 @@ impl HitGeometry {
         let Some(grid) = overlay.and_then(|ui| ui.hub()) else {
             return self.hit_test(x, y);
         };
+        if self
+            .query_field
+            .is_some_and(|rect| contains(rect, x as f32, y as f32))
+        {
+            return self.hit_test(x, y);
+        }
         if !contains(self.panel, x as f32, y as f32) {
             return Hit::Outside;
         }
@@ -1270,10 +1276,10 @@ impl HitGeometry {
                 .position(|&rect| contains(rect, x, y))
                 .map_or(Hit::Panel, |i| Hit::Item(i, 0.));
         }
-        if let Some(tabs) = self.launcher_tabs
+        if let Some(tabs) = self.search_tabs
             && let Some(scope) = tabs.hit(x, y)
         {
-            return Hit::LauncherScope(scope);
+            return Hit::SearchScope(scope);
         }
         if let Some(buttons) = self.preview_buttons
             && let Some(action) = buttons.hit(x, y)
@@ -3137,7 +3143,7 @@ mod query_clear_tests {
             query_field: Some([10.0, 10.0, 180.0, 32.0]),
             query_clear: false,
             preview_buttons: None,
-            launcher_tabs: None,
+            search_tabs: None,
             detail_frame: None,
             scroll_track: None,
             list_viewport: None,

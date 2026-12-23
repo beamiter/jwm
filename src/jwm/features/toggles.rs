@@ -1724,6 +1724,7 @@ impl Jwm {
             _ => 0,
         };
         let mut rebuilt = self.build_shell_hub_state();
+        rebuilt.restore_hub_search(&self.features.system_ui);
         rebuilt.restore_control_selection_kind(selected_kind, selected);
         self.features.system_ui = rebuilt;
         // Rebuilt in memory only. Half this function's callers — a

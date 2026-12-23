@@ -10294,8 +10294,8 @@ fn wayland_appearance_actions_have_visible_labels_and_retire_their_targets() {
 #[test]
 fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_texture() {
     use crate::backend::api::{
-        PickerDetail, ScrollWindow, SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiPicker,
-        SystemUiViewport,
+        ClipboardScope, PickerDetail, ScrollWindow, SearchScope, SearchTabs,
+        SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiPicker, SystemUiViewport,
     };
     use crate::backend::compositor_common::{
         dynamic_island::IslandDock, panel_text, system_ui_panel as panel,
@@ -10311,7 +10311,17 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
     const SCALE: f32 = 1.5;
     unsafe {
         let mut compositor = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+        let config = crate::config::CONFIG.load();
+        let font = config.system_ui_font();
+        let tabs = SearchTabs::new(
+            SearchScope::Clipboard(ClipboardScope::All),
+            W as f32 / SCALE,
+            font,
+            crate::backend::compositor_font::ui_font_pixel_size(font),
+        )
+        .unwrap();
         let mut overlay = SystemUiOverlay {
+            search_tabs: Some(tabs),
             title: "Clipboard".into(),
             query: Some(String::new()),
             query_prompt: Some("Search copies"),
@@ -10370,6 +10380,15 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
         let cached_list = compositor.sysui_textures[2];
         let card = IslandDock::for_bar(None, viewport).contained_rect(width, height, 0.);
         let layout = panes.layout(card, &raw, &overlay, overlay.selected);
+        for (scope, _, [x, y, w, h]) in tabs.buttons(layout.title) {
+            assert_eq!(
+                compositor.system_ui_hit_test(
+                    f64::from((x + w * 0.5) * SCALE),
+                    f64::from((y + h * 0.5) * SCALE),
+                ),
+                Hit::SearchScope(scope)
+            );
+        }
         let detail = layout.detail_frame.expect("visible detail pane");
         let center = (
             (detail[0] + detail[2] * 0.5) * SCALE,
@@ -10421,8 +10440,8 @@ fn wayland_launcher_window_detail_updates_at_fractional_scale_without_replacing_
     };
     use crate::backend::{
         api::{
-            LauncherScope, LauncherTabs, PickerDetail, ScrollWindow, SystemUiHitTarget as Hit,
-            SystemUiOverlay, SystemUiPicker, SystemUiViewport,
+            LauncherScope, PickerDetail, ScrollWindow, SearchScope, SearchTabs,
+            SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiPicker, SystemUiViewport,
         },
         common_define::WindowId,
     };
@@ -10446,15 +10465,15 @@ fn wayland_launcher_window_detail_updates_at_fractional_scale_without_replacing_
         }
         let config = crate::config::CONFIG.load();
         let font = config.system_ui_font();
-        let tabs = LauncherTabs::new(
-            LauncherScope::Windows,
+        let tabs = SearchTabs::new(
+            SearchScope::Launcher(LauncherScope::Windows),
             W as f32 / SCALE,
             font,
             crate::backend::compositor_font::ui_font_pixel_size(font),
         )
         .unwrap();
         let mut overlay = SystemUiOverlay {
-            launcher_tabs: Some(tabs),
+            search_tabs: Some(tabs),
             title: "Launcher".into(),
             query: Some("windows: preview".into()),
             query_prompt: Some("Search"),
@@ -10520,7 +10539,7 @@ fn wayland_launcher_window_detail_updates_at_fractional_scale_without_replacing_
                     f64::from((x + w * 0.5) * SCALE),
                     f64::from((y + h * 0.5) * SCALE),
                 ),
-                Hit::LauncherScope(scope)
+                Hit::SearchScope(scope)
             );
         }
         assert_eq!(
@@ -10776,6 +10795,9 @@ fn wayland_hub_tiles_keep_hits_and_textures_at_fractional_scale() {
         selected: Some(1),
         hint: "Arrow keys navigate".into(),
         control_center: true,
+        query: Some(String::new()),
+        query_prompt: Some("Find a control"),
+        hub_search_active: true,
         hub_grid: Some(grid.clone()),
         viewport: SystemUiViewport::fullscreen(W, H),
         content_scale: Some(SCALE),
@@ -10796,6 +10818,7 @@ fn wayland_hub_tiles_keep_hits_and_textures_at_fractional_scale() {
         };
         let raw = panel::SectionSizes {
             title: dims(0),
+            query: dims(1),
             items: dims(2),
             hint: dims(3),
             ..Default::default()
@@ -10811,9 +10834,16 @@ fn wayland_hub_tiles_keep_hits_and_textures_at_fractional_scale() {
         let cached = compositor.sysui_textures[2];
         let card =
             IslandDock::for_bar(None, [0., 0., 1280., 800.]).contained_rect(width, height, 0.);
-        let origin = panel::contents(card, &raw, overlay.items.len(), overlay.selected, None)
-            .items
-            .unwrap();
+        let layout = panel::contents(card, &raw, overlay.items.len(), overlay.selected, None);
+        let [qx, qy, qw, qh] = layout.query_field.unwrap();
+        assert_eq!(
+            compositor.system_ui_hit_test(
+                ((qx + qw * 0.5) * SCALE) as f64,
+                ((qy + qh * 0.5) * SCALE) as f64,
+            ),
+            Hit::Query
+        );
+        let origin = layout.items.unwrap();
         let hit = |x: f32, y: f32| {
             compositor.system_ui_hit_test(
                 ((origin[0] + x) * SCALE) as f64,

@@ -20,6 +20,17 @@ The persisted key is `appearance.control_center_solid`.
 
 ## Finding controls
 
+Click the search field or press `Ctrl+F` or `/`. Try `bar` to see all three
+status bar controls, `dnd` or `勿扰` for Do Not Disturb, or `音量` for volume.
+Each word must match a name or keyword. Changing readings, track titles and
+device names do not affect which controls match.
+
+While searching, letters and spaces go into the field. Use `Tab` or
+`Shift+Tab` to choose a match, then `Enter` to open or toggle it. Adjust
+brightness and volume with `Left` and `Right`. Use `Ctrl+W` to delete a word
+or `Ctrl+U` to clear the field. `Esc` leaves search and restores the control
+you started from if it is still available. A second `Esc` closes the Hub.
+
 When the active output has enough logical space, shortcuts and session
 actions sit on the left. The right side groups quick settings, media,
 sound and display controls, and system readings. Volume and brightness

@@ -67,13 +67,16 @@ not a new tiling paradigm and not a feature-count race.
 
 | Task | How to do it |
 | --- | --- |
+| [Find a control](docs/control-center.md#finding-controls) | Press **Alt+F10**, then **Ctrl+F**. Type `dnd` or `勿扰` and press **Enter** to toggle Do Not Disturb. |
+| [Browse one app’s windows](docs/expose.md#seeing-one-application) | In **Alt+E**, highlight a window and press **Ctrl+Tab**. Press **Ctrl+Tab** again to restore your search and selection. |
+| [Compare window layouts](docs/layout-picker.md#controls) | Press **Alt+Space**, release **Alt** and press **P** to pause the countdown. Use **1–9** to preview layouts and **Enter** to apply one. |
 | [Browse occupied workspaces](docs/tags-overview.md) | Press **Alt+O**, then **Tab** to skip empty workspaces. Press **Enter** to switch. |
 | [Change search scope](docs/launcher.md#search-scopes) | In **Alt+R**, type a name and press **Ctrl+Tab** to cycle through applications, windows and other results. |
 | [Find alerts in a group](docs/notifications.md#notification-center) | In **Alt+F11**, press **U** for urgent messages or **A** for messages with actions. |
 | [Move a focused window](docs/tags-overview.md) | Press **Alt+O**, select a workspace with the arrows and press **Shift+Enter**. Use **Enter** to follow or **Esc** to stay. |
 | [Switch within one application](docs/window-switcher.md#windows-of-the-current-application) | Hold **Super** and tap **grave** (backtick). Inside **Alt+Tab**, backtick cycles through the highlighted app’s windows. |
 | [Convert units](docs/launcher.md#unit-conversions) | Press **Alt+R** and type `90 km/h to m/s`, `3亩转平方米` or `1.5 hours in minutes`. Press **Enter** to copy the number. |
-| [Find a previous copy](docs/clipboard.md#find-a-copy) | Press **Ctrl+Alt+V** and type `type:link guide` or `状态：多行`. |
+| [Find a copied link](docs/clipboard.md#find-a-copy) | Press **Ctrl+Alt+V**, type `guide` and choose **Links** or press **Ctrl+Tab** twice. Press **Enter** to copy the selected link. |
 | [Quiet one notification sender](docs/notifications.md#notification-center) | Press **Alt+F11**, select a message and press **m** for one hour of quiet. Press it again to resume. |
 | [Find files](docs/file-workspace.md) | Press **Ctrl+F** in a folder or **Ctrl+Shift+F** for subfolders. Try `all: budget 2026 -draft` or `组合：预算 2026 -草稿`. |
 | [Go to a line in Notes](docs/native-apps.md#go-to-line) | Press **Ctrl+G**, type `12` or `12:3` for a line and column, then press **Enter**. |

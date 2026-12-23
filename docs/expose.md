@@ -42,8 +42,32 @@ a window away from every active workspace also removes it from this set.
 When no windows match, the overview stays open with the query visible.
 `Enter` and navigation keys leave that state in place so you can edit the
 query. `Esc` first cancels a pending workspace move, then clears a nonempty
-query, and exits once no move or query remains. Closing or moving the only
+query, then returns from a single application to the previous grid.
+One more press exits when the search is empty. Closing or moving the only
 match can leave zero results while other windows remain in the set.
+
+## Seeing one application
+
+Highlight a window and press `Ctrl+Tab`, or hold `Ctrl` and click its
+thumbnail or title. The grid shows all remaining windows of that application
+in their opening order, including windows hidden by your last search.
+The header shows the application name and window count. Type to search
+within those windows.
+
+For example, search for a document title, press `Ctrl+Tab` to see the
+editor's other documents, then press `Ctrl+Tab` again to restore the
+original search and highlight. This works even with zero results in the
+application. You can also click the application's **Back** button when
+there is room for it in the header. Closing or moving the last window of
+an application out of view returns you to the previous search if other
+windows remain.
+
+If you already use `Ctrl+Tab` for a key binding or chord leader, it
+keeps that action. Use `Ctrl` and click to switch views.
+
+Grouping uses the [window switcher](window-switcher.md) rule. It compares
+application classes or app IDs first and falls back to an instance name.
+A window without either identifier appears on its own.
 
 ## Moving windows between workspaces
 
@@ -97,7 +121,8 @@ is a no-op round trip — a safe way to peek at the grid.
 | `BackSpace` | remove a character while editing, or close one window outside search editing |
 | `Ctrl+BackSpace` | remove the last query word |
 | `/` / `Ctrl+F` | activate search without inserting text |
-| `Esc` | cancel a move, clear the query, or exit without changing focus |
+| `Ctrl+Tab` | show this application's windows or restore the previous search and highlight |
+| `Esc` | cancel a move, clear the query, return from an application, or exit without changing focus |
 | `Alt+E` | exit without changing focus (the key is a toggle) |
 
 Movement clamps at the grid's edges instead of wrapping, and `Down` from a

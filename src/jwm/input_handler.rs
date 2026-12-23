@@ -2,8 +2,9 @@
 
 use crate::Jwm;
 use crate::backend::api::{
-    Backend, ExposeNavDirection, HitTarget, LayoutFilmCell, LayoutFilmstrip, PreviewAction,
-    SystemUiOverlay, SystemUiPicker, SystemUiViewport, TagsGrid, WindowChanges, WindowType,
+    Backend, ClipboardScope, ExposeNavDirection, HitTarget, LayoutFilmCell, LayoutFilmstrip,
+    PreviewAction, SearchScope, SystemUiOverlay, SystemUiPicker, SystemUiViewport, TagsGrid,
+    WindowChanges, WindowType,
 };
 use crate::backend::common_define::{ConfigWindowBits, Mods, MouseButton, WindowId, keys};
 use crate::backend::compositor_common::annotation_overlay::{AnnotationLabel, AnnotationQuad};
@@ -747,6 +748,22 @@ impl Jwm {
         }
     }
 
+    pub(crate) fn select_clipboard_filter(
+        &mut self,
+        backend: &mut dyn Backend,
+        select: impl FnOnce(ClipboardScope) -> ClipboardScope,
+    ) {
+        if self
+            .features
+            .system_ui
+            .set_clipboard_filter(&self.features.clipboard, select)
+        {
+            self.system_ui_query_replace = false;
+        }
+        // Rejected edits can also update the explanatory message.
+        self.sync_system_ui(backend);
+    }
+
     pub(crate) fn clear_system_ui_query(&mut self) {
         self.system_ui_query_replace = false;
         if self.features.system_ui.searching_notifications() {
@@ -975,9 +992,10 @@ impl Jwm {
                 };
             }
             let hub_grid = self.features.system_ui.hub_grid().cloned();
-            if let Some(grid) = &hub_grid {
-                parts.title = "Control Center".into();
+            if hub_grid.is_some() || self.features.system_ui.searching_hub() {
                 parts.hint = self.features.system_ui.hub_hint().into();
+            }
+            if let Some(grid) = &hub_grid {
                 if let Some((row, _)) = grid.media()
                     && let Some(media) = self.features.media.get()
                     && let Some(path) = &media.art_path
@@ -987,6 +1005,23 @@ impl Jwm {
                     icons[row] = Some(cover_key(path, &media.player, &media.title, &media.artist));
                     parts.icons = Some(icons);
                 }
+            }
+            if let crate::jwm::features::SystemUiState::ControlCenter {
+                shell_hub: true,
+                entries,
+                search,
+                ..
+            } = &self.features.system_ui
+            {
+                parts.title = if search.is_some() {
+                    let count = entries.len();
+                    format!(
+                        "Control Center  ·  {count} {}",
+                        if count == 1 { "match" } else { "matches" }
+                    )
+                } else {
+                    "Control Center".into()
+                };
             }
             // The side band is keyed by the exact rendered rows, including
             // replacements for unavailable icon glyphs.
@@ -1080,17 +1115,39 @@ impl Jwm {
                     parts.hint = parts.hint.replace("1–9  select", "↑/↓  select");
                 }
             }
-            let launcher_tabs = self.features.system_ui.launcher_scope().and_then(|scope| {
-                if self.key_bindings.iter().any(|binding| {
-                    binding.key_sym == keys::KEY_Tab
-                        && (binding.mask & binding_modifiers()) == Mods::CONTROL
-                        && binding.func_opt.is_some_and(|func| {
-                            Self::opens_system_ui_panel(func) || Self::is_native_screenshot(func)
-                        })
-                }) {
-                    parts.hint = parts.hint.replace("Ctrl+Tab scope   ", "");
-                }
-                crate::backend::api::LauncherTabs::new(
+            let scope = self
+                .features
+                .system_ui
+                .launcher_scope()
+                .map(SearchScope::Launcher)
+                .or_else(|| {
+                    self.features
+                        .system_ui
+                        .clipboard_scope()
+                        .map(SearchScope::Clipboard)
+                });
+            // Custom searches cannot cycle. A panel toggle or screenshot
+            // binding can also own Ctrl+Tab without disabling the buttons.
+            if parts.hint.contains("Ctrl+Tab ")
+                && (scope.is_none()
+                    || self.key_bindings.iter().any(|binding| {
+                        binding.key_sym == keys::KEY_Tab
+                            && (binding.mask & binding_modifiers()) == Mods::CONTROL
+                            && binding.func_opt.is_some_and(|func| {
+                                Self::opens_system_ui_panel(func)
+                                    || Self::is_native_screenshot(func)
+                            })
+                    }))
+            {
+                parts.hint = parts
+                    .hint
+                    .split("   ")
+                    .filter(|command| !command.starts_with("Ctrl+Tab "))
+                    .collect::<Vec<_>>()
+                    .join("   ");
+            }
+            let search_tabs = scope.and_then(|scope| {
+                crate::backend::api::SearchTabs::new(
                     scope,
                     viewport.width as f32 / content_scale.unwrap_or(1.),
                     font,
@@ -1099,7 +1156,7 @@ impl Jwm {
             });
             let switcher = self.switcher_cards();
             SystemUiOverlay {
-                launcher_tabs,
+                search_tabs,
                 snap_assist: self.snap_assist_overlay(),
                 switcher_can_restore_pair: self.selected_pair_member(backend),
                 switcher,
@@ -1145,6 +1202,7 @@ impl Jwm {
                     None
                 },
                 control_center: self.features.system_ui.is_control_center(),
+                hub_search_active: self.features.system_ui.searching_hub(),
                 hub_grid,
                 locked: self.features.system_ui.is_locked(),
                 monitor_lock: self.features.system_ui.monitor_lock_target().is_some(),
@@ -1158,6 +1216,7 @@ impl Jwm {
                             .iter()
                             .zip(&picker.previews)
                             .map(|(layout, windows)| LayoutFilmCell {
+                                label: layout.label(),
                                 windows: windows.clone(),
                                 // The fullscreen layout is the one that takes
                                 // the bar down with it.
@@ -2231,6 +2290,18 @@ impl Jwm {
         Ok(())
     }
 
+    /// An explicitly bound Ctrl+Tab still reaches ordinary key dispatch,
+    /// including when it is the user's Exposé toggle.
+    pub(crate) fn expose_application_shortcut(&self) -> bool {
+        !self.key_bindings.iter().any(|binding| {
+            binding.key_sym == keys::KEY_Tab
+                && (binding.mask & binding_modifiers()) == Mods::CONTROL
+        }) && !self
+            .chord_compiled
+            .as_ref()
+            .is_some_and(|chord| chord.leader == (Mods::CONTROL, keys::KEY_Tab))
+    }
+
     /// Walk the published cells from either end, skipping stale targets.
     fn jump_expose_selection_edge(&mut self, backend: &mut dyn Backend, to_end: bool) {
         let windows = self
@@ -2379,6 +2450,50 @@ impl Jwm {
             }
         }
         Ok(())
+    }
+
+    /// Editing claims letters, Space and digits before the Hub can interpret
+    /// them as a route, mute or playback command. Keep arrows and Enter on the
+    /// ordinary control paths, including their confirmation rules.
+    fn edit_hub_search(&mut self, key: u32, mods: Mods, repeat: bool) -> bool {
+        if !self.features.system_ui.searching_hub() {
+            if (key == keys::KEY_slash && mods.is_empty())
+                || (key == keys::KEY_f && mods == Mods::CONTROL)
+            {
+                self.features.system_ui.begin_hub_search();
+                self.system_ui_query_replace = false;
+                return true;
+            }
+            return false;
+        }
+        if key == keys::KEY_Escape {
+            self.features.system_ui.cancel_hub_search();
+            self.system_ui_query_replace = false;
+        } else if key == keys::KEY_Return {
+            return repeat
+                || !mods.is_empty()
+                || self.features.system_ui.selected_control().is_none()
+                || self.system_ui_dirty;
+        } else if mods == Mods::CONTROL
+            && matches!(key, keys::KEY_BackSpace | keys::KEY_w | keys::KEY_u)
+        {
+            // The shared word and field editing branch handles these.
+            return false;
+        } else if key == keys::KEY_BackSpace {
+            if self.system_ui_query_replace {
+                self.clear_system_ui_query();
+            } else if mods.is_empty() {
+                self.features.system_ui.edit_hub_search(None);
+            }
+        } else if let Some(ch) = Self::system_ui_char(key, mods) {
+            if !mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER) {
+                self.consume_system_ui_query_replace();
+                self.features.system_ui.edit_hub_search(Some(ch));
+            }
+        } else {
+            return false;
+        }
+        true
     }
 
     /// Search owns printable characters (including c, d, Space and digits).
@@ -3385,7 +3500,10 @@ impl Jwm {
             return;
         }
         backend.compositor_set_system_ui_hover(None);
-        if self.features.system_ui.cancel_notice_clear()
+        if self.features.system_ui.cancel_hub_search() {
+            self.system_ui_query_replace = false;
+            self.sync_system_ui(backend);
+        } else if self.features.system_ui.cancel_notice_clear()
             || self.features.system_ui.cancel_clipboard_clear()
             || self.features.system_ui.cancel_wifi_passphrase()
         {
@@ -3736,6 +3854,12 @@ impl Jwm {
             // exactly as it did before the panel existed.
             if self.features.system_ui.is_layout_picker() {
                 match keysym {
+                    keys::KEY_p if clean_state.is_empty() && !repeat => {
+                        self.toggle_layout_picker_pause(backend);
+                    }
+                    keys::KEY_1..=keys::KEY_9 if clean_state.is_empty() && !repeat => {
+                        self.preview_layout_picker_cell(backend, (keysym - keys::KEY_1) as usize);
+                    }
                     keys::KEY_Escape => self.cancel_layout_picker(backend),
                     keys::KEY_Return | keys::KEY_KP_Enter => self.confirm_layout_picker(backend),
                     keys::KEY_Left | keys::KEY_Up | keys::KEY_ISO_Left_Tab => {
@@ -3932,6 +4056,14 @@ impl Jwm {
                 }
                 return Ok(());
             }
+            if self.features.system_ui.shell_hub_uses_output_scale()
+                && self.edit_hub_search(keysym, clean_state, repeat)
+            {
+                self.control_slider_drag = None;
+                self.cancel_pointer_scroll(backend);
+                self.sync_system_ui(backend);
+                return Ok(());
+            }
             if self.features.system_ui.is_notification_center()
                 && self.edit_notification_search(keysym, clean_state, repeat)
             {
@@ -4043,6 +4175,11 @@ impl Jwm {
                 && let Some(query) = self.features.system_ui.search_query()
             {
                 if !query.is_empty() {
+                    // A new result grid can change the slider's origin and width.
+                    if self.features.system_ui.searching_hub() {
+                        self.control_slider_drag = None;
+                        self.cancel_pointer_scroll(backend);
+                    }
                     if self.system_ui_query_replace || keysym == keys::KEY_u {
                         self.clear_system_ui_query();
                     } else {
@@ -4074,14 +4211,7 @@ impl Jwm {
                 if !repeat {
                     let backwards =
                         clean_state.contains(Mods::SHIFT) || keysym == keys::KEY_ISO_Left_Tab;
-                    if self
-                        .features
-                        .system_ui
-                        .cycle_clipboard_filter(&self.features.clipboard, backwards)
-                    {
-                        self.system_ui_query_replace = false;
-                    }
-                    self.sync_system_ui(backend);
+                    self.select_clipboard_filter(backend, |scope| scope.adjacent(backwards));
                 }
                 return Ok(());
             }
@@ -4111,6 +4241,17 @@ impl Jwm {
                 }
             }
             if let Some(control) = self.features.system_ui.selected_control() {
+                use crate::jwm::features::ControlKind;
+                // Holding an arrow must never confirm Bluetooth power-off
+                // or repeatedly toggle a radio. Ctrl+arrows only move focus.
+                if repeat
+                    && matches!(control, ControlKind::Bluetooth | ControlKind::Network)
+                    && matches!(keysym, keys::KEY_Left | keys::KEY_Right)
+                    && !(clean_state == Mods::CONTROL
+                        && self.features.system_ui.hub_grid().is_some())
+                {
+                    return Ok(());
+                }
                 self.handle_control_center_key(backend, control, keysym, clean_state);
                 return Ok(());
             }
@@ -4741,6 +4882,19 @@ impl Jwm {
             if self.features.expose_client_keys.decision.is_some() {
                 return Ok(());
             }
+            if keysym == keys::KEY_Tab
+                && clean_state == Mods::CONTROL
+                && self.expose_application_shortcut()
+            {
+                if !repeat {
+                    let window = backend.compositor_expose_selected();
+                    self.toggle_expose_application(backend, window);
+                }
+                return Ok(());
+            }
+            if repeat && keysym == keys::KEY_Escape {
+                return Ok(());
+            }
             if self.edit_expose_search(backend, keysym, clean_state) {
                 return Ok(());
             }
@@ -5267,6 +5421,13 @@ impl Jwm {
                 expose_plan::ExposePress::Commit => {
                     let (rx, ry) = self.last_mouse_root;
                     let hit = backend.compositor_expose_click(rx as f32, ry as f32);
+                    if detail_btn == 1
+                        && hit.is_some()
+                        && self.clean_mask(backend, state_bits) == Mods::CONTROL
+                    {
+                        self.toggle_expose_application(backend, hit);
+                        return Ok(PointerPressDisposition::Consumed);
+                    }
                     if detail_btn == 1
                         && let Some(window) = hit
                         && self.start_expose_press(backend, window, point)
@@ -7035,6 +7196,7 @@ mod tests {
         /// The expose grid the session last published, entry ids in order
         /// (empty while expose is off), and the highlighted entry.
         expose_windows: Vec<WindowId>,
+        expose_search: Option<crate::backend::api::ExposeSearch>,
         expose_size: Option<(u32, u32)>,
         expose_selected: Option<WindowId>,
         /// What the next expose click hit-test answers.
@@ -7062,6 +7224,7 @@ mod tests {
                 toast_log: std::sync::Arc::new(Mutex::new(Vec::new())),
                 toast_click: None,
                 expose_windows: Vec::new(),
+                expose_search: None,
                 expose_size: None,
                 expose_selected: None,
                 expose_click_hit: None,
@@ -7129,6 +7292,13 @@ mod tests {
             if !active {
                 self.expose_selected = None;
             }
+        }
+
+        fn compositor_set_expose_search(
+            &mut self,
+            search: Option<crate::backend::api::ExposeSearch>,
+        ) {
+            self.expose_search = search;
         }
 
         fn compositor_expose_size(&self) -> Option<(u32, u32)> {
@@ -7561,6 +7731,36 @@ mod tests {
     }
 
     #[test]
+    fn layout_picker_digits_preview_without_commit_and_pause_ignores_key_repeat() {
+        use crate::core::layout::LayoutEnum;
+        use crate::jwm::features::{SystemUiState, layout_picker::LayoutPickerState};
+
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui =
+            SystemUiState::LayoutPicker(LayoutPickerState::new(&LayoutEnum::TILE));
+        for (key, repeat) in [
+            (keys::KEY_p, false),
+            (keys::KEY_p, true),
+            (keys::KEY_5, false),
+            (keys::KEY_9, true),
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::empty(), repeat);
+        }
+        let picker = jwm.features.system_ui.layout_picker().unwrap();
+        assert!(picker.paused());
+        assert_eq!(picker.selected, 4);
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_p,
+            Mods::empty(),
+            false,
+        );
+        assert!(!jwm.features.system_ui.layout_picker().unwrap().paused());
+    }
+
+    #[test]
     fn appearance_keyboard_focus_uses_painted_actions_without_moving_the_filtered_cursor() {
         use crate::backend::api::PreviewAction::{Keep, Revert, Save};
         use crate::jwm::features::{SystemUiState, theme_preview::ThemePreview};
@@ -7726,6 +7926,106 @@ mod tests {
     }
 
     #[test]
+    fn hub_search_owns_shortcuts_and_requires_explicit_activation() {
+        use crate::jwm::features::{ControlKind, SystemUiState, system_ui::ControlCenterInputs};
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui = SystemUiState::control_center(&ControlCenterInputs {
+            shell_hub: true,
+            ..Default::default()
+        });
+        let mut key = |jwm: &mut Jwm, k, mods, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, k, mods, repeat);
+        };
+        let none = Mods::empty();
+        let original = jwm.features.system_ui.selected_control();
+        key(&mut jwm, keys::KEY_slash, none, false);
+        for k in [keys::KEY_d, keys::KEY_n, keys::KEY_d, keys::KEY_space] {
+            key(&mut jwm, k, none, false);
+        }
+        assert_eq!(jwm.features.system_ui.search_query(), Some("dnd "));
+        assert_eq!(
+            jwm.features.system_ui.selected_control(),
+            Some(ControlKind::DoNotDisturb)
+        );
+        let dnd = jwm.do_not_disturb;
+        key(&mut jwm, keys::KEY_Return, none, true);
+        assert_eq!(jwm.do_not_disturb, dnd);
+        key(&mut jwm, keys::KEY_Return, none, false);
+        assert_ne!(jwm.do_not_disturb, dnd);
+        key(&mut jwm, keys::KEY_x, none, false);
+        assert_eq!(jwm.features.system_ui.selected_control(), None);
+        key(&mut jwm, keys::KEY_Return, none, false);
+        assert_ne!(jwm.do_not_disturb, dnd);
+        key(&mut jwm, keys::KEY_w, Mods::CONTROL, false);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("dnd "));
+        key(&mut jwm, keys::KEY_Escape, none, false);
+        assert_eq!(jwm.features.system_ui.selected_control(), original);
+        key(&mut jwm, keys::KEY_f, Mods::CONTROL, false);
+        key(&mut jwm, keys::KEY_t, none, false);
+        key(&mut jwm, keys::KEY_u, Mods::CONTROL, false);
+        assert_eq!(jwm.features.system_ui.search_query(), Some(""));
+    }
+
+    #[test]
+    fn hub_search_requires_a_fresh_radio_press_and_ends_drags_before_refiltering() {
+        use crate::jwm::features::{
+            BluetoothState, ControlKind, SystemUiState, system_ui::ControlCenterInputs,
+        };
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.connectivity.bluetooth = BluetoothState {
+            present: true,
+            powered: true,
+        };
+        jwm.features.system_ui = SystemUiState::control_center(&ControlCenterInputs {
+            shell_hub: true,
+            bluetooth: Some(&jwm.features.connectivity.bluetooth),
+            volume: Some((42, false)),
+            ..Default::default()
+        });
+        let mut key = |jwm: &mut Jwm, k, mods, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, k, mods, repeat);
+        };
+        let none = Mods::empty();
+        key(&mut jwm, keys::KEY_slash, none, false);
+        for k in [
+            keys::KEY_b,
+            keys::KEY_l,
+            keys::KEY_u,
+            keys::KEY_e,
+            keys::KEY_t,
+        ] {
+            key(&mut jwm, k, none, false);
+        }
+        assert_eq!(
+            jwm.features.system_ui.selected_control(),
+            Some(ControlKind::Bluetooth)
+        );
+        key(&mut jwm, keys::KEY_Right, none, false);
+        assert!(jwm.features.system_ui.control_is_armed());
+        key(&mut jwm, keys::KEY_Right, none, true);
+        assert!(jwm.features.system_ui.control_is_armed());
+        key(&mut jwm, keys::KEY_u, Mods::CONTROL, false);
+        assert!(!jwm.features.system_ui.control_is_armed());
+        for edit in [keys::KEY_u, keys::KEY_w, keys::KEY_BackSpace] {
+            for k in [keys::KEY_v, keys::KEY_o, keys::KEY_l] {
+                key(&mut jwm, k, none, false);
+            }
+            assert_eq!(
+                jwm.features.system_ui.selected_control(),
+                Some(ControlKind::Volume)
+            );
+            jwm.control_slider_drag = Some(super::ControlSliderDrag {
+                kind: ControlKind::Volume,
+                last_percent: 42,
+                text_origin_x: 100.,
+            });
+            key(&mut jwm, edit, Mods::CONTROL, false);
+            assert_eq!(jwm.features.system_ui.search_query(), Some(""));
+            assert!(jwm.control_slider_drag.is_none());
+        }
+    }
+
+    #[test]
     fn notification_shortcuts_filter_before_typing_and_never_run_an_action() {
         use crate::jwm::features::{
             SystemUiState,
@@ -7887,6 +8187,25 @@ mod tests {
         jwm.on_key_press_internal(&mut backend, 1, Mods::CONTROL.bits())
             .unwrap();
         assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn typing_cancels_a_pressed_clipboard_filter() {
+        use crate::backend::api::{ClipboardScope, SearchScope, SystemUiButton};
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        jwm.features.system_ui_button_down = Some(SystemUiButton::SearchScope(
+            SearchScope::Clipboard(ClipboardScope::Pinned),
+        ));
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_c,
+            Mods::empty(),
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("c"));
+        assert_eq!(jwm.features.system_ui_button_down, None);
     }
 
     #[test]
@@ -11815,7 +12134,7 @@ mod tests {
         for mods in [Mods::empty(), Mods::empty(), Mods::CONTROL] {
             assert!(jwm.edit_expose_search(&mut backend, keys::KEY_BackSpace, mods));
             assert_eq!(backend.expose_windows, original);
-            assert!(!jwm.expose_search_has_query());
+            assert!(!jwm.expose_search_filtered());
         }
     }
 
@@ -11836,6 +12155,188 @@ mod tests {
         assert_eq!(backend.compositor_expose_selected(), Some(windows[2]));
         assert!(jwm.features.expose_active);
         assert!(!jwm.edit_expose_search(&mut backend, keys::KEY_Escape, Mods::empty()));
+    }
+
+    #[test]
+    fn expose_application_restores_query_highlight_and_presearch_origin() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(3);
+        let windows = backend.expose_windows.clone();
+        jwm.state.clients[clients[0]].class = "notes".into();
+        jwm.state.clients[clients[1]].class = "Calendar".into();
+        jwm.state.clients[clients[2]].class = " Notes ".into();
+        for key in &clients[1..] {
+            jwm.state.clients[*key].name = "Schedule".into();
+        }
+        backend.compositor_expose_select(Some(windows[1]));
+        enter_expose_query(&mut jwm, &mut backend, "schedule");
+        backend.compositor_expose_select(Some(windows[2]));
+        let input = RepeatDispatchKeys::default();
+        backend.key_ops = Box::new(input.clone());
+        for repeat in [false, true] {
+            dispatch_shell_test_key(
+                &mut jwm,
+                &mut backend,
+                &input,
+                keys::KEY_Tab,
+                Mods::CONTROL,
+                repeat,
+            );
+            assert_eq!(backend.expose_windows, [windows[0], windows[2]]);
+            assert_eq!(backend.compositor_expose_selected(), Some(windows[2]));
+        }
+        let field = backend.expose_search.as_ref().unwrap();
+        assert_eq!(field.application.as_deref(), Some("Notes"));
+        assert_eq!(
+            (field.query.as_str(), field.matches, field.total),
+            ("", 2, 2)
+        );
+        assert!(jwm.edit_expose_search(&mut backend, keys::KEY_BackSpace, Mods::empty()));
+        assert!(jwm.edit_expose_search(&mut backend, 'z' as u32, Mods::empty()));
+        assert!(backend.expose_windows.is_empty());
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Tab,
+            Mods::CONTROL,
+            false,
+        );
+        assert_eq!(backend.expose_windows, windows[1..]);
+        assert_eq!(backend.compositor_expose_selected(), Some(windows[2]));
+        let field = backend.expose_search.as_ref().unwrap();
+        assert_eq!(
+            (field.query.as_str(), field.matches, field.total),
+            ("schedule", 2, 3)
+        );
+        assert!(field.application.is_none());
+        assert!(jwm.edit_expose_search(&mut backend, keys::KEY_Escape, Mods::empty()));
+        assert_eq!(backend.expose_windows, windows);
+        assert_eq!(backend.compositor_expose_selected(), Some(windows[1]));
+    }
+
+    #[test]
+    fn expose_application_shortcut_defers_to_a_configured_toggle() {
+        let (mut jwm, mut backend, _) = expose_drag_fixture(2);
+        let input = RepeatDispatchKeys::default();
+        backend.key_ops = Box::new(input.clone());
+        jwm.key_bindings.push(crate::jwm::types::WMKey::new(
+            Mods::CONTROL,
+            keys::KEY_Tab,
+            Some(Jwm::toggle_expose),
+            crate::jwm::types::WMArgEnum::Int(0),
+        ));
+        jwm.publish_expose_search(&mut backend);
+        assert!(!backend.expose_search.as_ref().unwrap().application_shortcut);
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Tab,
+            Mods::CONTROL,
+            false,
+        );
+        assert!(!jwm.features.expose_active);
+    }
+
+    #[test]
+    fn expose_control_click_scopes_the_hit_and_the_application_button_returns() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(3);
+        let windows = backend.expose_windows.clone();
+        jwm.state.clients[clients[0]].class = "Editor".into();
+        for key in &clients[1..] {
+            jwm.state.clients[*key].class = "unknown".into();
+            jwm.state.clients[*key].instance = "Editor".into();
+        }
+        backend.expose_click_hit = Some(windows[1]);
+        jwm.last_mouse_root = (300., 250.);
+        jwm.on_button_press_internal(
+            &mut backend,
+            HitTarget::Background { output: None },
+            Mods::CONTROL.bits(),
+            1,
+            0,
+        )
+        .unwrap();
+        jwm.release_expose_press(&mut backend, [300., 250.])
+            .unwrap();
+        assert_eq!(backend.expose_windows, windows[1..]);
+        let font = crate::backend::compositor_font::ui_font_pixel_size(
+            crate::config::CONFIG.load().system_ui_font(),
+        );
+        let [x, y, w, h] = crate::backend::compositor_common::expose::search::SearchBar::new(
+            [0., 0., 1280., 800.],
+            font,
+        )
+        .unwrap()
+        .application_rect()
+        .unwrap();
+        let point = [x + w * 0.5, y + h * 0.5];
+        assert!(jwm.intercept_expose_press(&mut backend, 1, point));
+        jwm.release_expose_press(&mut backend, point).unwrap();
+        assert_eq!(backend.expose_windows, windows);
+        assert_eq!(backend.compositor_expose_selected(), Some(windows[1]));
+        assert!(!backend.expose_search.as_ref().unwrap().editing);
+    }
+
+    #[test]
+    fn expose_application_external_exit_restores_the_search_even_without_visible_matches() {
+        use crate::backend::api::{BackendEvent, EventHandler};
+
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(2);
+        let windows = backend.expose_windows.clone();
+        for (key, class) in clients.iter().zip(["Editor", "Calendar"]) {
+            jwm.state.clients[*key].class = class.into();
+            jwm.state.clients[*key].name = "Schedule".into();
+        }
+        enter_expose_query(&mut jwm, &mut backend, "schedule");
+        jwm.toggle_expose_application(&mut backend, Some(windows[0]));
+        assert!(jwm.edit_expose_search(&mut backend, 'z' as u32, Mods::empty()));
+        assert!(backend.expose_windows.is_empty());
+        jwm.handle_event(&mut backend, BackendEvent::WindowDestroyed(windows[0]))
+            .unwrap();
+        assert_eq!(backend.expose_windows, [windows[1]]);
+        assert_eq!(backend.compositor_expose_selected(), Some(windows[1]));
+        let search = backend.expose_search.as_ref().unwrap();
+        assert!(search.application.is_none());
+        assert_eq!(
+            (search.query.as_str(), search.matches, search.total),
+            ("schedule", 1, 1)
+        );
+
+        jwm.toggle_expose_application(&mut backend, Some(windows[1]));
+        jwm.handle_event(&mut backend, BackendEvent::WindowDestroyed(windows[1]))
+            .unwrap();
+        assert!(!jwm.features.expose_active);
+    }
+
+    #[test]
+    fn expose_application_retires_closes_and_returns_when_last_member_moves() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(3);
+        let windows = backend.expose_windows.clone();
+        for key in &clients[..2] {
+            jwm.state.clients[*key].class = "Editor".into();
+        }
+        jwm.toggle_expose_application(&mut backend, Some(windows[0]));
+        jwm.close_expose_highlighted(&mut backend).unwrap();
+        assert_eq!(backend.expose_windows, [windows[1]]);
+        assert_eq!(backend.expose_search.as_ref().unwrap().total, 1);
+        let drop = expose_drop_point(&jwm, 1);
+        assert!(jwm.start_expose_press(&mut backend, windows[1], [400., 350.]));
+        jwm.toggle_expose_application(&mut backend, Some(windows[1]));
+        assert_eq!(backend.expose_windows, [windows[1]]);
+        jwm.move_expose_pointer(&mut backend, drop);
+        jwm.release_expose_press(&mut backend, drop).unwrap();
+        assert_eq!(backend.expose_windows, [windows[2]]);
+        assert_eq!(backend.compositor_expose_selected(), Some(windows[2]));
+        assert!(
+            backend
+                .expose_search
+                .as_ref()
+                .unwrap()
+                .application
+                .is_none()
+        );
+        assert!(jwm.features.expose_active);
     }
 
     #[test]
@@ -11944,12 +12445,12 @@ mod tests {
             jwm.expose_transfer_key(&mut backend, keys::KEY_Escape, Mods::empty(), false)
                 .unwrap()
         );
-        assert!(jwm.expose_search_has_query());
+        assert!(jwm.expose_search_filtered());
         assert!(jwm.features.expose_active);
         jwm.release_expose_press(&mut backend, drop).unwrap();
         assert_eq!(jwm.state.clients[clients[0]].state.tags, 1);
         assert!(jwm.edit_expose_search(&mut backend, keys::KEY_Escape, Mods::empty()));
-        assert!(!jwm.expose_search_has_query());
+        assert!(!jwm.expose_search_filtered());
         assert!(jwm.features.expose_active);
         assert_eq!(backend.expose_windows.len(), 2);
     }

@@ -1,4 +1,4 @@
-//! A search scope replaces the launcher's headline. The label sheet, hover
+//! Search scopes share the launcher's and clipboard's title slot. The label sheet, hover
 //! effects and release targets use the same logical rectangles on every output.
 
 use super::{Control, ControlStyle, PanelContents, Rect, Size, contains, max_content_width};
@@ -26,9 +26,7 @@ impl LauncherScope {
     ];
 
     pub(crate) fn adjacent(self, backward: bool) -> Self {
-        let count = Self::ORDER.len();
-        let index = Self::ORDER.iter().position(|&s| s == self).unwrap();
-        Self::ORDER[(index + if backward { count - 1 } else { 1 }) % count]
+        adjacent(&Self::ORDER, self, backward)
     }
 
     fn label(self) -> &'static str {
@@ -43,20 +41,108 @@ impl LauncherScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardScope {
+    All,
+    Pinned,
+    Links,
+    Images,
+    Multiline,
+    Text,
+    Unpinned,
+}
+
+impl ClipboardScope {
+    pub(crate) const ORDER: [Self; 7] = [
+        Self::All,
+        Self::Pinned,
+        Self::Links,
+        Self::Images,
+        Self::Multiline,
+        Self::Text,
+        Self::Unpinned,
+    ];
+
+    pub(crate) fn adjacent(self, backward: bool) -> Self {
+        adjacent(&Self::ORDER, self, backward)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Pinned => "Pinned",
+            Self::Links => "Links",
+            Self::Images => "Images",
+            Self::Multiline => "Multiline",
+            Self::Text => "Text",
+            Self::Unpinned => "Unpinned",
+        }
+    }
+}
+
+fn adjacent<T: Copy + Eq>(order: &[T], current: T, backward: bool) -> T {
+    let index = order.iter().position(|&s| s == current).unwrap();
+    let step = if backward { order.len() - 1 } else { 1 };
+    order[(index + step) % order.len()]
+}
+
+/// Keep the owning picker in every hit, including shared labels like All.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchScope {
+    Launcher(LauncherScope),
+    Clipboard(ClipboardScope),
+}
+
+impl SearchScope {
+    const CAPACITY: usize = {
+        let launcher = LauncherScope::ORDER.len();
+        let clipboard = ClipboardScope::ORDER.len();
+        if launcher > clipboard {
+            launcher
+        } else {
+            clipboard
+        }
+    };
+
+    fn at(self, index: usize) -> Option<Self> {
+        match self {
+            Self::Launcher(_) => LauncherScope::ORDER.get(index).copied().map(Self::Launcher),
+            Self::Clipboard(_) => ClipboardScope::ORDER
+                .get(index)
+                .copied()
+                .map(Self::Clipboard),
+        }
+    }
+
+    fn adjacent(self, backward: bool) -> Self {
+        match self {
+            Self::Launcher(s) => Self::Launcher(s.adjacent(backward)),
+            Self::Clipboard(s) => Self::Clipboard(s.adjacent(backward)),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Launcher(s) => s.label(),
+            Self::Clipboard(s) => s.label(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LauncherTabs {
-    pub(crate) active: LauncherScope,
+pub struct SearchTabs {
+    pub(crate) active: SearchScope,
     pub(crate) px: f32,
     pub(crate) size: Size,
-    widths: [f32; LauncherScope::ORDER.len()],
+    widths: [f32; SearchScope::CAPACITY],
     compact: bool,
 }
 
-impl LauncherTabs {
+impl SearchTabs {
     const GAP: f32 = 4.;
 
     pub(crate) fn new(
-        active: LauncherScope,
+        active: SearchScope,
         screen_width: f32,
         description: &str,
         font_px: f32,
@@ -67,16 +153,21 @@ impl LauncherTabs {
         if font::ui_line_height(description, px) + 2. * super::TEXT_PAD > height {
             return None;
         }
-        let mut widths = LauncherScope::ORDER.map(|scope| {
-            (font::measure_ui_text_width(scope.label(), description, px) as f32 + 20.).max(44.)
-        });
-        let mut width = widths.iter().sum::<f32>() + Self::GAP * (widths.len() - 1) as f32;
+        let mut widths = [0.; SearchScope::CAPACITY];
+        let mut width = 0.;
+        for (i, slot) in widths.iter_mut().enumerate() {
+            let Some(scope) = active.at(i) else { break };
+            *slot =
+                (font::measure_ui_text_width(scope.label(), description, px) as f32 + 20.).max(44.);
+            width += *slot + if i == 0 { 0. } else { Self::GAP };
+        }
         let compact = width > available;
         if compact {
-            // Keep the arrows stationary as the active provider changes.
+            // Keep the arrows stationary as the active scope changes.
             let middle = widths.into_iter().fold(0., f32::max);
             let edge = height.max(36.);
-            widths = [edge, middle, edge, 0., 0., 0.];
+            widths.fill(0.);
+            widths[..3].copy_from_slice(&[edge, middle, edge]);
             width = middle + 2. * (edge + Self::GAP);
         }
         (width <= available).then_some(Self {
@@ -91,7 +182,7 @@ impl LauncherTabs {
     pub(crate) fn buttons(
         self,
         [mut x, y]: [f32; 2],
-    ) -> impl Iterator<Item = (LauncherScope, &'static str, Rect)> {
+    ) -> impl Iterator<Item = (SearchScope, &'static str, Rect)> {
         self.widths
             .into_iter()
             .enumerate()
@@ -106,7 +197,7 @@ impl LauncherTabs {
                         _ => (self.active.adjacent(false), "→"),
                     }
                 } else {
-                    let scope = LauncherScope::ORDER[i];
+                    let scope = self.active.at(i)?;
                     (scope, scope.label())
                 };
                 let rect = [x, y, w, self.size.1];
@@ -139,12 +230,12 @@ impl LauncherTabs {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PlacedTabs {
-    tabs: LauncherTabs,
+    tabs: SearchTabs,
     origin: [f32; 2],
 }
 
 impl PlacedTabs {
-    pub(super) fn hit(self, x: f32, y: f32) -> Option<LauncherScope> {
+    pub(super) fn hit(self, x: f32, y: f32) -> Option<SearchScope> {
         self.tabs
             .buttons(self.origin)
             .find_map(|(scope, _, rect)| contains(rect, x, y).then_some(scope))
@@ -158,7 +249,7 @@ impl PlacedTabs {
         self.tabs
             .buttons(self.origin)
             .filter_map(move |(scope, _, rect)| {
-                let interaction = state.interaction(SystemUiButton::LauncherScope(scope));
+                let interaction = state.interaction(SystemUiButton::SearchScope(scope));
                 let selected = scope == self.tabs.active;
                 (selected || interaction != xbar_core::components::Interaction::Rest)
                     .then(|| style.choice_button(rect, selected, interaction))

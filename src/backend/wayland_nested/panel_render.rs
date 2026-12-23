@@ -825,7 +825,7 @@ impl Painter<'_> {
                 overlay.launcher_preview().is_some(),
             );
             let tabs = overlay
-                .launcher_tabs
+                .search_tabs
                 .and_then(|tabs| tabs.place(card, &layout, sizes.title));
             if let Some(tabs) = tabs {
                 for control in tabs.controls(&self.style, self.state.buttons) {
@@ -834,7 +834,7 @@ impl Painter<'_> {
             }
             hit = Some(
                 HitGeometry::new(card, &layout, overlay.items.len())
-                    .with_launcher_tabs(tabs)
+                    .with_search_tabs(tabs)
                     .with_query_clear(field.clear)
                     .with_preview_buttons(footer)
                     .with_side_preview(side),

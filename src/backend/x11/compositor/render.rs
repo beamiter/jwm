@@ -3428,7 +3428,7 @@ impl<C: CompositorConnection> Compositor<C> {
             let buttons =
                 panel::PreviewButtons::layout([x, y, panel_w, panel_h], &layout, button_sizes);
             let tabs = overlay
-                .launcher_tabs
+                .search_tabs
                 .and_then(|tabs| tabs.place(card, &layout, raw_sizes.title));
             if let Some(tabs) = tabs {
                 for control in tabs.controls(&style, self.system_ui_buttons) {
@@ -3437,7 +3437,7 @@ impl<C: CompositorConnection> Compositor<C> {
             }
             self.system_ui_hit_geometry = Some(
                 panel::HitGeometry::new([x, y, panel_w, panel_h], &layout, overlay.items.len())
-                    .with_launcher_tabs(tabs)
+                    .with_search_tabs(tabs)
                     .with_query_clear(field.clear)
                     .with_preview_buttons(buttons)
                     .with_side_preview(preview_frame),

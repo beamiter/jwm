@@ -4,6 +4,7 @@ mod activities;
 pub use activities::ActivityAction;
 mod appearance;
 mod hub;
+pub use hub::HubSearch;
 mod notices;
 pub use notices::NoticeView;
 mod launcher_results;
@@ -11,6 +12,7 @@ pub use launcher_results::LauncherInline;
 use launcher_results::RefreshSource;
 pub(crate) use launcher_results::detail_line;
 
+use crate::backend::api::ClipboardScope;
 use crate::backend::compositor_common::switcher_cards::MAX_CARDS;
 use crate::core::models::ClientKey;
 use crate::jwm::features::clipboard::ClipboardClearScope;
@@ -380,6 +382,7 @@ pub enum SystemUiState {
         shell_hub: bool,
         visible_lines: usize,
         grid: Option<Arc<crate::backend::compositor_common::system_ui_panel::hub::HubGrid>>,
+        search: Option<Box<HubSearch>>,
     },
     /// Notifications, Wi-Fi networks, Bluetooth devices, and wallpapers are
     /// all the same panel: a scrolling list with a status line and an
@@ -645,7 +648,7 @@ impl ListKind {
                 "Esc end search   ←/→ action   Enter activate   Del dismiss   Ctrl+U clear filter"
             }
             Self::Clipboard => {
-                "Ctrl+Tab filter  Ctrl+P pin  Enter copy  Ctrl+Shift+Del keep pins  Del forget  Ctrl+Del clear all"
+                "Ctrl+Tab filter   Ctrl+P pin   Enter copy   Ctrl+Shift+Del keep pins   Del forget   Ctrl+Del clear all"
             }
             Self::Wifi => {
                 "Click/Enter  join    \u{f062}/\u{f063}  select    d / middle-click  forget    Esc  close"
@@ -1573,6 +1576,7 @@ impl Clone for SystemUiState {
                 shell_hub,
                 visible_lines,
                 grid,
+                search,
             } => Self::ControlCenter {
                 entries: entries.clone(),
                 selected: *selected,
@@ -1580,6 +1584,7 @@ impl Clone for SystemUiState {
                 shell_hub: *shell_hub,
                 visible_lines: *visible_lines,
                 grid: grid.clone(),
+                search: search.clone(),
             },
             Self::ListPanel {
                 list_scroll,
@@ -2231,6 +2236,7 @@ impl SystemUiState {
             shell_hub,
             visible_lines: SHELL_HUB_VISIBLE_LINES,
             grid: None,
+            search: None,
         }
     }
 
@@ -3063,10 +3069,23 @@ impl SystemUiState {
         (*kind == ListKind::Clipboard).then_some(query.as_str())
     }
 
-    pub(crate) fn cycle_clipboard_filter(
+    pub(crate) fn clipboard_scope(&self) -> Option<ClipboardScope> {
+        let Self::ListPanel {
+            kind: ListKind::Clipboard,
+            prompt: None,
+            query,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        super::clipboard::ClipboardQuery::scope(query).map(|(scope, _)| scope)
+    }
+
+    pub(crate) fn set_clipboard_filter(
         &mut self,
         history: &crate::jwm::features::ClipboardHistory,
-        backwards: bool,
+        select: impl FnOnce(ClipboardScope) -> ClipboardScope,
     ) -> bool {
         let Self::ListPanel {
             kind: ListKind::Clipboard,
@@ -3078,7 +3097,8 @@ impl SystemUiState {
         else {
             return false;
         };
-        match super::clipboard::ClipboardQuery::cycle_filter(query, backwards) {
+        match super::clipboard::ClipboardQuery::with_scope(query, select) {
+            Ok(next) if *query == next => return false,
             Ok(next) if next.chars().count() <= MAX_SHELL_QUERY_CHARS => *query = next,
             Ok(_) => {
                 *message = "Shorten the search to switch filters.".into();
@@ -3139,6 +3159,10 @@ impl SystemUiState {
     /// prompts and secret fields own their input separately.
     pub(crate) fn search_query(&self) -> Option<&str> {
         match self {
+            Self::ControlCenter {
+                search: Some(search),
+                ..
+            } => Some(&search.query),
             Self::Launcher { query, .. }
             | Self::Info { query, .. }
             | Self::ListPanel {
@@ -3158,6 +3182,13 @@ impl SystemUiState {
     }
 
     pub(crate) fn search_prompt(&self) -> Option<&'static str> {
+        if self.shell_hub_uses_output_scale() {
+            return Some(if self.searching_hub() {
+                "Find a control or shortcut"
+            } else {
+                "Find a control or shortcut   (Ctrl+F)"
+            });
+        }
         self.search_query()?;
         Some(match self {
             Self::ListPanel {
@@ -3172,7 +3203,7 @@ impl SystemUiState {
             Self::ListPanel {
                 kind: ListKind::Clipboard,
                 ..
-            } => "Search clipboard · type:link  is:multiline  is:pinned  type:image",
+            } => "Search clipboard · type:link guide",
             Self::ListPanel {
                 kind: ListKind::NotificationSearch(_),
                 ..
@@ -3209,6 +3240,10 @@ impl SystemUiState {
             Self::Launcher { query, .. }
             | Self::Info { query, .. }
             | Self::ListPanel { query, .. } => delete_last_query_word(query),
+            Self::ControlCenter {
+                search: Some(search),
+                ..
+            } => delete_last_query_word(&mut search.query),
             _ => return,
         }
         if self.is_clipboard_picker() {
@@ -3223,6 +3258,10 @@ impl SystemUiState {
     /// Passphrases and the lock password are left alone.
     pub fn clear_search_query(&mut self) {
         match self {
+            Self::ControlCenter {
+                search: Some(search),
+                ..
+            } => search.query.clear(),
             Self::ListPanel {
                 kind: ListKind::Appearance { .. },
                 query,
@@ -4814,12 +4853,10 @@ impl SystemUiState {
 
     /// Write back the live value of one control row after a side effect.
     pub fn update_control(&mut self, kind: ControlKind, percent: u8, enabled: bool) {
-        if let Self::ControlCenter { entries, .. } = self {
-            if let Some(entry) = entries.iter_mut().find(|entry| entry.kind == kind) {
-                entry.percent = percent;
-                entry.enabled = enabled;
-            }
-        }
+        self.update_hub_rows(kind, |entry| {
+            entry.percent = percent;
+            entry.enabled = enabled;
+        });
     }
 
     /// Whether any unlocked card-based system UI panel is active and eligible
@@ -4856,7 +4893,11 @@ impl SystemUiState {
             ..
         } = self
         {
-            *visible_lines = shell_hub_row_budget(logical_height, font_px);
+            // The find field reserves an additional line and inset in list mode.
+            *visible_lines = shell_hub_row_budget(
+                logical_height.map(|height| (height - font_px * 1.5 - 36.).max(1.)),
+                font_px,
+            );
         }
     }
 
@@ -4870,11 +4911,7 @@ impl SystemUiState {
     /// sections. A row that is not there is not an error — the caller performs
     /// a cache-only topology rebuild when hardware presence changes.
     pub fn update_control_label(&mut self, kind: ControlKind, label: String) {
-        if let Self::ControlCenter { entries, .. } = self
-            && let Some(entry) = entries.iter_mut().find(|entry| entry.kind == kind)
-        {
-            entry.label = label;
-        }
+        self.update_hub_rows(kind, |entry| entry.label.clone_from(&label));
     }
 
     pub fn info(title: impl Into<String>, lines: Vec<String>) -> Self {
@@ -6287,12 +6324,12 @@ impl SystemUiState {
             // (the single `items` row), and the footer.
             Self::LayoutPicker(picker) => {
                 OverlayParts {
-                    title: format!("\u{f008}  {}", picker.context_title()),
+                    title: picker.context_title(),
                     query: None,
                     items: vec![picker.selected_caption()],
                     icons: None,
                     selected: Some(0),
-                    hint: "\u{f060}/\u{f061}  browse    Home/End / Pg  jump    Enter / middle / click  apply    Esc / right-click  cancel".into(),
+                    hint: picker.hint().into(),
                     scroll: None,
                 }
             }
@@ -6549,7 +6586,9 @@ impl SystemUiState {
                 visible_lines,
                 ..
             } => {
-                let (items, visual_selection, scroll) = if *shell_hub {
+                let (items, visual_selection, scroll) = if *shell_hub && entries.is_empty() {
+                    (vec!["No matching controls".into()], None, None)
+                } else if *shell_hub {
                     shell_hub_rows(entries, *selected, *armed, *visible_lines)
                 } else {
                     (
@@ -6575,7 +6614,7 @@ impl SystemUiState {
                     } else {
                         "\u{f1de}  CONTROL CENTER".into()
                     },
-                    query: None,
+                    query: shell_hub.then(|| self.search_query().unwrap_or_default().to_owned()),
                     items,
                     icons: None,
                     selected: visual_selection,
@@ -6968,6 +7007,7 @@ impl SystemUiState {
     fn refresh_matches(&mut self) {
         self.resume_keyboard_viewport();
         match self {
+            Self::ControlCenter { .. } => self.filter_hub(),
             Self::Launcher { .. } => self.refresh_launcher_matches(RefreshSource::Edit),
             Self::ListPanel {
                 kind: ListKind::Appearance { .. },
@@ -7015,7 +7055,6 @@ impl SystemUiState {
             | Self::LayoutPicker(_)
             | Self::TagsOverview(_)
             | Self::MonitorLayout { .. }
-            | Self::ControlCenter { .. }
             | Self::ListPanel { .. }
             | Self::Calendar { .. }
             | Self::SessionMenu { .. } => {}
@@ -9494,6 +9533,7 @@ mod tests {
             shell_hub: true,
             visible_lines: SHELL_HUB_VISIBLE_LINES,
             grid: None,
+            search: None,
         };
 
         let wide = panel.overlay_parts();
@@ -9533,6 +9573,7 @@ mod tests {
             shell_hub: true,
             visible_lines: SHELL_HUB_VISIBLE_LINES,
             grid: None,
+            search: None,
         };
 
         // SOUND & DISPLAY heading, Volume, SYSTEM heading, Battery.
@@ -9977,6 +10018,37 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_scope_tracks_typed_fields_empty_results_and_clear_confirmation() {
+        use ClipboardScope::{All, Images, Links, Text};
+        let history = clipboard_history(&["https://example.test/Guide"]);
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        assert_eq!(panel.clipboard_scope(), Some(All));
+        for ch in "类型：链接　Guide".chars() {
+            panel.push_clipboard_query(ch, &history);
+        }
+        assert_eq!(panel.clipboard_scope(), Some(Links));
+        assert!(!panel.set_clipboard_filter(&history, |_| Links));
+        assert_eq!(panel.clipboard_query(), Some("类型：链接　Guide"));
+        assert!(panel.set_clipboard_filter(&history, |_| Images));
+        assert_eq!(panel.clipboard_scope(), Some(Images));
+        assert_eq!(panel.selected_clipboard(), None);
+        assert!(panel.request_clipboard_clear(&history, ClipboardClearScope::All));
+        assert_eq!(panel.clipboard_scope(), None);
+        assert!(!panel.set_clipboard_filter(&history, |_| Text));
+        assert!(panel.cancel_clipboard_clear());
+        assert_eq!(panel.clipboard_query(), Some("type:image Guide"));
+        assert!(panel.set_clipboard_filter(&history, |_| All));
+        assert_eq!(panel.clipboard_query(), Some("Guide"));
+        assert_eq!(panel.selected_clipboard(), Some(0));
+        for ch in " type:text".chars() {
+            panel.push_clipboard_query(ch, &history);
+        }
+        assert_eq!(panel.clipboard_scope(), None);
+        panel.clear_clipboard_query(&history);
+        assert_eq!(panel.clipboard_scope(), Some(All));
+    }
+
+    #[test]
     fn clipboard_filter_cycle_never_truncates_a_query_or_changes_a_custom_filter() {
         let history = clipboard_history(&["Guide", "https://example.test/Guide"]);
         let mut panel = SystemUiState::clipboard_picker(&history);
@@ -9990,14 +10062,16 @@ mod tests {
                 panel.push_clipboard_query(ch, &history);
             }
             let selected = panel.selected_clipboard();
+            assert!(!panel.set_clipboard_filter(&history, |_| ClipboardScope::Links));
+            assert_eq!(panel.clipboard_query(), Some(query.as_str()));
             for backwards in [true, false] {
-                assert!(!panel.cycle_clipboard_filter(&history, backwards));
+                assert!(!panel.set_clipboard_filter(&history, |scope| scope.adjacent(backwards)));
                 assert_eq!(panel.clipboard_query(), Some(query.as_str()));
                 assert_eq!(panel.selected_clipboard(), selected);
             }
         }
         let mut wifi = SystemUiState::wifi_picker("");
-        assert!(!wifi.cycle_clipboard_filter(&history, false));
+        assert!(!wifi.set_clipboard_filter(&history, |_| ClipboardScope::Pinned));
     }
 
     #[test]

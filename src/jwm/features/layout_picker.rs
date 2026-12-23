@@ -20,6 +20,13 @@ use std::time::{Duration, Instant};
 /// the highlighted layout on its own.
 pub const AUTO_CONFIRM: Duration = Duration::from_millis(2600);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Timer {
+    Running,
+    Hover,
+    Paused,
+}
+
 /// Bounded client data plus the actual total; all dimensions are logical pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreviewContext {
@@ -58,6 +65,7 @@ pub struct LayoutPickerState {
     pub(crate) preview_show_bar: Option<bool>,
     /// When the auto-confirm delay started running.
     pub touched: Instant,
+    timer: Timer,
 }
 
 impl LayoutPickerState {
@@ -82,15 +90,16 @@ impl LayoutPickerState {
             origin_show_bar: None,
             preview_show_bar: None,
             touched: Instant::now(),
+            timer: Timer::Running,
         }
     }
 
     /// Refresh only when geometry inputs change, never from selection/countdown.
     /// Does not touch origin, selected layout or the auto-confirm timer.
-    pub fn update_context(&mut self, mut context: PreviewContext) {
+    pub fn update_context(&mut self, mut context: PreviewContext) -> bool {
         context.clients.truncate(MAX_PREVIEW_CLIENTS);
         if self.context.as_ref() == Some(&context) {
-            return;
+            return false;
         }
         let params = LayoutParams {
             screen_area: crate::core::types::Rect::new(0, 0, context.width, context.height),
@@ -117,28 +126,48 @@ impl LayoutPickerState {
             self.estimates.push(preview.smallest);
         }
         self.context = Some(context);
+        true
     }
 
     pub fn context_title(&self) -> String {
-        self.context.as_ref().map_or_else(
-            || "LAYOUT".into(),
-            |c| {
-                let sampled = if c.count > MAX_PREVIEW_CLIENTS {
-                    " (64 sampled)"
-                } else {
-                    ""
-                };
-                format!(
-                    "LAYOUT · {} tiled{} · {}×{}",
-                    c.count, sampled, c.width, c.height
-                )
-            },
+        let title = match self.timer {
+            Timer::Running => format!(
+                "Layouts   ·   Auto-apply after {:.1} s",
+                AUTO_CONFIRM.as_secs_f32()
+            ),
+            Timer::Hover => "Layouts   ·   Paused on hover".to_owned(),
+            Timer::Paused => "Layouts   ·   Auto-apply paused".to_owned(),
+        };
+        let Some(c) = &self.context else {
+            return title;
+        };
+        let sampled = if c.count > MAX_PREVIEW_CLIENTS {
+            " (64 sampled)"
+        } else {
+            ""
+        };
+        format!(
+            "{title}   ·   {} tiled{sampled}   ·   {}×{}",
+            c.count, c.width, c.height
         )
+    }
+
+    pub(crate) fn hint(&self) -> &'static str {
+        if self.paused() {
+            "P  resume    Enter  apply    Esc  cancel    1–9  preview    ← / →  browse    Click  apply    Right-click  cancel    Home / End  jump"
+        } else {
+            "P  pause    Enter  apply    Esc  cancel    1–9  preview    ← / →  browse    Hover  pause    Click  apply    Right-click  cancel    Home / End  jump"
+        }
     }
 
     pub fn selected_caption(&self) -> String {
         let layout = self.selected_layout();
-        let name = format!("{}   {}", layout.symbol(), layout.label());
+        let name = format!(
+            "{} / {}   ·   {}",
+            self.selected + 1,
+            self.layouts.len(),
+            layout.label()
+        );
         let Some(context) = &self.context else {
             return name;
         };
@@ -226,18 +255,49 @@ impl LayoutPickerState {
         self.touched = Instant::now();
     }
 
+    pub(crate) fn paused(&self) -> bool {
+        self.timer != Timer::Running
+    }
+
+    /// Manual pause survives both browsing and pointer leave. Resume always
+    /// grants the full delay, even after a long pause near the deadline.
+    pub(crate) fn toggle_pause(&mut self) {
+        self.timer = if self.paused() {
+            Timer::Running
+        } else {
+            Timer::Paused
+        };
+        self.touch();
+    }
+
+    pub(crate) fn pointer_inside(&mut self, inside: bool) -> bool {
+        self.timer = match (self.timer, inside) {
+            (Timer::Running, true) => Timer::Hover,
+            (Timer::Hover, false) => Timer::Running,
+            _ => return false,
+        };
+        self.touch();
+        true
+    }
+
     /// Fraction of the auto-confirm delay elapsed, `0.0..=1.0`.
     pub fn countdown(&self, now: Instant) -> f32 {
+        if self.paused() {
+            return 0.;
+        }
         let elapsed = now.saturating_duration_since(self.touched).as_secs_f32();
         (elapsed / AUTO_CONFIRM.as_secs_f32()).clamp(0.0, 1.0)
     }
 
     pub fn expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.touched) >= AUTO_CONFIRM
+        !self.paused() && now.saturating_duration_since(self.touched) >= AUTO_CONFIRM
     }
 
     /// Time left before auto-confirm, for the event loop's next wakeup.
     pub fn remaining(&self, now: Instant) -> Duration {
+        if self.paused() {
+            return AUTO_CONFIRM;
+        }
         AUTO_CONFIRM.saturating_sub(now.saturating_duration_since(self.touched))
     }
 }
@@ -256,6 +316,27 @@ mod tests {
             gap: 5,
             clients: vec![(1.0, 1); count.min(MAX_PREVIEW_CLIENTS)],
         }
+    }
+
+    #[test]
+    fn layout_picker_manual_pause_survives_browsing_and_hover_until_resumed() {
+        let mut picker = LayoutPickerState::new(&LayoutEnum::TILE);
+        picker.toggle_pause();
+        picker.step(1);
+        assert!(!picker.pointer_inside(true));
+        assert!(!picker.pointer_inside(false));
+        let later = picker.touched + AUTO_CONFIRM * 5;
+        assert!(!picker.expired(later));
+        assert_eq!(picker.countdown(later), 0.);
+        assert!(picker.hint().contains("resume"));
+        picker.toggle_pause();
+        assert!(picker.hint().contains("pause"));
+        assert_eq!(picker.remaining(picker.touched), AUTO_CONFIRM);
+        assert!(picker.expired(picker.touched + AUTO_CONFIRM));
+        assert!(picker.pointer_inside(true));
+        assert!(picker.context_title().contains("hover"));
+        picker.toggle_pause();
+        assert!(!picker.paused());
     }
 
     #[test]

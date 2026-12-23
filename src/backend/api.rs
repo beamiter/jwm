@@ -1435,7 +1435,7 @@ pub struct SystemUiOverlay {
     pub scroll: Option<ScrollWindow>,
     pub picker: Option<SystemUiPicker>,
     /// Search scopes stay reachable even when the selected provider has no rows.
-    pub launcher_tabs: Option<LauncherTabs>,
+    pub search_tabs: Option<SearchTabs>,
     /// The keyboard switcher shares the list's visible indices and actions.
     pub switcher: Option<SwitcherCards>,
     pub snap_assist: Option<SnapAssist>,
@@ -1451,6 +1451,8 @@ pub struct SystemUiOverlay {
     pub row_details: Vec<String>,
     /// This panel can use the optional Control Center material.
     pub control_center: bool,
+    /// The Hub field accepts clicks before it takes over letter shortcuts.
+    pub hub_search_active: bool,
     /// Whole-card grid with the same visual indices as the linear control list.
     pub hub_grid:
         Option<std::sync::Arc<crate::backend::compositor_common::system_ui_panel::hub::HubGrid>>,
@@ -1585,13 +1587,15 @@ impl PreviewAction {
 }
 
 pub use crate::backend::compositor_common::system_ui_panel::notices::NoticeButton;
-pub use crate::backend::compositor_common::system_ui_panel::scopes::{LauncherScope, LauncherTabs};
+pub use crate::backend::compositor_common::system_ui_panel::scopes::{
+    ClipboardScope, LauncherScope, SearchScope, SearchTabs,
+};
 
 /// Buttons live outside the scrolling rows. Their identities are stable
 /// across scaling and independent of the keyboard selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemUiButton {
-    LauncherScope(LauncherScope),
+    SearchScope(SearchScope),
     SnapRatio(u8),
     Notice(NoticeButton),
     QueryClear,
@@ -1625,7 +1629,7 @@ impl SystemUiButtonState {
 /// without moving any policy into a renderer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SystemUiHitTarget {
-    LauncherScope(LauncherScope),
+    SearchScope(SearchScope),
     SnapRatio(u8),
     /// No system-UI frame has been painted yet (or this backend has no
     /// compositor hit map). Input should be left untouched.
@@ -1659,7 +1663,7 @@ impl SystemUiHitTarget {
         match self {
             Self::SnapRatio(ratio) => Some(SystemUiButton::SnapRatio(ratio)),
             Self::QueryClear => Some(SystemUiButton::QueryClear),
-            Self::LauncherScope(scope) => Some(SystemUiButton::LauncherScope(scope)),
+            Self::SearchScope(scope) => Some(SystemUiButton::SearchScope(scope)),
             Self::Notice(button) => Some(SystemUiButton::Notice(button)),
             Self::PreviewAction(action) => Some(SystemUiButton::Preview(action)),
             _ => None,
@@ -1668,10 +1672,20 @@ impl SystemUiHitTarget {
 }
 
 impl SystemUiOverlay {
-    /// A provider change updates the heading inside the same launcher.
-    /// Keep its width floor so a click never moves the other scope tabs.
+    /// Keep width and focus stable while the heading changes. Results
+    /// have their own width, independent of the full two-column Hub.
     pub(crate) fn panel_identity(&self) -> &str {
-        if self.launcher_tabs.is_some() {
+        if self.control_center && self.hub_search_active {
+            return if self.query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
+                "JWM matching controls"
+            } else {
+                "Control Center"
+            };
+        }
+        if matches!(
+            self.search_tabs.map(|tabs| tabs.active),
+            Some(SearchScope::Launcher(_))
+        ) {
             "JWM launcher"
         } else {
             &self.title
@@ -1906,6 +1920,8 @@ pub struct LayoutFilmstrip {
 /// One layout's thumbnail.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LayoutFilmCell {
+    /// Name from the same catalog as the live preview.
+    pub label: &'static str,
     /// Window outlines in `0.0..=1.0` of the cell's exposed frame, back to
     /// front.
     pub windows: Vec<[f32; 4]>,
@@ -2087,7 +2103,12 @@ pub struct ExposeSearch {
     pub query: String,
     pub editing: bool,
     pub matches: usize,
+    /// Current search population, limited to the application when scoped.
     pub total: usize,
+    /// Single-line application name while showing just its windows.
+    pub application: Option<String>,
+    /// Ctrl+Tab is available when no user binding or chord owns it.
+    pub application_shortcut: bool,
 }
 
 /// One keyboard navigation step in Expose / Mission Control, in the grid the

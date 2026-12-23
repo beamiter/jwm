@@ -4,6 +4,7 @@
 
 mod activities;
 mod detail;
+mod filmstrip;
 mod hub;
 mod notices;
 mod picker;
@@ -110,8 +111,10 @@ impl SearchField {
         };
         let clear = has_clear(overlay);
         let trailing_pos = trailing_position(layout, query, trailing, clear);
-        let editable =
-            !overlay.locked && overlay.query_prompt.is_some() && overlay.preview_focus.is_none();
+        let editable = !overlay.locked
+            && overlay.query_prompt.is_some()
+            && overlay.preview_focus.is_none()
+            && (!overlay.control_center || overlay.hub_search_active);
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
@@ -194,12 +197,17 @@ pub(crate) fn invalidations(
                     .as_ref()
                     .map(|grid| (grid.cells.len(), grid.cols))
             };
+            let film_shape = |ui: &SystemUiOverlay| {
+                ui.filmstrip
+                    .as_ref()
+                    .map(|strip| (strip.cells.len(), strip.selected))
+            };
             let full = viewport_changed
                 || old.title != new.title
                 || old.query != new.query
                 || old.query_prompt != new.query_prompt
                 || old.picker != new.picker
-                || old.launcher_tabs != new.launcher_tabs
+                || old.search_tabs != new.search_tabs
                 || old.snap_assist != new.snap_assist
                 || old.switcher_can_restore_pair != new.switcher_can_restore_pair
                 || old.switcher != new.switcher
@@ -212,6 +220,7 @@ pub(crate) fn invalidations(
                 || old.preview_actions != new.preview_actions
                 || old.hub_grid != new.hub_grid
                 || grid_shape(old) != grid_shape(new)
+                || film_shape(old) != film_shape(new)
                 || old.notices().map(|b| (&b.metrics, &b.rows))
                     != new.notices().map(|b| (&b.metrics, &b.rows))
                 || old.items != new.items
@@ -288,7 +297,7 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             (size * 1.1).round(),
             (size * 0.9).round().max(14.0),
         )
-    } else if overlay.tags_grid.is_some() {
+    } else if overlay.tags_grid.is_some() || overlay.filmstrip.is_some() {
         (
             (size * 1.28).round().min(26.),
             size,
@@ -298,6 +307,18 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         (size, size, size)
     };
     let mut content_width = panel::max_content_width(viewport[2]);
+    let film_caption = overlay.filmstrip.as_ref().and_then(|strip| {
+        let geometry = super::layout_strip::strip_geometry(viewport, strip.cells.len());
+        content_width = geometry.strip[2].floor() as u32;
+        filmstrip::caption(
+            strip,
+            &geometry,
+            overlay.items.first()?,
+            &description,
+            size,
+            scale,
+        )
+    });
     if let Some(grid) = &overlay.tags_grid {
         let geo = super::tags_grid::grid_geometry(viewport, grid.cells.len(), grid.cols);
         let inset = geo.title[0] - geo.panel[0];
@@ -328,7 +349,7 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         .notices()
         .map_or(content_width, |board| board.metrics.title_width());
     let mut scope_labels = overlay
-        .launcher_tabs
+        .search_tabs
         .and_then(|tabs| picker::scope_labels(tabs, &description, scale, ui));
     let title = if scope_labels.is_some() {
         String::new()
@@ -406,6 +427,9 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         };
         grid_bitmap = Some(notices::rows(board, &description, size, scale, icon_slot));
     }
+    if film_caption.is_some() {
+        grid_bitmap = film_caption;
+    }
     let items = if grid_bitmap.is_some() {
         String::new()
     } else {
@@ -437,21 +461,23 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         (label.to_owned(), hint_size, ui.item_ink, 0.)
     });
     let hint = if (overlay.picker == Some(crate::backend::api::SystemUiPicker::Clipboard)
-        && overlay.hint.starts_with("Ctrl+Tab "))
+        && overlay.query_prompt.is_some())
         || overlay.notices().is_some()
         || overlay.tags_grid.is_some()
-        || overlay.launcher_tabs.is_some()
+        || overlay.filmstrip.is_some()
+        || overlay.search_tabs.is_some()
     {
         // Show only complete commands. A clipped bulk-delete label can lose
         // the distinction between keeping pins and clearing all history.
         let mut text = overlay.hint.as_str();
         while font::measure_ui_text_width(text, &description, hint_size) > content_width {
-            let gap = if overlay.notices().is_some() || overlay.tags_grid.is_some() {
+            let gap = if overlay.notices().is_some()
+                || overlay.tags_grid.is_some()
+                || overlay.filmstrip.is_some()
+            {
                 "    "
-            } else if overlay.launcher_tabs.is_some() {
-                "   "
             } else {
-                "  "
+                "   "
             };
             let Some((shorter, _)) = text.rsplit_once(gap) else {
                 text = "";
@@ -500,6 +526,23 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
 mod tests {
     use super::*;
     use crate::backend::api::SystemUiListViewport;
+
+    #[test]
+    fn filmstrip_labels_refit_on_selection_but_not_countdown_ticks() {
+        use crate::backend::api::{LayoutFilmCell, LayoutFilmstrip};
+        let old = SystemUiOverlay {
+            filmstrip: Some(LayoutFilmstrip {
+                cells: vec![LayoutFilmCell::default(); 13],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut new = old.clone();
+        new.filmstrip.as_mut().unwrap().countdown = 0.8;
+        assert!(!invalidations(Some(&old), Some(&new), false).0);
+        new.filmstrip.as_mut().unwrap().selected = 4;
+        assert!(invalidations(Some(&old), Some(&new), false).0);
+    }
 
     #[test]
     fn workspace_text_refits_on_grid_shape_changes_only() {

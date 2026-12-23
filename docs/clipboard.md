@@ -51,18 +51,27 @@ keeps your filter and the system clipboard stays unchanged.
 
 ## Find a copy
 
+Choose **All**, **Pinned**, **Links**, **Images**, **Multiline**, **Text**
+or **Unpinned** above the search box. On narrow screens, use the arrows
+beside the current filter. The controls stay available when nothing
+matches. Press and release on the same control to apply it. Drag away
+or start typing to cancel the click.
+
+For example, type `guide` and click **Links** to see copied web addresses
+containing “guide”. Choose **All** to search the same words across every
+copy. The highlighted copy stays selected if it still matches. Changing
+filters leaves the system clipboard untouched.
+
 Press **Ctrl+Tab** to show pinned copies, then press it again to show
 links. Keep going for images, multiline text, all text, unpinned copies
 and finally all copies. **Ctrl+Shift+Tab** goes back one filter. The active
-field appears in the search box, so you can keep typing. For example,
-type `guide` and press **Ctrl+Tab** twice to see just links containing
-“guide”. Cycling keeps the same highlighted copy when it still matches
-and leaves the system clipboard untouched.
+field appears in the search box, so you can keep typing.
 
-The shortcut cycles a single field at the start of the query. Literal
-searches, fields after your search words and combinations of fields stay
-intact. Press **Ctrl+U** for a fresh search. The shortcut never cuts off
-your words to fit the field.
+Both controls change a single field at the start of the query. The filter
+buttons hide during a clear-history confirmation and for custom searches
+such as literal text, fields after search words or combinations of fields.
+These searches stay intact. Press **Ctrl+U** for a fresh search. Switching
+filters never cuts off your words to fit a field.
 
 Type `is:pinned type:text project notes` to find pinned text containing
 “project notes”. Try `type:image 1920x1080` for screenshots of that size.

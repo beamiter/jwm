@@ -230,6 +230,22 @@ def run_case(binary, backend, work, children):
         xdo("search", "--classname", f"^{instance}$", "set_window", "--class", "Study", "%1")
     wait(lambda: sum(w["class"].lower() == "study" for w in query("get_windows")) == 3,
          "three same-app windows")
+    # Suspending a title search to see the other windows of that app
+    # must preserve both the query and its selection, even from zero hits.
+    xdo("mousemove", 2, 2, "key", "alt+e")
+    wait(lambda: query("get_status")["expose"]["active"], "searchable overview")
+    xdo("type", "--clearmodifiers", "--delay", 40, "revised")
+    wait(lambda: query("get_status")["expose"]["matches"] == 1, "one title")
+    xdo("key", "ctrl+Tab")
+    wait(lambda: query("get_status")["expose"]["matches"] == 3, "all Study windows")
+    xdo("type", "--clearmodifiers", "--delay", 40, "zzzz")
+    wait(lambda: query("get_status")["expose"]["matches"] == 0, "empty application")
+    xdo("key", "Return", "ctrl+Tab")
+    wait(lambda: query("get_status")["expose"]["matches"] == 1, "restored title search")
+    xdo("key", "Return")
+    wait(lambda: not query("get_status")["expose"]["active"] and selected() == workbox,
+         "restored overview selection")
+
     for target in (targets["workreport"], targets["personal"], c, workbox):
         FIXTURE.command(ipc, "focus_tab", [str(monitor["num"]), str(tabs().index(target))])
         wait(lambda: selected() == target, f"MRU order at {target}")
@@ -300,6 +316,52 @@ def run_case(binary, backend, work, children):
         wait(lambda: not panel() and query("get_monitors")[0]["active_tags"] == expected,
              f"cycle occupied workspaces with {key}")
 
+    # Searching should consume shortcut letters without changing a setting.
+    xdo("key", "alt+F10")
+    wait(lambda: panel() == "control_center", "Control Center")
+    initial = query("get_dnd")["enabled"]
+    xdo("key", "slash", "d", "n", "d", "space")
+    require(panel() == "control_center" and query("get_dnd")["enabled"] == initial,
+            "typing changed a control")
+    xdo("key", "Return")
+    wait(lambda: query("get_dnd")["enabled"] != initial, "filtered DND switch")
+    xdo("key", "Return")
+    wait(lambda: query("get_dnd")["enabled"] == initial, "restored DND switch")
+    xdo("key", "Escape")
+    wait(lambda: panel() == "control_center", "return from filter")
+    xdo("key", "Escape")
+    wait(lambda: not panel(), "close Control Center")
+
+    def layouts():
+        state = query("get_monitors")[0]
+        return state["layout"], state["prev_layout"]
+
+    original = layouts()
+    xdo("key", "alt+space")
+    wait(lambda: panel() == "layout_picker", "layout chooser")
+    xdo("key", "p", "5")
+    wait(lambda: "grid" in layouts()[0], "numbered layout preview")
+    xdo("key", "Escape")
+    wait(lambda: not panel() and layouts() == original, "layout and history restored")
+
+    # A client may exit by itself while its application is isolated.
+    # Restore the other window without requiring another key or mouse event.
+    temporary = children.spawn(["xmessage", "-title", "Temporary", "Temporary"],
+                               env, work / "temporary")
+    wait(lambda: any(w["name"] == "Temporary" and w["is_focused"]
+                     for w in query("get_windows")), "temporary window")
+    xdo("key", "alt+e")
+    wait(lambda: query("get_status")["expose"]["matches"] == 2, "two applications")
+    xdo("key", "ctrl+Tab")
+    wait(lambda: query("get_status")["expose"]["matches"] == 1, "one application")
+    temporary.terminate()
+    wait(lambda: query("get_status")["expose"] == dict(active=True, matches=1, total=1),
+         "remaining application after client exit")
+    xdo("key", "Return")
+    wait(lambda: not query("get_status")["expose"]["active"] and
+         any(w["id"] == moved and w["is_focused"] for w in query("get_windows")),
+         "focus remaining window")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -310,7 +372,7 @@ def main():
             children = FIXTURE.Children()
             try:
                 run_case(args.jwm.resolve(), backend, Path(tmp), children)
-                print(f"PASS {backend} focus, tabs, workspace overview, switcher, Expose and launcher")
+                print(f"PASS {backend} focus, tabs, workspace overview, switcher, Expose, launcher, controls and layouts")
             except Exception:
                 log = Path(tmp) / "jwm.log"
                 if log.exists():
