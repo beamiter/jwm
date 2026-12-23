@@ -10562,11 +10562,12 @@ fn wayland_launcher_window_detail_updates_at_fractional_scale_without_replacing_
 
 #[test]
 fn wayland_notice_actions_keep_list_texture_at_fractional_scale() {
-    use crate::backend::api::{SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiViewport};
+    use crate::backend::api::{
+        ScrollWindow, SystemUiHitTarget as Hit, SystemUiListViewport, SystemUiOverlay,
+        SystemUiViewport,
+    };
     use crate::backend::compositor_common::{panel_text, system_ui_panel as panel};
-    use crate::jwm::features::notifications::{NotificationAction, NotificationRequest};
-    use crate::jwm::features::{NotificationCenter, SystemUiState};
-    use panel::notices::NoticeButton;
+    use panel::notices::{Metrics, NoticeBoard, NoticeButton, NoticeDetail, NoticeRow};
     let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
         return;
     };
@@ -10576,40 +10577,51 @@ fn wayland_notice_actions_keep_list_texture_at_fractional_scale() {
     const W: i32 = 1920;
     const H: i32 = 1200;
     const SCALE: f32 = 1.5;
-    let mut center = NotificationCenter::new();
-    let id = center.push(
-        &NotificationRequest {
-            app: "Build".into(),
-            summary: "Build complete".into(),
-            body: "The workspace is ready for review.".into(),
-            actions: vec![
-                NotificationAction {
-                    key: "open".into(),
-                    label: "Open".into(),
-                },
-                NotificationAction {
-                    key: "later".into(),
-                    label: "Later".into(),
-                },
-            ],
-            ..Default::default()
-        },
-        1,
-        false,
-    );
+    // Exercise the backend's typed overlay contract, independently of the
+    // policy layer that builds it from notification history.
+    let id = 1;
+    let row = NoticeRow {
+        id,
+        app: "Build".into(),
+        title: "Build complete".into(),
+        age: "now".into(),
+        urgency: 0,
+        suppressed: false,
+        count: 1,
+    };
     let config = crate::config::CONFIG.load();
     let px = crate::backend::compositor_font::ui_font_pixel_size(config.system_ui_font());
-    let mut state = SystemUiState::notification_center(&center, 2);
-    let board = state.prepare_notices(&center, [1280., 800.], px).unwrap();
-    let parts = state.overlay_parts();
+    let board = NoticeBoard {
+        rows: vec![row.clone()],
+        current: Some(NoticeDetail {
+            row,
+            body: "The workspace is ready for review.".into(),
+            actions: vec!["Open".into(), "Later".into()],
+            cursor: 0,
+            group_size: 1,
+            expanded: false,
+            quiet: None,
+        }),
+        metrics: Metrics::new([1280., 800.], px, false, 1).unwrap(),
+        searching: false,
+        grouped: false,
+        confirming: false,
+        message: String::new(),
+    };
     let mut overlay = SystemUiOverlay {
-        title: parts.title,
-        query: parts.query,
-        query_prompt: state.search_prompt(),
-        items: parts.items,
-        selected: parts.selected,
-        scroll: parts.scroll,
-        list_viewport: state.list_viewport(),
+        title: "!  NOTIFICATIONS".into(),
+        items: vec!["[Build] Build complete — The workspace is ready for review.".into()],
+        selected: Some(0),
+        scroll: Some(ScrollWindow {
+            first: 0,
+            visible: 1,
+            total: 1,
+        }),
+        list_viewport: Some(SystemUiListViewport {
+            rows: 1,
+            visible_rows: 1,
+            fraction: 0.,
+        }),
         hint: board.hint(),
         notice_board: Some(Box::new(board)),
         viewport: SystemUiViewport::fullscreen(W, H),
@@ -10692,9 +10704,8 @@ fn wayland_notice_actions_keep_list_texture_at_fractional_scale() {
 #[test]
 fn wayland_hub_tiles_keep_hits_and_textures_at_fractional_scale() {
     use crate::backend::api::{SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiViewport};
-    use crate::backend::compositor_common::system_ui_panel::hub::Role;
+    use crate::backend::compositor_common::system_ui_panel::hub::{HubGrid, Role, Tile};
     use crate::backend::compositor_common::{dynamic_island::IslandDock, system_ui_panel as panel};
-    use crate::jwm::features::system_ui::{ControlCenterInputs, SystemUiState};
     let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
         return;
     };
@@ -10707,19 +10718,35 @@ fn wayland_hub_tiles_keep_hits_and_textures_at_fractional_scale() {
     let config = crate::config::CONFIG.load();
     let font = config.system_ui_font();
     let px = crate::backend::compositor_font::ui_font_pixel_size(font);
-    let mut state = SystemUiState::control_center(&ControlCenterInputs {
-        shell_hub: true,
-        volume: Some((55, false)),
-        brightness: Some(80),
-        ..Default::default()
-    });
-    state.prepare_hub_grid([1280., 800.], SCALE, font, px, None);
-    let grid = state.hub_grid().expect("room for the hub").clone();
-    let parts = state.overlay_parts();
+    // Keep the original shell fixture's full route/control mix and visual
+    // indices, but start with the compositor-common data instead of policy.
+    let tiles = vec![
+        Tile::new(Role::Heading, "Shortcuts", ""),
+        Tile::new(Role::Route('A'), "Applications", "search & run"),
+        Tile::new(Role::Route('N'), "Notifications", "all clear"),
+        Tile::new(Role::Route('D'), "Calendar", "month view"),
+        Tile::new(Role::Route('W'), "Wallpaper", "choose image"),
+        Tile::new(Role::Route('T'), "Theme", "choose theme"),
+        Tile::new(Role::Route('R'), "Remote Control", "choose a computer"),
+        Tile::new(Role::Route('U'), "Music", "browse & play"),
+        Tile::new(Role::Route('V'), "Video", "browse & watch"),
+        Tile::new(Role::Heading, "Quick settings", ""),
+        Tile::new(Role::Switch(false), "Night Light", ""),
+        Tile::new(Role::Switch(false), "Do Not Disturb", ""),
+        Tile::new(Role::Switch(false), "Caffeine", ""),
+        Tile::new(Role::Heading, "Sound & display", ""),
+        Tile::new(Role::Slider, "Volume", "55%"),
+        Tile::new(Role::Slider, "Brightness", "80%"),
+        Tile::new(Role::Heading, "Session", ""),
+        Tile::new(Role::Session, "Lock Screen", ""),
+        Tile::new(Role::Session, "Session…", ""),
+    ];
+    let grid = HubGrid::build(tiles, [1280., 800.], SCALE, px).expect("room for the hub");
+    let grid = std::sync::Arc::new(grid);
     let mut overlay = SystemUiOverlay {
-        title: parts.title,
-        items: parts.items,
-        selected: parts.selected,
+        title: "\u{f1de}  JWM SHELL".into(),
+        items: grid.tiles.iter().map(|tile| tile.title.clone()).collect(),
+        selected: Some(1),
         hint: "Arrow keys navigate".into(),
         control_center: true,
         hub_grid: Some(grid.clone()),
