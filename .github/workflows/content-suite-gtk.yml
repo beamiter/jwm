@@ -151,6 +151,12 @@ jobs:
             2>&1 | tee artifacts/content-suite/music-effects.log
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/commands-smoke.py \
             2>&1 | tee artifacts/content-suite/music-commands.log
+      - name: Exercise Music GTK search and playback during parked scan
+        if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-smoke.py --parked-scan \
+            2>&1 | tee artifacts/content-suite/music-gtk-parked-scan.log
       - name: Verify Video chooser and subtitle evidence driver contracts
         if: ${{ !cancelled() && steps.video-build.outcome == 'success' }}
         run: /usr/bin/python3 -m unittest discover -s crates/jwm_video/tests -p 'test_*.py' -v

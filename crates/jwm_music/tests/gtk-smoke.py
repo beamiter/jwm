@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sqlite3
+import shutil
 import tempfile
 import time
 import pyatspi
@@ -12,6 +13,7 @@ from gi.repository import Gio, GLib
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--bin-dir", type=Path)
+parser.add_argument("--parked-scan", action="store_true", help="exercise search and queued playback during a bounded real metadata probe")
 args = parser.parse_args()
 target = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).resolve().parents[1] / "target"))
 binary_dir = (args.bin_dir or target / "debug").resolve()
@@ -43,6 +45,48 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-gtk-") as temporary:
     for path,title,duration in [(queue_first,"Queue First","2"),(queue_second,"Queue Second","4")]:
         subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","anullsrc=r=44100:cl=mono","-t",duration,"-metadata",f"title={title}",str(path)],check=True)
     subprocess.run([str(binary_dir / "jwm-music-library"), "add-root", str(music)], env=environment, check=True, stdout=subprocess.DEVNULL)
+    pending = music / "parked-scan-fixture.wav"
+    probe_entered = root / "probe-entered"
+    release_probe = root / "release-probe"
+    if args.parked_scan:
+        real_probe = shutil.which("ffprobe")
+        assert real_probe, "ffprobe is required"
+        shim_dir = root / "shims"
+        shim_dir.mkdir()
+        shim = shim_dir / "ffprobe"
+        shim.write_text(r"""#!/usr/bin/python3
+import os
+from pathlib import Path
+import sys
+import time
+
+target = Path(os.environ["JWM_MUSIC_TEST_PROBE_TARGET"])
+entered = Path(os.environ["JWM_MUSIC_TEST_PROBE_ENTERED"])
+release = Path(os.environ["JWM_MUSIC_TEST_PROBE_RELEASE"])
+try:
+    match = os.path.samestat(target.stat(), os.fstat(0))
+except FileNotFoundError:
+    match = False
+if match:
+    started = time.monotonic_ns()
+    marker = entered.with_suffix(".tmp")
+    marker.write_text(f"{os.getpid()} {started}")
+    marker.replace(entered)
+    while not release.exists():
+        if time.monotonic_ns() - started >= 2_500_000_000:
+            raise SystemExit("test probe was not released")
+        time.sleep(.01)
+real = os.environ["JWM_MUSIC_TEST_REAL_PROBE"]
+os.execv(real, [real, *sys.argv[1:]])
+""")
+        shim.chmod(0o700)
+        environment.update(
+            PATH=f"{shim_dir}:{environment['PATH']}",
+            JWM_MUSIC_TEST_PROBE_TARGET=str(pending),
+            JWM_MUSIC_TEST_PROBE_ENTERED=str(probe_entered),
+            JWM_MUSIC_TEST_PROBE_RELEASE=str(release_probe),
+            JWM_MUSIC_TEST_REAL_PROBE=real_probe,
+        )
     log = (root / "music.log").open("w+")
     process = subprocess.Popen([str(binary_dir / "jwm-music")], env=environment, stdout=log, stderr=log)
     def nodes():
@@ -178,11 +222,92 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-gtk-") as temporary:
         def queue_state():
             with sqlite3.connect(root / "state/jwm/music/library.sqlite3") as database:
                 return database.execute("SELECT count(*) FROM queue_items").fetchone()[0],database.execute("SELECT cursor FROM queue_state").fetchone()[0]
+        def parked_queue_snapshot():
+            with sqlite3.connect(root / "state/jwm/music/library.sqlite3", timeout=.05) as db:
+                db.execute("BEGIN")
+                rows = db.execute("SELECT q.id,t.path,q.identity=t.identity FROM queue_items q "
+                                  "JOIN tracks t ON t.id=q.track_id ORDER BY q.id").fetchall()
+                cursor = db.execute("SELECT cursor FROM queue_state").fetchone()[0]
+                published = db.execute("SELECT count(*) FROM tracks WHERE path=?", (str(pending),)).fetchone()[0]
+                return rows, cursor, published
         for title,count in [("Queue First",1),("Queue Second",2)]:
             search.queryEditableText().setTextContents(title)
             wait(lambda all_nodes: library_only(all_nodes,title))
-            subprocess.run(["xdotool","windowfocus","--sync",identifier,"key","ctrl+Return"],check=True)
-            media_wait(lambda: queue_state()[0] == count)
+            if not (args.parked_scan and count == 1):
+                subprocess.run(["xdotool","windowfocus","--sync",identifier,"key","ctrl+Return"],check=True)
+                media_wait(lambda: queue_state()[0] == count)
+                continue
+            media_wait(lambda: property_value("PlaybackStatus").unpack() == "Stopped")
+            staged = root / "new.wav"
+            subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","anullsrc=r=44100:cl=mono",
+                            "-t","1","-metadata","title=Parked Scan Fixture",str(staged)], check=True)
+            staged.rename(pending)
+            button = wait(lambda all_nodes: next((node for node in all_nodes if node.name == "Scan folder"),None))
+            try:
+                assert button.queryAction().doAction(0)
+                wait(lambda _: probe_entered.is_file())
+                probe_pid, probe_started = map(int, probe_entered.read_text().split())
+                def assert_parked(stage):
+                    elapsed = time.monotonic_ns() - probe_started
+                    assert 0 <= elapsed < 2_500_000_000, f"{stage}: probe hold expired ({elapsed/1e6:.1f}ms)"
+                    assert process.poll() is None, f"{stage}: Music exited"
+                    proc_stat = Path(f"/proc/{probe_pid}/stat")
+                    assert proc_stat.exists(), f"{stage}: probe exited"
+                    state = proc_stat.read_text().rsplit(")",1)[1].split()[0]
+                    assert state not in ("Z","X","x"), f"{stage}: probe is no longer running"
+                    assert not release_probe.exists(), f"{stage}: probe released early"
+                def during_scan(stage, predicate):
+                    while True:
+                        assert_parked(stage)
+                        try:
+                            result = predicate()
+                        except (GLib.Error, AttributeError, sqlite3.OperationalError):
+                            result = False
+                        if result:
+                            assert_parked(stage)
+                            print(f"PASS parked scan {stage}: {(time.monotonic_ns()-probe_started)/1e6:.1f}ms",flush=True)
+                            return result
+                        time.sleep(.02)
+                search.queryEditableText().setTextContents("NeverMatchingWhileParked")
+                during_scan("no matching row", lambda: any(
+                    node.getRoleName()=="list" and node.name=="Library" and node.childCount==0 for node in nodes()))
+                search.queryEditableText().setTextContents("Native Library Fixture")
+                during_scan("committed result", lambda: library_only(nodes(),"Native Library Fixture"))
+                search.queryEditableText().setTextContents("Queue First")
+                during_scan("fresh queue target", lambda: library_only(nodes(),"Queue First"))
+                subprocess.run(["xdotool","windowfocus","--sync",identifier,"key","ctrl+Return"],check=True,timeout=2)
+                def exact_first():
+                    rows, _, published = parked_queue_snapshot()
+                    assert published == 0, "scan published before queue commit"
+                    if len(rows) == 1 and rows[0][1:] == (str(queue_first),1):
+                        return rows[0][0]
+                    return False
+                first_id = during_scan("exact queue commit", exact_first)
+                queue_button = during_scan("play action", lambda: next(
+                    (node for node in nodes() if node.name == "Play queue"),None))
+                assert queue_button.queryAction().doAction(0)
+                def correct_playing():
+                    rows, cursor, published = parked_queue_snapshot()
+                    assert published == 0, "scan published before playback"
+                    return (rows == [(first_id,str(queue_first),1)] and cursor == first_id
+                            and property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_first.as_uri()
+                            and property_value("PlaybackStatus").unpack() == "Playing"
+                            and property_value("Position").unpack() > 50_000)
+                during_scan("exact queued playback advancing", correct_playing)
+                assert_parked("before release")
+            finally:
+                release_probe.touch()
+            search.queryEditableText().setTextContents("Parked Scan Fixture")
+            wait(lambda all_nodes: library_only(all_nodes,"Parked Scan Fixture"))
+            rows, cursor, published = parked_queue_snapshot()
+            assert rows == [(first_id,str(queue_first),1)] and cursor == first_id and published == 1
+            call(player_interface,"Stop")
+            media_wait(lambda: property_value("PlaybackStatus").unpack() == "Stopped")
+            print("PASS parked scan published new source and retained exact queue cursor",flush=True)
+        if args.parked_scan:
+            rows, _, published = parked_queue_snapshot()
+            assert rows[0] == (first_id,str(queue_first),1)
+            assert len(rows) == 2 and rows[1][1:] == (str(queue_second),1) and published == 1
         queue_button = wait(lambda all_nodes: next((node for node in all_nodes if node.name == "Play queue"),None))
         assert queue_button.queryAction().doAction(0)
         media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_first.as_uri())
