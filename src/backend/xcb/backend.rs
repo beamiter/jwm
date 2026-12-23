@@ -8099,13 +8099,28 @@ mod parity_tests {
                 "render_expose",
                 X11_COMPOSITOR_EXPOSE_SRC,
                 "pub(super) fn render_expose",
-                "for entry in &self.expose_entries",
+                "for (index, miniature) in crate::backend::compositor_common::expose::paint_order(",
             ),
         ] {
             let body = impl_body_after(src, function);
             let draw = body
                 .find(first_draw)
                 .unwrap_or_else(|| panic!("{label} must draw window textures"));
+            if label == "render_expose" {
+                // The veil and shelf are not window textures. Require the
+                // actual window paint traversal to bind and draw its texture.
+                let binding = "self.gl.bind_texture(glow::TEXTURE_2D, Some(wt.gl_texture));";
+                let bind = body
+                    .find(binding)
+                    .expect("Exposé must bind a window texture");
+                assert!(
+                    draw < bind
+                        && body[bind + binding.len()..]
+                            .trim_start()
+                            .starts_with("self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);"),
+                    "Exposé must draw the bound window texture"
+                );
+            }
             for (name, needle) in [("desat", &desat), ("ripple_amplitude", &ripple)] {
                 let reset = body
                     .find(needle.as_str())
