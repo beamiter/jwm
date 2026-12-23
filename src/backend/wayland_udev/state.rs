@@ -4203,49 +4203,61 @@ impl JwmWaylandState {
             return None;
         }
 
-        // Layer surfaces should receive input before normal windows.
-        for output in &self.outputs {
-            let Some(mode) = output.current_mode() else {
-                continue;
-            };
-            let scale = output.current_scale().fractional_scale();
-            let logical_size = mode.size.to_f64().to_logical(scale).to_i32_round();
-            let logical_size = output.current_transform().transform_size(logical_size);
-            let rect = Rectangle::<i32, Logical>::new(output.current_location(), logical_size);
-            if !rect.to_f64().contains(location) {
-                continue;
-            }
+        // Test interactivity in paint order. Desktop widgets live on the
+        // bottom layer, below ordinary clients but above the wallpaper.
+        let layer_hit = |layers: &[Layer]| {
+            for output in &self.outputs {
+                let Some(mode) = output.current_mode() else {
+                    continue;
+                };
+                let scale = output.current_scale().fractional_scale();
+                let logical_size = mode.size.to_f64().to_logical(scale).to_i32_round();
+                let logical_size = output.current_transform().transform_size(logical_size);
+                let rect = Rectangle::<i32, Logical>::new(output.current_location(), logical_size);
+                if !rect.to_f64().contains(location) {
+                    continue;
+                }
 
-            let map = layer_map_for_output(output);
-            // LayerMap geometry is output-local; pointer events and the
-            // returned surface origin are desktop-global.
-            let output_origin = output.current_location().to_f64();
-            let local_location = location - output_origin;
+                let map = layer_map_for_output(output);
+                // LayerMap geometry is output-local; pointer events and the
+                // returned surface origin are desktop-global.
+                let output_origin = output.current_location().to_f64();
+                let local_location = location - output_origin;
 
-            // A painter's bounding box is not the client's input region.
-            // A transparent or deliberately input-empty surface must not
-            // block the next layer or the managed windows underneath it.
-            for layer in [Layer::Overlay, Layer::Top] {
-                for ls in map.layers_on(layer).rev() {
-                    let Some(geo) = map.layer_geometry(ls) else {
-                        continue;
-                    };
-                    let root = (geo.loc - ls.geometry().loc).to_f64();
-                    if let Some((surface, child_offset)) =
-                        ls.surface_under(local_location - root, WindowSurfaceType::ALL)
-                    {
-                        return Some((None, surface, output_origin + root + child_offset.to_f64()));
+                // A painter's bounding box is not the client's input region.
+                // A transparent or deliberately input-empty surface must not
+                // block the next layer or the managed windows underneath it.
+                for &layer in layers {
+                    for ls in map.layers_on(layer).rev() {
+                        let Some(geo) = map.layer_geometry(ls) else {
+                            continue;
+                        };
+                        let root = (geo.loc - ls.geometry().loc).to_f64();
+                        if let Some((surface, child_offset)) =
+                            ls.surface_under(local_location - root, WindowSurfaceType::ALL)
+                        {
+                            return Some((
+                                None,
+                                surface,
+                                output_origin + root + child_offset.to_f64(),
+                            ));
+                        }
                     }
                 }
             }
-        }
 
+            None
+        };
+        if let Some(hit) = layer_hit(&[Layer::Overlay, Layer::Top]) {
+            return Some(hit);
+        }
         if let Some((win, surface, origin)) = self.popup_surface_under(location) {
             return Some((Some(win), surface, origin));
         }
 
         for win in self.window_stack.iter().rev() {
-            if !self.mapped_windows.contains(win)
+            if self.layer_surfaces.contains_key(win)
+                || !self.mapped_windows.contains(win)
                 || self.terminal_exit_visual.is_some_and(|(id, _)| id == *win)
             {
                 continue;
@@ -4295,7 +4307,7 @@ impl JwmWaylandState {
             }
         }
 
-        None
+        layer_hit(&[Layer::Bottom])
     }
 
     pub fn popup_surface_under(
@@ -8053,6 +8065,22 @@ mod protocol_hardening_tests {
             client.request(surface, 1, &[buffer, 0, 0]);
             surface
         };
+        let pick = |server: &Server, x, y| {
+            server
+                .state
+                .surface_under((x, y).into())
+                .map(|(win, s, p)| {
+                    assert!(win.is_none());
+                    (s.id().protocol_id(), (p.x, p.y))
+                })
+        };
+        // A non-exclusive desktop widget can be dragged before any upper
+        // layer maps; the same point must prefer the upper layers later.
+        let widget = make_layer(&mut client, &mut server, 1, "fixture-desktop-clock");
+        client.request(widget, 6, &[]);
+        server.roundtrip();
+        assert_eq!(pick(&server, 117.0, 24.0), Some((widget, (111.0, 18.0))));
+        assert_eq!(pick(&server, 109.0, 20.0), None);
         let top = make_layer(&mut client, &mut server, 2, "fixture-top");
         client.request(top, 6, &[]);
         server.roundtrip();
@@ -8065,15 +8093,6 @@ mod protocol_hardening_tests {
         client.request(overlay, 6, &[]);
         server.roundtrip();
 
-        let pick = |server: &Server, x, y| {
-            server
-                .state
-                .surface_under((x, y).into())
-                .map(|(win, s, p)| {
-                    assert!(win.is_none());
-                    (s.id().protocol_id(), (p.x, p.y))
-                })
-        };
         assert_eq!(pick(&server, 112.0, 19.0), Some((overlay, (111.0, 18.0))));
         assert_eq!(
             pick(&server, 117.0, 24.0),

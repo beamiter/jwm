@@ -99,6 +99,11 @@ with `cargo build --locked --bin jwm --bin jwm-tool`. Run
 xprop, xdotool and dbus-run-session installed. Set `X11_BACKEND=x11rb` to test the
 other X11 backend or `JWM_BIN=/path/to/jwm` to use a different build with
 `jwm-tool` in the same directory. The test also checks in-place JWM restart.
+The private-display `test-x11-widget.py` regression also checks face dragging,
+right-button cancellation, timer controls, offsets beyond 256 pixels and
+position persistence across off/on and helper restart. The desktop-clock
+X11 CI workflow runs it on its disposable display.
+
 Run `make -C crates/jwm_desktop_clock check-multi` with xrandr to exercise
 two offset outputs, synchronized controls, workspace changes and hotplug.
 
@@ -152,8 +157,21 @@ TimerSeconds=1500
 
 The widget appears at the upper right of the desktop, behind application
 windows. Use Show Desktop to see it when the workspace is full. It requests
-neither keyboard focus nor a workspace reservation. Width and offsets apply
-independently to each monitor and update when the configuration is reloaded.
+neither keyboard focus nor a workspace reservation. Drag the clock face with
+the left mouse button to reposition that monitor's widget. The timer, alarm
+and location controls keep their usual click actions. A short click does not
+save a position. While holding a drag, press the right mouse button to cancel
+and restore the starting position. Losing the pointer gesture also cancels.
+The standalone application keeps its existing behavior.
+
+The position stays within its output and is saved after release. Each output
+has a separate `[Position:...]` group in `clock.ini`, keyed by its connector
+or RandR monitor name. Virtual outputs without a name use their geometry.
+Moving one clock leaves the clocks on other outputs in place. The global
+`Top` and `Right` values remain defaults for outputs without a saved position,
+and accept offsets larger than 256 logical pixels. Width and offsets update
+when the configuration is reloaded. After an output shrinks, its clock is
+kept within the available area.
 
 The resident widget defaults to the Cairo renderer to reduce memory use.
 An explicit `GSK_RENDERER` takes precedence. Both modes hide ICU lunar dates

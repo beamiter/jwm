@@ -464,6 +464,63 @@ fn swallow_toast_button(
 /// the client by [`swallow_toast_button`], so the WM is the only consumer
 /// left. Suppressing it there would leave the click with no consumer at all
 /// and the card with no way to be dismissed.
+/// Claim the divider before the first physical button reaches Smithay.
+/// The retained physical hold outlives Escape cancellation so its trailing
+/// release cannot become an application click.
+fn divider_button_route(
+    shared: &mut SharedState,
+    button: u32,
+    pressed: bool,
+    state_locked: bool,
+    pointer_busy: bool,
+    popup_active: bool,
+) -> bool {
+    if shared.pair_divider_held {
+        if button == 0x110 && !pressed {
+            shared.pair_divider_held = false;
+        }
+        return true;
+    }
+    if button != 0x110
+        || !pressed
+        || state_locked
+        || !shared.session_active
+        || shared.system_ui_grab_active
+        || shared.screenshot_grab_active
+        || pointer_busy
+        || popup_active
+        || !shared.button_routes.buttons.is_empty()
+    {
+        return false;
+    }
+    let mask = Mods::SHIFT
+        | Mods::CONTROL
+        | Mods::ALT
+        | Mods::SUPER
+        | Mods::MOD2
+        | Mods::MOD3
+        | Mods::MOD5;
+    let mods = Mods::from_bits_truncate(shared.mods_state) & mask;
+    if !mods.is_empty() && mods != Mods::ALT {
+        return false;
+    }
+    let Some(geometry) = shared
+        .pair_divider
+        .as_ref()
+        .and_then(crate::backend::compositor_common::pair_divider::geometry)
+    else {
+        return false;
+    };
+    let [x, y, w, h] = geometry.hit;
+    let (px, py) = (shared.pointer_x, shared.pointer_y);
+    if px >= f64::from(x) && py >= f64::from(y) && px < f64::from(x + w) && py < f64::from(y + h) {
+        shared.pair_divider_held = true;
+        true
+    } else {
+        false
+    }
+}
+
 fn wm_button_hidden_by_popup(popup_hit: bool, on_toast: bool) -> bool {
     popup_hit && !on_toast
 }
@@ -707,6 +764,9 @@ fn reconcile_button_routes(state: &mut JwmWaylandState, shared: &Arc<Mutex<Share
             || (!state.session_locked
                 && (shared.screenshot_grab_active || shared.system_ui_grab_active));
         shared.button_routes.set_modal(modal);
+        if !shared.session_active || state.session_locked {
+            shared.pair_divider_held = false;
+        }
         shared
             .button_routes
             .set_owner_epoch((state.session_locked, state.session_lock_epoch));
@@ -759,7 +819,7 @@ fn scroll_mode(
         ScrollMode::Locked(state.session_lock_epoch)
     } else if shared.screenshot_grab_active {
         ScrollMode::Capture
-    } else if shared.system_ui_grab_active {
+    } else if shared.system_ui_grab_active || shared.pair_divider_held {
         ScrollMode::SystemUi
     } else {
         ScrollMode::Client
@@ -834,6 +894,8 @@ struct SharedState {
     scroll_capture_active: bool,
     /// True while JWM's built-in launcher or lock screen owns all input.
     system_ui_grab_active: bool,
+    pair_divider: Option<crate::backend::api::PairDivider>,
+    pair_divider_held: bool,
     wm_swipe_panel: Option<u64>,
     expose_gestures: bool,
     touch_routes: TouchRoutes,
@@ -875,6 +937,8 @@ impl Default for SharedState {
             screenshot_grab_active: false,
             scroll_capture_active: false,
             system_ui_grab_active: false,
+            pair_divider: None,
+            pair_divider_held: false,
             wm_swipe_panel: None,
             expose_gestures: false,
             touch_routes: TouchRoutes::default(),
@@ -3378,7 +3442,7 @@ impl UdevBackend {
                                 s.pointer_x = x;
                                 s.pointer_y = y;
                                 let output = output_at(s.enabled_outputs(), x, y);
-                                (x, y, output, (s.screenshot_grab_active || s.system_ui_grab_active) && !state.session_locked)
+                                (x, y, output, (s.screenshot_grab_active || s.system_ui_grab_active || s.pair_divider_held) && !state.session_locked)
                             };
 
                             let mut location: Point<f64, Logical> = (x, y).into();
@@ -3465,7 +3529,7 @@ impl UdevBackend {
                                 s.pointer_x = x;
                                 s.pointer_y = y;
                                 let output = output_at(s.enabled_outputs(), s.pointer_x, s.pointer_y);
-                                (s.pointer_x, s.pointer_y, output, (s.screenshot_grab_active || s.system_ui_grab_active) && !state.session_locked)
+                                (s.pointer_x, s.pointer_y, output, (s.screenshot_grab_active || s.system_ui_grab_active || s.pair_divider_held) && !state.session_locked)
                             };
 
                             let mut location: Point<f64, Logical> = (x, y).into();
@@ -3547,7 +3611,7 @@ impl UdevBackend {
                                     x,
                                     y,
                                     output,
-                                    (s.screenshot_grab_active || s.system_ui_grab_active) && !state.session_locked,
+                                    (s.screenshot_grab_active || s.system_ui_grab_active || s.pair_divider_held) && !state.session_locked,
                                     !state.session_locked && press_hits_toast(&s.toast_rects, x, y),
                                 )
                             };
@@ -3601,8 +3665,20 @@ impl UdevBackend {
                             };
                             let focus = under.map(|(_win, surface, origin)| (surface, origin));
 
+                            let on_divider = {
+                                let pointer_busy=state.seat.get_pointer().is_some_and(|p|p.is_grabbed());
+                                let mut s=shared.lock_safe();
+                                divider_button_route(&mut s,button_code,pressed,state.session_locked,
+                                    pointer_busy,state.popup_grab_toplevel.is_some() || popup_hit)
+                            };
+                            if on_divider && let Some(pointer)=state.seat.get_pointer() {
+                                crate::backend::wayland_scroll::motion(&pointer,state,None,&MotionEvent {
+                                    location,serial:SCOUNTER.next_serial(),time,
+                                });
+                                pointer.frame(state);
+                            }
                             let deliver_button = shared.lock_safe().button_routes.button(
-                                button_code, pressed, !in_screenshot && !on_toast,
+                                button_code, pressed, !in_screenshot && !on_toast && !on_divider,
                             );
                             reconcile_button_routes(state, &shared);
                             if deliver_button {
@@ -3669,7 +3745,7 @@ impl UdevBackend {
                                 }
                             }
 
-                            if wm_button_hidden_by_popup(popup_hit, on_toast) {
+                            if wm_button_hidden_by_popup(popup_hit, on_toast || on_divider) {
                                 if std::env::var("JWM_DEBUG_BUTTONS")
                                     .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                                     .unwrap_or(false)
@@ -3749,7 +3825,7 @@ impl UdevBackend {
                             // with held keys could replay that chord into a local window.
                             let modal = {
                                 let s = shared.lock_safe();
-                                s.screenshot_grab_active || s.scroll_capture_active || s.system_ui_grab_active
+                                s.screenshot_grab_active || s.scroll_capture_active || s.system_ui_grab_active || s.pair_divider_held
                             } || state.layer_shell_state.layer_surfaces().any(|surface| {
                                 surface.with_cached_state(|data| {
                                     matches!(data.layer, WlrLayer::Top | WlrLayer::Overlay)
@@ -3818,7 +3894,7 @@ impl UdevBackend {
 
                                 let modal_grab_active = {
                                     let s = shared.lock_safe();
-                                    s.screenshot_grab_active || s.scroll_capture_active || s.system_ui_grab_active
+                                    s.screenshot_grab_active || s.scroll_capture_active || s.system_ui_grab_active || s.pair_divider_held
                                 };
 
                                 let exclusive_surface = if session_locked || modal_grab_active
@@ -5763,6 +5839,18 @@ impl CompositorWorkspaceEffects for UdevBackend {
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.set_layout_preview(preview);
         }
+    }
+
+    fn compositor_set_pair_divider(&mut self, state: Option<crate::backend::api::PairDivider>) {
+        self.shared.lock_safe().pair_divider = state;
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.set_pair_divider(state);
+        }
+    }
+    fn compositor_pair_divider(&self) -> Option<crate::backend::api::PairDivider> {
+        self.compositor
+            .as_ref()
+            .and_then(|c| c.pair_divider_state())
     }
 
     fn compositor_set_snap_hint(&mut self, hint: Option<crate::backend::api::SnapHint>) {
@@ -10286,6 +10374,83 @@ mod udev_backend_selection_tests {
         routes.set_owner_epoch((false, 1));
         assert_eq!(routes.take_releases(), (vec![273], true));
         assert!(!routes.button(273, false, true));
+    }
+
+    #[test]
+    fn divider_press_release_keeps_client_routes_quiet_through_cancel() {
+        use crate::backend::api::{CompositorRect, PairDivider};
+        let mut s = SharedState::default();
+        s.pointer_x = 640.;
+        s.pointer_y = 426.;
+        s.pair_divider = Some(PairDivider {
+            work_area: CompositorRect::new(0., 52., 1280., 748.),
+            split_x: 640.,
+            proposed_x: None,
+            hovered: false,
+            dragging: false,
+        });
+        assert!(divider_button_route(
+            &mut s, 0x110, true, false, false, false
+        ));
+        assert!(!s.button_routes.button(0x110, true, false));
+        s.pair_divider = None; // Escape canceled geometry, physical button remains down.
+        assert!(divider_button_route(
+            &mut s, 0x111, true, false, false, false
+        ));
+        assert!(!s.button_routes.button(0x111, true, false));
+        assert!(divider_button_route(
+            &mut s, 0x110, false, false, false, false
+        ));
+        assert!(!s.button_routes.button(0x110, false, true));
+        assert!(!s.button_routes.button(0x111, false, true));
+        assert!(!s.pair_divider_held);
+        assert!(!divider_button_route(
+            &mut s, 0x110, true, false, false, false
+        ));
+        assert!(s.button_routes.button(0x110, true, true));
+        assert!(s.button_routes.button(0x110, false, true));
+    }
+
+    #[test]
+    fn divider_admission_preserves_modals_popups_and_existing_application_drags() {
+        use crate::backend::api::{CompositorRect, PairDivider};
+        let mut s = SharedState::default();
+        s.pointer_x = -371.;
+        s.pointer_y = 351.;
+        s.pair_divider = Some(PairDivider {
+            work_area: CompositorRect::new(-741., 52., 741., 598.),
+            split_x: -371.,
+            proposed_x: None,
+            hovered: true,
+            dragging: false,
+        });
+        for (locked, busy, popup) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(!divider_button_route(
+                &mut s, 0x110, true, locked, busy, popup
+            ));
+        }
+        for mods in [Mods::CONTROL, Mods::SUPER, Mods::ALT | Mods::SHIFT] {
+            s.mods_state = mods.bits();
+            assert!(!divider_button_route(
+                &mut s, 0x110, true, false, false, false
+            ));
+        }
+        s.mods_state = Mods::ALT.bits();
+        assert!(s.button_routes.button(0x111, true, true));
+        assert!(!divider_button_route(
+            &mut s, 0x110, true, false, false, false
+        ));
+        assert!(s.button_routes.button(0x111, false, true));
+        assert!(divider_button_route(
+            &mut s, 0x110, true, false, false, false
+        ));
+        assert!(divider_button_route(
+            &mut s, 0x110, false, false, false, false
+        ));
     }
 
     #[test]

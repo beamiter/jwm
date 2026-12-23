@@ -4350,6 +4350,7 @@ impl Jwm {
             peek: Some(self.peek_status_summary(backend)),
             expose: Some(self.expose_status_summary()),
             snap_assist: Some(self.snap_assist_summary()),
+            snap_pair: Some(self.snap_pair_summary(backend)),
             gesture: Some(self.gesture_status_summary()),
             wayland: Some(self.wayland_status_summary(backend)),
             dnd: Some(serde_json::json!({ "enabled": self.do_not_disturb })),

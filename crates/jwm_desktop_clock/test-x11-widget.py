@@ -79,15 +79,63 @@ def run(binary):
                     assert not re.search(r"^_NET_WM_STRUT\(CARDINAL\) =", props, re.MULTILINE), props
                     return True
 
+                def geometry(window):
+                    info = capture("xwininfo", "-id", window, env=env).stdout.decode()
+                    def value(label):
+                        return int(re.search(label + r"\s*(-?\d+)", info).group(1))
+                    return (value("Absolute upper-left X:"), value("Absolute upper-left Y:"),
+                            value("Width:"), value("Height:"))
+
+                def drag(window, dx, dy, cancel=False):
+                    left, top, _, _ = geometry(window)
+                    # The time face is draggable. The controls are near y=207.
+                    capture("xdotool", "mousemove", str(left + 130), str(top + 80), env=env)
+                    capture("xdotool", "mousedown", "1", env=env)
+                    capture("xdotool", "mousemove", str(left + 130 + dx), str(top + 80 + dy), env=env)
+                    time.sleep(.2)
+                    if cancel:
+                        capture("xdotool", "mousedown", "3", env=env)
+                        capture("xdotool", "mouseup", "3", env=env)
+                    capture("xdotool", "mouseup", "1", env=env)
+
+                cfg = Path(env["XDG_CONFIG_HOME"]) / "jwm/desktop-clock/clock.ini"
                 assert not Path(env["XDG_CONFIG_HOME"]).exists()
                 first = until("default-on owned clock", visible)
                 until("painted desktop clock", lambda: rendered(first))
+                initial = geometry(first)
+                drag(first, -140, 300)
+                moved = until("clock face drag follows pointer", lambda: geometry(first)
+                              if geometry(first)[:2] == (initial[0] - 140, initial[1] + 300) else None)
+                until("per-output position saved", lambda: cfg.exists()
+                      and re.search(r"^Top=376$", cfg.read_text(), re.MULTILINE))
+                saved = cfg.read_text()
+                assert "[Position:" in saved and "Right=228" in saved, saved
+                # A second button cancels while primary remains held. It must
+                # neither save the preview nor toggle the background shortcut.
+                drag(first, 55, -90, cancel=True)
+                until("cancelled clock drag restores exact position", lambda: geometry(first) == moved)
+                assert cfg.read_text() == saved, cfg.read_text()
+                props = capture("xprop", "-id", first, "WM_CLASS", "WM_HINTS", env=env).stdout.decode()
+                assert "jwm-desktop-clock-transparent" in props and "input focus: False" in props, props
+                # The timer's existing quick button stays a click target.
+                time.sleep(.5)
+                capture("xdotool", "mousemove", "--window", first, "199", "207", "click", "1", env=env)
+                until("quick timer control remains clickable", lambda: "TimerEndUs=" in cfg.read_text())
+                assert geometry(first) == moved, geometry(first)
                 capture(binary, "--desktop-disable", env=env)
                 until("same helper with no visible widget after disabling", lambda: not windows())
                 capture(binary, "--desktop-enable", env=env)
                 second = until("restored owned clock", visible)
                 until("repainted desktop clock", lambda: rendered(second))
-                print(f"PASS native X11 window default-on, desktop role, no input/strut, off/on and visible pixels; helper PID {proc.pid}")
+                until("position survives disable and enable", lambda: geometry(second) == moved)
+                proc.terminate()
+                proc.wait(timeout=5)
+                proc = subprocess.Popen([binary, "--desktop"], env=env, stdout=log, stderr=log)
+                restarted = until("restarted helper clock", visible)
+                until("restarted clock uses saved per-output position", lambda: geometry(restarted) == moved)
+                until("restarted clock remains painted and nonfocusable", lambda: rendered(restarted))
+                print("PASS native X11 clock drag, cancel, offsets beyond 256, controls, "
+                      f"off/on, process restart, no input/strut and visible pixels; helper PID {proc.pid}")
             except Exception:
                 log.seek(0)
                 print(log.read(), end="")

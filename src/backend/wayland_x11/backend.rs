@@ -456,6 +456,16 @@ impl CompositorWorkspaceEffects for WaylandX11Backend {
         }
     }
 
+    fn compositor_set_pair_divider(&mut self, state: Option<crate::backend::api::PairDivider>) {
+        self.shared.lock_safe().pair_divider = state;
+        if self.scene.pair_divider.set(state) {
+            self.request_render();
+        }
+    }
+    fn compositor_pair_divider(&self) -> Option<crate::backend::api::PairDivider> {
+        self.scene.pair_divider.state()
+    }
+
     fn compositor_set_snap_hint(&mut self, hint: Option<crate::backend::api::SnapHint>) {
         if self.scene.snap.hint(hint) {
             self.request_render();

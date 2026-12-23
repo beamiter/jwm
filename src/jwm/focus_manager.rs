@@ -581,13 +581,19 @@ impl Jwm {
         // successful taskbar/launcher/IPC focus request. A later real pointer
         // event is accepted once the same short guard used by keyboard focus
         // operations expires.
+        self.guard_explicit_focus();
+        self.trace_terminal_focus("reveal-focused", Some(win), 0);
+        Ok(true)
+    }
+
+    /// Geometry or stacking changes can generate enters for windows that
+    /// were only briefly underneath the pointer. Keep explicit focus stable.
+    pub(super) fn guard_explicit_focus(&mut self) {
         let deadline = Instant::now() + EXPLICIT_FOCUS_MOUSE_SUPPRESSION;
         self.suppress_mouse_focus_until = Some(
             self.suppress_mouse_focus_until
                 .map_or(deadline, |current| current.max(deadline)),
         );
-        self.trace_terminal_focus("reveal-focused", Some(win), 0);
-        Ok(true)
     }
 
     /// The screen a parked or minimized scratchpad will open on, independent

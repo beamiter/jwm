@@ -9365,6 +9365,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
         if !has_pending_screenshot {
             self.render_snap_preview(&proj);
+            self.render_pair_divider(&proj);
         }
 
         // === Pass 5e: Annotations overlay ===

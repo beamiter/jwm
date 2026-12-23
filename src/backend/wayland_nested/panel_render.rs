@@ -9,6 +9,8 @@ mod grids;
 mod motion;
 #[path = "overview.rs"]
 pub(crate) mod overview;
+#[path = "pair_divider.rs"]
+pub(crate) mod pair_divider;
 #[path = "snap.rs"]
 pub(crate) mod snap;
 

@@ -33,6 +33,7 @@ pub(crate) mod kepler_ephemeris;
 pub mod layout_strip;
 pub mod math;
 pub mod media;
+pub(crate) mod pair_divider;
 pub(crate) mod snap_preview;
 #[cfg(feature = "x11-backends")]
 pub(crate) mod solar_ephemeris;

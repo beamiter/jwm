@@ -844,6 +844,7 @@ where
     snap_animation_duration_ms: u64,
     snap_target: Option<SnapPreview>,
     layout_preview: crate::backend::compositor_common::layout_preview::Overlay<glow::Texture>,
+    pair_divider: crate::backend::compositor_common::pair_divider::Overlay<glow::Texture>,
     snap_hint: crate::backend::compositor_common::snap_preview::Overlay<glow::Texture>,
     snap_preview_spring: Option<RectSpring>,
     snap_preview_spring_tick: Option<std::time::Instant>,
@@ -1307,6 +1308,8 @@ impl<C: CompositorConnection> Drop for Compositor<C> {
             }
             self.layout_preview
                 .release_badge(|texture| self.gl.delete_texture(texture));
+            self.pair_divider
+                .release(|texture| self.gl.delete_texture(texture));
             self.snap_hint
                 .release_badge(|texture| self.gl.delete_texture(texture));
             for (_, tex, _, _) in self.dock_group_labels.drain(..) {

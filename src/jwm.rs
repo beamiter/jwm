@@ -33,6 +33,7 @@ pub(crate) mod scroll_input;
 pub mod session;
 pub(crate) mod shortcut_passthrough;
 mod snap_assist;
+mod snap_pair;
 pub mod stacking;
 pub mod statusbar;
 pub mod strut_manager;
@@ -1163,6 +1164,16 @@ impl Jwm {
             "unlock_monitor"
         } else if eq!(Jwm::toggle_shortcut_passthrough) {
             "toggle_shortcut_passthrough"
+        } else if eq!(Jwm::snap_pair_detach) {
+            "snap_pair_detach"
+        } else if eq!(Jwm::snap_pair_minimize) {
+            "snap_pair_minimize"
+        } else if eq!(Jwm::snap_pair_ratio) {
+            "snap_pair_ratio"
+        } else if eq!(Jwm::snap_pair_restore) {
+            "snap_pair_restore"
+        } else if eq!(Jwm::snap_pair_swap) {
+            "snap_pair_swap"
         } else if eq!(Jwm::snap_window) {
             "snap_window"
         } else if eq!(Jwm::focusstack) {
@@ -2203,7 +2214,9 @@ impl Jwm {
             Mods::ALT | Mods::SHIFT,
         ] {
             let binding = (mask, crate::backend::common_define::keys::KEY_Escape);
-            if self.layout_cancel_key(mask) && !bindings.contains(&binding) {
+            if (self.layout_cancel_key(mask) || self.features.pair_input.dragging())
+                && !bindings.contains(&binding)
+            {
                 bindings.push(binding);
             }
         }

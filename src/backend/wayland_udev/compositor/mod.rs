@@ -1350,6 +1350,7 @@ pub(crate) struct WaylandCompositor {
 
     // Snap preview
     layout_preview: crate::backend::compositor_common::layout_preview::Overlay<u32>,
+    pair_divider: crate::backend::compositor_common::pair_divider::Overlay<u32>,
     snap_hint: crate::backend::compositor_common::snap_preview::Overlay<u32>,
     snap_preview_enabled: bool,
     snap_preview: Option<(f32, f32, f32, f32)>,
@@ -2968,6 +2969,7 @@ impl WaylandCompositor {
 
                 // Snap preview
                 layout_preview: Default::default(),
+                pair_divider: Default::default(),
                 snap_hint: Default::default(),
                 snap_preview_enabled: false,
                 snap_preview: None,
@@ -3442,6 +3444,8 @@ impl WaylandCompositor {
             self.dock_group_label_style = None;
             self.layout_preview
                 .release_badge(|texture| gl.DeleteTextures(1, &texture));
+            self.pair_divider
+                .release(|texture| gl.DeleteTextures(1, &texture));
             self.snap_hint
                 .release_badge(|texture| gl.DeleteTextures(1, &texture));
             self.clear_overview_textures(gl);

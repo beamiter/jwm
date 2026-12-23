@@ -141,6 +141,7 @@ pub struct FeatureStates {
     pub(crate) snap_assist: Option<crate::jwm::layout::SnapPairLayout>,
     /// The last confirmed pair is revalidated against both live frames.
     pub(crate) snap_pair: Option<crate::jwm::layout::SnapPair>,
+    pub(crate) pair_input: crate::jwm::snap_pair::PairInput,
     pub(crate) agent_sessions: agent_sessions::AgentSessions,
     pub(crate) pointer_scroll: crate::jwm::scroll_input::WmScrollState,
     pub touchpad: touchpad::TouchpadGestures,

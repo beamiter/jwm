@@ -4568,6 +4568,11 @@ impl Config {
             "show_desktop" => Some(Jwm::show_desktop),
             "toggle_shortcut_passthrough" => Some(Jwm::toggle_shortcut_passthrough),
             "zoom" => Some(Jwm::zoom),
+            "snap_pair_detach" => Some(Jwm::snap_pair_detach),
+            "snap_pair_minimize" => Some(Jwm::snap_pair_minimize),
+            "snap_pair_ratio" => Some(Jwm::snap_pair_ratio),
+            "snap_pair_restore" => Some(Jwm::snap_pair_restore),
+            "snap_pair_swap" => Some(Jwm::snap_pair_swap),
             "snap_window" => Some(Jwm::snap_window),
 
             "setlayout" => Some(Jwm::setlayout),

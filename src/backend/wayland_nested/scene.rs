@@ -46,6 +46,7 @@ smithay::backend::renderer::element::render_elements! {
 pub(crate) struct Scene {
     pub(crate) expose: panel_render::overview::Overview,
     pub(crate) snap: panel_render::snap::Snap,
+    pub(crate) pair_divider: panel_render::pair_divider::Divider,
     pub(crate) panel: PanelState,
     panel_renderer: panel_render::PanelRenderer,
     pub(crate) dock_preview: Option<crate::backend::wayland::preview::Preview>,
@@ -88,6 +89,7 @@ impl Scene {
         Self {
             expose: Default::default(),
             snap: Default::default(),
+            pair_divider: Default::default(),
             panel: PanelState::default(),
             panel_renderer: Default::default(),
             dock_preview: None,
@@ -129,6 +131,7 @@ impl Scene {
     ) -> Frame {
         if lock_shield.is_some() || self.panel.overlay.is_some() || self.expose.active() {
             self.snap.clear();
+            self.pair_divider.set(None);
         }
         if lock_shield.is_some() || self.dock_group.is_none() {
             self.group_titles.clear();
@@ -289,6 +292,7 @@ impl Scene {
             }
             // Place drag feedback below shell layers, above the window
             // being moved, without creating another input surface.
+            self.pair_divider.append(&mut builder);
             self.snap.append(&mut builder, size);
             builder.windows(state);
             builder.layers([Layer::Bottom, Layer::Background]);

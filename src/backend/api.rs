@@ -93,6 +93,17 @@ pub struct SnapHint {
     pub work_area: CompositorRect,
 }
 
+/// Shared edge of a validated floating-window pair, in compositor coordinates.
+/// During a drag only the proposed split changes until policy commits it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PairDivider {
+    pub work_area: CompositorRect,
+    pub split_x: f32,
+    pub proposed_x: Option<f32>,
+    pub hovered: bool,
+    pub dragging: bool,
+}
+
 /// Extra feedback for layout gestures. The ordinary snap target still
 /// owns the primary rectangle, opacity, and screenshot exclusion.
 #[derive(Clone, Debug, PartialEq)]
@@ -4366,6 +4377,10 @@ pub trait CompositorWorkspaceEffects: Send {
     /// Only edge snapping has an associated work area. A generic drag
     /// outline or a capture selection must never show placement cues.
     fn compositor_set_snap_hint(&mut self, _hint: Option<SnapHint>) {}
+    fn compositor_set_pair_divider(&mut self, _divider: Option<PairDivider>) {}
+    fn compositor_pair_divider(&self) -> Option<PairDivider> {
+        None
+    }
     /// Backends without extra layout cues can still show the drop target.
     fn compositor_set_layout_preview(&mut self, preview: LayoutPreview) {
         if matches!(preview.kind, LayoutPreviewKind::Insert { .. }) {
@@ -4738,6 +4753,10 @@ pub trait Backend:
     + DisplayControl
     + RenderScheduler
 {
+    /// Optional native hit region for the divider. Only hosts with a
+    /// separate input window need to materialize this rectangle.
+    fn set_pair_input_region(&mut self, _rect: Option<[f32; 4]>) {}
+
     /// Session overrides owned by this backend; never libc process globals.
     fn child_environment(&self) -> crate::child_environment::ChildEnvironment {
         crate::child_environment::ChildEnvironment::default()

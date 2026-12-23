@@ -1,6 +1,7 @@
 //! Snap Assist reuses the floating-window placement contract. A proposed
 //! pair owns no live geometry until both windows pass admission and hints.
 use super::{Backend, ClientKey, Jwm, MonitorKey, Rect, SnapDirection, snap_rect};
+mod pair;
 use crate::{
     backend::common_define::WindowId,
     core::models::{ClientGeometry, SizeHints, WMClient},
@@ -63,6 +64,7 @@ pub(crate) struct SnapPair {
     partner: ClientKey,
     partner_window: WindowId,
     partner_origin: Rect,
+    minimized: bool,
 }
 
 fn ratio_for_direction(direction: SnapDirection, left: bool) -> Option<SnapPairRatio> {
@@ -92,6 +94,10 @@ fn pair_rects(work: Rect, ratio: SnapPairRatio) -> [Rect; 2] {
 }
 
 fn ordinary_float(client: &WMClient) -> bool {
+    ordinary_pair_client(client, false)
+}
+
+fn ordinary_pair_client(client: &WMClient, parked: bool) -> bool {
     let state = &client.state;
     state.is_floating
         && !state.is_fixed
@@ -100,12 +106,12 @@ fn ordinary_float(client: &WMClient) -> bool {
         && !state.is_pip
         && !state.is_dock
         && !state.is_desktop
-        && !state.is_hidden
+        && (parked || !state.is_hidden)
         && !state.is_swallowed
         && !state.is_sticky
         && !state.never_focus
         && !state.skip_taskbar
-        && client.geometry.hidden_x.is_none()
+        && (parked || client.geometry.hidden_x.is_none())
         && client.geometry.w > 0
         && client.geometry.h > 0
 }
@@ -333,6 +339,7 @@ impl Jwm {
             partner,
             partner_window: client.win,
             partner_origin: expected,
+            minimized: false,
         });
         true
     }
@@ -353,7 +360,7 @@ impl Jwm {
             return Ok(false);
         }
         if !self.snap_assist_candidate(&pair.layout, pair.partner)
-            || self.snap_assist_plan(backend, pair.layout.anchor) != Some(pair.layout)
+            || !self.snap_pair_valid(&pair, backend)
             || self
                 .state
                 .clients
@@ -628,5 +635,137 @@ mod tests {
         jwm.state.clients[anchor].state.is_hidden = true;
         assert!(jwm.snap_assist_plan(&backend, anchor).is_none());
         assert!(!jwm.snap_assist_candidate(&plan, new));
+    }
+
+    fn confirmed() -> (Jwm, DisplaySpyBackend, ClientKey, ClientKey) {
+        let (mut wm, mut backend, anchor, partner) = setup();
+        let plan = wm.snap_assist_plan(&backend, anchor).unwrap();
+        assert!(
+            wm.apply_snap_assist_pair(&mut backend, &plan, partner, SnapPairRatio::Equal)
+                .unwrap()
+        );
+        assert!(wm.remember_snap_pair(&backend, anchor, partner));
+        (wm, backend, anchor, partner)
+    }
+
+    #[test]
+    fn continuous_divider_preserves_shared_boundaries_and_snap_stops() {
+        let (mut wm, mut backend, anchor, partner) = confirmed();
+        let original = [anchor, partner].map(|key| wm.state.clients[key].geometry.clone());
+        let pair = wm.snap_pair_current(&backend).unwrap();
+        let work = pair.layout().work;
+        for delta in [-1000, 197, 308, 5000] {
+            let preview = wm.preview_snap_pair(&backend, work.x + delta).unwrap();
+            assert_eq!(
+                [anchor, partner].map(|key| wm.state.clients[key].geometry.clone()),
+                original
+            );
+            assert_eq!(
+                preview.anchor_rect.x + preview.anchor_rect.w,
+                preview.partner_rect.x
+            );
+            assert_eq!(
+                preview.partner_rect.x + preview.partner_rect.w,
+                work.x + work.w
+            );
+            assert!(preview.anchor_rect.w >= work.w / 4);
+            assert!(preview.partner_rect.w >= work.w / 4);
+        }
+        let plan = wm.preview_snap_pair(&backend, work.x + 308).unwrap();
+        assert_eq!(plan.split_x(), work.x + 308);
+        assert!(wm.commit_snap_pair(&mut backend, &plan).unwrap());
+        assert_eq!(live_rect(&wm.state.clients[anchor]), plan.anchor_rect);
+        assert_eq!(live_rect(&wm.state.clients[partner]), plan.partner_rect);
+        let next = wm.snap_pair_current(&backend).unwrap();
+        assert_eq!(
+            next.layout(),
+            SnapPairLayout {
+                anchor_origin: plan.anchor_rect,
+                ..plan
+            }
+        );
+        let preset = wm
+            .preview_snap_pair(&backend, work.x + work.w / 3 + 5)
+            .unwrap();
+        assert_eq!(preset.split_x(), work.x + work.w / 3);
+        assert!(wm.commit_snap_pair(&mut backend, &preset).unwrap());
+        assert!(
+            wm.apply_linked_snap(&mut backend, partner, SnapDirection::Right)
+                .unwrap()
+        );
+        assert_eq!(
+            wm.snap_pair_current(&backend).unwrap().layout().split_x(),
+            work.x + work.w / 2
+        );
+    }
+
+    #[test]
+    fn invalidated_divider_and_incompatible_hints_cannot_move_either_member() {
+        let (mut wm, mut backend, anchor, partner) = confirmed();
+        let work = wm.snap_pair_current(&backend).unwrap().layout().work;
+        let plan = wm.preview_snap_pair(&backend, work.x + 300).unwrap();
+        let original = [anchor, partner].map(|key| wm.state.clients[key].geometry.clone());
+        wm.state.clients[partner].size_hints.min_w = work.w;
+        assert!(!wm.commit_snap_pair(&mut backend, &plan).unwrap());
+        assert_eq!(
+            [anchor, partner].map(|key| wm.state.clients[key].geometry.clone()),
+            original
+        );
+        wm.state.clients[partner].size_hints.min_w = 0;
+        wm.state.clients[partner].geometry.x += 1;
+        assert!(!wm.commit_snap_pair(&mut backend, &plan).unwrap());
+        assert!(wm.reconcile_snap_pair(&backend));
+        assert!(wm.features.snap_pair.is_none());
+        assert_eq!(wm.state.clients[anchor].geometry, original[0]);
+    }
+
+    #[test]
+    fn swap_is_fenced_and_keeps_member_identity_in_spatial_order() {
+        let (mut wm, mut backend, anchor, partner) = confirmed();
+        let plan = wm
+            .snap_pair_current(&backend)
+            .unwrap()
+            .layout()
+            .with_ratio(SnapPairRatio::LeftThird);
+        assert!(wm.commit_snap_pair(&mut backend, &plan).unwrap());
+        let before = [anchor, partner].map(|key| wm.state.clients[key].geometry.clone());
+        assert!(wm.swap_snap_pair(&mut backend).unwrap());
+        let pair = wm.snap_pair_current(&backend).unwrap();
+        assert_eq!(pair.members(), [partner, anchor]);
+        assert_eq!(
+            live_rect(&wm.state.clients[anchor]),
+            Rect::new(before[1].x, before[1].y, before[1].w, before[1].h)
+        );
+        assert_eq!(wm.state.clients[partner].geometry.w, before[0].w);
+        assert!(wm.swap_snap_pair(&mut backend).unwrap());
+        assert_eq!(
+            wm.snap_pair_current(&backend).unwrap().members(),
+            [anchor, partner]
+        );
+        wm.state.clients[partner].state.is_hidden = true;
+        assert!(!wm.swap_snap_pair(&mut backend).unwrap());
+    }
+
+    #[test]
+    fn group_minimize_restores_both_without_inheriting_a_manual_member_restore() {
+        let (mut wm, mut backend, anchor, partner) = confirmed();
+        let before = [anchor, partner].map(|key| live_rect(&wm.state.clients[key]));
+        assert!(wm.minimize_snap_pair(&mut backend, true).unwrap());
+        assert!(wm.state.clients[anchor].state.is_hidden);
+        assert!(wm.state.clients[partner].state.is_hidden);
+        assert!(wm.snap_pair_current(&backend).unwrap().minimized());
+        assert!(wm.minimize_snap_pair(&mut backend, false).unwrap());
+        assert!(!wm.state.clients[anchor].state.is_hidden);
+        assert!(!wm.state.clients[partner].state.is_hidden);
+        assert_eq!(
+            [anchor, partner].map(|key| live_rect(&wm.state.clients[key])),
+            before
+        );
+        assert!(wm.minimize_snap_pair(&mut backend, true).unwrap());
+        wm.set_client_minimized(&mut backend, partner, false)
+            .unwrap();
+        assert!(wm.snap_pair_current(&backend).is_none());
+        assert!(!wm.minimize_snap_pair(&mut backend, false).unwrap());
+        assert!(wm.state.clients[anchor].state.is_hidden);
     }
 }

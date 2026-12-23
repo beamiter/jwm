@@ -3,7 +3,7 @@
 
 use super::{Host, NestedOutput, SharedState, binding_mods};
 use crate::backend::api::{BackendEvent, HitTarget, KeyOps, SystemUiOverlay};
-use crate::backend::common_define::{OutputId, WindowId};
+use crate::backend::common_define::{Mods, OutputId, WindowId};
 use crate::backend::error::BackendError;
 use crate::backend::scroll::ScrollMode;
 use crate::backend::wayland::state::JwmWaylandState;
@@ -636,15 +636,31 @@ fn pointer_event(
             && hit.is_some_and(|window| !state.layer_surfaces.contains_key(&window))
             && state.seat.get_pointer().is_none_or(|pointer| !pointer.is_grabbed())
             && crate::config::CONFIG.load().claims_client_button(pointer_button_detail(code),mods));
+    // The handle can span a compositor-drawn border with no surface under
+    // the pointer. Keep the whole hold with the WM, including its release
+    // after cancellation. A previously grabbed application keeps ownership.
+    let starts_divider = matches!(button, Some((code, ButtonState::Pressed))
+    if pointer_button_detail(code)==1
+        && !state.session_locked
+        && !state.point_in_monitor_shade(location)
+        && state.popup_grab_toplevel.is_none()
+        && state.seat.get_pointer().is_none_or(|p| !p.is_grabbed())
+        && matches!(binding_mods(Mods::from_bits_truncate(mods)), m if m.is_empty() || m==Mods::ALT)
+        && shared.lock_safe().pair_divider.as_ref().and_then(crate::backend::compositor_common::pair_divider::geometry)
+           .is_some_and(|g| {
+               let [x,y,w,h]=g.hit;
+               let (px,py)=(location.x as f32,location.y as f32);
+               px>=x && px<x+w && py>=y && py<y+h
+           }));
     let wm_target = {
         let mut s = shared.lock_safe();
-        if starts_wm_action
+        let starting = (starts_wm_action || starts_divider)
             && s.wm_pointer_buttons.is_empty()
-            && s.client_pressed_buttons.is_empty()
-        {
+            && s.client_pressed_buttons.is_empty();
+        if starting {
             s.wm_pointer_target = hit;
         }
-        let target = s.wm_pointer_target;
+        let target = (starting || !s.wm_pointer_buttons.is_empty()).then_some(s.wm_pointer_target);
         if target.is_some() {
             match button {
                 Some((code, ButtonState::Pressed)) => {
@@ -667,12 +683,7 @@ fn pointer_event(
             pointer.frame(state);
         }
         return Some(policy_pointer_event(
-            location,
-            output,
-            time,
-            button,
-            mods,
-            Some(window),
+            location, output, time, button, mods, window,
         ));
     }
     let ime = ime_target(state, shared, location, hit, button);

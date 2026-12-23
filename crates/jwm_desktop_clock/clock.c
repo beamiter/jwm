@@ -264,6 +264,96 @@ static void switch_background(Clock *s) {
     }
     apply_background(s,!s->glass);
 }
+static void cancel_drag(ClockView *view) {
+    if(!view->drag_armed) return;
+    view->drag_armed=FALSE;
+    view->dragging=FALSE;
+    view->top=view->drag_top;
+    view->right=view->drag_right;
+    desktop_position(view->window,&view->output,view->top,view->right);
+    gtk_widget_set_cursor_from_name(view->canvas,"grab");
+}
+static gboolean cancel_pointer_drag(GtkEventControllerLegacy *controller,GdkEvent *event,gpointer data) {
+    (void)controller;
+    ClockView *view=data;
+    if(view->drag_armed && gdk_event_get_event_type(event)==GDK_BUTTON_PRESS &&
+       gdk_button_event_get_button(event)==GDK_BUTTON_SECONDARY) {
+        cancel_drag(view);
+        gtk_event_controller_reset(GTK_EVENT_CONTROLLER(view->drag));
+        return TRUE;
+    }
+    return FALSE;
+}
+static void clamp_view_position(ClockView *view) {
+    int width=MIN(view->clock->layout.width,MIN(view->output.geometry.width,
+        view->output.geometry.height*1200/680));
+    int height=(width*680+1199)/1200;
+    desktop_clamp_position(&view->output,width,height,&view->top,&view->right);
+}
+static void drag_begin(GtkGestureDrag *gesture,double x,double y,gpointer data) {
+    ClockView *view=data;
+    if(!view->clock->desktop || face_hit(gtk_widget_get_width(view->canvas),
+        gtk_widget_get_height(view->canvas),x,y)!=CONTROL_NONE) {
+        gtk_gesture_set_state(GTK_GESTURE(gesture),GTK_EVENT_SEQUENCE_DENIED);
+        return;
+    }
+    view->drag_armed=TRUE;
+    view->dragging=FALSE;
+    view->drag_top=view->top;
+    view->drag_right=view->right;
+    view->press_x=x;
+    view->press_y=y;
+    view->root_drag=desktop_pointer_position(view->window,&view->output,&view->drag_x,&view->drag_y);
+}
+static void drag_update(GtkGestureDrag *gesture,double dx,double dy,gpointer data) {
+    ClockView *view=data;
+    if(!view->drag_armed) return;
+    double top,right;
+    double px,py;
+    if(view->root_drag && desktop_pointer_position(view->window,&view->output,&px,&py)) {
+        dx=px-view->drag_x;
+        dy=py-view->drag_y;
+        top=view->drag_top+dy;
+        right=view->drag_right-dx;
+    } else {
+        GdkEventSequence *sequence=gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture));
+        GdkEvent *event=gtk_gesture_get_last_event(GTK_GESTURE(gesture),sequence);
+        if(!event||!gdk_event_get_position(event,&px,&py)) return;
+        dx=px-view->press_x;
+        dy=py-view->press_y;
+        top=view->top+dy;
+        right=view->right-dx;
+    }
+    if(!view->dragging && hypot(dx,dy)<4.) return;
+    view->dragging=TRUE;
+    gtk_gesture_set_state(GTK_GESTURE(gesture),GTK_EVENT_SEQUENCE_CLAIMED);
+    view->top=(int)CLAMP(top,0.,(double)G_MAXINT/4);
+    view->right=(int)CLAMP(right,0.,(double)G_MAXINT/4);
+    clamp_view_position(view);
+    desktop_position(view->window,&view->output,view->top,view->right);
+    gtk_widget_set_cursor_from_name(view->canvas,"grabbing");
+}
+static void drag_end(GtkGestureDrag *gesture,double dx,double dy,gpointer data) {
+    (void)gesture;(void)dx;(void)dy;
+    ClockView *view=data;
+    if(!view->drag_armed) return;
+    gboolean moved=view->dragging;
+    view->drag_armed=FALSE;
+    view->dragging=FALSE;
+    gtk_widget_set_cursor_from_name(view->canvas,"grab");
+    if(!moved) return;
+    g_autoptr(GError) error=NULL;
+    if(!desktop_save_position(view->clock->config_file,&view->output,view->top,view->right,&error)) {
+        view->top=view->drag_top;
+        view->right=view->drag_right;
+        desktop_position(view->window,&view->output,view->top,view->right);
+        g_printerr("Cannot save desktop clock position: %s\n",error->message);
+    }
+}
+static void drag_cancel(GtkGesture *gesture,GdkEventSequence *sequence,gpointer data) {
+    (void)gesture;(void)sequence;
+    cancel_drag(data);
+}
 static gboolean key_press(GtkEventControllerKey *event,guint key,guint code,GdkModifierType mods,gpointer data) {
     (void)event;(void)code;(void)mods;
     ClockView *view=data;
@@ -272,7 +362,10 @@ static gboolean key_press(GtkEventControllerKey *event,guint key,guint code,GdkM
     case GDK_KEY_G: case GDK_KEY_g: switch_background(s); return TRUE;
     case GDK_KEY_T: case GDK_KEY_t: quick_timer(s); return TRUE;
     case GDK_KEY_A: case GDK_KEY_a: editor_open(view,CONTROL_ALARM); return TRUE;
-    case GDK_KEY_Escape: g_application_quit(G_APPLICATION(s->app)); return TRUE;
+    case GDK_KEY_Escape:
+        if(view->drag_armed) cancel_drag(view);
+        else g_application_quit(G_APPLICATION(s->app));
+        return TRUE;
     default: return FALSE;
     }
 }
@@ -310,10 +403,11 @@ static gboolean tooltip(GtkWidget *widget,int x,int y,gboolean keyboard,GtkToolt
 static void motion(GtkEventControllerMotion *controller,double x,double y,gpointer data) {
     (void)controller;
     ClockView *view=data;
+    if(view->drag_armed) return;
     ClockControl next=hit(view,x,y);
     if(view->hover==next) return;
     view->hover=next;
-    gtk_widget_set_cursor_from_name(view->canvas,next?"pointer":"default");
+    gtk_widget_set_cursor_from_name(view->canvas,next?"pointer":view->clock->desktop?"grab":"default");
     gtk_widget_queue_draw(view->canvas);
 }
 static void leave(GtkEventControllerMotion *controller,gpointer data) {
@@ -324,6 +418,11 @@ static void click(GtkGestureClick *gesture,int n,double x,double y,gpointer data
     ClockView *view=data;
     Clock *s=view->clock;
     guint button=gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture));
+    if(button==GDK_BUTTON_SECONDARY && view->drag_armed) {
+        cancel_drag(view);
+        gtk_event_controller_reset(GTK_EVENT_CONTROLLER(view->drag));
+        return;
+    }
     if(button==GDK_BUTTON_SECONDARY) switch_background(s);
     if(button!=GDK_BUTTON_PRIMARY) return;
     ClockControl target=hit(view,x,y);
@@ -374,6 +473,12 @@ static gboolean close_view(GtkWindow *win,ClockView *view) {
     }
     return TRUE;
 }
+static void mapped_view(GtkWidget *widget,gpointer data) {
+    (void)widget;
+    ClockView *view=data;
+    if(view->clock->desktop)
+        desktop_position(view->window,&view->output,view->top,view->right);
+}
 static ClockView *make_window(Clock *s,const DesktopOutput *output) {
     GtkWidget *win=gtk_application_window_new(s->app);
     ClockView *view=g_new0(ClockView,1);
@@ -388,6 +493,7 @@ static ClockView *make_window(Clock *s,const DesktopOutput *output) {
     gtk_window_set_default_size(view->window,1000,567);
     if(!output) gtk_widget_set_size_request(win,420,240);
     g_signal_connect(win,"close-request",G_CALLBACK(close_view),view);
+    if(output) g_signal_connect(win,"map",G_CALLBACK(mapped_view),view);
     view->canvas=gtk_drawing_area_new();
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(view->canvas),on_draw,view,NULL);
     gtk_window_set_child(view->window,view->canvas);
@@ -401,11 +507,31 @@ static ClockView *make_window(Clock *s,const DesktopOutput *output) {
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(mouse),0);
     g_signal_connect(mouse,"pressed",G_CALLBACK(click),view);
     gtk_widget_add_controller(view->canvas,GTK_EVENT_CONTROLLER(mouse));
+    if(output) {
+        view->drag=gtk_gesture_drag_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(view->drag),GDK_BUTTON_PRIMARY);
+        g_signal_connect(view->drag,"drag-begin",G_CALLBACK(drag_begin),view);
+        g_signal_connect(view->drag,"drag-update",G_CALLBACK(drag_update),view);
+        g_signal_connect(view->drag,"drag-end",G_CALLBACK(drag_end),view);
+        g_signal_connect(view->drag,"cancel",G_CALLBACK(drag_cancel),view);
+        gtk_widget_add_controller(view->canvas,GTK_EVENT_CONTROLLER(view->drag));
+        GtkEventController *cancel=gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(cancel,GTK_PHASE_CAPTURE);
+        g_signal_connect(cancel,"event",G_CALLBACK(cancel_pointer_drag),view);
+        gtk_widget_add_controller(view->canvas,cancel);
+    }
     GtkEventController *keys=gtk_event_controller_key_new();
     g_signal_connect(keys,"key-pressed",G_CALLBACK(key_press),view);
     gtk_widget_add_controller(win,keys);
     if(output) {
-        if(!desktop_prepare(view->window,&s->layout,output)) {
+        DesktopConfig placement=s->layout;
+        desktop_load_position(s->config_file,output,&placement.top,&placement.right);
+        view->top=placement.top;
+        view->right=placement.right;
+        clamp_view_position(view);
+        placement.top=view->top;
+        placement.right=view->right;
+        if(!desktop_prepare(view->window,&placement,output)) {
             destroy_view(view);
             return NULL;
         }
@@ -438,7 +564,16 @@ static void sync_outputs(Clock *s) {
             }
         }
         if(!view) view=make_window(s,out);
-        if(view) g_ptr_array_add(s->views,view);
+        if(view) {
+            if(!view->drag_armed) {
+                view->top=s->layout.top;
+                view->right=s->layout.right;
+                desktop_load_position(s->config_file,&view->output,&view->top,&view->right);
+                clamp_view_position(view);
+                desktop_position(view->window,&view->output,view->top,view->right);
+            }
+            g_ptr_array_add(s->views,view);
+        }
     }
     g_ptr_array_unref(old);
 }

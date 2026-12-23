@@ -300,6 +300,11 @@ pub const IPC_REGISTRY: IpcRegistry = IpcRegistry {
         "show_desktop",
         "smov",
         "snap",
+        "snap_pair_detach",
+        "snap_pair_minimize",
+        "snap_pair_ratio",
+        "snap_pair_restore",
+        "snap_pair_swap",
         "snap_window",
         "spawn",
         "sticky",
@@ -796,6 +801,8 @@ pub struct RuntimeStatusV1 {
     /// Placement choices only. Candidate titles and identities stay private.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snap_assist: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snap_pair: Option<Value>,
     /// Compact twin of `get_gesture`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gesture: Option<Value>,
@@ -1648,6 +1655,17 @@ pub fn dispatch_command(name: &str, args: &Value) -> Result<(WMFuncType, WMArgEn
             Ok((Jwm::focus_tab, WMArgEnum::StringVec(cmd)))
         }
         "refocus" => Ok((Jwm::refocus, parse_int_arg(args, 0)?)),
+        "snap_pair_ratio" => {
+            let value = parse_int_arg(args, 0)?;
+            if !matches!(value, WMArgEnum::Int(25..=75)) {
+                return Err("snap_pair_ratio needs a percentage between 25 and 75".into());
+            }
+            Ok((Jwm::snap_pair_ratio, value))
+        }
+        "snap_pair_detach" => Ok((Jwm::snap_pair_detach, WMArgEnum::Int(0))),
+        "snap_pair_minimize" => Ok((Jwm::snap_pair_minimize, WMArgEnum::Int(0))),
+        "snap_pair_restore" => Ok((Jwm::snap_pair_restore, WMArgEnum::Int(0))),
+        "snap_pair_swap" => Ok((Jwm::snap_pair_swap, WMArgEnum::Int(0))),
         "snap_window" | "snap" => {
             let direction = parse_snap_direction_arg(args)?;
             Ok((Jwm::snap_window, WMArgEnum::StringVec(vec![direction])))
@@ -3234,6 +3252,33 @@ mod tests {
     }
 
     #[test]
+    fn snap_pair_commands_validate_the_left_pane_percentage() {
+        for command in [
+            "snap_pair_swap",
+            "snap_pair_minimize",
+            "snap_pair_restore",
+            "snap_pair_detach",
+        ] {
+            assert!(is_known_command(command));
+            assert!(dispatch_command(command, &serde_json::Value::Null).is_ok());
+        }
+        for v in [25, 40, 50, 67, 75] {
+            let (_, arg) =
+                dispatch_command("snap_pair_ratio", &serde_json::json!({"value":v})).unwrap();
+            assert!(matches!(arg,WMArgEnum::Int(n) if n==v));
+        }
+        for value in [
+            serde_json::json!(24),
+            serde_json::json!(76),
+            serde_json::json!(40.5),
+            serde_json::json!("40"),
+            serde_json::json!({}),
+        ] {
+            assert!(dispatch_command("snap_pair_ratio", &value).is_err());
+        }
+    }
+
+    #[test]
     fn dispatch_snap_window_command() {
         for (args, expected) in [
             (serde_json::json!("left"), "left"),
@@ -3632,6 +3677,7 @@ mod tests {
             peek: None,
             expose: None,
             snap_assist: None,
+            snap_pair: None,
             gesture: None,
             wayland: None,
             dnd: None,

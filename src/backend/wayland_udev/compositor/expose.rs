@@ -122,6 +122,70 @@ impl WaylandCompositor {
     /// true when this overlay draws into the common linear-sRGB target
     /// (deferred routes), false when it draws into the encoded output target
     /// (legacy and early-fallback routes — the historical SDR draw).
+    pub(crate) fn set_pair_divider(&mut self, state: Option<crate::backend::api::PairDivider>) {
+        if self.pair_divider.set(state) {
+            self.needs_render = true;
+        }
+    }
+
+    pub(crate) fn pair_divider_state(&self) -> Option<crate::backend::api::PairDivider> {
+        if self.system_ui.is_some()
+            || self.expose_active
+            || self.overview_active
+            || self.annotation_active
+            || self.capture_selection_active
+            || !self.monitor_shades.is_empty()
+        {
+            None
+        } else {
+            self.pair_divider.state()
+        }
+    }
+
+    pub(crate) fn render_pair_divider(
+        &mut self,
+        gl: &ffi::Gles2,
+        projection: &[f32; 16],
+        scene_linear: bool,
+    ) {
+        let Some(state) = self.pair_divider_state() else {
+            self.pair_divider
+                .release(|texture| unsafe { gl.DeleteTextures(1, &texture) });
+            return;
+        };
+        self.pair_divider.refresh(
+            |pixels, w, h| unsafe {
+                super::render::upload_toast_texture(gl, pixels, w, h).map(|(t, _, _)| t)
+            },
+            |texture| unsafe { gl.DeleteTextures(1, &texture) },
+        );
+        unsafe {
+            gl.UseProgram(self.border_program);
+            self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
+            gl.BindVertexArray(self.quad_vao);
+            for control in crate::backend::compositor_common::pair_divider::controls(&state) {
+                self.paint_panel_control(gl, control);
+            }
+            if let Some((&texture, [x, y, w, h])) = self.pair_divider.badge() {
+                self.use_sysui_text_program(gl, scene_linear);
+                let p = self.sysui_text_program;
+                self.set_projection_uniform(
+                    gl,
+                    super::get_uniform_loc(gl, p, "u_projection"),
+                    projection,
+                );
+                gl.Uniform1i(super::get_uniform_loc(gl, p, "u_texture"), 0);
+                gl.Uniform1f(super::get_uniform_loc(gl, p, "u_opacity"), 1.);
+                self.set_rect_uniform(gl, super::get_uniform_loc(gl, p, "u_rect"), x, y, w, h);
+                gl.ActiveTexture(ffi::TEXTURE0);
+                gl.BindTexture(ffi::TEXTURE_2D, texture);
+                self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+            }
+            gl.BindVertexArray(0);
+            gl.UseProgram(0);
+        }
+    }
+
     pub(crate) fn render_expose(
         &mut self,
         gl: &ffi::Gles2,

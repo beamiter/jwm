@@ -38,6 +38,7 @@ pub(crate) struct SharedState {
     client_pressed_buttons: HashSet<u32>,
     modal_pressed_buttons: HashSet<u32>,
     /// Physical holds claimed by a configured WM client-button action.
+    pub(crate) pair_divider: Option<crate::backend::api::PairDivider>,
     wm_pointer_buttons: HashSet<u32>,
     wm_pointer_target: Option<crate::backend::common_define::WindowId>,
     pointer_lock_epoch: (bool, u64),
@@ -80,6 +81,7 @@ impl SharedState {
             ime_pressed_buttons: HashSet::new(),
             client_pressed_buttons: HashSet::new(),
             modal_pressed_buttons: HashSet::new(),
+            pair_divider: None,
             wm_pointer_buttons: HashSet::new(),
             wm_pointer_target: None,
             pointer_lock_epoch: (false, 0),

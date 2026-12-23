@@ -730,6 +730,8 @@ pub struct XcbBackend {
     benchmark_auto_exit: bool,
     scratch_x11_scene: Vec<(u32, i32, i32, u32, u32)>,
     native_root_pixmap: Option<u32>,
+    pair_input_window: Option<x::Window>,
+    pair_input_rect: Option<[i32; 4]>,
 }
 
 struct XcbInteraction {
@@ -1718,6 +1720,8 @@ impl XcbBackend {
             benchmark_auto_exit: false,
             scratch_x11_scene: Vec::new(),
             native_root_pixmap: None,
+            pair_input_window: None,
+            pair_input_rect: None,
         };
         // Watch CLIPBOARD on its own connection and thread. Failing here
         // costs the clipboard history, not the session.
@@ -2502,6 +2506,89 @@ impl RenderScheduler for XcbBackend {
 }
 
 impl Backend for XcbBackend {
+    fn set_pair_input_region(&mut self, rect: Option<[f32; 4]>) {
+        let rect = rect
+            .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0. && r[3] > 0.)
+            .map(|[x, y, w, h]| {
+                [
+                    x.floor() as i32,
+                    y.floor() as i32,
+                    w.ceil() as i32,
+                    h.ceil() as i32,
+                ]
+            })
+            .filter(|r| {
+                i16::try_from(r[0]).is_ok()
+                    && i16::try_from(r[1]).is_ok()
+                    && r[2] <= i32::from(u16::MAX)
+                    && r[3] <= i32::from(u16::MAX)
+            });
+        if self.pair_input_rect == rect {
+            return;
+        }
+        let result = (|| -> XcbResult<()> {
+            let Some([x, y, w, h]) = rect else {
+                if let Some(window) = self.pair_input_window {
+                    self.conn
+                        .send_and_check_request(&x::UnmapWindow { window })
+                        .map_err(xcb_err)?;
+                }
+                self.conn.flush().map_err(xcb_err)?;
+                return Ok(());
+            };
+            let window = if let Some(window) = self.pair_input_window {
+                window
+            } else {
+                let window = self.conn.generate_id();
+                self.conn
+                    .send_and_check_request(&x::CreateWindow {
+                        depth: 0,
+                        wid: window,
+                        parent: self.root,
+                        x: x as i16,
+                        y: y as i16,
+                        width: w as u16,
+                        height: h as u16,
+                        border_width: 0,
+                        class: x::WindowClass::InputOnly,
+                        visual: 0,
+                        value_list: &[
+                            x::Cw::OverrideRedirect(true),
+                            x::Cw::EventMask(
+                                x::EventMask::BUTTON_PRESS
+                                    | x::EventMask::BUTTON_RELEASE
+                                    | x::EventMask::POINTER_MOTION,
+                            ),
+                        ],
+                    })
+                    .map_err(xcb_err)?;
+                self.pair_input_window = Some(window);
+                window
+            };
+            self.conn
+                .send_and_check_request(&x::ConfigureWindow {
+                    window,
+                    value_list: &[
+                        x::ConfigWindow::X(x),
+                        x::ConfigWindow::Y(y),
+                        x::ConfigWindow::Width(w as u32),
+                        x::ConfigWindow::Height(h as u32),
+                        x::ConfigWindow::StackMode(x::StackMode::Above),
+                    ],
+                })
+                .map_err(xcb_err)?;
+            self.conn
+                .send_and_check_request(&x::MapWindow { window })
+                .map_err(xcb_err)?;
+            self.conn.flush().map_err(xcb_err)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.pair_input_rect = rect,
+            Err(error) => log::warn!("Cannot update the split handle input region: {error}"),
+        }
+    }
+
     fn set_clipboard_text(&mut self, text: &str) -> bool {
         self.clipboard
             .as_ref()

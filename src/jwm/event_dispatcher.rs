@@ -541,6 +541,12 @@ impl WMController for Jwm {
         _time: u32,
         repeat: bool,
     ) {
+        if self.features.pair_input.dragging() {
+            if backend.key_ops_mut().keysym_from_keycode(keycode).ok() == Some(keys::KEY_Escape) {
+                self.cancel_pair_drag(backend);
+            }
+            return;
+        }
         let debug_keys = std::env::var("JWM_DEBUG_KEYS")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -673,6 +679,9 @@ impl WMController for Jwm {
         detail: u8,
         time: u32,
     ) {
+        if self.release_pair_drag(backend, detail, time) {
+            return;
+        }
         if self.wallpaper_drag.is_some() {
             self.release_wallpaper_drag(backend, detail);
             return;
@@ -1155,6 +1164,15 @@ impl WMController for Jwm {
         root_y: f64,
         time: u32,
     ) {
+        if self.features.pair_input.dragging() {
+            self.last_mouse_root = (root_x, root_y);
+            self.move_pair_drag(backend);
+            return;
+        }
+        if self.features.pair_input.covers((root_x, root_y)) {
+            self.last_mouse_root = (root_x, root_y);
+            return;
+        }
         if self.wallpaper_drag.is_some() {
             self.last_mouse_root = (root_x, root_y);
             self.move_wallpaper_drag(backend, root_x, root_y);
@@ -1585,6 +1603,11 @@ impl WMController for Jwm {
             return;
         }
         self.last_mouse_root = (root_x, root_y);
+        if self.features.pair_input.dragging()
+            || self.features.pair_input.covers(self.last_mouse_root)
+        {
+            return;
+        }
 
         if backend.has_compositor() {
             backend.compositor_set_mouse_position(root_x as f32, root_y as f32);
@@ -1911,6 +1934,9 @@ impl Jwm {
     ) -> PointerPressDisposition {
         // The existing left-button grab owns this gesture until its own
         // release. Extra presses cannot start a tab/window/modal action.
+        if self.begin_pair_drag(backend, detail, state) {
+            return PointerPressDisposition::Consumed;
+        }
         if self.wallpaper_drag.is_some() || self.consume_extra_tab_button(detail) {
             return PointerPressDisposition::Consumed;
         }
@@ -18595,6 +18621,7 @@ impl EventHandler for Jwm {
             BackendEvent::GestureSwipe(event) => self.handle_touchpad_input(backend, event),
         }
 
+        self.sync_pair_divider(backend);
         backend.request_render();
         Ok(())
     }
@@ -18654,6 +18681,7 @@ impl EventHandler for Jwm {
         self.tick_layout_picker(backend, now);
         self.tick_live_activities(backend, now);
 
+        self.sync_pair_divider(backend);
         self.tick_animations(backend);
         // Deferred Wayland starts complete inside the render above. Collect
         // their owned outcomes in this update without a new polling timer.

@@ -933,6 +933,13 @@ macro_rules! delegate_compositor_capabilities {
                 }
             }
 
+            fn compositor_set_pair_divider(&mut self, state: Option<crate::backend::api::PairDivider>) {
+                if let Some(compositor)=self.compositor.as_mut() {compositor.set_pair_divider(state);}
+            }
+            fn compositor_pair_divider(&self) -> Option<crate::backend::api::PairDivider> {
+                self.compositor.as_ref().and_then(|c|c.pair_divider_state())
+            }
+
             fn compositor_set_snap_hint(&mut self, hint: Option<crate::backend::api::SnapHint>) {
                 if let Some(compositor) = self.compositor.as_mut() { compositor.set_snap_hint(hint); }
             }

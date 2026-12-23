@@ -81,8 +81,58 @@ static void check_persistence(void) {
     g_assert_cmpint(g_remove(path),==,0);
     g_assert_cmpint(g_rmdir(dir),==,0);
 }
+static void check_output_positions(void) {
+    g_autofree char *dir=g_dir_make_tmp("clock-position-XXXXXX",NULL);
+    g_autofree char *path=g_build_filename(dir,"clock.ini",NULL);
+    const char *original="[Desktop]\nWidth=460\nTop=470\nRight=580\nTimerSeconds=77\n";
+    g_assert_true(g_file_set_contents(path,original,-1,NULL));
+    DesktopConfig cfg=desktop_config(path);
+    g_assert_cmpint(cfg.top,==,470);
+    g_assert_cmpint(cfg.right,==,580);
+    DesktopOutput first={.geometry={-1920,0,1920,1080},.scale=1,.identity="DP-1"};
+    DesktopOutput second={.geometry={0,0,1920,1080},.scale=1,.identity="DP-2"};
+    int top=cfg.top,right=cfg.right;
+    desktop_load_position(path,&first,&top,&right);
+    g_assert_cmpint(top,==,470);
+    g_assert_true(desktop_save_position(path,&first,610,940,NULL));
+    desktop_load_position(path,&first,&top,&right);
+    g_assert_cmpint(top,==,610);
+    g_assert_cmpint(right,==,940);
+    top=cfg.top;right=cfg.right;
+    desktop_load_position(path,&second,&top,&right);
+    g_assert_cmpint(top,==,470);
+    g_assert_cmpint(right,==,580);
+    g_assert_true(desktop_save_position(path,&second,22,33,NULL));
+    top=0;right=0;
+    desktop_load_position(path,&first,&top,&right);
+    g_assert_cmpint(top,==,610);
+    g_assert_cmpint(right,==,940);
+    /* A moved/reordered output keeps its own stored connector position. */
+    first.geometry.x=3840;
+    desktop_load_position(path,&first,&top,&right);
+    g_assert_cmpint(right,==,940);
+    top=2000;right=-50;
+    desktop_clamp_position(&first,460,261,&top,&right);
+    g_assert_cmpint(top,==,819);
+    g_assert_cmpint(right,==,0);
+    first.geometry.width=300;first.geometry.height=200;
+    desktop_clamp_position(&first,460,261,&top,&right);
+    g_assert_cmpint(top,==,0);
+    g_assert_cmpint(right,==,0);
+    g_assert_cmpint(desktop_config(path).plan.timer.seconds,==,77);
+    g_assert_true(g_file_set_contents(path,"not an ini\n",-1,NULL));
+    g_autoptr(GError) error=NULL;
+    g_assert_false(desktop_save_position(path,&first,5,6,&error));
+    g_assert_nonnull(error);
+    g_autofree char *unchanged=NULL;
+    g_assert_true(g_file_get_contents(path,&unchanged,NULL,NULL));
+    g_assert_cmpstr(unchanged,==,"not an ini\n");
+    g_assert_cmpint(g_remove(path),==,0);
+    g_assert_cmpint(g_rmdir(dir),==,0);
+}
 int main(void) {
     check_schedule();
     check_persistence();
+    check_output_positions();
     g_print("PASS city time, timer pause/resume, simultaneous alerts, recurrence and state restoration\n");
 }

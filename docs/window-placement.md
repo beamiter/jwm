@@ -512,6 +512,41 @@ snap_assist = false
 The ordinary snapping actions remain available. The separate
 `snap_preview` setting controls the landing outline and size badge.
 
+### Adjusting a window pair
+
+A confirmed pair shows a short handle in the middle of its shared edge
+while either window has focus. Drag the handle with the left button,
+with or without `Alt`. The outlines show the proposed positions and the
+label gives the two percentages in left-to-right order. Release to apply
+the split or press `Esc` to keep both original frames.
+
+The left pane can take 25% to 75% of the work area. Drag within ten pixels
+of one third, one half or two thirds to select that exact split. Each
+window retains its own size constraints. If either client cannot fit, both
+windows keep their original placement. Double-click the handle to swap
+windows while preserving the divider position.
+
+The following actions are also available in custom bindings and over IPC.
+They affect the most recently confirmed pair in the current session.
+
+| Action | Effect |
+| --- | --- |
+| `snap_pair_ratio` | Set the left pane's percentage using an integer from 25 to 75. Nearby presets use the same snapping rule as dragging. |
+| `snap_pair_swap` | Exchange the two windows. |
+| `snap_pair_minimize` | Minimize both windows together. |
+| `snap_pair_restore` | Restore the windows to their slots and return focus to the previously active member if possible. |
+| `snap_pair_detach` | End linked adjustment without moving either window. |
+
+For example, give the left window 40% of the work area with
+
+```sh
+jwm-tool msg snap_pair_ratio --args '{"value":40}'
+```
+
+`get_status.snap_pair` reports activity, minimization, the current left width
+and global split coordinate, and the proposed split during a drag. Manually
+restoring just one minimized member ends the relationship.
+
 ### Fullscreen and picture-in-picture
 
 Fullscreen and PiP suspend maximize. The window keeps its maximize state and

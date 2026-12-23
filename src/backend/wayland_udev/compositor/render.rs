@@ -5018,6 +5018,7 @@ impl WaylandCompositor {
         // u_scene_linear already tracks the bound target via
         // `sync_overlay_color_domain`, so this draw needs no per-route branch.
         self.render_snap_preview(gl, &projection, tail_draws_linear);
+        self.render_pair_divider(gl, &projection, tail_draws_linear);
 
         // =================================================================
         // 14. Overview overlay

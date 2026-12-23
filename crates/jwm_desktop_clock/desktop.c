@@ -28,8 +28,8 @@ DesktopConfig desktop_config(const char *path) {
     g_autofree char *background=g_key_file_get_string(f,"Desktop","Background",NULL);
     out.glass=g_strcmp0(background,"liquid-glass")==0;
     out.width=setting(f,"Width",out.width,280,800);
-    out.top=setting(f,"Top",out.top,0,256);
-    out.right=setting(f,"Right",out.right,0,256);
+    out.top=setting(f,"Top",out.top,0,G_MAXINT/4);
+    out.right=setting(f,"Right",out.right,0,G_MAXINT/4);
     g_autoptr(GError) lat_error=NULL, lon_error=NULL;
     Location *place=&out.plan.place;
     place->lat=g_key_file_get_double(f,"Desktop","Latitude",&lat_error);
@@ -123,6 +123,41 @@ gboolean set_desktop_setting(const char *path,const char *key,const char *value,
     }
     return write_settings(f,path,error);
 }
+/* Connector names survive output reorderings. Geometry is a deterministic
+ * fallback for virtual outputs whose display server has no connector name. */
+static char *position_group(const DesktopOutput *output) {
+    if(output->identity[0]) {
+        g_autofree char *safe=g_uri_escape_string(output->identity,NULL,FALSE);
+        return g_strconcat("Position:",safe,NULL);
+    }
+    const GdkRectangle *g=&output->geometry;
+    return g_strdup_printf("Position:virtual-%d-%d-%d-%d",g->x,g->y,g->width,g->height);
+}
+void desktop_clamp_position(const DesktopOutput *output,int width,int height,int *top,int *right) {
+    *top=CLAMP(*top,0,MAX(0,output->geometry.height-height));
+    *right=CLAMP(*right,0,MAX(0,output->geometry.width-width));
+}
+void desktop_load_position(const char *path,const DesktopOutput *output,int *top,int *right) {
+    g_autoptr(GKeyFile) f=g_key_file_new();
+    if(!g_key_file_load_from_file(f,path,G_KEY_FILE_NONE,NULL)) return;
+    g_autofree char *group=position_group(output);
+    const char *names[]={"Top","Right"};
+    int *values[]={top,right};
+    for(guint i=0;i<G_N_ELEMENTS(names);i++) {
+        g_autoptr(GError) error=NULL;
+        int value=g_key_file_get_integer(f,group,names[i],&error);
+        if(!error&&value>=0&&value<=G_MAXINT/4) *values[i]=value;
+    }
+}
+gboolean desktop_save_position(const char *path,const DesktopOutput *output,int top,int right,GError **error) {
+    g_autoptr(GKeyFile) f=open_settings(path,error);
+    if(!f) return FALSE;
+    g_autofree char *group=position_group(output);
+    g_key_file_set_integer(f,group,"Top",MAX(0,top));
+    g_key_file_set_integer(f,group,"Right",MAX(0,right));
+    return write_settings(f,path,error);
+}
+
 /* GTK4 4.18 deprecates these bridge calls; they remain the GTK4 X11 ABI. */
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
 static void free_output(gpointer data) {
@@ -143,7 +178,11 @@ static void add_output(GPtrArray *outputs,GdkRectangle geo,int scale,Atom id,Gdk
     out->geometry=geo;
     out->scale=scale;
     out->randr_id=id;
-    if(monitor) out->monitor=g_object_ref(monitor);
+    if(monitor) {
+        out->monitor=g_object_ref(monitor);
+        const char *connector=gdk_monitor_get_connector(monitor);
+        if(connector) g_strlcpy(out->identity,connector,sizeof out->identity);
+    }
     g_ptr_array_add(outputs,out);
 }
 
@@ -163,7 +202,16 @@ GPtrArray *desktop_outputs(GdkDisplay *display) {
             for(int i=0;info && i<count;i++) {
                 XRRMonitorInfo *m=&info[i];
                 GdkRectangle geo={m->x/scale,m->y/scale,m->width/scale,m->height/scale};
+                guint previous=outputs->len;
                 add_output(outputs,geo,scale,m->name,NULL);
+                if(outputs->len>previous) {
+                    char *name=XGetAtomName(x,m->name);
+                    if(name) {
+                        DesktopOutput *out=outputs->pdata[outputs->len-1];
+                        g_strlcpy(out->identity,name,sizeof out->identity);
+                        XFree(name);
+                    }
+                }
             }
             if(info) XRRFreeMonitors(info);
             if(outputs->len) return outputs;
@@ -256,6 +304,46 @@ gboolean desktop_prepare(GtkWindow *window,const DesktopConfig *config,const Des
     }
 #endif
     return FALSE;
+}
+
+gboolean desktop_pointer_position(GtkWindow *window,const DesktopOutput *output,double *px,double *py) {
+    GdkSurface *surface=gtk_native_get_surface(GTK_NATIVE(window));
+    if(!surface||!GDK_IS_X11_SURFACE(surface)) return FALSE;
+    Display *x=gdk_x11_display_get_xdisplay(gdk_surface_get_display(surface));
+    Window root,child;
+    int root_x,root_y,local_x,local_y;
+    unsigned int mask;
+    if(!XQueryPointer(x,gdk_x11_surface_get_xid(surface),&root,&child,
+                     &root_x,&root_y,&local_x,&local_y,&mask)) return FALSE;
+    *px=(double)root_x/MAX(1,output->scale);
+    *py=(double)root_y/MAX(1,output->scale);
+    return TRUE;
+}
+void desktop_position(GtkWindow *window,const DesktopOutput *output,int top,int right) {
+    GdkSurface *surface=gtk_native_get_surface(GTK_NATIVE(window));
+    if(!surface) return;
+    /* Desktop views have a fixed requested size. During initial mapping
+     * GDK may briefly report the WM's border-adjusted interim allocation.
+     * Using it here shifts an untouched clock when settings next reload. */
+    int width,height;
+    gtk_window_get_default_size(window,&width,&height);
+    if(width<1) width=gdk_surface_get_width(surface);
+    if(height<1) height=gdk_surface_get_height(surface);
+    desktop_clamp_position(output,width,height,&top,&right);
+    if(GDK_IS_X11_SURFACE(surface)) {
+        GdkDisplay *display=gdk_surface_get_display(surface);
+        Display *x=gdk_x11_display_get_xdisplay(display);
+        int left=output->geometry.x+MAX(0,output->geometry.width-width-right);
+        int y=output->geometry.y+top;
+        XMoveWindow(x,gdk_x11_surface_get_xid(surface),left*output->scale,y*output->scale);
+        XFlush(x);
+    }
+#ifdef HAVE_LAYER_SHELL
+    else if(gtk_layer_is_layer_window(window)) {
+        gtk_layer_set_margin(window,GTK_LAYER_SHELL_EDGE_TOP,top);
+        gtk_layer_set_margin(window,GTK_LAYER_SHELL_EDGE_RIGHT,right);
+    }
+#endif
 }
 
 /* Both X11 transports update per-window effects on WM_CLASS changes.

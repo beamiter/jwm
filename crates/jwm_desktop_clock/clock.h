@@ -29,6 +29,10 @@ typedef struct {
     GtkWidget *canvas;
     ClockControl hover;
     DesktopOutput output;
+    int top,right,drag_top,drag_right;
+    double drag_x,drag_y,press_x,press_y;
+    gboolean drag_armed,dragging,root_drag;
+    GtkGesture *drag;
 } ClockView;
 
 void editor_open(ClockView *view,ClockControl control);

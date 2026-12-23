@@ -3224,6 +3224,7 @@ impl Jwm {
             return Err(format!("{label} cannot open on a locked monitor").into());
         }
 
+        self.cancel_pair_drag(backend);
         self.cancel_pointer_scroll(backend);
         self.cancel_touchpad_gesture(backend, false);
 

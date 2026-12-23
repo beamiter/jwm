@@ -16,6 +16,80 @@ impl<C: CompositorConnection> Compositor<C> {
     // 5.1 Expose / Mission Control mode
     // =========================================================================
 
+    pub(crate) fn set_pair_divider(&mut self, state: Option<crate::backend::api::PairDivider>) {
+        if self.pair_divider.set(state) {
+            self.needs_render = true;
+        }
+    }
+
+    pub(crate) fn pair_divider_state(&self) -> Option<crate::backend::api::PairDivider> {
+        if self.system_ui.is_some()
+            || self.expose_active
+            || self.overview_active
+            || self.annotation_active
+            || self.capture_selection_active
+            || !self.monitor_shades.is_empty()
+        {
+            None
+        } else {
+            self.pair_divider.state()
+        }
+    }
+
+    pub(super) fn render_pair_divider(&mut self, proj: &[f32; 16]) {
+        let state = self.pair_divider_state();
+        if state.is_none() {
+            unsafe {
+                self.pair_divider
+                    .release(|texture| self.gl.delete_texture(texture));
+            }
+            return;
+        }
+        let mut overlay = std::mem::take(&mut self.pair_divider);
+        unsafe {
+            overlay.refresh(
+                |pixels, w, h| self.upload_text_texture(pixels, w, h),
+                |texture| self.gl.delete_texture(texture),
+            );
+        }
+        self.pair_divider = overlay;
+        let Some(state) = state else {
+            return;
+        };
+        unsafe {
+            self.gl.use_program(Some(self.border_program));
+            self.gl.uniform_matrix_4_f32_slice(
+                self.border_uniforms.projection.as_ref(),
+                false,
+                proj,
+            );
+            self.gl.bind_vertex_array(Some(self.quad_vao));
+            for control in crate::backend::compositor_common::pair_divider::controls(&state) {
+                self.paint_panel_control(control);
+            }
+            if let Some((&texture, [x, y, w, h])) = self.pair_divider.badge() {
+                self.gl.use_program(Some(self.hud_text_program));
+                self.gl.uniform_matrix_4_f32_slice(
+                    self.hud_text_uniforms.projection.as_ref(),
+                    false,
+                    proj,
+                );
+                self.gl
+                    .uniform_1_i32(self.hud_text_uniforms.texture.as_ref(), 0);
+                self.gl
+                    .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), 1.);
+                self.gl
+                    .uniform_4_f32(self.hud_text_uniforms.rect.as_ref(), x, y, w, h);
+                self.gl.active_texture(glow::TEXTURE0);
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                self.gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+            self.gl.bind_vertex_array(None);
+            self.gl.use_program(None);
+        }
+    }
+
     pub(crate) fn set_expose_search(&mut self, search: Option<crate::backend::api::ExposeSearch>) {
         if self.expose_search != search {
             self.expose_search = search;

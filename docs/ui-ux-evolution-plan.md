@@ -137,6 +137,10 @@ flowchart TD
   - The picker rechecks candidate identities, active workspaces and both clients' size constraints before placement. It removes unavailable candidates and exits when none remain.
   - The last confirmed pair can respond to a same-side snap command as a unit. Independent moves and layout changes invalidate the stored geometry. Pointer and keyboard input share the same confirmation controls.
 
+- **Phase C13 (Paired windows and movable desktop clocks)**
+  - A [shared divider](window-placement.md#adjusting-a-window-pair) previews complementary frames before committing either window. Users can adjust the ratio, swap positions and minimize or restore the pair together.
+  - The [desktop clock](../crates/jwm_desktop_clock/README.md#resident-desktop-widget) stores a separate position for each output. Dragging the face leaves its timer and alarm controls available. Bottom-layer widgets on Wayland receive pointer input only where higher surfaces leave them exposed.
+
 ### Pillar D — Desktop Dynamic Island Live Activities (AI & Cross-Device Unfair Advantage)
 - **Phase D1 (Unified Live Activity Model — Landed in this cycle)**:
   - Introduce `crates/xbar_core/src/live_activity.rs`: a pure, priority-ordered `LiveActivityQueue` that synthesizes Recording, Agent Waiting/Running, Remote Sharing, Eva Voice, Active Media, and Focus Modes (DND / Caffeine) into bounded compact/expanded island capsules with accessible labels, semantic tones, and typed `UserAction` routes.

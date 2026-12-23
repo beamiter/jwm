@@ -122,6 +122,8 @@ pub struct X11rbBackend {
 
     /// Pixmap currently installed as the compositor-off root wallpaper.
     native_root_pixmap: Option<u32>,
+    pair_input_window: Option<u32>,
+    pair_input_rect: Option<[i32; 4]>,
 }
 
 struct X11Interaction {
@@ -710,6 +712,8 @@ impl X11rbBackend {
             scratch_x11_scene: Vec::new(),
             screensaver: None,
             native_root_pixmap: None,
+            pair_input_window: None,
+            pair_input_rect: None,
             native_loss_binding: None,
         };
 
@@ -1246,6 +1250,84 @@ impl RenderScheduler for X11rbBackend {
 }
 
 impl Backend for X11rbBackend {
+    fn set_pair_input_region(&mut self, rect: Option<[f32; 4]>) {
+        use x11rb::protocol::xproto::{
+            ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, StackMode, WindowClass,
+        };
+        let rect = rect
+            .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0. && r[3] > 0.)
+            .map(|[x, y, w, h]| {
+                [
+                    x.floor() as i32,
+                    y.floor() as i32,
+                    w.ceil() as i32,
+                    h.ceil() as i32,
+                ]
+            })
+            .filter(|r| {
+                i16::try_from(r[0]).is_ok()
+                    && i16::try_from(r[1]).is_ok()
+                    && r[2] <= i32::from(u16::MAX)
+                    && r[3] <= i32::from(u16::MAX)
+            });
+        if self.pair_input_rect == rect {
+            return;
+        }
+        let result = (|| -> Result<(), BackendError> {
+            let Some([x, y, w, h]) = rect else {
+                if let Some(window) = self.pair_input_window {
+                    self.conn.unmap_window(window)?.check()?;
+                }
+                self.conn.flush()?;
+                return Ok(());
+            };
+            let window = if let Some(window) = self.pair_input_window {
+                window
+            } else {
+                let window = self.conn.generate_id()?;
+                self.conn
+                    .create_window(
+                        0,
+                        window,
+                        self.root_x11,
+                        x as i16,
+                        y as i16,
+                        w as u16,
+                        h as u16,
+                        0,
+                        WindowClass::INPUT_ONLY,
+                        0,
+                        &CreateWindowAux::new().override_redirect(1).event_mask(
+                            EventMask::BUTTON_PRESS
+                                | EventMask::BUTTON_RELEASE
+                                | EventMask::POINTER_MOTION,
+                        ),
+                    )?
+                    .check()?;
+                self.pair_input_window = Some(window);
+                window
+            };
+            self.conn
+                .configure_window(
+                    window,
+                    &ConfigureWindowAux::new()
+                        .x(x)
+                        .y(y)
+                        .width(w as u32)
+                        .height(h as u32)
+                        .stack_mode(StackMode::ABOVE),
+                )?
+                .check()?;
+            self.conn.map_window(window)?.check()?;
+            self.conn.flush()?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.pair_input_rect = rect,
+            Err(error) => log::warn!("Cannot update the split handle input region: {error}"),
+        }
+    }
+
     fn set_clipboard_text(&mut self, text: &str) -> bool {
         self.clipboard
             .as_ref()
