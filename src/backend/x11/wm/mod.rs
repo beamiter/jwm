@@ -18,7 +18,7 @@ pub(crate) mod floating_restore;
 /// Generation-fenced state machine for true ICCCM Iconic transitions.
 pub(crate) mod iconify;
 /// Overflow-safe geometry calculation for interactive X11 moves and resizes.
-pub(crate) mod interactive_resize;
+pub(crate) use crate::backend::interactive_resize;
 /// Continuous ownership of unchanged native passive keyboard grabs.
 pub(crate) mod key_grabs;
 /// Classic X11 autorepeat classification before raw event identity is lost.

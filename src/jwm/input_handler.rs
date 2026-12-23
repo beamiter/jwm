@@ -32,6 +32,16 @@ use crate::jwm::visibility::{
 };
 use log::{error, info};
 
+/// An X11 toolkit may answer an unmaximize state change with its previous
+/// normal size after the WM has already placed the window in a new partition.
+/// Only that old size is guarded, on this managed instance, for two seconds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SnapRestoreGuard {
+    restore: Rect,
+    target: Rect,
+    expires: std::time::Instant,
+}
+
 const MAX_X11_CONFIGURE_VALUE: u32 = u16::MAX as u32;
 
 fn bounded_configure_dimension(value: u32) -> i32 {
@@ -5438,6 +5448,75 @@ impl Jwm {
         self.handle_unmanaged_configure_request_params(backend, window, mask_bits, changes)
     }
 
+    pub(crate) fn guard_snap_restore(&mut self, key: ClientKey, restore: Rect) {
+        let now = std::time::Instant::now();
+        self.snap_restore_guards
+            .retain(|key, guard| guard.expires > now && self.state.clients.contains_key(*key));
+        if let Some(client) = self.state.clients.get(key) {
+            let g = &client.geometry;
+            self.snap_restore_guards.insert(
+                key,
+                SnapRestoreGuard {
+                    restore,
+                    target: Rect::new(g.x, g.y, g.w, g.h),
+                    expires: now + std::time::Duration::from_secs(2),
+                },
+            );
+        }
+    }
+
+    fn stale_snap_restore(&mut self, key: ClientKey, mask: u16, req: &WindowChanges) -> bool {
+        let Some(guard) = self.snap_restore_guards.get(&key).copied() else {
+            return false;
+        };
+        let current = self.state.clients.get(key).map(|c| {
+            let g = &c.geometry;
+            (
+                Rect::new(g.x, g.y, g.w, g.h),
+                c.state.is_floating
+                    && !c.state.is_maximize_realized()
+                    && !c.state.is_fullscreen
+                    && !c.state.is_pip
+                    && !c.state.is_hidden,
+            )
+        });
+        if guard.expires <= std::time::Instant::now()
+            || !current.is_some_and(|(r, eligible)| eligible && r == guard.target)
+            || self.drag_ctl.is_some_and(|ctl| ctl.client == key)
+        {
+            self.snap_restore_guards.remove(&key);
+            return false;
+        }
+        let mask = ConfigWindowBits::from_bits_truncate(mask);
+        let mut old_size = false;
+        for (bit, value, restore, target) in [
+            (
+                ConfigWindowBits::WIDTH,
+                req.width,
+                guard.restore.w,
+                guard.target.w,
+            ),
+            (
+                ConfigWindowBits::HEIGHT,
+                req.height,
+                guard.restore.h,
+                guard.target.h,
+            ),
+        ] {
+            if mask.contains(bit)
+                && let Some(value) = value
+            {
+                let value = bounded_configure_dimension(value);
+                if value != restore && value != target {
+                    self.snap_restore_guards.remove(&key);
+                    return false;
+                }
+                old_size |= value == restore && restore != target;
+            }
+        }
+        old_size
+    }
+
     pub(crate) fn handle_regular_configure_request_params(
         &mut self,
         backend: &mut dyn Backend,
@@ -5445,6 +5524,9 @@ impl Jwm {
         mask_bits: u16,
         req: WindowChanges,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.stale_snap_restore(client_key, mask_bits, &req) {
+            return self.configure_client(backend, client_key);
+        }
         // A managed fullscreen rectangle and its pre-fullscreen `old_*`
         // return slot are WM-owned.  Fullscreen temporarily forces the client
         // into the floating group, so letting the ordinary floating branch
@@ -5572,6 +5654,44 @@ impl Jwm {
             } else {
                 return Err("Client has no monitor assigned".into());
             };
+
+            // A toolkit can acknowledge an unmaximize with its existing size.
+            // A composited border is painted outside the client, so repeating
+            // that size must not re-clamp the content origin as an outer one.
+            // Only an unchanged, already visible ordinary frame qualifies.
+            let size_bits = ConfigWindowBits::WIDTH | ConfigWindowBits::HEIGHT;
+            let geometry_bits = size_bits | ConfigWindowBits::X | ConfigWindowBits::Y;
+            let unchanged_visible = backend.has_compositor()
+                && !is_popup
+                && realized_axes.is_none()
+                && mask.intersects(size_bits)
+                && (mask & !geometry_bits).is_empty()
+                && self.is_client_visible_by_key(client_key)
+                && self.state.clients.get(client_key).is_some_and(|client| {
+                    let g = &client.geometry;
+                    let same = (!mask.contains(ConfigWindowBits::X) || req.x == Some(g.x))
+                        && (!mask.contains(ConfigWindowBits::Y) || req.y == Some(g.y))
+                        && (!mask.contains(ConfigWindowBits::WIDTH)
+                            || req.width == u32::try_from(g.w).ok())
+                        && (!mask.contains(ConfigWindowBits::HEIGHT)
+                            || req.height == u32::try_from(g.h).ok());
+                    let Some(work) = mon_key_opt.and_then(|mon| self.monitor_work_area(mon)) else {
+                        return false;
+                    };
+                    let border = i64::from(g.border_w.max(0));
+                    same && !client.state.is_pip
+                        && !client.state.is_hidden
+                        && g.hidden_x.is_none()
+                        && i64::from(g.x) - border >= i64::from(work.x)
+                        && i64::from(g.y) - border >= i64::from(work.y)
+                        && i64::from(g.x) + i64::from(g.w) + border
+                            <= i64::from(work.x) + i64::from(work.w)
+                        && i64::from(g.y) + i64::from(g.h) + border
+                            <= i64::from(work.y) + i64::from(work.h)
+                });
+            if unchanged_visible {
+                return self.configure_client(backend, client_key);
+            }
 
             // A floating client on an unviewed tag or in the Dock is parked
             // off-screen but stays mapped. Apply the request to the rectangle
@@ -10243,6 +10363,68 @@ mod tests {
     }
 
     #[test]
+    fn repeated_floating_size_preserves_a_visible_border_inset_restore() {
+        let mut backend = ConfigureReplyBackend::new();
+        backend.compositor_enabled = true;
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        let work = jwm.monitor_work_area(monitor).unwrap();
+        let key =
+            add_floating_configure_client(&mut jwm, WindowId::from_raw(0x7f65), monitor, 3, false);
+        let g = &mut jwm.state.clients[key].geometry;
+        g.x = work.x + work.w / 3 + 3;
+        g.y = work.y + 3;
+        g.w = work.w / 3 - 6;
+        g.h = work.h - 6;
+        let before = g.clone();
+        let mask = (ConfigWindowBits::WIDTH | ConfigWindowBits::HEIGHT).bits();
+        for _ in 0..2 {
+            jwm.handle_regular_configure_request_params(
+                &mut backend,
+                key,
+                mask,
+                WindowChanges {
+                    width: Some(before.w as u32),
+                    height: Some(before.h as u32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(jwm.state.clients[key].geometry, before);
+        }
+        assert_eq!(backend.window_ops.replies.lock().unwrap().len(), 2);
+        // A real size change still takes the original work-area clamp.
+        jwm.handle_regular_configure_request_params(
+            &mut backend,
+            key,
+            mask,
+            WindowChanges {
+                width: Some(before.w as u32 - 20),
+                height: Some(before.h as u32),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(jwm.state.clients[key].geometry.w, before.w - 20);
+        assert_eq!(jwm.state.clients[key].geometry.y, work.y);
+        // Repeating a size while off-screen is not an acknowledgement exemption.
+        jwm.state.clients[key].geometry.x = work.x + work.w + 100;
+        let current = jwm.state.clients[key].geometry.clone();
+        jwm.handle_regular_configure_request_params(
+            &mut backend,
+            key,
+            mask,
+            WindowChanges {
+                width: Some(current.w as u32),
+                height: Some(current.h as u32),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(jwm.state.clients[key].geometry.x + current.w + 6 <= work.x + work.w);
+    }
+
+    #[test]
     fn floating_border_request_commits_natively_but_csd_keeps_border_ownership() {
         for (no_decorations, initial, expected) in [(false, 3, 11), (true, 0, 0)] {
             let mut backend = ConfigureReplyBackend::new();
@@ -10362,6 +10544,121 @@ mod tests {
         let client_key = jwm.insert_client(client);
         jwm.attach_to_monitor(client_key, monitor);
         client_key
+    }
+
+    #[test]
+    fn snap_after_maximize_replies_to_late_restore_and_accepts_other_client_sizes() {
+        use crate::backend::api::MaximizeAxes;
+        let mut backend = ConfigureReplyBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        let work = jwm.monitor_work_area(monitor).unwrap();
+        let restore = Rect::new(
+            work.x + work.w / 2 + 3,
+            work.y + work.h / 2 + 3,
+            work.w / 2 - 6,
+            work.h / 2 - 6,
+        );
+        let key = add_realized_maximized_configure_client(
+            &mut jwm,
+            WindowId::from_raw(0x7f60),
+            MaximizeAxes::BOTH,
+            restore,
+            3,
+        );
+        jwm.state.monitors[monitor].set_selected_client_for_current_tag(Some(key));
+        jwm.snap_window(&mut backend, &WMArgEnum::StringVec(vec!["right".into()]))
+            .unwrap();
+        let target = jwm.state.clients[key].geometry.clone();
+        assert!(jwm.snap_restore_guards.contains_key(&key));
+        let replies = backend.window_ops.replies.lock().unwrap().len();
+        // GTK can report the old outer x along with the prior normal height.
+        for _ in 0..2 {
+            jwm.handle_regular_configure_request_params(
+                &mut backend,
+                key,
+                (ConfigWindowBits::X | ConfigWindowBits::WIDTH | ConfigWindowBits::HEIGHT).bits(),
+                WindowChanges {
+                    x: Some(restore.x - 3),
+                    width: Some(restore.w as u32),
+                    height: Some(restore.h as u32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(jwm.state.clients[key].geometry, target);
+        }
+        assert_eq!(
+            backend.window_ops.replies.lock().unwrap().len(),
+            replies + 2
+        );
+        // An unrelated requested size retires the handshake protection.
+        jwm.handle_regular_configure_request_params(
+            &mut backend,
+            key,
+            (ConfigWindowBits::WIDTH | ConfigWindowBits::HEIGHT).bits(),
+            WindowChanges {
+                width: Some(restore.w as u32 - 20),
+                height: Some(restore.h as u32 - 20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(jwm.state.clients[key].geometry.h, restore.h - 20);
+        assert!(!jwm.snap_restore_guards.contains_key(&key));
+    }
+
+    #[test]
+    fn snap_restore_handshake_expires_and_never_protects_another_window() {
+        use crate::backend::api::MaximizeAxes;
+        let mut backend = ConfigureReplyBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        let restore = Rect::new(100, 100, 300, 200);
+        let key = add_realized_maximized_configure_client(
+            &mut jwm,
+            WindowId::from_raw(0x7f61),
+            MaximizeAxes::BOTH,
+            restore,
+            0,
+        );
+        jwm.state.monitors[monitor].set_selected_client_for_current_tag(Some(key));
+        jwm.snap_window(&mut backend, &WMArgEnum::StringVec(vec!["right".into()]))
+            .unwrap();
+        let mut other = WMClient::new(WindowId::from_raw(0x7f62));
+        other.mon = Some(monitor);
+        other.state.is_floating = true;
+        other.state.tags = 1;
+        let second = jwm.insert_client(other);
+        jwm.attach_to_monitor(second, monitor);
+        let mask = (ConfigWindowBits::WIDTH | ConfigWindowBits::HEIGHT).bits();
+        jwm.handle_regular_configure_request_params(
+            &mut backend,
+            second,
+            mask,
+            WindowChanges {
+                width: Some(300),
+                height: Some(200),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(jwm.state.clients[second].geometry.h, 200);
+        jwm.snap_restore_guards.get_mut(&key).unwrap().expires =
+            std::time::Instant::now() - std::time::Duration::from_millis(1);
+        jwm.handle_regular_configure_request_params(
+            &mut backend,
+            key,
+            mask,
+            WindowChanges {
+                width: Some(300),
+                height: Some(200),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(jwm.state.clients[key].geometry.h, 200);
+        assert!(!jwm.snap_restore_guards.contains_key(&key));
     }
 
     #[test]

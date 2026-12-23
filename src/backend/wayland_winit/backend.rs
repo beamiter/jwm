@@ -48,6 +48,7 @@ pub struct WaylandWinitBackend {
     host_surface_presented: bool,
     damage_tracker: OutputDamageTracker,
 
+    drag: Option<nested::Drag>,
     scene: nested::Scene,
     /// Stable identity keeps a static lock shield damage-free.
     lock_shield_id: Id,
@@ -235,6 +236,7 @@ impl WaylandWinitBackend {
             host_surface_presented: false,
             damage_tracker: OutputDamageTracker::from_output(&output),
 
+            drag: None,
             scene: nested::Scene::new(),
             lock_shield_id: Id::new(),
             needs_render: true,
@@ -294,6 +296,24 @@ impl CompositorMedia for WaylandWinitBackend {
 }
 impl CompositorWorkspaceEffects for WaylandWinitBackend {
     nested::expose_effects!();
+
+    fn compositor_set_snap_preview(&mut self, target: Option<(f32, f32, f32, f32)>) {
+        if self.scene.snap.set(target) {
+            self.request_render();
+        }
+    }
+
+    fn compositor_set_snap_hint(&mut self, hint: Option<crate::backend::api::SnapHint>) {
+        if self.scene.snap.hint(hint) {
+            self.request_render();
+        }
+    }
+
+    fn compositor_clear_snap_preview_immediate(&mut self) {
+        if self.scene.snap.clear() {
+            self.request_render();
+        }
+    }
 
     fn compositor_supports_eva_overlay(&self) -> bool {
         let state = self.state.borrow();
@@ -467,6 +487,10 @@ impl CompositorWindowEffects for WaylandWinitBackend {
 impl CompositorAnnotation for WaylandWinitBackend {}
 impl DisplayControl for WaylandWinitBackend {}
 impl RenderScheduler for WaylandWinitBackend {
+    fn has_snap_preview_renderer(&self) -> bool {
+        true
+    }
+
     fn has_expose_renderer(&self) -> bool {
         true
     }
@@ -482,6 +506,8 @@ impl RenderScheduler for WaylandWinitBackend {
 }
 
 impl Backend for WaylandWinitBackend {
+    nested::drag_methods!();
+
     fn set_terminal_exit_visual(
         &mut self,
         visual: Option<(WindowId, crate::backend::api::Geometry)>,

@@ -55,21 +55,20 @@ pub(crate) struct DragCtl {
 
 impl DragCtl {
     fn can_cancel_layout(self) -> bool {
-        self.activated
-            && !self.was_floating
-            && matches!(self.mode, DragMode::Reorder | DragMode::MoveFloat)
+        self.activated && matches!(self.mode, DragMode::Reorder | DragMode::MoveFloat)
     }
 }
 
 impl Jwm {
     /// Keep the keyboard free during a pointer grab. Register only Escape
-    /// while the gesture owns a tile, including Alt held during a move.
+    /// while a WM move owns a window, including Alt and Shift during a move.
     pub(super) fn layout_cancel_key(&self, modifiers: Mods) -> bool {
         self.shortcut_passthrough_owner.is_none()
             && self.drag_ctl.is_some_and(|ctl| {
                 ctl.can_cancel_layout()
                     && (modifiers.is_empty()
-                        || (matches!(ctl.mode, DragMode::MoveFloat) && modifiers == Mods::ALT))
+                        || (matches!(ctl.mode, DragMode::MoveFloat)
+                            && !modifiers.intersects(!(Mods::ALT | Mods::SHIFT))))
             })
     }
 
@@ -653,8 +652,9 @@ impl Jwm {
             return;
         };
         let _ = backend.handle_button_release(0);
-        if backend.has_compositor() {
+        if backend.has_snap_preview_renderer() {
             backend.compositor_set_snap_preview(None);
+            backend.compositor_set_snap_hint(None);
         }
         // Tiled state belongs to the scope, not necessarily the dragged
         // client: a different pre-grab anchor can survive this client's death.

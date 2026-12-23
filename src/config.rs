@@ -4858,6 +4858,27 @@ impl Config {
         Some(migrate_legacy_terminal_argument(function_name, argument))
     }
 
+    /// Whether a configured WM action owns a client button before the platform
+    /// forwards its physical press. Use the same masks and converted functions
+    /// as WM dispatch, including explicit replacement of the default bindings.
+    pub fn claims_client_button(&self, detail: u8, raw_mods: u16) -> bool {
+        let mask = Mods::SHIFT
+            | Mods::CONTROL
+            | Mods::ALT
+            | Mods::SUPER
+            | Mods::MOD2
+            | Mods::MOD3
+            | Mods::MOD5;
+        let mods = Mods::from_bits_truncate(raw_mods) & mask;
+        let button = MouseButton::from_u8(detail);
+        self.get_buttons().iter().any(|binding| {
+            binding.click_type == WMClickType::ClickClientWin
+                && binding.func.is_some()
+                && binding.button == button
+                && binding.mask & mask == mods
+        })
+    }
+
     pub fn get_buttons(&self) -> Vec<WMButton> {
         let button_configs = if self.inner.mouse_bindings.buttons.is_empty() {
             Self::get_default_button_configs()
@@ -11709,6 +11730,34 @@ argument = ["duplicate"]
             "true".into(),
             String::new()
         ]));
+    }
+
+    #[test]
+    fn client_button_ownership_follows_exact_custom_modifiers_and_replaces_defaults() {
+        let mut config = Config::default();
+        config.inner.mouse_bindings.buttons = vec![ButtonConfig {
+            click_type: "ClkClientWin".into(),
+            modifier: vec!["Mod4".into(), "Control".into()],
+            button: 1,
+            function: "movemouse".into(),
+            argument: ArgumentConfig::Int(0),
+        }];
+        assert!(config.claims_client_button(1, (Mods::SUPER | Mods::CONTROL).bits()));
+        for mods in [
+            Mods::empty(),
+            Mods::ALT,
+            Mods::SUPER,
+            Mods::CONTROL,
+            Mods::SUPER | Mods::CONTROL | Mods::SHIFT,
+        ] {
+            assert!(!config.claims_client_button(1, mods.bits()));
+        }
+        assert!(!config.claims_client_button(3, (Mods::SUPER | Mods::CONTROL).bits()));
+        config.inner.mouse_bindings.buttons[0].click_type = "ClkRootWin".into();
+        assert!(!config.claims_client_button(1, (Mods::SUPER | Mods::CONTROL).bits()));
+        config.inner.mouse_bindings.buttons[0].click_type = "ClkClientWin".into();
+        config.inner.mouse_bindings.buttons[0].function = "invalid_action".into();
+        assert!(!config.claims_client_button(1, (Mods::SUPER | Mods::CONTROL).bits()));
     }
 
     #[test]

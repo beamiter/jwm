@@ -1,6 +1,6 @@
-//! Transport-independent geometry for interactive X11 moves and resizes.
+//! Transport-independent geometry for interactive moves and resizes.
 //!
-//! Both X11 transports receive pointer deltas from their active grab. Keeping
+//! X11 and nested Wayland receive pointer deltas from their active grab. Keeping
 //! the edge calculation here prevents their move/resize loops from drifting
 //! apart, especially for the left and top edges whose opposite side must stay
 //! fixed while the window origin moves.
@@ -25,7 +25,7 @@ pub(crate) fn interactive_move_origin(start: Geometry, dx: i32, dy: i32) -> (i32
 /// The side opposite the dragged edge remains fixed. Width and height never
 /// fall below one pixel, even when the pointer crosses the opposite edge.
 /// Arithmetic is performed in `i64` so extreme pointer coordinates cannot
-/// overflow the geometry calculation before it is clamped back to X11's
+/// overflow the geometry calculation before it is clamped back to the backend's
 /// public `i32`/`u32` representation.
 pub(crate) fn interactive_resize_geometry(
     start: Geometry,

@@ -9,6 +9,8 @@ mod grids;
 mod motion;
 #[path = "overview.rs"]
 pub(crate) mod overview;
+#[path = "snap.rs"]
+pub(crate) mod snap;
 
 use super::{Builder, JwmWaylandState, NestedElement, PanelState, workspace_preview};
 use crate::backend::{
@@ -123,6 +125,45 @@ fn sheet_buffer(pixels: &Pixmap) -> MemoryRenderBuffer {
         Transform::Normal,
         None,
     )
+}
+
+/// A static raster shared by live overview captions and snap controls.
+/// Smithay moves the uploaded image without rerasterizing each frame.
+struct Image {
+    buffer: MemoryRenderBuffer,
+    size: [f32; 2],
+}
+
+impl Image {
+    fn from_rgba(bitmap: (Vec<u8>, u32, u32)) -> Option<Self> {
+        pixmap(bitmap).as_ref().map(Self::new)
+    }
+
+    fn new(image: &tiny_skia::Pixmap) -> Self {
+        Self {
+            buffer: sheet_buffer(image),
+            size: [image.width() as f32, image.height() as f32],
+        }
+    }
+
+    fn draw(&self, b: &mut Builder<'_>, [x, y, w, h]: Rect, alpha: f32) {
+        let size =
+            smithay::utils::Size::<i32, Physical>::from((w.round() as i32, h.round() as i32));
+        if size.is_empty() {
+            return;
+        }
+        if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+            b.renderer,
+            (x.round() as f64, y.round() as f64),
+            &self.buffer,
+            Some(alpha),
+            None,
+            Some(size.to_f64().to_logical(b.scale).to_i32_round()),
+            Kind::Unspecified,
+        ) {
+            b.frame.elements.push(NestedElement::Memory(element));
+        }
+    }
 }
 
 struct WorkspaceGrid {

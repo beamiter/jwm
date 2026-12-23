@@ -638,13 +638,28 @@ impl<C: CompositorConnection> Compositor<C> {
     /// Instantly remove the snap preview (no fade-out animation).
     pub(crate) fn clear_snap_preview_immediate(&mut self) {
         self.layout_preview.clear();
+        self.snap_hint.clear();
         self.snap_target = None;
         self.snap_preview_spring = None;
         self.snap_preview_spring_tick = None;
         self.needs_render = true;
     }
 
+    pub(crate) fn set_snap_hint(&mut self, hint: Option<crate::backend::api::SnapHint>) {
+        let hint = hint.filter(|_| {
+            self.snap_preview_enabled
+                && !self.capture_selection_active
+                && !self.layout_preview.active()
+                && self.snap_target.is_some()
+        });
+        if self.snap_hint.set(hint) {
+            self.needs_render = true;
+        }
+    }
+
     pub(crate) fn set_snap_preview(&mut self, preview: Option<(f32, f32, f32, f32)>) {
+        // A new geometric target is decorated only after policy validates it.
+        self.snap_hint.clear();
         if self.layout_preview.active() {
             self.clear_snap_preview_immediate();
         }
@@ -762,6 +777,18 @@ impl<C: CompositorConnection> Compositor<C> {
             );
         }
         self.layout_preview = overlay;
+        let mut snap_badge = std::mem::take(&mut self.snap_hint);
+        unsafe {
+            snap_badge.refresh_badge(
+                self.snap_preview_color,
+                |pixels, w, h| {
+                    self.gl.active_texture(glow::TEXTURE0);
+                    self.upload_text_texture(pixels, w, h)
+                },
+                |texture| self.gl.delete_texture(texture),
+            );
+        }
+        self.snap_hint = snap_badge;
         let sp = match &self.snap_target {
             Some(sp) if sp.opacity > 0.0 => sp,
             _ => return,
@@ -853,6 +880,26 @@ impl<C: CompositorConnection> Compositor<C> {
             );
             self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
 
+            if a > 0.
+                && let Some((texture, [x, y, w, h])) = self.snap_hint.badge([sx, sy, sw, sh])
+            {
+                self.gl.use_program(Some(self.hud_text_program));
+                self.gl.uniform_matrix_4_f32_slice(
+                    self.hud_text_uniforms.projection.as_ref(),
+                    false,
+                    proj,
+                );
+                self.gl
+                    .uniform_1_i32(self.hud_text_uniforms.texture.as_ref(), 0);
+                self.gl
+                    .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), sp.opacity);
+                self.gl
+                    .uniform_4_f32(self.hud_text_uniforms.rect.as_ref(), x, y, w, h);
+                self.gl.active_texture(glow::TEXTURE0);
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                self.gl.bind_texture(glow::TEXTURE_2D, None);
+            }
             self.gl.bind_vertex_array(None);
             self.gl.use_program(None);
         }

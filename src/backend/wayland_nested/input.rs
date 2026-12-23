@@ -225,6 +225,26 @@ impl Host {
             let mut buttons = std::mem::take(&mut s.client_pressed_buttons);
             buttons.extend(s.modal_pressed_buttons.iter().copied());
             buttons.extend(s.ime_pressed_buttons.drain());
+            let wm_drag = !s.wm_pointer_buttons.is_empty();
+            buttons.extend(s.wm_pointer_buttons.drain());
+            s.wm_pointer_target = None;
+            if wm_drag {
+                if let Some(code) = s
+                    .keysym_table
+                    .iter()
+                    .position(|&sym| sym == crate::backend::common_define::keys::KEY_Escape)
+                {
+                    state
+                        .pending_events
+                        .lock_safe()
+                        .push_back(BackendEvent::KeyPress {
+                            keycode: code as u8,
+                            state: 0,
+                            time: 0,
+                            repeat: false,
+                        });
+                }
+            }
             s.modal_pressed_buttons.extend(buttons.iter().copied());
             s.mods_state = 0;
             s.suppressed_keycodes.clear();
@@ -271,7 +291,7 @@ impl SharedState {
     fn scroll_mode(&self, state: &JwmWaylandState) -> ScrollMode {
         if state.session_locked {
             ScrollMode::Locked(state.session_lock_epoch)
-        } else if self.system_ui_grab_active {
+        } else if self.system_ui_grab_active || !self.wm_pointer_buttons.is_empty() {
             ScrollMode::SystemUi
         } else {
             ScrollMode::Client
@@ -480,6 +500,9 @@ fn reconcile_pointer_owner(state: &mut JwmWaylandState, shared: &Mutex<SharedSta
         let releases: Vec<_> = s.client_pressed_buttons.drain().collect();
         s.modal_pressed_buttons.extend(releases.iter().copied());
         s.ime_pressed_buttons.clear();
+        let wm_buttons: Vec<_> = s.wm_pointer_buttons.drain().collect();
+        s.modal_pressed_buttons.extend(wm_buttons);
+        s.wm_pointer_target = None;
         (releases, opened, epoch_changed)
     };
     let Some(pointer) = state.seat.get_pointer() else {
@@ -606,6 +629,52 @@ fn pointer_event(
 
     let under = state.surface_under(location);
     let hit = under.as_ref().and_then(|(win, _, _)| *win);
+    let starts_wm_action = matches!(button,Some((code,ButtonState::Pressed))
+        if !state.session_locked
+            && !state.point_in_monitor_shade(location)
+            && state.popup_grab_toplevel.is_none()
+            && hit.is_some_and(|window| !state.layer_surfaces.contains_key(&window))
+            && state.seat.get_pointer().is_none_or(|pointer| !pointer.is_grabbed())
+            && crate::config::CONFIG.load().claims_client_button(pointer_button_detail(code),mods));
+    let wm_target = {
+        let mut s = shared.lock_safe();
+        if starts_wm_action
+            && s.wm_pointer_buttons.is_empty()
+            && s.client_pressed_buttons.is_empty()
+        {
+            s.wm_pointer_target = hit;
+        }
+        let target = s.wm_pointer_target;
+        if target.is_some() {
+            match button {
+                Some((code, ButtonState::Pressed)) => {
+                    s.wm_pointer_buttons.insert(code);
+                }
+                Some((code, ButtonState::Released)) => {
+                    s.wm_pointer_buttons.remove(&code);
+                    if s.wm_pointer_buttons.is_empty() {
+                        s.wm_pointer_target = None;
+                    }
+                }
+                None => {}
+            }
+        }
+        target
+    };
+    if let Some(window) = wm_target {
+        if let Some(pointer) = state.seat.get_pointer() {
+            clear_pointer_focus(state, &pointer);
+            pointer.frame(state);
+        }
+        return Some(policy_pointer_event(
+            location,
+            output,
+            time,
+            button,
+            mods,
+            Some(window),
+        ));
+    }
     let ime = ime_target(state, shared, location, hit, button);
     let focus = ime
         .focus
@@ -752,7 +821,10 @@ fn keyboard_input(
     shared.lock_safe().mods_state = mods_from_smithay(&kbd.modifier_state()).bits();
     let (system_ui_grab_active, mods) = {
         let s = shared.lock_safe();
-        (s.system_ui_grab_active, s.mods_state)
+        (
+            s.system_ui_grab_active || !s.wm_pointer_buttons.is_empty(),
+            s.mods_state,
+        )
     };
     if pressed {
         state
@@ -912,6 +984,112 @@ mod nested_input_tests {
                 .map(|event| (event.sender, event.opcode, event.args))
                 .collect()
         }
+    }
+
+    #[test]
+    fn claimed_wm_drag_tracks_its_original_target_and_never_forwards_client_buttons() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+        let mut server = Server::new();
+        let shared = Mutex::new(SharedState::new());
+        let mut app = ModalApp::new(&mut server);
+        let time = InputTime::from_millis(27);
+        pointer_event(
+            &mut server.state,
+            &shared,
+            (10., 10.).into(),
+            None,
+            time,
+            None,
+            0,
+        );
+        app.input_events(&mut server);
+        shared.lock_safe().wm_pointer_target = Some(app.app.window);
+        let pressed = pointer_event(
+            &mut server.state,
+            &shared,
+            (10., 10.).into(),
+            None,
+            time,
+            Some((272, ButtonState::Pressed)),
+            Mods::ALT.bits(),
+        )
+        .unwrap();
+        assert!(
+            matches!(pressed,BackendEvent::ButtonPress {target:HitTarget::Surface(win),..} if win==app.app.window)
+        );
+        let motion = pointer_event(
+            &mut server.state,
+            &shared,
+            (1200., 700.).into(),
+            None,
+            time,
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(
+            matches!(motion,BackendEvent::MotionNotify {target:HitTarget::Surface(win),..} if win==app.app.window)
+        );
+        let released = pointer_event(
+            &mut server.state,
+            &shared,
+            (1200., 700.).into(),
+            None,
+            time,
+            Some((272, ButtonState::Released)),
+            0,
+        )
+        .unwrap();
+        assert!(
+            matches!(released,BackendEvent::ButtonRelease {target:HitTarget::Surface(win),..} if win==app.app.window)
+        );
+        assert!(app.input_events(&mut server).is_empty());
+        assert!(shared.lock_safe().wm_pointer_buttons.is_empty());
+        assert!(shared.lock_safe().wm_pointer_target.is_none());
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            pointer_event(
+                &mut server.state,
+                &shared,
+                (10., 10.).into(),
+                None,
+                time,
+                Some((272, state)),
+                0,
+            );
+        }
+        assert_eq!(
+            app.input_events(&mut server)
+                .iter()
+                .filter(|(id, op, _)| *id == app.pointer && *op == 3)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn wm_drag_key_release_reaches_policy_without_replaying_intercepted_shift() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+        let mut server = Server::new();
+        let shared = Mutex::new(SharedState::new());
+        let mut app = ModalApp::new(&mut server);
+        {
+            let mut s = shared.lock_safe();
+            s.wm_pointer_buttons.insert(272);
+            s.wm_pointer_target = Some(app.app.window);
+            s.suppressed_keycodes.insert(50);
+        }
+        keyboard_input(
+            &mut server.state,
+            &shared,
+            Keycode::new(50),
+            KeyState::Released,
+            InputTime::from_millis(19),
+        );
+        assert!(matches!(
+            server.backend_events.lock_safe().back(),
+            Some(BackendEvent::KeyRelease { keycode: 50, .. })
+        ));
+        assert!(app.input_events(&mut server).is_empty());
     }
 
     #[test]

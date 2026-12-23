@@ -22,6 +22,8 @@ pub(crate) mod eva_x11_output;
 pub(crate) mod gesture_status;
 pub mod gesture_swipe;
 pub mod hdr_metadata;
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-nested"))]
+pub(crate) mod interactive_resize;
 pub mod recording_admission;
 pub mod recording_completion;
 pub mod scroll;

@@ -414,6 +414,44 @@ to a half or a quarter unmaximizes it in place first; halves and quarters fill
 the same work area maximize uses (bar, docks and tab bar excluded). Drop-zone
 proximity still uses the outer monitor edges.
 
+Start moving a floating window (by default, hold `Alt` and drag with the
+left mouse button). A placement preview shows the destination and its
+size in pixels. When there is room, a small diagram shows the chosen
+partition. Hold `Shift` during the move to choose a different split.
+
+| Pointer position | Ordinary move | With Shift held |
+| --- | --- | --- |
+| Top edge, away from corners | Maximize | Left, center or right third according to the pointer position |
+| Upper corner | Upper quarter | Left or right third |
+| Left or right edge | Nearest half | Nearest two thirds |
+| Lower corner | Lower quarter | Nearest two thirds |
+| Bottom edge away from corners | Free placement | Free placement |
+
+Releasing `Shift` restores the ordinary target even if the pointer stays
+still. Adjacent zones share integer boundaries on odd-sized outputs.
+Client size constraints still apply. Set `behavior.snap_preview = false`
+to hide the overlay while keeping the drop actions. The overlay respects
+the configured preview color and the desktop motion preference.
+
+Press `Esc` to cancel a window manager move and restore its starting
+geometry and maximize state, even with `Alt` and `Shift` held. Dropping
+outside the edge zones keeps the moved floating position. Windows
+temporarily floated out of a tiling layout retain their usual layout
+insertion behavior.
+
+The same partitions are available through custom bindings and the
+`snap_window` command. Its direction values are `left`, `right`, `maximize`,
+`top-left`, `top-right`, `bottom-left`, `bottom-right`, `left-third`,
+`center-third`, `right-third`, `left-two-thirds` and `right-two-thirds`.
+For example, place the focused floating window in the middle third with
+
+```sh
+jwm-tool msg snap_window --args '{"direction":"center-third"}'
+```
+
+Existing key tables retain their bindings. The new fractions add no global
+shortcuts. Only `maximize` toggles back to a saved rectangle.
+
 `togglefloating` on a maximized window unmaximizes it first. A promoted
 window then simply returns to the layout; any other window is unmaximized and
 then tiled. Revealing a parked or minimized scratchpad exits fullscreen and

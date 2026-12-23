@@ -933,6 +933,10 @@ macro_rules! delegate_compositor_capabilities {
                 }
             }
 
+            fn compositor_set_snap_hint(&mut self, hint: Option<crate::backend::api::SnapHint>) {
+                if let Some(compositor) = self.compositor.as_mut() { compositor.set_snap_hint(hint); }
+            }
+
             fn compositor_set_snap_preview(&mut self, preview: Option<(f32, f32, f32, f32)>) {
                 if let Some(compositor) = self.compositor.as_mut() {
                     compositor.set_snap_preview(preview);

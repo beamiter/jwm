@@ -127,6 +127,11 @@ flowchart TD
   - Moving or closing a match removes it from the current search. Clearing the field restores the surviving windows in their original order and the previous selection when possible.
   - The nested Wayland hosts share the desktop grid, workspace targets and animation timing. They sample visible surface trees for the grid, workspace miniatures and drag preview using the desktop's existing frame callbacks.
 
+- **Phase C11 (Window snapping in thirds)**
+  - [Floating-window moves](window-placement.md#drag-and-snap) can preview and commit a third or two thirds of the usable work area. Changing Shift while holding the pointer still updates the target. Escape restores the initial placement.
+  - The preview uses the actual drop rectangle. It shows the pixel dimensions and, where space permits, a diagram of the partition. Keyboard bindings, IPC and drag gestures use the same integer boundaries.
+  - Nested Wayland hosts track the initiating window through release, keep ordinary application clicks available and share the compositor's preview controls. Reduced motion places the preview directly at its target.
+
 ### Pillar D — Desktop Dynamic Island Live Activities (AI & Cross-Device Unfair Advantage)
 - **Phase D1 (Unified Live Activity Model — Landed in this cycle)**:
   - Introduce `crates/xbar_core/src/live_activity.rs`: a pure, priority-ordered `LiveActivityQueue` that synthesizes Recording, Agent Waiting/Running, Remote Sharing, Eva Voice, Active Media, and Focus Modes (DND / Caffeine) into bounded compact/expanded island capsules with accessible labels, semantic tones, and typed `UserAction` routes.

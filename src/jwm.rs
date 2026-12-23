@@ -152,6 +152,7 @@ pub struct Jwm {
     pub(crate) restart_state: restart_state::PendingRestartState,
     pub(crate) remote_resize_grants: remote_resize::RemoteResizeGrants,
     pub last_mouse_root: (f64, f64),
+    pub(crate) snap_restore_guards: HashMap<ClientKey, input_handler::SnapRestoreGuard>,
 
     /// A pointer drag being watched: armed by a button press or a client
     /// `_NET_WM_MOVERESIZE` request, engaged once the pointer crosses the
@@ -1493,6 +1494,7 @@ impl Jwm {
             suppress_layout_animation: false,
 
             last_stacking: SecondaryMap::new(),
+            snap_restore_guards: HashMap::new(),
             scratchpads: HashMap::new(),
             scratchpad_pending: scratchpad_pending::ScratchpadPendingRegistry::default(),
             closed_placements: {
@@ -2193,10 +2195,35 @@ impl Jwm {
                 bindings.push(chord.leader);
             }
         }
-        for mask in [Mods::empty(), Mods::ALT] {
+        for mask in [
+            Mods::empty(),
+            Mods::ALT,
+            Mods::SHIFT,
+            Mods::ALT | Mods::SHIFT,
+        ] {
             let binding = (mask, crate::backend::common_define::keys::KEY_Escape);
             if self.layout_cancel_key(mask) && !bindings.contains(&binding) {
                 bindings.push(binding);
+            }
+        }
+        // Observe precision-mode changes during a WM move even if the mouse
+        // is stationary. Retire these grabs together with Escape after drop.
+        if self.layout_cancel_key(Mods::ALT) {
+            for mask in [
+                Mods::empty(),
+                Mods::ALT,
+                Mods::SHIFT,
+                Mods::ALT | Mods::SHIFT,
+            ] {
+                for symbol in [
+                    crate::backend::common_define::keys::KEY_Shift_L,
+                    crate::backend::common_define::keys::KEY_Shift_R,
+                ] {
+                    let binding = (mask, symbol);
+                    if !bindings.contains(&binding) {
+                        bindings.push(binding);
+                    }
+                }
             }
         }
         self.eva_extend_key_grabs(&mut bindings);

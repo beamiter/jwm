@@ -829,6 +829,13 @@ impl WaylandCompositor {
             },
             |texture| unsafe { gl.DeleteTextures(1, &texture) },
         );
+        self.snap_hint.refresh_badge(
+            self.snap_preview_color,
+            |pixels, w, h| unsafe {
+                super::render::upload_toast_texture(gl, pixels, w, h).map(|(texture, _, _)| texture)
+            },
+            |texture| unsafe { gl.DeleteTextures(1, &texture) },
+        );
         debug_assert_eq!(
             tail_domain::TailOverlayClass::SnapPreview.domain(),
             tail_domain::TailOverlayDomain::CommonLinearAware
@@ -938,6 +945,28 @@ impl WaylandCompositor {
             );
             gl.Uniform1f(self.border_uniforms.border_width, 2.0);
             self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+            if self.snap_preview_color[3] > 0.
+                && let Some((texture, [bx, by, bw, bh])) = self.snap_hint.badge([x, y, w, h])
+            {
+                self.use_sysui_text_program(gl, scene_linear);
+                let p = self.sysui_text_program;
+                self.set_projection_uniform(
+                    gl,
+                    super::get_uniform_loc(gl, p, "u_projection"),
+                    projection,
+                );
+                gl.Uniform1i(super::get_uniform_loc(gl, p, "u_texture"), 0);
+                gl.Uniform1f(
+                    super::get_uniform_loc(gl, p, "u_opacity"),
+                    self.snap_preview_opacity,
+                );
+                self.set_rect_uniform(gl, super::get_uniform_loc(gl, p, "u_rect"), bx, by, bw, bh);
+                gl.ActiveTexture(ffi::TEXTURE0);
+                gl.BindTexture(ffi::TEXTURE_2D, texture);
+                self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+            }
+            gl.BindVertexArray(0);
+            gl.UseProgram(0);
         }
     }
 

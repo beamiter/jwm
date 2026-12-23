@@ -1302,6 +1302,7 @@ impl WaylandCompositor {
     }
 
     fn clear_snap_preview_state_immediate(&mut self) {
+        self.snap_hint.clear();
         self.layout_preview.clear();
         self.snap_preview = None;
         self.snap_preview_spring = None;
@@ -1526,7 +1527,22 @@ impl WaylandCompositor {
         self.force_full_redraw();
     }
 
+    pub(crate) fn set_snap_hint(&mut self, hint: Option<crate::backend::api::SnapHint>) {
+        let hint = hint.filter(|_| {
+            self.snap_preview_enabled
+                && !self.capture_selection_active
+                && !self.layout_preview.active()
+                && self.snap_preview.is_some()
+                && self.snap_preview_target_visible
+        });
+        if self.snap_hint.set(hint) {
+            self.needs_render = true;
+            self.force_full_damage_next = true;
+        }
+    }
+
     pub(crate) fn set_snap_preview(&mut self, preview: Option<(f32, f32, f32, f32)>) {
+        self.snap_hint.clear();
         if self.layout_preview.active() {
             self.clear_snap_preview_immediate();
         }

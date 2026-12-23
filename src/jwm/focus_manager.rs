@@ -1292,6 +1292,7 @@ mod scratchpad_reveal_tests {
             is_restarting: AtomicBool::new(false),
             restart_state: crate::jwm::restart_state::PendingRestartState::default(),
             remote_resize_grants: Default::default(),
+            snap_restore_guards: Default::default(),
             last_mouse_root: (0.0, 0.0),
             drag_ctl: None,
             wallpaper_drag: None,

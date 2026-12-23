@@ -8,7 +8,7 @@ use crate::backend::api::{
     MaximizeAxes, NetWmAction, NetWmState, PropertyKind, ResizeEdge, SystemUiButton,
     SystemUiButtonState, WindowChanges,
 };
-use crate::backend::common_define::{KeySym, Mods, OutputId, WindowId};
+use crate::backend::common_define::{KeySym, Mods, OutputId, WindowId, keys};
 use crate::backend::error::BackendError;
 use crate::config::{BackendFamily, CONFIG, ClientMoveResize, get_backend_family};
 use crate::core::animation::AnimationKind;
@@ -559,6 +559,18 @@ impl WMController for Jwm {
                 mods_clean.bits()
             );
         }
+        let precision_move = self.drag_ctl.as_ref().is_some_and(|ctl| {
+            ctl.activated && matches!(ctl.mode, DragMode::MoveFloat | DragMode::ClientMove)
+        });
+        if precision_move
+            && matches!(
+                backend.key_ops_mut().keysym_from_keycode(keycode).ok(),
+                Some(keys::KEY_Shift_L | keys::KEY_Shift_R)
+            )
+        {
+            let snap_mods = backend.key_ops().clean_mods(mods) | Mods::SHIFT;
+            self.refresh_precision_snap_preview(backend, snap_mods);
+        }
         if let Err(e) = self.on_key_press_internal_with_repeat(backend, keycode, mods, repeat) {
             error!("Error handling KeyPress: {:?}", e);
         }
@@ -571,6 +583,27 @@ impl WMController for Jwm {
         state_after: Option<u16>,
         _time: u32,
     ) {
+        let precision_move = self.drag_ctl.as_ref().is_some_and(|ctl| {
+            ctl.activated && matches!(ctl.mode, DragMode::MoveFloat | DragMode::ClientMove)
+        });
+        if precision_move
+            && matches!(
+                backend.key_ops_mut().keysym_from_keycode(keycode).ok(),
+                Some(keys::KEY_Shift_L | keys::KEY_Shift_R)
+            )
+        {
+            let mask = state_after.or_else(|| {
+                backend
+                    .input_ops()
+                    .query_pointer_root()
+                    .ok()
+                    .map(|(_, _, mask, _)| mask)
+            });
+            let mods = mask
+                .map(|mask| backend.key_ops().clean_mods(mask))
+                .unwrap_or_else(Mods::empty);
+            self.refresh_precision_snap_preview(backend, mods);
+        }
         // Keep X11's grab through the physical release of the Escape
         // which closes a workspace overview.
         if self.release_tags_overview_escape(backend, keycode) {
@@ -842,6 +875,7 @@ impl WMController for Jwm {
                 }
                 if backend.has_compositor() {
                     backend.compositor_set_snap_preview(None);
+                    backend.compositor_set_snap_hint(None);
                     self.preview_screenshot_capture_target(backend, _target, pointer);
                 }
                 return;
@@ -855,6 +889,7 @@ impl WMController for Jwm {
                 }
                 if backend.has_compositor() {
                     backend.compositor_set_snap_preview(None);
+                    backend.compositor_set_snap_hint(None);
                     self.preview_screenshot_capture_target(backend, _target, pointer);
                 }
                 return;
@@ -936,6 +971,21 @@ impl WMController for Jwm {
         // Query before handle_button_release: the backends drop their
         // interaction state inside that call.
         let interaction_action = backend.interaction_action();
+        let precision_move = match self.drag_ctl.as_ref() {
+            Some(ctl) => {
+                ctl.activated && matches!(ctl.mode, DragMode::MoveFloat | DragMode::ClientMove)
+            }
+            None => matches!(interaction_action, Some(InteractionAction::Move)),
+        };
+        let snap_mods = if precision_move {
+            backend
+                .input_ops()
+                .query_pointer_root()
+                .map(|(_, _, mask, _)| backend.key_ops().clean_mods(mask))
+                .unwrap_or_else(|_| Mods::empty())
+        } else {
+            Mods::empty()
+        };
         let ctl = self.take_pointer_drag(backend);
         match backend.handle_button_release(0) {
             Ok(handled) => {
@@ -949,8 +999,9 @@ impl WMController for Jwm {
                                 "Pointer drag on {:?} released below threshold; treating as click",
                                 ctl.win
                             );
-                            if backend.has_compositor() {
+                            if backend.has_snap_preview_renderer() {
                                 backend.compositor_set_snap_preview(None);
+                                backend.compositor_set_snap_hint(None);
                             }
                         }
                         Some(ctl) => {
@@ -978,8 +1029,9 @@ impl WMController for Jwm {
                                 // it was dropped.
                                 DragMode::MoveFloat | DragMode::ClientMove => {
                                     if let Some(mk) = self.recttomon(backend, rx, ry)
-                                        && let Some(plan) =
-                                            self.plan_drag_snap_for(ctl.client, mk, rx, ry)
+                                        && let Some(plan) = self.plan_drag_snap_with_mods(
+                                            ctl.client, mk, rx, ry, snap_mods,
+                                        )
                                     {
                                         self.apply_drag_snap(backend, ctl.client, plan);
                                     }
@@ -1000,8 +1052,9 @@ impl WMController for Jwm {
                             }
 
                             // Clear snap preview
-                            if backend.has_compositor() {
+                            if backend.has_snap_preview_renderer() {
                                 backend.compositor_set_snap_preview(None);
+                                backend.compositor_set_snap_hint(None);
                             }
 
                             if !matches!(ctl.mode, DragMode::Reorder) {
@@ -1049,8 +1102,10 @@ impl WMController for Jwm {
                                 let rx = rx.floor() as i32;
                                 let ry = ry.floor() as i32;
                                 if let Some(mk) = self.recttomon(backend, rx, ry) {
-                                    if let Some(plan) = self.plan_drag_snap(mk, rx, ry) {
-                                        if let Some(ck) = self.get_selected_client_key() {
+                                    if let Some(ck) = self.get_selected_client_key() {
+                                        if let Some(plan) =
+                                            self.plan_drag_snap_with_mods(ck, mk, rx, ry, snap_mods)
+                                        {
                                             self.apply_drag_snap(backend, ck, plan);
                                         }
                                     }
@@ -1058,8 +1113,9 @@ impl WMController for Jwm {
                             }
 
                             // Clear snap preview
-                            if backend.has_compositor() {
+                            if backend.has_snap_preview_renderer() {
                                 backend.compositor_set_snap_preview(None);
+                                backend.compositor_set_snap_hint(None);
                             }
 
                             // Sync floating window geometry after drag ends
@@ -1406,6 +1462,7 @@ impl WMController for Jwm {
                 }
                 // A native reorder is a track-only gesture. It does not need
                 // a moving client rectangle to identify the target slot.
+                backend.compositor_set_snap_hint(None);
                 if let Some((_, _, r)) = self.header_tag_drop(root_x, root_y) {
                     backend.compositor_set_snap_preview(Some((
                         r.x as f32, r.y as f32, r.w as f32, r.h as f32,
@@ -1434,7 +1491,17 @@ impl WMController for Jwm {
                         && let Some((plan, tile)) = if reorder_drag {
                             self.plan_drag_reorder_preview(key, mk, rx, ry)
                         } else {
-                            self.plan_drag_snap_preview_for(key, mk, rx, ry)
+                            self.plan_drag_snap_preview_with_mods(
+                                key,
+                                mk,
+                                rx,
+                                ry,
+                                backend
+                                    .input_ops()
+                                    .query_pointer_root()
+                                    .map(|(_, _, mask, _)| backend.key_ops().clean_mods(mask))
+                                    .unwrap_or_else(|_| Mods::empty()),
+                            )
                         }
                     {
                         let r = plan.preview_rect();
@@ -1461,12 +1528,17 @@ impl WMController for Jwm {
                             backend.compositor_set_snap_preview(Some((
                                 r.x as f32, r.y as f32, r.w as f32, r.h as f32,
                             )));
+                            if let Some(hint) = self.float_snap_hint(&plan, mk) {
+                                backend.compositor_set_snap_hint(Some(hint));
+                            }
                         }
                     } else {
                         backend.compositor_set_snap_preview(None);
+                        backend.compositor_set_snap_hint(None);
                     }
                 } else if matches!(self.drag_ctl.map(|ctl| ctl.mode), Some(DragMode::MoveFloat)) {
                     backend.compositor_set_snap_preview(None);
+                    backend.compositor_set_snap_hint(None);
                 }
                 self.last_mouse_root = (root_x, root_y);
                 return;
@@ -2411,7 +2483,7 @@ impl Jwm {
             Some(client) if client.state.is_floating => client.win,
             _ => return,
         };
-        let geometry = match backend.window_ops().get_geometry(win) {
+        let geometry = match self.dropped_geometry(backend, client_key, win) {
             Ok(geometry) => geometry,
             Err(error) => {
                 log::warn!("Could not read back dropped window {win:?}: {error}");
@@ -3724,6 +3796,7 @@ mod tests {
             is_restarting: AtomicBool::new(false),
             restart_state: crate::jwm::restart_state::PendingRestartState::default(),
             remote_resize_grants: Default::default(),
+            snap_restore_guards: Default::default(),
             eva: Default::default(),
             last_mouse_root: (0.0, 0.0),
             drag_ctl: None,
@@ -13588,6 +13661,38 @@ mod tests {
     }
 
     #[test]
+    fn precision_float_drag_escape_restores_geometry_and_retires_its_shortcuts() {
+        let (mut jwm, mut backend, dragged, _) = jwm_with_drag_after_focus_moved();
+        jwm.drag_ctl = None;
+        jwm.state.clients[dragged].state.is_floating = true;
+        let original_grabs = jwm.effective_key_grabs();
+        let original_rect = live_rect(&jwm, dragged);
+        jwm.start_pointer_drag(&mut backend, dragged, DragMode::MoveFloat)
+            .unwrap();
+        jwm.activate_pointer_drag(&mut backend).unwrap();
+        for mask in [
+            Mods::empty(),
+            Mods::ALT,
+            Mods::SHIFT,
+            Mods::ALT | Mods::SHIFT,
+        ] {
+            assert!(jwm.layout_cancel_key(mask));
+            assert!(
+                jwm.effective_key_grabs()
+                    .contains(&(mask, keys::KEY_Escape))
+            );
+            for symbol in [keys::KEY_Shift_L, keys::KEY_Shift_R] {
+                assert!(jwm.effective_key_grabs().contains(&(mask, symbol)));
+            }
+        }
+        assert!(!jwm.layout_cancel_key(Mods::CONTROL | Mods::ALT));
+        jwm.state.clients[dragged].geometry.x += 40;
+        jwm.cancel_pointer_drag(&mut backend);
+        assert_eq!(live_rect(&jwm, dragged), original_rect);
+        assert_eq!(jwm.effective_key_grabs(), original_grabs);
+    }
+
+    #[test]
     fn drag_escape_binding_is_temporary_and_preserves_unrelated_modifiers() {
         use crate::backend::common_define::{Mods, keys};
         let (mut jwm, mut backend, dragged, _) = jwm_with_drag_after_focus_moved();
@@ -14841,6 +14946,49 @@ mod tests {
         // Leaving PiP after the refused resize returns to the real rect.
         jwm.set_client_pip(&mut backend, pip, false).unwrap();
         assert_eq!(live_rect(&jwm, pip), restore);
+    }
+
+    #[test]
+    fn physical_snap_uses_outer_origin_and_keeps_the_destination_during_animation() {
+        use crate::core::animation::{AnimationKind, Easing};
+        use crate::core::types::Rect;
+
+        let (mut jwm, monitor) = jwm_with_maximize_monitor();
+        let mut backend = RenderSpyBackend::new();
+        backend.compositor_enabled = false;
+        let win = WindowId::from_raw(0x6dc0);
+        let original = Rect::new(80, 100, 300, 300);
+        let key = add_maximize_test_client(&mut jwm, monitor, win, original, true);
+        jwm.snap_window(
+            &mut backend,
+            &WMArgEnum::StringVec(vec!["center-third".into()]),
+        )
+        .unwrap();
+        let destination = Rect::new(640, 30, 636, 1046);
+        assert_eq!(live_rect(&jwm, key), destination);
+        // Emulate a host presenting the initial frame of the animation.
+        *backend.window_ops.geometry.lock().unwrap() = crate::backend::api::Geometry {
+            x: original.x,
+            y: original.y,
+            w: original.w as u32,
+            h: original.h as u32,
+            border: 2,
+        };
+        jwm.animations.start(
+            key,
+            original,
+            destination,
+            std::time::Duration::from_secs(1),
+            Easing::Linear,
+            AnimationKind::Layout,
+        );
+        jwm.sync_focused_floating_geometry(&mut backend);
+        assert_eq!(live_rect(&jwm, key), destination);
+        assert_eq!(floating_slot(&jwm, key), destination);
+        // An ordinary user move after the animation must still read the host.
+        jwm.animations.remove(key);
+        jwm.sync_focused_floating_geometry(&mut backend);
+        assert_eq!(live_rect(&jwm, key), original);
     }
 
     #[test]

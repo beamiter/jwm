@@ -961,6 +961,7 @@ impl<C: CompositorConnection> Compositor<C> {
             self.expose_start = None;
         }
         if disabling_snap_preview {
+            self.snap_hint.clear();
             self.layout_preview.clear();
             self.snap_target = None;
             self.snap_preview_spring = None;

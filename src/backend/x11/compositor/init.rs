@@ -1288,6 +1288,7 @@ impl<C: CompositorConnection> Compositor<C> {
             snap_animation_duration_ms: behavior.snap_animation_duration_ms,
             snap_target: None,
             layout_preview: Default::default(),
+            snap_hint: Default::default(),
             snap_preview_spring: None,
             snap_preview_spring_tick: None,
             screenshot_freeze_pending: false,

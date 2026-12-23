@@ -45,6 +45,7 @@ smithay::backend::renderer::element::render_elements! {
 
 pub(crate) struct Scene {
     pub(crate) expose: panel_render::overview::Overview,
+    pub(crate) snap: panel_render::snap::Snap,
     pub(crate) panel: PanelState,
     panel_renderer: panel_render::PanelRenderer,
     pub(crate) dock_preview: Option<crate::backend::wayland::preview::Preview>,
@@ -86,6 +87,7 @@ impl Scene {
     pub(crate) fn new() -> Self {
         Self {
             expose: Default::default(),
+            snap: Default::default(),
             panel: PanelState::default(),
             panel_renderer: Default::default(),
             dock_preview: None,
@@ -110,7 +112,8 @@ impl Scene {
             self.dock_preview = None;
             return true;
         }
-        self.expose.animating()
+        self.snap.animating()
+            || self.expose.animating()
             || self.panel_renderer.needs_frame()
             || self.eva_overlay.needs_frame()
     }
@@ -124,6 +127,9 @@ impl Scene {
         size: (i32, i32),
         lock_shield: Option<Id>,
     ) -> Frame {
+        if lock_shield.is_some() || self.panel.overlay.is_some() || self.expose.active() {
+            self.snap.clear();
+        }
         if lock_shield.is_some() || self.dock_group.is_none() {
             self.group_titles.clear();
         }
@@ -281,6 +287,9 @@ impl Scene {
                     ));
                 }
             }
+            // Place drag feedback below shell layers, above the window
+            // being moved, without creating another input surface.
+            self.snap.append(&mut builder, size);
             builder.windows(state);
             builder.layers([Layer::Bottom, Layer::Background]);
             builder.backdrop(self.background_id.clone());

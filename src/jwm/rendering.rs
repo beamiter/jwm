@@ -938,6 +938,35 @@ impl Jwm {
         scene
     }
 
+    /// A physical layout animation configures its first frame immediately.
+    /// Reading that frame as the dropped rectangle would overwrite the WM's
+    /// destination and make the next move start from the old drag position.
+    pub(super) fn dropped_geometry(
+        &self,
+        backend: &dyn Backend,
+        key: ClientKey,
+        win: WindowId,
+    ) -> Result<crate::backend::api::Geometry, BackendError> {
+        if !backend.has_compositor()
+            && let Some(animation) = self.animations.active.get(&key)
+            && animation.kind == AnimationKind::Layout
+            && let Some(client) = self.state.clients.get(key)
+            && client.win == win
+        {
+            let g = &client.geometry;
+            if animation.to == Rect::new(g.x, g.y, g.w, g.h) {
+                return Ok(crate::backend::api::Geometry {
+                    x: g.x,
+                    y: g.y,
+                    w: g.w as u32,
+                    h: g.h as u32,
+                    border: g.border_w as u32,
+                });
+            }
+        }
+        backend.window_ops().get_geometry(win)
+    }
+
     pub(super) fn sync_focused_floating_geometry(&mut self, backend: &mut dyn Backend) {
         let sel_key = match self.get_selected_client_key() {
             Some(k) => k,
@@ -951,7 +980,7 @@ impl Jwm {
             Some(c) if c.state.is_floating => c.win,
             _ => return,
         };
-        let geom = match backend.window_ops().get_geometry(win) {
+        let geom = match self.dropped_geometry(backend, sel_key, win) {
             Ok(g) => g,
             Err(_) => return,
         };

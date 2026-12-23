@@ -2014,7 +2014,7 @@ fn parse_snap_direction_arg(args: &Value) -> Result<String, String> {
     let Some(value) = scalar_arg_value(args, &["direction", "value", "v"], "a snap direction")?
     else {
         return Err(
-            "snap_window requires a direction: \"left\", \"right\", \"maximize\", \"top-left\", \"top-right\", \"bottom-left\", or \"bottom-right\"".to_string(),
+            "snap_window requires a direction: \"left\", \"right\", \"maximize\", \"top-left\", \"top-right\", \"bottom-left\", \"bottom-right\", \"left-third\", \"center-third\", \"right-third\", \"left-two-thirds\", or \"right-two-thirds\"".to_string(),
         );
     };
     let Value::String(name) = value else {
@@ -2025,9 +2025,10 @@ fn parse_snap_direction_arg(args: &Value) -> Result<String, String> {
     let normalized = name.to_lowercase();
     match normalized.as_str() {
         "left" | "right" | "maximize" | "top-left" | "top-right" | "bottom-left"
-        | "bottom-right" => Ok(normalized),
+        | "bottom-right" | "left-third" | "center-third" | "right-third" | "left-two-thirds"
+        | "right-two-thirds" => Ok(normalized),
         _ => Err(format!(
-            "snap_window unknown direction {name:?}; expected \"left\", \"right\", \"maximize\", \"top-left\", \"top-right\", \"bottom-left\", or \"bottom-right\""
+            "snap_window unknown direction {name:?}; expected \"left\", \"right\", \"maximize\", \"top-left\", \"top-right\", \"bottom-left\", \"bottom-right\", \"left-third\", \"center-third\", \"right-third\", \"left-two-thirds\", or \"right-two-thirds\""
         )),
     }
 }
@@ -3241,6 +3242,23 @@ mod tests {
             (serde_json::json!({"direction": "Top-Right"}), "top-right"),
             (serde_json::json!({"value": "bottom-left"}), "bottom-left"),
             (serde_json::json!({"v": "BOTTOM-RIGHT"}), "bottom-right"),
+            (serde_json::json!({"direction":"LEFT-THIRD"}), "left-third"),
+            (
+                serde_json::json!({"direction":"center-third"}),
+                "center-third",
+            ),
+            (
+                serde_json::json!({"direction":"right-third"}),
+                "right-third",
+            ),
+            (
+                serde_json::json!({"direction":"left-two-thirds"}),
+                "left-two-thirds",
+            ),
+            (
+                serde_json::json!({"direction":"right-two-thirds"}),
+                "right-two-thirds",
+            ),
         ] {
             let (func, arg) = dispatch_command("snap_window", &args).unwrap();
             assert!(std::ptr::fn_addr_eq(func, Jwm::snap_window as WMFuncType));

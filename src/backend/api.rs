@@ -85,6 +85,14 @@ pub struct CompositorRect {
     pub height: f32,
 }
 
+/// Floating window placement. Both rectangles are in the same output
+/// coordinates and include the outer edges of the placement target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SnapHint {
+    pub target: CompositorRect,
+    pub work_area: CompositorRect,
+}
+
 /// Extra feedback for layout gestures. The ordinary snap target still
 /// owns the primary rectangle, opacity, and screenshot exclusion.
 #[derive(Clone, Debug, PartialEq)]
@@ -4332,6 +4340,9 @@ pub trait CompositorWorkspaceEffects: Send {
 
     fn compositor_set_magnifier(&mut self, _enabled: bool) {}
     fn compositor_set_snap_preview(&mut self, _preview: Option<(f32, f32, f32, f32)>) {}
+    /// Only edge snapping has an associated work area. A generic drag
+    /// outline or a capture selection must never show placement cues.
+    fn compositor_set_snap_hint(&mut self, _hint: Option<SnapHint>) {}
     /// Backends without extra layout cues can still show the drop target.
     fn compositor_set_layout_preview(&mut self, preview: LayoutPreview) {
         if matches!(preview.kind, LayoutPreviewKind::Insert { .. }) {
@@ -4587,6 +4598,9 @@ pub trait RenderScheduler: Send {
     /// Hosts may support the live window grid independently of desktop
     /// effects such as the rotating workspace prism.
     fn has_expose_renderer(&self) -> bool {
+        self.has_compositor()
+    }
+    fn has_snap_preview_renderer(&self) -> bool {
         self.has_compositor()
     }
     fn compositor_needs_render(&self) -> bool {

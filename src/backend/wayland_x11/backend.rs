@@ -59,6 +59,7 @@ pub struct WaylandX11Backend {
     _display: Rc<RefCell<Display<JwmWaylandState>>>,
     _display_handle: DisplayHandle,
 
+    drag: Option<nested::Drag>,
     scene: nested::Scene,
     /// Stable identity keeps a static lock shield damage-free.
     lock_shield_id: Id,
@@ -389,6 +390,7 @@ Fallback: run the winit backend instead: `JWM_BACKEND=wayland-winit` (same binar
             renderer,
             damage_tracker: OutputDamageTracker::from_output(&output),
 
+            drag: None,
             scene: nested::Scene::new(),
             lock_shield_id: Id::new(),
             needs_render: true,
@@ -447,6 +449,24 @@ impl CompositorMedia for WaylandX11Backend {
 }
 impl CompositorWorkspaceEffects for WaylandX11Backend {
     nested::expose_effects!();
+
+    fn compositor_set_snap_preview(&mut self, target: Option<(f32, f32, f32, f32)>) {
+        if self.scene.snap.set(target) {
+            self.request_render();
+        }
+    }
+
+    fn compositor_set_snap_hint(&mut self, hint: Option<crate::backend::api::SnapHint>) {
+        if self.scene.snap.hint(hint) {
+            self.request_render();
+        }
+    }
+
+    fn compositor_clear_snap_preview_immediate(&mut self) {
+        if self.scene.snap.clear() {
+            self.request_render();
+        }
+    }
 
     fn compositor_supports_eva_overlay(&self) -> bool {
         let state = self.state.borrow();
@@ -596,6 +616,10 @@ impl CompositorWindowEffects for WaylandX11Backend {
 impl CompositorAnnotation for WaylandX11Backend {}
 impl DisplayControl for WaylandX11Backend {}
 impl RenderScheduler for WaylandX11Backend {
+    fn has_snap_preview_renderer(&self) -> bool {
+        true
+    }
+
     fn has_expose_renderer(&self) -> bool {
         true
     }
@@ -611,6 +635,8 @@ impl RenderScheduler for WaylandX11Backend {
 }
 
 impl Backend for WaylandX11Backend {
+    nested::drag_methods!();
+
     fn set_terminal_exit_visual(
         &mut self,
         visual: Option<(WindowId, crate::backend::api::Geometry)>,

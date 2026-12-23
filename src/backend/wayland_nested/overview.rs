@@ -2,9 +2,9 @@
 //! transfer proxy and shelf use the same physical coordinates as the WM.
 //! Only glyphs and controls are cached. Client pixels stay on the live trees.
 use super::{
-    Builder, CONFIG, Canvas, Color32F, Id, Instant, JwmWaylandState, Kind, MemoryRenderBuffer,
-    MemoryRenderBufferRenderElement, NestedElement, Physical, Rect, Rectangle,
-    SolidColorRenderElement, UiPalette, panel, pixmap, sheet_buffer, ui_theme, workspace_preview,
+    Builder, CONFIG, Canvas, Color32F, Id, Image, Instant, JwmWaylandState, Kind, NestedElement,
+    Physical, Rect, Rectangle, SolidColorRenderElement, UiPalette, panel, ui_theme,
+    workspace_preview,
 };
 use crate::backend::{
     api::{ExposeNavDirection, ExposeSearch},
@@ -13,43 +13,6 @@ use crate::backend::{
     compositor_font,
 };
 use std::sync::Arc;
-
-struct Image {
-    buffer: MemoryRenderBuffer,
-    size: [f32; 2],
-}
-
-impl Image {
-    fn from_rgba(bitmap: (Vec<u8>, u32, u32)) -> Option<Self> {
-        pixmap(bitmap).as_ref().map(Self::new)
-    }
-
-    fn new(image: &tiny_skia::Pixmap) -> Self {
-        Self {
-            buffer: sheet_buffer(image),
-            size: [image.width() as f32, image.height() as f32],
-        }
-    }
-
-    fn draw(&self, b: &mut Builder<'_>, [x, y, w, h]: Rect, alpha: f32) {
-        let size =
-            smithay::utils::Size::<i32, Physical>::from((w.round() as i32, h.round() as i32));
-        if size.is_empty() {
-            return;
-        }
-        if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
-            b.renderer,
-            (x.round() as f64, y.round() as f64),
-            &self.buffer,
-            Some(alpha),
-            None,
-            Some(size.to_f64().to_logical(b.scale).to_i32_round()),
-            Kind::Unspecified,
-        ) {
-            b.frame.elements.push(NestedElement::Memory(element));
-        }
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct Overview {

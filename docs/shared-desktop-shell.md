@@ -116,6 +116,12 @@ live windows in the primary workspace and outlines in the other cells.
 Drag a window across cells or use `Shift+Enter` to move the focused window.
 The layout filmstrip continues to show window outlines.
 
+To [snap a floating window](window-placement.md#drag-and-snap), start an
+`Alt` drag and hold `Shift`. The top edge offers three equal columns.
+The left and right edges offer two thirds of the work area. Release to
+place the window or press `Esc` to restore it. Custom mouse bindings
+continue to control which action starts the move.
+
 Press `Alt+E` for the [live window overview](expose.md). Type part of a
 title or application name to filter the grid. Drag a matching window to
 the workspace strip to move it without following. Press `Esc` to cancel

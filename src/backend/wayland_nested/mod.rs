@@ -1,6 +1,8 @@
 //! Shared integration for JWM's windowed Wayland compositors.
 
 mod cursor;
+mod drag;
+pub(crate) use drag::{Drag, drag_methods};
 mod expose_effects;
 pub(crate) use expose_effects::expose_effects;
 mod input;
@@ -35,6 +37,9 @@ pub(crate) struct SharedState {
     ime_pressed_buttons: HashSet<u32>,
     client_pressed_buttons: HashSet<u32>,
     modal_pressed_buttons: HashSet<u32>,
+    /// Physical holds claimed by a configured WM client-button action.
+    wm_pointer_buttons: HashSet<u32>,
+    wm_pointer_target: Option<crate::backend::common_define::WindowId>,
     pointer_lock_epoch: (bool, u64),
     pointer_modal_active: bool,
     keyboard_restore: Option<Weak<WlSurface>>,
@@ -75,6 +80,8 @@ impl SharedState {
             ime_pressed_buttons: HashSet::new(),
             client_pressed_buttons: HashSet::new(),
             modal_pressed_buttons: HashSet::new(),
+            wm_pointer_buttons: HashSet::new(),
+            wm_pointer_target: None,
             pointer_lock_epoch: (false, 0),
             pointer_modal_active: false,
             keyboard_restore: None,

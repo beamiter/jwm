@@ -10,6 +10,7 @@
 
 use super::helpers::tiled_client_border_width;
 use crate::backend::api::{Backend, MaximizeAxes, NetWmAction};
+use crate::backend::common_define::Mods;
 use crate::config::CONFIG;
 use crate::core::layout::{
     self as core_layout, LayoutClient, LayoutEnum, LayoutParams, LayoutResult,
@@ -56,6 +57,11 @@ pub(crate) enum SnapDirection {
     TopRight,
     BottomLeft,
     BottomRight,
+    LeftThird,
+    CenterThird,
+    RightThird,
+    LeftTwoThirds,
+    RightTwoThirds,
 }
 
 impl SnapDirection {
@@ -71,6 +77,11 @@ impl SnapDirection {
             "top-right" => SnapDirection::TopRight,
             "bottom-left" => SnapDirection::BottomLeft,
             "bottom-right" => SnapDirection::BottomRight,
+            "left-third" => SnapDirection::LeftThird,
+            "center-third" => SnapDirection::CenterThird,
+            "right-third" => SnapDirection::RightThird,
+            "left-two-thirds" => SnapDirection::LeftTwoThirds,
+            "right-two-thirds" => SnapDirection::RightTwoThirds,
             _ => return None,
         })
     }
@@ -84,6 +95,11 @@ impl SnapDirection {
             SnapDirection::TopRight => "top-right",
             SnapDirection::BottomLeft => "bottom-left",
             SnapDirection::BottomRight => "bottom-right",
+            SnapDirection::LeftThird => "left-third",
+            SnapDirection::CenterThird => "center-third",
+            SnapDirection::RightThird => "right-third",
+            SnapDirection::LeftTwoThirds => "left-two-thirds",
+            SnapDirection::RightTwoThirds => "right-two-thirds",
         }
     }
 
@@ -93,7 +109,7 @@ impl SnapDirection {
     pub(crate) fn from_arg(arg: &WMArgEnum) -> Result<Self, String> {
         let WMArgEnum::StringVec(values) = arg else {
             return Err(format!(
-                "snap_window takes a direction string (\"left\", \"right\", \"maximize\", \"top-left\", \"top-right\", \"bottom-left\", \"bottom-right\"), got {arg:?}"
+                "snap_window takes a direction string (\"left\", \"right\", \"maximize\", \"top-left\", \"top-right\", \"bottom-left\", \"bottom-right\", \"left-third\", \"center-third\", \"right-third\", \"left-two-thirds\", \"right-two-thirds\"), got {arg:?}"
             ));
         };
         let [name] = values.as_slice() else {
@@ -104,7 +120,7 @@ impl SnapDirection {
         };
         Self::from_name(name).ok_or_else(|| {
             format!(
-                "unknown snap direction {name:?}; expected \"left\", \"right\", \"maximize\", \"top-left\", \"top-right\", \"bottom-left\", or \"bottom-right\""
+                "unknown snap direction {name:?}; expected \"left\", \"right\", \"maximize\", \"top-left\", \"top-right\", \"bottom-left\", \"bottom-right\", \"left-third\", \"center-third\", \"right-third\", \"left-two-thirds\", or \"right-two-thirds\""
             )
         })
     }
@@ -114,27 +130,66 @@ impl SnapDirection {
 /// keyboard command produces the same rect: left/right halves of `area` and
 /// the four corner quarters. Callers pass the monitor **work area** (bar,
 /// docks and tab bar excluded) so halves and quarters align with maximize.
-/// Quarters reuse the halves' integer rule — both dimensions floor, so an
-/// odd width or height leaves the last column/row uncovered.
+/// Adjacent partitions share integer boundaries, including on odd-sized
+/// work areas, so the right and bottom edges retain the remaining pixels.
 ///
 /// `Maximize` still maps to the full `area` rect for its unit tests, but no
 /// caller snaps to it any more: the top-edge drop and `snap_window maximize`
 /// are real maximize requests through `Jwm::set_client_maximized`.
 pub(crate) fn snap_rect(area: Rect, direction: SnapDirection) -> Rect {
+    let half = area.w / 2;
+    let height = area.h / 2;
+    let third = area.w / 3;
+    let two_thirds = ((i64::from(area.w) * 2) / 3) as i32;
     match direction {
-        SnapDirection::Left => Rect::new(area.x, area.y, area.w / 2, area.h),
-        SnapDirection::Right => Rect::new(area.x + area.w / 2, area.y, area.w / 2, area.h),
+        SnapDirection::Left => Rect::new(area.x, area.y, half, area.h),
+        SnapDirection::Right => Rect::new(area.x + half, area.y, area.w - half, area.h),
         SnapDirection::Maximize => area,
-        SnapDirection::TopLeft => Rect::new(area.x, area.y, area.w / 2, area.h / 2),
-        SnapDirection::TopRight => Rect::new(area.x + area.w / 2, area.y, area.w / 2, area.h / 2),
-        SnapDirection::BottomLeft => Rect::new(area.x, area.y + area.h / 2, area.w / 2, area.h / 2),
+        SnapDirection::TopLeft => Rect::new(area.x, area.y, half, height),
+        SnapDirection::TopRight => Rect::new(area.x + half, area.y, area.w - half, height),
+        SnapDirection::BottomLeft => Rect::new(area.x, area.y + height, half, area.h - height),
         SnapDirection::BottomRight => Rect::new(
-            area.x + area.w / 2,
-            area.y + area.h / 2,
-            area.w / 2,
-            area.h / 2,
+            area.x + half,
+            area.y + height,
+            area.w - half,
+            area.h - height,
         ),
+        SnapDirection::LeftThird => Rect::new(area.x, area.y, third, area.h),
+        SnapDirection::CenterThird => Rect::new(area.x + third, area.y, two_thirds - third, area.h),
+        SnapDirection::RightThird => {
+            Rect::new(area.x + two_thirds, area.y, area.w - two_thirds, area.h)
+        }
+        SnapDirection::LeftTwoThirds => Rect::new(area.x, area.y, two_thirds, area.h),
+        SnapDirection::RightTwoThirds => Rect::new(area.x + third, area.y, area.w - third, area.h),
     }
+}
+
+fn precision_snap_direction(
+    near: [bool; 4],
+    x: i32,
+    width: i32,
+    shift: bool,
+) -> Option<SnapDirection> {
+    let [left, right, top, bottom] = near;
+    if shift {
+        if top {
+            let width = width.max(1);
+            return Some(if x < width / 3 {
+                SnapDirection::LeftThird
+            } else if i64::from(x) < i64::from(width) * 2 / 3 {
+                SnapDirection::CenterThird
+            } else {
+                SnapDirection::RightThird
+            });
+        }
+        if left {
+            return Some(SnapDirection::LeftTwoThirds);
+        }
+        if right {
+            return Some(SnapDirection::RightTwoThirds);
+        }
+    }
+    float_snap_direction(left, right, top, bottom)
 }
 
 /// Map the near-edge booleans of a drop to its classic float-snap direction.
@@ -266,8 +321,83 @@ fn layout_calc_fn(
 }
 
 impl Jwm {
+    pub(crate) fn float_snap_hint(
+        &self,
+        plan: &DragSnapPlan,
+        monitor: MonitorKey,
+    ) -> Option<crate::backend::api::SnapHint> {
+        if !matches!(
+            plan,
+            DragSnapPlan::Float { .. } | DragSnapPlan::Maximize { .. }
+        ) {
+            return None;
+        }
+        let target = plan.preview_rect();
+        let work = self.maximize_work_area(monitor)?;
+        use crate::backend::api::{CompositorRect, SnapHint};
+        Some(SnapHint {
+            target: CompositorRect::new(
+                target.x as f32,
+                target.y as f32,
+                target.w as f32,
+                target.h as f32,
+            ),
+            work_area: CompositorRect::new(
+                work.x as f32,
+                work.y as f32,
+                work.w as f32,
+                work.h as f32,
+            ),
+        })
+    }
+
+    /// Modifier changes update the same plan while the pointer stays still.
+    pub(crate) fn refresh_precision_snap_preview(&mut self, backend: &mut dyn Backend, mods: Mods) {
+        let Some(ctl) = self.drag_ctl.filter(|ctl| {
+            ctl.activated
+                && matches!(
+                    ctl.mode,
+                    crate::jwm::mouse_handler::DragMode::MoveFloat
+                        | crate::jwm::mouse_handler::DragMode::ClientMove
+                )
+        }) else {
+            return;
+        };
+        if !backend.has_snap_preview_renderer() {
+            return;
+        }
+        let (x, y) = self.last_mouse_root;
+        if self.header_tag_drop(x, y).is_some() {
+            return;
+        }
+        let (px, py) = (x.floor() as i32, y.floor() as i32);
+        let plan = self.recttomon(backend, px, py).and_then(|monitor| {
+            self.plan_drag_snap_with_mods(ctl.client, monitor, px, py, mods)
+                .map(|plan| (monitor, plan))
+        });
+        if let Some((monitor, plan)) = plan {
+            // Tiling insertion retains its own peer preview and policy.
+            if matches!(
+                plan,
+                DragSnapPlan::Float { .. } | DragSnapPlan::Maximize { .. }
+            ) {
+                let rect = plan.preview_rect();
+                backend.compositor_set_snap_preview(Some((
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                )));
+                backend.compositor_set_snap_hint(self.float_snap_hint(&plan, monitor));
+            }
+        } else {
+            backend.compositor_set_snap_preview(None);
+            backend.compositor_set_snap_hint(None);
+        }
+    }
     /// Plan what releasing the selected client's drag at root position
     /// (px, py) on `mon_key` should do. See [`Self::plan_drag_snap_for`].
+    #[cfg(test)]
     pub(crate) fn plan_drag_snap(
         &self,
         mon_key: MonitorKey,
@@ -287,12 +417,24 @@ impl Jwm {
     /// stays free during a drag, and a mapped window or an activation can
     /// take focus from the window the user is still holding. The drop must
     /// still snap the held window, not the newly selected one.
+    #[cfg(test)]
     pub(crate) fn plan_drag_snap_for(
         &self,
         drag_key: ClientKey,
         mon_key: MonitorKey,
         px: i32,
         py: i32,
+    ) -> Option<DragSnapPlan> {
+        self.plan_drag_snap_with_mods(drag_key, mon_key, px, py, Mods::empty())
+    }
+
+    pub(crate) fn plan_drag_snap_with_mods(
+        &self,
+        drag_key: ClientKey,
+        mon_key: MonitorKey,
+        px: i32,
+        py: i32,
+        mods: Mods,
     ) -> Option<DragSnapPlan> {
         self.state.clients.get(drag_key)?;
         // A drag begun on an unlocked output can be released over a shade.
@@ -346,7 +488,12 @@ impl Jwm {
         // Classic float snap: left/right halves, top edge maximizes, and a
         // corner drop (near one horizontal and one vertical edge) plans that
         // corner's quarter. The bottom edge alone has no zone.
-        let direction = float_snap_direction(near_left, near_right, near_top, near_bottom)?;
+        let direction = precision_snap_direction(
+            [near_left, near_right, near_top, near_bottom],
+            px.saturating_sub(mx),
+            mw,
+            mods.contains(Mods::SHIFT),
+        )?;
         if direction == SnapDirection::Maximize {
             // Only a window a user maximize can take gets the zone, so the
             // preview never promises what the drop will not do: a fixed-size
@@ -431,14 +578,15 @@ impl Jwm {
         Some((plan, preview))
     }
 
-    pub(crate) fn plan_drag_snap_preview_for(
+    pub(crate) fn plan_drag_snap_preview_with_mods(
         &self,
         drag_key: ClientKey,
         mon_key: MonitorKey,
         px: i32,
         py: i32,
+        mods: Mods,
     ) -> Option<(DragSnapPlan, Option<TilePreview>)> {
-        let plan = self.plan_drag_snap_for(drag_key, mon_key, px, py)?;
+        let plan = self.plan_drag_snap_with_mods(drag_key, mon_key, px, py, mods)?;
         let preview = self.tile_preview(drag_key, &plan);
         Some((plan, preview))
     }
@@ -916,11 +1064,15 @@ impl Jwm {
             .get(client_key)
             .map(|c| c.geometry.border_w)
             .unwrap_or(0);
+        // With compositor-owned decorations the client starts inside the
+        // border. A native border is already part of configure's outer
+        // origin, including on the nested Wayland hosts.
+        let inset = if backend.has_compositor() { bw } else { 0 };
         self.resize_client(
             backend,
             client_key,
-            rect.x + bw,
-            rect.y + bw,
+            rect.x + inset,
+            rect.y + inset,
             rect.w - 2 * bw,
             rect.h - 2 * bw,
             false,
@@ -983,6 +1135,12 @@ impl Jwm {
             return Ok(());
         }
 
+        let previous_restore = client
+            .state
+            .is_maximize_realized()
+            .then_some(client.geometry.maximize_restore_rect)
+            .flatten();
+        self.snap_restore_guards.remove(&client_key);
         if client.state.is_maximize_realized() {
             self.unmaximize_in_place(backend, client_key)?;
         }
@@ -998,6 +1156,9 @@ impl Jwm {
             rect
         );
         self.apply_float_snap_rect(backend, client_key, rect);
+        if let Some(restore) = previous_restore {
+            self.guard_snap_restore(client_key, restore);
+        }
 
         // Remember the snapped geometry as the floating geometry a later
         // tile→float toggle restores — the state-side half of what
@@ -1465,6 +1626,26 @@ mod tests {
         let top = jwm
             .plan_drag_snap_for(key, mon, mx + mw as i32 / 2, my + 1)
             .expect("top maximize zone");
+        for (px, py, direction) in [
+            (mx + mw as i32 / 6, my + 1, SnapDirection::LeftThird),
+            (mx + mw as i32 / 2, my + 1, SnapDirection::CenterThird),
+            (mx + mw as i32 * 5 / 6, my + 1, SnapDirection::RightThird),
+            (mx + 1, my + mh as i32 / 2, SnapDirection::LeftTwoThirds),
+            (
+                mx + mw as i32 - 1,
+                my + mh as i32 / 2,
+                SnapDirection::RightTwoThirds,
+            ),
+        ] {
+            let (preview, _) = jwm
+                .plan_drag_snap_preview_with_mods(key, mon, px, py, Mods::SHIFT)
+                .unwrap();
+            let dropped = jwm
+                .plan_drag_snap_with_mods(key, mon, px, py, Mods::SHIFT)
+                .unwrap();
+            assert_eq!(preview.preview_rect(), snap_rect(work, direction));
+            assert_eq!(preview.preview_rect(), dropped.preview_rect());
+        }
         assert_eq!(top.maximize_monitor(), Some(mon));
         match top {
             DragSnapPlan::Maximize { rect, .. } => assert_eq!(rect, work),
@@ -1473,42 +1654,75 @@ mod tests {
     }
 
     #[test]
-    fn snap_rect_floors_odd_dimensions_the_same_for_halves_and_quarters() {
-        // Odd widths floor the half and start the right half there, leaving
-        // the last column uncovered — the pre-extraction integer math.
-        // Quarters apply the same floor to both dimensions, so an odd height
-        // likewise leaves the last row uncovered.
-        let mon = Rect::new(0, 0, 1921, 1080);
-        assert_eq!(
-            snap_rect(mon, SnapDirection::Left),
-            Rect::new(0, 0, 960, 1080)
-        );
-        assert_eq!(
-            snap_rect(mon, SnapDirection::Right),
-            Rect::new(960, 0, 960, 1080)
-        );
-        assert_eq!(
-            snap_rect(mon, SnapDirection::TopLeft),
-            Rect::new(0, 0, 960, 540)
-        );
-        assert_eq!(
-            snap_rect(mon, SnapDirection::BottomRight),
-            Rect::new(960, 540, 960, 540)
-        );
+    fn snap_partitions_cover_odd_work_areas_without_gaps() {
+        for width in [3, 5, 101, 1921] {
+            for height in [3, 101, 1081] {
+                let area = Rect::new(-1921, 23, width, height);
+                let left = snap_rect(area, SnapDirection::Left);
+                let right = snap_rect(area, SnapDirection::Right);
+                assert_eq!(left.x + left.w, right.x);
+                assert_eq!(right.x + right.w, area.x + area.w);
+                let top = snap_rect(area, SnapDirection::TopRight);
+                let bottom = snap_rect(area, SnapDirection::BottomRight);
+                assert_eq!(top.y + top.h, bottom.y);
+                assert_eq!(bottom.y + bottom.h, area.y + area.h);
+                let thirds = [
+                    SnapDirection::LeftThird,
+                    SnapDirection::CenterThird,
+                    SnapDirection::RightThird,
+                ]
+                .map(|d| snap_rect(area, d));
+                assert_eq!(thirds[0].x + thirds[0].w, thirds[1].x);
+                assert_eq!(thirds[1].x + thirds[1].w, thirds[2].x);
+                assert_eq!(thirds[2].x + thirds[2].w, area.x + area.w);
+                for direction in [SnapDirection::LeftTwoThirds, SnapDirection::RightTwoThirds] {
+                    let r = snap_rect(area, direction);
+                    assert!(r.x >= area.x && r.x + r.w <= area.x + area.w);
+                }
+            }
+        }
+    }
 
-        let mon = Rect::new(0, 0, 1920, 1081);
+    #[test]
+    fn shift_edges_choose_thirds_and_release_restores_standard_zones() {
+        for (x, expected) in [
+            (0, SnapDirection::LeftThird),
+            (332, SnapDirection::LeftThird),
+            (333, SnapDirection::CenterThird),
+            (667, SnapDirection::RightThird),
+            (1000, SnapDirection::RightThird),
+        ] {
+            assert_eq!(
+                precision_snap_direction([false, false, true, false], x, 1001, true),
+                Some(expected)
+            );
+            assert_eq!(
+                precision_snap_direction([false, false, true, false], x, 1001, false),
+                Some(SnapDirection::Maximize)
+            );
+        }
         assert_eq!(
-            snap_rect(mon, SnapDirection::TopLeft),
-            Rect::new(0, 0, 960, 540)
+            precision_snap_direction([true, false, false, true], 0, 1001, true),
+            Some(SnapDirection::LeftTwoThirds)
         );
         assert_eq!(
-            snap_rect(mon, SnapDirection::BottomLeft),
-            Rect::new(0, 540, 960, 540)
+            precision_snap_direction([false, true, false, false], 1000, 1001, true),
+            Some(SnapDirection::RightTwoThirds)
         );
         assert_eq!(
-            snap_rect(mon, SnapDirection::BottomRight),
-            Rect::new(960, 540, 960, 540)
+            precision_snap_direction([false, false, false, true], 500, 1001, true),
+            None
         );
+        for name in [
+            "left-third",
+            "center-third",
+            "right-third",
+            "left-two-thirds",
+            "right-two-thirds",
+        ] {
+            let direction = SnapDirection::from_name(&name.to_uppercase()).unwrap();
+            assert_eq!(direction.as_name(), name);
+        }
     }
 
     #[test]

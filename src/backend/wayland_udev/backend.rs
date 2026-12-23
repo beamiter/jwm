@@ -5765,6 +5765,12 @@ impl CompositorWorkspaceEffects for UdevBackend {
         }
     }
 
+    fn compositor_set_snap_hint(&mut self, hint: Option<crate::backend::api::SnapHint>) {
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.set_snap_hint(hint);
+        }
+    }
+
     fn compositor_set_snap_preview(&mut self, preview: Option<(f32, f32, f32, f32)>) {
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.set_snap_preview(preview);
@@ -6529,6 +6535,15 @@ impl Backend for UdevBackend {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn interaction_geometry(&self) -> Option<(WindowId, i32, i32, u32, u32)> {
+        let drag = self.drag?;
+        if matches!(drag.action, UdevDragAction::Track) {
+            return None;
+        }
+        let g = self.window_ops.get_geometry(drag.win).ok()?;
+        (g.w > 0 && g.h > 0).then_some((drag.win, g.x, g.y, g.w, g.h))
     }
 
     fn interaction_action(&self) -> Option<crate::backend::api::InteractionAction> {
