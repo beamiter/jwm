@@ -168,15 +168,31 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
         def preview_caption():
             return next((n.name for n in nodes() if n.name.startswith("Preview 00:")
                          and n.getState().contains(pyatspi.STATE_SHOWING)),None)
-        endpoints=[]
-        for offset in (-1,1):
+        # A fixed +/-1px pair can straddle a quantized boundary. Find
+        # two distinct points 2px apart with independently painted equal
+        # captions, using only a bounded neighborhood of the blue region.
+        samples=[]
+        pair=None
+        for offset in (-5,-3,-1,1,3,5,7):
             clear_hover()
+            point=slider_point(.75,offset)
             move(.75,offset)
-            endpoints.append(wait(preview_caption))
-        assert endpoints[0]==endpoints[1] and endpoints[0].startswith("Preview 00:03."), endpoints
+            caption=wait(preview_caption)
+            assert slider_point(.75,offset)==point,"slider moved during calibration"
+            samples.append((offset,point,caption))
+            if len(samples)>=2:
+                left,right=samples[-2:]
+                if left[2]==right[2] and right[2].startswith("Preview 00:03."):
+                    pair=(left,right)
+                    break
+        print("TIMELINE_JITTER_CALIBRATION",samples,flush=True)
+        assert pair is not None,"no same-timestamp pair in bounded neighborhood"
+        left,right=pair
+        endpoints=[left[2],right[2]]
         clear_hover()
-        x1,y1=slider_point(.75,-1)
-        x2,y2=slider_point(.75,1)
+        x1,y1=slider_point(.75,left[0])
+        x2,y2=slider_point(.75,right[0])
+        assert (x1,y1)==left[1] and (x2,y2)==right[1]
         assert y1==y2 and x2-x1==2
         # Feed real alternating X11 motion for 3s at 25ms intervals.
         # Require the matching caption and pixels BEFORE the injector exits.
