@@ -906,7 +906,13 @@ impl CairoBar {
         if !self.config.edge.is_vertical()
             && let Some(queue) = self.live_activity.as_ref()
         {
-            next_scene.add_live_activity(queue, self.runtime.view().theme, self.semantic_tokens);
+            next_scene.add_live_activity_with_state(
+                queue,
+                self.runtime.view().theme,
+                self.semantic_tokens,
+                &next_interaction,
+                self.config.font_size,
+            );
         }
         if let Some(point) = self.last_pointer
             && next_interaction.update_hover(&next_scene, point)
@@ -921,10 +927,12 @@ impl CairoBar {
             if !self.config.edge.is_vertical()
                 && let Some(queue) = self.live_activity.as_ref()
             {
-                next_scene.add_live_activity(
+                next_scene.add_live_activity_with_state(
                     queue,
                     self.runtime.view().theme,
                     self.semantic_tokens,
+                    &next_interaction,
+                    self.config.font_size,
                 );
             }
         }
@@ -3894,7 +3902,7 @@ mod tests {
         assert_eq!(
             hit.primary,
             Some(crate::model::UserAction::OpenShellHub(
-                crate::model::ShellRoute::Hub
+                crate::model::ShellRoute::LiveActivities
             ))
         );
 

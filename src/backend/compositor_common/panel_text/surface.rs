@@ -32,6 +32,37 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// Source-over for a small straight-alpha glyph which shares pixels
+    /// with a painted icon disc or action background.
+    pub(super) fn over(&mut self, (pixels, w, h): Bitmap, left: f32, center: f32) {
+        let (target, width, height) = &mut self.image;
+        let x = (left * self.scale).round() as u32;
+        let y = (center * self.scale - h as f32 * 0.5).round() as u32;
+        if w == 0 || h == 0 || x.saturating_add(w) > *width || y.saturating_add(h) > *height {
+            return;
+        }
+        let stride = 4 * w as usize;
+        for (line, bytes) in pixels.chunks_exact(stride).enumerate() {
+            let start = ((y as usize + line) * *width as usize + x as usize) * 4;
+            for (src, dst) in bytes
+                .chunks_exact(4)
+                .zip(target[start..start + stride].chunks_exact_mut(4))
+            {
+                let a = u32::from(src[3]);
+                if a == 0 {
+                    continue;
+                }
+                let b = u32::from(dst[3]) * (255 - a);
+                let opacity = a * 255 + b;
+                for i in 0..3 {
+                    dst[i] = ((u32::from(src[i]) * a * 255 + u32::from(dst[i]) * b + opacity / 2)
+                        / opacity) as u8;
+                }
+                dst[3] = ((opacity + 127) / 255) as u8;
+            }
+        }
+    }
+
     pub(super) fn label(&self, text: &str, px: f32, width: f32, ink: [u8; 4]) -> Bitmap {
         let fitted = font::fit_ui_text(text, self.font, px, (width - 1.).max(0.) as u32);
         font::render_ui_rows(&fitted, self.font, px, self.scale, ink, 0.)

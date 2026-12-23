@@ -7,6 +7,7 @@
 //! module is the single canonical implementation.
 
 pub(crate) mod label;
+pub(crate) mod search;
 pub mod shelf;
 
 use crate::backend::api::ExposeNavDirection;
@@ -14,10 +15,11 @@ use crate::backend::api::ExposeNavDirection;
 /// Entry for Expose/Mission Control mode.
 pub struct ExposeEntry<Id> {
     pub id: Id,
-    /// The window's sanitized title (empty when the window has no usable
-    /// name): the compositors draw it as the thumbnail's label and skip
-    /// empty ones. Pure overlay — geometry and hit-testing ignore it.
+    /// The window's sanitized title and space available in this grid cell.
     pub title: String,
+    pub cell_width: f32,
+    /// Pixel dimensions of the actual caption, zero if no texture is available.
+    pub label_size: [f32; 2],
     pub orig_x: f32,
     pub orig_y: f32,
     pub orig_w: f32,
@@ -31,6 +33,26 @@ pub struct ExposeEntry<Id> {
     pub current_w: f32,
     pub current_h: f32,
     pub is_hovered: bool,
+}
+
+impl<Id> ExposeEntry<Id> {
+    /// A narrow portrait surface can use the empty space in its own column.
+    /// Keep the client's natural aspect ratio and the grid's vertical alignment.
+    pub(crate) fn title_budget(&self) -> u32 {
+        let normal = super::window_tabs::title_budget(self.target_w);
+        normal.max(self.cell_width.min(180.) as u32)
+    }
+
+    pub(crate) fn caption(&self, [x, y, w, h]: [f32; 4], [tw, th]: [f32; 2]) -> Option<[f32; 4]> {
+        if tw <= 0. || th <= 0. {
+            return None;
+        }
+        // Bound a travelling label to its cell as the thumbnail settles.
+        let centre = x + w * 0.5;
+        let distance = (centre - (self.target_x + self.target_w * 0.5)).abs();
+        let available = w.max((self.cell_width - 2. * distance).min(tw));
+        expose_label_rect(centre - available * 0.5, y, available, h, tw, th)
+    }
 }
 
 pub struct ExposeTickResult {
@@ -226,7 +248,19 @@ pub(crate) fn rebuild<Id: Copy + Eq + std::hash::Hash>(
 ) -> Vec<ExposeEntry<Id>> {
     let [w, h] = screen;
     let top = shelf.map_or(h, |s| s.geometry.panel[1].clamp(h * 0.25, h));
-    let mut entries = layout(w, top, expose_grid_cols(windows.len(), w, h), gap, windows);
+    let config = crate::config::CONFIG.load();
+    let font = crate::backend::compositor_font::ui_font_pixel_size(config.system_ui_font());
+    let header = search::header_height(h, font).min((top - 1.).max(0.));
+    let mut entries = layout(
+        w,
+        (top - header).max(1.),
+        expose_grid_cols(windows.len(), w, h),
+        gap,
+        windows,
+    );
+    for entry in &mut entries {
+        entry.target_y += header;
+    }
     let old: std::collections::HashMap<_, _> = previous.iter().map(|e| (e.id, e)).collect();
     for entry in &mut entries {
         let rect = if !motion {
@@ -256,10 +290,15 @@ pub(crate) fn hit<Id: Copy>(entries: &[ExposeEntry<Id>], x: f32, y: f32) -> Opti
         .iter()
         .rev()
         .find(|entry| {
-            x >= entry.current_x
-                && x < entry.current_x + entry.current_w
-                && y >= entry.current_y
-                && y < entry.current_y + entry.current_h
+            let thumb = [
+                entry.current_x,
+                entry.current_y,
+                entry.current_w,
+                entry.current_h,
+            ];
+            let contains =
+                |[left, top, w, h]: [f32; 4]| x >= left && x < left + w && y >= top && y < top + h;
+            contains(thumb) || entry.caption(thumb, entry.label_size).is_some_and(contains)
         })
         .map(|entry| entry.id)
 }
@@ -347,6 +386,8 @@ fn layout<Id: Copy>(
                 }
             };
             ExposeEntry {
+                cell_width: cell_w,
+                label_size: [0.; 2],
                 id,
                 title,
                 orig_x: x as f32,
@@ -526,6 +567,30 @@ mod tests {
             assert!(entry.target_x + entry.target_w <= 1280.0);
             assert!(entry.target_y + entry.target_h <= 720.0);
         }
+    }
+
+    #[test]
+    fn portrait_caption_uses_only_its_own_column_and_the_painted_text_is_clickable() {
+        let windows = (0..5)
+            .map(|i| (i, 0, 0, 55, 330, "Project Notes".into()))
+            .collect();
+        let mut entries = rebuild([380., 650.], 20., windows, &[], None, false);
+        let first = &mut entries[0];
+        let label = [first.title_budget() as f32, 26.];
+        assert!(label[0] > first.current_w);
+        let thumb = [
+            first.current_x,
+            first.current_y,
+            first.current_w,
+            first.current_h,
+        ];
+        let [left, top, width, _] = first.caption(thumb, label).unwrap();
+        assert!(left >= 0. && left + width <= 190.);
+        assert!(left + 1. < thumb[0]);
+        assert_eq!(hit(&entries, left + 1., top + 1.), None);
+        entries[0].label_size = label;
+        assert_eq!(hit(&entries, left + 1., top + 1.), Some(0));
+        assert_eq!(hit(&entries, left + 1., top + 28.), None);
     }
 
     #[test]
@@ -800,6 +865,8 @@ mod tests {
     #[test]
     fn expose_tick_requests_clear_after_fade_out_finishes() {
         let mut entries = vec![ExposeEntry {
+            cell_width: 0.,
+            label_size: [0.; 2],
             id: 1u32,
             title: String::new(),
             orig_x: 0.0,
@@ -828,6 +895,8 @@ mod tests {
     fn expose_fade_out_accelerates_once_geometry_converges() {
         // Entry still far from its origin: slow fade while windows fly back.
         let mut moving = vec![ExposeEntry {
+            cell_width: 0.,
+            label_size: [0.; 2],
             id: 7u32,
             title: "seven".to_string(),
             orig_x: 0.0,
@@ -848,6 +917,8 @@ mod tests {
         tick_expose_entries(&mut moving, false, &mut slow_opacity, 1.0 / 60.0);
 
         let mut settled = vec![ExposeEntry {
+            cell_width: 0.,
+            label_size: [0.; 2],
             id: 7u32,
             title: "seven".to_string(),
             orig_x: 0.0,

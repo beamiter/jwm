@@ -188,6 +188,7 @@ fn status_bar_shell_is_mine(
         Some(ShellHubRoute::Theme) => state.is_theme_picker(),
         Some(ShellHubRoute::Music) => state.is_music_library(),
         Some(ShellHubRoute::Video) => state.is_video_library(),
+        Some(ShellHubRoute::LiveActivities) => state.is_live_activities(),
     }
 }
 
@@ -1535,6 +1536,7 @@ impl Jwm {
         }
         let mut next = match route {
             ShellHubRoute::AgentSessions => unreachable!("handled session picker"),
+            ShellHubRoute::LiveActivities => self.activity_panel(backend),
             ShellHubRoute::RemoteControl => unreachable!("handled remote hub"),
             ShellHubRoute::Applications => self.cached_launcher_state(),
             ShellHubRoute::Notifications => SystemUiState::notification_center(
@@ -3311,7 +3313,7 @@ impl Jwm {
             self.hand_over_system_ui(backend);
             return Ok(true);
         }
-        if !backend.has_compositor() {
+        if !backend.has_system_ui_renderer() {
             match self.set_compositor_enabled_reconciled(backend, true) {
                 Ok(true) if backend.has_compositor() => {
                     self.features.system_ui_temporary_compositor = true;
@@ -4226,7 +4228,7 @@ impl Jwm {
 
     /// Both the prism and Expose show visible application windows only.
     /// Reapply this at commit time, even when the same client still exists.
-    fn overview_window_visible(&self, key: ClientKey) -> bool {
+    pub(super) fn overview_window_visible(&self, key: ClientKey) -> bool {
         self.is_application_focus_eligible(key)
             && self.is_client_visible_by_key(key)
             && !self.client_is_on_locked_monitor(key)
@@ -5894,7 +5896,7 @@ impl Jwm {
         ) {
             return Ok(());
         }
-        if !self.features.expose_active && !backend.has_compositor() {
+        if !self.features.expose_active && !backend.has_expose_renderer() {
             return Err("expose requires an active compositor".into());
         }
         if !self.features.expose_active
@@ -5961,14 +5963,29 @@ impl Jwm {
         let clients = order
             .iter()
             .filter_map(|&win| self.wintoclient(win).map(|key| (win, key)))
-            .collect();
+            .collect::<std::collections::HashMap<_, _>>();
+        let search = self.features.expose_client_keys.search.take().or_else(|| {
+            Some(super::expose_search::Search {
+                windows: order
+                    .iter()
+                    .filter_map(|w| clients.get(w).map(|&k| (*w, k)))
+                    .collect(),
+                origin: self
+                    .get_selected_client_key()
+                    .and_then(|k| self.state.clients.get(k))
+                    .map(|c| c.win),
+                ..Default::default()
+            })
+        });
         self.features.expose_client_keys = expose_plan::ExposeGrid {
             order,
             cols,
             clients,
+            search,
             ..Default::default()
         };
         self.publish_expose_shelf(backend);
+        self.publish_expose_search(backend);
     }
 
     pub(crate) fn live_expose_client(&self, window: WindowId) -> Option<ClientKey> {
@@ -6032,6 +6049,7 @@ impl Jwm {
                 let focus = focus.and_then(|window| self.live_expose_client(window));
                 self.features.expose_active = false;
                 self.features.expose_client_keys.clear();
+                backend.compositor_set_expose_search(None);
                 backend.compositor_set_expose_mode(false, vec![]);
                 let _ = backend.key_ops().ungrab_keyboard();
                 let _ = backend.input_ops().ungrab_pointer();

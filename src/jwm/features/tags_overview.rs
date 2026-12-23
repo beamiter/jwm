@@ -16,7 +16,7 @@
 //! no window identity, so the snapshot keeps a parallel id per outline in
 //! [`TagsOverviewState::window_ids`] for the drag to resolve.
 
-use crate::backend::api::{Backend, ExposeNavDirection, LiveTagsCell, TagsGridCell};
+use crate::backend::api::{Backend, ExposeNavDirection, LiveTagsCell, TagsGridCell, TagsGridDrag};
 use crate::backend::common_define::WindowId;
 use crate::backend::compositor_common::expose::{expose_grid_cols, move_expose_selection};
 use crate::backend::compositor_common::tags_grid;
@@ -107,6 +107,14 @@ pub struct TagsOverviewState {
     keyboard_source: Option<KeyboardSource>,
     /// The pointer press waiting for its release, if one is down.
     pub pending: Option<PendingCellPress>,
+    /// Current pointer destination. The selected keyboard cell can remain
+    /// highlighted after the pointer leaves the grid, so it cannot own a drop.
+    drag_target: Option<usize>,
+    /// A successful transfer belongs to this exact client on the selected
+    /// workspace. Reusing an XID or browsing elsewhere retires the message.
+    transferred: Option<ClientKey>,
+    /// X11 retains the modal grab until this closing Escape is released.
+    dismiss_on_release: Option<u8>,
     /// The monitor the cells describe and the viewport was pushed for.
     /// `None` for a snapshot built without one (tests); the flush treats
     /// that like any other mismatch with the selected monitor.
@@ -160,11 +168,29 @@ impl TagsOverviewState {
             selection_explicit: false,
             keyboard_source: None,
             pending: None,
+            drag_target: None,
+            transferred: None,
+            dismiss_on_release: None,
             monitor: None,
             targets: Vec::new(),
             output_geometry: Vec::new(),
             client_keys: HashMap::new(),
         }
+    }
+
+    /// A new physical key belongs to the open overview's normal actions.
+    /// Cancel the pending dismissal before dispatching that operation.
+    pub(crate) fn cancel_dismiss_for_press(&mut self, keycode: u8) {
+        if self
+            .dismiss_on_release
+            .is_some_and(|closing| closing != keycode)
+        {
+            self.dismiss_on_release = None;
+        }
+    }
+
+    pub(super) fn just_transferred(&self) -> bool {
+        self.transferred.is_some() && self.pending.is_none()
     }
 
     pub(super) fn has_keyboard_source(&self) -> bool {
@@ -180,15 +206,67 @@ impl TagsOverviewState {
         (!self.sticky_windows.contains(&window)).then_some(window)
     }
 
+    /// Name the actual drop destination, including its display when needed.
+    /// The keyboard highlight can remain on a cell after the pointer leaves.
+    pub(super) fn caption(&self) -> String {
+        let target = self.drag_feedback().and_then(|drag| drag.target);
+        let Some(cell) = self.cells.get(target.unwrap_or(self.selected)) else {
+            return String::new();
+        };
+        let n = cell.tag_index + 1;
+        let label = match cell.output_number {
+            Some(output) => format!("Display {} / Workspace {n}", output + 1),
+            None => format!("Workspace {n}"),
+        };
+        if target.is_some() {
+            format!("Move to {label}")
+        } else if self.just_transferred() {
+            format!("Moved to {label}")
+        } else if cell.active {
+            format!("{label}  ·  Current")
+        } else {
+            label
+        }
+    }
+
+    /// The painted source and drop destination belong to this exact gesture.
+    /// Resolve the outline again after rebuilds so drawing never highlights
+    /// another window merely because its old position was reused.
+    pub(crate) fn drag_feedback(&self) -> Option<TagsGridDrag> {
+        let pending = self.pending?;
+        let window = pending.window?;
+        if self.sticky_windows.contains(&window) {
+            return None;
+        }
+        let outline = self
+            .window_ids
+            .get(pending.cell)?
+            .iter()
+            .position(|id| *id == window)?;
+        self.cells.get(pending.cell)?.windows.get(outline)?;
+        let target = self.drag_target.filter(|target| {
+            pending.dragging && *target != pending.cell && *target < self.cells.len()
+        });
+        Some(TagsGridDrag {
+            source: pending.cell,
+            outline,
+            target,
+        })
+    }
+
     /// Move the highlight one step through the grid. Movement clamps at row
     /// and grid edges instead of wrapping — the exact semantics of the expose
     /// walk, shared through [`move_expose_selection`]. Returns whether the
     /// selection actually moved, so a clamped arrow costs no redraw.
     pub fn move_selection(&mut self, direction: ExposeNavDirection) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
         match move_expose_selection(Some(self.selected), direction, self.cells.len(), self.cols) {
             Some(next) if next != self.selected => {
                 self.selected = next;
                 self.selection_explicit = true;
+                self.transferred = None;
                 true
             }
             _ => false,
@@ -199,7 +277,7 @@ impl TagsOverviewState {
     /// selection actually moved (Home on cell 0 / End on the last cell are
     /// no-ops for redraw).
     pub fn jump_selection_edge(&mut self, to_end: bool) -> bool {
-        if self.cells.is_empty() {
+        if self.cells.is_empty() || self.pending.is_some() {
             return false;
         }
         let next = if to_end { self.cells.len() - 1 } else { 0 };
@@ -208,6 +286,7 @@ impl TagsOverviewState {
         }
         self.selected = next;
         self.selection_explicit = true;
+        self.transferred = None;
         true
     }
 
@@ -215,7 +294,7 @@ impl TagsOverviewState {
     /// the ends — the twin of the switcher's page step against a wrapping
     /// arrow walk.
     pub fn page_selection(&mut self, direction: isize) -> bool {
-        if self.cells.is_empty() || direction == 0 {
+        if self.cells.is_empty() || direction == 0 || self.pending.is_some() {
             return false;
         }
         let step = self.cols.max(1) as usize;
@@ -229,19 +308,20 @@ impl TagsOverviewState {
         }
         self.selected = next;
         self.selection_explicit = true;
+        self.transferred = None;
         true
     }
 }
 
-/// Columns of the overview grid: the expose grid's aspect-driven shape over
-/// the monitor's work area, so the keyboard walk and the drawn grid share
-/// one shape source. Clamped to the cell count — a lone cell has one column,
-/// never the two the raw aspect formula suggests.
+/// Start with Exposé's aspect-based row count, then use the fewest columns
+/// that fit those rows. Nine workspaces on a laptop form three full rows
+/// instead of leaving a lone cell on the bottom row. Multiple displays use
+/// their own one-output-per-row layout in `tags_overview_state`.
 pub fn grid_cols(tags_length: usize, work: [i32; 4]) -> u32 {
     let count = tags_length.max(1);
-    expose_grid_cols(count, work[2] as f32, work[3] as f32)
-        .min(count as u32)
-        .max(1)
+    let columns = expose_grid_cols(count, work[2] as f32, work[3] as f32).max(1) as usize;
+    let rows = count.div_ceil(columns);
+    count.div_ceil(rows) as u32
 }
 
 /// The tag mask a commit jumps to. `None` when a config reload shrank the
@@ -513,6 +593,9 @@ impl Jwm {
         let Some(overview) = self.features.system_ui.tags_overview() else {
             return Ok(());
         };
+        if overview.pending.is_some() {
+            return Ok(());
+        }
         if !overview.selection_explicit {
             self.close_system_ui(backend);
             return Ok(());
@@ -543,6 +626,56 @@ impl Jwm {
         self.view(backend, &WMArgEnum::UInt(mask))?;
         self.close_system_ui(backend);
         Ok(())
+    }
+
+    /// An X11 grab has to survive the key release which dismisses it.
+    /// Native Wayland input already retains ownership of suppressed keys.
+    pub(crate) fn escape_tags_overview(&mut self, backend: &mut dyn Backend, keycode: u8) {
+        if self.cancel_tags_overview_drag(backend) {
+            return;
+        }
+        if backend.key_ops().modal_key_release_needs_grab() {
+            if let Some(overview) = self.features.system_ui.tags_overview_mut() {
+                overview.dismiss_on_release = Some(keycode);
+            }
+        } else {
+            self.cancel_tags_overview(backend);
+        }
+    }
+
+    /// Match the closing physical code even after a keymap refresh.
+    pub(crate) fn release_tags_overview_escape(
+        &mut self,
+        backend: &mut dyn Backend,
+        keycode: u8,
+    ) -> bool {
+        let Some(closing) = self
+            .features
+            .system_ui
+            .tags_overview()
+            .and_then(|overview| overview.dismiss_on_release)
+        else {
+            return false;
+        };
+        if closing != keycode {
+            return false;
+        }
+        self.cancel_tags_overview(backend);
+        true
+    }
+
+    /// Cancel only the current press. Its eventual physical release has no
+    /// owner and cannot jump to a tag or move the window.
+    pub(crate) fn cancel_tags_overview_drag(&mut self, backend: &mut dyn Backend) -> bool {
+        let Some(overview) = self.features.system_ui.tags_overview_mut() else {
+            return false;
+        };
+        if overview.pending.take().is_none() {
+            return false;
+        }
+        overview.drag_target = None;
+        self.sync_system_ui(backend);
+        true
     }
 
     /// Cancel is a plain close: the overview never previews anything, so
@@ -584,7 +717,7 @@ impl Jwm {
         let Some(overview) = self.features.system_ui.tags_overview_mut() else {
             return Ok(());
         };
-        if index >= overview.cells.len() {
+        if index >= overview.cells.len() || overview.pending.is_some() {
             return Ok(());
         }
         overview.selected = index;
@@ -597,6 +730,14 @@ impl Jwm {
         backend: &mut dyn Backend,
         tag: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if self
+            .features
+            .system_ui
+            .tags_overview()
+            .is_some_and(|overview| overview.pending.is_some())
+        {
+            return Ok(());
+        }
         // An activation and this key can arrive before the next panel flush.
         // Follow the new monitor for a peek, preserving explicit choices.
         if self.tags_overview_follows_another_monitor() {
@@ -634,26 +775,36 @@ impl Jwm {
     /// the hover keeps highlighting the drop target, and the release drops
     /// the window on it.
     pub(crate) fn hover_tags_overview(&mut self, backend: &mut dyn Backend, x: f64, y: f64) {
-        let Some(index) = self.tags_overview_cell_at(x, y) else {
+        let hit = self.tags_overview_cell_at(x, y);
+        let Some(overview) = self.features.system_ui.tags_overview_mut() else {
             return;
         };
-        let mut moved = false;
-        {
-            let Some(overview) = self.features.system_ui.tags_overview_mut() else {
-                return;
-            };
-            if let Some(pending) = &mut overview.pending {
-                if pending.window.is_some() && index != pending.cell {
-                    pending.dragging = true;
-                }
+        let mut changed = false;
+        if let Some(pending) = &mut overview.pending {
+            if pending.window.is_some()
+                && hit.is_some_and(|index| index != pending.cell)
+                && !pending.dragging
+            {
+                pending.dragging = true;
+                changed = true;
             }
-            if overview.selected != index {
-                overview.selected = index;
-                overview.selection_explicit = true;
-                moved = true;
+            let target = hit.filter(|index| {
+                pending.dragging && pending.window.is_some() && *index != pending.cell
+            });
+            if overview.drag_target != target {
+                overview.drag_target = target;
+                changed = true;
             }
         }
-        if moved {
+        if let Some(index) = hit
+            && overview.selected != index
+        {
+            overview.selected = index;
+            overview.selection_explicit = true;
+            overview.transferred = None;
+            changed = true;
+        }
+        if changed {
             self.sync_system_ui(backend);
         }
     }
@@ -666,11 +817,18 @@ impl Jwm {
         match self.tags_overview_press_target(x, y) {
             Some((TagsOverviewPress::Cell(index), window)) => {
                 if let Some(overview) = self.features.system_ui.tags_overview_mut() {
+                    if overview.pending.is_some() {
+                        return;
+                    }
+                    overview.transferred = None;
+                    overview.dismiss_on_release = None;
                     overview.pending = Some(PendingCellPress {
                         cell: index,
                         window,
                         dragging: false,
                     });
+                    overview.drag_target = None;
+                    self.sync_system_ui(backend);
                 }
             }
             Some((TagsOverviewPress::Cancel, _)) => self.cancel_tags_overview(backend),
@@ -689,17 +847,33 @@ impl Jwm {
         x: f64,
         y: f64,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if self
+            .features
+            .system_ui
+            .tags_overview()
+            .is_none_or(|overview| overview.pending.is_none())
+        {
+            return Ok(());
+        }
+        // Revalidate outputs and client identities before consuming the press,
+        // including changes queued before the next normal panel flush.
+        self.refresh_tags_overview();
         let Some(pending) = self
             .features
             .system_ui
             .tags_overview_mut()
-            .and_then(|overview| overview.pending.take())
+            .and_then(|overview| {
+                overview.drag_target = None;
+                overview.pending.take()
+            })
         else {
+            self.sync_system_ui(backend);
             return Ok(());
         };
         // The hit-test uses the current viewport. Never resolve a press
         // from the old viewport against it, even before the next flush.
         if self.tags_overview_follows_another_monitor() {
+            self.sync_system_ui(backend);
             return Ok(());
         }
         let release_cell = self.tags_overview_cell_at(x, y);
@@ -709,6 +883,9 @@ impl Jwm {
                 self.move_overview_window(backend, pending.cell, window, target)?;
             }
             TagsOverviewRelease::Disarm => {}
+        }
+        if self.features.system_ui.is_tags_overview() {
+            self.sync_system_ui(backend);
         }
         Ok(())
     }
@@ -767,6 +944,20 @@ impl Jwm {
             log::info!("[tags_overview] moving window {window} to tag {}", tag + 1);
             // Arrange rebuilds the cells without closing the panel.
             self.move_client_to_monitor_tag(backend, client_key, monitor, mask)?;
+            if let Some(current) = self.features.system_ui.tags_overview_mut()
+                && current.selected == target
+                && current.targets.get(target) == Some(&(monitor, tag))
+                && current.window_ids[target].contains(&window)
+                && current.client_keys.get(&window) == Some(&client_key)
+                && self
+                    .state
+                    .clients
+                    .get(client_key)
+                    .is_some_and(|client| client.mon == Some(monitor) && client.state.tags == mask)
+            {
+                current.transferred = Some(client_key);
+                self.mark_system_ui_dirty();
+            }
         }
         Ok(())
     }
@@ -883,6 +1074,21 @@ impl Jwm {
                         .is_some()
                         && rebuilt.window_ids[pending.cell].contains(&window)
                 })
+        });
+        rebuilt.transferred = overview.transferred.filter(|&key| {
+            same_layout
+                && rebuilt.selected == overview.selected
+                && self.state.clients.get(key).is_some_and(|client| {
+                    self.overview_drag_client(&rebuilt, rebuilt.selected, client.win.raw())
+                        == Some(key)
+                })
+        });
+        rebuilt.dismiss_on_release = overview.dismiss_on_release;
+        rebuilt.drag_target = overview.drag_target.filter(|target| {
+            rebuilt
+                .pending
+                .is_some_and(|press| press.dragging && press.cell != *target)
+                && *target < rebuilt.cells.len()
         });
         self.features.system_ui = SystemUiState::TagsOverview(rebuilt);
         self.mark_system_ui_dirty();
@@ -1020,6 +1226,194 @@ mod tests {
     }
 
     #[test]
+    fn overview_drag_feedback_clears_when_pointer_leaves_and_resolves_live_outline_order() {
+        let mut state = TagsOverviewState::new(
+            &[
+                win_frame(7, 1, [0, 0, 400, 300]),
+                win_frame(8, 1, [500, 0, 400, 300]),
+            ],
+            1,
+            WORK,
+            9,
+        );
+        state.pending = Some(PendingCellPress {
+            cell: 0,
+            window: Some(7),
+            dragging: false,
+        });
+        assert_eq!(
+            state.drag_feedback(),
+            Some(TagsGridDrag {
+                source: 0,
+                outline: 0,
+                target: None
+            })
+        );
+        state.pending.as_mut().unwrap().dragging = true;
+        state.drag_target = Some(2);
+        assert_eq!(state.drag_feedback().unwrap().target, Some(2));
+        state.window_ids[0].swap(0, 1);
+        state.cells[0].windows.swap(0, 1);
+        assert_eq!(state.drag_feedback().unwrap().outline, 1);
+        state.drag_target = Some(0);
+        assert_eq!(state.drag_feedback().unwrap().target, None);
+        state.drag_target = None;
+        assert_eq!(state.drag_feedback().unwrap().target, None);
+        state.sticky_windows.push(7);
+        assert_eq!(state.drag_feedback(), None);
+        state.sticky_windows.clear();
+        state.window_ids[0].retain(|win| *win != 7);
+        assert_eq!(state.drag_feedback(), None);
+    }
+
+    #[test]
+    fn dragging_into_the_already_selected_cell_updates_feedback_and_leaving_retires_it() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let monitor = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(monitor);
+        attach_window(&mut jwm, monitor, 42);
+        let mut overview = jwm.tags_overview_state(monitor);
+        overview.selected = 1;
+        overview.pending = Some(PendingCellPress {
+            cell: 0,
+            window: Some(42),
+            dragging: false,
+        });
+        let grid = tags_grid::grid_geometry(
+            jwm.system_ui_viewport().rect(),
+            overview.cells.len(),
+            overview.cols,
+        );
+        let [x, y] = crate::backend::compositor_common::layout_strip::center(grid.cells[1].cell);
+        jwm.features.system_ui = SystemUiState::TagsOverview(overview);
+        jwm.hover_tags_overview(&mut backend, f64::from(x), f64::from(y));
+        let current = jwm.features.system_ui.tags_overview().unwrap();
+        assert!(current.pending.unwrap().dragging);
+        assert_eq!(current.drag_feedback().unwrap().target, Some(1));
+        jwm.hover_tags_overview(&mut backend, -1., -1.);
+        assert_eq!(
+            jwm.features
+                .system_ui
+                .tags_overview()
+                .unwrap()
+                .drag_feedback()
+                .unwrap()
+                .target,
+            None
+        );
+    }
+
+    #[test]
+    fn cancelling_a_held_overview_press_ignores_its_release_and_keeps_the_views() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let monitor = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(monitor);
+        let key = attach_window(&mut jwm, monitor, 42);
+        let mut overview = jwm.tags_overview_state(monitor);
+        overview.selected = 1;
+        overview.selection_explicit = true;
+        overview.pending = Some(PendingCellPress {
+            cell: 0,
+            window: Some(42),
+            dragging: true,
+        });
+        overview.drag_target = Some(1);
+        jwm.features.system_ui = SystemUiState::TagsOverview(overview);
+        let views = jwm
+            .state
+            .monitor_order
+            .iter()
+            .map(|m| jwm.state.monitors[*m].get_active_tags())
+            .collect::<Vec<_>>();
+        jwm.confirm_tags_overview(&mut backend).unwrap();
+        jwm.digit_tags_overview(&mut backend, 2).unwrap();
+        jwm.move_tags_overview_selection(&mut backend, ExposeNavDirection::Right);
+        assert_eq!(jwm.features.system_ui.tags_overview().unwrap().selected, 1);
+        assert!(jwm.cancel_tags_overview_drag(&mut backend));
+        assert!(!jwm.cancel_tags_overview_drag(&mut backend));
+        jwm.release_tags_overview(&mut backend, 400., 200.).unwrap();
+        assert!(jwm.features.system_ui.is_tags_overview());
+        assert_eq!(jwm.state.clients[key].state.tags, 1);
+        assert!(
+            jwm.features
+                .system_ui
+                .tags_overview()
+                .unwrap()
+                .drag_feedback()
+                .is_none()
+        );
+        assert_eq!(
+            jwm.state
+                .monitor_order
+                .iter()
+                .map(|m| jwm.state.monitors[*m].get_active_tags())
+                .collect::<Vec<_>>(),
+            views
+        );
+    }
+
+    #[test]
+    fn held_digit_does_not_jump_after_a_focus_change_before_the_next_flush() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        attach_window(&mut jwm, left, 42);
+        let mut overview = jwm.tags_overview_state(left);
+        overview.pending = Some(PendingCellPress {
+            cell: 0,
+            window: Some(42),
+            dragging: true,
+        });
+        jwm.features.system_ui = SystemUiState::TagsOverview(overview);
+        jwm.state.sel_mon = Some(right);
+        jwm.digit_tags_overview(&mut backend, 1).unwrap();
+        assert!(jwm.features.system_ui.is_tags_overview());
+        assert_eq!(jwm.state.monitors[left].get_active_tags(), 1);
+        assert_eq!(jwm.state.monitors[right].get_active_tags(), 1);
+    }
+
+    #[test]
+    fn output_resize_before_release_revokes_the_drag_without_a_normal_refresh() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let monitor = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(monitor);
+        let key = attach_window(&mut jwm, monitor, 42);
+        let mut overview = jwm.tags_overview_state(monitor);
+        overview.selected = 1;
+        overview.selection_explicit = true;
+        overview.pending = Some(PendingCellPress {
+            cell: 0,
+            window: Some(42),
+            dragging: true,
+        });
+        let grid = tags_grid::grid_geometry(
+            jwm.system_ui_viewport().rect(),
+            overview.cells.len(),
+            overview.cols,
+        );
+        let [x, y] = crate::backend::compositor_common::layout_strip::center(grid.cells[1].cell);
+        jwm.features.system_ui = SystemUiState::TagsOverview(overview);
+        jwm.state.monitors[monitor].geometry.w_w -= 16;
+        jwm.release_tags_overview(&mut backend, f64::from(x), f64::from(y))
+            .unwrap();
+        assert!(jwm.features.system_ui.is_tags_overview());
+        assert!(
+            jwm.features
+                .system_ui
+                .tags_overview()
+                .unwrap()
+                .pending
+                .is_none()
+        );
+        assert_eq!(jwm.state.clients[key].state.tags, 1);
+    }
+
+    #[test]
     fn tags_overview_keyboard_move_crosses_displays_and_preserves_both_views() {
         let mut backend = LockSpyBackend::new();
         let mut jwm = jwm_on_two_monitors(&mut backend);
@@ -1042,6 +1436,8 @@ mod tests {
         assert_eq!(overview.targets[overview.selected], (right, 1));
         assert!(!overview.has_keyboard_source());
         assert!(overview.window_ids[overview.selected].contains(&42));
+        assert!(overview.just_transferred());
+        assert!(overview.caption().starts_with("Moved to Display"));
         assert_eq!(jwm.state.clients[key].mon, Some(right));
         assert_eq!(jwm.state.clients[key].state.tags, 0b010);
         assert_eq!(jwm.state.sel_mon, Some(left));
@@ -1050,6 +1446,47 @@ mod tests {
         jwm.confirm_tags_overview(&mut backend).unwrap();
         assert_eq!(jwm.state.sel_mon, Some(right));
         assert_eq!(jwm.state.monitors[right].get_active_tags(), 0b010);
+    }
+
+    #[test]
+    fn transfer_feedback_expires_on_navigation_or_a_replaced_client() {
+        for navigate in [true, false] {
+            let mut backend = LockSpyBackend::new();
+            let mut jwm = jwm_on_two_monitors(&mut backend);
+            let left = jwm.state.monitor_order[0];
+            jwm.state.sel_mon = Some(left);
+            let key = attach_window(&mut jwm, left, 42);
+            jwm.focus(&mut backend, Some(key)).unwrap();
+            let mut overview = jwm.tags_overview_state(left);
+            assert!(overview.move_selection(ExposeNavDirection::Right));
+            jwm.features.system_ui = SystemUiState::TagsOverview(overview);
+            jwm.move_focused_overview_window(&mut backend).unwrap();
+            jwm.refresh_tags_overview();
+            assert!(
+                jwm.features
+                    .system_ui
+                    .tags_overview()
+                    .unwrap()
+                    .just_transferred()
+            );
+            if navigate {
+                let grid = jwm.features.system_ui.tags_overview_mut().unwrap();
+                assert!(grid.move_selection(ExposeNavDirection::Left));
+                assert!(grid.move_selection(ExposeNavDirection::Right));
+            } else {
+                jwm.state.clients.remove(key);
+                let replacement = attach_window(&mut jwm, left, 42);
+                jwm.state.clients[replacement].state.tags = 2;
+                jwm.refresh_tags_overview();
+            }
+            assert!(
+                !jwm.features
+                    .system_ui
+                    .tags_overview()
+                    .unwrap()
+                    .just_transferred()
+            );
+        }
     }
 
     #[test]
@@ -1762,9 +2199,46 @@ mod tests {
     }
 
     #[test]
+    fn compact_columns_keep_the_aspect_based_row_count() {
+        for (w, h) in [
+            (1920, 1080),
+            (1280, 800),
+            (740, 650),
+            (1080, 1920),
+            (3440, 1440),
+        ] {
+            for count in 1..=31 {
+                let cols = grid_cols(count, [0, 0, w, h]) as usize;
+                let rows =
+                    count.div_ceil(expose_grid_cols(count, w as f32, h as f32).max(1) as usize);
+                assert_eq!(count.div_ceil(cols), rows);
+                assert!((cols - 1) * rows < count);
+            }
+        }
+        assert_eq!(grid_cols(9, [0, 0, 1280, 800]), 3);
+    }
+
+    #[test]
+    fn caption_names_only_a_live_drop_target_and_distinguishes_the_current_view() {
+        let mut state = TagsOverviewState::new(&[win_frame(7, 1, WORK)], 1, WORK, 9);
+        assert_eq!(state.caption(), "Workspace 1  ·  Current");
+        state.pending = Some(PendingCellPress {
+            cell: 0,
+            window: Some(7),
+            dragging: true,
+        });
+        state.drag_target = Some(1);
+        assert_eq!(state.caption(), "Move to Workspace 2");
+        state.cells[1].output_number = Some(1);
+        assert_eq!(state.caption(), "Move to Display 2 / Workspace 2");
+        state.drag_target = None;
+        assert!(!state.caption().starts_with("Move to"));
+    }
+
+    #[test]
     fn movement_clamps_at_the_grid_edges_instead_of_wrapping() {
         let mut state = TagsOverviewState::new(&[], 0b001, WORK, 9);
-        assert_eq!(state.cols, expose_grid_cols(9, 1920.0, 1080.0));
+        assert_eq!(state.cols, 3);
         let cols = state.cols as usize;
 
         assert!(

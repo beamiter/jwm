@@ -703,6 +703,8 @@ const fn shell_class(route: ShellRoute) -> &'static str {
         ShellRoute::Wallpaper => "shell-wallpaper",
         ShellRoute::Theme => "shell-theme",
         ShellRoute::AgentSessions => "shell-agents",
+        ShellRoute::LiveActivities => "shell-activities",
+        ShellRoute::RemoteControl => "shell-remote",
     }
 }
 
@@ -800,7 +802,7 @@ mod clock_tests {
         let probe = Label::new(None);
         let provider = gtk4::CssProvider::new();
         let css = crate::theme::font_rules("osifont", config.font_size);
-        provider.load_from_data(&format!("label {{ {css} }}"));
+        provider.load_from_string(&format!("label {{ {css} }}"));
         gtk4::style_context_add_provider_for_display(
             &probe.display(),
             &provider,

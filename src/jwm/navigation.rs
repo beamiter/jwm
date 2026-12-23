@@ -318,6 +318,12 @@ impl Jwm {
                 self.swap_clients_in_monitor(selected_client_key, target_key)?;
 
                 self.arrange(backend, self.state.sel_mon);
+                self.show_layout_exchange(
+                    backend,
+                    selected_client_key,
+                    target_key,
+                    crate::backend::api::LayoutPreviewKind::Swap,
+                );
                 if let Some(mon) = self.state.sel_mon {
                     self.broadcast_visible_window_states_on_monitor(backend, mon);
                     self.broadcast_monitor_bar_ipc(backend, mon);
@@ -480,6 +486,14 @@ impl Jwm {
             // by a width resize) must not override the new native geometry.
             self.clear_current_layout_resize();
             self.pop(backend, client_key);
+            if let Some(old_master) = first_tiled {
+                self.show_layout_exchange(
+                    backend,
+                    client_key,
+                    old_master,
+                    crate::backend::api::LayoutPreviewKind::Promote,
+                );
+            }
         }
         self.broadcast_monitor_bar_ipc(backend, sel_mon_key);
 
@@ -585,8 +599,8 @@ impl Jwm {
             return Ok(());
         };
 
-        // Nested hosts route input but cannot draw the switcher. Never
-        // install an invisible modal grab. Use the same guarded focus path.
+        // Hosts without a panel opt into direct focus to avoid an invisible
+        // modal grab. They still use the same guarded focus path.
         if backend.switcher_uses_direct_focus() {
             self.prepare_shell_interaction(backend, "window switcher")?;
             let entry = &entries[selected];
@@ -638,8 +652,22 @@ impl Jwm {
         // classes of a long MRU list cheap. A window without a desktop entry
         // keeps a `None` and its generic glyph — never a hole.
         let row_icons = entries.iter().map(switcher::switcher_row_icon).collect();
+        let viewport = self.system_ui_viewport();
+        let scale = backend
+            .compositor_control_center_scale(viewport)
+            .unwrap_or(1.);
+        let capacity = crate::backend::compositor_common::switcher_cards::capacity(
+            viewport.width as f32 / scale,
+        );
         self.features.system_ui = crate::jwm::features::SystemUiState::switcher_with_icons(
-            kind, rows, row_icons, selected,
+            ListKind::SwitcherCards {
+                application_only: kind == ListKind::ApplicationSwitcher,
+                capacity,
+                decision: None,
+            },
+            rows,
+            row_icons,
+            selected,
         );
         self.sync_system_ui(backend);
 

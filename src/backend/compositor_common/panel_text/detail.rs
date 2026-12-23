@@ -239,15 +239,15 @@ impl Detail {
 /// The selected visible row is the only legal source for an enlarged
 /// icon. A missing decode, a scrolled-off selection or a replaced band
 /// immediately falls back to text.
-pub(crate) fn selected_image<T: Copy>(
+pub(crate) fn selected_image<T: Clone>(
     overlay: &SystemUiOverlay,
     layout: &panel::PanelContents,
     icons: Option<&[Option<String>]>,
-    cache: &row_icons::RowIconCache<(T, u32, u32)>,
-) -> Option<(T, u32, u32)> {
+    cache: &row_icons::RowIconCache<T>,
+) -> Option<T> {
     layout.detail_frame?;
     let key = icons?.get(overlay.selected?)?.as_deref()?;
-    cache.get(key).copied()
+    cache.get(key).cloned()
 }
 
 #[cfg(test)]

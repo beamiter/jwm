@@ -1041,10 +1041,12 @@ pub enum ShellRoute {
     Wallpaper,
     Theme,
     AgentSessions,
+    LiveActivities,
+    RemoteControl,
 }
 
 impl ShellRoute {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Hub,
         Self::Applications,
         Self::Notifications,
@@ -1053,6 +1055,8 @@ impl ShellRoute {
         Self::Wallpaper,
         Self::Theme,
         Self::AgentSessions,
+        Self::LiveActivities,
+        Self::RemoteControl,
     ];
 
     /// Wire code shared with the window manager. Kept explicit rather than
@@ -1069,6 +1073,8 @@ impl ShellRoute {
             Self::Wallpaper => 5,
             Self::Theme => 6,
             Self::AgentSessions => 7,
+            Self::LiveActivities => 8,
+            Self::RemoteControl => 9,
         }
     }
 
@@ -1083,6 +1089,8 @@ impl ShellRoute {
             5 => Some(Self::Wallpaper),
             6 => Some(Self::Theme),
             7 => Some(Self::AgentSessions),
+            8 => Some(Self::LiveActivities),
+            9 => Some(Self::RemoteControl),
             _ => None,
         }
     }
@@ -1099,6 +1107,8 @@ impl ShellRoute {
             Self::Wallpaper => "wallpaper",
             Self::Theme => "theme",
             Self::AgentSessions => "agent_sessions",
+            Self::LiveActivities => "live_activities",
+            Self::RemoteControl => "remote_control",
         }
     }
 
@@ -1135,6 +1145,8 @@ impl ShellRoute {
             Self::Wallpaper => "Wallpaper",
             Self::Theme => "Theme",
             Self::AgentSessions => "Agent sessions",
+            Self::LiveActivities => "Live activities",
+            Self::RemoteControl => "Remote control",
         }
     }
 
@@ -1150,14 +1162,16 @@ impl ShellRoute {
             Self::Calendar => Self::Wallpaper,
             Self::Wallpaper => Self::Theme,
             Self::Theme => Self::AgentSessions,
-            Self::AgentSessions => Self::Hub,
+            Self::AgentSessions => Self::LiveActivities,
+            Self::LiveActivities => Self::RemoteControl,
+            Self::RemoteControl => Self::Hub,
         }
     }
 
     #[must_use]
     pub const fn previous(self) -> Self {
         match self {
-            Self::Hub => Self::AgentSessions,
+            Self::Hub => Self::RemoteControl,
             Self::Applications => Self::Hub,
             Self::Notifications => Self::Applications,
             Self::Clipboard => Self::Notifications,
@@ -1165,6 +1179,8 @@ impl ShellRoute {
             Self::Wallpaper => Self::Calendar,
             Self::Theme => Self::Wallpaper,
             Self::AgentSessions => Self::Theme,
+            Self::LiveActivities => Self::AgentSessions,
+            Self::RemoteControl => Self::LiveActivities,
         }
     }
 }
@@ -2324,10 +2340,10 @@ mod tests {
         // rather than a bar that opens the wrong page.
         assert_eq!(
             ShellRoute::ALL.map(ShellRoute::code),
-            [0, 1, 2, 3, 4, 5, 6, 7],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
             "wire codes must not move"
         );
-        assert_eq!(ShellRoute::from_code(8), None);
+        assert_eq!(ShellRoute::from_code(10), None);
         assert_eq!(ShellRoute::from_code(7), Some(ShellRoute::AgentSessions));
         assert_eq!(ShellRoute::from_code(6), Some(ShellRoute::Theme));
         assert_eq!(ShellRoute::default(), ShellRoute::Hub);

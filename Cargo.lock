@@ -2830,6 +2830,7 @@ dependencies = [
  "str0m",
  "subtle",
  "tempfile",
+ "tiny-skia",
  "toml",
  "toml_edit",
  "tracing",

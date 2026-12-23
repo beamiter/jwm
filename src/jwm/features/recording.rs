@@ -118,6 +118,8 @@ impl RecordingFileIdentity {
 pub struct RecordingState {
     /// 录制是否激活
     pub active: bool,
+    /// Identity for pending UI confirmations, including repeated runs to the same file.
+    pub(super) activity_started: Option<std::time::Instant>,
     /// Audio intent for this submitted session, independent of later config.
     /// Availability fallback and asynchronous stop do not prove device ownership.
     pub(crate) audio_requested: bool,
@@ -173,6 +175,7 @@ impl RecordingState {
     /// 开始录制
     pub fn start(&mut self, output_path: String) {
         self.active = true;
+        self.activity_started = Some(std::time::Instant::now());
         self.audio_requested = false;
         self.output_path = Some(output_path);
         self.segments.clear();

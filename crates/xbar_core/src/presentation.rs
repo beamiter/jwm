@@ -899,8 +899,11 @@ impl PresentationLabels {
     /// supplies a blank override.
     #[must_use]
     pub fn shell_route(&self, route: ShellRoute) -> &str {
-        if route == ShellRoute::AgentSessions {
-            return "🤖";
+        match route {
+            ShellRoute::AgentSessions => return "🤖",
+            ShellRoute::LiveActivities => return "◉",
+            ShellRoute::RemoteControl => return "⇄",
+            _ => {}
         }
         let index = route.code() as usize;
         self.shell_routes

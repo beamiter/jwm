@@ -763,6 +763,15 @@ macro_rules! delegate_compositor_capabilities {
                     overlay.window_preview = overlay.window_preview
                         .and_then(|window| self.ids.x11(window).ok())
                         .map(|xid| WindowId::from_raw(u64::from(xid)));
+                    // MRU rows keep their positions even if a client vanishes.
+                    // Never treat a policy WindowId as an XID for a texture.
+                    if let Some(strip) = &mut overlay.switcher {
+                        for card in &mut strip.cards {
+                            card.window = card.window
+                                .and_then(|window| self.ids.x11(window).ok())
+                                .map(|xid| WindowId::from_raw(u64::from(xid)));
+                        }
+                    }
                 }
                 // The compositor keys its window textures by XID and never
                 // sees a WindowId — expose crosses this boundary
@@ -910,6 +919,20 @@ macro_rules! delegate_compositor_capabilities {
                 self.compositor.as_ref().is_some_and(|c| c.workspace_swipe_active())
             }
 
+            fn compositor_reset_window_reflow(&mut self, window: WindowId) {
+                if let Ok(xid) = self.ids.x11(window)
+                    && let Some(compositor) = self.compositor.as_mut()
+                {
+                    compositor.reset_window_reflow(xid);
+                }
+            }
+
+            fn compositor_set_layout_preview(&mut self, preview: crate::backend::api::LayoutPreview) {
+                if let Some(compositor) = self.compositor.as_mut() {
+                    compositor.set_layout_preview(preview);
+                }
+            }
+
             fn compositor_set_snap_preview(&mut self, preview: Option<(f32, f32, f32, f32)>) {
                 if let Some(compositor) = self.compositor.as_mut() {
                     compositor.set_snap_preview(preview);
@@ -991,6 +1014,10 @@ macro_rules! delegate_compositor_capabilities {
                         compositor.set_overview_selection(x11_window);
                     }
                 }
+            }
+
+            fn compositor_set_expose_search(&mut self, search: Option<crate::backend::api::ExposeSearch>) {
+                if let Some(compositor) = self.compositor.as_mut() { compositor.set_expose_search(search); }
             }
 
             fn compositor_set_expose_shelf(&mut self,shelf:Option<std::sync::Arc<crate::backend::compositor_common::expose::shelf::Shelf>>) {
@@ -1236,6 +1263,17 @@ macro_rules! delegate_compositor_capabilities {
                     compositor
                         .add_window(x11_window, geometry.x, geometry.y, geometry.w, geometry.h);
                 }
+            }
+
+            fn compositor_set_dock_group(&mut self, mut group: Option<crate::backend::api::DockGroupPreview>) {
+                if let Some(group)=group.as_mut() {
+                    group.windows.retain_mut(|item| {
+                        if let Ok(id)=self.ids.x11(item.window) {
+                            item.window=WindowId::from_raw(u64::from(id));true
+                        } else {false}
+                    });
+                }
+                if let Some(compositor)=self.compositor.as_mut() {compositor.set_dock_group(group);}
             }
 
             fn compositor_set_minimized_preview_edge(&mut self, edge: xbar_core::placement::BarEdge) {

@@ -460,7 +460,7 @@ impl Jwm {
             return;
         }
         let now = Instant::now();
-        let overrides = self
+        let overrides: HashMap<ClientKey, Rect> = self
             .animations
             .active
             .iter()
@@ -468,6 +468,11 @@ impl Jwm {
             .collect();
         self.sync_terminal_slide_clip(backend);
         self.sync_window_groups(backend);
+        for key in overrides.keys() {
+            if let Some(client) = self.state.clients.get(*key) {
+                backend.compositor_reset_window_reflow(client.win);
+            }
+        }
         let scene = self.build_compositor_scene(backend, &overrides);
         let focused = self
             .get_selected_client_key()
@@ -668,12 +673,15 @@ impl Jwm {
         for (&key, anim) in &self.animations.active {
             let (rect, done) = anim.sample(now);
 
-            if self.state.clients.get(key).is_none() {
+            let Some(client) = self.state.clients.get(key) else {
                 completed.push(key);
                 continue;
-            }
+            };
 
             if composited {
+                // This includes the last sample. The next static scene then
+                // starts from the exact endpoint, with no spring tail.
+                backend.compositor_reset_window_reflow(client.win);
                 // Store visual override — compositor draws at interpolated position.
                 // Real window is already at the target position (set by resizeclient).
                 visual_overrides.insert(key, rect);

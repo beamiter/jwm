@@ -359,6 +359,15 @@ impl Jwm {
         } else {
             self.arrange(backend, None);
         }
+        if let Some(origin) = source_mon {
+            self.animate_layout_arrival(
+                backend,
+                client_key,
+                origin,
+                target_mon_key,
+                preserve_drop_geometry,
+            );
+        }
         if is_hidden && let Err(error) = self.persist_minimized_restore_state(backend, client_key) {
             warn!("could not refresh minimized restore state after sendmon: {error}");
         }

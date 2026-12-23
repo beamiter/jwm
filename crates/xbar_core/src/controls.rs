@@ -189,6 +189,8 @@ impl ControlSpec {
                 ShellRoute::Wallpaper => "Wallpaper",
                 ShellRoute::Theme => "Theme settings",
                 ShellRoute::AgentSessions => "Agent sessions",
+                ShellRoute::LiveActivities => "Live activities",
+                ShellRoute::RemoteControl => "Remote control",
             },
             NodeId::LiveActivity => "Live activity",
             NodeId::Background => "Status bar",

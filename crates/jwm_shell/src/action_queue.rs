@@ -11,17 +11,19 @@ use xbar_core::{
     desktop_shell::{MAX_SHELL_OUTPUTS, ShellSnapshot},
 };
 
-const LIMIT: usize = MAX_SHELL_OUTPUTS * (xbar_core::model::MAX_MODEL_MINIMIZED_WINDOWS + 3);
+const LIMIT: usize = MAX_SHELL_OUTPUTS * (xbar_core::model::MAX_MODEL_MINIMIZED_WINDOWS + 4);
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Key {
     Level(i32, u64, bool),
     Geometry(i32, u64, Option<WindowToken>),
+    TaskPreview(i32, u64),
 }
 fn key(message: &ActionMessage) -> Option<Key> {
     let (output, identity, Action::Bound { action, .. }) = message else {
         return None;
     };
     match action.as_ref() {
+        Action::PreviewTask { .. } => Some(Key::TaskPreview(*output, *identity)),
         Action::Level { audio, .. } => Some(Key::Level(*output, *identity, *audio)),
         Action::Model(UserAction::SetDockGeometry { window, .. }) => {
             Some(Key::Geometry(*output, *identity, *window))
@@ -105,6 +107,46 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn task_hover_coalesces_per_output_without_replacing_clicks() {
+        let message = |output, visible| {
+            (
+                output,
+                7,
+                Action::Bound {
+                    session: 10,
+                    generation: 12,
+                    action: Box::new(Action::PreviewTask {
+                        id: 1,
+                        incarnation: 4,
+                        geometry: Default::default(),
+                        visible,
+                    }),
+                },
+            )
+        };
+        let mut queue = LatestActions::default();
+        assert!(queue.push(message(0, true)));
+        assert!(queue.push(message(1, true)));
+        assert!(queue.push(message(0, false)));
+        assert!(!queue.push((
+            0,
+            7,
+            Action::Bound {
+                session: 10,
+                generation: 12,
+                action: Box::new(Action::FocusWindow {
+                    id: 1,
+                    incarnation: 4
+                })
+            }
+        )));
+        let actual = [queue.pop().unwrap(), queue.pop().unwrap()];
+        assert!(actual.contains(&message(0, false)));
+        assert!(actual.contains(&message(1, true)));
+        assert!(queue.pop().is_none());
+    }
+
     #[test]
     fn high_rate_motion_keeps_final_target_without_filling_click_queue() {
         let mut queue = LatestActions::default();

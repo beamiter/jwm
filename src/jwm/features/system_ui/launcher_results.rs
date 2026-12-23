@@ -283,6 +283,9 @@ impl SystemUiState {
                     }
                     ShellHubRoute::Music => "Browse your music library and control playback.",
                     ShellHubRoute::Video => "Browse your video library and open the player.",
+                    ShellHubRoute::LiveActivities => {
+                        "Review recording, sharing, agent sessions, media and focus modes."
+                    }
                 };
                 (
                     "Setting",

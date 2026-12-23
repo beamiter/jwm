@@ -5753,6 +5753,18 @@ impl CompositorWorkspaceEffects for UdevBackend {
             .is_some_and(|c| c.workspace_swipe_active())
     }
 
+    fn compositor_reset_window_reflow(&mut self, window: WindowId) {
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.reset_window_reflow(window.raw());
+        }
+    }
+
+    fn compositor_set_layout_preview(&mut self, preview: crate::backend::api::LayoutPreview) {
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.set_layout_preview(preview);
+        }
+    }
+
     fn compositor_set_snap_preview(&mut self, preview: Option<(f32, f32, f32, f32)>) {
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.set_snap_preview(preview);
@@ -5819,6 +5831,13 @@ impl CompositorWorkspaceEffects for UdevBackend {
     fn compositor_set_overview_selection(&mut self, window: WindowId) {
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.set_overview_selection(window.raw());
+            self.request_render();
+        }
+    }
+
+    fn compositor_set_expose_search(&mut self, search: Option<crate::backend::api::ExposeSearch>) {
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.set_expose_search(search);
             self.request_render();
         }
     }
@@ -5988,6 +6007,13 @@ impl CompositorWindowEffects for UdevBackend {
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.set_minimized_preview_edge(edge);
         }
+    }
+
+    fn compositor_set_dock_group(&mut self, group: Option<crate::backend::api::DockGroupPreview>) {
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.set_dock_group(group);
+        }
+        self.request_render();
     }
 
     fn compositor_set_minimized_window_preview(

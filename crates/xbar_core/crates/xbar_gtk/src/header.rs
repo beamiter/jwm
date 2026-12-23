@@ -35,6 +35,25 @@ impl TextMeasurer for Measure {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActivityTarget {
+    kind: xbar_core::LiveActivityKind,
+    player: Option<String>,
+    title: Option<String>,
+}
+
+fn activity_target(feed: &xbar_core::LiveActivityFeed) -> Option<ActivityTarget> {
+    let kind = feed.clone().into_queue().primary()?.kind;
+    let media = (kind == xbar_core::LiveActivityKind::MediaPlaying)
+        .then_some(feed.media.as_ref())
+        .flatten();
+    Some(ActivityTarget {
+        kind,
+        player: media.and_then(|media| media.player.clone()),
+        title: media.and_then(|media| media.title.clone()),
+    })
+}
+
 struct State {
     root: gtk4::Fixed,
     engine: LayoutEngine<Measure>,
@@ -50,6 +69,11 @@ struct State {
     font: gtk4::pango::FontDescription,
     opacity: Option<f64>,
     translucent: bool,
+    activity_watcher: Option<xbar_core::LiveActivityWatcher>,
+    activity_queue: xbar_core::LiveActivityQueue,
+    activity_target: Option<ActivityTarget>,
+    activity_press: Option<Option<ActivityTarget>>,
+    last_activity_refresh: Instant,
     theme_watcher: xbar_core::theme_inheritance::ThemeWatcher,
     semantic_theme: Option<xbar_core::theme_inheritance::ThemeUpdate>,
     last_theme_refresh: Instant,
@@ -96,6 +120,11 @@ impl HeaderSurface {
             theme_watcher: xbar_core::theme_inheritance::ThemeWatcher::start(
                 theme.theme_override.clone(),
             ),
+            activity_watcher: None,
+            activity_queue: Default::default(),
+            activity_target: None,
+            activity_press: None,
+            last_activity_refresh: Instant::now(),
             semantic_theme: None,
             last_theme_refresh: Instant::now(),
             inherited_font_base: theme.inherited_font_base.clone(),
@@ -147,6 +176,9 @@ impl HeaderSurface {
                     state
                         .interaction
                         .press(&scene, Point::new(x as f32, y as f32));
+                    state.activity_press = (gesture.current_button() == 3
+                        && state.interaction.pressed() == Some(NodeId::LiveActivity))
+                    .then(|| state.activity_target.clone());
                     gesture.set_state(gtk4::EventSequenceState::Claimed);
                     state.render();
                 }
@@ -168,6 +200,15 @@ impl HeaderSurface {
                         },
                     )
                 });
+                let action = if state
+                    .activity_press
+                    .take()
+                    .is_some_and(|target| target != state.activity_target)
+                {
+                    None
+                } else {
+                    action
+                };
                 let dispatch = state.dispatch.clone();
                 state.render();
                 drop(state);
@@ -244,8 +285,10 @@ impl HeaderSurface {
                 };
                 let mut state = state.borrow_mut();
                 let theme_changed = state.refresh_theme();
+                let activity_changed = state.refresh_activity();
                 let size = state.size();
                 if theme_changed
+                    || activity_changed
                     || state
                         .scene
                         .as_ref()
@@ -263,6 +306,19 @@ impl HeaderSurface {
     }
     pub fn sync(&self, snapshot: &BarSnapshot, transport: Option<&xbar_core::SharedTransport>) {
         let mut state = self.0.borrow_mut();
+        let managed = transport.is_some() && snapshot.wm_available;
+        let session_changed = state
+            .snapshot
+            .as_ref()
+            .is_some_and(|old| old.wm_session_id != snapshot.wm_session_id);
+        if !managed || session_changed {
+            state.activity_watcher = None;
+            state.activity_queue = Default::default();
+            state.activity_target = None;
+        }
+        if managed && state.activity_watcher.is_none() {
+            state.activity_watcher = Some(xbar_core::LiveActivityWatcher::start());
+        }
         state.transport = transport.cloned();
         state.snapshot = Some(snapshot.clone());
         state.render();
@@ -284,6 +340,25 @@ impl HeaderSurface {
 }
 
 impl State {
+    fn refresh_activity(&mut self) -> bool {
+        let Some(watcher) = self.activity_watcher.as_ref() else {
+            return false;
+        };
+        if self.last_activity_refresh.elapsed() >= Duration::from_millis(700) {
+            watcher.request_refresh();
+            self.last_activity_refresh = Instant::now();
+        }
+        if let Some(feed) = watcher.take_feed() {
+            self.activity_target = activity_target(&feed);
+            let next = feed.into_queue();
+            if self.activity_queue != next {
+                self.activity_queue = next;
+                return true;
+            }
+        }
+        false
+    }
+
     fn refresh_theme(&mut self) -> bool {
         if self.last_theme_refresh.elapsed() >= Duration::from_secs(1) {
             self.theme_watcher.request_refresh();
@@ -361,6 +436,13 @@ impl State {
         } else {
             scene.adapt_text_to_background(view.theme, snapshot.wallpaper_luminance, opacity);
         }
+        scene.add_live_activity_with_state(
+            &self.activity_queue,
+            view.theme,
+            semantic.map(|theme| theme.tokens),
+            &self.interaction,
+            self.engine.config().font_size,
+        );
         if let Some(transport) = &self.transport {
             transport.report_header(snapshot.view(), &scene);
         }
@@ -519,9 +601,24 @@ impl State {
                 .chain(presentation.client_name.iter())
                 .chain(presentation.status.iter())
                 .find(|control| control.id == hit.id);
-            let tooltip = control.map_or_else(|| label.clone(), |control| control.tooltip_text());
+            let activity_label = (hit.id == NodeId::LiveActivity).then(|| {
+                self.activity_queue.primary().map_or_else(
+                    || label.clone(),
+                    |item| {
+                        format!(
+                            "{} · {} active · Open live activities",
+                            item.accessible_label,
+                            self.activity_queue.items().len()
+                        )
+                    },
+                )
+            });
+            let tooltip = activity_label.clone().unwrap_or_else(|| {
+                control.map_or_else(|| label.clone(), |control| control.tooltip_text())
+            });
             let accessible_label =
                 control.map_or_else(|| label.clone(), |control| control.accessible_label());
+            let accessible_label = activity_label.unwrap_or(accessible_label);
             button.set_tooltip_text(Some(&tooltip));
             button.update_property(&[gtk4::accessible::Property::Label(&accessible_label)]);
             button.set_size_request(
@@ -564,4 +661,32 @@ fn color(value: Rgba) -> String {
         (value.blue.clamp(0.0, 1.0) * 255.0).round() as u8,
         value.alpha.clamp(0.0, 1.0)
     )
+}
+
+#[cfg(test)]
+mod activity_target_tests {
+    use super::*;
+    #[test]
+    fn shortcut_identity_tracks_player_track_and_primary_kind() {
+        let mut feed = xbar_core::LiveActivityFeed {
+            media: Some(xbar_core::model::MediaState {
+                playback: xbar_core::model::MediaPlayback::Playing,
+                player: Some("one".into()),
+                title: Some("Track".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let first = activity_target(&feed);
+        feed.media.as_mut().unwrap().player = Some("two".into());
+        assert_ne!(activity_target(&feed), first);
+        let second = activity_target(&feed);
+        feed.media.as_mut().unwrap().title = Some("Other".into());
+        assert_ne!(activity_target(&feed), second);
+        feed.snapshot.recording_active = true;
+        let recording = activity_target(&feed);
+        feed.snapshot.recording_elapsed_secs = Some(10);
+        assert_eq!(activity_target(&feed), recording);
+        assert_ne!(recording, first);
+    }
 }

@@ -5864,6 +5864,10 @@ mod key_ops {
             Ok(())
         }
 
+        fn modal_key_release_needs_grab(&self) -> bool {
+            true
+        }
+
         fn ungrab_keyboard(&self) -> Result<(), BackendError> {
             self.conn.ungrab_keyboard(x11rb::CURRENT_TIME)?;
             self.conn.flush()?;

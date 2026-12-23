@@ -2,7 +2,7 @@ use super::render::transform_for_encoded_srgb;
 use super::*;
 use crate::backend::api::ExposeNavDirection;
 use crate::backend::compositor_common::expose::{
-    brightened_title_ink, expose_grid_cols, expose_label_rect, move_expose_selection,
+    brightened_title_ink, expose_grid_cols, move_expose_selection,
 };
 use crate::backend::compositor_common::ui_theme;
 use crate::backend::compositor_common::window_tabs;
@@ -136,7 +136,7 @@ impl WaylandCompositor {
             tail_domain::TailOverlayClass::Expose.domain(),
             tail_domain::TailOverlayDomain::CommonLinearAware
         );
-        if self.expose_entries.is_empty() || self.expose_opacity <= 0.0 {
+        if (!self.expose_active && self.expose_entries.is_empty()) || self.expose_opacity <= 0.0 {
             return;
         }
         // Entry changes arrive without GL access (`set_expose_mode` only
@@ -408,7 +408,7 @@ impl WaylandCompositor {
     /// hit-testing is untouched — the click path still sees only the entry
     /// geometry. Cells whose in-flight thumbnail is still narrower than the
     /// rasterised label draw nothing until they settle
-    /// ([`expose_label_rect`]).
+    /// (including a narrow client’s caption).
     ///
     /// The hovered cell's label draws twice: the normal ink first, then its
     /// brighter copy (rasterised lazily by [`Self::ensure_expose_bright_title`]
@@ -454,7 +454,7 @@ impl WaylandCompositor {
                     continue;
                 }
                 let (x, y, w, h) = expose_thumb_rect(entry, hover_scale);
-                let Some([lx, ly, lw, lh]) = expose_label_rect(x, y, w, h, tw as f32, th as f32)
+                let Some([lx, ly, lw, lh]) = entry.caption([x, y, w, h], [tw as f32, th as f32])
                 else {
                     continue;
                 };
@@ -477,6 +477,29 @@ impl WaylandCompositor {
                     gl.BindTexture(ffi::TEXTURE_2D, bright);
                     self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
                     gl.Uniform1f(text_opacity, opacity);
+                }
+            }
+            if self.expose_active
+                && self.expose_search.is_some()
+                && let Some(&(texture, w, h)) = self.expose_title_textures.last()
+                && texture != 0
+            {
+                let config = crate::config::CONFIG.load();
+                let size = compositor_font::ui_font_pixel_size(config.system_ui_font());
+                if let Some(bar) = crate::backend::compositor_common::expose::search::SearchBar::new(
+                    [0., 0., self.screen_w as f32, self.screen_h as f32],
+                    size,
+                ) {
+                    self.set_rect_uniform(
+                        gl,
+                        text_rect,
+                        bar.rect[0],
+                        bar.rect[1],
+                        w as f32,
+                        h as f32,
+                    );
+                    gl.BindTexture(ffi::TEXTURE_2D, texture);
+                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
                 }
             }
             if self.expose_active
@@ -559,7 +582,7 @@ impl WaylandCompositor {
             return;
         }
         let entry = &self.expose_entries[index];
-        let budget = window_tabs::title_budget(entry.target_w);
+        let budget = entry.title_budget();
         let ui = ui_theme::palette();
         let config = crate::config::CONFIG.load();
         let font = config.system_ui_font();
@@ -676,7 +699,7 @@ impl WaylandCompositor {
             // long for even the ellipsis, or a failed upload all draw
             // nothing rather than an empty box.
             let mut slot = (0u32, 0u32, 0u32);
-            let budget = window_tabs::title_budget(entry.target_w);
+            let budget = entry.title_budget();
             let text = &entry.title;
             if !text.is_empty() {
                 let (pixels, w, h) = crate::backend::compositor_common::expose::label::raster(
@@ -734,6 +757,9 @@ impl WaylandCompositor {
             }
             cache.push(slot);
         }
+        for (entry, &(_, w, h)) in self.expose_entries.iter_mut().zip(&cache) {
+            entry.label_size = [w as f32, h as f32];
+        }
         self.expose_title_bright_textures = vec![None; cache.len()];
         if let Some(shelf) = &self.expose_shelf {
             for (pixels, w, h) in shelf.labels(font, size) {
@@ -742,6 +768,18 @@ impl WaylandCompositor {
                         .unwrap_or((0, 0, 0)),
                 );
             }
+        }
+        if let Some(search) = &self.expose_search
+            && let Some(bar) = crate::backend::compositor_common::expose::search::SearchBar::new(
+                [0., 0., self.screen_w as f32, self.screen_h as f32],
+                size,
+            )
+        {
+            let (pixels, w, h) = bar.raster(search, font);
+            cache.push(
+                unsafe { super::render::upload_toast_texture(gl, &pixels, w, h) }
+                    .unwrap_or((0, 0, 0)),
+            );
         }
         self.expose_title_textures = cache;
     }
@@ -755,7 +793,42 @@ impl WaylandCompositor {
     /// The border program's `u_scene_linear` tracks the bound target via
     /// `sync_overlay_color_domain`, so this draw needs no per-route branch;
     /// the domain table pins the class as common-linear-aware.
-    pub(crate) fn render_snap_preview(&self, gl: &ffi::Gles2, projection: &[f32; 16]) {
+    pub(crate) fn render_snap_preview(
+        &mut self,
+        gl: &ffi::Gles2,
+        projection: &[f32; 16],
+        scene_linear: bool,
+    ) {
+        if self.layout_preview.active() && self.layout_preview_blocked() {
+            self.clear_snap_preview_immediate();
+        }
+        // The cache is retired on the first GL frame after clearing intent.
+        self.layout_preview.refresh_badge(
+            |pixels, w, h| unsafe {
+                let mut texture = 0;
+                gl.GenTextures(1, &mut texture);
+                if texture == 0 {
+                    return None;
+                }
+                gl.ActiveTexture(ffi::TEXTURE0);
+                gl.BindTexture(ffi::TEXTURE_2D, texture);
+                gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MIN_FILTER, ffi::LINEAR as i32);
+                gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MAG_FILTER, ffi::LINEAR as i32);
+                gl.TexImage2D(
+                    ffi::TEXTURE_2D,
+                    0,
+                    ffi::RGBA as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    ffi::RGBA,
+                    ffi::UNSIGNED_BYTE,
+                    pixels.as_ptr().cast(),
+                );
+                Some(texture)
+            },
+            |texture| unsafe { gl.DeleteTextures(1, &texture) },
+        );
         debug_assert_eq!(
             tail_domain::TailOverlayClass::SnapPreview.domain(),
             tail_domain::TailOverlayDomain::CommonLinearAware
@@ -779,6 +852,50 @@ impl WaylandCompositor {
 
         if self.capture_selection_active {
             self.render_capture_veil(gl, projection, x, y, w, h, self.snap_preview_opacity, false);
+            return;
+        }
+
+        if self.layout_preview.active() {
+            unsafe {
+                self.bind_quad_vao(gl);
+                gl.UseProgram(self.border_program);
+                self.set_projection_uniform(gl, self.border_uniforms.projection, projection);
+                for control in self.layout_preview.controls(
+                    [x, y, w, h],
+                    self.snap_preview_color,
+                    self.snap_preview_opacity,
+                    self.corner_radius,
+                ) {
+                    self.paint_panel_control(gl, control);
+                }
+                if let Some((texture, rect)) = self.layout_preview.badge([x, y, w, h]) {
+                    self.use_sysui_text_program(gl, scene_linear);
+                    let p = self.sysui_text_program;
+                    self.set_projection_uniform(
+                        gl,
+                        super::get_uniform_loc(gl, p, "u_projection"),
+                        projection,
+                    );
+                    gl.Uniform1i(super::get_uniform_loc(gl, p, "u_texture"), 0);
+                    gl.Uniform1f(
+                        super::get_uniform_loc(gl, p, "u_opacity"),
+                        self.snap_preview_opacity,
+                    );
+                    self.set_rect_uniform(
+                        gl,
+                        super::get_uniform_loc(gl, p, "u_rect"),
+                        rect[0],
+                        rect[1],
+                        rect[2],
+                        rect[3],
+                    );
+                    gl.ActiveTexture(ffi::TEXTURE0);
+                    gl.BindTexture(ffi::TEXTURE_2D, texture);
+                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                }
+                gl.BindVertexArray(0);
+                gl.UseProgram(0);
+            }
             return;
         }
 

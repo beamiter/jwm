@@ -67,45 +67,48 @@ switches to the previous window in this group. Use
 `jwm-tool msg application_switcher --args '{"value":-1}'` to jump to the
 oldest one. Both gestures report `window_switcher` to existing panel clients.
 
-The nested `wayland-winit` and `wayland-x11` hosts do not draw a switcher
-panel. Both shortcuts switch immediately on each press there. No invisible
-panel takes the keyboard or pointer, and releasing the modifier does
-not switch again.
+The nested `wayland-winit` and `wayland-x11` hosts show the same keyboard
+switcher panel. Pressing Tab while holding the modifier changes the
+highlight. Focus changes when the modifier is released or a selection is
+confirmed.
 
-## The list
+## Window cards
 
-Rows are the most-recently-used windows, the monitor in front of you
-first — the same order the [launcher's window list](launcher.md) uses. A
-row leads with the window's application icon, resolved from its class then
-instance (via `StartupWMClass`) through the same cached resolver the launcher
-uses. When available, the generic window glyph holds the spot until
-the application icon appears. Without an icon font, the window title
-remains readable on its own. The class follows when it adds information,
-and a `screen N` marker identifies windows on other displays.
+The keyboard switcher presents a horizontal page of window cards. The page
+contains up to five cards, adapting to the output width, density and font.
+A 740-pixel window normally fits three cards, while a narrow window or a
+large font can use one. The header shows the total window count. Home,
+End and the page keys reach entries beyond the current page.
 
-The keyboard switcher header shows the total window count. In either
-keyboard switcher the first nine fully visible rows have shortcuts
-`1` through `9`. Small panels can hide the numbers to leave more room
-for titles. The shortcuts still work.
+Cards keep the most-recently-used order, with the selected monitor first.
+This matches the [launcher's window list](launcher.md). Each card shows a
+live window preview when available, its title, application name and numbered
+shortcut. Cards from another monitor include its screen number.
+Applications with several windows show a position such as `2 / 5`
+within that application's eligible windows. These positions describe the
+existing MRU order. The App Windows shortcut limits the same presentation
+to the current application.
 
-A window earns a row only on an unlocked monitor and when it meets the
-following conditions.
+Application icons use the launcher's cached resolver, checking class and
+instance through `StartupWMClass`. A letter holds the icon's place while
+it loads. Keyboard labels and fallback initials require no icon font.
+The selected card has an accent border and a moving underline. Card bounds
+and pointer targets stay fixed when the highlight changes.
 
-- not [swallowed](../README.md) by its terminal;
-- not shell chrome: a managed dock or panel (`_NET_WM_WINDOW_TYPE_DOCK`,
-  such as polybar or tint2) or a desktop icon layer
-  (`_NET_WM_WINDOW_TYPE_DESKTOP`) never gets a row, just as it gets no tile in
-  the tags overview and no slot in the minimized Dock. Such a window sits on
-  every tag at the tail of the MRU order, which is exactly where
-  `Alt+Shift+Tab` starts, so committing would otherwise focus the bar;
-- sticky, or on one of its monitor's active tags — a scratchpad parked on
-  no tag drops out.
+An unreadable or unavailable preview keeps its card and metadata. A window
+that no longer qualifies loses its old title, icon and pixels and becomes
+an unavailable entry. Very small viewports use the ordinary list. Touchpad
+switcher gestures retain their existing presentation and navigation.
 
-Minimized windows keep their rows: they interleave with the visible ones
-in MRU order, carry a `[minimised]` marker, and picking one restores it —
-through the same transition the launcher and the Dock use — before it is
-focused. When the window behind the current one in MRU order is minimized,
-a single tap of `Alt+Tab` therefore restores it; that is intended.
+A window qualifies when it belongs to an unlocked monitor, is sticky or on
+an active tag, and has not been [swallowed](../README.md) by its terminal.
+Managed docks, desktop layers and scratchpads parked on no tag are omitted.
+
+Minimized windows interleave with visible ones in MRU order. A card shows
+a Minimized badge and an application icon where available. Its window
+stays minimized while browsing. Confirming it restores and focuses the
+window through the same path used by the launcher and Dock. If the previous
+MRU window is minimized, one tap of `Alt+Tab` restores it.
 
 The list is a snapshot taken when the switcher opens. New windows wait
 until the next gesture. Before focusing, closing or previewing a window,
@@ -121,9 +124,9 @@ A failed restore also cancels the switch.
 | Key | Action |
 | --- | --- |
 | `Tab` / `Shift+Tab`, `Up` / `Down`, `Left` / `Right` | move the highlight, wrapping around both ends |
-| `Home` / `End` | jump to the newest / oldest row |
+| `Home` / `End` | jump to the newest / oldest window |
 | `Page Up` / `Page Down` | step by one visible page without wrapping |
-| `1`–`9` | highlight the window beside the matching number on the current page |
+| displayed digit | highlight the window beside that number on the current page |
 | `Return` | commit the highlighted window |
 | `Delete` / `BackSpace` | close the highlighted window without leaving the gesture — the next-oldest window slides under the highlight; closing the last row ends the gesture |
 | `Esc` | cancel |
@@ -140,6 +143,10 @@ custom binding. When a custom switcher binding uses a digit chord,
 the panel hides that shortcut and the chord keeps stepping through the
 list. The other rows keep their numbers.
 
+On X11, Enter and Esc finish on their physical key release so the
+application beneath the panel receives no unmatched key-up. While a pointer
+confirmation is held, releasing the modifier cannot commit another card.
+
 Delete and BackSpace close at most one window per physical press. Holding either
 key cannot close successive rows through keyboard auto-repeat; release and press
 again to close the next window. Tab and arrow keys still repeat for browsing.
@@ -155,15 +162,17 @@ modal panel.
 
 ## Pointer
 
-The switcher takes the same button grab every other clickable panel takes,
-so every press reaches the panel rather than the window its rows are drawn
-over — which matters because the row a click lands on is drawn over exactly
-that window. A left click on a row commits it; a left click anywhere else
-cancels. A middle click on a row closes that window without leaving the
-gesture — the pointer twin of `Delete` / `BackSpace`, and the same
-point-who-closes shape expose uses — while a middle click on blank is
-inert so it cannot throw the Alt+Tab away. A right click, and any other
-non-wheel button, still cancels.
+The switcher grabs pointer buttons while it is open. Press a card with the
+left button and release on that same card to choose its window. The current
+page stays in place through the press and release. Dragging away before
+releasing cancels the gesture without changing focus. Clicking the blank
+area or the dimmed desktop also cancels.
+
+Middle-click a card to close that window and continue browsing. A middle
+click on blank space does nothing. Right-click cancels. If another button
+is pressed while a left-button decision is held, the first decision keeps
+ownership. A right-click can cancel it, and releasing the first button
+then ends the gesture safely.
 
 Vertical and horizontal wheel steps over the panel move the highlight,
 wrapping around the ends even when the whole list fits on screen. A
@@ -182,9 +191,11 @@ Committing a row emits `monitor/bar` so occupancy subscribers see the new
 
 ## Where it lives
 
-`src/jwm/features/switcher.rs` handles eligibility, selection, row text
-and commit validation. The switcher and launcher share the window row
-format and the shortcut labels in
-`src/backend/compositor_common/panel_text/picker.rs`.
+`src/jwm/features/switcher.rs` handles eligibility, MRU selection,
+application metadata and commit validation. The shared geometry and control
+materials live in `src/backend/compositor_common/switcher_cards.rs`, with
+static card labels in `panel_text/switcher.rs`. The compositors own texture
+lifetime and live preview rendering. The ordinary list shares its row
+format and shortcuts with the launcher.
 
 `jwm-tool health` prints compact `selected` for window switcher operators.

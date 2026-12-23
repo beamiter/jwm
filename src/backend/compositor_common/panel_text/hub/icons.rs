@@ -9,7 +9,11 @@ fn segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     (p[0] - a[0] - t * v[0]).hypot(p[1] - a[1] - t * v[1])
 }
 
-pub(super) fn raster(shortcut: char, ink: [u8; 4], scale: f32) -> Bitmap {
+pub(in crate::backend::compositor_common::panel_text) fn raster(
+    shortcut: char,
+    ink: [u8; 4],
+    scale: f32,
+) -> Bitmap {
     if !scale.is_finite() || !(1. ..=4.).contains(&scale) {
         return Default::default();
     }

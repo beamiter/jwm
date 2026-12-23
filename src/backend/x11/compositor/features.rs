@@ -746,6 +746,9 @@ impl<C: CompositorConnection> Compositor<C> {
             self.expose_opacity = 0.;
             self.expose_start = None;
         }
+        if !shades.is_empty() && self.layout_preview.active() {
+            self.clear_snap_preview_immediate();
+        }
         self.monitor_shades = shades.to_vec();
         self.force_full_redraw();
     }
@@ -1146,6 +1149,14 @@ impl<C: CompositorConnection> Compositor<C> {
     pub(crate) fn set_minimized_preview_edge(&mut self, edge: xbar_core::placement::BarEdge) {
         if self.dock_preview_edge != edge {
             self.dock_preview_edge = edge;
+            self.force_full_redraw();
+        }
+    }
+
+    pub(crate) fn set_dock_group(&mut self, group: Option<crate::backend::api::DockGroupPreview>) {
+        if self.dock_group != group {
+            self.dock_group = group;
+            self.needs_render = true;
             self.force_full_redraw();
         }
     }

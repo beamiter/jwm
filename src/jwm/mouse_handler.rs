@@ -7,7 +7,7 @@
 //! 单击不放不会破坏平铺布局。越过阈值后按 [`DragMode`] 升级。
 
 use crate::backend::api::{Backend, InteractionAction, ResizeEdge};
-use crate::backend::common_define::WindowId;
+use crate::backend::common_define::{Mods, WindowId};
 use crate::core::models::{ClientKey, MonitorKey};
 use crate::jwm::Jwm;
 use crate::jwm::geometry::GeometryConstraints;
@@ -51,6 +51,43 @@ pub(crate) struct DragCtl {
     /// Maximize state when the drag was armed; activation unmaximizes in place
     /// and `cancel_pointer_drag` reinstates it.
     pub orig_maximize: crate::core::maximize::MaximizeSnapshot,
+}
+
+impl DragCtl {
+    fn can_cancel_layout(self) -> bool {
+        self.activated
+            && !self.was_floating
+            && matches!(self.mode, DragMode::Reorder | DragMode::MoveFloat)
+    }
+}
+
+impl Jwm {
+    /// Keep the keyboard free during a pointer grab. Register only Escape
+    /// while the gesture owns a tile, including Alt held during a move.
+    pub(super) fn layout_cancel_key(&self, modifiers: Mods) -> bool {
+        self.shortcut_passthrough_owner.is_none()
+            && self.drag_ctl.is_some_and(|ctl| {
+                ctl.can_cancel_layout()
+                    && (modifiers.is_empty()
+                        || (matches!(ctl.mode, DragMode::MoveFloat) && modifiers == Mods::ALT))
+            })
+    }
+
+    fn refresh_drag_shortcuts(&mut self, backend: &mut dyn Backend) {
+        if backend.root_window().is_some()
+            && let Err(e) = self.grabkeys(backend)
+        {
+            log::warn!("could not update the drag cancel shortcut: {e}");
+        }
+    }
+
+    pub(super) fn take_pointer_drag(&mut self, backend: &mut dyn Backend) -> Option<DragCtl> {
+        let ctl = self.drag_ctl.take()?;
+        if ctl.can_cancel_layout() {
+            self.refresh_drag_shortcuts(backend);
+        }
+        Some(ctl)
+    }
 }
 
 /// A desktop gesture owns its starting output until release. The compositor
@@ -571,6 +608,9 @@ impl Jwm {
         if let Some(ctl) = self.drag_ctl.as_mut() {
             ctl.activated = true;
         }
+        if self.layout_cancel_key(Mods::empty()) {
+            self.refresh_drag_shortcuts(backend);
+        }
         // A maximized window leaves maximize where it stands before the
         // pointer takes it over: its rect becomes the plain floating rect the
         // drag moves or resizes, and the arrange refit no longer owns it.
@@ -609,7 +649,7 @@ impl Jwm {
     pub(crate) fn cancel_pointer_drag(&mut self, backend: &mut dyn Backend) {
         // A client CANCEL without a WM-owned gesture must not release a
         // screenshot/panel's grab or clear its preview.
-        let Some(ctl) = self.drag_ctl.take() else {
+        let Some(ctl) = self.take_pointer_drag(backend) else {
             return;
         };
         let _ = backend.handle_button_release(0);

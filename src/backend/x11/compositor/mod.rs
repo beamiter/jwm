@@ -819,6 +819,7 @@ where
 
     // --- Phase 5: Expose/Mission Control ---
     expose_active: bool,
+    expose_search: Option<crate::backend::api::ExposeSearch>,
     expose_shelf: Option<std::sync::Arc<crate::backend::compositor_common::expose::shelf::Shelf>>,
     expose_transfer: Option<crate::backend::compositor_common::expose::TransferCue>,
     expose_enabled: bool,
@@ -842,6 +843,7 @@ where
     snap_preview_color: [f32; 4],
     snap_animation_duration_ms: u64,
     snap_target: Option<SnapPreview>,
+    layout_preview: crate::backend::compositor_common::layout_preview::Overlay<glow::Texture>,
     snap_preview_spring: Option<RectSpring>,
     snap_preview_spring_tick: Option<std::time::Instant>,
 
@@ -1075,6 +1077,9 @@ where
     /// when the client is restored or actually retired.
     minimized_window_metadata: HashMap<u32, WindowVisualMetadata>,
     dock_preview: Option<DockPreview>,
+    dock_group: Option<crate::backend::api::DockGroupPreview>,
+    dock_group_labels: Vec<(String, glow::Texture, u32, u32)>,
+    dock_group_label_style: Option<crate::backend::compositor_common::dock_group::LabelStyle>,
     dock_preview_edge: xbar_core::placement::BarEdge,
     dock_position: (f32, f32),
 
@@ -1297,6 +1302,11 @@ impl<C: CompositorConnection> Drop for Compositor<C> {
                 self.gl.delete_texture(tex);
             }
             if let Some((_, tex, _, _)) = self.tab_tooltip_texture.take() {
+                self.gl.delete_texture(tex);
+            }
+            self.layout_preview
+                .release_badge(|texture| self.gl.delete_texture(texture));
+            for (_, tex, _, _) in self.dock_group_labels.drain(..) {
                 self.gl.delete_texture(tex);
             }
             for (tex, _, _) in self.expose_title_textures.drain(..).flatten() {

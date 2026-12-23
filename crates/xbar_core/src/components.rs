@@ -110,6 +110,43 @@ pub const FIELD_RADIUS: f32 = 12.0;
 pub const ROW_RADIUS: f32 = 9.0;
 pub const CONTROL_GAP: f32 = 8.0;
 
+/// Shape remains meaningful without color, animation or keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockIndicator {
+    Focused,
+    Running,
+    Minimized,
+}
+
+impl DockIndicator {
+    #[must_use]
+    pub const fn for_task(focused: bool, minimized: bool) -> Self {
+        if minimized {
+            Self::Minimized
+        } else if focused {
+            Self::Focused
+        } else {
+            Self::Running
+        }
+    }
+
+    /// Center the status mark in the gap below a fixed task slot.
+    #[must_use]
+    pub fn bounds(self, [x, y, w, h]: Rect) -> Rect {
+        let (width, height) = match self {
+            Self::Focused => (18_f32.min(w * 0.5), 3.),
+            Self::Running => (4., 4.),
+            Self::Minimized => (5., 5.),
+        };
+        [
+            x + (w - width) * 0.5,
+            y + h + 5. - height * 0.5,
+            width,
+            height,
+        ]
+    }
+}
+
 /// Toolkit-independent cosine-bell proximity magnification for Dock items.
 ///
 /// Icons smoothly scale and lift toward the pointer while their clickable hit
@@ -125,7 +162,7 @@ pub struct DockMagnification {
 
 impl DockMagnification {
     pub const DEFAULT: Self = Self {
-        max_boost: 0.22,
+        max_boost: 0.32,
         radius: 190.0,
     };
 
@@ -175,6 +212,98 @@ impl DockMagnification {
         let boost = self.max_boost.clamp(0.0, 0.5);
         let t = ((scale - 1.0) / boost).clamp(0.0, 1.0);
         t * max_lift
+    }
+}
+
+/// A time-based Dock hover animation. Pointer acquisition starts at the
+/// actual coordinate, including negative output coordinates. Leaving fades
+/// the influence at its last location. Geometry and hit targets stay owned
+/// by the host.
+#[derive(Clone, Debug, Default)]
+pub struct DockMotion {
+    axis: Option<f64>,
+    axis_velocity: f64,
+    strength: f64,
+    strength_velocity: f64,
+    target: Option<f32>,
+    last: Option<std::time::Instant>,
+}
+
+impl DockMotion {
+    /// Advance once per frame. Returns whether the visual state changed.
+    pub fn update(
+        &mut self,
+        pointer: Option<f32>,
+        motion_enabled: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        let previous = (self.axis, self.strength);
+        if !motion_enabled {
+            *self = Self::default();
+            return previous != (None, 0.);
+        }
+        // A stationary Dock has no frame clock. Time spent sleeping must
+        // not advance a new enter, leave or retarget past its first frame.
+        let moving = self.animating();
+        self.target = pointer.filter(|x| x.is_finite());
+        if self.axis.is_none()
+            && let Some(pointer) = self.target
+        {
+            self.axis = Some(f64::from(pointer));
+        }
+        let dt = self
+            .last
+            .filter(|_| moving)
+            .map_or(0., |last| now.saturating_duration_since(last).as_secs_f64());
+        self.last = Some(now);
+        if let (Some(axis), Some(target)) = (&mut self.axis, self.target) {
+            Self::advance(axis, &mut self.axis_velocity, f64::from(target), dt, 0.01);
+        }
+        Self::advance(
+            &mut self.strength,
+            &mut self.strength_velocity,
+            if self.target.is_some() { 1. } else { 0. },
+            dt,
+            0.0001,
+        );
+        if self.strength == 0. && self.target.is_none() {
+            self.axis = None;
+            self.axis_velocity = 0.;
+        }
+        previous != (self.axis, self.strength)
+    }
+
+    // Exact critically damped solution, with a monotonic boundary on
+    // retargeting so residual velocity cannot overshoot a new endpoint.
+    fn advance(value: &mut f64, velocity: &mut f64, target: f64, dt: f64, epsilon: f64) {
+        let old = *value;
+        let offset = old - target;
+        let rate = 28.;
+        let c = *velocity + rate * offset;
+        let decay = (-rate * dt.min(2.)).exp();
+        *value =
+            (target + (offset + c * dt.min(2.)) * decay).clamp(old.min(target), old.max(target));
+        *velocity = (*velocity - rate * c * dt.min(2.)) * decay;
+        if (*value - target).abs() < epsilon {
+            *value = target;
+            *velocity = 0.;
+        }
+    }
+
+    #[must_use]
+    pub fn scale_for_item(&self, item_axis: f32) -> f32 {
+        let scale =
+            DockMagnification::DEFAULT.scale_for_item(item_axis, self.axis.map(|x| x as f32), true);
+        1. + (scale - 1.) * self.strength as f32
+    }
+
+    #[must_use]
+    pub fn animating(&self) -> bool {
+        let strength = if self.target.is_some() { 1. } else { 0. };
+        self.strength != strength
+            || self
+                .target
+                .is_some_and(|target| self.axis != Some(f64::from(target)))
     }
 }
 
@@ -423,6 +552,22 @@ mod tests {
     }
 
     #[test]
+    fn dock_status_marks_share_a_center_and_clear_the_fixed_slot() {
+        for (focused, minimized, expected) in [
+            (true, false, DockIndicator::Focused),
+            (false, false, DockIndicator::Running),
+            (false, true, DockIndicator::Minimized),
+            (true, true, DockIndicator::Minimized),
+        ] {
+            let mark = DockIndicator::for_task(focused, minimized);
+            assert_eq!(mark, expected);
+            let [x, y, w, h] = mark.bounds([10., 11., 142., 42.]);
+            assert_eq!(x + w / 2., 81.);
+            assert!(y > 53. && y + h <= 64.);
+        }
+    }
+
+    #[test]
     fn dock_magnification_is_smooth_bounded_and_respects_reduced_motion() {
         let mag = DockMagnification::DEFAULT;
         assert_eq!(mag.scale_for_item(100.0, None, true), 1.0);
@@ -490,5 +635,69 @@ mod tests {
         let narrow = DualPaneLayout::compute([10.0, 20.0, 460.0, 400.0], 16.0, 0.52);
         assert!(narrow.preview.is_none());
         assert_eq!(narrow.list, [10.0, 20.0, 460.0, 400.0]);
+    }
+}
+
+#[cfg(test)]
+mod dock_motion_tests {
+    use super::DockMotion;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn acquisition_and_leaving_settle_without_crossing_origin() {
+        let start = Instant::now();
+        let mut motion = DockMotion::default();
+        motion.update(Some(-900.), true, start);
+        assert_eq!(motion.axis, Some(-900.));
+        assert!(motion.animating());
+        for i in 1..100 {
+            motion.update(Some(-900.), true, start + Duration::from_millis(i * 16));
+            assert_eq!(motion.scale_for_item(0.), 1.);
+        }
+        assert!(!motion.animating());
+        assert!(motion.scale_for_item(-900.) > 1.2);
+        assert!(!motion.update(Some(-900.), true, start + Duration::from_secs(2)));
+        motion.update(None, true, start + Duration::from_secs(2));
+        for i in 1..100 {
+            motion.update(
+                None,
+                true,
+                start + Duration::from_secs(2) + Duration::from_millis(i * 16),
+            );
+        }
+        assert!(!motion.animating());
+        assert_eq!(motion.scale_for_item(-900.), 1.);
+        assert_eq!(motion.axis, None);
+    }
+
+    #[test]
+    fn sleeping_between_events_never_skips_the_exit_spring() {
+        let start = Instant::now();
+        let mut motion = DockMotion::default();
+        motion.update(Some(50.), true, start);
+        motion.update(Some(50.), true, start + Duration::from_secs(1));
+        assert!(!motion.animating());
+        let leave = start + Duration::from_secs(10);
+        motion.update(None, true, leave);
+        assert!(motion.animating());
+        assert!(motion.scale_for_item(50.) > 1.2);
+        motion.update(None, true, leave + Duration::from_millis(60));
+        assert!((1.02..1.2).contains(&motion.scale_for_item(50.)));
+    }
+
+    #[test]
+    fn retargeting_and_reduced_motion_are_bounded() {
+        let start = Instant::now();
+        let mut motion = DockMotion::default();
+        motion.update(Some(800.), true, start);
+        motion.update(Some(800.), true, start + Duration::from_secs(1));
+        motion.update(Some(900.), true, start + Duration::from_millis(1016));
+        assert!(motion.axis.unwrap() >= 800. && motion.axis.unwrap() <= 900.);
+        motion.update(Some(750.), true, start + Duration::from_millis(1032));
+        assert!(motion.axis.unwrap() >= 750. && motion.axis.unwrap() <= 900.);
+        assert!(motion.update(Some(900.), false, start + Duration::from_secs(2)));
+        assert_eq!(motion.scale_for_item(900.), 1.);
+        assert!(!motion.animating());
+        assert!(!motion.update(Some(f32::NAN), true, start + Duration::from_secs(3)));
     }
 }

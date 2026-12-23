@@ -322,6 +322,11 @@ impl WaylandCompositor {
         // Retained Dock targets and preview anchors already carry global
         // physical geometry, so unlike the active Genie animation they can be
         // scoped safely to the output that actually contains their pixels.
+        if self.dock_group.as_ref().is_some_and(|group| {
+            compositor_rects_overlap(group.output, output_rect_global_physical)
+        }) {
+            return Some("Dock window group requires composition");
+        }
         if minimized_dock_requires_composition(
             self.genie_targets
                 .iter()
@@ -574,6 +579,10 @@ impl WaylandCompositor {
             return true;
         }
         if peek_animation_pending(self.peek_active, self.peek_opacity) {
+            return true;
+        }
+        // Short layout feedback owns a deadline even at peak opacity.
+        if self.layout_preview.flashing() {
             return true;
         }
         // Snap preview animation

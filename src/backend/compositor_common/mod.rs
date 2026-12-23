@@ -17,6 +17,8 @@ pub(crate) mod client_edges;
 pub(crate) mod debug_hud;
 #[cfg(feature = "x11-backends")]
 pub(crate) mod deep_sky;
+#[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
+pub(crate) mod dock_group;
 pub(crate) mod dynamic_island;
 pub mod dynamic_wallpaper;
 pub mod effects;
@@ -38,11 +40,13 @@ pub(crate) mod solar_system;
 // Phase-one foundation: the cache is intentionally not connected to backend
 // behaviour until both X11 and Wayland can honour its pinned-iconic contract.
 pub(crate) mod eva_overlay;
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+pub(crate) mod layout_preview;
 #[allow(dead_code)]
 pub(crate) mod minimized_thumbnail;
 pub(crate) mod osd;
 pub mod page_curl;
-#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+#[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
 pub(crate) mod panel_text;
 #[cfg(feature = "x11-backends")]
 pub(crate) mod panorama;
@@ -54,6 +58,7 @@ pub(crate) mod row_icons;
 pub mod rules;
 pub mod screenshot;
 pub mod screenshot_toolbar;
+pub(crate) mod switcher_cards;
 pub(crate) mod system_ui_panel;
 pub mod tags_grid;
 pub(crate) mod toast;

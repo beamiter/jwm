@@ -2,12 +2,14 @@
 //! texture lifetime and upload; fitting, typography and field affordances
 //! are shared. Positions and text budgets always use logical pixels.
 
+mod activities;
 mod detail;
 mod hub;
 mod notices;
 mod picker;
 mod search;
 mod surface;
+mod switcher;
 
 pub(crate) use detail::{Detail, selected_image};
 pub(crate) use picker::PickerLabels;
@@ -190,9 +192,12 @@ pub(crate) fn invalidations(
                 || old.query != new.query
                 || old.query_prompt != new.query_prompt
                 || old.picker != new.picker
+                || old.switcher != new.switcher
+                || (old.switcher.is_some() && old.scroll != new.scroll)
                 || old.picker_metrics() != new.picker_metrics()
                 || old.picker_detail.is_some() != new.picker_detail.is_some()
                 || old.reserved_digits != new.reserved_digits
+                || old.activity_rows != new.activity_rows
                 || old.row_details != new.row_details
                 || old.preview_actions != new.preview_actions
                 || old.hub_grid != new.hub_grid
@@ -227,11 +232,29 @@ pub(crate) fn updates<F: Fn(&str) -> bool>(
     uploaded: F,
     full: bool,
 ) -> impl Iterator<Item = (usize, Bitmap)> + use<F> {
-    full.then(|| rasterize(overlay, viewport, scale, icons, uploaded))
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .chain((DETAIL_START..SLOTS).zip(detail::rasterize(overlay, viewport, scale)))
+    // Card labels share one transparent plane. Selection and hover stay
+    // separate so cycling never invalidates a page's glyphs.
+    let cards = overlay.switcher_geometry(viewport);
+    let labels = cards.as_ref().filter(|_| full).map(|geometry| {
+        let mut slots: [Bitmap; SLOTS] = Default::default();
+        slots[2] = switcher::raster(overlay, geometry, scale, icons, &uploaded);
+        slots
+    });
+    let list = cards.is_none();
+    labels.into_iter().flatten().enumerate().chain(
+        (list && full)
+            .then(|| rasterize(overlay, viewport, scale, icons, uploaded))
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .chain(
+                (DETAIL_START..SLOTS).zip(
+                    list.then(|| detail::rasterize(overlay, viewport, scale))
+                        .into_iter()
+                        .flatten(),
+                ),
+            ),
+    )
 }
 
 /// Upload one bitmap at a time. Large lists keep the rasterizer's allocation
@@ -258,6 +281,9 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         (size, size, size)
     };
     let mut content_width = panel::max_content_width(viewport[2]);
+    if let Some((width, _)) = activities::metrics(overlay, viewport, size) {
+        content_width = width as u32;
+    }
     let mut query_width = panel::max_query_text_width(viewport[2]);
     if let Some(board) = overlay.notices() {
         content_width = board.metrics.content_width() as u32;
@@ -336,6 +362,9 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         && let Some(detail) = overlay.picker_detail.as_ref()
     {
         grid_bitmap = detail::answer(&detail.title, panes, &description, size, scale, ui);
+    }
+    if let Some(bitmap) = activities::raster(overlay, viewport, &description, size, scale) {
+        grid_bitmap = Some(bitmap);
     }
     if let Some(board) = overlay.notices() {
         let icon_slot = if icons.is_some() {

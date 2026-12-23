@@ -14,6 +14,8 @@ pub mod geometry;
 pub mod input_handler;
 pub mod ipc_handler;
 pub mod layout;
+mod layout_arrival;
+mod layout_feedback;
 pub mod lifecycle;
 pub mod maximize;
 pub mod monitor;
@@ -2191,6 +2193,12 @@ impl Jwm {
                 bindings.push(chord.leader);
             }
         }
+        for mask in [Mods::empty(), Mods::ALT] {
+            let binding = (mask, crate::backend::common_define::keys::KEY_Escape);
+            if self.layout_cancel_key(mask) && !bindings.contains(&binding) {
+                bindings.push(binding);
+            }
+        }
         self.eva_extend_key_grabs(&mut bindings);
         bindings
     }
@@ -3058,6 +3066,8 @@ fn shell_page_for(
         Wire::Wallpaper => Some(ShellHubRoute::Wallpaper),
         Wire::Theme => Some(ShellHubRoute::Theme),
         Wire::AgentSessions => Some(ShellHubRoute::AgentSessions),
+        Wire::LiveActivities => Some(ShellHubRoute::LiveActivities),
+        Wire::RemoteControl => Some(ShellHubRoute::RemoteControl),
     }
 }
 
@@ -3565,6 +3575,8 @@ mod shell_hub_command_tests {
             (Wire::Wallpaper, Some(ShellHubRoute::Wallpaper)),
             (Wire::Theme, Some(ShellHubRoute::Theme)),
             (Wire::AgentSessions, Some(ShellHubRoute::AgentSessions)),
+            (Wire::LiveActivities, Some(ShellHubRoute::LiveActivities)),
+            (Wire::RemoteControl, Some(ShellHubRoute::RemoteControl)),
         ];
         assert_eq!(
             cases.len(),

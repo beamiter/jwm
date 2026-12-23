@@ -1326,6 +1326,7 @@ pub(crate) struct WaylandCompositor {
     // Expose
     expose_enabled: bool,
     expose_active: bool,
+    expose_search: Option<crate::backend::api::ExposeSearch>,
     expose_shelf: Option<std::sync::Arc<crate::backend::compositor_common::expose::shelf::Shelf>>,
     expose_transfer: Option<crate::backend::compositor_common::expose::TransferCue>,
     expose_opacity: f32,
@@ -1348,6 +1349,7 @@ pub(crate) struct WaylandCompositor {
     expose_hover_ease: crate::backend::compositor_common::dynamic_island::HoverEase<u64>,
 
     // Snap preview
+    layout_preview: crate::backend::compositor_common::layout_preview::Overlay<u32>,
     snap_preview_enabled: bool,
     snap_preview: Option<(f32, f32, f32, f32)>,
     snap_preview_spring: Option<RectSpring>,
@@ -1464,6 +1466,9 @@ pub(crate) struct WaylandCompositor {
     pending_minimized_visuals: HashSet<u64>,
     pending_genie_restores: HashSet<u64>,
     dock_preview: Option<DockPreview>,
+    dock_group: Option<crate::backend::api::DockGroupPreview>,
+    dock_group_labels: Vec<(String, u32, u32, u32)>,
+    dock_group_label_style: Option<crate::backend::compositor_common::dock_group::LabelStyle>,
     dock_preview_edge: xbar_core::placement::BarEdge,
 
     // Window groups (tabs): the bars the window manager reserved, strip
@@ -2950,6 +2955,7 @@ impl WaylandCompositor {
                 // Expose
                 expose_enabled: false,
                 expose_active: false,
+                expose_search: None,
                 expose_shelf: None,
                 expose_transfer: None,
                 expose_opacity: 0.0,
@@ -2960,6 +2966,7 @@ impl WaylandCompositor {
                 expose_hover_ease: Default::default(),
 
                 // Snap preview
+                layout_preview: Default::default(),
                 snap_preview_enabled: false,
                 snap_preview: None,
                 snap_preview_spring: None,
@@ -3044,6 +3051,9 @@ impl WaylandCompositor {
                 pending_minimized_visuals: HashSet::new(),
                 pending_genie_restores: HashSet::new(),
                 dock_preview: None,
+                dock_group: None,
+                dock_group_labels: Vec::new(),
+                dock_group_label_style: None,
                 dock_preview_edge: xbar_core::placement::BarEdge::Top,
 
                 // Window groups
@@ -3424,6 +3434,12 @@ impl WaylandCompositor {
             self.external_elements_drawn = false;
             self.external_elements_include_cursor = false;
 
+            for (_, texture, _, _) in self.dock_group_labels.drain(..) {
+                gl.DeleteTextures(1, &texture);
+            }
+            self.dock_group_label_style = None;
+            self.layout_preview
+                .release_badge(|texture| gl.DeleteTextures(1, &texture));
             self.clear_overview_textures(gl);
             for (texture, _, _) in self.expose_title_textures.drain(..) {
                 if texture != 0 {
@@ -3920,6 +3936,8 @@ mod gpu_release_contract_tests {
         "glass_backdrop_caches",
         "overview_title_textures",
         "expose_title_textures",
+        "dock_group_labels",
+        "layout_preview",
         "expose_title_bright_textures",
         "tab_title_textures",
         "tab_tooltip_texture",

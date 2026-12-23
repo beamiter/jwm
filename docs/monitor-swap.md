@@ -32,6 +32,19 @@ FLOAT layout move even when their individual floating flag is off.
 Unassigned parked scratchpads stay
 unassigned; monitor-owned scratchpads travel with their workspace.
 
+With compositing and motion enabled, eligible visible tiles enter inside
+their destination output with a small offset towards the source and a slight
+scale change. The input rectangle is already at its final position. A
+transfer does not animate through intervening outputs. Hidden windows,
+inactive workspaces, floats, fullscreen, maximized and PiP windows retain
+their normal transfer behavior. A pointer drop retains its chosen geometry.
+The same destination entry applies to eligible `sendmon` transfers.
+
+The entry follows `animation.duration_ms`, `speed` and `layout_easing`.
+An elastic layout curve uses the bounded spring for this entry to keep
+every sample inside the destination. Other configured layout curves remain
+available. Reduced motion places the destination immediately.
+
 The usual layout persistence and restart snapshots see the exchanged state.
 External launch rules and hardware configuration are not rewritten. The
 existing bindings for focusing a different monitor or moving one window are

@@ -1,5 +1,7 @@
 //! Backend-independent modal system UI state.
 
+mod activities;
+pub use activities::ActivityAction;
 mod appearance;
 mod hub;
 mod notices;
@@ -8,6 +10,7 @@ mod launcher_results;
 pub use launcher_results::LauncherInline;
 use launcher_results::RefreshSource;
 
+use crate::backend::compositor_common::switcher_cards::MAX_CARDS;
 use crate::core::models::ClientKey;
 use crate::jwm::features::clipboard::ClipboardClearScope;
 use crate::jwm::features::connectivity::BackgroundJob;
@@ -521,6 +524,9 @@ impl PromptKind {
 /// hint, and how many rows fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListKind {
+    LiveActivities {
+        refresh: std::time::Instant,
+    },
     Notifications(NoticeView),
     NotificationSearch(NoticeView),
     Clipboard,
@@ -547,6 +553,13 @@ pub enum ListKind {
     WindowSwitcher,
     /// Same gesture, restricted to peers of the focused application.
     ApplicationSwitcher,
+    /// Keyboard switchers retain their scope and the current output's card
+    /// capacity. Legacy list switchers remain available to touchpad gestures.
+    SwitcherCards {
+        application_only: bool,
+        capacity: usize,
+        decision: Option<crate::jwm::features::switcher::SwitcherDecision>,
+    },
 }
 
 pub(crate) enum NotificationEdit {
@@ -560,7 +573,10 @@ pub(crate) enum NotificationEdit {
 
 impl ListKind {
     pub(crate) fn is_switcher(self) -> bool {
-        matches!(self, Self::WindowSwitcher | Self::ApplicationSwitcher)
+        matches!(
+            self,
+            Self::WindowSwitcher | Self::ApplicationSwitcher | Self::SwitcherCards { .. }
+        )
     }
 
     fn notifications(self) -> bool {
@@ -569,6 +585,7 @@ impl ListKind {
 
     fn title(self) -> &'static str {
         match self {
+            Self::LiveActivities { .. } => "Live activities",
             Self::Notifications(_) | Self::NotificationSearch(_) => "!  NOTIFICATIONS",
             Self::Clipboard => "\u{f0ea}  Clipboard",
             Self::Wifi => "\u{f1eb}  WI-FI",
@@ -584,6 +601,14 @@ impl ListKind {
             Self::Video => "\u{f008}  VIDEO",
             Self::WindowSwitcher => "\u{f0ec}  Switch windows",
             Self::ApplicationSwitcher => "\u{f0ec}  Switch app windows",
+            Self::SwitcherCards {
+                application_only: true,
+                ..
+            } => "App Windows",
+            Self::SwitcherCards {
+                application_only: false,
+                ..
+            } => "Windows",
         }
     }
 
@@ -611,6 +636,7 @@ impl ListKind {
             };
         }
         match self {
+            Self::LiveActivities { .. } => "↑/↓  select    Enter  activate    Esc  close",
             Self::Notifications(_) => {
                 "Esc close  / search  d dismiss  c clear  Click/Enter  Left/Right  1-6"
             }
@@ -643,7 +669,7 @@ impl ListKind {
             }
             Self::Workscene => "Enter/click  perform selected action    ↑/↓  choose    Esc  cancel",
             // The live overlay substitutes the gesture's actual modifier.
-            Self::WindowSwitcher | Self::ApplicationSwitcher => {
+            Self::WindowSwitcher | Self::ApplicationSwitcher | Self::SwitcherCards { .. } => {
                 "1–9  select   Enter  switch    Del  close    Esc  cancel"
             }
         }
@@ -653,6 +679,7 @@ impl ListKind {
     /// the one list users scroll rather than pick from.
     fn window(self) -> usize {
         match self {
+            Self::SwitcherCards { capacity, .. } => capacity.clamp(1, MAX_CARDS),
             Self::Notifications(view) | Self::NotificationSearch(view) => {
                 view.capacity.unwrap_or(14)
             }
@@ -672,6 +699,10 @@ impl ListKind {
 /// What activating a row does, per kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowData {
+    Activity {
+        display: Box<crate::backend::api::ActivityRow>,
+        action: ActivityAction,
+    },
     Notification {
         id: u32,
         /// Exact sender and current action shown when the row was built.
@@ -773,12 +804,13 @@ impl RowData {
     }
 }
 
-/// Moving the selection cancels an armed forget, the way the control
+/// Moving the selection cancels an armed decision, the way the control
 /// center's armed rows disarm: the confirmation belongs to the row the user
 /// was looking at.
-fn disarm_forget_rows(rows: &mut [ListRow]) {
+fn disarm_list_rows(rows: &mut [ListRow]) {
     for row in rows {
         row.data.set_forget_armed(false);
+        row.cancel_recording_stop();
     }
 }
 
@@ -1639,9 +1671,12 @@ impl SystemUiState {
                 ListKind::AudioOutput => "audio_output_picker",
                 ListKind::AudioInput => "audio_input_picker",
                 ListKind::MediaPlayers => "media_players",
+                ListKind::LiveActivities { .. } => "live_activities",
                 ListKind::Music => "music_player",
                 ListKind::Video => "video_player",
-                ListKind::WindowSwitcher | ListKind::ApplicationSwitcher => "window_switcher",
+                ListKind::WindowSwitcher
+                | ListKind::ApplicationSwitcher
+                | ListKind::SwitcherCards { .. } => "window_switcher",
             },
             Self::Calendar { .. } => "calendar",
             Self::SessionMenu { .. } => "session_menu",
@@ -3452,7 +3487,7 @@ impl SystemUiState {
         if !forgettable(&row.data) {
             return ForgetPlan::Unavailable;
         }
-        disarm_forget_rows(rows);
+        disarm_list_rows(rows);
         rows[*selected].data.set_forget_armed(true);
         ForgetPlan::Armed
     }
@@ -4199,6 +4234,55 @@ impl SystemUiState {
             // The opener no-ops on an empty list, so this line never renders.
             empty: "No windows".to_string(),
         }
+    }
+
+    pub(crate) fn set_switcher_card_capacity(&mut self, capacity: usize) {
+        let capacity = capacity.clamp(1, MAX_CARDS);
+        if let Self::ListPanel {
+            kind: ListKind::SwitcherCards {
+                capacity: current, ..
+            },
+            list_scroll,
+            ..
+        } = self
+            && *current != capacity
+        {
+            *current = capacity;
+            // A width change creates a new viewport. Keyboard selection still
+            // owns its identity, while subsequent digits pin the new page.
+            *list_scroll = None;
+        }
+    }
+
+    pub(crate) fn switcher_card_rows(&self) -> Option<(bool, &[ListRow], std::ops::Range<usize>)> {
+        let Self::ListPanel {
+            kind:
+                ListKind::SwitcherCards {
+                    application_only,
+                    capacity,
+                    ..
+                },
+            rows,
+            selected,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let slice = self.rendered_panel_slice(
+            ListKind::SwitcherCards {
+                application_only: *application_only,
+                capacity: *capacity,
+                decision: None,
+            },
+            *selected,
+            rows.len(),
+        );
+        Some((
+            *application_only,
+            rows,
+            slice.first..slice.first + slice.rendered,
+        ))
     }
 
     pub fn is_window_switcher(&self) -> bool {
@@ -5192,8 +5276,13 @@ impl SystemUiState {
                 ..
             } => {
                 let strip = usize::from(self.selected_action_strip().is_some());
+                let position = if matches!(kind, ListKind::SwitcherCards { .. }) {
+                    list_scroll.map(f64::round)
+                } else {
+                    *list_scroll
+                };
                 Some(ListSlice::new(
-                    *list_scroll,
+                    position,
                     selected.saturating_sub(kind.window().saturating_sub(1)),
                     rows.len() + strip,
                     kind.window() + strip,
@@ -5351,7 +5440,7 @@ impl SystemUiState {
         } else if let Self::ListPanel { rows, selected, .. } = self {
             // Moving off an armed row cancels the forget confirmation: it
             // belonged to the row the user was looking at.
-            disarm_forget_rows(rows);
+            disarm_list_rows(rows);
             if rows.is_empty() {
                 *selected = 0;
                 return;
@@ -5529,7 +5618,7 @@ impl SystemUiState {
             let changed = *selected != target;
             if changed {
                 *selected = target;
-                disarm_forget_rows(rows);
+                disarm_list_rows(rows);
             }
             return Some(changed);
         }
@@ -5582,7 +5671,7 @@ impl SystemUiState {
                 *selected = edge(entries.len());
             }
             Self::ListPanel { rows, selected, .. } => {
-                disarm_forget_rows(rows);
+                disarm_list_rows(rows);
                 *selected = edge(rows.len());
             }
             Self::SessionMenu {
@@ -5680,7 +5769,7 @@ impl SystemUiState {
                 if rows.is_empty() {
                     return false;
                 }
-                disarm_forget_rows(rows);
+                disarm_list_rows(rows);
                 let next = pick(rows.len());
                 let changed = *selected != next;
                 *selected = next;
@@ -5778,7 +5867,7 @@ impl SystemUiState {
                 selected,
                 ..
             } => {
-                disarm_forget_rows(rows);
+                disarm_list_rows(rows);
                 *selected = stepped(*selected, rows.len(), kind.window(), direction);
             }
             Self::SessionMenu {
@@ -6189,18 +6278,23 @@ impl SystemUiState {
             // the headline, the highlighted tag's name as the caption (the
             // single `items` row), and the footer.
             Self::TagsOverview(overview) => OverlayParts {
-                title: "\u{f00a}  TAGS".into(),
+                title: "Workspaces".into(),
                 query: None,
-                items: vec![overview.cells.get(overview.selected).map(|cell| match cell.output_number {
-                    Some(output) => format!("Display {} / Tag {}", output + 1, cell.tag_index + 1),
-                    None => format!("Tag {}", cell.tag_index + 1),
-                }).unwrap_or_default()],
+                items: vec![overview.caption()],
                 icons: None,
                 selected: Some(0),
-                hint: if overview.has_keyboard_source() {
-                    "Shift+Enter  move window    Enter  open    \u{f060}\u{f061}\u{f062}\u{f063}  choose    1-9  direct    Esc  close"
+                // Spell out the shortcuts. Font Awesome's private-use arrow
+                // glyphs turn into question marks on a minimal installation.
+                hint: if overview.pending.is_some_and(|press| press.window.is_some()) {
+                    "Drop on another workspace to move    Esc or right-click to cancel"
+                } else if overview.pending.is_some() {
+                    "Release to open    Esc or right-click to cancel"
+                } else if overview.just_transferred() {
+                    "Enter  follow window    Esc  stay here    Arrows  select another workspace"
+                } else if overview.has_keyboard_source() {
+                    "Arrows  select    Enter  open    Shift+Enter  move window    1–9  jump    Esc  close"
                 } else {
-                    "\u{f060}\u{f061}\u{f062}\u{f063}  choose    Home/End / Pg  jump    Enter / middle  jump    wheel  browse    1-9  direct    Esc  close"
+                    "Arrows  select    Enter  open    1–9  jump    Drag a window to move    Esc  close"
                 }.into(),
                 scroll: None,
             },
@@ -6640,7 +6734,9 @@ impl SystemUiState {
                 let forget_armed =
                     prompt.is_none() && rows.iter().any(|row| row.data.forget_armed());
                 OverlayParts {
-                    title: if matches!(kind, ListKind::NotificationSearch(_) | ListKind::Wallpaper | ListKind::Music | ListKind::Video) {
+                    title: if matches!(kind, ListKind::LiveActivities { .. }) && !rows.is_empty() {
+                        format!("{}  ·  {}", kind.title(), rows.len())
+                    } else if matches!(kind, ListKind::NotificationSearch(_) | ListKind::Wallpaper | ListKind::Music | ListKind::Video) {
                         let position = if *selected < rows.len() { selected + 1 } else { 0 };
                         format!("{}  ·  {position}/{}", kind.title(), rows.len())
                     } else {
@@ -6653,7 +6749,9 @@ impl SystemUiState {
                     selected: if prompt.is_none() { slice.selected(*selected) } else { None },
                     items,
                     icons,
-                    hint: if self.is_appearance_picker() && self.selected_theme().is_some() {
+                    hint: if matches!(kind, ListKind::LiveActivities { .. }) {
+                        self.activity_hint().into()
+                    } else if self.is_appearance_picker() && self.selected_theme().is_some() {
                         if query.is_empty() {
                             "Space preview   Enter saves   Ctrl+Enter session   Esc back"
                         } else {

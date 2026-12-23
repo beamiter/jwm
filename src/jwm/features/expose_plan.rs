@@ -16,6 +16,8 @@ use std::collections::HashMap;
 /// for each cell so a reused backend ID can never change its target.
 #[derive(Debug, Default)]
 pub(crate) struct ExposeGrid {
+    pub(crate) search: Option<super::expose_search::Search>,
+    pub(crate) decision: Option<(u8, ExposeAction)>,
     pub(crate) order: Vec<WindowId>,
     pub(crate) cols: u32,
     pub(crate) clients: HashMap<WindowId, ClientKey>,

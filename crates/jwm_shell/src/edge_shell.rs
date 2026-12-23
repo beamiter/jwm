@@ -2,6 +2,8 @@
 //! reveal sensors remain mapped while hidden; the desktop is never covered by
 //! a fullscreen input window. One event-driven worker owns all three surfaces.
 use crate::wallpaper::{OpaqueWallpaper, RootPixmapSource};
+#[path = "dock_hover.rs"]
+mod dock_hover;
 #[path = "edge_painter.rs"]
 pub(crate) mod painter;
 use anyhow::{Context as _, Result};
@@ -32,6 +34,7 @@ use xbar_core::edge_shell::{
 };
 use xbar_core::glass::{GlassBackdrop, GlassParams};
 use xbar_core::model::{BarSnapshot, UserAction};
+use xbar_core::shell_palette::SemanticTokens;
 use xbar_core::{BarEdge, BarPlacement, MonitorGeometry, ThemeMode};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +52,12 @@ pub enum Action {
     FocusWindow {
         id: u64,
         incarnation: u64,
+    },
+    PreviewTask {
+        id: u64,
+        incarnation: u64,
+        geometry: xbar_core::DockItemGeometry,
+        visible: bool,
     },
     CycleTasks,
     /// Local to the clicked panel; never sent over the WM action channel.
@@ -96,6 +105,15 @@ pub struct EdgeShell {
     worker: Option<JoinHandle<()>>,
     panels: Vec<PanelIdentity>,
     alive: Arc<AtomicBool>,
+}
+
+/// Round up so a sub-millisecond remainder cannot busy-poll the worker.
+pub(crate) fn poll_millis(deadline: Instant) -> i32 {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(i32::MAX as u128) as i32
 }
 
 impl EdgeShell {
@@ -192,14 +210,16 @@ impl EdgeShell {
                             .panels
                             .iter()
                             .filter(|panel| panel.pressed.is_none())
-                            .filter_map(|panel| panel.reveal.deadline())
+                            .flat_map(|panel| {
+                                panel
+                                    .reveal
+                                    .deadline()
+                                    .into_iter()
+                                    .chain(panel.reveal.frame_deadline())
+                            })
+                            .chain(host.panels.iter().filter_map(|p| p.dock.deadline()))
                             .min()
-                            .map_or(-1, |deadline| {
-                                deadline
-                                    .saturating_duration_since(Instant::now())
-                                    .as_millis()
-                                    .min(i32::MAX as u128) as i32
-                            });
+                            .map_or(-1, poll_millis);
                         let timeout = if host.preview.is_some() || host.preview_ack.is_some() {
                             if timeout < 0 { 100 } else { timeout.min(100) }
                         } else {
@@ -356,7 +376,17 @@ impl Hit {
     }
 }
 
+/// A composited panel keeps its full scene in the X server. A slide then
+/// needs only a clipped pixmap copy, even for a Dock with many labels.
+pub(crate) struct X11Buffer {
+    scene: u32,
+    slide: Option<u32>,
+    width: u32,
+    height: u32,
+}
+
 pub(crate) struct Panel {
+    pub(crate) dock: dock_hover::DockHover,
     pub(crate) task_offset: usize,
     pub(crate) agents_expanded: bool,
     pub(crate) edge: BarEdge,
@@ -367,12 +397,36 @@ pub(crate) struct Panel {
     pub(crate) sensor_mapped: bool,
     pub(crate) applied_mode: Option<RevealMode>,
     pub(crate) gc: u32,
-    pub(crate) back_buffer: Option<(u32, u32, u32)>,
+    pub(crate) back_buffer: Option<X11Buffer>,
     pub(crate) reveal: EdgeReveal,
     pub(crate) placement: BarPlacement,
     pub(crate) hits: Vec<Hit>,
     pub(crate) hovered: Option<usize>,
     pub(crate) pressed: Option<Hit>,
+}
+
+impl Panel {
+    pub(crate) fn motion_ms(tokens: Option<SemanticTokens>) -> u32 {
+        // Keep the old immediate reveal until the user's motion preference
+        // arrives. Standalone themes deliberately opt out of this feed.
+        tokens.map_or(0, |t| t.motion_ms)
+    }
+
+    fn local(&self, x: i16, y: i16) -> (f64, f64) {
+        let (dx, dy) = self.reveal.offset(self.edge, self.placement);
+        (f64::from(x) - f64::from(dx), f64::from(y) - f64::from(dy))
+    }
+
+    /// A button sliding past the pointer must not open a window preview.
+    pub(crate) fn hover_preview(&self) -> Option<Preview> {
+        if !self.reveal.visible() || self.reveal.frame_deadline().is_some() {
+            return None;
+        }
+        match self.hits.get(self.hovered?)?.action {
+            Action::Model(action) => Preview::from_action(action),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,6 +504,9 @@ struct Host {
     config_stamp: Option<(std::time::SystemTime, u64)>,
     last_config_check: Instant,
     last_pointer_check: Instant,
+    // A moving control can slide under a stationary pointer without a new
+    // MotionNotify. Store surface coordinates, never animated coordinates.
+    pointer: Option<(u32, i16, i16)>,
     glass: GlassBackdrop<OpaqueWallpaper>,
     frosted_params: GlassParams,
     handler: Arc<dyn Fn(Action) + Send + Sync>,
@@ -575,6 +632,7 @@ impl Host {
             config_stamp: config_stamp(),
             last_config_check: Instant::now(),
             last_pointer_check: Instant::now(),
+            pointer: None,
             glass,
             frosted_params,
             handler,
@@ -656,7 +714,11 @@ impl Host {
                 trigger_name.as_bytes(),
             )?;
             host.conn
-                .create_gc(gc, window, &CreateGCAux::new())?
+                .create_gc(
+                    gc,
+                    window,
+                    &CreateGCAux::new().foreground(0).graphics_exposures(0),
+                )?
                 .check()?;
             let name = format!("jwm-edge-{}", edge.as_str());
             host.conn.change_property8(
@@ -724,6 +786,7 @@ impl Host {
                 },
                 hits: Vec::new(),
                 hovered: None,
+                dock: Default::default(),
                 pressed: None,
             });
         }
@@ -817,9 +880,11 @@ impl Host {
         }
         if was_shown && !self.shown {
             self.set_preview(None);
+            self.pointer = None;
             for panel in &mut self.panels {
                 panel.reveal = EdgeReveal::new(self.config.mode(panel.edge));
                 panel.pressed = None;
+                panel.hovered = None;
             }
         }
         let moved = self.output != output;
@@ -835,8 +900,9 @@ impl Host {
         self.tokens = tokens;
         self.output = output;
         self.snapshot = Some(snapshot);
-        if was_shown && !self.shown {
+        if !self.shown || self.config.mode(BarEdge::Bottom) == RevealMode::Disabled {
             self.withdraw_dock();
+            self.set_preview(None);
         }
         let tasks_changed = if let Some(tasks) = tasks {
             let changed = self.tasks != tasks;
@@ -927,6 +993,9 @@ impl Host {
             self.published_identity = Some(identity);
         }
         for index in 0..self.panels.len() {
+            if moved || Panel::motion_ms(self.tokens) == 0 {
+                self.panels[index].reveal.settle();
+            }
             self.place(index)?;
             if changed || moved || tasks_changed || config_changed || was_shown != self.shown {
                 self.paint(index)?;
@@ -1003,7 +1072,7 @@ impl Host {
         let show_sensor = self.shown
             && mode != RevealMode::Disabled
             && (mode == RevealMode::Hover || !panel.reveal.visible());
-        let show_panel = self.shown && mode != RevealMode::Disabled && panel.reveal.visible();
+        let show_panel = self.shown && mode != RevealMode::Disabled && panel.reveal.presented();
         let sensor_rect = trigger_geometry(self.output, panel.edge, self.config.trigger_pixels);
         if panel.sensor_rect != sensor_rect {
             self.conn.configure_window(
@@ -1090,6 +1159,12 @@ impl Host {
         )?;
 
         if !show_panel {
+            if self
+                .pointer
+                .is_some_and(|(window, ..)| window == panel.window)
+            {
+                self.pointer = None;
+            }
             self.conn.unmap_window(panel.window)?;
         }
         // Mapping is deferred until paint has a complete backing pixmap, so
@@ -1111,6 +1186,7 @@ impl Host {
             self.send_preview(true);
         }
         if !self.shown {
+            self.tick_dock(now)?;
             return Ok(());
         }
         if self.last_pointer_check.elapsed() >= std::time::Duration::from_millis(50)
@@ -1156,15 +1232,80 @@ impl Host {
             {
                 self.panels[index].reveal.enter(now, &self.config);
             }
-            if self.panels[index].pressed.is_none() && self.panels[index].reveal.tick(now) {
-                if self.panels[index].edge == BarEdge::Bottom && self.panels[index].reveal.visible()
-                {
-                    self.refresh_tasks();
-                }
-                self.panels[index].hovered = None;
-                self.place(index)?;
-                self.paint(index)?;
+            let panel = &mut self.panels[index];
+            let was_visible = panel.reveal.visible();
+            if panel.pressed.is_some()
+                || !panel
+                    .reveal
+                    .tick_animated(now, Panel::motion_ms(self.tokens))
+            {
+                continue;
             }
+            let changed = was_visible != panel.reveal.visible();
+            if changed {
+                panel.hovered = None;
+                if panel.edge == BarEdge::Bottom {
+                    if panel.reveal.visible() {
+                        self.refresh_tasks();
+                    } else {
+                        self.set_preview(None);
+                        self.withdraw_dock();
+                    }
+                }
+            }
+            self.place(index)?;
+            if !self.panels[index].mapped {
+                continue;
+            }
+            let hover_changed = self.update_hover(index, now);
+            if changed || hover_changed || self.depth != 32 {
+                self.paint(index)?;
+            } else {
+                // Only the translation changed. Keep the existing glyphs,
+                // glass material and input map for the whole slide.
+                Self::present(&self.conn, &mut self.panels[index], self.depth)?;
+            }
+        }
+        self.tick_dock(now)
+    }
+
+    fn update_hover(&mut self, index: usize, now: Instant) -> bool {
+        let panel = &mut self.panels[index];
+        let Some((window, x, y)) = self.pointer else {
+            return false;
+        };
+        if window != panel.window || !panel.reveal.visible() {
+            return false;
+        }
+        let (x, y) = panel.local(x, y);
+        if panel.edge == BarEdge::Bottom && panel.pressed.is_none() {
+            panel.dock.pointer(Some((x, y)), now);
+        }
+        let next = panel.hits.iter().position(|hit| hit.contains(x, y));
+        let changed = panel.hovered != next;
+        panel.hovered = next;
+        let preview = panel.hover_preview();
+        self.set_preview(preview);
+        changed
+    }
+
+    fn tick_dock(&mut self, now: Instant) -> Result<()> {
+        let Some(index) = self.panels.iter().position(|p| p.edge == BarEdge::Bottom) else {
+            return Ok(());
+        };
+        let panel = &mut self.panels[index];
+        let (paint, action) = if self.shown && panel.mapped && panel.reveal.visible() {
+            panel
+                .dock
+                .advance(now, self.tokens, panel.placement, &panel.hits, self.managed)
+        } else {
+            (false, panel.dock.reset())
+        };
+        if let Some(action) = action {
+            self.send(action);
+        }
+        if paint {
+            self.paint(index)?;
         }
         Ok(())
     }
@@ -1241,6 +1382,11 @@ impl Host {
             else {
                 continue;
             };
+            // Ignore queued crossings after a global hide. Otherwise a stale
+            // Enter can arm a deadline while the hidden host skips timers.
+            if !self.shown {
+                continue;
+            }
             match event {
                 Event::Expose(e) if e.count == 0 => self.paint(index)?,
                 // Activating a pointer grab synthesizes a crossing to the
@@ -1252,27 +1398,22 @@ impl Host {
                     let panel = &mut self.panels[index];
                     panel.reveal.enter(now, &self.config);
                     if e.event == panel.window {
-                        // A panel mapped beneath a stationary pointer can
-                        // receive Enter without a later Motion event.
-                        panel.hovered = panel.hits.iter().position(|hit| {
-                            hit.contains(f64::from(e.event_x), f64::from(e.event_y))
-                        });
-                        let preview = panel
-                            .hovered
-                            .and_then(|hovered| panel.hits.get(hovered))
-                            .and_then(|hit| match hit.action {
-                                Action::Model(action) => Preview::from_action(action),
-                                _ => None,
-                            });
-                        self.set_preview(preview);
+                        self.pointer = Some((window, e.event_x, e.event_y));
+                        if self.update_hover(index, now) {
+                            self.paint(index)?;
+                        }
                     }
                 }
                 Event::LeaveNotify(e) if e.mode != xproto::NotifyMode::GRAB => {
+                    if self.pointer.is_some_and(|(w, ..)| w == window) {
+                        self.pointer = None;
+                    }
                     if !self.pointer_in_panel(index)? {
                         self.panels[index].reveal.leave(now, &self.config);
                     }
                     self.panels[index].hovered = None;
                     if self.panels[index].edge == BarEdge::Bottom {
+                        self.panels[index].dock.pointer(None, now);
                         self.set_preview(None);
                     }
                     self.paint(index)?;
@@ -1281,44 +1422,37 @@ impl Host {
                     if e.event == self.panels[index].sensor {
                         continue;
                     }
-                    let panel = &mut self.panels[index];
-                    let next = panel
-                        .hits
-                        .iter()
-                        .position(|hit| hit.contains(f64::from(e.event_x), f64::from(e.event_y)));
-                    let repaint = panel.hovered != next;
-                    panel.hovered = next;
-                    let slider = panel.pressed.clone().filter(|hit| hit.slider.is_some());
-                    let preview = panel
-                        .hovered
-                        .and_then(|hovered| panel.hits.get(hovered))
-                        .and_then(|hit| match hit.action {
-                            Action::Model(action) => Preview::from_action(action),
-                            _ => None,
-                        });
-                    if let Some(hit) = slider {
-                        self.activate_slider(&hit, f64::from(e.event_y));
+                    self.pointer = Some((window, e.event_x, e.event_y));
+                    let panel = &self.panels[index];
+                    if let Some(hit) = panel.pressed.as_ref().filter(|hit| hit.slider.is_some()) {
+                        let (_, y) = panel.local(e.event_x, e.event_y);
+                        self.activate_slider(hit, y);
                     }
-                    if repaint {
-                        self.set_preview(preview);
+                    if self.update_hover(index, now) {
                         self.paint(index)?;
                     }
                 }
                 Event::ButtonPress(e) => {
-                    if !self.panels[index].reveal.visible() {
+                    let panel = &self.panels[index];
+                    if window != panel.window || !panel.reveal.visible() {
                         continue;
                     }
+                    let (x, y) = panel.local(e.event_x, e.event_y);
                     let hit = self.panels[index]
                         .hits
                         .iter()
-                        .find(|hit| hit.contains(f64::from(e.event_x), f64::from(e.event_y)))
+                        .find(|hit| hit.contains(x, y))
                         .cloned();
                     if e.detail == 1 {
                         self.panels[index].pressed = hit.clone();
+                        if self.panels[index].edge == BarEdge::Bottom {
+                            self.panels[index].dock.pointer(None, now);
+                            self.paint(index)?;
+                        }
                         if let Some(hit) = hit
                             && hit.slider.is_some()
                         {
-                            self.activate_slider(&hit, f64::from(e.event_y));
+                            self.activate_slider(&hit, y);
                         }
                     } else if let Some(hit) = hit
                         && matches!(e.detail, 4 | 5)
@@ -1332,12 +1466,17 @@ impl Host {
                     }
                 }
                 Event::ButtonRelease(e) if e.detail == 1 => {
-                    if let Some(pressed) = self.panels[index].pressed.take()
+                    let pressed = self.panels[index].pressed.take();
+                    let (x, y) = self.panels[index].local(e.event_x, e.event_y);
+                    if self.panels[index].edge == BarEdge::Bottom {
+                        self.paint(index)?;
+                    }
+                    if let Some(pressed) = pressed
                         && pressed.slider.is_none()
                         && let Some(hit) = self.panels[index]
                             .hits
                             .iter()
-                            .find(|hit| hit.contains(f64::from(e.event_x), f64::from(e.event_y)))
+                            .find(|hit| hit.contains(x, y))
                         && hit.action == pressed.action
                     {
                         if pressed.action == Action::HidePanel {
@@ -1495,32 +1634,93 @@ impl Host {
         }
     }
 
+    /// Atomically present a complete frame. Server-side copy clipping keeps
+    /// the translated pixels inside this output, including at interior edges.
+    fn present(conn: &RustConnection, panel: &mut Panel, depth: u8) -> Result<()> {
+        let Some(buffer) = panel.back_buffer.as_mut() else {
+            return Ok(());
+        };
+        let (width, height) = (buffer.width as u16, buffer.height as u16);
+        let (dx, dy) = panel.reveal.offset(panel.edge, panel.placement);
+        let pixmap = if depth == 32 && (dx, dy) != (0, 0) {
+            let frame = match buffer.slide {
+                Some(frame) => frame,
+                None => {
+                    let frame = conn.generate_id()?;
+                    conn.create_pixmap(depth, frame, panel.window, width, height)?
+                        .check()?;
+                    buffer.slide = Some(frame);
+                    frame
+                }
+            };
+            conn.poly_fill_rectangle(
+                frame,
+                panel.gc,
+                &[xproto::Rectangle {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                }],
+            )?;
+            conn.copy_area(
+                buffer.scene,
+                frame,
+                panel.gc,
+                0,
+                0,
+                dx as i16,
+                dy as i16,
+                width,
+                height,
+            )?;
+            frame
+        } else {
+            buffer.scene
+        };
+        conn.change_window_attributes(
+            panel.window,
+            &xproto::ChangeWindowAttributesAux::new().background_pixmap(pixmap),
+        )?;
+        conn.map_window(panel.window)?;
+        conn.copy_area(pixmap, panel.window, panel.gc, 0, 0, 0, 0, width, height)?;
+        Ok(())
+    }
+
     fn paint(&mut self, index: usize) -> Result<()> {
         if !self.shown || !self.panels[index].mapped {
             return Ok(());
         }
         let panel = &mut self.panels[index];
         let p = panel.placement;
-        let pixmap = match panel.back_buffer {
-            Some((pixmap, width, height)) if width == p.width && height == p.height => pixmap,
-            previous => {
-                if let Some((pixmap, _, _)) = previous {
-                    self.conn.free_pixmap(pixmap)?;
-                }
-                let pixmap = self.conn.generate_id()?;
-                self.conn
-                    .create_pixmap(
-                        self.depth,
-                        pixmap,
-                        panel.window,
-                        p.width as u16,
-                        p.height as u16,
-                    )?
-                    .check()?;
-                panel.back_buffer = Some((pixmap, p.width, p.height));
-                pixmap
+        if let Some(previous) = &panel.back_buffer
+            && (previous.width, previous.height) != (p.width, p.height)
+        {
+            self.conn.free_pixmap(previous.scene)?;
+            if let Some(slide) = previous.slide {
+                self.conn.free_pixmap(slide)?;
             }
-        };
+            panel.back_buffer = None;
+        }
+        if panel.back_buffer.is_none() {
+            let scene = self.conn.generate_id()?;
+            self.conn
+                .create_pixmap(
+                    self.depth,
+                    scene,
+                    panel.window,
+                    p.width as u16,
+                    p.height as u16,
+                )?
+                .check()?;
+            panel.back_buffer = Some(X11Buffer {
+                scene,
+                slide: None,
+                width: p.width,
+                height: p.height,
+            });
+        }
+        let pixmap = panel.back_buffer.as_ref().unwrap().scene;
         let mut surface = ImageSurface::create(Format::ARgb32, p.width as i32, p.height as i32)?;
         let ctx = Context::new(&surface)?;
         let previous_hits = panel.hits.clone();
@@ -1533,9 +1733,17 @@ impl Host {
             ctx.paint()?;
         }
         self.glass.cache_mut().set_params(self.frosted_params);
-        if panel.reveal.visible()
+        if panel.reveal.presented()
             && let Some(snapshot) = self.snapshot.as_ref()
         {
+            // The non-composited X11 fallback paints an opaque wallpaper.
+            // Keep that background anchored while only the capsule moves.
+            let (dx, dy) = if self.depth == 32 {
+                (0, 0)
+            } else {
+                panel.reveal.offset(panel.edge, p)
+            };
+            ctx.translate(f64::from(dx), f64::from(dy));
             let (x, y, w, h) = if panel.edge.is_vertical() {
                 (
                     12.0,
@@ -1564,7 +1772,7 @@ impl Host {
             if self.depth != 32
                 && let Some(backdrop) = self.glass.ensure(p.x, p.y, p.width, p.height)
             {
-                ctx.set_source_surface(backdrop, 0.0, 0.0)?;
+                ctx.set_source_surface(backdrop, -f64::from(dx), -f64::from(dy))?;
                 ctx.paint()?;
             }
             painter::set_font(Some(&self.font));
@@ -1641,26 +1849,8 @@ impl Host {
                 &bytes[start * stride..(start + count) * stride],
             )?;
         }
-        // Present one complete frame. Direct tiled writes to the window can
-        // expose a partially uploaded sidebar to a compositing WM's damage
-        // capture; an offscreen upload followed by one copy is atomic.
-        self.conn.change_window_attributes(
-            panel.window,
-            &xproto::ChangeWindowAttributesAux::new().background_pixmap(pixmap),
-        )?;
-        self.conn.map_window(panel.window)?;
-        self.conn.copy_area(
-            pixmap,
-            panel.window,
-            panel.gc,
-            0,
-            0,
-            0,
-            0,
-            p.width as u16,
-            p.height as u16,
-        )?;
-        if self.managed && panel.edge == BarEdge::Bottom {
+        Self::present(&self.conn, panel, self.depth)?;
+        if self.managed && panel.edge == BarEdge::Bottom && panel.reveal.visible() {
             let items: std::collections::HashMap<_, _> = panel
                 .hits
                 .iter()
@@ -1774,6 +1964,7 @@ pub fn inspect_controls_with_keyboard(
         placement,
         hits: Vec::new(),
         hovered: None,
+        dock: Default::default(),
         pressed: None,
     };
     let surface = ImageSurface::create(Format::ARgb32, 1, 1)?;

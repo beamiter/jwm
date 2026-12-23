@@ -5051,6 +5051,8 @@ fn wayland_tail_overlay_expose_matches_legacy_srgb_scanout() {
         compositor.expose_active = true;
         compositor.expose_opacity = 1.0;
         compositor.expose_entries = vec![crate::backend::compositor_common::expose::ExposeEntry {
+            cell_width: 0.,
+            label_size: [0.; 2],
             id: 7_u64,
             title: String::new(),
             orig_x: 10.0,
@@ -11231,6 +11233,8 @@ fn wayland_expose_thumbnail_of_a_transparent_window_is_not_black() {
         compositor.expose_active = true;
         compositor.expose_opacity = 1.0;
         compositor.expose_entries = vec![crate::backend::compositor_common::expose::ExposeEntry {
+            cell_width: 0.,
+            label_size: [0.; 2],
             id: 7,
             title: String::new(),
             orig_x: 10.0,
@@ -13320,3 +13324,256 @@ fn wayland_hdr_editor_chrome_and_local_cues_preserve_capture_pixels() {
 
 #[path = "fbo_provenance_tests.rs"]
 mod fbo_provenance_tests;
+
+#[test]
+fn wayland_dock_group_sources_and_retirement_draw_without_modal() {
+    use crate::backend::api::{CompositorRect, DockGroupItem, DockGroupPreview};
+    use crate::backend::common_define::WindowId;
+    use smithay::backend::renderer::gles::ffi;
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, 800, 600, false).unwrap();
+        for (id, rgba) in [(1, [245, 10, 20, 255]), (2, [10, 20, 245, 255])] {
+            let texture = create_element_texture(&gl, 128, 96, &rgba.repeat(128 * 96));
+            compositor.install_minimized_snapshot_for_tests(id, texture, 128, 96);
+            compositor.minimized_windows.insert(id);
+        }
+        let group = DockGroupPreview {
+            anchor: CompositorRect::new(380., 560., 100., 40.),
+            output: CompositorRect::new(0., 0., 800., 600.),
+            windows: (1..=2)
+                .map(|id| DockGroupItem {
+                    window: WindowId::from_raw(id),
+                    title: format!("Document {id}"),
+                })
+                .collect(),
+            selected: 0,
+        };
+        let (_, cards) = crate::backend::compositor_common::dock_group::frames(&group).unwrap();
+        compositor.set_dock_group(Some(group));
+        let render = |compositor: &mut super::WaylandCompositor| {
+            compositor.force_full_redraw();
+            assert!(compositor.render_frame(&gl, &[], None, false, false, false, None, false));
+            read_fbo_frame(&gl, compositor.output_fbo, 800, 600)
+        };
+        let pixels = render(&mut compositor);
+        let sample = |pixels: &[u8], r: [f32; 4]| {
+            frame_pixel(
+                pixels,
+                800,
+                600,
+                (r[0] + r[2] * 0.5) as usize,
+                (r[1] + r[3] * 0.4) as usize,
+            )
+        };
+        let red = sample(&pixels, cards[0]);
+        let blue = sample(&pixels, cards[1]);
+        assert!(red[0] > 180 && red[2] < 80, "{red:?}");
+        assert!(blue[2] > 180 && blue[0] < 80, "{blue:?}");
+        let textures = compositor
+            .dock_group_labels
+            .iter()
+            .map(|x| x.1)
+            .collect::<Vec<_>>();
+        render(&mut compositor);
+        assert_eq!(
+            textures,
+            compositor
+                .dock_group_labels
+                .iter()
+                .map(|x| x.1)
+                .collect::<Vec<_>>()
+        );
+        compositor.set_dock_group(None);
+        let retired = render(&mut compositor);
+        assert!(compositor.dock_group_labels.is_empty());
+        assert_ne!(sample(&retired, cards[0]), red);
+    }
+}
+
+#[test]
+fn wayland_live_activity_rows_keep_scaled_hits_when_content_refreshes() {
+    use crate::backend::api::{
+        ActivityRow, SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiViewport,
+    };
+    use crate::backend::compositor_common::{dynamic_island::IslandDock, system_ui_panel as panel};
+    use xbar_core::{LiveActivityKind as Kind, LiveActivityTone as Tone};
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = smithay::backend::renderer::gles::ffi::Gles2::load_with(|symbol| {
+        egl::get_proc_address(symbol) as *const c_void
+    });
+    const W: i32 = 1440;
+    const H: i32 = 1080;
+    const SCALE: f32 = 1.5;
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+        let mut overlay = SystemUiOverlay {
+            title: "Live activities".into(),
+            items: vec!["Cloud Sea".into(), "Do Not Disturb".into()],
+            selected: Some(1),
+            hint: "Enter activate".into(),
+            viewport: SystemUiViewport::fullscreen(W, H),
+            content_scale: Some(SCALE),
+            activity_rows: vec![
+                ActivityRow {
+                    kind: Kind::MediaPlaying,
+                    tone: Tone::Active,
+                    title: "Cloud Sea".into(),
+                    detail: "Now playing".into(),
+                    action: "Pause",
+                },
+                ActivityRow {
+                    kind: Kind::FocusMode,
+                    tone: Tone::Muted,
+                    title: "Do Not Disturb".into(),
+                    detail: "Notifications silenced".into(),
+                    action: "Turn off",
+                },
+            ],
+            ..Default::default()
+        };
+        let render = |compositor: &mut super::WaylandCompositor| {
+            compositor.force_full_redraw();
+            assert!(compositor.render_frame(&gl, &[], None, false, false, false, None, false));
+            read_fbo_frame(&gl, compositor.output_fbo, W, H)
+        };
+        compositor.set_system_ui(Some(overlay.clone()));
+        render(&mut compositor);
+        let dims = |slot: usize| {
+            compositor.sysui_textures[slot]
+                .map_or((0., 0.), |(_, w, h)| (w as f32 / SCALE, h as f32 / SCALE))
+        };
+        let sizes = panel::SectionSizes {
+            title: dims(0),
+            query: (0., 0.),
+            items: dims(2),
+            hint: dims(3),
+            row_icons: 0.,
+        };
+        let viewport = [0., 0., W as f32 / SCALE, H as f32 / SCALE];
+        let panes = panel::PickerPanes::new(&overlay, viewport);
+        let (w, h) = panes.target_size(&sizes, viewport[2], 0.);
+        compositor
+            .system_ui_island
+            .advance_with_motion(std::time::Instant::now(), w, h, false);
+        let before = render(&mut compositor);
+        let card = IslandDock::for_bar(None, viewport).contained_rect(w, h, 0.);
+        let layout = panes.layout(card, &sizes, &overlay, overlay.selected);
+        let [x, y, rw, rh] = layout.selection.expect("second activity is selected");
+        let point = (
+            ((x + rw * 0.5) * SCALE) as f64,
+            ((y + rh * 0.5) * SCALE) as f64,
+        );
+        assert!(matches!(
+            compositor.system_ui_hit_test(point.0, point.1),
+            Hit::Item(1, _)
+        ));
+        let list_size = compositor.sysui_textures[2].map(|(_, w, h)| (w, h));
+        overlay.activity_rows[1].detail = "Silent until tomorrow".into();
+        compositor.set_system_ui(Some(overlay));
+        let after = render(&mut compositor);
+        assert_ne!(before, after, "updated detail must reach the framebuffer");
+        assert_eq!(
+            list_size,
+            compositor.sysui_textures[2].map(|(_, w, h)| (w, h))
+        );
+        assert!(matches!(
+            compositor.system_ui_hit_test(point.0, point.1),
+            Hit::Item(1, _)
+        ));
+    }
+}
+
+#[test]
+fn wayland_layout_preview_releases_badge_and_never_inherits_capture_or_lock() {
+    use crate::backend::api::{CompositorRect, LayoutPreview, LayoutPreviewKind, MonitorShade};
+    use smithay::backend::renderer::gles::ffi;
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, 800, 600, false).unwrap();
+        compositor.snap_preview_enabled = true;
+        let preview = LayoutPreview {
+            target: CompositorRect::new(30., 70., 340., 420.),
+            kind: LayoutPreviewKind::Insert {
+                slot: 2,
+                total: 3,
+                display: Some(0),
+            },
+            peers: vec![CompositorRect::new(400., 70., 330., 200.)],
+        };
+        let render = |c: &mut super::WaylandCompositor| {
+            c.force_full_redraw();
+            assert!(c.render_frame(&gl, &[], None, false, false, false, None, false));
+            read_fbo_frame(&gl, c.output_fbo, 800, 600)
+        };
+        let baseline = render(&mut compositor);
+        compositor.set_layout_preview(preview.clone());
+        compositor.snap_preview_opacity = 1.;
+        let painted = render(&mut compositor);
+        assert_ne!(baseline, painted);
+        let badge = compositor
+            .layout_preview
+            .badge([30., 70., 340., 420.])
+            .expect("visible insert badge");
+        assert!(gl.IsTexture(badge.0) != 0);
+        render(&mut compositor);
+        assert_eq!(
+            compositor
+                .layout_preview
+                .badge([30., 70., 340., 420.])
+                .unwrap()
+                .0,
+            badge.0
+        );
+        let mut other = preview.clone();
+        other.target.x = 410.;
+        other.target.width = 300.;
+        other.kind = LayoutPreviewKind::Insert {
+            slot: 1,
+            total: 2,
+            display: Some(1),
+        };
+        compositor.set_layout_preview(other);
+        assert_eq!(
+            compositor.snap_preview_spring.unwrap().current(),
+            [410., 70., 300., 420.]
+        );
+        compositor.set_snap_preview(None);
+        assert!(
+            compositor.snap_preview.is_none(),
+            "layout exit must leave no generic fade"
+        );
+        compositor.set_layout_preview(preview.clone());
+        compositor.overview_active = true;
+        compositor.tick_snap_preview(0.016);
+        assert!(!compositor.layout_preview.active() && compositor.snap_preview.is_none());
+        compositor.overview_active = false;
+        compositor.clear_snap_preview_immediate();
+        let cleared = render(&mut compositor);
+        assert!(!compositor.layout_preview.active());
+        assert_eq!(gl.IsTexture(badge.0), 0);
+        assert_eq!(baseline, cleared);
+        compositor.set_layout_preview(preview.clone());
+        compositor.capture_selection_active = true;
+        compositor.set_snap_preview(Some((50., 90., 180., 100.)));
+        render(&mut compositor);
+        assert!(!compositor.layout_preview.active());
+        compositor.capture_selection_active = false;
+        compositor.clear_snap_preview_immediate();
+        compositor.set_layout_preview(preview.clone());
+        let shade = MonitorShade::new(0, 0, 0, 800, 600).unwrap();
+        compositor.set_monitor_shades(&[shade]);
+        render(&mut compositor);
+        assert!(!compositor.layout_preview.active());
+        compositor.set_layout_preview(preview);
+        assert!(!compositor.layout_preview.active());
+    }
+}

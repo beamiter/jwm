@@ -12,6 +12,8 @@
 //! and the window manager hit-test against it without any of them exchanging
 //! coordinates.
 
+use crate::backend::api::TagsGrid;
+use crate::backend::common_define::WindowId;
 use crate::backend::compositor_common::layout_strip::{self, Rect};
 use crate::backend::compositor_common::ui_theme;
 
@@ -235,6 +237,42 @@ pub fn presented_cell(cell: &GridCell, selected: bool) -> (Rect, Rect) {
     )
 }
 
+/// Both the source ring and the destination preview use the same normalized
+/// window bounds as pointer picking. The destination illustrates membership,
+/// not the new tile arrangement, which is chosen when the move is committed.
+pub fn drag_frames(grid: &TagsGrid, geo: &TagsGridGeometry) -> Option<(Rect, Option<Rect>)> {
+    let drag = grid.drag?;
+    let window = *grid.cells.get(drag.source)?.windows.get(drag.outline)?;
+    if !window.iter().all(|v| v.is_finite()) || window[2] <= 0. || window[3] <= 0. {
+        return None;
+    }
+    let map = |index| {
+        grid.cells.get(index)?;
+        let (_, frame) = presented_cell(geo.cells.get(index)?, grid.selected == index);
+        (frame[2] > 0. && frame[3] > 0.).then(|| layout_strip::window_rect(frame, window))
+    };
+    let source = map(drag.source)?;
+    let destination = drag
+        .target
+        .filter(|&index| index != drag.source)
+        .and_then(map);
+    Some((source, destination))
+}
+
+/// A hidden workspace can supply an outline, never retained client pixels.
+/// The live identity must still correspond to the same source outline.
+pub fn drag_preview(grid: &TagsGrid) -> Option<WindowId> {
+    let drag = grid.drag?;
+    let target = drag.target?;
+    if target == drag.source || target >= grid.cells.len() {
+        return None;
+    }
+    let source = grid.cells.get(drag.source)?;
+    let bounds = source.windows.get(drag.outline)?;
+    let (window, live_bounds) = grid.live_for_cell(drag.source)?.windows.get(drag.outline)?;
+    (source.active && bounds == live_bounds).then_some(*window)
+}
+
 fn rect_contains(rect: Rect, x: f32, y: f32) -> bool {
     let [rx, ry, rw, rh] = rect;
     x >= rx && x < rx + rw && y >= ry && y < ry + rh
@@ -344,6 +382,76 @@ mod tests {
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
         a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    fn dragging_grid() -> TagsGrid {
+        use crate::backend::api::{LiveTagsCell, TagsGridCell, TagsGridDrag};
+
+        let window = [0.25, 0., 0.75, 0.5];
+        TagsGrid {
+            cells: vec![
+                TagsGridCell {
+                    active: true,
+                    windows: vec![window],
+                    ..Default::default()
+                },
+                TagsGridCell {
+                    tag_index: 1,
+                    ..Default::default()
+                },
+            ],
+            selected: 1,
+            cols: 2,
+            live_outputs: vec![LiveTagsCell {
+                cell: 0,
+                windows: vec![(WindowId::from_raw(42), window)],
+            }],
+            drag: Some(TagsGridDrag {
+                source: 0,
+                outline: 0,
+                target: Some(1),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn drag_tracks_the_lifted_destination_on_offset_and_compact_outputs() {
+        let grid = dragging_grid();
+        for viewport in [[-1920., 120., 1920., 1080.], [0., 0., 740., 650.]] {
+            let geo = grid_geometry(viewport, grid.cells.len(), grid.cols);
+            let (source, destination) = drag_frames(&grid, &geo).unwrap();
+            let outline = grid.cells[0].windows[0];
+            for (i, rect) in [source, destination.unwrap()].into_iter().enumerate() {
+                let (_, frame) = presented_cell(&geo.cells[i], i == grid.selected);
+                assert_eq!(rect, layout_strip::window_rect(frame, outline));
+                let [x, y] = center(rect);
+                assert_eq!(cell_at(&geo, Some(grid.selected), x, y), Some(i));
+                assert_eq!(frame_window_at(frame, &[outline], x, y), Some(0));
+            }
+            assert_eq!(drag_preview(&grid), Some(WindowId::from_raw(42)));
+        }
+    }
+
+    #[test]
+    fn source_outline_survives_a_miss_but_no_live_copy_escapes_a_stale_drag() {
+        let mut grid = dragging_grid();
+        let geo = geom(2, 2);
+        for target in [None, Some(0), Some(42)] {
+            grid.drag.as_mut().unwrap().target = target;
+            assert!(drag_frames(&grid, &geo).unwrap().1.is_none());
+            assert_eq!(drag_preview(&grid), None);
+        }
+        grid.drag.as_mut().unwrap().target = Some(1);
+        grid.cells[0].active = false;
+        assert!(drag_frames(&grid, &geo).unwrap().1.is_some());
+        assert_eq!(drag_preview(&grid), None);
+        grid.cells[0].active = true;
+        grid.live_outputs[0].windows[0].1[0] = 0.125;
+        assert_eq!(drag_preview(&grid), None);
+        grid.drag.as_mut().unwrap().outline = usize::MAX;
+        assert_eq!(drag_frames(&grid, &geo), None);
+        assert_eq!(drag_preview(&grid), None);
     }
 
     #[test]

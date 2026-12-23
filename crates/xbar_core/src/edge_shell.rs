@@ -71,6 +71,17 @@ pub struct EdgeReveal {
     visible: bool,
     pending: Option<(Instant, bool)>,
     dismissed_until_leave: bool,
+    progress: f64,
+    transition: Option<RevealTransition>,
+    frame: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct RevealTransition {
+    from: f64,
+    to: f64,
+    start: Instant,
+    duration: Duration,
 }
 
 impl EdgeReveal {
@@ -80,6 +91,9 @@ impl EdgeReveal {
             visible: mode == RevealMode::Always,
             pending: None,
             dismissed_until_leave: false,
+            progress: if mode == RevealMode::Always { 1.0 } else { 0.0 },
+            transition: None,
+            frame: None,
         }
     }
 
@@ -96,6 +110,7 @@ impl EdgeReveal {
         self.pending = None;
         self.dismissed_until_leave = false;
         self.visible = mode == RevealMode::Always || (mode == RevealMode::Hover && pointer_inside);
+        self.settle();
     }
 
     /// Hide this edge immediately, and require a fresh pointer entry to reveal
@@ -104,15 +119,26 @@ impl EdgeReveal {
         self.visible = false;
         self.pending = None;
         self.dismissed_until_leave = true;
+        self.settle();
     }
 
     pub fn enter(&mut self, now: Instant, config: &EdgeShellConfig) {
-        self.pending =
-            if self.mode != RevealMode::Disabled && !self.visible && !self.dismissed_until_leave {
-                Some((now + Duration::from_millis(config.reveal_delay_ms), true))
-            } else {
-                None
-            };
+        if self.mode != RevealMode::Disabled && !self.visible && !self.dismissed_until_leave {
+            // Returning to an outgoing panel reverses immediately. Repeated
+            // sensor crossings must not postpone a pending first reveal.
+            let reversing = self
+                .transition
+                .as_ref()
+                .is_some_and(|motion| motion.to == 0.0);
+            if reversing {
+                self.pending = Some((now, true));
+                self.frame = Some(now);
+            } else if !self.pending.is_some_and(|(_, visible)| visible) {
+                self.pending = Some((now + Duration::from_millis(config.reveal_delay_ms), true));
+            }
+        } else {
+            self.pending = None;
+        }
     }
 
     pub fn leave(&mut self, now: Instant, config: &EdgeShellConfig) {
@@ -124,7 +150,16 @@ impl EdgeReveal {
         };
     }
 
+    /// Legacy hosts retain immediate visibility changes.
     pub fn tick(&mut self, now: Instant) -> bool {
+        let changed = self.tick_visibility(now);
+        if changed {
+            self.settle();
+        }
+        changed
+    }
+
+    fn tick_visibility(&mut self, now: Instant) -> bool {
         if let Some((deadline, visible)) = self.pending
             && now >= deadline
         {
@@ -134,6 +169,98 @@ impl EdgeReveal {
             return changed;
         }
         false
+    }
+
+    /// Next visual frame, independent of the hover and hide delay.
+    pub fn frame_deadline(&self) -> Option<Instant> {
+        self.frame
+    }
+
+    /// Keep the surface present until its outgoing frame reaches the edge.
+    pub fn presented(&self) -> bool {
+        self.visible || self.progress > 0.0 || self.transition.is_some()
+    }
+
+    /// Physical content translation inside the panel's stable native surface.
+    pub fn offset(&self, edge: BarEdge, placement: BarPlacement) -> (i32, i32) {
+        let distance = if edge.is_vertical() {
+            placement.width
+        } else {
+            placement.height
+        };
+        let offset =
+            ((1.0 - self.progress) * f64::from(distance.min(i32::MAX as u32))).round() as i32;
+        match edge {
+            BarEdge::Left => (-offset, 0),
+            BarEdge::Right => (offset, 0),
+            BarEdge::Top => (0, -offset),
+            BarEdge::Bottom => (0, offset),
+        }
+    }
+
+    /// Immediately synchronize presentation with the current visibility target.
+    pub fn settle(&mut self) {
+        self.progress = if self.visible { 1.0 } else { 0.0 };
+        self.transition = None;
+        self.frame = None;
+    }
+
+    /// Advance reversible hover motion and report whether a repaint is needed.
+    /// Native hosts keep input geometry synchronized with `offset` each frame.
+    pub fn tick_animated(&mut self, now: Instant, motion_ms: u32) -> bool {
+        let old_progress = self.progress;
+        let was_presented = self.presented();
+        let changed = self.tick_visibility(now);
+        let target = if self.visible { 1.0 } else { 0.0 };
+        let reversing = self
+            .transition
+            .as_ref()
+            .is_some_and(|motion| motion.to != target);
+        if reversing || self.frame.is_some_and(|deadline| now >= deadline) {
+            self.sample_motion(now);
+        }
+        if motion_ms == 0 || self.mode != RevealMode::Hover {
+            self.settle();
+        } else if self
+            .transition
+            .as_ref()
+            .is_some_and(|motion| motion.to != target)
+            || (self.transition.is_none() && self.progress != target)
+        {
+            // Short reversals cover only the remaining distance. A delayed
+            // event-loop wakeup finishes a motion instead of extending it.
+            let duration = Duration::from_secs_f64(
+                (f64::from(motion_ms) / 1000.0
+                    * (target - self.progress).abs()
+                    * if self.visible { 1.0 } else { 0.85 })
+                .max(0.001),
+            );
+            self.transition = Some(RevealTransition {
+                from: self.progress,
+                to: target,
+                start: now,
+                duration,
+            });
+            self.frame = Some(now + duration.min(Duration::from_millis(16)));
+        }
+        changed || old_progress != self.progress || was_presented != self.presented()
+    }
+
+    fn sample_motion(&mut self, now: Instant) {
+        let Some(motion) = self.transition.as_ref() else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(motion.start);
+        if elapsed >= motion.duration {
+            self.progress = motion.to;
+            self.transition = None;
+            self.frame = None;
+            return;
+        }
+        let t = elapsed.as_secs_f64() / motion.duration.as_secs_f64();
+        let eased = t * t * (3.0 - 2.0 * t);
+        self.progress = motion.from + (motion.to - motion.from) * eased;
+        self.frame = Some((now + Duration::from_millis(16)).min(motion.start + motion.duration));
     }
 }
 
@@ -224,6 +351,224 @@ pub fn panel_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn immediate_config() -> EdgeShellConfig {
+        EdgeShellConfig {
+            reveal_delay_ms: 0,
+            hide_delay_ms: 0,
+            ..EdgeShellConfig::default()
+        }
+    }
+
+    fn placement() -> BarPlacement {
+        BarPlacement {
+            x: -1920,
+            y: 100,
+            width: 90,
+            height: 76,
+        }
+    }
+
+    #[test]
+    fn animated_reveal_retains_delays_and_finishes_without_extra_frames() {
+        let cfg = EdgeShellConfig::default();
+        let now = Instant::now();
+        let mut edge = EdgeReveal::new(RevealMode::Hover);
+        edge.enter(now, &cfg);
+        let reveal_at = now + Duration::from_millis(80);
+        edge.enter(now + Duration::from_millis(50), &cfg);
+        assert_eq!(edge.deadline(), Some(reveal_at));
+        assert!(!edge.tick_animated(now + Duration::from_millis(79), 160));
+        assert!(!edge.presented());
+        assert!(edge.frame_deadline().is_none());
+        assert!(edge.tick_animated(reveal_at, 160));
+        assert!(edge.visible() && edge.presented());
+        assert_eq!(edge.offset(BarEdge::Left, placement()), (-90, 0));
+        assert_eq!(
+            edge.frame_deadline(),
+            Some(reveal_at + Duration::from_millis(16))
+        );
+        assert!(edge.deadline().is_none());
+        assert!(edge.tick_animated(reveal_at + Duration::from_millis(80), 160));
+        let x = edge.offset(BarEdge::Left, placement()).0;
+        assert!(x > -90 && x < 0);
+        assert!(edge.tick_animated(reveal_at + Duration::from_secs(5), 160));
+        assert_eq!(edge.offset(BarEdge::Left, placement()), (0, 0));
+        assert!(edge.frame_deadline().is_none());
+        assert!(!edge.tick_animated(reveal_at + Duration::from_secs(6), 160));
+    }
+
+    #[test]
+    fn frequent_events_do_not_postpone_frames_or_advance_presentation() {
+        let cfg = immediate_config();
+        let now = Instant::now();
+        let mut edge = EdgeReveal::new(RevealMode::Hover);
+        edge.enter(now, &cfg);
+        edge.tick_animated(now, 250);
+        let first_frame = edge.frame_deadline();
+        let offset = edge.offset(BarEdge::Bottom, placement());
+        for ms in 1..16 {
+            let at = now + Duration::from_millis(ms);
+            edge.enter(at, &cfg);
+            assert!(!edge.tick_animated(at, 250));
+            assert_eq!(edge.frame_deadline(), first_frame);
+            assert_eq!(edge.offset(BarEdge::Bottom, placement()), offset);
+        }
+        assert!(edge.tick_animated(now + Duration::from_millis(16), 250));
+        assert_eq!(edge.frame_deadline(), Some(now + Duration::from_millis(32)));
+        assert!(edge.offset(BarEdge::Bottom, placement()).1 < offset.1);
+        // A reduced-motion update bypasses the scheduled frame.
+        assert!(edge.tick_animated(now + Duration::from_millis(17), 0));
+        assert_eq!(edge.offset(BarEdge::Bottom, placement()), (0, 0));
+        assert!(edge.frame_deadline().is_none());
+    }
+
+    #[test]
+    fn outgoing_panel_stays_present_until_it_reaches_the_edge() {
+        let cfg = immediate_config();
+        let now = Instant::now();
+        let mut edge = EdgeReveal::new(RevealMode::Hover);
+        edge.enter(now, &cfg);
+        edge.tick_animated(now, 160);
+        edge.tick_animated(now + Duration::from_millis(160), 160);
+        let leave = now + Duration::from_secs(1);
+        edge.leave(leave, &cfg);
+        assert!(edge.tick_animated(leave, 160));
+        assert!(!edge.visible() && edge.presented());
+        assert_eq!(edge.offset(BarEdge::Bottom, placement()), (0, 0));
+        edge.tick_animated(leave + Duration::from_millis(80), 160);
+        let y = edge.offset(BarEdge::Bottom, placement()).1;
+        assert!(y > 0 && y < 76);
+        assert!(edge.tick_animated(leave + Duration::from_millis(160), 160));
+        assert!(!edge.presented());
+        assert_eq!(edge.offset(BarEdge::Bottom, placement()), (0, 76));
+        assert!(edge.frame_deadline().is_none());
+    }
+
+    #[test]
+    fn reentering_an_outgoing_panel_reverses_without_a_second_delay() {
+        let cfg = EdgeShellConfig::default();
+        let now = Instant::now();
+        let mut edge = EdgeReveal::new(RevealMode::Hover);
+        edge.set_mode(RevealMode::Hover, true);
+        edge.leave(now, &cfg);
+        let leave = now + Duration::from_millis(400);
+        edge.tick_animated(leave, 160);
+        let midway = leave + Duration::from_millis(32);
+        edge.tick_animated(midway, 160);
+        let offset = edge.offset(BarEdge::Right, placement());
+        assert!(offset.0 > 0 && offset.0 < 90);
+        edge.enter(midway, &cfg);
+        assert_eq!(edge.deadline(), Some(midway));
+        assert!(edge.tick_animated(midway, 160));
+        assert!(edge.visible());
+        assert_eq!(edge.offset(BarEdge::Right, placement()), offset);
+        edge.tick_animated(midway + Duration::from_millis(16), 160);
+        assert!(edge.offset(BarEdge::Right, placement()).0 < offset.0);
+        edge.tick_animated(midway + Duration::from_millis(160), 160);
+        assert_eq!(edge.offset(BarEdge::Right, placement()), (0, 0));
+        assert!(edge.frame_deadline().is_none());
+    }
+
+    #[test]
+    fn reduced_motion_live_changes_finish_both_directions_immediately() {
+        let cfg = immediate_config();
+        let now = Instant::now();
+        let mut edge = EdgeReveal::new(RevealMode::Hover);
+        edge.enter(now, &cfg);
+        edge.tick_animated(now, 160);
+        assert!(edge.tick_animated(now + Duration::from_millis(16), 0));
+        assert_eq!(edge.offset(BarEdge::Top, placement()), (0, 0));
+        assert!(edge.frame_deadline().is_none());
+        edge.leave(now + Duration::from_secs(1), &cfg);
+        assert!(edge.tick_animated(now + Duration::from_secs(1), 0));
+        assert!(!edge.presented());
+        assert!(edge.frame_deadline().is_none());
+    }
+
+    #[test]
+    fn dismissal_mode_changes_and_settle_retire_motion() {
+        let cfg = immediate_config();
+        let now = Instant::now();
+        let mut edge = EdgeReveal::new(RevealMode::Hover);
+        edge.enter(now, &cfg);
+        edge.tick_animated(now, 160);
+        edge.dismiss();
+        assert!(!edge.presented());
+        assert!(edge.frame_deadline().is_none());
+        edge.enter(now, &cfg);
+        edge.tick_animated(now + Duration::from_secs(1), 160);
+        assert!(!edge.presented());
+        edge.leave(now, &cfg);
+        edge.enter(now, &cfg);
+        edge.tick_animated(now, 160);
+        edge.set_mode(RevealMode::Always, false);
+        assert!(edge.presented());
+        assert_eq!(edge.offset(BarEdge::Left, placement()), (0, 0));
+        assert!(edge.frame_deadline().is_none());
+        edge.set_mode(RevealMode::Disabled, true);
+        assert!(!edge.presented());
+        edge.set_mode(RevealMode::Hover, false);
+        edge.enter(now, &cfg);
+        edge.tick_animated(now, 160);
+        edge.settle();
+        assert_eq!(edge.offset(BarEdge::Left, placement()), (0, 0));
+        assert!(edge.frame_deadline().is_none());
+    }
+
+    #[test]
+    fn legacy_ticks_still_change_visibility_without_animation() {
+        let cfg = immediate_config();
+        let now = Instant::now();
+        let mut edge = EdgeReveal::new(RevealMode::Hover);
+        edge.enter(now, &cfg);
+        assert!(edge.tick(now));
+        assert_eq!(edge.offset(BarEdge::Left, placement()), (0, 0));
+        assert!(edge.frame_deadline().is_none());
+        edge.leave(now, &cfg);
+        assert!(edge.tick(now));
+        assert!(!edge.presented());
+    }
+
+    #[test]
+    fn directional_offsets_are_bounded_independent_of_monitor_origin() {
+        let edge = EdgeReveal::new(RevealMode::Hover);
+        for (side, expected) in [
+            (BarEdge::Left, (-90, 0)),
+            (BarEdge::Right, (90, 0)),
+            (BarEdge::Top, (0, -76)),
+            (BarEdge::Bottom, (0, 76)),
+        ] {
+            assert_eq!(edge.offset(side, placement()), expected);
+        }
+        let huge = BarPlacement {
+            width: u32::MAX,
+            height: u32::MAX,
+            ..placement()
+        };
+        assert_eq!(edge.offset(BarEdge::Left, huge), (-i32::MAX, 0));
+        assert_eq!(edge.offset(BarEdge::Bottom, huge), (0, i32::MAX));
+    }
+
+    #[test]
+    fn separate_edges_and_hide_delays_do_not_schedule_idle_frames() {
+        let cfg = EdgeShellConfig::default();
+        let now = Instant::now();
+        let mut left = EdgeReveal::new(RevealMode::Hover);
+        let right = EdgeReveal::new(RevealMode::Hover);
+        left.set_mode(RevealMode::Hover, true);
+        left.leave(now, &cfg);
+        left.tick_animated(now + Duration::from_millis(399), 160);
+        assert!(left.visible());
+        assert!(left.frame_deadline().is_none());
+        assert!(!right.visible() && !right.presented());
+        assert!(right.frame_deadline().is_none());
+        left.enter(now + Duration::from_millis(399), &cfg);
+        assert!(!left.tick_animated(now + Duration::from_secs(1), 160));
+        assert!(left.visible());
+        assert!(left.deadline().is_none());
+        assert!(left.frame_deadline().is_none());
+    }
+
     #[test]
     fn sensors_reach_beyond_the_painted_capsule_on_large_outputs() {
         let output = MonitorGeometry {

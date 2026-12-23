@@ -513,7 +513,7 @@ pub struct TomlConfig {
     #[serde(default = "crate::jwm::features::workscenes::defaults")]
     pub workscenes: Vec<crate::jwm::features::workscenes::Workscene>,
     pub layout: LayoutConfig,
-    #[serde(default = "AnimationConfig::default_value")]
+    #[serde(default = "AnimationConfig::legacy_value")]
     pub animation: AnimationConfig,
     /// Native Wayland input policy. Omitted options retain device defaults.
     #[serde(default)]
@@ -2232,6 +2232,9 @@ pub struct AnimationConfig {
     pub enabled: bool,
     pub duration_ms: u64,
     pub easing: String,
+    /// A tiling-only override. Missing in older configurations preserves easing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_easing: Option<String>,
     /// Speed mode: "slow", "normal" (default), "fast", "instant".
     /// Multiplies all animation timings (duration, fade steps, transitions).
     #[serde(default = "default_animation_speed")]
@@ -2243,11 +2246,21 @@ fn default_animation_speed() -> String {
 }
 
 impl AnimationConfig {
+    // Deserializing an old document without an animation table preserves
+    // the historical curve. Freshly generated documents opt into spring.
+    fn legacy_value() -> Self {
+        Self {
+            layout_easing: None,
+            ..Self::default_value()
+        }
+    }
+
     pub fn default_value() -> Self {
         Self {
             enabled: true,
             duration_ms: 250,
             easing: "ease-out".to_string(),
+            layout_easing: Some("spring".to_string()),
             speed: "normal".to_string(),
         }
     }
@@ -3956,6 +3969,15 @@ impl Config {
         Easing::from_str(&self.inner.animation.easing)
     }
 
+    pub fn layout_easing(&self) -> Easing {
+        self.inner
+            .animation
+            .layout_easing
+            .as_deref()
+            .map(Easing::from_str)
+            .unwrap_or_else(|| self.animation_easing())
+    }
+
     /// Compile the chord configuration into a runtime-ready structure.
     /// Returns `None` when chord support is disabled or the leader is unparseable.
     pub fn compile_chord(&self) -> Option<CompiledChord> {
@@ -5587,9 +5609,12 @@ impl Config {
             ("behavior", "colorblind_mode") => {
                 Some("# available: \"\" (disabled), deuteranopia, protanopia, tritanopia\n")
             }
-            ("animation", "easing") => {
-                Some("# available: linear, ease-out, ease-in, ease-in-out, bounce, elastic\n")
-            }
+            ("animation", "layout_easing") => Some(
+                "# available: spring, linear, ease-out, ease-in, ease-in-out, bounce, elastic\n",
+            ),
+            ("animation", "easing") => Some(
+                "# available: linear, ease-out, ease-in, ease-in-out, bounce, elastic, spring\n",
+            ),
             ("animation", "speed") => Some("# available: slow, normal, fast, instant\n"),
             _ => None,
         }
@@ -12887,5 +12912,52 @@ argument = ["duplicate"]
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod layout_easing_tests {
+    use super::*;
+    #[test]
+    fn omitted_animation_section_preserves_legacy_curve_through_reload() {
+        let fresh = Config::default();
+        assert_eq!(fresh.layout_easing(), Easing::Spring);
+        let mut table: toml::Value =
+            toml::from_str(&toml::to_string(&fresh.inner).unwrap()).unwrap();
+        table.as_table_mut().unwrap().remove("animation");
+        let old: TomlConfig = toml::from_str(&toml::to_string(&table).unwrap()).unwrap();
+        assert!(old.animation.layout_easing.is_none());
+        let mut config = Config {
+            inner: old,
+            ..Config::default()
+        };
+        assert_eq!(config.layout_easing(), Easing::EaseOut);
+        let reloaded = toml::from_str(&toml::to_string(&config.inner).unwrap()).unwrap();
+        config.merge_config(reloaded);
+        assert_eq!(config.layout_easing(), Easing::EaseOut);
+        assert_eq!(config.inner.animation.layout_easing, None);
+    }
+
+    #[test]
+    fn old_animation_tables_preserve_their_curve_and_new_defaults_choose_spring() {
+        let old: AnimationConfig =
+            toml::from_str("enabled=true\nduration_ms=400\neasing='linear'").unwrap();
+        assert!(old.layout_easing.is_none());
+        assert!(!toml::to_string(&old).unwrap().contains("layout_easing"));
+        assert_eq!(
+            AnimationConfig::default_value().layout_easing.as_deref(),
+            Some("spring")
+        );
+        let explicit: AnimationConfig = toml::from_str(
+            "enabled=true\nduration_ms=400\neasing='linear'\nlayout_easing='ease-in'",
+        )
+        .unwrap();
+        assert_eq!(explicit.layout_easing.as_deref(), Some("ease-in"));
+        let mut cfg = Config::default();
+        cfg.inner.animation = old;
+        assert_eq!(cfg.layout_easing(), Easing::Linear);
+        cfg.inner.animation = explicit;
+        assert_eq!(cfg.layout_easing(), Easing::EaseIn);
+        assert_eq!(cfg.animation_easing(), Easing::Linear);
     }
 }

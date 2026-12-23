@@ -3036,6 +3036,10 @@ impl Jwm {
         match name {
             "get_task_workspace_state" => IpcResponse::ok(Some(self.task_workspace_state(backend))),
             "get_agent_sessions" => IpcResponse::ok(Some(self.agent_sessions_snapshot())),
+            "get_live_activity" => IpcResponse::ok(Some(
+                serde_json::to_value(self.live_activity_feed(backend))
+                    .expect("ambient activity snapshot is serializable"),
+            )),
             "get_agent_summary" => {
                 let mut summary = self.agent_summary();
                 let available = backend.has_compositor();
@@ -5882,6 +5886,8 @@ impl Jwm {
     fn expose_status_summary(&self) -> serde_json::Value {
         serde_json::json!({
             "active": self.features.expose_active,
+            "matches": self.features.expose_client_keys.order.len(),
+            "total": self.expose_search_total(),
         })
     }
 
@@ -7195,6 +7201,10 @@ impl Jwm {
         backend: &dyn Backend,
         client_key: ClientKey,
     ) {
+        if self.features.system_ui.is_window_switcher() {
+            self.mark_system_ui_dirty();
+        }
+
         if !self.has_ipc_subscribers("window/state") {
             return;
         }

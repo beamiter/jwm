@@ -571,8 +571,19 @@ impl WMController for Jwm {
         state_after: Option<u16>,
         _time: u32,
     ) {
-        // Only the window switcher listens to releases: letting go of the
-        // modifier the gesture started with commits the highlighted row.
+        // Keep X11's grab through the physical release of the Escape
+        // which closes a workspace overview.
+        if self.release_tags_overview_escape(backend, keycode) {
+            return;
+        }
+        if self.switcher_decision_release(backend, keycode) {
+            return;
+        }
+        if self.release_expose_key(backend, keycode) {
+            return;
+        }
+        // The window switcher commits when the modifier which started its
+        // gesture is released.
         if !self.features.system_ui.is_window_switcher() {
             return;
         }
@@ -708,6 +719,9 @@ impl WMController for Jwm {
                     error!("Exposé release failed: {error}");
                 }
             }
+            return;
+        }
+        if self.release_switcher_pointer(backend, detail) {
             return;
         }
         if self.features.system_ui.is_tags_overview() {
@@ -922,7 +936,7 @@ impl WMController for Jwm {
         // Query before handle_button_release: the backends drop their
         // interaction state inside that call.
         let interaction_action = backend.interaction_action();
-        let ctl = self.drag_ctl.take();
+        let ctl = self.take_pointer_drag(backend);
         match backend.handle_button_release(0) {
             Ok(handled) => {
                 if handled {
@@ -1378,7 +1392,7 @@ impl WMController for Jwm {
                 // Also force a compositor redraw since the ConfigureNotify from
                 // set_position is asynchronous and may not arrive this frame.
                 let geometry = backend.interaction_geometry();
-                if let Some((win, x, y, w, h)) = geometry {
+                if !reorder_drag && let Some((win, x, y, w, h)) = geometry {
                     if let Some(&ck) = self.state.win_to_client.get(&win) {
                         if let Some(client) = self.state.clients.get_mut(ck) {
                             client.geometry.x = x;
@@ -1387,57 +1401,70 @@ impl WMController for Jwm {
                             client.geometry.h = h as i32;
                         }
                     }
+                    backend.compositor_reset_window_reflow(win);
                     backend.compositor_force_full_redraw();
                 }
-
-                // The Wayland backend can track a move without exposing an
-                // interaction rectangle. Tag previews only need the pointer.
+                // A native reorder is a track-only gesture. It does not need
+                // a moving client rectangle to identify the target slot.
                 if let Some((_, _, r)) = self.header_tag_drop(root_x, root_y) {
                     backend.compositor_set_snap_preview(Some((
                         r.x as f32, r.y as f32, r.w as f32, r.h as f32,
                     )));
-                } else if geometry.is_some() {
-                    // Snap preview: show where a drop would land — the layout
-                    // slot the window would re-attach to (or reorder into),
-                    // or the floating half.
+                } else if geometry.is_some() || reorder_drag {
                     let rx = root_x.floor() as i32;
                     let ry = root_y.floor() as i32;
-                    let preview = match self.drag_ctl.as_ref().map(|c| (c.mode, c.client)) {
-                        Some((DragMode::Resize(_) | DragMode::ResizeTiled(_, _), _)) => None,
-                        Some((DragMode::Reorder, drag_key)) => self
-                            .recttomon(backend, rx, ry)
-                            .and_then(|mk| self.plan_drag_reorder(drag_key, mk, rx, ry))
-                            .map(|plan| {
-                                let r = plan.preview_rect();
-                                (r.x as f32, r.y as f32, r.w as f32, r.h as f32)
-                            }),
-                        Some((DragMode::MoveFloat | DragMode::ClientMove, _)) | None => {
-                            let is_resize = matches!(
-                                backend.interaction_action(),
-                                Some(InteractionAction::Resize(_))
-                            );
-                            // The release snaps the dragged window even when
-                            // the selection left it mid-drag, so preview that
-                            // window's plan; a backend drag without a
-                            // controller moves the selected window.
-                            let drag_key = match self.drag_ctl.as_ref() {
-                                Some(ctl) => Some(ctl.client),
-                                None => self.get_selected_client_key(),
-                            };
-                            if is_resize {
-                                None
-                            } else {
-                                drag_key
-                                    .zip(self.recttomon(backend, rx, ry))
-                                    .and_then(|(key, mk)| self.plan_drag_snap_for(key, mk, rx, ry))
-                                    .map(|plan| {
-                                        let r = plan.preview_rect();
-                                        (r.x as f32, r.y as f32, r.w as f32, r.h as f32)
-                                    })
-                            }
-                        }
+                    let drag = self
+                        .drag_ctl
+                        .as_ref()
+                        .map(|ctl| ctl.client)
+                        .or_else(|| self.get_selected_client_key());
+                    let resizing = matches!(
+                        self.drag_ctl.as_ref().map(|ctl| ctl.mode),
+                        Some(DragMode::Resize(_) | DragMode::ResizeTiled(_, _))
+                    ) || matches!(
+                        backend.interaction_action(),
+                        Some(InteractionAction::Resize(_))
+                    );
+                    let target = if resizing {
+                        None
+                    } else {
+                        drag.zip(self.recttomon(backend, rx, ry))
                     };
-                    backend.compositor_set_snap_preview(preview);
+                    if let Some((key, mk)) = target
+                        && let Some((plan, tile)) = if reorder_drag {
+                            self.plan_drag_reorder_preview(key, mk, rx, ry)
+                        } else {
+                            self.plan_drag_snap_preview_for(key, mk, rx, ry)
+                        }
+                    {
+                        let r = plan.preview_rect();
+                        if let Some(tile) = tile {
+                            use crate::backend::api::{LayoutPreview, LayoutPreviewKind};
+                            let display =
+                                (self.state.clients.get(key).and_then(|client| client.mon)
+                                    != Some(mk))
+                                .then(|| self.state.monitors[mk].num);
+                            backend.compositor_set_layout_preview(LayoutPreview {
+                                target: super::layout_feedback::outer_rect(r),
+                                peers: tile
+                                    .peers
+                                    .into_iter()
+                                    .map(super::layout_feedback::outer_rect)
+                                    .collect(),
+                                kind: LayoutPreviewKind::Insert {
+                                    slot: tile.slot,
+                                    total: tile.total,
+                                    display,
+                                },
+                            });
+                        } else {
+                            backend.compositor_set_snap_preview(Some((
+                                r.x as f32, r.y as f32, r.w as f32, r.h as f32,
+                            )));
+                        }
+                    } else {
+                        backend.compositor_set_snap_preview(None);
+                    }
                 } else if matches!(self.drag_ctl.map(|ctl| ctl.mode), Some(DragMode::MoveFloat)) {
                     backend.compositor_set_snap_preview(None);
                 }
@@ -1815,6 +1842,9 @@ impl Jwm {
         // on every other panel, because a scroll asks for the next row, not
         // for the switch in flight to be thrown away.
         if self.features.system_ui.is_window_switcher() {
+            if self.switcher_pointer_decision(backend, detail) {
+                return PointerPressDisposition::Consumed;
+            }
             use crate::backend::api::SystemUiHitTarget;
             use crate::jwm::features::switcher::SwitcherPress;
             match crate::jwm::features::switcher::switcher_press(detail) {
@@ -1913,6 +1943,11 @@ impl Jwm {
                     let (x, y) = self.last_mouse_root;
                     self.press_tags_overview(backend, x, y);
                 }
+                // A secondary press only cancels the held gesture. The
+                // overview stays available for another attempt.
+                3 => {
+                    self.cancel_tags_overview_drag(backend);
+                }
                 // Middle confirms the overview just like Enter.
                 2 => {
                     if let Err(error) = self.confirm_tags_overview(backend) {
@@ -1944,7 +1979,10 @@ impl Jwm {
                 let stale_target = match (detail, hit) {
                     (1 | 2 | 4..=7, SystemUiHitTarget::Item(..)) if ui.is_control_center() => true,
                     (1 | 2, SystemUiHitTarget::Item(..)) => {
-                        ui.is_launcher() || ui.is_clipboard_picker() || ui.is_notification_center()
+                        ui.is_launcher()
+                            || ui.is_clipboard_picker()
+                            || ui.is_notification_center()
+                            || ui.is_live_activities()
                     }
                     (3, SystemUiHitTarget::Item(..)) => ui.is_clipboard_picker(),
                     (1, SystemUiHitTarget::Preview) => ui.is_restore_preview(),
@@ -3159,6 +3197,7 @@ mod tests {
         cursor_provider: DummyCursorProvider,
         color_allocator: DummyColorAllocator,
         rendered_frames: usize,
+        reflow_resets: Vec<WindowId>,
         scene_requests: usize,
         motion_requests: usize,
         needs_render: bool,
@@ -3234,6 +3273,7 @@ mod tests {
                 recording_overlay_updates: Vec::new(),
                 capture_hint_updates: Vec::new(),
                 rendered_frames: 0,
+                reflow_resets: Vec::new(),
                 scene_requests: 0,
                 motion_requests: 0,
                 needs_render: true,
@@ -3407,6 +3447,10 @@ mod tests {
         }
     }
     impl CompositorWorkspaceEffects for RenderSpyBackend {
+        fn compositor_reset_window_reflow(&mut self, window: WindowId) {
+            self.reflow_resets.push(window);
+        }
+
         fn compositor_control_center_scale(
             &self,
             _viewport: crate::backend::api::SystemUiViewport,
@@ -13527,6 +13571,91 @@ mod tests {
     }
 
     #[test]
+    fn immediate_layout_samples_retire_the_spring_for_every_resized_neighbour() {
+        let (mut jwm, _, a, b) = jwm_with_tab_group();
+        let mut backend = RenderSpyBackend::new();
+        jwm.suppress_layout_animation = true;
+        for key in [a, b] {
+            let r = live_rect(&jwm, key);
+            jwm.resizeclient(&mut backend, key, r.x, r.y, r.w + 2, r.h)
+                .unwrap();
+            assert!(!jwm.animations.active.contains_key(&key));
+        }
+        assert_eq!(
+            backend.reflow_resets,
+            vec![jwm.state.clients[a].win, jwm.state.clients[b].win]
+        );
+    }
+
+    #[test]
+    fn drag_escape_binding_is_temporary_and_preserves_unrelated_modifiers() {
+        use crate::backend::common_define::{Mods, keys};
+        let (mut jwm, mut backend, dragged, _) = jwm_with_drag_after_focus_moved();
+        jwm.drag_ctl = None;
+        let original = jwm.effective_key_grabs();
+        let client = &mut jwm.state.clients[dragged];
+        client.state.is_floating = false;
+        let window = client.win;
+        jwm.start_pointer_drag(&mut backend, dragged, DragMode::Reorder)
+            .unwrap();
+        assert_eq!(original, jwm.effective_key_grabs());
+        jwm.activate_pointer_drag(&mut backend).unwrap();
+        assert!(
+            jwm.effective_key_grabs()
+                .contains(&(Mods::empty(), keys::KEY_Escape))
+        );
+        assert!(!jwm.layout_cancel_key(Mods::ALT | Mods::CONTROL));
+        jwm.cancel_pointer_drag(&mut backend);
+        assert!(jwm.drag_ctl.is_none());
+        assert_eq!(original, jwm.effective_key_grabs());
+        assert_eq!(jwm.wintoclient(window), Some(dragged));
+    }
+
+    #[test]
+    fn wm_animation_samples_reset_only_their_windows_through_the_final_frame() {
+        use crate::core::animation::{AnimationKind, Easing};
+        use crate::core::types::Rect;
+        use std::time::{Duration, Instant};
+
+        let (mut jwm, _, animated, stationary) = jwm_with_tab_group();
+        let mut backend = RenderSpyBackend::new();
+        let window = jwm.state.clients[animated].win;
+        let other = jwm.state.clients[stationary].win;
+        let geometry = [live_rect(&jwm, animated), live_rect(&jwm, stationary)];
+        let target = geometry[0];
+        let from = Rect::new(target.x - 200, target.y + 40, target.w, target.h);
+        jwm.animations.start(
+            animated,
+            from,
+            target,
+            Duration::from_secs(1),
+            Easing::Spring,
+            AnimationKind::Layout,
+        );
+        jwm.tick_animations(&mut backend);
+        assert_eq!(backend.reflow_resets, vec![window]);
+        assert!(!backend.reflow_resets.contains(&other));
+        assert!(jwm.animations.active.contains_key(&animated));
+        assert_eq!(live_rect(&jwm, animated), geometry[0]);
+        assert_eq!(live_rect(&jwm, stationary), geometry[1]);
+
+        // The endpoint is still a WM sample, and must not seed a second
+        // compositor interpolation when the next static scene is submitted.
+        backend.reflow_resets.clear();
+        jwm.animations.active.get_mut(&animated).unwrap().started_at =
+            Instant::now() - Duration::from_secs(2);
+        jwm.tick_animations(&mut backend);
+        assert_eq!(backend.reflow_resets, vec![window]);
+        assert!(!jwm.animations.active.contains_key(&animated));
+        assert_eq!(live_rect(&jwm, animated), geometry[0]);
+        assert_eq!(live_rect(&jwm, stationary), geometry[1]);
+
+        backend.reflow_resets.clear();
+        jwm.tick_animations(&mut backend);
+        assert!(backend.reflow_resets.is_empty());
+    }
+
+    #[test]
     fn a_groups_only_change_opens_the_gate_on_the_tick() {
         let (mut jwm, _mon_key, _first, second) = jwm_with_tab_group();
         let mut backend = RenderSpyBackend::new();
@@ -17918,6 +18047,7 @@ impl Jwm {
         next = min_optional_duration(next, self.window_preferences_next_wakeup(now));
         next = min_optional_duration(next, self.secondary_bar_next_wakeup(now));
         next = min_optional_duration(next, self.desktop_shell_next_wakeup(now));
+        next = min_optional_duration(next, self.features.system_ui.activity_wakeup(now));
         next = min_optional_duration(next, self.ping_next_wakeup(now));
         next = min_optional_duration(next, self.idle_next_wakeup(now));
         // The lock screen's clock row repaints when the wall-clock minute
@@ -18362,6 +18492,7 @@ impl EventHandler for Jwm {
         // Ahead of the animation tick, whose panel flush then carries the
         // countdown's new position out in the same iteration.
         self.tick_layout_picker(backend, now);
+        self.tick_live_activities(backend, now);
 
         self.tick_animations(backend);
         // Deferred Wayland starts complete inside the render above. Collect

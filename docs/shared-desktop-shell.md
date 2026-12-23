@@ -15,6 +15,142 @@ inventory is [shared-shell-coverage.json](shared-shell-coverage.json); `pending`
 means no current-build runtime acceptance exists. Historical binaries, compile
 checks and mock browser tests do not prove native frontend integration.
 
+## Live activities
+
+The horizontal Relm and GTK headers show a compact live-activity capsule.
+They read the shared `get_live_activity` summary about every 700 ms. Screen
+recording and its elapsed time take priority, followed by connected remote
+sharing, agents needing input, Eva listening, media playback, running agents
+and focus modes. The capsule follows the configured theme and motion setting.
+
+Left-click the capsule to expand the activity list. Right-click invokes its
+primary action. Open the list from `Alt+F10`, then `L`, or search
+`settings: live` in `Alt+R`. Use `Up`, `Down` or `Tab` to select,
+then `Enter` to act. Media rows also accept `Left` and `Right` when
+the player supports previous and next. A paused player retains a Resume
+action while the list is open.
+
+Stopping a screen recording asks for a second confirmation. Press `Enter`
+again to stop and save, or `Esc` to cancel. The confirmation expires after
+five seconds and cannot apply to a replacement recording.
+
+Activities describe the desktop session. Their actions run on the selected
+unlocked output and can open the relevant window or session on another
+workspace. Locking the session or an output hides activity metadata. Remote
+counts reflect connected streams reported by newly started local sharing
+hosts. Starting a sharing process or registering a relay alone adds no count;
+older hosts without reporting are absent from this summary.
+
+This integration covers the horizontal Relm and GTK headers and the shared
+activity list. Other headers retain their existing controls. Runtime evidence
+applies only to the backends, themes and input paths actually exercised.
+
+## Dock tasks and previews
+
+The bottom Dock follows the pointer continuously as it moves within a task
+button. Nearby icons scale and lift with a spring, then settle when the
+pointer leaves. Click targets stay fixed. Reduced motion disables the scaling
+and lift. A running window has a solid dot, the focused window a short line,
+and a minimized window a hollow dot.
+
+Hold the pointer over a running task for 240 ms to see a read-only preview
+above the Dock. Up to three windows with the same nonempty application class
+appear together. Unknown classes stay separate. Members must belong to the
+same output and its current workspace, and the output must be unlocked.
+The hovered task has an accent outline. Use the corresponding task button
+to focus a window. The preview cards do not accept input.
+
+Moving away or hiding the panel withdraws the preview. The WM also retires
+it when a member closes, becomes ineligible, or the source output changes.
+Minimized tasks retain their existing single-window preview and restore
+behavior. Previews follow the configured theme and system UI font.
+
+The shared motion and group-layout tests cover the deterministic behavior.
+Runtime evidence remains specific to the backends, themes and layouts
+actually exercised. These changes do not mark pending entries in the
+[frontend acceptance inventory](shared-shell-coverage.json) as complete.
+
+## Edge panel motion
+
+Move the pointer to the left or right screen edge or to the bottom Dock.
+In `hover` mode each panel slides in after its reveal delay. Move away and
+the panel slides back after its hide delay. Returning during that slide
+reverses it from the current position without waiting for a second reveal.
+The screen edge stays sensitive along its full length, apart from the corners.
+
+Press a moving control to hold it in place. Release on the same button to
+activate it, or drag away before releasing to cancel. Sliders continue to
+track a drag. The hide button dismisses the panel immediately. On native
+Wayland, entering keyboard mode finishes the slide before moving focus.
+
+The slide uses the desktop animation duration. The return takes 85% of that
+time. Setting `enabled = false` or `speed = "instant"` under `[animation]`
+keeps the configured hover delays and removes the slide. Pinned panels and
+hosts without inherited motion settings retain immediate visibility changes.
+Hiding the shell for a lock or a fullscreen window cancels pending movement.
+
+Both hosts use the same reveal state and physical offsets. X11 copies the
+cached panel pixmap when composited and keeps the wallpaper stationary in
+the opaque fallback. Native Wayland moves the viewport over a padded buffer.
+The panel and its Dock restore targets remain on the same output throughout.
+
+## System panels in nested Wayland sessions
+
+`wayland-winit` and `wayland-x11` can open the same system panels as the
+desktop shell. Try `Alt+R` for application search, window previews and the
+calculator, or `Alt+F10` for Control Center. From Control Center press `T`
+for Appearance or `N` for notifications. In Appearance, use `F6` to reach
+the preview actions and `Tab` to move between them. Press `Esc` to cancel
+a temporary change.
+
+An open panel owns pointer, wheel and keyboard input. Pressing the clear
+button or a preview action and releasing elsewhere cancels that action.
+An outside click can dismiss a panel without passing its release to the
+application below. The nested hosts only publish the hit map of a successfully
+submitted frame. Replacing results or scrolling retires stale targets.
+
+Both hosts share panel geometry, text rasters and control styles with the
+desktop compositors. The launcher draws live client surfaces when available.
+The [workspace overview](tags-overview.md) opens with `Alt+O`. It shows
+live windows in the primary workspace and outlines in the other cells.
+Drag a window across cells or use `Shift+Enter` to move the focused window.
+The layout filmstrip continues to show window outlines.
+
+Press `Alt+E` for the [live window overview](expose.md). Type part of a
+title or application name to filter the grid. Drag a matching window to
+the workspace strip to move it without following. Press `Esc` to cancel
+a drag, clear the query or leave the overview. The search field and grid
+share the same keyboard and pointer grab until the overview closes.
+
+Hold `Alt` and tap `Tab` to browse [window cards](window-switcher.md), then
+release `Alt` to focus the selected window. `Super` plus the grave key
+opens cards for the current application. The card page adapts to the output
+width and font, with live previews, application names, group positions and
+numbered shortcuts. Press and release on the same card to choose it, or
+press `Esc` to cancel. Very small viewports use the ordinary list.
+The panel capability is independent of capture, hardware output and desktop
+effects.
+
+### Glass and motion
+
+With `appearance.ui_theme` set to `glass`, `glass-dark` or `aurora`, the
+primary card softens desktop content behind it. Moving or updating a window
+refreshes the background. Text, controls, the pointer and the launcher's
+window preview stay sharp. The card uses a directional highlight and a soft
+outer shadow. `appearance.ui_surface_opacity` changes the surface tint while
+preserving text opacity.
+
+Set `appearance.control_center_solid = true` to make Control Center opaque.
+The separate `behavior.blur_enabled` setting controls client windows. Flat
+themes and unavailable GPU effects use a denser fill. Lock prompts always
+use opaque surfaces.
+
+Changing panels starts a short transition. Typing, moving through results
+and dragging a scrollbar keep the active panel in place. Closing it removes
+its text, previews and hit targets immediately. Only an empty shell retracts.
+Setting `animation.enabled = false` or `animation.speed = "instant"` skips
+the transitions. Locking cancels them and releases the cached backdrop.
+
 ## Configuration and rollback
 
 Merge into the existing JWM configuration for the active backend:

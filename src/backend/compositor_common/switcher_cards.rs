@@ -1,0 +1,400 @@
+//! One layout for the keyboard switcher's card strip and its pointer targets.
+//! Policy supplies a bounded visible slice in MRU order. Selection changes
+//! its materials, so the visible card rectangles remain stable while cycling.
+use super::{
+    layout_strip::Rect,
+    system_ui_panel::{Control, ControlStyle},
+    ui_theme::{self, UiPalette},
+};
+use crate::backend::{api::SystemUiOverlay, compositor_font};
+
+pub(crate) const MAX_CARDS: usize = 5;
+
+pub(crate) fn status_rect(card: &Card, font: f32) -> Rect {
+    let [x, y, w, h] = card.status;
+    [x, y, w.min(font * 6.0), h]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Card {
+    /// Index in the visible slice, also used by numbered shortcuts.
+    pub(crate) index: usize,
+    pub(crate) rect: Rect,
+    pub(crate) preview: Rect,
+    pub(crate) title: Rect,
+    pub(crate) subtitle: Rect,
+    pub(crate) icon: Rect,
+    pub(crate) keycap: Rect,
+    pub(crate) ordinal: Rect,
+    pub(crate) status: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Geometry {
+    pub(crate) panel: Rect,
+    pub(crate) cards: Vec<Card>,
+    pub(crate) title: [f32; 2],
+    pub(crate) hint: [f32; 2],
+    pub(crate) header: Rect,
+    pub(crate) footer: Rect,
+    pub(crate) counter: Rect,
+}
+
+#[derive(Clone, Copy)]
+struct Metrics {
+    pad: f32,
+    gap: f32,
+    inset: f32,
+    minimum: f32,
+    maximum: f32,
+    font: f32,
+}
+
+impl Metrics {
+    fn current() -> Self {
+        let config = crate::config::CONFIG.load();
+        let ui = ui_theme::palette();
+        Self::new(
+            config.ui_density(),
+            compositor_font::ui_font_pixel_size(config.system_ui_font()),
+            ui.effective_pad(),
+            ui.effective_gap(),
+        )
+    }
+
+    fn new(density: f32, font: f32, pad: f32, gap: f32) -> Self {
+        let density = if density.is_finite() {
+            density.clamp(0.8, 1.25)
+        } else {
+            1.
+        };
+        let font = if font.is_finite() {
+            font.clamp(14., 32.)
+        } else {
+            18.
+        };
+        // Wider fonts need more space before adding another preview column.
+        let text_scale = (font / 18.).clamp(1., 1.35);
+        Self {
+            pad: pad.clamp(8., 32.),
+            gap: gap.clamp(8., 20.),
+            inset: 10. * density,
+            minimum: 200. * density * text_scale,
+            maximum: 320. * density * text_scale,
+            font,
+        }
+    }
+
+    fn capacity(self, width: f32) -> usize {
+        if !width.is_finite() || width <= 0. {
+            return 1;
+        }
+        let usable = width * 0.94 - 2. * self.pad;
+        (((usable + self.gap) / (self.minimum + self.gap)).floor() as usize).clamp(1, MAX_CARDS)
+    }
+}
+
+/// The WM uses the same width budget when slicing rows and assigning digits.
+pub(crate) fn capacity(viewport_width: f32) -> usize {
+    Metrics::current().capacity(viewport_width)
+}
+
+/// Reject an oversized slice instead of hiding rows whose shortcuts policy
+/// still advertises. A caller can retain its ordinary list presentation.
+pub(crate) fn geometry(viewport: Rect, count: usize) -> Option<Geometry> {
+    layout(viewport, count, Metrics::current())
+}
+
+fn layout(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
+    let [vx, vy, width, height] = viewport;
+    if count == 0
+        || count > m.capacity(width)
+        || !viewport.iter().all(|v| v.is_finite())
+        || width < 180.
+        || height < 160.
+        || !(vx + width).is_finite()
+        || !(vy + height).is_finite()
+    {
+        return None;
+    }
+    let pad = m.pad.min(width * 0.04).min(height * 0.06).max(0.);
+    let gap = m.gap.min(width * 0.025);
+    let inset = m.inset.min(width / count as f32 * 0.08).min(height * 0.03);
+    let max_panel = (width * 0.94).min(1_760.);
+    let usable = (max_panel - 2. * pad - gap * (count - 1) as f32).max(1.);
+    let card_width = (usable / count as f32).min(m.maximum).max(1.);
+    let preview_width = (card_width - 2. * inset).max(0.);
+    let line = (m.font * 1.25).ceil();
+    let secondary = (m.font * 1.1).ceil() + 4.;
+    let header_height = (line * 1.2).min(height * 0.13);
+    let footer_height = secondary.min(height * 0.10);
+    let text_gap = (m.font * 0.22).max(3.).min(height * 0.018);
+    let title_height = line.min(height * 0.10);
+    let subtitle_height = secondary.min(height * 0.08);
+    let bands = 2. * pad + header_height + footer_height + 2. * gap;
+    let preview_height = (preview_width * 0.625).min(
+        (height * 0.86 - bands - title_height - subtitle_height - 3. * inset - text_gap).max(0.),
+    );
+    let card_height = preview_height + title_height + subtitle_height + 3. * inset + text_gap;
+    let panel_width = count as f32 * card_width + gap * (count - 1) as f32 + 2. * pad;
+    let panel_height = (bands + card_height).min(height);
+    let x = vx + ((width - panel_width) * 0.5).round().max(0.);
+    let y = vy + ((height - panel_height) * 0.42).round().max(0.);
+    let top = y + pad + header_height + gap;
+    let mut cards = Vec::with_capacity(count);
+    for index in 0..count {
+        let left = x + pad + index as f32 * (card_width + gap);
+        let image = [left + inset, top + inset, preview_width, preview_height];
+        let title_y = top + 2. * inset + preview_height;
+        let subtitle_y = title_y + title_height + text_gap;
+        let icon_size = subtitle_height.min(22.);
+        let ordinal_width = (secondary * 2.8).min(preview_width * 0.38);
+        let ordinal_left = image[0] + preview_width - ordinal_width;
+        let subtitle_left = image[0] + icon_size + text_gap;
+        let key_width = (secondary * 1.2).min(preview_width * 0.18);
+        let key_height = secondary.min(preview_height * 0.25);
+        cards.push(Card {
+            index,
+            rect: [left, top, card_width, card_height],
+            preview: image,
+            title: [image[0], title_y, preview_width, title_height],
+            subtitle: [
+                subtitle_left,
+                subtitle_y,
+                (ordinal_left - subtitle_left - text_gap).max(0.),
+                subtitle_height,
+            ],
+            icon: [image[0], subtitle_y, icon_size, icon_size],
+            keycap: [image[0] + 5., image[1] + 5., key_width, key_height],
+            ordinal: [ordinal_left, subtitle_y, ordinal_width, subtitle_height],
+            status: [
+                image[0] + 6.,
+                image[1] + (preview_height - secondary - 6.).max(0.),
+                (preview_width - 12.).max(0.),
+                secondary.min(preview_height),
+            ],
+        });
+    }
+    let counter_width = (secondary * 5.).min((panel_width - 2. * pad) * 0.32);
+    let hint = [x + pad, top + card_height + gap];
+    Some(Geometry {
+        panel: [x, y, panel_width, panel_height],
+        title: [x + pad, y + pad],
+        hint,
+        header: [
+            x + pad,
+            y + pad,
+            (panel_width - 2. * pad - counter_width - gap).max(0.),
+            header_height,
+        ],
+        footer: [
+            hint[0],
+            hint[1],
+            (panel_width - 2. * pad).max(0.),
+            footer_height,
+        ],
+        counter: [
+            x + panel_width - pad - counter_width,
+            y + pad,
+            counter_width,
+            header_height,
+        ],
+        cards,
+    })
+}
+
+impl Geometry {
+    pub(crate) fn indicator(&self, index: usize) -> Option<Rect> {
+        let card = self.cards.get(index)?;
+        let [x, y, w, h] = card.rect;
+        let width = 40_f32.min(w * 0.25);
+        Some([x + (w - width) * 0.5, y + h - 4., width, 3.])
+    }
+
+    /// The card's target never changes when the selected or hovered state
+    /// changes. Material feedback stays independent of the live window image.
+    pub(crate) fn controls(
+        &self,
+        overlay: &SystemUiOverlay,
+        style: &ControlStyle<'_>,
+        hovered: Option<usize>,
+    ) -> Vec<Control> {
+        let mut controls = Vec::with_capacity(self.cards.len() * 5);
+        let ui = style.ui;
+        for card in &self.cards {
+            let selected = overlay.selected == Some(card.index);
+            let hover = hovered == Some(card.index);
+            let radius = ui.card_radius.clamp(8., 18.).min(card.rect[2] * 0.12);
+            let fill = if selected {
+                // Use the same selection material as the rest of system UI.
+                super::system_ui_panel::query_field_fill(
+                    ui.field,
+                    style.accent,
+                    ui.selection_alpha,
+                    true,
+                )
+            } else {
+                ui.field
+            };
+            controls.push(Control {
+                rect: card.rect,
+                radius,
+                fill: UiPalette::faded(
+                    fill,
+                    style.opacity
+                        * if selected {
+                            0.96
+                        } else if hover {
+                            0.88
+                        } else {
+                            0.56
+                        },
+                ),
+                stroke: Some(if selected || hover {
+                    UiPalette::faded(
+                        style.accent,
+                        style.opacity * if selected { 0.92 } else { 0.60 },
+                    )
+                } else {
+                    UiPalette::ink(ui.hint_ink, style.opacity * 0.18)
+                }),
+            });
+            controls.push(Control {
+                rect: card.preview,
+                radius: (radius - 3.).max(4.),
+                fill: UiPalette::faded(ui.track, style.opacity * 0.66),
+                stroke: Some(UiPalette::ink(ui.hint_ink, style.opacity * 0.14)),
+            });
+            controls.push(Control {
+                rect: card.icon,
+                radius: card.icon[3] * 0.24,
+                fill: UiPalette::faded(style.accent, style.opacity * 0.13),
+                stroke: None,
+            });
+        }
+        controls
+    }
+
+    /// Badges sit above client pixels so a bright preview cannot wash out
+    /// a keyboard shortcut or minimized-state label.
+    pub(crate) fn foreground(
+        &self,
+        overlay: &SystemUiOverlay,
+        style: &ControlStyle<'_>,
+    ) -> Vec<Control> {
+        let ui = style.ui;
+        let badge = [ui.panel[0], ui.panel[1], ui.panel[2], 0.97 * style.opacity];
+        let mut controls = Vec::with_capacity(self.cards.len() * 2);
+        let font = Metrics::current().font;
+        for card in &self.cards {
+            if overlay
+                .switcher
+                .as_ref()
+                .and_then(|s| s.cards.get(card.index))
+                .is_some_and(|c| c.minimized || c.window.is_none())
+            {
+                controls.push(Control {
+                    rect: status_rect(card, font),
+                    radius: 5.,
+                    fill: badge,
+                    stroke: Some(UiPalette::ink(ui.hint_ink, style.opacity * 0.22)),
+                });
+            }
+            if overlay.reserved_digits & (1 << card.index) == 0 {
+                controls.push(Control {
+                    rect: card.keycap,
+                    radius: 5.,
+                    fill: badge,
+                    stroke: Some(UiPalette::ink(ui.hint_ink, style.opacity * 0.24)),
+                });
+            }
+        }
+        controls
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metrics(density: f32, font: f32) -> Metrics {
+        Metrics::new(density, font, 20. * density, 13. * density)
+    }
+
+    fn inside(outer: Rect, inner: Rect) -> bool {
+        inner.iter().all(|v| v.is_finite())
+            && inner[2] >= 0.
+            && inner[3] >= 0.
+            && inner[0] >= outer[0] - 0.02
+            && inner[1] >= outer[1] - 0.02
+            && inner[0] + inner[2] <= outer[0] + outer[2] + 0.02
+            && inner[1] + inner[3] <= outer[1] + outer[3] + 0.02
+    }
+
+    #[test]
+    fn card_capacity_and_preview_fit_share_the_width_budget() {
+        let m = metrics(1., 18.);
+        assert_eq!(m.capacity(1280.), 5);
+        assert_eq!(m.capacity(740.), 3);
+        assert_eq!(m.capacity(320.), 1);
+        for density in [0.8, 1., 1.25] {
+            for font in [14., 18., 24., 32.] {
+                let m = metrics(density, font);
+                for (w, h) in [(320., 480.), (740., 650.), (1280., 800.), (3840., 2160.)] {
+                    let capacity = m.capacity(w);
+                    assert!((1..=MAX_CARDS).contains(&capacity));
+                    for count in 1..=capacity {
+                        let viewport = [-w, 135., w, h];
+                        let layout = layout(viewport, count, m).unwrap();
+                        assert!(inside(viewport, layout.panel));
+                        for card in &layout.cards {
+                            assert!(inside(layout.panel, card.rect));
+                            for rect in [
+                                card.preview,
+                                card.title,
+                                card.subtitle,
+                                card.icon,
+                                card.ordinal,
+                                card.keycap,
+                                card.status,
+                            ] {
+                                assert!(inside(card.rect, rect));
+                            }
+                        }
+                    }
+                    assert!(layout([0., 0., w, h], capacity + 1, m).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn card_centers_and_indicators_keep_the_original_visible_indices() {
+        let m = metrics(1., 18.);
+        let geometry = layout([-800., 60., 800., 600.], 3, m).unwrap();
+        for (index, card) in geometry.cards.iter().enumerate() {
+            assert_eq!(card.index, index);
+            assert!(inside(card.rect, geometry.indicator(index).unwrap()));
+            if let Some(next) = geometry.cards.get(index + 1) {
+                assert!(card.rect[0] + card.rect[2] < next.rect[0]);
+            }
+        }
+        assert_eq!(geometry.indicator(3), None);
+    }
+
+    #[test]
+    fn invalid_viewports_and_empty_lists_decline_card_presentation() {
+        let m = metrics(1., 18.);
+        for viewport in [
+            [0., 0., 0., 800.],
+            [0., 0., 170., 800.],
+            [0., 0., 800., 150.],
+            [0., 0., 800., -1.],
+            [f32::NAN, 0., 800., 600.],
+            [0., f32::INFINITY, 800., 600.],
+        ] {
+            assert!(layout(viewport, 1, m).is_none());
+        }
+        assert!(layout([0., 0., 800., 600.], 0, m).is_none());
+    }
+}

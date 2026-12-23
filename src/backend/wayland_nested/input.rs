@@ -22,7 +22,7 @@ use smithay::backend::input::{
 use smithay::desktop::WindowSurfaceType;
 use smithay::desktop::utils::under_from_surface_tree;
 use smithay::input::keyboard::{FilterResult, ModifiersState};
-use smithay::input::pointer::{ButtonEvent, MotionEvent};
+use smithay::input::pointer::{self, ButtonEvent, MotionEvent};
 use smithay::reexports::wayland_server::{self, Resource, protocol::wl_surface::WlSurface};
 use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
@@ -220,11 +220,50 @@ impl Host {
             }
             let _ = kbd.set_modifier_state(ModifiersState::default());
         }
-        if let Ok(mut s) = shared.lock() {
-            s.ime_pressed_buttons.clear();
+        let (buttons, cancel_panel) = {
+            let mut s = shared.lock_safe();
+            let mut buttons = std::mem::take(&mut s.client_pressed_buttons);
+            buttons.extend(s.modal_pressed_buttons.iter().copied());
+            buttons.extend(s.ime_pressed_buttons.drain());
+            s.modal_pressed_buttons.extend(buttons.iter().copied());
             s.mods_state = 0;
             s.suppressed_keycodes.clear();
+            (buttons, s.system_ui_grab_active && !state.session_locked)
+        };
+        if let Some(pointer) = state.seat.get_pointer() {
+            // A host-external release cannot finish a click in the old client.
+            // Clear focus before balancing Smithay's physical button list.
+            clear_pointer_focus(state, &pointer);
+            for &button in &buttons {
+                pointer.button(
+                    state,
+                    &ButtonEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: InputTime::from_millis(0),
+                        button,
+                        state: ButtonState::Released,
+                    },
+                );
+            }
+            pointer.frame(state);
         }
+        wayland_scroll::cancel(state);
+        if cancel_panel {
+            // Only panel holds receive a policy cancellation. Its offscreen
+            // endpoint cannot match a pressed button and cannot activate it.
+            let mut pending = state.pending_events.lock_safe();
+            for button in buttons {
+                pending.push_back(policy_pointer_event(
+                    (-1., -1.).into(),
+                    None,
+                    InputTime::from_millis(0),
+                    Some((button, ButtonState::Released)),
+                    0,
+                    None,
+                ));
+            }
+        }
+        state.request_client_flush();
     }
 }
 
@@ -248,8 +287,10 @@ impl SharedState {
         let mods = mods_from_smithay(modifiers);
         self.mods_state = mods.bits();
         let suppressed = if !pressed {
-            self.suppressed_keycodes.remove(&keycode)
-        } else if self.suppresses_key_binding(keycode, binding_mods(mods)) {
+            self.suppressed_keycodes.remove(&keycode) || self.system_ui_grab_active
+        } else if self.system_ui_grab_active
+            || self.suppresses_key_binding(keycode, binding_mods(mods))
+        {
             self.suppressed_keycodes.insert(keycode);
             true
         } else {
@@ -268,7 +309,7 @@ impl SharedState {
 pub(crate) fn set_system_ui(
     state: &mut JwmWaylandState,
     shared: &Mutex<SharedState>,
-    overlay: Option<SystemUiOverlay>,
+    overlay: Option<&SystemUiOverlay>,
 ) {
     if overlay.as_ref().is_some_and(|overlay| overlay.locked) {
         state
@@ -276,12 +317,231 @@ pub(crate) fn set_system_ui(
             .lock_safe()
             .retain(|event| !matches!(event, BackendEvent::KeyPress { .. }));
     }
-    let mode = {
+    set_modal(state, shared, |s| s.panel_active = overlay.is_some());
+}
+
+pub(crate) fn set_expose(state: &mut JwmWaylandState, shared: &Mutex<SharedState>, active: bool) {
+    set_modal(state, shared, |s| s.expose_active = active);
+}
+
+// A delayed panel update must not release Exposé's keyboard or cursor.
+// Restore the original seat only after the last modal surface closes.
+fn set_modal(
+    state: &mut JwmWaylandState,
+    shared: &Mutex<SharedState>,
+    update: impl FnOnce(&mut SharedState),
+) {
+    let (opened, closed, mode) = {
         let mut s = shared.lock_safe();
-        s.system_ui_grab_active = overlay.is_some();
-        s.scroll_mode(state)
+        update(&mut s);
+        let active = s.expose_active || s.panel_active;
+        let changed = s.system_ui_grab_active != active;
+        s.system_ui_grab_active = active;
+        (changed && active, changed && !active, s.scroll_mode(state))
     };
     wayland_scroll::set_mode(state, mode);
+    if opened {
+        if let Some(kbd) = state.seat.get_keyboard() {
+            let held: Vec<_> = kbd.pressed_keys().into_iter().collect();
+            let mut s = shared.lock_safe();
+            s.keyboard_restore = kbd.current_focus().map(|focus| focus.downgrade());
+            s.suppressed_keycodes.extend(
+                held.iter()
+                    .filter_map(|code| u8::try_from(u32::from(*code)).ok()),
+            );
+            drop(s);
+            kbd.retire_forwarded_keys(&held);
+            kbd.unset_grab(state);
+            kbd.set_focus(state, None, SERIAL_COUNTER.next_serial());
+        }
+    } else if closed {
+        let restore = shared.lock_safe().keyboard_restore.take();
+        if !state.session_locked
+            && shared.lock_safe().focused
+            && let Some(kbd) = state.seat.get_keyboard()
+            && kbd.current_focus().is_none()
+        {
+            let focus = state
+                .active_toplevel
+                .and_then(|win| state.surface_for_window(win))
+                .or_else(|| restore.and_then(|surface| surface.upgrade().ok()))
+                .filter(Resource::is_alive);
+            state.set_keyboard_focus(focus, SERIAL_COUNTER.next_serial());
+        }
+    }
+    reconcile_pointer_owner(state, shared);
+    state.needs_redraw = true;
+    state.request_client_flush();
+}
+
+/// Clear a grab without restoring its previous pending focus. Smithay's
+/// public unset_grab restores that focus and can send an old client motion.
+/// A following None motion removes this synchronous fence without restoring focus.
+struct FocusFence(pointer::GrabStartData<JwmWaylandState>);
+
+macro_rules! fence_events {
+    ($($name:ident($event:ident);)*) => {$(
+        fn $name(&mut self, _: &mut JwmWaylandState, _: &mut pointer::PointerInnerHandle<'_, JwmWaylandState>, _: &pointer::$event) {}
+    )*};
+}
+
+impl pointer::PointerGrab<JwmWaylandState> for FocusFence {
+    fn motion(
+        &mut self,
+        state: &mut JwmWaylandState,
+        handle: &mut pointer::PointerInnerHandle<'_, JwmWaylandState>,
+        _: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(state, None, event);
+        handle.unset_grab(self, state, event.serial, event.time, false);
+    }
+    fn relative_motion(
+        &mut self,
+        _: &mut JwmWaylandState,
+        _: &mut pointer::PointerInnerHandle<'_, JwmWaylandState>,
+        _: Option<(WlSurface, Point<f64, Logical>)>,
+        _: &pointer::RelativeMotionEvent,
+    ) {
+    }
+    fn axis(
+        &mut self,
+        _: &mut JwmWaylandState,
+        _: &mut pointer::PointerInnerHandle<'_, JwmWaylandState>,
+        _: pointer::AxisFrame,
+    ) {
+    }
+    fn frame(
+        &mut self,
+        _: &mut JwmWaylandState,
+        _: &mut pointer::PointerInnerHandle<'_, JwmWaylandState>,
+    ) {
+    }
+    fence_events! {
+        button(ButtonEvent);
+        gesture_swipe_begin(GestureSwipeBeginEvent);
+        gesture_swipe_update(GestureSwipeUpdateEvent);
+        gesture_swipe_end(GestureSwipeEndEvent);
+        gesture_pinch_begin(GesturePinchBeginEvent);
+        gesture_pinch_update(GesturePinchUpdateEvent);
+        gesture_pinch_end(GesturePinchEndEvent);
+        gesture_hold_begin(GestureHoldBeginEvent);
+        gesture_hold_end(GestureHoldEndEvent);
+    }
+    fn start_data(&self) -> &pointer::GrabStartData<JwmWaylandState> {
+        &self.0
+    }
+    fn unset(&mut self, _: &mut JwmWaylandState) {}
+}
+
+fn clear_pointer_focus(
+    state: &mut JwmWaylandState,
+    pointer: &pointer::PointerHandle<JwmWaylandState>,
+) {
+    let location = state.pointer_location;
+    let event = MotionEvent {
+        location,
+        serial: SERIAL_COUNTER.next_serial(),
+        time: InputTime::from_millis(0),
+    };
+    if !pointer.is_grabbed() {
+        wayland_scroll::motion(pointer, state, None, &event);
+        return;
+    }
+    pointer.set_grab(
+        state,
+        FocusFence(pointer::GrabStartData {
+            focus: None,
+            button: 0,
+            location,
+        }),
+        SERIAL_COUNTER.next_serial(),
+        pointer::Focus::Clear,
+    );
+    // Focus::Clear changes focus directly. Dispatch one motion through the
+    // temporary grab so it can remove itself without restoring that focus.
+    pointer.motion(state, None, &event);
+}
+
+/// Retire client holds before a modal or lock changes their owner. Physical
+/// releases remain suppressed until they arrive, even if the modal has closed.
+fn reconcile_pointer_owner(state: &mut JwmWaylandState, shared: &Mutex<SharedState>) {
+    let (releases, opened, epoch_changed) = {
+        let mut s = shared.lock_safe();
+        let epoch = (state.session_locked, state.session_lock_epoch);
+        let epoch_changed = s.pointer_lock_epoch != epoch;
+        s.pointer_lock_epoch = epoch;
+        let modal = s.system_ui_grab_active && !state.session_locked;
+        let opened = modal && !s.pointer_modal_active;
+        s.pointer_modal_active = modal;
+        if !opened && !epoch_changed {
+            return;
+        }
+        let releases: Vec<_> = s.client_pressed_buttons.drain().collect();
+        s.modal_pressed_buttons.extend(releases.iter().copied());
+        s.ime_pressed_buttons.clear();
+        (releases, opened, epoch_changed)
+    };
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    let time = InputTime::from_millis(0);
+    // Keep a client release paired with its original press. A lock transition
+    // drops focus first so an old release cannot reach either app or locker.
+    if epoch_changed {
+        clear_pointer_focus(state, &pointer);
+    }
+    for button in releases {
+        pointer.button(
+            state,
+            &ButtonEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+                button,
+                state: ButtonState::Released,
+            },
+        );
+    }
+    if opened && !epoch_changed {
+        clear_pointer_focus(state, &pointer);
+    }
+    pointer.frame(state);
+}
+
+fn policy_pointer_event(
+    location: Point<f64, Logical>,
+    output: Option<OutputId>,
+    time: InputTime,
+    button: Option<(u32, ButtonState)>,
+    mods: u16,
+    hit: Option<WindowId>,
+) -> BackendEvent {
+    let target = hit.map_or(HitTarget::Background { output }, HitTarget::Surface);
+    let time = time.millis();
+    let (root_x, root_y) = (location.x, location.y);
+    match button {
+        None => BackendEvent::MotionNotify {
+            target,
+            root_x,
+            root_y,
+            time,
+        },
+        Some((code, ButtonState::Pressed)) => BackendEvent::ButtonPress {
+            target,
+            state: mods,
+            detail: pointer_button_detail(code),
+            time,
+            root_x,
+            root_y,
+        },
+        Some((code, ButtonState::Released)) => BackendEvent::ButtonRelease {
+            target,
+            detail: pointer_button_detail(code),
+            time,
+            root_x,
+            root_y,
+        },
+    }
 }
 
 /// Both relative and absolute motion use top-left coordinates, even on
@@ -299,6 +559,33 @@ fn pointer_event(
     if button.is_none() {
         state.pointer_location = location;
         state.needs_redraw = true;
+    }
+    reconcile_pointer_owner(state, shared);
+    let (modal, swallowed_release) = {
+        let mut s = shared.lock_safe();
+        let modal = s.system_ui_grab_active && !state.session_locked;
+        let swallowed = match button {
+            Some((code, ButtonState::Pressed)) if modal => {
+                s.modal_pressed_buttons.insert(code);
+                false
+            }
+            Some((code, ButtonState::Pressed)) => {
+                // A fresh press supersedes a release lost outside the host.
+                s.modal_pressed_buttons.remove(&code);
+                false
+            }
+            Some((code, ButtonState::Released)) => s.modal_pressed_buttons.remove(&code),
+            _ => false,
+        };
+        (modal, swallowed)
+    };
+    if modal {
+        return Some(policy_pointer_event(
+            location, output, time, button, mods, None,
+        ));
+    }
+    if swallowed_release {
+        return None;
     }
     if let Some(win) = state.popup_grab_toplevel {
         let outside = match button {
@@ -349,6 +636,13 @@ fn pointer_event(
             },
         );
         if let Some((code, button_state)) = button {
+            let mut s = shared.lock_safe();
+            if button_state == ButtonState::Pressed {
+                s.client_pressed_buttons.insert(code);
+            } else {
+                s.client_pressed_buttons.remove(&code);
+            }
+            drop(s);
             pointer.button(
                 state,
                 &ButtonEvent {
@@ -365,50 +659,26 @@ fn pointer_event(
         return None;
     }
 
-    let target = hit.map_or(HitTarget::Background { output }, HitTarget::Surface);
-    let time = time.millis();
-    let (root_x, root_y) = (location.x, location.y);
-    Some(match button {
-        None => BackendEvent::MotionNotify {
-            target,
-            root_x,
-            root_y,
-            time,
-        },
-        Some((code, ButtonState::Pressed)) => {
-            // The button may have changed the surface tree. Re-test before
-            // deciding which surface should get keyboard focus.
-            if let Some(kbd) = state.seat.get_keyboard()
-                && let Some((_, surface, _)) = state.surface_under(location)
-            {
-                let interactivity = state
-                    .layer_shell_state
-                    .layer_surfaces()
-                    .find(|l| l.wl_surface().id() == surface.id())
-                    .map(|l| l.with_cached_state(|d| d.keyboard_interactivity));
-                if interactivity != Some(KeyboardInteractivity::None) {
-                    let win = state.surface_to_window.get(&surface.id()).copied();
-                    kbd.set_focus(state, Some(surface), SERIAL_COUNTER.next_serial());
-                    state.set_active_toplevel(win);
-                }
-            }
-            BackendEvent::ButtonPress {
-                target,
-                state: mods,
-                detail: pointer_button_detail(code),
-                time,
-                root_x,
-                root_y,
+    if matches!(button, Some((_, ButtonState::Pressed))) {
+        // The button may have changed the surface tree. Re-test before focus.
+        if let Some(kbd) = state.seat.get_keyboard()
+            && let Some((_, surface, _)) = state.surface_under(location)
+        {
+            let interactivity = state
+                .layer_shell_state
+                .layer_surfaces()
+                .find(|l| l.wl_surface().id() == surface.id())
+                .map(|l| l.with_cached_state(|d| d.keyboard_interactivity));
+            if interactivity != Some(KeyboardInteractivity::None) {
+                let win = state.surface_to_window.get(&surface.id()).copied();
+                kbd.set_focus(state, Some(surface), SERIAL_COUNTER.next_serial());
+                state.set_active_toplevel(win);
             }
         }
-        Some((code, ButtonState::Released)) => BackendEvent::ButtonRelease {
-            target,
-            detail: pointer_button_detail(code),
-            time,
-            root_x,
-            root_y,
-        },
-    })
+    }
+    Some(policy_pointer_event(
+        location, output, time, button, mods, hit,
+    ))
 }
 
 fn exclusive_keyboard_layer(state: &JwmWaylandState) -> Option<WlSurface> {
@@ -455,13 +725,15 @@ fn keyboard_input(
     let Some(kbd) = state.seat.get_keyboard() else {
         return;
     };
-    if kbd.current_focus().is_none()
-        && let Some((_, surface, _)) = state.surface_under(state.pointer_location)
-    {
-        kbd.set_focus(state, Some(surface), serial);
-    }
-    if let Some(surface) = exclusive_keyboard_layer(state) {
-        state.focus_keyboard_layer(surface, serial);
+    if !shared.lock_safe().system_ui_grab_active {
+        if kbd.current_focus().is_none()
+            && let Some((_, surface, _)) = state.surface_under(state.pointer_location)
+        {
+            kbd.set_focus(state, Some(surface), serial);
+        }
+        if let Some(surface) = exclusive_keyboard_layer(state) {
+            state.focus_keyboard_layer(surface, serial);
+        }
     }
 
     let pressed = key_state == KeyState::Pressed;
@@ -477,6 +749,7 @@ fn keyboard_input(
         },
     );
 
+    shared.lock_safe().mods_state = mods_from_smithay(&kbd.modifier_state()).bits();
     let (system_ui_grab_active, mods) = {
         let s = shared.lock_safe();
         (s.system_ui_grab_active, s.mods_state)
@@ -590,6 +863,410 @@ pub(crate) fn process_input<B: InputBackend>(
 mod nested_input_tests {
     use super::*;
     use crate::backend::common_define::{KeySym, Mods};
+
+    struct ModalApp {
+        app: crate::backend::wayland_udev::image_copy_capture::authority_tests::App,
+        pointer: u32,
+        keyboard: u32,
+    }
+
+    impl ModalApp {
+        fn new(
+            server: &mut crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server,
+        ) -> Self {
+            let mut app =
+                crate::backend::wayland_udev::image_copy_capture::authority_tests::App::new(server);
+            let seat = app.client.bind("wl_seat", 7);
+            let pointer = app.client.new_id();
+            app.client.request(seat, 0, &[pointer]);
+            let keyboard = app.client.new_id();
+            app.client.request(seat, 1, &[keyboard]);
+            server.roundtrip();
+            let surface = server.state.surface_for_window(app.window).unwrap();
+            server
+                .state
+                .set_keyboard_focus(Some(surface), SERIAL_COUNTER.next_serial());
+            server.state.set_active_toplevel(Some(app.window));
+            server.roundtrip();
+            app.client.events();
+            Self {
+                app,
+                pointer,
+                keyboard,
+            }
+        }
+
+        fn input_events(
+            &mut self,
+            server: &mut crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server,
+        ) -> Vec<(u32, u16, Vec<u32>)> {
+            server.roundtrip();
+            self.app
+                .client
+                .events()
+                .into_iter()
+                .filter(|event| {
+                    (event.sender == self.pointer && matches!(event.opcode, 2 | 3 | 4))
+                        || (event.sender == self.keyboard && event.opcode == 3)
+                })
+                .map(|event| (event.sender, event.opcode, event.args))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn modal_pointer_cancels_client_hold_and_consumes_release_after_close() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+        let mut server = Server::new();
+        let shared = Mutex::new(SharedState::new());
+        shared.lock_safe().focused = true;
+        let mut app = ModalApp::new(&mut server);
+        let location = (10., 10.).into();
+        let time = InputTime::from_millis(20);
+        pointer_event(&mut server.state, &shared, location, None, time, None, 0);
+        pointer_event(
+            &mut server.state,
+            &shared,
+            location,
+            None,
+            time,
+            Some((272, ButtonState::Pressed)),
+            0,
+        );
+        let events = app.input_events(&mut server);
+        assert!(
+            events
+                .iter()
+                .any(|(id, opcode, args)| *id == app.pointer && *opcode == 3 && args[3] == 1)
+        );
+        let pointer = server.state.seat.get_pointer().unwrap();
+        assert!(pointer.is_grabbed());
+        set_system_ui(
+            &mut server.state,
+            &shared,
+            Some(&SystemUiOverlay::default()),
+        );
+        let events = app.input_events(&mut server);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(id, opcode, args)| *id == app.pointer && *opcode == 3 && args[3] == 0)
+                .count(),
+            1
+        );
+        assert!(!pointer.has_pressed_buttons() && !pointer.is_grabbed());
+        assert!(pointer.current_focus().is_none());
+        for button in [
+            None,
+            Some((273, ButtonState::Pressed)),
+            Some((272, ButtonState::Released)),
+        ] {
+            assert!(
+                pointer_event(&mut server.state, &shared, location, None, time, button, 0)
+                    .is_some()
+            );
+        }
+        assert!(app.input_events(&mut server).is_empty());
+        set_system_ui(&mut server.state, &shared, None);
+        assert!(
+            pointer_event(
+                &mut server.state,
+                &shared,
+                location,
+                None,
+                time,
+                Some((273, ButtonState::Released)),
+                0
+            )
+            .is_none()
+        );
+        assert!(app.input_events(&mut server).is_empty());
+        pointer_event(
+            &mut server.state,
+            &shared,
+            location,
+            None,
+            time,
+            Some((272, ButtonState::Pressed)),
+            0,
+        );
+        pointer_event(
+            &mut server.state,
+            &shared,
+            location,
+            None,
+            time,
+            Some((272, ButtonState::Released)),
+            0,
+        );
+        assert_eq!(
+            app.input_events(&mut server)
+                .iter()
+                .filter(|(id, op, _)| *id == app.pointer && *op == 3)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn modal_keyboard_preserves_focus_and_does_not_replay_held_keys() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+        let mut server = Server::new();
+        let shared = Mutex::new(SharedState::new());
+        shared.lock_safe().focused = true;
+        shared.lock_safe().replace_key_bindings(&[]);
+        let mut app = ModalApp::new(&mut server);
+        let original = server.state.seat.get_keyboard().unwrap().current_focus();
+        let time = InputTime::from_millis(31);
+        keyboard_input(
+            &mut server.state,
+            &shared,
+            Keycode::new(38),
+            KeyState::Pressed,
+            time,
+        );
+        assert_eq!(app.input_events(&mut server).len(), 1);
+        set_system_ui(
+            &mut server.state,
+            &shared,
+            Some(&SystemUiOverlay::default()),
+        );
+        assert!(
+            server
+                .state
+                .seat
+                .get_keyboard()
+                .unwrap()
+                .current_focus()
+                .is_none()
+        );
+        keyboard_input(
+            &mut server.state,
+            &shared,
+            Keycode::new(38),
+            KeyState::Released,
+            time,
+        );
+        keyboard_input(
+            &mut server.state,
+            &shared,
+            Keycode::new(56),
+            KeyState::Pressed,
+            time,
+        );
+        assert!(app.input_events(&mut server).is_empty());
+        set_system_ui(&mut server.state, &shared, None);
+        assert_eq!(
+            server.state.seat.get_keyboard().unwrap().current_focus(),
+            original
+        );
+        server.roundtrip();
+        let enters: Vec<_> = app
+            .app
+            .client
+            .events()
+            .into_iter()
+            .filter(|e| e.sender == app.keyboard && e.opcode == 1)
+            .collect();
+        assert_eq!(enters.len(), 1);
+        assert_eq!(
+            enters[0].args[2], 0,
+            "modal held key must not replay in keyboard.enter"
+        );
+        keyboard_input(
+            &mut server.state,
+            &shared,
+            Keycode::new(56),
+            KeyState::Released,
+            time,
+        );
+        assert!(app.input_events(&mut server).is_empty());
+        keyboard_input(
+            &mut server.state,
+            &shared,
+            Keycode::new(56),
+            KeyState::Pressed,
+            time,
+        );
+        keyboard_input(
+            &mut server.state,
+            &shared,
+            Keycode::new(56),
+            KeyState::Released,
+            time,
+        );
+        assert_eq!(app.input_events(&mut server).len(), 2);
+        assert!(
+            server
+                .backend_events
+                .lock_safe()
+                .iter()
+                .any(|e| matches!(e, BackendEvent::KeyRelease { keycode: 38, .. }))
+        );
+    }
+
+    #[test]
+    fn modal_lock_transition_retires_buttons_without_unlock_delivery() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+        let mut server = Server::new();
+        let shared = Mutex::new(SharedState::new());
+        let mut app = ModalApp::new(&mut server);
+        let location = (10., 10.).into();
+        let time = InputTime::from_millis(20);
+        pointer_event(
+            &mut server.state,
+            &shared,
+            location,
+            None,
+            time,
+            Some((272, ButtonState::Pressed)),
+            0,
+        );
+        app.input_events(&mut server);
+        server.state.session_locked = true;
+        server.state.session_lock_epoch += 1;
+        pointer_event(&mut server.state, &shared, location, None, time, None, 0);
+        assert!(app.input_events(&mut server).is_empty());
+        assert!(
+            !server
+                .state
+                .seat
+                .get_pointer()
+                .unwrap()
+                .has_pressed_buttons()
+        );
+        assert!(!server.state.seat.get_pointer().unwrap().is_grabbed());
+        server.state.session_locked = false;
+        assert!(
+            pointer_event(
+                &mut server.state,
+                &shared,
+                location,
+                None,
+                time,
+                Some((272, ButtonState::Released)),
+                0
+            )
+            .is_none()
+        );
+        assert!(app.input_events(&mut server).is_empty());
+        pointer_event(
+            &mut server.state,
+            &shared,
+            location,
+            None,
+            time,
+            Some((272, ButtonState::Pressed)),
+            0,
+        );
+        pointer_event(
+            &mut server.state,
+            &shared,
+            location,
+            None,
+            time,
+            Some((272, ButtonState::Released)),
+            0,
+        );
+        assert_eq!(
+            app.input_events(&mut server)
+                .iter()
+                .filter(|(id, op, _)| *id == app.pointer && *op == 3)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn modal_host_focus_loss_cancels_holds_without_activating_a_control() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+        let mut server = Server::new();
+        let shared = Mutex::new(SharedState::new());
+        shared.lock_safe().focused = true;
+        let mut app = ModalApp::new(&mut server);
+        let location = (10., 10.).into();
+        let time = InputTime::from_millis(20);
+        pointer_event(
+            &mut server.state,
+            &shared,
+            location,
+            None,
+            time,
+            Some((272, ButtonState::Pressed)),
+            0,
+        );
+        app.input_events(&mut server);
+        Host::Winit.focus(&mut server.state, &shared, false);
+        let pointer = server.state.seat.get_pointer().unwrap();
+        assert!(pointer.current_focus().is_none());
+        assert!(!pointer.has_pressed_buttons() && !pointer.is_grabbed());
+        assert!(app.input_events(&mut server).is_empty());
+        assert!(
+            !server
+                .backend_events
+                .lock_safe()
+                .iter()
+                .any(|e| matches!(e, BackendEvent::ButtonRelease { .. })),
+            "ordinary application holds get no policy release"
+        );
+
+        Host::Winit.focus(&mut server.state, &shared, true);
+        set_system_ui(
+            &mut server.state,
+            &shared,
+            Some(&SystemUiOverlay::default()),
+        );
+        pointer_event(
+            &mut server.state,
+            &shared,
+            location,
+            None,
+            time,
+            Some((272, ButtonState::Pressed)),
+            0,
+        );
+        server.backend_events.lock_safe().clear();
+        Host::Winit.focus(&mut server.state, &shared, false);
+        assert!(matches!(
+            server.backend_events.lock_safe().back(),
+            Some(BackendEvent::ButtonRelease {
+                detail: 1,
+                root_x: -1.,
+                root_y: -1.,
+                ..
+            })
+        ));
+        assert!(!pointer.has_pressed_buttons() && !pointer.is_grabbed());
+        assert!(app.input_events(&mut server).is_empty());
+        Host::Winit.focus(&mut server.state, &shared, true);
+        set_system_ui(&mut server.state, &shared, None);
+        // No old physical release arrived. A new press still owns its release.
+        pointer_event(
+            &mut server.state,
+            &shared,
+            location,
+            None,
+            time,
+            Some((272, ButtonState::Pressed)),
+            0,
+        );
+        pointer_event(
+            &mut server.state,
+            &shared,
+            location,
+            None,
+            time,
+            Some((272, ButtonState::Released)),
+            0,
+        );
+        assert_eq!(
+            app.input_events(&mut server)
+                .iter()
+                .filter(|(id, op, _)| *id == app.pointer && *op == 3)
+                .count(),
+            2
+        );
+    }
 
     #[test]
     fn pointer_buttons_use_policy_numbers() {
@@ -708,6 +1385,22 @@ mod nested_input_tests {
     }
 
     #[test]
+    fn closing_one_modal_surface_preserves_the_other_seat_grab() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+        let mut server = Server::new();
+        let shared = Mutex::new(SharedState::new());
+        let state = &mut server.state;
+        set_expose(state, &shared, true);
+        set_system_ui(state, &shared, None);
+        assert!(shared.lock_safe().system_ui_grab_active);
+        set_system_ui(state, &shared, Some(&SystemUiOverlay::default()));
+        set_expose(state, &shared, false);
+        assert!(shared.lock_safe().system_ui_grab_active);
+        set_system_ui(state, &shared, None);
+        assert!(!shared.lock_safe().system_ui_grab_active);
+    }
+
+    #[test]
     fn held_modifier_and_release_reach_the_switcher_until_focus_is_lost() {
         use crate::backend::api::InputOps;
         use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
@@ -735,7 +1428,7 @@ mod nested_input_tests {
         let time = InputTime::from_millis(417);
         keyboard_input(state, &shared, alt, KeyState::Pressed, time);
         assert!(input.query_pointer_root().unwrap().2 & Mods::ALT.bits() != 0);
-        set_system_ui(state, &shared, Some(SystemUiOverlay::default()));
+        set_system_ui(state, &shared, Some(&SystemUiOverlay::default()));
         keyboard_input(state, &shared, alt, KeyState::Released, time);
         assert_eq!(input.query_pointer_root().unwrap().2 & Mods::ALT.bits(), 0);
         assert!(matches!(
@@ -779,7 +1472,7 @@ mod nested_input_tests {
         set_system_ui(
             state,
             &shared,
-            Some(SystemUiOverlay {
+            Some(&SystemUiOverlay {
                 locked: true,
                 ..Default::default()
             }),

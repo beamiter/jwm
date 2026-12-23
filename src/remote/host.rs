@@ -4587,6 +4587,7 @@ fn serve_authenticated_with_video_policy(
             .into_iter()
             .find(|d| d.mask() == negotiated_stream.clipboard_directions),
         );
+        let _activity_presence = crate::jwm::features::live_activity::presence::Connected::enter();
         eprintln!(
             "jwm-remote: authenticated session started ({})",
             if negotiated_stream.wayland_control {

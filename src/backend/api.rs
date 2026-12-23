@@ -85,6 +85,42 @@ pub struct CompositorRect {
     pub height: f32,
 }
 
+/// Extra feedback for layout gestures. The ordinary snap target still
+/// owns the primary rectangle, opacity, and screenshot exclusion.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutPreview {
+    pub target: CompositorRect,
+    pub kind: LayoutPreviewKind,
+    pub peers: Vec<CompositorRect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutPreviewKind {
+    Insert {
+        slot: usize,
+        total: usize,
+        display: Option<i32>,
+    },
+    Swap,
+    Promote,
+}
+
+/// A read-only group above a running task. The WM limits membership to
+/// eligible clients on the same output and owns the hover lifetime.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DockGroupPreview {
+    pub anchor: CompositorRect,
+    pub output: CompositorRect,
+    pub windows: Vec<DockGroupItem>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DockGroupItem {
+    pub window: WindowId,
+    pub title: String,
+}
+
 impl CompositorRect {
     #[must_use]
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
@@ -1274,6 +1310,39 @@ pub struct PickerDetail {
     pub color: Option<[f32; 4]>,
 }
 
+/// One read-only presentation of an activity. The WM owns its action
+/// identity and the list row remains the only input target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityRow {
+    pub kind: xbar_core::LiveActivityKind,
+    pub tone: xbar_core::LiveActivityTone,
+    pub title: String,
+    pub detail: String,
+    pub action: &'static str,
+}
+
+/// One validated MRU slot. An unavailable client keeps its place but has
+/// neither a renderable identity nor private window metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SwitcherCard {
+    pub window: Option<WindowId>,
+    pub title: String,
+    pub application: String,
+    /// Monitor number shown by the list switcher for another display.
+    pub other_screen: Option<i32>,
+    pub minimized: bool,
+    /// One-based position among this application's eligible snapshot rows.
+    pub ordinal: usize,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SwitcherCards {
+    pub cards: Vec<SwitcherCard>,
+    pub application_only: bool,
+    pub release: String,
+}
+
 /// Backend-neutral compositor UI drawn above every client. Input and policy
 /// live in JWM; backends only present this snapshot as a styled panel:
 /// headline, optional search field, list rows (one optionally highlighted),
@@ -1298,7 +1367,10 @@ pub struct SystemUiOverlay {
     /// screen.
     pub scroll: Option<ScrollWindow>,
     pub picker: Option<SystemUiPicker>,
+    /// The keyboard switcher shares the list's visible indices and actions.
+    pub switcher: Option<SwitcherCards>,
     pub picker_detail: Option<PickerDetail>,
+    pub activity_rows: Vec<ActivityRow>,
     pub notice_board:
         Option<Box<crate::backend::compositor_common::system_ui_panel::notices::NoticeBoard>>,
     /// Bindings with priority over numbered rows. Bit zero represents digit 1.
@@ -1517,6 +1589,24 @@ impl SystemUiHitTarget {
 }
 
 impl SystemUiOverlay {
+    pub(crate) fn switcher_geometry(
+        &self,
+        viewport: [f32; 4],
+    ) -> Option<crate::backend::compositor_common::switcher_cards::Geometry> {
+        let strip = self.switcher.as_ref()?;
+        if self.locked
+            || self.picker != Some(SystemUiPicker::Switcher)
+            || self.touchpad_swipe_id.is_some()
+            || self.filmstrip.is_some()
+            || self.tags_grid.is_some()
+            || strip.cards.len() != self.items.len()
+            || self.selected.is_none_or(|i| i >= strip.cards.len())
+        {
+            return None;
+        }
+        crate::backend::compositor_common::switcher_cards::geometry(viewport, strip.cards.len())
+    }
+
     /// Launcher previews belong inside the read-only pane. A compact
     /// launcher must never fall through to the restore picker's side card.
     pub(crate) fn launcher_preview(&self) -> Option<WindowId> {
@@ -1549,7 +1639,7 @@ impl SystemUiOverlay {
     }
 
     /// Key labels depend on the visible extent, not selection or scroll origin.
-    #[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+    #[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
     pub(crate) fn picker_metrics(&self) -> Option<(SystemUiPicker, usize, usize)> {
         let scroll = self.scroll?;
         if self.locked
@@ -1567,7 +1657,7 @@ impl SystemUiOverlay {
     }
 
     /// Material eligibility stays separate from lock security and user preference.
-    #[cfg(any(test, feature = "x11-backends", feature = "backend-wayland-udev"))]
+    #[cfg(any(test, feature = "x11-backends", feature = "wayland-backends"))]
     pub(crate) fn solid_control_center(&self, enabled: bool) -> bool {
         enabled && self.control_center && !self.locked
     }
@@ -1740,6 +1830,18 @@ pub struct TagsGrid {
     pub live: Option<LiveTagsCell>,
     /// Additional current-tag previews, one per output. Legacy single-cell callers remain valid.
     pub live_outputs: Vec<LiveTagsCell>,
+    /// Visual feedback only. The WM retains the generational client and
+    /// monitor identities and revalidates them before moving anything.
+    pub drag: Option<TagsGridDrag>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TagsGridDrag {
+    pub source: usize,
+    /// Index into the source cell's back-to-front window list.
+    pub outline: usize,
+    /// Absent on press, over a gap, or on returning to the source.
+    pub target: Option<usize>,
 }
 
 impl TagsGrid {
@@ -1869,6 +1971,16 @@ pub enum OsdKind {
         input: bool,
         name: String,
     },
+}
+
+/// Display state for the overview. A query with no results keeps the
+/// overview open, so it can be edited without disturbing client focus.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExposeSearch {
+    pub query: String,
+    pub editing: bool,
+    pub matches: usize,
+    pub total: usize,
 }
 
 /// One keyboard navigation step in Expose / Mission Control, in the grid the
@@ -3343,6 +3455,11 @@ pub trait KeyOps: Send {
     fn grab_keyboard(&self, _root: WindowId) -> Result<(), BackendError> {
         Ok(())
     }
+    /// True when dropping the grab before key-up would deliver an unmatched
+    /// release to the focused application. Wayland tracks held keys per seat.
+    fn modal_key_release_needs_grab(&self) -> bool {
+        false
+    }
     /// Release the keyboard grab.
     fn ungrab_keyboard(&self) -> Result<(), BackendError> {
         Ok(())
@@ -4215,6 +4332,16 @@ pub trait CompositorWorkspaceEffects: Send {
 
     fn compositor_set_magnifier(&mut self, _enabled: bool) {}
     fn compositor_set_snap_preview(&mut self, _preview: Option<(f32, f32, f32, f32)>) {}
+    /// Backends without extra layout cues can still show the drop target.
+    fn compositor_set_layout_preview(&mut self, preview: LayoutPreview) {
+        if matches!(preview.kind, LayoutPreviewKind::Insert { .. }) {
+            let r = preview.target;
+            self.compositor_set_snap_preview(Some((r.x, r.y, r.width, r.height)));
+        }
+    }
+    /// The next submitted position has already been interpolated by the WM
+    /// or is driven directly by the pointer. Do not add another trajectory.
+    fn compositor_reset_window_reflow(&mut self, _window: WindowId) {}
     fn compositor_clear_snap_preview_immediate(&mut self) {}
     /// Enable or disable freezing the current compositor scene while an
     /// interactive screenshot is being selected or edited. Backends without
@@ -4250,6 +4377,9 @@ pub trait CompositorWorkspaceEffects: Send {
         _windows: Vec<(WindowId, i32, i32, u32, u32, String)>,
     ) {
     }
+
+    /// Set the search field and result count before publishing its grid.
+    fn compositor_set_expose_search(&mut self, _search: Option<ExposeSearch>) {}
 
     /// Publish the shared workspace geometry before the matching grid.
     fn compositor_set_expose_shelf(
@@ -4342,6 +4472,9 @@ pub trait CompositorWindowEffects: Send {
         _target: Option<CompositorRect>,
     ) {
     }
+    /// The managed bottom Dock's non-interactive running-window thumbnails.
+    fn compositor_set_dock_group(&mut self, _group: Option<DockGroupPreview>) {}
+
     /// Show, move, replace, or hide the compositor-owned minimized preview.
     /// `None` for either value hides it; repeated identical updates are cheap.
     fn compositor_set_minimized_window_preview(
@@ -4445,6 +4578,16 @@ pub trait RenderScheduler: Send {
     }
     fn has_compositor(&self) -> bool {
         false
+    }
+    /// Nested hosts can draw shell panels without offering the desktop
+    /// compositor's independent capture, monitor or window effects.
+    fn has_system_ui_renderer(&self) -> bool {
+        self.has_compositor()
+    }
+    /// Hosts may support the live window grid independently of desktop
+    /// effects such as the rotating workspace prism.
+    fn has_expose_renderer(&self) -> bool {
+        self.has_compositor()
     }
     fn compositor_needs_render(&self) -> bool {
         false

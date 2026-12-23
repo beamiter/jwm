@@ -532,10 +532,39 @@ configured border. The FULLSCREEN layout previews the physical output;
 other layouts preview the work area. This layout choice is separate from a
 window's fullscreen state.
 
+The default modifier move uses `Alt` and the left mouse button. Drag a
+tiled window towards an output edge to preview its insertion into that layout.
+With `[behavior] client_moveresize = "always"`, a move requested by a tiled
+client also selects a new tile position while keeping the window tiled.
+The cue shows the insertion position and total number of tiles. On the same
+output, outlines show affected neighbours at their proposed destinations.
+These previews use the drop planner, including saved layout resize intentions.
+A cross-output cue also names the destination display when there is room.
+Press `Esc` during a tiled drag to cancel before releasing the button.
+The usual shortcuts return when you drop or cancel. Setting
+`behavior.snap_preview = false` hides the cues without changing the drop.
+
+Keyboard `movestack` exchanges and `zoom` promotions briefly outline their
+resulting slots. They retain the usual layout order and focus rules.
+
+Newly generated configurations use the spring curve for layout motion:
+
+```toml
+[animation]
+layout_easing = "spring"
+```
+
+Existing configurations without `layout_easing` continue to use their
+configured `easing`. An explicit `layout_easing` affects layout motion
+independently of other window animations. Duration and speed retain their
+usual meanings. Disabling animation or selecting instantaneous motion
+places windows immediately and suppresses decorative exchange feedback.
+
 Scrolling insertion is calculated after excluding the dragged window and
 removing columns that would become empty. A column containing other windows
 remains, using its first remaining window's current coordinates rather than
-reflowing the strip before the drop.
+reflowing the strip before the drop. Scrolling retains its primary target
+cue without the neighbour outlines or insertion-position badge.
 
 Dock reservations require overlap with the physical output, so negative
 monitor coordinates are valid and parked docks outside that output do not

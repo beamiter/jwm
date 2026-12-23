@@ -823,6 +823,30 @@ impl WaylandCompositor {
 
     /// Tick snap preview opacity and zone-morph spring animation
     pub(crate) fn tick_snap_preview(&mut self, dt: f32) {
+        let motion = crate::config::CONFIG.load().motion_enabled();
+        if self.layout_preview.active() {
+            if self.layout_preview_blocked() {
+                self.clear_snap_preview_immediate();
+                return;
+            }
+            if let Some(opacity) = self.layout_preview.flash_opacity(std::time::Instant::now()) {
+                if opacity <= 0. || !motion {
+                    self.clear_snap_preview_immediate();
+                } else {
+                    self.snap_preview_opacity = opacity;
+                    self.needs_render = true;
+                    self.force_full_damage_next = true;
+                }
+                return;
+            }
+            if !motion {
+                self.snap_preview_opacity = 1.;
+                if let Some((x, y, w, h)) = self.snap_preview {
+                    self.snap_preview_spring = Some(RectSpring::at([x, y, w, h]));
+                }
+                return;
+            }
+        }
         let Some((tx, ty, tw, th)) = self.snap_preview else {
             self.snap_preview_spring = None;
             self.snap_preview_target_visible = false;
@@ -837,8 +861,7 @@ impl WaylandCompositor {
             self.snap_animation_duration_ms,
         );
         self.snap_preview_opacity = opacity;
-        let morph_enabled =
-            !self.capture_selection_active && crate::config::CONFIG.load().motion_enabled();
+        let morph_enabled = !self.capture_selection_active && motion;
         if let Some(spring) = self.snap_preview_spring.as_mut() {
             let target = [tx, ty, tw, th];
             spring.advance(target, dt, morph_enabled);

@@ -204,3 +204,17 @@ to MPRIS themselves. See [notifications](notifications.md) for building and
 installing `jwm-bridge`, which serves both features from one process.
 
 `jwm-tool health` prints compact `media` for media controls operators.
+
+## Playback in live activities
+
+The horizontal Relm and GTK headers include playing media in the
+[activity capsule](shared-desktop-shell.md#live-activities). Left-click opens
+the full activity list. Right-click invokes the primary activity action,
+which controls playback when media is primary. Higher-priority recording
+or attention states can occupy the capsule while media remains in the list.
+
+Select the media row and press `Enter` to pause or resume. `Left` and
+`Right` change tracks when the player supports them. Pausing keeps Resume
+available in the open list. A changed player is checked before dispatch, so
+an old selection cannot immediately act on its replacement. Lock states hide
+track and artist metadata.

@@ -344,6 +344,9 @@ impl WaylandCompositor {
         if !shades.is_empty() && !self.expose_active {
             self.clear_expose_state_immediate();
         }
+        if !shades.is_empty() && self.layout_preview.active() {
+            self.clear_snap_preview_state_immediate();
+        }
         self.monitor_shades = shades.to_vec();
         self.force_full_redraw();
     }
@@ -1289,6 +1292,7 @@ impl WaylandCompositor {
 
     fn clear_expose_state_immediate(&mut self) {
         self.expose_active = false;
+        self.expose_search = None;
         self.expose_shelf = None;
         self.expose_transfer = None;
         self.expose_opacity = 0.0;
@@ -1298,6 +1302,7 @@ impl WaylandCompositor {
     }
 
     fn clear_snap_preview_state_immediate(&mut self) {
+        self.layout_preview.clear();
         self.snap_preview = None;
         self.snap_preview_spring = None;
         self.snap_preview_target_visible = false;
@@ -1395,6 +1400,14 @@ impl WaylandCompositor {
         self.overview_monitor = (x, y, w, h);
     }
 
+    pub(crate) fn set_expose_search(&mut self, search: Option<crate::backend::api::ExposeSearch>) {
+        if self.expose_search != search {
+            self.expose_search = search;
+            self.expose_titles_dirty = true;
+            self.needs_render = true;
+        }
+    }
+
     pub(crate) fn set_expose_shelf(
         &mut self,
         shelf: Option<std::sync::Arc<crate::backend::compositor_common::expose::shelf::Shelf>>,
@@ -1425,19 +1438,13 @@ impl WaylandCompositor {
         }
 
         if active {
-            if windows.is_empty() {
-                self.clear_expose_state_immediate();
-                self.needs_render = true;
-                return;
-            }
-
             let motion = crate::config::CONFIG.load().motion_enabled();
             let previous = if self.expose_active {
                 self.expose_entries.as_slice()
             } else {
                 &[]
             };
-            self.expose_opacity = if !motion {
+            self.expose_opacity = if !motion || windows.is_empty() {
                 1.
             } else if previous.is_empty() {
                 0.
@@ -1463,9 +1470,10 @@ impl WaylandCompositor {
             self.expose_start = Some(std::time::Instant::now());
         } else {
             self.expose_active = false;
+            self.expose_search = None;
             self.expose_shelf = None;
             self.expose_transfer = None;
-            if !crate::config::CONFIG.load().motion_enabled() {
+            if self.expose_entries.is_empty() || !crate::config::CONFIG.load().motion_enabled() {
                 self.expose_entries.clear();
                 self.expose_opacity = 0.;
                 self.force_full_damage_next = true;
@@ -1475,7 +1483,53 @@ impl WaylandCompositor {
         self.needs_render = true;
     }
 
+    pub(crate) fn reset_window_reflow(&mut self, window: u64) {
+        self.window_reflow.forget(window);
+    }
+
+    pub(super) fn layout_preview_blocked(&self) -> bool {
+        self.capture_selection_active
+            || !self.snap_preview_enabled
+            || !self.monitor_shades.is_empty()
+            || self.system_ui.is_some()
+            || self.expose_active
+            || self.overview_active
+            || self.transition_active
+    }
+
+    pub(crate) fn set_layout_preview(&mut self, preview: crate::backend::api::LayoutPreview) {
+        use crate::backend::api::LayoutPreviewKind;
+        let motion = crate::config::CONFIG.load().motion_enabled();
+        let flashing = !matches!(preview.kind, LayoutPreviewKind::Insert { .. });
+        if self.capture_selection_active {
+            return;
+        }
+        if self.layout_preview_blocked()
+            || self.snap_preview_color[3] <= 0.
+            || preview.target.normalized().is_none()
+            || (flashing && !motion)
+        {
+            self.clear_snap_preview_immediate();
+            return;
+        }
+        if self.layout_preview.reset_before(&preview) {
+            self.clear_snap_preview_immediate();
+        } else {
+            self.layout_preview.clear();
+        }
+        let target = preview.target;
+        self.set_snap_preview(Some((target.x, target.y, target.width, target.height)));
+        self.layout_preview.set(preview, std::time::Instant::now());
+        if !motion || flashing {
+            self.snap_preview_opacity = 1.;
+        }
+        self.force_full_redraw();
+    }
+
     pub(crate) fn set_snap_preview(&mut self, preview: Option<(f32, f32, f32, f32)>) {
+        if self.layout_preview.active() {
+            self.clear_snap_preview_immediate();
+        }
         if !self.snap_preview_enabled {
             self.clear_snap_preview_state_immediate();
             self.needs_render = true;
@@ -1731,6 +1785,14 @@ impl WaylandCompositor {
             self.dock_preview_edge = edge;
             self.force_full_damage_next = true;
             self.needs_render = true;
+        }
+    }
+
+    pub(crate) fn set_dock_group(&mut self, group: Option<crate::backend::api::DockGroupPreview>) {
+        if self.dock_group != group {
+            self.dock_group = group;
+            self.needs_render = true;
+            self.force_full_redraw();
         }
     }
 
@@ -3063,10 +3125,10 @@ impl WaylandCompositor {
 
     /// Tick expose animation via the shared platform-neutral implementation.
     pub(crate) fn tick_expose(&mut self, dt: f32) {
-        if self.expose_entries.is_empty() && self.expose_opacity <= 0.0 {
+        if self.expose_entries.is_empty() {
+            self.expose_opacity = if self.expose_active { 1. } else { 0. };
             return;
         }
-
         let result = crate::backend::compositor_common::expose::tick_expose_entries(
             &mut self.expose_entries,
             self.expose_active,
@@ -3322,6 +3384,8 @@ mod tests {
     #[test]
     fn expose_terminal_cleanup_requests_one_full_repair() {
         let mut entries = vec![crate::backend::compositor_common::expose::ExposeEntry {
+            cell_width: 0.,
+            label_size: [0.; 2],
             id: 1_u64,
             title: String::new(),
             orig_x: 0.0,

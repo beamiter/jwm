@@ -6,12 +6,13 @@ monitor. With multiple displays, each unlocked display gets a labeled row.
 work with the remaining displays. The locked display's row, previews and
 drop targets return after unlock.
 
-Each cell carries the tag's number and a line-drawn
-wireframe of its windows; the tags currently on screen keep a persistent
-accent frame. The key is a toggle — pressing it again closes the grid without
-changing the view. The dim behind the panel fades in on the same `opened²`
-envelope the other shell panels' scrims ride — instantly full when animations
-are disabled — while closing stays instant, since no panel fades out.
+The **Workspaces** panel shows a live view of each display's primary
+workspace. Other cells show window outlines. A short accent line marks the
+current workspace, while an outer border follows the selection. On a single
+display the grid uses the fewest columns that preserve the row count for
+its aspect ratio. Nine workspaces on a typical laptop form a 3×3 grid.
+Press `Alt+O` again to close without changing the view. Disabling animations
+skips the opening fade.
 
 ```toml
 [behavior]
@@ -34,7 +35,7 @@ like the other shell cards.
 | `Return` / keypad `Enter` | open the chosen tag, or close an untouched overview without switching |
 | `Shift+Enter` / `Shift+keypad Enter` | move the focused window to the highlighted workspace and keep the grid open |
 | `1`–`9` | jump to that tag on the highlighted display and close |
-| `Esc` | close without switching |
+| `Esc` | cancel a held press or drag, otherwise close without switching |
 | `Alt+O` | close without switching (the key is a toggle) |
 
 Movement clamps at the grid's edges instead of wrapping, and `Down` from a
@@ -60,6 +61,22 @@ and pending pointer drags are left alone.
 
 ## Mouse
 
+Press a window in a cell to outline it. Drag to a different cell and the
+caption names the destination. A copy of a live window appears there. A
+window on an inactive workspace uses an outline. This preview shows where
+the window will go. The destination layout determines its final size and
+position.
+
+Release to move the window. The caption confirms the move, and the grid
+stays open. Press `Enter` to follow the window or `Esc` to keep working on
+the original workspace. The move remains in effect either way.
+
+While holding the mouse button, press `Esc` or right-click to cancel only
+the gesture. Releasing the left button afterward has no effect. The
+navigation keys, digits and middle button cannot commit a second action
+during the drag. On X11, closing the grid with `Esc` completes on key
+release so the focused application does not receive an unmatched key-up.
+
 The panel grabs the pointer while it is open, so no click can fall through
 to the windows underneath. A press on a cell commits nothing by itself —
 the release settles what the gesture meant. The vertical wheel browses the
@@ -77,7 +94,7 @@ Left/Right. Middle-click confirms the selection like `Return`.
 - Clicking a cell without dragging opens that tag and closes the overview.
 - Middle-click anywhere on the grab works like Enter: it opens the chosen
   tag or closes an untouched overview without switching.
-- Dragging a window's wireframe from its cell onto another cell moves the
+- Dragging a window's preview from its cell onto another cell moves the
   window to that tag and keeps the grid open, so several windows can be
   dealt out in one visit. The window goes straight to the selected display
   and workspace, without switching the current view. The target tag replaces
@@ -98,12 +115,11 @@ Left/Right. Middle-click confirms the selection like `Return`.
 
 ## What the cells show
 
-- Each display's primary on-screen tag draws live: its cell swaps the wireframes for
-  the windows' own textures, scaled into the same rectangles (the expose
-  thumbnails' shader path), so a ticking clock or a moving video reads
-  directly in the grid. A window whose texture is unavailable keeps its
-  outline. Every other cell stays a wireframe — a parked window's texture
-  only holds the stale image from before it left the screen.
+- Each display's primary on-screen tag shows the windows' own textures
+  scaled to their outlines. A clock or video updates directly in the grid.
+  A window whose texture is unavailable keeps its outline. Parked windows
+  contribute no pixels. Nested Wayland clips each live client surface tree
+  to its own miniature and paints the controls above it.
 - Desktop icon layers, wallpaper surfaces and docks stay out of the grid.
 - Windows parked on another tag are drawn at the position they will return
   to, not at their off-screen parking spot.

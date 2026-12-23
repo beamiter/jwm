@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Easing {
+    /// Normalized critically damped motion with an exact deadline.
+    Spring,
     Linear,
     EaseOut,
     EaseInOut,
@@ -22,6 +24,7 @@ pub enum Easing {
 impl Easing {
     pub fn from_str(s: &str) -> Self {
         match s {
+            "spring" => Easing::Spring,
             "linear" => Easing::Linear,
             "ease-in-out" => Easing::EaseInOut,
             "ease-in" => Easing::EaseIn,
@@ -35,6 +38,15 @@ impl Easing {
     pub fn apply(self, t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0);
         match self {
+            Easing::Spring => {
+                // Normalize the critically damped step response at eight
+                // time constants so the configured duration remains exact.
+                if t == 0. || t == 1. {
+                    return t;
+                }
+                let u = 8. * f64::from(t);
+                ((1. - (1. + u) * (-u).exp()) / (1. - 9. * (-8_f64).exp())) as f32
+            }
             Easing::Linear => t,
             Easing::EaseOut => {
                 let inv = 1.0 - t;
@@ -998,5 +1010,67 @@ mod tests {
         let s2 = ElasticScroll::default();
         assert!((s1.offset - s2.offset).abs() < 1e-6);
         assert_eq!(s1.active, s2.active);
+    }
+}
+
+#[cfg(test)]
+mod layout_spring_tests {
+    use super::*;
+    #[test]
+    fn spring_has_exact_endpoints_monotone_motion_and_a_gentle_start() {
+        assert_eq!(Easing::from_str("spring"), Easing::Spring);
+        assert_eq!(Easing::Spring.apply(0.), 0.);
+        assert_eq!(Easing::Spring.apply(1.), 1.);
+        assert!(Easing::Spring.apply(0.01) < Easing::EaseOut.apply(0.01));
+        let mut previous = 0.;
+        for i in 1..=1000 {
+            let next = Easing::Spring.apply(i as f32 / 1000.);
+            assert!(next >= previous && next <= 1.);
+            previous = next;
+        }
+    }
+    #[test]
+    fn spring_retarget_starts_at_the_sample_and_preserves_the_final_deadline() {
+        let mut keys = slotmap::SlotMap::<ClientKey, ()>::with_key();
+        let key = keys.insert(());
+        let mut manager = AnimationManager::new();
+        let from = Rect::new(-900, 20, 600, 400);
+        let to = Rect::new(50, 60, 300, 200);
+        manager.start(
+            key,
+            from,
+            to,
+            Duration::from_secs(1),
+            Easing::Spring,
+            AnimationKind::Layout,
+        );
+        let t = manager.active[&key].started_at;
+        let sampled = manager
+            .current_visual_rect(key, t + Duration::from_millis(200))
+            .unwrap();
+        let next = Rect::new(-100, 60, 400, 250);
+        manager.start(
+            key,
+            sampled,
+            next,
+            Duration::from_secs(1),
+            Easing::Spring,
+            AnimationKind::Layout,
+        );
+        let animation = manager.active[&key].clone();
+        assert_eq!(animation.sample(animation.started_at).0, sampled);
+        manager.start(
+            key,
+            sampled,
+            next,
+            Duration::from_secs(1),
+            Easing::Spring,
+            AnimationKind::Layout,
+        );
+        assert_eq!(manager.active[&key].started_at, animation.started_at);
+        assert_eq!(
+            animation.sample(animation.started_at + animation.duration),
+            (next, true)
+        );
     }
 }

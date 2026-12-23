@@ -5636,6 +5636,10 @@ impl KeyOps for XcbKeyOps {
         Ok(())
     }
 
+    fn modal_key_release_needs_grab(&self) -> bool {
+        true
+    }
+
     fn ungrab_keyboard(&self) -> XcbResult<()> {
         self.conn
             .send_and_check_request(&x::UngrabKeyboard {

@@ -1,0 +1,333 @@
+//! Static labels for a visible switcher page. Selection and pointer feedback
+//! are painted from controls, allowing the text image to survive Tab repeats.
+use super::{Bitmap, surface::Surface, ui_theme};
+use crate::backend::{
+    api::SystemUiOverlay,
+    compositor_common::{
+        layout_strip::Rect,
+        switcher_cards::{self, Geometry},
+    },
+    compositor_font,
+};
+
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// Use the application component of a reverse-DNS app ID for the label and
+/// monogram. The full class remains the grouping key and icon lookup input.
+fn application_label(raw: &str) -> &str {
+    let name = raw.trim();
+    let mut parts = name.rsplit('.');
+    let leaf = parts.next().unwrap_or_default();
+    if name.is_empty() {
+        "Window"
+    } else if !leaf.is_empty()
+        && !name.contains(char::is_whitespace)
+        && parts.next().is_some_and(|part| !part.is_empty())
+        && parts.next().is_some_and(|part| !part.is_empty())
+        && !leaf.chars().all(|c| c.is_ascii_digit())
+    {
+        leaf
+    } else {
+        name
+    }
+}
+
+fn label(
+    surface: &mut Surface<'_>,
+    text: &str,
+    px: f32,
+    rect: Rect,
+    origin: [f32; 2],
+    ink: [u8; 4],
+    align: Align,
+) {
+    let [x, y, w, h] = rect;
+    if text.is_empty() || w < 2. || h < 2. {
+        return;
+    }
+    let mut image = surface.label(text, px, w, ink);
+    let height = image.2 as f32 / surface.scale;
+    if height > h + 1. && height > 4. && h > 4. {
+        let px = (px * (h - 4.) / (height - 4.)).max(1.);
+        image = surface.label(text, px, w, ink);
+    }
+    let (width, height) = (
+        image.1 as f32 / surface.scale,
+        image.2 as f32 / surface.scale,
+    );
+    if height > h + 1. {
+        return;
+    }
+    let left = x - origin[0]
+        + match align {
+            Align::Left => 0.,
+            Align::Center => (w - width) * 0.5,
+            Align::Right => w - width,
+        };
+    surface.put(image, left, y - origin[1] + h * 0.5);
+}
+
+/// A transparent sheet in panel-local pixels. Only a change to page content,
+/// typography or metadata requires rasterization.
+pub(super) fn raster(
+    overlay: &SystemUiOverlay,
+    geo: &Geometry,
+    scale: f32,
+    icons: Option<&[Option<String>]>,
+    uploaded: impl Fn(&str) -> bool,
+) -> Bitmap {
+    let Some(switcher) = overlay.switcher.as_ref() else {
+        return Bitmap::default();
+    };
+    if !scale.is_finite() || scale <= 0. || switcher.cards.len() != geo.cards.len() {
+        return Bitmap::default();
+    }
+    let config = crate::config::CONFIG.load();
+    let font = config.system_ui_font();
+    let px = compositor_font::ui_font_pixel_size(font);
+    let ui = ui_theme::palette();
+    let [x, y, w, h] = geo.panel;
+    let Some(mut surface) = Surface::new(w, h, font, scale) else {
+        return Bitmap::default();
+    };
+    let origin = [x, y];
+    let title = if switcher.application_only {
+        "App Windows"
+    } else {
+        "Windows"
+    };
+    label(
+        &mut surface,
+        title,
+        px * 1.10,
+        geo.header,
+        origin,
+        ui.panel_title_ink,
+        Align::Left,
+    );
+    let total = overlay
+        .scroll
+        .map_or(switcher.cards.len(), |scroll| scroll.total);
+    let count = format!("{total} {}", if total == 1 { "window" } else { "windows" });
+    label(
+        &mut surface,
+        &count,
+        px * 0.80,
+        geo.counter,
+        origin,
+        ui.hint_ink,
+        Align::Right,
+    );
+    let release = switcher.release.trim();
+    let hint = if release.is_empty() || release == "Enter" {
+        "Enter to switch  ·  Esc to cancel".to_owned()
+    } else if geo.footer[2] < 550. {
+        format!("Release {release} to switch  ·  Esc to cancel")
+    } else {
+        format!("Release {release} to switch  ·  Tab next  ·  Shift+Tab previous  ·  Esc cancel")
+    };
+    label(
+        &mut surface,
+        &hint,
+        (px * 0.78).max(12.),
+        geo.footer,
+        origin,
+        ui.hint_ink,
+        Align::Left,
+    );
+    for (card, data) in geo.cards.iter().zip(&switcher.cards) {
+        let title = if data.title.trim().is_empty() {
+            "Untitled window"
+        } else {
+            data.title.as_str()
+        };
+        let app = application_label(&data.application);
+        let location = data.other_screen.map(|n| format!("Screen {n} · {app}"));
+        label(
+            &mut surface,
+            title,
+            px * 0.94,
+            card.title,
+            origin,
+            ui.item_ink,
+            Align::Left,
+        );
+        label(
+            &mut surface,
+            location.as_deref().unwrap_or(app),
+            (px * 0.78).max(12.),
+            card.subtitle,
+            origin,
+            ui.hint_ink,
+            Align::Left,
+        );
+        if data.count > 1 {
+            let ordinal = format!("{} / {}", data.ordinal.clamp(1, data.count), data.count);
+            label(
+                &mut surface,
+                &ordinal,
+                (px * 0.76).max(12.),
+                card.ordinal,
+                origin,
+                ui.hint_ink,
+                Align::Right,
+            );
+        }
+        if overlay.reserved_digits & (1 << card.index) == 0 {
+            let key = (card.index + 1).to_string();
+            label(
+                &mut surface,
+                &key,
+                (px * 0.74).max(12.),
+                card.keycap,
+                origin,
+                ui.item_ink,
+                Align::Center,
+            );
+        }
+        let image_ready = icons
+            .and_then(|rows| rows.get(card.index))
+            .and_then(Option::as_deref)
+            .is_some_and(&uploaded);
+        if !image_ready {
+            let letter = app
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .unwrap_or('W')
+                .to_uppercase()
+                .to_string();
+            label(
+                &mut surface,
+                &letter,
+                (px * 0.78).max(12.),
+                card.icon,
+                origin,
+                ui.item_ink,
+                Align::Center,
+            );
+        }
+        if data.minimized || data.window.is_none() {
+            let rect = switcher_cards::status_rect(card, px);
+            let state = if data.minimized {
+                "Minimized"
+            } else {
+                "Unavailable"
+            };
+            label(
+                &mut surface,
+                state,
+                (px * 0.76).max(12.),
+                rect,
+                origin,
+                ui.item_ink,
+                Align::Center,
+            );
+        }
+    }
+    surface.image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{
+        api::{SwitcherCard, SwitcherCards},
+        common_define::WindowId,
+    };
+
+    #[test]
+    fn monogram_comes_from_the_app_name_without_stripping_plain_classes() {
+        assert_eq!(application_label("org.jwm.Notebook"), "Notebook");
+        assert_eq!(application_label("org.gnome.TextEditor"), "TextEditor");
+        assert_eq!(application_label("Code.exe"), "Code.exe");
+        assert_eq!(application_label("Editor 1.2.3"), "Editor 1.2.3");
+        assert_eq!(application_label(" "), "Window");
+    }
+
+    fn fixture() -> SystemUiOverlay {
+        SystemUiOverlay {
+            selected: Some(0),
+            picker: Some(crate::backend::api::SystemUiPicker::Switcher),
+            items: vec!["Design review".into(), "Project notes".into()],
+            switcher: Some(SwitcherCards {
+                cards: vec![
+                    SwitcherCard {
+                        window: Some(WindowId::from_raw(7)),
+                        title: "Design review".into(),
+                        application: "Studio".into(),
+                        other_screen: None,
+                        ordinal: 1,
+                        count: 2,
+                        minimized: false,
+                    },
+                    SwitcherCard {
+                        window: None,
+                        title: "Project notes".into(),
+                        application: "Studio".into(),
+                        other_screen: Some(2),
+                        ordinal: 2,
+                        count: 2,
+                        minimized: true,
+                    },
+                ],
+                application_only: false,
+                release: "Alt".into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn switcher_requires_a_consistent_page_outside_swipes_and_locks() {
+        let mut overlay = fixture();
+        let view = [0., 0., 1280., 800.];
+        assert!(overlay.switcher_geometry(view).is_some());
+        overlay.locked = true;
+        assert!(overlay.switcher_geometry(view).is_none());
+        overlay.locked = false;
+        overlay.touchpad_swipe_id = Some(7);
+        assert!(overlay.switcher_geometry(view).is_none());
+        overlay.touchpad_swipe_id = None;
+        overlay.selected = Some(2);
+        assert!(overlay.switcher_geometry(view).is_none());
+        overlay.selected = Some(0);
+        overlay.items.pop();
+        assert!(overlay.switcher_geometry(view).is_none());
+    }
+
+    #[test]
+    fn changing_selection_reuses_all_static_card_labels() {
+        let mut overlay = fixture();
+        let geometry = switcher_cards::geometry([0., 0., 1280., 800.], 2).unwrap();
+        let initial = raster(&overlay, &geometry, 1., None, |_| false);
+        assert!(initial.1 > 0 && initial.2 > 0);
+        assert!(initial.0.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        overlay.selected = Some(1);
+        assert_eq!(initial, raster(&overlay, &geometry, 1., None, |_| false));
+        overlay.switcher.as_mut().unwrap().cards[1].title = "Updated note".into();
+        assert_ne!(
+            initial.0,
+            raster(&overlay, &geometry, 1., None, |_| false).0
+        );
+    }
+
+    #[test]
+    fn bad_scale_and_incomplete_payload_do_not_leave_stale_text() {
+        let mut overlay = fixture();
+        let geometry = switcher_cards::geometry([0., 0., 1280., 800.], 2).unwrap();
+        assert_eq!(
+            raster(&overlay, &geometry, 0., None, |_| false),
+            Bitmap::default()
+        );
+        overlay.switcher.as_mut().unwrap().cards.pop();
+        assert_eq!(
+            raster(&overlay, &geometry, 1., None, |_| false),
+            Bitmap::default()
+        );
+    }
+}

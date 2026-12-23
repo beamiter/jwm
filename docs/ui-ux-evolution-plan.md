@@ -30,7 +30,7 @@ and validation gates ([`CONTRIBUTING.md`](../CONTRIBUTING.md#ui-changes)).
    - `wallpaper_colors.rs` already extracts dominant and secondary accents into `behavior.border_color_focused` / `border_gradient_color_a`, and compositor panels read `ui.panel_accent(self.border_gradient_color_a)`.
    - However, `UiPalette::semantic_tokens()` and `get_ui_theme` still passed a hardcoded `[0.08, 0.43, 0.94, 1.0]` fallback and omitted the live accent from `config_revision`, leaving `jwm-shell`, top bars (`relm_bar`, GTK, Cairo), and native apps (`jwm-notes`, `jwm-image-viewer`) out of sync with wallpaper accent changes.
 4. **Dock interaction polish & ambient live activities (`xbar_core`, `jwm_shell/edge_painter.rs`)**:
-   - Bottom Dock buttons render at uniform static sizes without cursor-proximity magnification, subtle elevation lift, or active-window pill polish.
+   - The bottom Dock originally used uniform static icons. Phases C1 and C5 add pointer proximity, spring settling and window-state indicators.
    - High-signal live states (recording timer, waiting/running Agent sessions, Eva voice state, active phone/desktop remote session, media playback, DND/Caffeine) are scattered across separate pills instead of one priority-ranked **Desktop Dynamic Island Live Activity** surface.
 5. **Pointer multitasking ergonomics (`expose.rs`, `tags_grid.rs`, `window_animation.rs`)**:
    - Tiled layout reflows snap rather than spring-interpolating between geometries.
@@ -69,6 +69,12 @@ flowchart TD
   - [Notification Center](notifications.md#notification-center) now shares the two-pane layout. Recent cards can group by sender, expand one stack, invoke an action or dismiss one sender’s notifications after confirmation. Search still covers every individual message. Compact layouts retain the linear list.
   - Launcher previews now use live compositor textures for windows on active, unlocked workspaces and retained images for minimized windows when available. The calculator shares this pane for ordered arithmetic steps and unit equivalents. Only the primary result copies a value.
 
+- **Nested Wayland system panels**:
+  - [Windowed hosts](shared-desktop-shell.md#system-panels-in-nested-wayland-sessions) now submit launcher, calculator, Control Center, Appearance and notification panels through the same Smithay scene. They reuse the shared control and text layout, retain live launcher previews and respect reduced motion.
+  - Pointer targets become active on host submission. Input ownership spans the press and release, including dismissal. A session lock still takes precedence over panel content and client surfaces.
+  - [Glass and motion](shared-desktop-shell.md#glass-and-motion) use a reduced GPU backdrop built from desktop elements in scene order. Two separable blur passes soften the background. The rounded card samples it beneath the material, text and controls. The pointer and the panel never enter the backdrop.
+  - A stationary desktop reuses its blurred textures. Closing a panel releases them and retracts a freshly drawn empty shell. Changes within a search keep the panel in place. Geometry, theme overrides and the reduced-motion path remain shared by both nested hosts.
+
 ### Pillar B — Adaptive Dynamic Color & Cross-Toolkit Visual Cohesion
 - **Phase B1 (Live Accent Pipeline — Landed in this cycle)**:
   - Resolve `UiPalette::semantic_tokens_with_accent()` and `get_ui_theme` against the live configured/wallpaper-extracted accent (`border_gradient_color_a` / `border_color_focused`) with contrast-aware saturation/luminance bounds, and include the active accent in `config_revision` so `ThemeWatcher` in `jwm-shell`, bars, and native apps updates live without restart.
@@ -80,9 +86,9 @@ flowchart TD
 - **Phase C1 (Symmetric Modal Retract & Dock Magnification — Landed in this cycle)**:
   - Add `IslandDismiss` retract ghost animation in `src/backend/compositor_common/dynamic_island.rs` and wire it into both X11 and Wayland compositors so closing any non-lock modal card smoothly contracts and fades back into its bar dock anchor (lock cards always dismiss instantly for security; `motion_enabled = false` snaps immediately).
   - Add pure `DockMagnification` proximity curve in `crates/xbar_core/src/components.rs` (cosine-bell falloff, stable click targets, zero-cost reduced-motion bypass) and integrate it into `crates/jwm_shell/src/edge_painter.rs` bottom Dock icons with refined active-indicator pills.
-- **Phase C2 (Tiled Reflow Springs Wired in X11 & Wayland; Hover-Slide Panels Next)**:
+- **Phase C2 (Tiled reflow springs on X11 and Wayland)**:
   - Added critically damped 4-axis `RectSpring` and `WindowReflowTracker` in `src/backend/compositor_common/window_animation.rs` and wired both into X11 (`x11rb`/`xcb`) and Wayland (`wayland-udev`) `render_frame`, so tiled reflows, master resizes, snaps, and maximize transitions smoothly glide windows, shadows, glow, and borders in lockstep while interactive drags, fullscreen, wobbly, and reduced-motion snap cleanly.
-  - Next: animate `jwm-shell` hover panels with GPU/compositor slide-in transforms instead of hard map/unmap snaps.
+  - Phase C7 covers the companion panels' motion.
 - **Phase C3 (Spring-Morphing Snap Zones Landed)**:
   - Upgraded X11 and Wayland window snap previews (`expose.rs`, `config.rs`, `effects.rs`, `damage.rs`) with critically damped `RectSpring` zone morphing so dragging between half, quarter, and maximize snap zones glides smoothly while first appearance, capture veil selection, and reduced-motion stay instant and preserve existing pixel oracles.
   - Upgraded `jwm-shell` bottom Dock with accent-harmonized media artwork gradients, live playing equalizer cues, and right-sidebar Agent-waiting attention badges.
@@ -91,11 +97,52 @@ flowchart TD
   - [Exposé](expose.md) now supports dragging live windows to workspaces across unlocked displays. Press `M` for the keyboard equivalent. Both paths recheck the original client, tag membership, display identity and geometry before a move.
   - The strip shares workspace snapshots with Tags overview. The current workspace shows live thumbnails and other workspaces retain outlines. X11 and Wayland reuse cached title capsules and hints, preserve surviving positions during reflow and honor reduced motion.
 
+- **Phase C5 (Dock pointer motion and window groups)**:
+  - The [bottom Dock](shared-desktop-shell.md#dock-tasks-and-previews) follows pointer position continuously within fixed task targets. The shared motion state springs nearby icons up and settles them on leave, with an immediate reduced-motion bypass.
+  - A 240 ms hover opens a read-only group of up to three windows sharing a nonempty application class on the same output's current workspace. The hovered task receives an accent outline. Focus and restore remain on the task buttons. Minimized tasks keep their existing single-window preview.
+  - Running, focused and minimized tasks show a solid dot, short line and hollow dot respectively. Group previews retire on leave, panel hide and WM eligibility or output changes. Tests and runtime checks remain scoped to the exercised paths, with frontend-wide acceptance tracked separately.
+
+- **Phase C6 (Layout movement and insertion feedback)**:
+  - Layout motion uses a configurable spring curve and bypasses a second compositor interpolation when the WM already owns the trajectory. Existing configurations retain their chosen easing unless `animation.layout_easing` is set.
+  - [Drag insertion](window-placement.md#layout-drag-previews-and-reserved-edges) shows the chosen tile position and affected neighbours from the drop planner. Scrolling keeps its existing primary cue. Keyboard exchanges and master promotion briefly outline the resulting slots.
+  - [Monitor transfers](monitor-swap.md) give eligible visible tiles a bounded entry inside the destination. Actual input geometry and focus follow the existing transfer rules. Reduced motion is immediate. Runtime acceptance remains specific to the exercised backends and displays.
+
+- **Phase C7 (Reversible edge panels)**:
+  - The [sidebars and Dock](shared-desktop-shell.md#edge-panel-motion) share one motion clock per edge. They keep the configured delays, reverse on re-entry and follow the desktop motion preference. Manual dismissal and shell hiding are immediate.
+  - Composited X11 reuses a server-side pixmap and suppresses a second window effect on the shell. Wayland moves a viewport over the painted controls. Pointer input follows the displayed position while Dock restore targets stay stable.
+  - Nested screenshot readback respects each host's framebuffer orientation before clipping. Runtime validation on nested hosts covers the tested paths only. Physical multi-output and direct DRM/KMS acceptance remain separate.
+
+- **Phase C8 (Workspace previews and transfers)**:
+  - The [workspace overview](tags-overview.md) shares cell placement, window picking and drag feedback across X11, direct Wayland and nested Wayland. Each display's primary workspace can show live clients. Inactive workspaces keep their outlines.
+  - A held window has a source outline and a destination preview. The first Escape cancels the drag and consumes its pending release. A completed move leaves the grid open with an explicit choice to follow or stay.
+  - Nested hosts retain panel art and a separate foreground while sampling visible surface trees between them. The desktop still owns client callbacks and modal input remains with JWM.
+
+- **Phase C9 (Live window switching)**
+  - [Alt+Tab and App Windows](window-switcher.md) share a responsive page of up to five live previews. Titles, numbered shortcuts and per-application positions stay readable while the compositor updates window contents independently.
+  - The switcher keeps its opening MRU order. A pointer press pins the visible page until release. Dragging off the original card cancels. A minimized entry stays minimized until confirmed.
+  - Nested hosts now present the same panel as the other compositors. Touchpad gestures keep their own presentation. Window identity, tag visibility and lock state are checked before exposing client data or committing a choice.
+
+- **Phase C10 (Searchable window overview)**
+  - [Alt+E](expose.md) filters the opening set of visible windows by title and application. The search field shows the result count and stays available when the last match disappears.
+  - Moving or closing a match removes it from the current search. Clearing the field restores the surviving windows in their original order and the previous selection when possible.
+  - The nested Wayland hosts share the desktop grid, workspace targets and animation timing. They sample visible surface trees for the grid, workspace miniatures and drag preview using the desktop's existing frame callbacks.
+
 ### Pillar D — Desktop Dynamic Island Live Activities (AI & Cross-Device Unfair Advantage)
 - **Phase D1 (Unified Live Activity Model — Landed in this cycle)**:
   - Introduce `crates/xbar_core/src/live_activity.rs`: a pure, priority-ordered `LiveActivityQueue` that synthesizes Recording, Agent Waiting/Running, Remote Sharing, Eva Voice, Active Media, and Focus Modes (DND / Caffeine) into bounded compact/expanded island capsules with accessible labels, semantic tones, and typed `UserAction` routes.
 - **Phase D2 (CairoBar, Shared Scene & LiveActivityWatcher IPC Bridge Landed)**:
   - Added `NodeId::LiveActivity`, `Scene::add_live_activity`, `CairoBar::set_live_activity` / `set_semantic_tokens`, and non-blocking `LiveActivityWatcher` (`theme-ipc` feature) in `crates/xbar_core`, polling JWM's recording, DND, idle/caffeine, and Agent summary endpoints off the UI thread and projecting the top-priority live activity as a centered, WCAG-contrasting, non-overlapping Dynamic Island pill capsule.
+
+- **Phase D3 (Live activity feed and actions)**:
+  - The horizontal Relm and GTK headers now consume the shared read-only
+    `get_live_activity` feed about every 700 ms. Recording time, connected
+    sharing, agent attention, Eva, media and focus modes use one priority queue.
+  - Left-click expands the activity list, right-click invokes the primary
+    action, and keyboard navigation supports media transport. Recording stop
+    requires a second confirmation that expires after five seconds.
+  - Lock states hide metadata. Remote counts use short-lived local reports
+    from actual streams in newly started sharing hosts. Integration and runtime
+    acceptance remain limited to the documented headers and tested backends.
 
 ---
 

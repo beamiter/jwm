@@ -1626,8 +1626,25 @@ impl Config {
                 "ease-in-out",
                 "bounce",
                 "elastic",
+                "spring",
             ],
         );
+        if let Some(curve) = &self.inner.animation.layout_easing {
+            validate_choice(
+                &mut diagnostics,
+                "animation.layout_easing",
+                curve,
+                &[
+                    "spring",
+                    "linear",
+                    "ease-in",
+                    "ease-out",
+                    "ease-in-out",
+                    "bounce",
+                    "elastic",
+                ],
+            );
+        }
         validate_choice(
             &mut diagnostics,
             "animation.speed",

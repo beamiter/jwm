@@ -575,7 +575,8 @@ impl App {
             }
             // Panel toggles belong to the controller; keyboard ownership is
             // handled by the shared host rather than this legacy action path.
-            Action::CycleTasks
+            Action::PreviewTask { .. }
+            | Action::CycleTasks
             | Action::HidePanel
             | Action::KeyboardMode
             | Action::ToggleAgents => {

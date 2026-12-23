@@ -169,6 +169,13 @@ fn float_snap_direction(
     }
 }
 
+/// Secondary targets from the same layout calculation used by a drop.
+pub(crate) struct TilePreview {
+    pub slot: usize,
+    pub total: usize,
+    pub peers: Vec<Rect>,
+}
+
 /// What a drop at the current pointer position would do.
 pub(crate) enum DragSnapPlan {
     /// Keep the window floating and give it this rect (float layout, or a
@@ -412,18 +419,196 @@ impl Jwm {
         self.plan_layout_attach(mon_key, drag_key, &layout, px, py)
     }
 
-    /// Simulate the layout with the dragged client inserted at every index of
-    /// the tiled order and keep the index whose rect lands under the pointer.
-    fn plan_layout_attach(
+    pub(crate) fn plan_drag_reorder_preview(
+        &self,
+        drag_key: ClientKey,
+        mon_key: MonitorKey,
+        px: i32,
+        py: i32,
+    ) -> Option<(DragSnapPlan, Option<TilePreview>)> {
+        let plan = self.plan_drag_reorder(drag_key, mon_key, px, py)?;
+        let preview = self.tile_preview(drag_key, &plan);
+        Some((plan, preview))
+    }
+
+    pub(crate) fn plan_drag_snap_preview_for(
+        &self,
+        drag_key: ClientKey,
+        mon_key: MonitorKey,
+        px: i32,
+        py: i32,
+    ) -> Option<(DragSnapPlan, Option<TilePreview>)> {
+        let plan = self.plan_drag_snap_for(drag_key, mon_key, px, py)?;
+        let preview = self.tile_preview(drag_key, &plan);
+        Some((plan, preview))
+    }
+
+    /// Recalculate only the winning candidate. Scrolling columns and transfers
+    /// keep the primary cue until their specialized layout can expose peers.
+    fn tile_preview(&self, drag_key: ClientKey, plan: &DragSnapPlan) -> Option<TilePreview> {
+        let DragSnapPlan::Attach {
+            mon_key,
+            tiled_index,
+            rect: primary,
+        } = plan
+        else {
+            return None;
+        };
+        if self.monitor_key_is_locked(*mon_key) {
+            return None;
+        }
+        let same_output = self.state.clients.get(drag_key)?.mon == Some(*mon_key);
+        let monitor = self.state.monitors.get(*mon_key)?;
+        let layout = monitor.lt.as_ref();
+        let calc = layout_calc_fn(layout)?;
+        let (params, mut sim, drag) = self.attach_simulation(*mon_key, drag_key, layout);
+        let area = params.screen_area;
+        sim.insert((*tiled_index).min(sim.len()), drag);
+        let total = sim.len();
+        if !same_output {
+            return Some(TilePreview {
+                slot: tiled_index + 1,
+                total,
+                peers: Vec::new(),
+            });
+        }
+        let results = self.attach_results(*mon_key, &params, &sim, calc);
+        // A changed configuration must never advertise a different main slot.
+        if results.iter().find(|r| r.key == drag_key)?.rect != *primary {
+            return None;
+        }
+        let mut peers = Vec::new();
+        for result in results {
+            if result.key == drag_key {
+                continue;
+            }
+            let Some(client) = self.state.clients.get(result.key) else {
+                continue;
+            };
+            let g = &client.geometry;
+            let old = Rect::new(g.x, g.y, g.w, g.h);
+            let r = result.rect;
+            let inside = i64::from(r.x) >= i64::from(area.x)
+                && i64::from(r.y) >= i64::from(area.y)
+                && i64::from(r.x) + i64::from(r.w) <= i64::from(area.x) + i64::from(area.w)
+                && i64::from(r.y) + i64::from(r.h) <= i64::from(area.y) + i64::from(area.h);
+            let overlap = i64::from(r.x) < i64::from(primary.x) + i64::from(primary.w)
+                && i64::from(primary.x) < i64::from(r.x) + i64::from(r.w)
+                && i64::from(r.y) < i64::from(primary.y) + i64::from(primary.h)
+                && i64::from(primary.y) < i64::from(r.y) + i64::from(r.h);
+            if old != r && inside && !overlap && r.w > 0 && r.h > 0 && !peers.contains(&r) {
+                peers.push(r);
+                if peers.len() == 12 {
+                    break;
+                }
+            }
+        }
+        Some(TilePreview {
+            slot: tiled_index + 1,
+            total,
+            peers,
+        })
+    }
+
+    /// Arrange retains a live anchor's normalized resize across reordering.
+    /// Use the same pure resize planner without refreshing mutable WM state.
+    /// A normal drag needs only the saved intent, not a copy of every frame.
+    fn attach_results(
+        &self,
+        mon: MonitorKey,
+        params: &LayoutParams,
+        sim: &[LayoutClient<ClientKey>],
+        calc: fn(&LayoutParams, &[LayoutClient<ClientKey>]) -> Vec<LayoutResult<ClientKey>>,
+    ) -> Vec<LayoutResult<ClientKey>> {
+        use crate::core::master_resize::{self, ResizeFrame};
+        use crate::jwm::geometry::GeometryConstraints;
+        let results = calc(params, sim);
+        let Some(scope) = self.layout_resize_scope(mon) else {
+            return results;
+        };
+        let Some(context) = self
+            .state
+            .monitors
+            .get(mon)
+            .and_then(|m| m.layout_resizes.get(&scope))
+        else {
+            return results;
+        };
+        let intent = if context.drag_snapshot.is_some() {
+            // A topology change can cancel an in-flight resize and restore
+            // its original intent. Simulate this uncommon transition only.
+            let mut snapshot = context.clone();
+            snapshot.sync(
+                sim.iter().map(|c| c.key).collect(),
+                params.screen_area,
+                params.gap,
+                Vec::new(),
+            );
+            snapshot.sync_groups(Vec::new());
+            snapshot.intent
+        } else if sim.len() == 1 && context.topology.len() > 1 {
+            None
+        } else {
+            context.intent
+        };
+        let Some(intent) = intent else {
+            return results;
+        };
+        let frames: Vec<_> = results
+            .iter()
+            .map(|r| ResizeFrame {
+                client: r.key,
+                rect: r.rect,
+                border: self
+                    .state
+                    .clients
+                    .get(r.key)
+                    .map_or(0, |c| c.geometry.border_w),
+            })
+            .collect();
+        let Some(anchor) = frames.iter().find(|f| f.client == intent.client) else {
+            return results;
+        };
+        let start = master_resize::intent_from_rect(
+            anchor.client,
+            anchor.rect,
+            params.screen_area,
+            params.gap,
+            anchor.border,
+        );
+        let hints_enabled = CONFIG.load().behavior().resize_hints;
+        let fit = |key, w, h| {
+            if !hints_enabled {
+                return (w, h);
+            }
+
+            self.state.clients.get(key).map_or((w, h), |c| {
+                GeometryConstraints::calculate_constrained_size(w, h, &c.size_hints)
+            })
+        };
+        master_resize::bounded_plan(params.screen_area, params.gap, &frames, start, intent, &fit)
+            .map_or(results, |(_, plan)| {
+                plan.into_iter()
+                    .map(|f| LayoutResult {
+                        key: f.client,
+                        rect: f.rect,
+                    })
+                    .collect()
+            })
+    }
+
+    /// Shared preparation keeps the primary insertion target and the
+    /// secondary cue on identical work-area, gap and decoration policies.
+    fn attach_simulation(
         &self,
         mon_key: MonitorKey,
         drag_key: ClientKey,
         layout: &LayoutEnum,
-        px: i32,
-        py: i32,
-    ) -> Option<DragSnapPlan> {
-        let calc = layout_calc_fn(layout)?;
-
+    ) -> (
+        LayoutParams,
+        Vec<LayoutClient<ClientKey>>,
+        LayoutClient<ClientKey>,
+    ) {
         // Simulate without the dragged client: it is absent already when the
         // drag floated it, and must be pulled out for a reorder drag where it
         // is still tiled.
@@ -432,7 +617,6 @@ impl Jwm {
             .into_iter()
             .filter(|&(key, _, _)| key != drag_key)
             .collect();
-        let count = tiled.len() + 1;
 
         let (wx, wy, ww, wh, m_fact, n_master, _, _) = self.get_monitor_info(mon_key);
         let work_area = self
@@ -477,33 +661,60 @@ impl Jwm {
             .map(|c| c.state.client_fact)
             .unwrap_or(1.0);
 
+        let clients = tiled
+            .into_iter()
+            .map(|(key, factor, _)| LayoutClient {
+                key,
+                factor,
+                border_w: border_for(key),
+            })
+            .collect();
+        (
+            params,
+            clients,
+            LayoutClient {
+                key: drag_key,
+                factor: drag_factor,
+                border_w: border_for(drag_key),
+            },
+        )
+    }
+
+    /// Simulate the layout with the dragged client inserted at every index of
+    /// the tiled order and keep the index whose rect lands under the pointer.
+    fn plan_layout_attach(
+        &self,
+        mon_key: MonitorKey,
+        drag_key: ClientKey,
+        layout: &LayoutEnum,
+        px: i32,
+        py: i32,
+    ) -> Option<DragSnapPlan> {
+        let calc = layout_calc_fn(layout)?;
+
+        let (params, tiled, drag) = self.attach_simulation(mon_key, drag_key, layout);
+        let count = tiled.len() + 1;
+
         // vstack always shows the focused client as master, and after the
         // drop the dragged client is the focused one — only index 0 is honest.
-        let candidate_indices: Vec<usize> = if *layout == LayoutEnum::VSTACK {
-            vec![0]
+        let slots = if *layout == LayoutEnum::VSTACK {
+            1
         } else {
-            (0..count).collect()
+            count
         };
-
-        let mut candidates: Vec<(usize, Rect)> = Vec::with_capacity(candidate_indices.len());
-        for index in candidate_indices {
-            let mut sim: Vec<LayoutClient<ClientKey>> = Vec::with_capacity(count);
-            for &(key, factor, _) in &tiled {
-                sim.push(LayoutClient {
-                    key,
-                    factor,
-                    border_w: border_for(key),
-                });
+        // Walk the dragged item through one reusable simulation buffer.
+        let mut sim = tiled;
+        sim.insert(0, drag);
+        let mut candidates = Vec::with_capacity(slots);
+        for index in 0..slots {
+            if index > 0 {
+                sim.swap(index - 1, index);
             }
-            sim.insert(
-                index.min(sim.len()),
-                LayoutClient {
-                    key: drag_key,
-                    factor: drag_factor,
-                    border_w: border_for(drag_key),
-                },
-            );
-            if let Some(result) = calc(&params, &sim).into_iter().find(|r| r.key == drag_key) {
+            if let Some(result) = self
+                .attach_results(mon_key, &params, &sim, calc)
+                .into_iter()
+                .find(|r| r.key == drag_key)
+            {
                 candidates.push((index, result.rect));
             }
         }
@@ -1488,6 +1699,84 @@ mod tests {
         let key = jwm.insert_client(client);
         jwm.attach_to_monitor(key, monitor);
         key
+    }
+
+    #[test]
+    fn resized_insertion_preview_matches_arrange_and_preserves_saved_context() {
+        use crate::core::master_resize::{ResizeContext, ResizeIntent};
+        use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mon = jwm.state.monitor_order[0];
+        let a = shown_window(&mut jwm, 0x8b01, mon, Rect::new(0, 0, 900, 1000), true);
+        let b = shown_window(&mut jwm, 0x8b02, mon, Rect::new(900, 0, 900, 500), true);
+        shown_window(&mut jwm, 0x8b03, mon, Rect::new(900, 500, 900, 500), true);
+        jwm.arrange(&mut backend, Some(mon));
+        let scope = jwm.layout_resize_scope(mon).unwrap();
+        let topology = jwm
+            .collect_tileable_clients(mon)
+            .into_iter()
+            .map(|c| c.0)
+            .collect();
+        let context = ResizeContext {
+            topology,
+            intent: Some(ResizeIntent {
+                client: b,
+                width: 0.3,
+                height: 0.35,
+            }),
+            ..Default::default()
+        };
+        jwm.state.monitors[mon]
+            .layout_resizes
+            .insert(scope, context.clone());
+        let (plan, preview) = jwm.plan_drag_reorder_preview(a, mon, 1700, 800).unwrap();
+        let expected = plan.preview_rect();
+        assert!(preview.is_some());
+        assert_eq!(jwm.state.monitors[mon].layout_resizes[&scope], context);
+        jwm.apply_drag_snap(&mut backend, a, plan);
+        let g = &jwm.state.clients[a].geometry;
+        assert_eq!(Rect::new(g.x, g.y, g.w, g.h), expected);
+    }
+
+    #[test]
+    fn reorder_preview_reuses_the_winning_plan_without_mutating_order() {
+        use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        let first = shown_window(&mut jwm, 0x8a01, monitor, Rect::new(0, 0, 900, 1000), true);
+        shown_window(&mut jwm, 0x8a02, monitor, Rect::new(900, 0, 900, 500), true);
+        shown_window(
+            &mut jwm,
+            0x8a03,
+            monitor,
+            Rect::new(900, 500, 900, 500),
+            true,
+        );
+        let order = jwm.get_monitor_clients(monitor).to_vec();
+        let expected = jwm.plan_drag_reorder(first, monitor, 1800, 900).unwrap();
+        let (actual, preview) = jwm
+            .plan_drag_reorder_preview(first, monitor, 1800, 900)
+            .unwrap();
+        assert_eq!(actual.preview_rect(), expected.preview_rect());
+        let preview = preview.unwrap();
+        assert!((1..=preview.total).contains(&preview.slot));
+        assert_eq!(preview.total, 3);
+        assert_eq!(order, jwm.get_monitor_clients(monitor));
+        assert!(preview.peers.len() <= 2);
+        assert!(
+            preview
+                .peers
+                .iter()
+                .all(|rect| *rect != actual.preview_rect())
+        );
+        let number = jwm.state.monitors[monitor].num;
+        jwm.features.monitor_lock.lock(number, (0, 0, 1920, 1080));
+        assert!(
+            jwm.plan_drag_reorder_preview(first, monitor, 1800, 900)
+                .is_none()
+        );
     }
 
     /// A drag begun on an unlocked output can be released over a shade. The

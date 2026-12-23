@@ -142,11 +142,8 @@ pub struct RectSpring {
 }
 
 impl RectSpring {
-    const STIFFNESS: f32 = 420.0;
-    /// `2.0 * sqrt(420.0)` ≈ 40.988 (critically damped: crisp, zero oscillation).
-    const DAMPING: f32 = 40.987_804;
-    const MAX_STEP: f32 = 1.0 / 240.0;
-    const MAX_DT: f32 = 0.05;
+    /// Square root of the existing 420 px/s² spring stiffness.
+    const RATE: f64 = 20.493_901_531_919_196;
     const SETTLE_PX: f32 = 0.35;
     const SETTLE_VEL: f32 = 2.0;
 
@@ -182,16 +179,24 @@ impl RectSpring {
         if !dt.is_finite() || dt <= 0.0 {
             return self.pos;
         }
-        let dt = dt.min(Self::MAX_DT);
-        let substeps = ((dt / Self::MAX_STEP).ceil() as usize).clamp(1, 32);
-        let step = dt / substeps as f32;
-        for _ in 0..substeps {
-            for i in 0..4 {
-                let disp = self.pos[i] - target[i];
-                let accel = -Self::STIFFNESS * disp - Self::DAMPING * self.vel[i];
-                self.vel[i] += accel * step;
-                self.pos[i] += self.vel[i] * step;
-            }
+        // Exact critically damped solution. Low refresh rates consume the
+        // same wall time as high refresh rates without accumulating Euler error.
+        let dt = f64::from(dt).min(10.);
+        let decay = (-Self::RATE * dt).exp();
+        for (i, target) in target.iter().copied().enumerate() {
+            let old = self.pos[i];
+            let offset = f64::from(old) - f64::from(target);
+            let c = f64::from(self.vel[i]) + Self::RATE * offset;
+            let value = f64::from(target) + (offset + c * dt) * decay;
+            let velocity = (f64::from(self.vel[i]) - Self::RATE * c * dt) * decay;
+            // Retargeting can leave momentum pointing past the new goal.
+            // Keep every axis within the current-to-target interval.
+            self.pos[i] = (value as f32).clamp(old.min(target), old.max(target));
+            self.vel[i] = if self.pos[i] == target {
+                0.
+            } else {
+                velocity as f32
+            };
         }
         // Keep dimensions strictly non-negative and clamp any numeric edge.
         self.pos[2] = self.pos[2].max(1.0);
@@ -242,6 +247,7 @@ impl RectSpring {
 pub struct WindowReflowTracker<Id: Copy + Eq + std::hash::Hash> {
     springs: std::collections::HashMap<Id, (RectSpring, [f32; 4])>,
     last_tick: Option<std::time::Instant>,
+    present: std::collections::HashSet<Id>,
 }
 
 impl<Id: Copy + Eq + std::hash::Hash> Default for WindowReflowTracker<Id> {
@@ -249,6 +255,7 @@ impl<Id: Copy + Eq + std::hash::Hash> Default for WindowReflowTracker<Id> {
         Self {
             springs: std::collections::HashMap::new(),
             last_tick: None,
+            present: std::collections::HashSet::new(),
         }
     }
 }
@@ -263,14 +270,21 @@ impl<Id: Copy + Eq + std::hash::Hash> WindowReflowTracker<Id> {
         motion_enabled: bool,
         mut should_snap: impl FnMut(Id) -> bool,
     ) -> (Vec<(Id, i32, i32, u32, u32)>, bool) {
+        let running = self.is_animating();
         let dt = self.last_tick.replace(now).map_or(0.0, |last| {
-            now.saturating_duration_since(last).as_secs_f32()
+            let elapsed = now.saturating_duration_since(last).as_secs_f32();
+            if running {
+                elapsed
+            } else {
+                elapsed.min(1. / 60.)
+            }
         });
 
         // Prune windows that left the scene so hidden/destroyed windows never
         // retain stale spring coordinates across workspaces.
-        self.springs
-            .retain(|id, _| scene.iter().any(|(sid, ..)| sid == id));
+        self.present.clear();
+        self.present.extend(scene.iter().map(|entry| entry.0));
+        self.springs.retain(|id, _| self.present.contains(id));
 
         let mut out = Vec::with_capacity(scene.len());
         let mut any_animating = false;
@@ -321,9 +335,17 @@ impl<Id: Copy + Eq + std::hash::Hash> WindowReflowTracker<Id> {
             .any(|(spring, target)| spring.is_animating(*target))
     }
 
+    /// A WM-owned trajectory or direct pointer manipulation supersedes this
+    /// window's compositor interpolation, including reused numeric handles.
+    pub fn forget(&mut self, id: Id) {
+        self.springs.remove(&id);
+        self.present.remove(&id);
+    }
+
     /// Forget all tracked spring states (for workspace switches or resets).
     pub fn clear(&mut self) {
         self.springs.clear();
+        self.present.clear();
         self.last_tick = None;
     }
 }
@@ -589,5 +611,66 @@ mod tests {
         assert!(s_empty.is_empty());
         assert!(!anim_empty);
         assert!(!tracker.is_animating());
+    }
+}
+
+#[cfg(test)]
+mod exact_reflow_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn refresh_rates_agree_and_retargeting_stays_between_endpoints() {
+        let target = [900., -200., 100., 300.];
+        let mut coarse = RectSpring::at([0., 0., 700., 500.]);
+        let mut fine = coarse;
+        coarse.advance(target, 0.1, true);
+        for _ in 0..10 {
+            fine.advance(target, 0.01, true);
+        }
+        for (a, b) in coarse.current().iter().zip(fine.current()) {
+            assert!((a - b).abs() < 0.002, "{a} {b}");
+        }
+        let old = fine.current();
+        let next = [10., 10., 300., 200.];
+        let value = fine.advance(next, 0.016, true);
+        for i in 0..4 {
+            assert!((old[i].min(next[i])..=old[i].max(next[i])).contains(&value[i]));
+        }
+        fine.advance(next, 2., true);
+        assert_eq!(fine.current(), next);
+        assert!(!fine.is_animating(next));
+    }
+
+    #[test]
+    fn idle_retarget_and_forgotten_handles_do_not_jump_or_resurrect_old_pixels() {
+        let t = Instant::now();
+        let mut tracker = WindowReflowTracker::default();
+        tracker.resolve_scene(&[(1u32, 0, 0, 400, 300)], t, true, |_| false);
+        let (frame, active) = tracker.resolve_scene(
+            &[(1, 1000, 0, 400, 300)],
+            t + Duration::from_secs(5),
+            true,
+            |_| false,
+        );
+        assert!(active && frame[0].1 > 0 && frame[0].1 < 100);
+        tracker.forget(1);
+        let (frame, active) = tracker.resolve_scene(
+            &[(1, -900, 0, 400, 300)],
+            t + Duration::from_secs(6),
+            true,
+            |_| false,
+        );
+        assert!(!active);
+        assert_eq!(frame[0].1, -900);
+        let (_, active) = tracker.resolve_scene(
+            &[(1, 0, 0, 400, 300)],
+            t + Duration::from_secs(7),
+            true,
+            |_| false,
+        );
+        assert!(active);
+        let (_, active) = tracker.resolve_scene(&[], t + Duration::from_secs(8), true, |_| false);
+        assert!(!active && tracker.springs.is_empty());
     }
 }

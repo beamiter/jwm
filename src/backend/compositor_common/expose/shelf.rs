@@ -16,6 +16,44 @@ pub struct Shelf {
     pub(crate) live: Vec<(usize, [f32; 4])>,
 }
 
+/// Choose complete instructions before falling back to an ellipsis. A short
+/// caption keeps both the action and its cancellation key readable on small
+/// outputs without reducing the configured font size.
+fn caption(kind: usize, font: &str, size: f32, width: u32) -> String {
+    const OPTIONS: [&[&str]; 3] = [
+        &[
+            "Drag a window to move it · M for keyboard · Click a workspace to switch",
+            "Drag to move · M for keys · Click to switch",
+            "Drag to move · M for keys",
+            "Drag · M for keys",
+            "M moves",
+        ],
+        &[
+            "Release over a workspace to move · Esc to cancel",
+            "Drop on workspace · Esc cancels",
+            "Drop to move · Esc cancels",
+            "Drop · Esc cancels",
+            "Drop · Esc",
+            "Esc",
+        ],
+        &[
+            "Arrows choose a workspace · Enter to move · Esc to cancel",
+            "Arrows · Enter to move · Esc",
+            "Arrows · Enter · Esc",
+            "Enter · Esc",
+            "Esc",
+        ],
+    ];
+    OPTIONS[kind]
+        .iter()
+        .find(|text| {
+            crate::backend::compositor_font::fit_ui_text(text, font, size, width) == **text
+        })
+        .copied()
+        .unwrap_or_default()
+        .to_owned()
+}
+
 impl Shelf {
     pub(crate) fn new(
         viewport: [f32; 4],
@@ -195,14 +233,10 @@ impl Shelf {
             .iter()
             .zip(&self.geometry.cells)
             .map(|(cell, geometry)| (cell.display_label(), geometry.cell[2] - 12.))
-            .chain(
-                [
-                    "Drag a window to move it  ·  M for keyboard  ·  Click a workspace to switch",
-                    "Release over a workspace to move  ·  Esc to cancel",
-                    "Arrows choose a workspace  ·  Enter to move  ·  Esc to cancel",
-                ]
-                .map(|hint| (hint.into(), self.geometry.panel[2] - 24.)),
-            )
+            .chain([0, 1, 2].map(|kind| {
+                let width = self.geometry.panel[2] - 24.;
+                (caption(kind, font, size, width as u32), width)
+            }))
             .map(|(text, width)| {
                 render_ui_rows(
                     &fit_ui_text(&text, font, size, width as u32),
@@ -246,6 +280,25 @@ impl Shelf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_captions_keep_complete_instructions_at_the_configured_font_size() {
+        let font = "DejaVu Sans 14";
+        let size = crate::backend::compositor_font::ui_font_pixel_size(font);
+        let shelf = Shelf::new([0., 0., 380., 650.], cells(9), 9, size).unwrap();
+        let width = (shelf.geometry.panel[2] - 24.) as u32;
+        for kind in 0..3 {
+            let text = caption(kind, font, size, width);
+            assert!(!text.is_empty() && !text.contains('…'));
+            assert_eq!(
+                crate::backend::compositor_font::fit_ui_text(&text, font, size, width),
+                text
+            );
+            assert!(text.contains(if kind == 0 { "M" } else { "Esc" }));
+        }
+        assert!(caption(0, font, size, 1000).starts_with("Drag a window to move it"));
+        assert!(caption(1, font, size, 1000).starts_with("Release over a workspace"));
+        assert!(caption(2, font, size, 1000).starts_with("Arrows choose a workspace"));
+    }
     fn cells(n: usize) -> Vec<TagsGridCell> {
         (0..n)
             .map(|i| TagsGridCell {

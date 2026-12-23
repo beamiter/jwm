@@ -6,12 +6,44 @@ point at the window you mean instead of cycling to it. Windows qualify when
 they are on an active tag (or sticky), not minimized or hidden, and not
 [swallowed](../README.md) by a terminal; with no candidates the key does
 nothing. The key is a toggle — pressing it again exits without changing
-focus.
+focus. X11, direct Wayland and nested Wayland hosts share the same grid,
+search and workspace controls.
 
 Each thumbnail has a one-line title on a rounded, high-contrast background.
-The title follows the system UI font and shortens to fit. Both compositors
-keep the title textures while the pointer moves. A thumbnail without a
-usable name shows **Untitled** when there is room.
+The title follows the system UI font and shortens to fit. A narrow portrait
+window can use the empty space within its column for the title. Clicking
+the visible title selects the same window as clicking the thumbnail.
+The compositors keep the title textures while the pointer moves. A
+thumbnail without a usable name shows **Untitled** when there is room.
+
+## Finding a window
+
+Type to filter the opening window set by title, application class or app ID,
+and instance name. Matching ignores case and accepts several words, with
+each word matching somewhere in those fields. The header shows the number
+of matches and the total remaining windows in that opening set.
+
+Click the search field, press `/`, or press `Ctrl+F` to begin with an empty
+query. These entry actions also let you search for a name starting with
+`m`, since `M` keeps its workspace-move shortcut while the query is empty
+and the field has not been activated. Once editing begins, letters,
+spaces and digits enter the query. `BackSpace` removes a character and
+`Ctrl+BackSpace` removes a word. Once the field is empty, further
+`BackSpace` presses leave the windows intact. Outside search editing,
+`BackSpace` retains its window-close shortcut.
+
+Filtering preserves the opening order. A highlighted match stays selected
+through further filtering. Clearing the query restores the full remaining
+set and the window selected before searching, if that window is still
+eligible. New windows wait until the next overview. A closed window leaves
+the set immediately, even when its application takes time to exit. Moving
+a window away from every active workspace also removes it from this set.
+
+When no windows match, the overview stays open with the query visible.
+`Enter` and navigation keys leave that state in place so you can edit the
+query. `Esc` first cancels a pending workspace move, then clears a nonempty
+query, and exits once no move or query remains. Closing or moving the only
+match can leave zero results while other windows remain in the set.
 
 ## Moving windows between workspaces
 
@@ -19,7 +51,8 @@ Drag a thumbnail to a numbered workspace at the bottom of the overview.
 The source dims while a live copy follows the pointer and previews the
 destination. Release to move the window. The current workspace on each
 display stays in view. The remaining thumbnails rearrange without replaying
-the opening animation. The overview closes if no visible windows remain.
+the opening animation. The overview closes when its entire remaining
+window set is empty. A filtered view can stay open with zero matches.
 
 For keyboard control, highlight a window, press `M`, then use the arrow
 keys to choose a workspace. `Home` and `End` select the first and last
@@ -39,8 +72,9 @@ display layout change can cancel a move. On very small outputs or when
 the complete set of targets cannot fit, use [Tags overview](tags-overview.md)
 with `Alt+O`.
 
-Expose needs the compositor; in a deliberately non-composited session the
-key reports an error rather than faking the grid.
+Expose needs an overview renderer. Nested hosts supply one through their
+existing surface renderer. A deliberately non-composited X11 session
+reports that the overview is unavailable.
 
 ```toml
 [behavior]
@@ -58,9 +92,12 @@ is a no-op round trip — a safe way to peek at the grid.
 | `Left` / `Right` / `Up` / `Down` | move the highlight through the grid |
 | `Home` / `End` | jump to the first / last thumbnail |
 | `Page Up` / `Page Down` | jump by one grid row |
-| `Return` / keypad `Enter` | focus the highlighted window and exit |
-| `Delete` / `BackSpace` | close one highlighted window per physical press; the grid stays up if any remain |
-| `Esc` | exit without changing focus |
+| `Return` / keypad `Enter` | focus the highlighted window and exit, or keep the overview open when no window matches |
+| `Delete` | close one highlighted window per physical press; the grid stays up if any remain in the opening set |
+| `BackSpace` | remove a character while editing, or close one window outside search editing |
+| `Ctrl+BackSpace` | remove the last query word |
+| `/` / `Ctrl+F` | activate search without inserting text |
+| `Esc` | cancel a move, clear the query, or exit without changing focus |
 | `Alt+E` | exit without changing focus (the key is a toggle) |
 
 Movement clamps at the grid's edges instead of wrapping, and `Down` from a
@@ -79,8 +116,8 @@ The close goes through the same `close_window` call `killclient` sends —
 the graceful request with its forced fallback — and the grid rebuilds in
 place from the survivors: their order is unchanged, the entry after the
 closed one slides under the highlight, and closing the tail clamps the
-highlight to the new tail. Closing the last cell ends the gesture through
-the same exit `Esc` uses, focusing nothing. A highlight naming a window
+highlight to the new tail. Closing the last window in the opening set ends
+the gesture through the same exit `Esc` uses, focusing nothing. A highlight naming a window
 that already died mid-expose cannot close another window. JWM remembers
 the order and identity of the published cells and rechecks visibility
 before every close or focus action. Confirming a stale cell exits without
@@ -91,7 +128,9 @@ changing focus. Middle-click closes a cell the same way.
 Hover and the keyboard selection are one highlight: moving the pointer
 across the grid takes it over, and the arrow keys pick up from wherever it
 is. Press and release on the same thumbnail to focus it and exit. Clicking
-empty space outside the workspace strip exits without changing focus. A stale thumbnail cannot focus
+empty space outside the search field and workspace strip exits without
+changing focus. Clicking the search field starts editing and consumes both
+the press and release. A stale thumbnail cannot focus
 or close a new window even if the backend reused the old window ID.
 
 Middle-clicking a thumbnail closes that window instead — browser-tab
@@ -108,7 +147,8 @@ Right (the tags-overview twin). Unlike the switcher, the wheel never
 commits or cancels.
 
 While expose is up, the keyboard and the pointer's buttons are grabbed, so
-a stray keystroke does not leak to a window behind the grid.
+a stray keystroke does not leak to a window behind the grid. On X11,
+Enter and the final Esc finish on their matching physical key release.
 
 Exiting with a focused thumbnail emits `monitor/bar` so occupancy
 subscribers see the new `selected_id` without polling.
@@ -128,6 +168,12 @@ subscribers see the new `selected_id` without polling.
 
 - `src/jwm/features/expose_transfer.rs` validates each gesture and dispatches
   the same window move as Tags overview.
+- `src/jwm/features/expose_search.rs` keeps the opening window identities,
+  filters live metadata and handles query edits and confirmation releases.
+- `src/backend/compositor_common/expose/search.rs` shares search-field
+  geometry, materials and text across compositor renderers.
+- `src/backend/wayland_nested/overview.rs` draws the grid, captions and
+  live workspace previews in both nested hosts.
 - `src/backend/compositor_common/expose/shelf.rs` shares the workspace
   geometry, display labels and transfer cues across X11 and Wayland.
 - `src/jwm/features/expose_plan.rs` — the enter/exit/click/escape/close
@@ -137,4 +183,5 @@ subscribers see the new `selected_id` without polling.
   highlight movement (edge clamping included), shared by both compositors,
   so a cell is exactly where the click test thinks it is.
 
-`jwm-tool health` prints compact `expose` for expose operators.
+`jwm-tool health` prints compact `expose` for expose operators. Status
+includes match and total counts without exposing the search text.

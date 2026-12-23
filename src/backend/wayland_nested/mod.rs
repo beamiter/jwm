@@ -1,6 +1,8 @@
 //! Shared integration for JWM's windowed Wayland compositors.
 
 mod cursor;
+mod expose_effects;
+pub(crate) use expose_effects::expose_effects;
 mod input;
 mod output;
 mod scene;
@@ -8,9 +10,10 @@ mod server;
 mod window;
 
 pub(crate) use cursor::NestedCursor;
-pub(crate) use input::{input_ops, process_input, set_system_ui};
+pub(crate) use input::{input_ops, process_input, set_expose, set_system_ui};
 pub(crate) use output::Host;
 pub(crate) use scene::Scene;
+pub(crate) use scene::panel_state;
 pub(crate) use server::Server;
 pub(crate) use window::NestedState;
 
@@ -30,11 +33,18 @@ pub(crate) struct SharedState {
     pub(crate) focused: bool,
     ime_pointer_regions: Vec<input::ImePointerRegion>,
     ime_pressed_buttons: HashSet<u32>,
+    client_pressed_buttons: HashSet<u32>,
+    modal_pressed_buttons: HashSet<u32>,
+    pointer_lock_epoch: (bool, u64),
+    pointer_modal_active: bool,
+    keyboard_restore: Option<Weak<WlSurface>>,
     pointer_x: f64,
     pointer_y: f64,
     mods_state: u16,
     /// The WM owns the keyboard while an overlay is up, including releases.
     pub(crate) system_ui_grab_active: bool,
+    expose_active: bool,
+    panel_active: bool,
     key_bindings: Vec<(Mods, KeySym)>,
     keysym_table: [KeySym; 256],
     suppressed_keycodes: HashSet<u8>,
@@ -63,10 +73,17 @@ impl SharedState {
             focused: false,
             ime_pointer_regions: Vec::new(),
             ime_pressed_buttons: HashSet::new(),
+            client_pressed_buttons: HashSet::new(),
+            modal_pressed_buttons: HashSet::new(),
+            pointer_lock_epoch: (false, 0),
+            pointer_modal_active: false,
+            keyboard_restore: None,
             pointer_x: 0.0,
             pointer_y: 0.0,
             mods_state: 0,
             system_ui_grab_active: false,
+            expose_active: false,
+            panel_active: false,
             key_bindings: bindings_for_lookup(
                 crate::config::CONFIG
                     .load()

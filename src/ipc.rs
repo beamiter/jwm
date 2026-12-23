@@ -416,6 +416,7 @@ pub const IPC_REGISTRY: IpcRegistry = IpcRegistry {
     queries: &[
         "get_agent_sessions",
         "get_agent_summary",
+        "get_live_activity",
         "get_agent_session_requests",
         "get_execution_context",
         "get_companion_desktop_state",

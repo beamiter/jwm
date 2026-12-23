@@ -158,6 +158,7 @@ backend-wayland-nested = [
     "xbar_core/x11-connection",
     "dep:gbm",
     "dep:winit",
+    "dep:tiny-skia",
     "dep:x11rb",
     "smithay/backend_winit",
     "smithay/backend_x11",
@@ -231,6 +232,7 @@ smithay = { git = "https://github.com/Smithay/smithay.git", rev = "d33a9c98fbd4d
 calloop = { version = "0.14.4", features = ["signals"] }
 glow = "0.18"
 winit = { version = "0.30.13", optional = true }
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"], optional = true }
 png = "0.18"
 image = "0.25"
 # Load the system HEIC codec only for HEIC wallpapers.

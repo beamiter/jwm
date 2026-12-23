@@ -1,6 +1,6 @@
 use super::{Compositor, SnapPreview, class_matches_exclude};
 use crate::backend::api::ExposeNavDirection;
-use crate::backend::compositor_common::expose::{brightened_title_ink, expose_label_rect};
+use crate::backend::compositor_common::expose::brightened_title_ink;
 use crate::backend::compositor_common::ui_theme;
 use crate::backend::compositor_common::window_tabs::{self, TabGroup};
 use crate::backend::compositor_font;
@@ -15,6 +15,14 @@ impl<C: CompositorConnection> Compositor<C> {
     // =========================================================================
     // 5.1 Expose / Mission Control mode
     // =========================================================================
+
+    pub(crate) fn set_expose_search(&mut self, search: Option<crate::backend::api::ExposeSearch>) {
+        if self.expose_search != search {
+            self.expose_search = search;
+            self.refresh_expose_title_textures();
+            self.needs_render = true;
+        }
+    }
 
     pub(crate) fn set_expose_shelf(
         &mut self,
@@ -48,23 +56,13 @@ impl<C: CompositorConnection> Compositor<C> {
         }
 
         if active {
-            let n = windows.len();
-            if n == 0 {
-                self.expose_active = false;
-                self.expose_transfer = None;
-                self.expose_shelf = None;
-                self.expose_entries.clear();
-                self.needs_render = true;
-                return;
-            }
-
             let motion = crate::config::CONFIG.load().motion_enabled();
             let previous = if self.expose_active {
                 self.expose_entries.as_slice()
             } else {
                 &[]
             };
-            self.expose_opacity = if !motion {
+            self.expose_opacity = if !motion || windows.is_empty() {
                 1.
             } else if previous.is_empty() {
                 0.
@@ -93,6 +91,7 @@ impl<C: CompositorConnection> Compositor<C> {
         } else {
             // Deactivating - animate back to original positions
             self.expose_active = false;
+            self.expose_search = None;
             self.expose_shelf = None;
             self.expose_transfer = None;
             if !crate::config::CONFIG.load().motion_enabled() {
@@ -125,7 +124,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
     /// Render expose overlay. Called from render_frame after borders, before post-process.
     pub(super) fn render_expose(&mut self, proj: &[f32; 16]) {
-        if self.expose_entries.is_empty() || self.expose_opacity <= 0.0 {
+        if (!self.expose_active && self.expose_entries.is_empty()) || self.expose_opacity <= 0.0 {
             return;
         }
 
@@ -315,15 +314,14 @@ impl<C: CompositorConnection> Compositor<C> {
                         continue;
                     };
                     let (tw, th) = (*tw as f32, *th as f32);
-                    // Cells whose in-flight thumbnail is still narrower than
-                    // the rasterised label draw nothing until they settle.
-                    let Some([lx, ly, lw, lh]) = expose_label_rect(
-                        entry.current_x,
-                        entry.current_y,
-                        entry.current_w,
-                        entry.current_h,
-                        tw,
-                        th,
+                    let Some([lx, ly, lw, lh]) = entry.caption(
+                        [
+                            entry.current_x,
+                            entry.current_y,
+                            entry.current_w,
+                            entry.current_h,
+                        ],
+                        [tw, th],
                     ) else {
                         continue;
                     };
@@ -350,6 +348,29 @@ impl<C: CompositorConnection> Compositor<C> {
                         self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                         self.gl
                             .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), opacity);
+                    }
+                }
+                if self.expose_active
+                    && self.expose_search.is_some()
+                    && let Some(Some((texture, w, h))) = self.expose_title_textures.last()
+                {
+                    let config = crate::config::CONFIG.load();
+                    let size = compositor_font::ui_font_pixel_size(config.system_ui_font());
+                    if let Some(bar) =
+                        crate::backend::compositor_common::expose::search::SearchBar::new(
+                            [0., 0., self.screen_w as f32, self.screen_h as f32],
+                            size,
+                        )
+                    {
+                        self.gl.uniform_4_f32(
+                            self.hud_text_uniforms.rect.as_ref(),
+                            bar.rect[0],
+                            bar.rect[1],
+                            *w as f32,
+                            *h as f32,
+                        );
+                        self.gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
+                        self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                     }
                 }
                 if self.expose_active
@@ -412,7 +433,7 @@ impl<C: CompositorConnection> Compositor<C> {
             // A `None` slot is "no label": an empty title, a title too long
             // for even the ellipsis, or a failed upload all draw nothing
             // rather than an empty box.
-            let budget = window_tabs::title_budget(entry.target_w);
+            let budget = entry.title_budget();
             let text = &entry.title;
             let slot = if text.is_empty() {
                 None
@@ -434,6 +455,11 @@ impl<C: CompositorConnection> Compositor<C> {
             };
             cache.push(slot);
         }
+        for (entry, slot) in self.expose_entries.iter_mut().zip(&cache) {
+            entry.label_size = slot
+                .as_ref()
+                .map_or([0.; 2], |(_, w, h)| [*w as f32, *h as f32]);
+        }
         self.expose_title_bright_textures = vec![None; cache.len()];
         if let Some(shelf) = &self.expose_shelf {
             for (pixels, w, h) in shelf.labels(font, size) {
@@ -445,6 +471,17 @@ impl<C: CompositorConnection> Compositor<C> {
                 };
                 cache.push(texture);
             }
+        }
+        if let Some(search) = &self.expose_search
+            && let Some(bar) = crate::backend::compositor_common::expose::search::SearchBar::new(
+                [0., 0., self.screen_w as f32, self.screen_h as f32],
+                size,
+            )
+        {
+            let (pixels, w, h) = bar.raster(search, font);
+            cache.push(
+                unsafe { self.upload_text_texture(&pixels, w, h) }.map(|texture| (texture, w, h)),
+            );
         }
         self.expose_title_textures = cache;
     }
@@ -477,7 +514,7 @@ impl<C: CompositorConnection> Compositor<C> {
             return;
         }
         let entry = &self.expose_entries[index];
-        let budget = window_tabs::title_budget(entry.target_w);
+        let budget = entry.title_budget();
         let ui = ui_theme::palette();
         let config = crate::config::CONFIG.load();
         let font = config.system_ui_font();
@@ -561,9 +598,46 @@ impl<C: CompositorConnection> Compositor<C> {
     // 5.2 Smart Snap Preview
     // =========================================================================
 
-    /// Set or clear the snap preview rectangle.
+    pub(crate) fn reset_window_reflow(&mut self, xid: u32) {
+        self.window_reflow.forget(xid);
+    }
+
+    pub(crate) fn set_layout_preview(&mut self, preview: crate::backend::api::LayoutPreview) {
+        if self.capture_selection_active {
+            return;
+        }
+        if !self.snap_preview_enabled
+            || self.snap_preview_color[3] <= 0.
+            || !self.monitor_shades.is_empty()
+            || self.system_ui.is_some()
+            || self.overview_active
+            || self.expose_active
+            || self.transition_active()
+        {
+            self.clear_snap_preview_immediate();
+            return;
+        }
+        let flash = !matches!(
+            preview.kind,
+            crate::backend::api::LayoutPreviewKind::Insert { .. }
+        );
+        if self.layout_preview.reset_before(&preview) || preview.target.normalized().is_none() {
+            self.clear_snap_preview_immediate();
+        } else {
+            self.layout_preview.clear();
+        }
+        let motion = crate::config::CONFIG.load().motion_enabled();
+        if (flash && !motion) || preview.target.normalized().is_none() {
+            return;
+        }
+        let target = preview.target;
+        self.set_snap_preview(Some((target.x, target.y, target.width, target.height)));
+        self.layout_preview.set(preview, std::time::Instant::now());
+    }
+
     /// Instantly remove the snap preview (no fade-out animation).
     pub(crate) fn clear_snap_preview_immediate(&mut self) {
+        self.layout_preview.clear();
         self.snap_target = None;
         self.snap_preview_spring = None;
         self.snap_preview_spring_tick = None;
@@ -571,6 +645,9 @@ impl<C: CompositorConnection> Compositor<C> {
     }
 
     pub(crate) fn set_snap_preview(&mut self, preview: Option<(f32, f32, f32, f32)>) {
+        if self.layout_preview.active() {
+            self.clear_snap_preview_immediate();
+        }
         if !self.snap_preview_enabled {
             return;
         }
@@ -585,6 +662,14 @@ impl<C: CompositorConnection> Compositor<C> {
             self.snap_preview_spring = Some(super::RectSpring::at([x, y, w, h]));
             self.snap_preview_spring_tick = Some(now);
         }
+        // Do not charge idle time on a settled zone to the next zone.
+        if let (Some(sp), Some(spring), Some(next)) =
+            (&self.snap_target, &self.snap_preview_spring, preview)
+            && next != (sp.x, sp.y, sp.w, sp.h)
+            && !spring.is_animating([sp.x, sp.y, sp.w, sp.h])
+        {
+            self.snap_preview_spring_tick = Some(now);
+        }
         update_snap_preview_state(
             &mut self.snap_target,
             preview,
@@ -597,6 +682,34 @@ impl<C: CompositorConnection> Compositor<C> {
     /// Tick snap preview animation. Returns true if still animating.
     pub(super) fn tick_snap_preview(&mut self) -> bool {
         let duration_ms = self.snap_animation_duration_ms.max(1) as f32;
+        if self.layout_preview.active() {
+            let motion = crate::config::CONFIG.load().motion_enabled();
+            if self.capture_selection_active
+                || self.system_ui.is_some()
+                || self.expose_active
+                || self.overview_active
+                || !self.monitor_shades.is_empty()
+                || self.transition_active()
+            {
+                self.clear_snap_preview_immediate();
+                return false;
+            }
+            if let Some(alpha) = self.layout_preview.flash_opacity(std::time::Instant::now()) {
+                if alpha <= 0. || !motion {
+                    self.clear_snap_preview_immediate();
+                    return false;
+                }
+                if let Some(sp) = &mut self.snap_target {
+                    sp.opacity = alpha;
+                }
+                return true;
+            }
+            if !motion && let Some(sp) = &mut self.snap_target {
+                sp.opacity = 1.;
+                self.snap_preview_spring = None;
+                return false;
+            }
+        }
         if let Some(ref mut sp) = self.snap_target {
             let now = std::time::Instant::now();
             let elapsed = sp.start.elapsed().as_millis() as f32;
@@ -637,7 +750,18 @@ impl<C: CompositorConnection> Compositor<C> {
     /// Tiling snap keeps the classic filled blue rect. Interactive screenshot
     /// selection (`capture_selection_active`) switches to the outside-dim
     /// veil so the pick matches recording's crop cue.
-    pub(super) fn render_snap_preview(&self, proj: &[f32; 16]) {
+    pub(super) fn render_snap_preview(&mut self, proj: &[f32; 16]) {
+        let mut overlay = std::mem::take(&mut self.layout_preview);
+        unsafe {
+            overlay.refresh_badge(
+                |pixels, w, h| {
+                    self.gl.active_texture(glow::TEXTURE0);
+                    self.upload_text_texture(pixels, w, h)
+                },
+                |texture| self.gl.delete_texture(texture),
+            );
+        }
+        self.layout_preview = overlay;
         let sp = match &self.snap_target {
             Some(sp) if sp.opacity > 0.0 => sp,
             _ => return,
@@ -667,6 +791,41 @@ impl<C: CompositorConnection> Compositor<C> {
             } else {
                 (sp.x, sp.y, sp.w, sp.h)
             };
+
+            if self.layout_preview.active() {
+                let primary = [sx, sy, sw, sh];
+                for control in self.layout_preview.controls(
+                    primary,
+                    self.snap_preview_color,
+                    sp.opacity,
+                    self.corner_radius,
+                ) {
+                    self.paint_panel_control(control);
+                }
+                if a > 0.
+                    && let Some((texture, [x, y, w, h])) = self.layout_preview.badge(primary)
+                {
+                    self.gl.use_program(Some(self.hud_text_program));
+                    self.gl.uniform_matrix_4_f32_slice(
+                        self.hud_text_uniforms.projection.as_ref(),
+                        false,
+                        proj,
+                    );
+                    self.gl
+                        .uniform_1_i32(self.hud_text_uniforms.texture.as_ref(), 0);
+                    self.gl
+                        .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), sp.opacity);
+                    self.gl
+                        .uniform_4_f32(self.hud_text_uniforms.rect.as_ref(), x, y, w, h);
+                    self.gl.active_texture(glow::TEXTURE0);
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                    self.gl.bind_texture(glow::TEXTURE_2D, None);
+                }
+                self.gl.bind_vertex_array(None);
+                self.gl.use_program(None);
+                return;
+            }
 
             // Draw a filled rectangle using a very large border width
             // (effectively fills the entire rect as a "border")

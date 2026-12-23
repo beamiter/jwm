@@ -206,6 +206,7 @@ impl NativeShell {
                             placement,
                             hits: Vec::new(),
                             hovered: None,
+                            dock: Default::default(),
                             pressed: None,
                         };
                         host.panels.push(NativePanel {
@@ -219,6 +220,10 @@ impl NativeShell {
                             namespace,
                             pointer_inside: false,
                             pointer_position: None,
+                            presented_offset: (0, 0),
+                            view: None,
+                            presented: false,
+                            pointer_down: false,
                             sensor_inside: false,
                             dirty: true,
                             buffers: Vec::new(),
@@ -372,6 +377,49 @@ impl Drop for NativeShell {
     }
 }
 
+/// Leave a transparent strip beside the artwork. Sliding the viewport across
+/// this backing buffer lets the compositor translate a stationary scene
+/// without rasterizing text or allocating new SHM frames on animation ticks.
+#[derive(Clone, Copy)]
+struct SlideView {
+    width: u32,
+    height: u32,
+    edge: BarEdge,
+}
+
+impl SlideView {
+    fn extent(self) -> (u32, u32) {
+        if self.edge.is_vertical() {
+            (self.width * 2, self.height)
+        } else {
+            (self.width, self.height * 2)
+        }
+    }
+
+    fn origin(self) -> (i32, i32) {
+        match self.edge {
+            BarEdge::Right => (self.width as i32, 0),
+            BarEdge::Bottom => (0, self.height as i32),
+            _ => (0, 0),
+        }
+    }
+
+    fn source(self, (dx, dy): (i32, i32)) -> (i32, i32) {
+        let (x, y) = self.origin();
+        (x - dx, y - dy)
+    }
+
+    fn apply(self, viewport: &wp_viewport::WpViewport, offset: (i32, i32)) {
+        let (x, y) = self.source(offset);
+        viewport.set_source(
+            f64::from(x),
+            f64::from(y),
+            f64::from(self.width),
+            f64::from(self.height),
+        );
+    }
+}
+
 struct NativePanel {
     scene: Panel,
     layer: LayerSurface,
@@ -383,12 +431,50 @@ struct NativePanel {
     namespace: String,
     pointer_inside: bool,
     pointer_position: Option<(f64, f64)>,
+    // Input always follows the last successfully committed buffer. Under
+    // buffer pressure, the reveal clock may lead the displayed content.
+    presented_offset: (i32, i32),
+    view: Option<SlideView>,
+    presented: bool,
+    pointer_down: bool,
     sensor_inside: bool,
     dirty: bool,
     buffers: Vec<Buffer>,
     sensor_buffers: Vec<Buffer>,
     buffer_pressure: bool,
 }
+impl NativePanel {
+    fn commit_view(&mut self, output: xbar_core::MonitorGeometry, view: SlideView) {
+        let p = self.scene.placement;
+        let offset = self.scene.reveal.offset(self.scene.edge, p);
+        view.apply(&self.viewport, offset);
+        self.layer.wl_surface().damage(0, 0, i32::MAX, i32::MAX);
+        self.layer.commit();
+        let (x, y) = content_offset(output, p, self.scene.edge);
+        self.presented_offset = (x + offset.0, y + offset.1);
+        self.view = Some(view);
+    }
+
+    fn update_hover(&mut self, now: Instant) -> Option<Option<Preview>> {
+        if !self.pointer_inside || self.pointer_down {
+            return None;
+        }
+        let (x, y) = presented_point(self.pointer_position?, self.presented_offset);
+        let interactive = self.presented && self.scene.reveal.visible();
+        let previous = self.scene.hovered;
+        self.scene.hovered = if interactive {
+            self.scene.hits.iter().position(|hit| hit.contains(x, y))
+        } else {
+            None
+        };
+        if self.scene.edge == BarEdge::Bottom {
+            self.scene.dock.pointer(interactive.then_some((x, y)), now);
+        }
+        self.dirty |= previous != self.scene.hovered;
+        Some(self.scene.hover_preview())
+    }
+}
+
 struct Host {
     registry: RegistryState,
     outputs: OutputState,
@@ -433,9 +519,14 @@ impl Host {
     fn configure_surfaces(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
         let config = self.config();
         let shown = self.shown();
-        if !shown {
+        if !shown
+            || self.keyboard_panel.is_some_and(|index| {
+                config.mode(self.panels[index].scene.edge) == RevealMode::Disabled
+            })
+        {
             self.leave_keyboard(false);
         }
+        let motion_ms = Panel::motion_ms(self.state.tokens);
         for index in 0..self.panels.len() {
             let edge = self.panels[index].scene.edge;
             let p = panel_geometry(self.state.output, edge, true, config.trigger_pixels);
@@ -461,6 +552,30 @@ impl Host {
                     .reveal
                     .set_mode(mode, panel.pointer_inside || panel.sensor_inside);
                 panel.scene.applied_mode = Some(mode);
+            }
+            if panel.scene.placement != p || motion_ms == 0 {
+                panel.scene.reveal.settle();
+            }
+            if !shown || mode == RevealMode::Disabled {
+                // Retire stale pixels even if both SHM slots are busy. Moving
+                // to the transparent strip keeps the layer identity intact.
+                if panel.presented
+                    && let Some(view) = panel.view
+                {
+                    let hidden = EdgeReveal::new(RevealMode::Disabled);
+                    view.apply(&panel.viewport, hidden.offset(edge, panel.scene.placement));
+                    panel.layer.wl_surface().damage(0, 0, i32::MAX, i32::MAX);
+                }
+                panel.scene.reveal.set_mode(mode, false);
+                panel.scene.pressed = None;
+                panel.scene.hovered = None;
+                panel.scene.hits.clear();
+                panel.scene.dock.pointer(None, Instant::now());
+                panel.pointer_inside = false;
+                panel.sensor_inside = false;
+                panel.pointer_position = None;
+                panel.pointer_down = false;
+                panel.presented = false;
             }
             panel.scene.placement = p;
             panel.scene.sensor_rect = sensor_rect;
@@ -541,7 +656,7 @@ impl Host {
         let config = self.config();
         for panel in &self.panels {
             let region = self.compositor.wl_compositor().create_region(qh, ());
-            if shown && panel.scene.reveal.visible() {
+            if shown && panel.presented {
                 let p = panel.scene.placement;
                 let (x, y) = content_offset(self.state.output, p, panel.scene.edge);
                 region.add(
@@ -585,6 +700,7 @@ impl Host {
             self.reported_dock.clear();
             for panel in &mut self.panels {
                 panel.scene.pressed = None;
+                panel.pointer_down = false;
                 panel.scene.hovered = None;
             }
         }
@@ -603,13 +719,14 @@ impl Host {
         self.configure_surfaces(qh)?;
         self.draw(qh)
     }
-    fn draw(&mut self, _qh: &QueueHandle<Self>) -> Result<()> {
+    fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
         let shown = self.shown();
         crate::edge_shell::painter::set_font(self.state.font.as_deref());
         let output = self.state.output;
         let snapshot = &self.state.snapshot;
         let tasks = self.state.tasks.as_deref().unwrap_or_default();
         let mut next_hover = None;
+        let mut input_changed = false;
         let keyboard_available = self.keyboard.is_some();
         let keyboard_edge = self
             .keyboard_panel
@@ -621,6 +738,12 @@ impl Host {
             }
             let p = panel.scene.placement;
             let (width, height) = surface_extent(output, p, panel.scene.edge);
+            let view = SlideView {
+                width,
+                height,
+                edge: panel.scene.edge,
+            };
+            let (width, height) = view.extent();
             let pool = self
                 .pool
                 .as_mut()
@@ -649,9 +772,11 @@ impl Host {
             panel.buffer_pressure = false;
             let mut surface = ImageSurface::create(Format::ARgb32, width as i32, height as i32)?;
             let ctx = Context::new(&surface)?;
-            if shown && panel.scene.reveal.visible() {
-                let (dx, dy) = content_offset(output, p, panel.scene.edge);
-                ctx.translate(f64::from(dx), f64::from(dy));
+            let presented = shown && panel.scene.reveal.presented();
+            let (dx, dy) = content_offset(output, p, panel.scene.edge);
+            if presented {
+                let (ox, oy) = view.origin();
+                ctx.translate(f64::from(dx + ox), f64::from(dy + oy));
                 let (x, y, w, h) = if panel.scene.edge.is_vertical() {
                     (
                         12.0,
@@ -762,7 +887,9 @@ impl Host {
                 .layer
                 .wl_surface()
                 .damage_buffer(0, 0, width as i32, height as i32);
-            panel.layer.commit();
+            panel.commit_view(output, view);
+            input_changed |= panel.presented != presented;
+            panel.presented = presented;
             if panel.sensor_configured {
                 let (sw, sh) = surface_extent(output, panel.scene.sensor_rect, panel.scene.edge);
                 if let Some(index) = reusable_buffer(pool, &mut panel.sensor_buffers, sw, sh)? {
@@ -778,25 +905,16 @@ impl Host {
                     }
                 }
             }
-            let previous_hover = panel.scene.hovered;
-            if panel.pointer_inside
-                && let Some((sx, sy)) = panel.pointer_position
-            {
-                let (dx, dy) = content_offset(output, p, panel.scene.edge);
-                let (x, y) = (sx - f64::from(dx), sy - f64::from(dy));
-                panel.scene.hovered = panel.scene.hits.iter().position(|hit| hit.contains(x, y));
-                next_hover =
-                    Some(panel.scene.hovered.and_then(
-                        |index| match panel.scene.hits[index].action {
-                            Action::Model(action) => Preview::from_action(action),
-                            _ => None,
-                        },
-                    ));
+            panel.dirty = false;
+            if let Some(preview) = panel.update_hover(Instant::now()) {
+                next_hover = Some(preview);
             }
-            panel.dirty = previous_hover != panel.scene.hovered;
         }
         if let Some(preview) = next_hover {
             self.set_preview(preview);
+        }
+        if input_changed {
+            self.update_input(qh)?;
         }
         self.report_geometry();
         Ok(())
@@ -897,11 +1015,16 @@ impl Host {
             .panels
             .iter()
             .enumerate()
-            .filter(|(index, panel)| {
-                self.keyboard_panel != Some(*index) && panel.scene.pressed.is_none()
+            .filter(|(index, panel)| self.keyboard_panel != Some(*index) && !panel.pointer_down)
+            .filter(|(_, panel)| !panel.buffer_pressure)
+            .flat_map(|(_, panel)| {
+                panel
+                    .scene
+                    .reveal
+                    .deadline()
+                    .into_iter()
+                    .chain(panel.scene.reveal.frame_deadline())
             })
-            .map(|(_, panel)| panel)
-            .filter_map(|panel| panel.scene.reveal.deadline())
             .min();
         let preview = if self.preview != self.acknowledged {
             Some(self.last_preview + Duration::from_millis(100))
@@ -913,29 +1036,68 @@ impl Host {
         reveal
             .into_iter()
             .chain(preview)
+            .chain(
+                self.panels
+                    .iter()
+                    .filter(|p| !p.buffer_pressure)
+                    .filter_map(|p| p.scene.dock.deadline()),
+            )
+            .chain(
+                self.panels
+                    .iter()
+                    .any(|p| p.dirty && p.configured && !p.buffer_pressure)
+                    .then(|| Instant::now() + Duration::from_millis(16)),
+            )
             .min()
-            .map_or(-1, |deadline| {
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(i32::MAX as u128) as i32
-            })
+            .map_or(-1, crate::edge_shell::poll_millis)
     }
 
     fn timers(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
         let now = Instant::now();
-        let mut changed = false;
+        let motion_ms = Panel::motion_ms(self.state.tokens);
+        let mut next_hover = None;
         for (index, panel) in self.panels.iter_mut().enumerate() {
             if self.keyboard_panel != Some(index)
-                && panel.scene.pressed.is_none()
-                && panel.scene.reveal.tick(now)
+                && !panel.pointer_down
+                && !panel.buffer_pressure
+                && panel.scene.reveal.tick_animated(now, motion_ms)
             {
-                panel.dirty = true;
-                changed = true;
+                if !panel.dirty
+                    && panel.presented
+                    && panel.scene.reveal.presented()
+                    && let Some(view) = panel.view
+                {
+                    panel.commit_view(self.state.output, view);
+                    if let Some(preview) = panel.update_hover(now) {
+                        next_hover = Some(preview);
+                    }
+                } else {
+                    // First/last frames also update the input region and hit map.
+                    panel.dirty = true;
+                }
             }
         }
-        if changed {
-            self.update_input(qh)?;
+        if let Some(preview) = next_hover {
+            self.set_preview(preview);
+        }
+        let shown = self.shown() && self.keyboard_panel.is_none();
+        if let Some(panel) = self
+            .panels
+            .iter_mut()
+            .find(|p| p.scene.edge == BarEdge::Bottom)
+        {
+            let scene = &mut panel.scene;
+            let (paint, action) = if shown && scene.reveal.visible() {
+                scene
+                    .dock
+                    .advance(now, self.state.tokens, scene.placement, &scene.hits, true)
+            } else {
+                (false, scene.dock.reset())
+            };
+            panel.dirty |= paint;
+            if let Some(action) = action {
+                self.send(action);
+            }
         }
         if self.last_preview.elapsed() >= Duration::from_millis(100) {
             self.send_preview(self.last_preview.elapsed() >= Duration::from_millis(250));
@@ -987,6 +1149,7 @@ impl Host {
         self.leave_keyboard(false);
         self.keyboard_panel = Some(index);
         let panel = &mut self.panels[index];
+        panel.scene.reveal.settle();
         self.keyboard_action = panel
             .scene
             .hits
@@ -1109,11 +1272,20 @@ impl Host {
             return Ok(());
         };
         let config = self.config();
+        if !self.shown() || config.mode(self.panels[index].scene.edge) == RevealMode::Disabled {
+            let panel = &mut self.panels[index];
+            panel.pointer_down = false;
+            panel.scene.pressed = None;
+            return Ok(());
+        }
         let now = Instant::now();
-        let p = self.panels[index].scene.placement;
-        let (dx, dy) = content_offset(self.state.output, p, self.panels[index].scene.edge);
-        let x = event.position.0 * self.scale - f64::from(dx);
-        let y = event.position.1 * self.scale - f64::from(dy);
+        let (x, y) = presented_point(
+            (event.position.0 * self.scale, event.position.1 * self.scale),
+            self.panels[index].presented_offset,
+        );
+        let interactive = self.shown()
+            && self.panels[index].presented
+            && self.panels[index].scene.reveal.visible();
         match event.kind {
             PointerEventKind::Enter { .. } => {
                 let panel = &mut self.panels[index];
@@ -1126,17 +1298,7 @@ impl Host {
                 }
                 panel.scene.reveal.enter(now, &config);
                 panel.dirty = true;
-                if !sensor {
-                    panel.scene.hovered =
-                        panel.scene.hits.iter().position(|hit| hit.contains(x, y));
-                    let preview =
-                        panel
-                            .scene
-                            .hovered
-                            .and_then(|hit| match panel.scene.hits[hit].action {
-                                Action::Model(action) => Preview::from_action(action),
-                                _ => None,
-                            });
+                if !sensor && let Some(preview) = panel.update_hover(now) {
                     self.set_preview(preview);
                 }
             }
@@ -1147,6 +1309,7 @@ impl Host {
                 } else {
                     panel.pointer_inside = false;
                     panel.pointer_position = None;
+                    panel.scene.dock.pointer(None, now);
                     panel.scene.hovered = None;
                 }
                 if !panel.sensor_inside && !panel.pointer_inside {
@@ -1159,24 +1322,18 @@ impl Host {
                 let panel = &mut self.panels[index];
                 panel.pointer_position =
                     Some((event.position.0 * self.scale, event.position.1 * self.scale));
-                panel.scene.hovered = panel.scene.hits.iter().position(|hit| hit.contains(x, y));
-                panel.dirty = true;
-                let pressed = panel.scene.pressed.clone();
-                let preview =
-                    panel
-                        .scene
-                        .hovered
-                        .and_then(|hit| match panel.scene.hits[hit].action {
-                            Action::Model(action) => Preview::from_action(action),
-                            _ => None,
-                        });
-                if let Some(hit) = pressed {
+                panel.dirty |= panel.scene.edge != BarEdge::Bottom;
+                let preview = panel.update_hover(now);
+                if let Some(hit) = panel.scene.pressed.clone() {
                     self.slider(&hit, y);
                 }
-                self.set_preview(preview);
+                if let Some(preview) = preview {
+                    self.set_preview(preview);
+                }
             }
-            PointerEventKind::Press { button: 0x110, .. } if !sensor => {
+            PointerEventKind::Press { button: 0x110, .. } if !sensor && interactive => {
                 let panel = &mut self.panels[index];
+                panel.pointer_down = true;
                 let hit = panel
                     .scene
                     .hits
@@ -1184,6 +1341,7 @@ impl Host {
                     .find(|hit| hit.contains(x, y))
                     .cloned();
                 panel.scene.pressed = hit.clone();
+                panel.scene.dock.pointer(None, now);
                 panel.dirty = true;
                 if let Some(hit) = hit {
                     self.slider(&hit, y);
@@ -1192,8 +1350,9 @@ impl Host {
             PointerEventKind::Release { button: 0x110, .. } if !sensor => {
                 let panel = &mut self.panels[index];
                 let hit = panel.scene.pressed.take();
+                panel.pointer_down = false;
                 panel.dirty = true;
-                if let Some(hit) = hit {
+                if interactive && let Some(hit) = hit {
                     if hit.slider.is_some() {
                         self.slider(&hit, y);
                     } else if hit.contains(x, y) {
@@ -1223,7 +1382,7 @@ impl Host {
                     panel.scene.reveal.leave(now, &config);
                 }
             }
-            PointerEventKind::Axis { vertical, .. } if !sensor => {
+            PointerEventKind::Axis { vertical, .. } if !sensor && interactive => {
                 let hit = self.panels[index]
                     .scene
                     .hits
@@ -1294,6 +1453,12 @@ fn surface_extent(
         (output.width.clamp(1, 16384), p.height)
     }
 }
+/// Convert physical surface coordinates using the last committed content
+/// translation, including reveal motion and the stable full-axis padding.
+fn presented_point(point: (f64, f64), offset: (i32, i32)) -> (f64, f64) {
+    (point.0 - f64::from(offset.0), point.1 - f64::from(offset.1))
+}
+
 fn content_offset(
     output: xbar_core::MonitorGeometry,
     p: BarPlacement,
@@ -1513,6 +1678,85 @@ mod tests {
                 assert_eq!(h, output.height);
             } else {
                 assert_eq!(w, output.width);
+            }
+        }
+    }
+    #[test]
+    fn slide_view_crops_the_scene_without_scaling_or_sampling_past_the_buffer() {
+        let output = xbar_core::MonitorGeometry {
+            x: -740,
+            y: -650,
+            width: 740,
+            height: 650,
+        };
+        for edge in [BarEdge::Left, BarEdge::Right, BarEdge::Bottom] {
+            let p = panel_geometry(output, edge, true, 2);
+            let (width, height) = surface_extent(output, p, edge);
+            let view = SlideView {
+                width,
+                height,
+                edge,
+            };
+            let (w, h) = view.extent();
+            let (x, y) = view.origin();
+            let hidden = EdgeReveal::new(RevealMode::Hover).offset(edge, p);
+            for step in 0..=20 {
+                let offset = (hidden.0 * step / 20, hidden.1 * step / 20);
+                let (sx, sy) = view.source(offset);
+                assert!(sx >= 0 && sy >= 0 && sx as u32 + width <= w && sy as u32 + height <= h);
+                assert_eq!((x - sx, y - sy), offset);
+            }
+            let (sx, sy) = view.source(hidden);
+            assert!((x - sx).unsigned_abs() == width || (y - sy).unsigned_abs() == height);
+        }
+    }
+
+    #[test]
+    fn native_scaled_hit_testing_uses_committed_translation_under_buffer_pressure() {
+        let output = xbar_core::MonitorGeometry {
+            x: -1280,
+            y: 120,
+            width: 1280,
+            height: 800,
+        };
+        let config = xbar_core::edge_shell::EdgeShellConfig {
+            reveal_delay_ms: 0,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        for edge in [BarEdge::Left, BarEdge::Right, BarEdge::Bottom] {
+            let placement = panel_geometry(output, edge, true, 2);
+            let base = content_offset(output, placement, edge);
+            let mut reveal = EdgeReveal::new(RevealMode::Hover);
+            reveal.enter(now, &config);
+            reveal.tick_animated(now, 180);
+            reveal.tick_animated(now + Duration::from_millis(60), 180);
+            let motion = reveal.offset(edge, placement);
+            let committed = (base.0 + motion.0, base.1 + motion.1);
+            let center = (
+                f64::from(placement.width) / 2.,
+                f64::from(placement.height) / 2.,
+            );
+            let hit = Hit {
+                rect: [center.0 - 4., center.1 - 4., 8., 8.],
+                action: Action::KeyboardMode,
+                slider: None,
+                enabled: true,
+                slider_value: None,
+            };
+            // The next frame has advanced, but its SHM buffer is still busy.
+            reveal.tick_animated(now + Duration::from_millis(140), 180);
+            let newer = reveal.offset(edge, placement);
+            for scale in [1., 1.25, 2.] {
+                let logical = (
+                    (center.0 + f64::from(committed.0)) / scale,
+                    (center.1 + f64::from(committed.1)) / scale,
+                );
+                let physical = (logical.0 * scale, logical.1 * scale);
+                let point = presented_point(physical, committed);
+                assert!(hit.contains(point.0, point.1));
+                let uncommitted = presented_point(physical, (base.0 + newer.0, base.1 + newer.1));
+                assert!(!hit.contains(uncommitted.0, uncommitted.1));
             }
         }
     }

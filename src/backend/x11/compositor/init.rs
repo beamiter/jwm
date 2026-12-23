@@ -1271,6 +1271,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 .min(crate::backend::compositor_common::effects::MAX_WOBBLY_SUBDIVISIONS),
             // Phase 5: Expose/Mission Control
             expose_active: false,
+            expose_search: None,
             expose_shelf: None,
             expose_transfer: None,
             expose_enabled: behavior.expose_enabled,
@@ -1286,6 +1287,7 @@ impl<C: CompositorConnection> Compositor<C> {
             snap_preview_color: behavior.snap_preview_color,
             snap_animation_duration_ms: behavior.snap_animation_duration_ms,
             snap_target: None,
+            layout_preview: Default::default(),
             snap_preview_spring: None,
             snap_preview_spring_tick: None,
             screenshot_freeze_pending: false,
@@ -1428,6 +1430,9 @@ impl<C: CompositorConnection> Compositor<C> {
             minimized_gpu_use_clock: 0,
             minimized_window_metadata: HashMap::new(),
             dock_preview: None,
+            dock_group: None,
+            dock_group_labels: Vec::new(),
+            dock_group_label_style: None,
             dock_preview_edge: xbar_core::placement::BarEdge::Top,
             dock_position: (0.5 * screen_w as f32, screen_h as f32),
             // Phase 3.3: Ripple on open

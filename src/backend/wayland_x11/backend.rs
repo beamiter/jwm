@@ -173,6 +173,7 @@ impl WaylandX11Backend {
             &mut self.screenshot_requests,
             out_w as u32,
             out_h as u32,
+            Host::X11,
         );
 
         drop(fb);
@@ -193,7 +194,7 @@ impl WaylandX11Backend {
             state.note_locked_frame_presented(&output_name, epoch);
         }
 
-        frame.presented(&self.output, &self.shared);
+        frame.presented(&self.output, &self.shared, &mut self.scene.panel);
         self.needs_render = false;
         state.needs_redraw = false;
         state.request_client_flush();
@@ -445,9 +446,7 @@ impl CompositorMedia for WaylandX11Backend {
     }
 }
 impl CompositorWorkspaceEffects for WaylandX11Backend {
-    fn switcher_uses_direct_focus(&self) -> bool {
-        true
-    }
+    nested::expose_effects!();
 
     fn compositor_supports_eva_overlay(&self) -> bool {
         let state = self.state.borrow();
@@ -499,7 +498,58 @@ impl CompositorWorkspaceEffects for WaylandX11Backend {
     }
 
     fn compositor_set_system_ui(&mut self, overlay: Option<SystemUiOverlay>) {
-        nested::set_system_ui(self.state.get_mut(), &self.shared, overlay);
+        nested::set_system_ui(self.state.get_mut(), &self.shared, overlay.as_ref());
+        if self.scene.panel.set_overlay(overlay) {
+            self.request_render();
+        }
+    }
+
+    fn compositor_control_center_scale(
+        &self,
+        viewport: crate::backend::api::SystemUiViewport,
+    ) -> Option<f32> {
+        nested::panel_state::content_scale(
+            viewport,
+            self.output
+                .current_mode()
+                .map(|mode| (mode.size.w, mode.size.h)),
+            self.output.current_scale().fractional_scale(),
+        )
+    }
+
+    fn compositor_set_system_ui_hover(&mut self, row: Option<usize>) {
+        if self.scene.panel.set_hover(row) {
+            self.request_render();
+        }
+    }
+
+    fn compositor_set_system_ui_buttons(
+        &mut self,
+        buttons: crate::backend::api::SystemUiButtonState,
+    ) {
+        if self.scene.panel.set_buttons(buttons) {
+            self.request_render();
+        }
+    }
+
+    fn compositor_system_ui_has_preview_buttons(&self) -> bool {
+        self.scene.panel.has_preview_buttons()
+    }
+
+    fn compositor_system_ui_hit_test(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> crate::backend::api::SystemUiHitTarget {
+        self.scene.panel.hit_test(x, y)
+    }
+
+    fn compositor_system_ui_scroll_t(&self, y: f64) -> Option<f32> {
+        self.scene.panel.scroll_t(y)
+    }
+
+    fn compositor_system_ui_row_height(&self) -> Option<f64> {
+        self.scene.panel.row_height()
     }
 
     /// No compositor draws per-monitor effects here, but taskbars bound to
@@ -509,6 +559,19 @@ impl CompositorWorkspaceEffects for WaylandX11Backend {
     }
 }
 impl CompositorWindowEffects for WaylandX11Backend {
+    fn compositor_set_mouse_position(&mut self, x: f32, y: f32) {
+        if self.scene.expose.hover(x, y) {
+            self.request_render();
+        }
+    }
+
+    fn compositor_set_dock_group(&mut self, group: Option<crate::backend::api::DockGroupPreview>) {
+        if group.is_none() {
+            self.scene.group_titles.clear();
+        }
+        self.scene.dock_group = group;
+        self.needs_render = true;
+    }
     fn compositor_set_minimized_window_preview(
         &mut self,
         window: Option<WindowId>,
@@ -533,6 +596,14 @@ impl CompositorWindowEffects for WaylandX11Backend {
 impl CompositorAnnotation for WaylandX11Backend {}
 impl DisplayControl for WaylandX11Backend {}
 impl RenderScheduler for WaylandX11Backend {
+    fn has_expose_renderer(&self) -> bool {
+        true
+    }
+
+    fn has_system_ui_renderer(&self) -> bool {
+        true
+    }
+
     fn request_render(&mut self) {
         self.needs_render = true;
         self.state.get_mut().request_client_flush();

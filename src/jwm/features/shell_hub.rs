@@ -22,10 +22,11 @@ pub enum ShellHubRoute {
     RemoteControl,
     Music,
     Video,
+    LiveActivities,
 }
 
 impl ShellHubRoute {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Applications,
         Self::Notifications,
         Self::Clipboard,
@@ -36,6 +37,7 @@ impl ShellHubRoute {
         Self::RemoteControl,
         Self::Music,
         Self::Video,
+        Self::LiveActivities,
     ];
 
     #[must_use]
@@ -51,6 +53,7 @@ impl ShellHubRoute {
             Self::RemoteControl => "Remote Control",
             Self::Music => "Music",
             Self::Video => "Video",
+            Self::LiveActivities => "Live activities",
         }
     }
 
@@ -66,6 +69,7 @@ impl ShellHubRoute {
             Self::RemoteControl => "\u{f108}",
             Self::Theme => "\u{f1fc}", // paint-brush (FA-4, <0xf600)
             Self::Music => "\u{f001}",
+            Self::LiveActivities => "\u{f201}",
             Self::Video => "\u{f008}",
         }
     }
@@ -84,6 +88,7 @@ impl ShellHubRoute {
             // M already mutes the Volume/Input rows in the control center.
             Self::Music => 'u',
             Self::Video => 'v',
+            Self::LiveActivities => 'l',
         }
     }
 
@@ -100,6 +105,7 @@ impl ShellHubRoute {
             'r' => Some(Self::RemoteControl),
             'u' => Some(Self::Music),
             'v' => Some(Self::Video),
+            'l' => Some(Self::LiveActivities),
             _ => None,
         }
     }
@@ -132,6 +138,7 @@ impl ShellHubRoute {
                 .unwrap_or_else(|| "choose theme".to_string()),
             Self::Music => "browse & play".into(),
             Self::Video => "browse & watch".into(),
+            Self::LiveActivities => "review activity".into(),
         };
         let shortcut = self.shortcut().to_ascii_uppercase();
         format!(
@@ -174,6 +181,7 @@ pub(crate) fn use_shell_hub_route_icon_fallback(
             ShellHubRoute::AgentSessions => "$",
             ShellHubRoute::RemoteControl => "@",
             ShellHubRoute::Music | ShellHubRoute::Video => ">",
+            ShellHubRoute::LiveActivities => "~",
         };
         row.replace_range(..icon.len_utf8(), mark);
     }

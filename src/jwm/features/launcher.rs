@@ -1193,6 +1193,9 @@ pub fn rank_rows(
                     super::shell_hub::ShellHubRoute::Calendar => "calendar 日历",
                     super::shell_hub::ShellHubRoute::Music => "music audio media 音乐 音频 媒体",
                     super::shell_hub::ShellHubRoute::Video => "video player 视频 播放器",
+                    super::shell_hub::ShellHubRoute::LiveActivities => {
+                        "live activities island activity 灵动岛 实时活动"
+                    }
                     super::shell_hub::ShellHubRoute::AgentSessions => {
                         "agents sessions 会话 终端 智能体"
                     }
@@ -1749,6 +1752,9 @@ impl crate::jwm::Jwm {
     /// Only a matching client generation may refresh the original row.
     pub(crate) fn refresh_launcher_window_location(&mut self, client_key: ClientKey) {
         use super::system_ui::SystemUiState;
+        if self.features.system_ui.is_window_switcher() {
+            self.mark_system_ui_dirty();
+        }
 
         let SystemUiState::Launcher { windows, .. } = &self.features.system_ui else {
             return;
@@ -1775,6 +1781,9 @@ impl crate::jwm::Jwm {
     /// A view or monitor switch can change several matches at once. Update
     /// the snapshot in place and rank once, preserving the highlighted ID.
     pub(crate) fn refresh_launcher_locations(&mut self) {
+        if self.features.system_ui.is_window_switcher() {
+            self.mark_system_ui_dirty();
+        }
         let super::system_ui::SystemUiState::Launcher { windows, .. } = &self.features.system_ui
         else {
             return;

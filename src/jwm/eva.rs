@@ -344,6 +344,11 @@ impl Jwm {
                 })
             })
     }
+    /// Ambient voice status excludes standby and expired assistant leases.
+    pub(crate) fn eva_is_listening(&self) -> bool {
+        self.eva_active() && self.eva.microphone_active && self.eva.state == "listening"
+    }
+
     pub(crate) fn eva_active(&self) -> bool {
         self.eva.permit.is_some()
             && self.eva.lease_until.is_some_and(|t| Instant::now() < t)
@@ -4343,6 +4348,22 @@ mod tests {
         assert!(next["error_code"].is_null());
         assert!(next["retryable"].is_null());
     }
+    #[test]
+    fn ambient_listening_requires_live_lease_and_microphone() {
+        let (mut jwm, _) = setup();
+        jwm.eva.state = "listening".into();
+        jwm.eva.microphone_active = true;
+        assert!(jwm.eva_is_listening());
+        jwm.eva.microphone_active = false;
+        assert!(!jwm.eva_is_listening());
+        jwm.eva.microphone_active = true;
+        jwm.eva.state = "responding".into();
+        assert!(!jwm.eva_is_listening());
+        jwm.eva.state = "listening".into();
+        jwm.eva.lease_until = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!jwm.eva_is_listening());
+    }
+
     fn setup() -> (Jwm, DisplaySpyBackend) {
         let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
         backend.eva_overlay_supported = true;

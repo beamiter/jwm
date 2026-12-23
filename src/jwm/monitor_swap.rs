@@ -148,6 +148,13 @@ impl Jwm {
         self.arrange(backend, Some(source));
         self.arrange(backend, Some(target));
         self.suppress_layout_animation = suppress;
+        for (keys, origin, destination) in
+            [(&moved[0], source, target), (&moved[1], target, source)]
+        {
+            for &key in keys {
+                self.animate_layout_arrival(backend, key, origin, destination, false);
+            }
+        }
         self.suppress_mouse_focus_until = Some(Instant::now() + Duration::from_millis(300));
         let incoming = self.state.monitors[source].sel.filter(|key| {
             self.state

@@ -400,7 +400,7 @@ fn main() -> Result<()> {
             .unwrap_or_else(|| actions.recv_timeout(Duration::from_millis(25)));
         match next_action {
             Ok((output, output_identity, action)) => {
-                let changes_desktop = !matches!(&action, Action::Bound {action,..} if matches!(action.as_ref(), Action::Model(UserAction::PreviewWindow {..} | UserAction::SetDockGeometry {..})));
+                let changes_desktop = !matches!(&action, Action::Bound {action,..} if matches!(action.as_ref(), Action::PreviewTask { .. } | Action::Model(UserAction::PreviewWindow {..} | UserAction::SetDockGeometry {..})));
                 let preview = match &action {
                     Action::Bound { action, .. } => match action.as_ref() {
                         Action::Model(action @ UserAction::PreviewWindow { .. }) => Some(*action),
@@ -610,6 +610,17 @@ fn dispatch(
         Ok(())
     };
     let action = match *action {
+        Action::PreviewTask {
+            id,
+            incarnation,
+            geometry,
+            visible,
+        } => {
+            return invoke(
+                "preview_task",
+                json!({"id": id, "incarnation": incarnation, "geometry": geometry, "visible": visible}),
+            );
+        }
         Action::FocusWindow { id, incarnation } => {
             return invoke("focus_window", json!({"id":id,"incarnation":incarnation}));
         }

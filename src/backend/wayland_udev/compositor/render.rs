@@ -2234,6 +2234,183 @@ impl WaylandCompositor {
         }
     }
 
+    fn render_dock_group(
+        &mut self,
+        gl: &ffi::Gles2,
+        projection: &[f32; 16],
+        scene_linear_output: bool,
+    ) {
+        if self.dock_group.is_none() {
+            for (_, texture, _, _) in self.dock_group_labels.drain(..) {
+                unsafe {
+                    gl.DeleteTextures(1, &texture);
+                }
+            }
+        }
+        if self.system_ui.is_some() {
+            return;
+        }
+        let Some(group) = self.dock_group.take() else {
+            return;
+        };
+        let Some((frame, cards)) = crate::backend::compositor_common::dock_group::frames(&group)
+        else {
+            self.dock_group = Some(group);
+            return;
+        };
+        let ui = ui_theme::palette();
+        let config = crate::config::CONFIG.load();
+        let font = config.system_ui_font();
+        let width = cards.first().map_or(160, |r| (r[2] - 12.).max(1.) as u32);
+        use crate::backend::compositor_common::dock_group;
+        let label_px = dock_group::label_size(font);
+        if dock_group::labels_changed(
+            self.dock_group_label_style.as_ref(),
+            width,
+            font,
+            &ui,
+            self.dock_group_labels.iter().map(|item| item.0.as_str()),
+            &group,
+        ) {
+            self.dock_group_label_style = Some(dock_group::LabelStyle::new(width, font, &ui));
+            for (_, texture, _, _) in self.dock_group_labels.drain(..) {
+                unsafe {
+                    gl.DeleteTextures(1, &texture);
+                }
+            }
+            for item in &group.windows {
+                let (pixels, w, h) = dock_group::raster_label(&item.title, font, width, &ui);
+                unsafe {
+                    let mut texture = 0;
+                    gl.GenTextures(1, &mut texture);
+                    gl.ActiveTexture(ffi::TEXTURE0);
+                    gl.BindTexture(ffi::TEXTURE_2D, texture);
+                    gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MIN_FILTER, ffi::LINEAR as i32);
+                    gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MAG_FILTER, ffi::LINEAR as i32);
+                    gl.TexImage2D(
+                        ffi::TEXTURE_2D,
+                        0,
+                        ffi::RGBA as i32,
+                        w as i32,
+                        h as i32,
+                        0,
+                        ffi::RGBA,
+                        ffi::UNSIGNED_BYTE,
+                        pixels.as_ptr().cast(),
+                    );
+                    self.dock_group_labels
+                        .push((item.title.clone(), texture, w, h));
+                }
+            }
+        }
+        let mut backing = ui.panel;
+        backing[3] = 0.96;
+        let mut inner = ui.field;
+        inner[3] = 0.98;
+        let accent = ui.panel_accent(UiPalette::configured_accent(&config));
+        unsafe {
+            // The prior Dock pass releases the quad, including on frames
+            // where no regular window geometry was submitted.
+            gl.BindVertexArray(self.quad_vao);
+            self.ui_fill_island(
+                gl,
+                projection,
+                &ui,
+                frame[0],
+                frame[1],
+                frame[2],
+                frame[3],
+                16.,
+                16.,
+                backing,
+                1.,
+                scene_linear_output,
+            );
+            for (i, (item, rect)) in group.windows.iter().zip(cards).enumerate() {
+                if i == group.selected {
+                    self.ui_fill_island(
+                        gl,
+                        projection,
+                        &ui,
+                        rect[0] - 2.,
+                        rect[1] - 2.,
+                        rect[2] + 4.,
+                        rect[3] + 4.,
+                        10.,
+                        10.,
+                        accent,
+                        1.,
+                        scene_linear_output,
+                    );
+                }
+                self.ui_fill_island(
+                    gl,
+                    projection,
+                    &ui,
+                    rect[0],
+                    rect[1],
+                    rect[2],
+                    rect[3],
+                    8.,
+                    8.,
+                    inner,
+                    1.,
+                    scene_linear_output,
+                );
+                let source = self.minimized_render_source(
+                    gl,
+                    item.window.raw(),
+                    ThumbnailPurpose::HoverPreview,
+                );
+                let label_h = self
+                    .dock_group_labels
+                    .get(i)
+                    .map_or(label_px + 12., |x| x.3 as f32);
+                let image_frame = dock_group::image_frame(rect, label_h);
+                if let Some(source) = source
+                    && let Some(image) = panel::letterbox(image_frame, source.width, source.height)
+                {
+                    self.paint_system_ui_preview(
+                        gl,
+                        projection,
+                        source,
+                        image,
+                        1.,
+                        scene_linear_output,
+                    );
+                }
+                if let Some((texture, w, h)) = self
+                    .dock_group_labels
+                    .get(i)
+                    .map(|(_, texture, w, h)| (*texture, *w, *h))
+                {
+                    let label = MinimizedRenderSource {
+                        texture,
+                        width: w as f32,
+                        height: h as f32,
+                        has_alpha: true,
+                        uv_rect: [0., 0., 1., 1.],
+                        color_transform: None,
+                    };
+                    let Some(label_rect) = dock_group::label_frame(rect, w, h) else {
+                        continue;
+                    };
+                    self.paint_system_ui_preview(
+                        gl,
+                        projection,
+                        label,
+                        label_rect,
+                        1.,
+                        scene_linear_output,
+                    );
+                }
+            }
+            gl.BindVertexArray(0);
+            gl.UseProgram(0);
+        }
+        self.dock_group = Some(group);
+    }
+
     fn render_dock_preview(
         &mut self,
         gl: &ffi::Gles2,
@@ -4138,6 +4315,7 @@ impl WaylandCompositor {
             && self.desktop_visual.is_none()
             && !self.eva_overlay.visible()
             && self.dock_preview.is_none()
+            && self.dock_group.is_none()
             && self.minimized_windows.is_empty()
             && !self.transition_active
             && self.workspace_swipe.is_none()
@@ -4771,6 +4949,7 @@ impl WaylandCompositor {
 
         self.render_minimized_dock_items(gl, &projection, overlay_scene_linear);
         self.render_dock_preview(gl, &projection, overlay_scene_linear);
+        self.render_dock_group(gl, &projection, overlay_scene_linear);
 
         // End of scissored output_fbo passes. Effect overlays below always run
         // full-screen, and allow_partial already excludes every one of them, so
@@ -4838,7 +5017,7 @@ impl WaylandCompositor {
         // Common-linear-aware (frame-tail domain table): the border program's
         // u_scene_linear already tracks the bound target via
         // `sync_overlay_color_domain`, so this draw needs no per-route branch.
-        self.render_snap_preview(gl, &projection);
+        self.render_snap_preview(gl, &projection, tail_draws_linear);
 
         // =================================================================
         // 14. Overview overlay
@@ -4903,7 +5082,7 @@ impl WaylandCompositor {
         // =================================================================
         // Common-linear-aware (frame-tail domain table): on deferred routes
         // this draws into the still-bound linear target.
-        if !self.expose_entries.is_empty() && self.expose_opacity > 0.0 {
+        if (self.expose_active || !self.expose_entries.is_empty()) && self.expose_opacity > 0.0 {
             self.render_expose(gl, &projection, tail_draws_linear);
         }
 
@@ -7132,6 +7311,7 @@ impl WaylandCompositor {
         let geometry = grid_layout::grid_geometry(viewport, grid.cells.len(), grid.cols);
         let [panel_x, panel_y, panel_w, panel_h] = geometry.panel;
         let accent = self.border_gradient_color_a;
+        let drag_target = grid.drag.as_ref().and_then(|drag| drag.target);
         let scrim_a = self.overlay_scrim_envelope(panel_w, panel_h);
 
         // The panel repaints on every rendered frame while it is up — the
@@ -7350,9 +7530,22 @@ impl WaylandCompositor {
                         1.6,
                         [accent[0], accent[1], accent[2], 0.75],
                     );
+                    let width = (cell_rect[2] * 0.22)
+                        .clamp(8., 38.)
+                        .min(cell_rect[2] - 4.)
+                        .max(0.);
+                    self.sysui_fill_rounded(
+                        gl,
+                        cell_rect[0] + (cell_rect[2] - width) * 0.5,
+                        cell_rect[1] + cell_rect[3] - 5.,
+                        width,
+                        2.,
+                        1.,
+                        accent,
+                    );
                 }
-                if selected {
-                    // The gate: an accent ring around the cell being shown.
+                if selected || drag_target == Some(index) {
+                    // The destination keeps a stronger ring while a window is held.
                     self.sysui_stroke_rounded(
                         gl,
                         cell_rect[0] - 2.0,
@@ -7360,8 +7553,57 @@ impl WaylandCompositor {
                         cell_rect[2] + 4.0,
                         cell_rect[3] + 4.0,
                         cr + lw.min(2.0),
-                        1.8,
+                        if drag_target == Some(index) { 2.6 } else { 1.8 },
                         [accent[0], accent[1], accent[2], 0.95],
+                    );
+                }
+            }
+
+            if let Some((source, destination)) = grid_layout::drag_frames(grid, &geometry) {
+                if let Some(rect) = destination {
+                    if let Some(window) = grid_layout::drag_preview(grid)
+                        && self.windows.get(&window.raw()).is_some_and(|window| {
+                            !window.fading_out
+                                && !window.is_genie_minimizing
+                                && !window.is_genie_restoring
+                                && window.gl_texture.is_some()
+                        })
+                    {
+                        let live = crate::backend::api::LiveTagsCell {
+                            cell: 0,
+                            windows: vec![(window, [0., 0., 1., 1.])],
+                        };
+                        self.render_tags_grid_live_cell(
+                            gl,
+                            projection,
+                            rect,
+                            &live,
+                            line,
+                            1.,
+                            scene_linear,
+                        );
+                    }
+                }
+                self.sysui_stroke_rounded(
+                    gl,
+                    source[0],
+                    source[1],
+                    source[2],
+                    source[3],
+                    film::window_radius(source[2], source[3]),
+                    1.8,
+                    UiPalette::faded(accent, 0.85),
+                );
+                if let Some(rect) = destination {
+                    self.sysui_stroke_rounded(
+                        gl,
+                        rect[0],
+                        rect[1],
+                        rect[2],
+                        rect[3],
+                        film::window_radius(rect[2], rect[3]),
+                        2.2,
+                        accent,
                     );
                 }
             }
@@ -7926,6 +8168,88 @@ impl WaylandCompositor {
         self.needs_render = true;
     }
 
+    unsafe fn paint_switcher_cards(
+        &mut self,
+        gl: &ffi::Gles2,
+        projection: &[f32; 16],
+        scene_linear: bool,
+        overlay: &crate::backend::api::SystemUiOverlay,
+        strip: &crate::backend::api::SwitcherCards,
+        geometry: &crate::backend::compositor_common::switcher_cards::Geometry,
+        style: &panel::ControlStyle<'_>,
+    ) {
+        unsafe {
+            let Some((labels, _, _)) = self.sysui_textures[2] else {
+                gl.BindVertexArray(0);
+                gl.UseProgram(0);
+                return;
+            };
+            self.system_ui_hit_geometry = Some(panel::HitGeometry::for_switcher(geometry));
+            for control in geometry.controls(overlay, style, self.system_ui_hovered) {
+                self.paint_panel_control(gl, control);
+            }
+            for (card, entry) in geometry.cards.iter().zip(&strip.cards) {
+                let Some(window) = entry.window else { continue };
+                let source =
+                    self.minimized_render_source(gl, window.raw(), ThumbnailPurpose::HoverPreview);
+                if let Some(source) = source
+                    && let Some(image) = panel::letterbox(card.preview, source.width, source.height)
+                {
+                    self.paint_system_ui_preview(gl, projection, source, image, 1., scene_linear);
+                }
+            }
+            for control in geometry.foreground(overlay, style) {
+                self.paint_panel_control(gl, control);
+            }
+            if let Some(target) = overlay.selected.and_then(|index| geometry.indicator(index)) {
+                let indicator = self.system_ui_highlight.advance_panel(
+                    std::time::Instant::now(),
+                    target,
+                    crate::config::CONFIG.load().motion_enabled(),
+                    true,
+                );
+                self.needs_render |= self.system_ui_highlight.animating(target);
+                self.paint_panel_control(
+                    gl,
+                    panel::Control {
+                        rect: indicator,
+                        radius: indicator[3] * 0.5,
+                        fill: style.accent,
+                        stroke: None,
+                    },
+                );
+            }
+            let text_rect = super::get_uniform_loc(gl, self.sysui_text_program, "u_rect");
+            let text_proj = super::get_uniform_loc(gl, self.sysui_text_program, "u_projection");
+            let text_tex = super::get_uniform_loc(gl, self.sysui_text_program, "u_texture");
+            let text_opacity = super::get_uniform_loc(gl, self.sysui_text_program, "u_opacity");
+            self.use_sysui_text_program(gl, scene_linear);
+            gl.UniformMatrix4fv(text_proj, 1, ffi::FALSE as u8, projection.as_ptr());
+            gl.Uniform1i(text_tex, 0);
+            gl.Uniform1f(text_opacity, 1.);
+            gl.ActiveTexture(ffi::TEXTURE0);
+            let draw = |texture, [x, y, w, h]: panel::Rect| {
+                gl.Uniform4f(text_rect, x, y, w, h);
+                gl.BindTexture(ffi::TEXTURE_2D, texture);
+                self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+            };
+            draw(labels, geometry.panel);
+            if let Some(icons) = self.system_ui_row_icons.as_deref() {
+                for (card, entry) in geometry.cards.iter().zip(&strip.cards) {
+                    if entry.window.is_some()
+                        && let Some(path) = icons.get(card.index).and_then(|p| p.as_deref())
+                        && let Some(&(tex, w, h)) = self.system_ui_row_icon_cache.get(path)
+                        && let Some(rect) = panel::letterbox(card.icon, w as f32, h as f32)
+                    {
+                        draw(tex, rect);
+                    }
+                }
+            }
+            gl.BindVertexArray(0);
+            gl.UseProgram(0);
+        }
+    }
+
     /// The list-card panel of the system UI: sections, the selection pill and
     /// hover cue, the scrollbar, and the launcher/switcher row icons. The
     /// filmstrip and the tags grid branch off in
@@ -8006,7 +8330,12 @@ impl WaylandCompositor {
         // backdrop; every other panel drops out of the bar like the OSD.
         let dock = self.island_dock_in_space(physical_viewport, space);
         let motion_enabled = crate::config::CONFIG.load().motion_enabled();
-        let (panel_w, panel_h, radius_top, radius, content_a) = if overlay.locked {
+        let switcher = overlay.switcher_geometry(viewport);
+        let (panel_w, panel_h, radius_top, radius, content_a) = if let Some(geo) = &switcher {
+            // A held chord can finish on its first frame. Open at the
+            // final hit geometry and animate only the selection marker.
+            (geo.panel[2], geo.panel[3], radius, radius, 1.)
+        } else if overlay.locked {
             (panel_w, panel_h, radius, radius, 1.0)
         } else {
             let (w, h) = self.system_ui_island.advance_with_motion(
@@ -8026,7 +8355,9 @@ impl WaylandCompositor {
             let opened = (w / panel_w.max(1.0)).clamp(0.0, 1.0);
             (w, h, r_top, r, opened * opened)
         };
-        let (x, y) = if overlay.locked {
+        let (x, y) = if let Some(geo) = &switcher {
+            (geo.panel[0], geo.panel[1])
+        } else if overlay.locked {
             let [ox, oy] = panel::lock_card_origin(viewport, panel_w, panel_h);
             (ox, oy)
         } else {
@@ -8157,6 +8488,24 @@ impl WaylandCompositor {
                     1.0,
                     scene_linear,
                 );
+            }
+
+            if let (Some(geometry), Some(strip)) = (&switcher, overlay.switcher.as_ref()) {
+                let style = panel::ControlStyle {
+                    ui,
+                    accent,
+                    opacity: 1.,
+                };
+                self.paint_switcher_cards(
+                    gl,
+                    projection,
+                    scene_linear,
+                    overlay,
+                    strip,
+                    geometry,
+                    &style,
+                );
+                return;
             }
 
             let card = [x, y, panel_w, panel_h];

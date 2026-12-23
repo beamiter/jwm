@@ -31,7 +31,11 @@ fn take_direct_presentation_marker(marker: &mut Option<u32>, retiring: u32) -> O
 /// holds the classes; the default is the input-method popups, which fcitx
 /// and ibus unmap and remap on every keystroke.
 fn skips_open_close_effects(class_name: &str, fade_exclude: &[String]) -> bool {
-    crate::backend::compositor_common::rules::class_matches_exclude(class_name, fade_exclude)
+    // The shell animates its own content inside a fixed surface. An outer
+    // scale would move targets away from the pointer and retain a ghost on
+    // hide, even when the shell has been asked to disappear immediately.
+    class_name.eq_ignore_ascii_case("JwmEdgeShell")
+        || crate::backend::compositor_common::rules::class_matches_exclude(class_name, fade_exclude)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1418,6 +1422,14 @@ mod tests {
         assert!(!super::skips_open_close_effects("firefox", &defaults));
         assert!(!super::skips_open_close_effects("", &defaults));
         assert!(!super::skips_open_close_effects("fcitx", &[]));
+    }
+
+    #[test]
+    fn shell_owns_its_slide_even_when_the_fade_exclusion_list_is_empty() {
+        for class in ["JwmEdgeShell", "jwmedgeshell"] {
+            assert!(super::skips_open_close_effects(class, &[]));
+        }
+        assert!(!super::skips_open_close_effects("JwmEdgeShellEditor", &[]));
     }
 
     /// The exclusion has to bite at both ends of a popup's life: the class

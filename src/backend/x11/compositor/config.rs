@@ -243,6 +243,9 @@ impl<C: CompositorConnection> Compositor<C> {
             }
         }
         // Need render if scale or tiled-reflow animation active
+        if self.layout_preview.flashing() {
+            return true;
+        }
         if self.window_animation {
             if self.window_reflow.is_animating() {
                 return true;
@@ -958,6 +961,7 @@ impl<C: CompositorConnection> Compositor<C> {
             self.expose_start = None;
         }
         if disabling_snap_preview {
+            self.layout_preview.clear();
             self.snap_target = None;
             self.snap_preview_spring = None;
             self.snap_preview_spring_tick = None;

@@ -98,7 +98,22 @@ impl Jwm {
                 );
                 let target = Rect::new(x, y, w, h);
                 let duration = cfg.animation_duration();
-                let easing = cfg.animation_easing();
+                let tiled = !client.state.is_floating
+                    && !client.state.is_fullscreen
+                    && !client.state.is_pip
+                    && !client.state.is_dock
+                    && !client.state.is_desktop
+                    && !client.state.is_swallowed
+                    && !client.state.maximized_axes().any()
+                    && client
+                        .mon
+                        .and_then(|key| self.state.monitors.get(key))
+                        .is_some_and(|monitor| monitor.lt.is_tile());
+                let easing = if tiled {
+                    cfg.layout_easing()
+                } else {
+                    cfg.animation_easing()
+                };
                 drop(cfg);
                 let now = Instant::now();
                 let visual = self
@@ -155,6 +170,7 @@ impl Jwm {
                 // trajectory, including when a workspace transition owns the
                 // motion or live configuration disables animations.
                 self.animations.remove(client_key);
+                backend.compositor_reset_window_reflow(client.win);
             }
         }
         Ok(())

@@ -22,6 +22,7 @@ pub enum LiveActivityKind {
     MediaPlaying,
     AgentRunning,
     FocusMode,
+    KeepAwake,
 }
 
 /// Visual tone for rendering a live-activity capsule across themes.
@@ -62,7 +63,8 @@ pub struct LiveActivityInput<'a> {
 }
 
 /// Owned, IPC-serializable live-activity snapshot fetched off the UI thread.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LiveActivitySnapshot {
     pub recording_active: bool,
     pub recording_elapsed_secs: Option<u64>,
@@ -74,12 +76,39 @@ pub struct LiveActivitySnapshot {
     pub caffeine_enabled: bool,
 }
 
+/// One authoritative sample, with bounded media text from the WM.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LiveActivityFeed {
+    #[serde(flatten)]
+    pub snapshot: LiveActivitySnapshot,
+    pub media: Option<MediaState>,
+}
+
+impl LiveActivityFeed {
+    #[must_use]
+    pub fn into_queue(self) -> LiveActivityQueue {
+        self.snapshot.into_queue(self.media.as_ref())
+    }
+}
+
 impl LiveActivitySnapshot {
     /// Combine this IPC snapshot with the bar's current MPRIS [`MediaState`]
     /// into a priority-ordered [`LiveActivityQueue`].
     #[must_use]
     pub fn into_queue(self, media: Option<&MediaState>) -> LiveActivityQueue {
-        LiveActivityQueue::resolve(LiveActivityInput {
+        LiveActivityQueue::resolve(self.input(media))
+    }
+
+    /// An open panel can resume a paused player even when its compact
+    /// indicator has disappeared. Keep it at the normal media priority.
+    #[must_use]
+    pub fn panel_queue(self, media: Option<&MediaState>) -> LiveActivityQueue {
+        LiveActivityQueue::resolve_inner(self.input(media), true)
+    }
+
+    fn input(self, media: Option<&MediaState>) -> LiveActivityInput<'_> {
+        LiveActivityInput {
             recording_active: self.recording_active,
             recording_elapsed_secs: self.recording_elapsed_secs,
             remote_clients: self.remote_clients,
@@ -89,7 +118,7 @@ impl LiveActivitySnapshot {
             media,
             dnd_enabled: self.dnd_enabled,
             caffeine_enabled: self.caffeine_enabled,
-        })
+        }
     }
 
     #[cfg(feature = "theme-ipc")]
@@ -144,7 +173,7 @@ impl LiveActivitySnapshot {
 #[cfg(feature = "theme-ipc")]
 pub struct LiveActivityWatcher {
     refresh: std::sync::mpsc::SyncSender<()>,
-    latest: std::sync::Arc<std::sync::Mutex<Option<LiveActivitySnapshot>>>,
+    latest: std::sync::Arc<std::sync::Mutex<Option<LiveActivityFeed>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -172,10 +201,12 @@ impl LiveActivityWatcher {
                         break;
                     }
                     let path = default_ipc_socket_path();
-                    if let Some(snapshot) = fetch_live_activity_from_path(&path)
-                        && previous != Some(snapshot)
-                    {
-                        *output.lock().unwrap_or_else(|p| p.into_inner()) = Some(snapshot);
+                    let snapshot = fetch_live_activity_feed_from_path(&path).unwrap_or_default();
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if previous.as_ref() != Some(&snapshot) {
+                        *output.lock().unwrap_or_else(|p| p.into_inner()) = Some(snapshot.clone());
                         previous = Some(snapshot);
                     }
                 }
@@ -197,6 +228,11 @@ impl LiveActivityWatcher {
 
     #[must_use]
     pub fn take(&self) -> Option<LiveActivitySnapshot> {
+        self.take_feed().map(|feed| feed.snapshot)
+    }
+
+    #[must_use]
+    pub fn take_feed(&self) -> Option<LiveActivityFeed> {
         match self.latest.try_lock() {
             Ok(mut value) => value.take(),
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().take(),
@@ -210,9 +246,13 @@ impl Drop for LiveActivityWatcher {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         let _ = self.refresh.try_send(());
-        if let Some(worker) = self.worker.take() {
+        if let Some(worker) = self.worker.take()
+            && worker.is_finished()
+        {
             let _ = worker.join();
         }
+        // A bounded in-flight socket request owns only its Arc state. Let it
+        // observe stop and exit without holding up the GTK main thread.
     }
 }
 
@@ -254,7 +294,7 @@ fn query_ipc_json(
     )
     .ok()?;
     let response: serde_json::Value = serde_json::from_slice(&frame).ok()?;
-    if response["success"].as_bool() != Some(true) {
+    if response["success"].as_bool() != Some(true) && response["ok"].as_bool() != Some(true) {
         return None;
     }
     response.get("data").cloned()
@@ -264,7 +304,21 @@ fn query_ipc_json(
 #[cfg(feature = "theme-ipc")]
 #[must_use]
 pub fn fetch_live_activity_from_path(path: &std::path::Path) -> Option<LiveActivitySnapshot> {
+    fetch_live_activity_feed_from_path(path).map(|feed| feed.snapshot)
+}
+
+#[cfg(feature = "theme-ipc")]
+#[must_use]
+pub fn fetch_live_activity_feed_from_path(path: &std::path::Path) -> Option<LiveActivityFeed> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    if let Some(value) = query_ipc_json(path, "get_live_activity", deadline)
+        && value
+            .get("recording_active")
+            .is_some_and(serde_json::Value::is_boolean)
+        && let Ok(snapshot) = serde_json::from_value::<LiveActivityFeed>(value)
+    {
+        return Some(snapshot);
+    }
     let recording = query_ipc_json(path, "get_recording_status", deadline);
     let dnd = query_ipc_json(path, "get_dnd", deadline);
     let idle = query_ipc_json(path, "get_idle_status", deadline);
@@ -272,12 +326,15 @@ pub fn fetch_live_activity_from_path(path: &std::path::Path) -> Option<LiveActiv
     if recording.is_none() && dnd.is_none() && idle.is_none() && agents.is_none() {
         return None;
     }
-    Some(LiveActivitySnapshot::parse_ipc_replies(
-        recording.as_ref(),
-        dnd.as_ref(),
-        idle.as_ref(),
-        agents.as_ref(),
-    ))
+    Some(LiveActivityFeed {
+        snapshot: LiveActivitySnapshot::parse_ipc_replies(
+            recording.as_ref(),
+            dnd.as_ref(),
+            idle.as_ref(),
+            agents.as_ref(),
+        ),
+        media: None,
+    })
 }
 
 /// Priority-ordered live desktop activities.
@@ -290,6 +347,10 @@ impl LiveActivityQueue {
     /// Resolve all currently active desktop signals in strict priority order.
     #[must_use]
     pub fn resolve(input: LiveActivityInput<'_>) -> Self {
+        Self::resolve_inner(input, false)
+    }
+
+    fn resolve_inner(input: LiveActivityInput<'_>, include_paused: bool) -> Self {
         let mut items = Vec::with_capacity(7);
 
         if input.recording_active {
@@ -332,7 +393,7 @@ impl LiveActivityQueue {
                 detail: None,
                 accessible_label,
                 tone: LiveActivityTone::Urgent,
-                action: UserAction::OpenShellHub(ShellRoute::Hub),
+                action: UserAction::OpenShellHub(ShellRoute::RemoteControl),
             });
         }
 
@@ -352,7 +413,7 @@ impl LiveActivityQueue {
                 detail,
                 accessible_label,
                 tone: LiveActivityTone::Accent,
-                action: UserAction::OpenShellHub(ShellRoute::Applications),
+                action: UserAction::OpenShellHub(ShellRoute::AgentSessions),
             });
         }
 
@@ -370,7 +431,8 @@ impl LiveActivityQueue {
         }
 
         if let Some(media) = input.media
-            && media.playback == MediaPlayback::Playing
+            && (media.playback == MediaPlayback::Playing
+                || (include_paused && media.playback == MediaPlayback::Paused))
         {
             let raw_title = media
                 .title
@@ -392,9 +454,14 @@ impl LiveActivityQueue {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| truncate_utf8(s, MAX_ACTIVITY_LABEL_BYTES));
+            let status = if media.playback == MediaPlayback::Paused {
+                "Paused"
+            } else {
+                "Now playing"
+            };
             let accessible_label = match &detail {
-                Some(artist) => format!("Now playing: {label} by {artist}"),
-                None => format!("Now playing: {label}"),
+                Some(artist) => format!("{status}: {label} by {artist}"),
+                None => format!("{status}: {label}"),
             };
             items.push(LiveActivity {
                 kind: LiveActivityKind::MediaPlaying,
@@ -419,40 +486,40 @@ impl LiveActivityQueue {
                 detail: None,
                 accessible_label,
                 tone: LiveActivityTone::Active,
-                action: UserAction::OpenShellHub(ShellRoute::Applications),
+                action: UserAction::OpenShellHub(ShellRoute::AgentSessions),
             });
         }
 
-        if input.dnd_enabled || input.caffeine_enabled {
-            let (icon, label, accessible_label) = match (input.dnd_enabled, input.caffeine_enabled)
-            {
-                (true, true) => (
-                    "☾",
-                    "DND · Awake".to_owned(),
-                    "Do Not Disturb and Caffeine are enabled".to_owned(),
-                ),
-                (true, false) => (
-                    "☾",
-                    "Do Not Disturb".to_owned(),
-                    "Do Not Disturb is enabled".to_owned(),
-                ),
-                (false, true) => (
-                    "☕",
-                    "Awake".to_owned(),
-                    "Caffeine is keeping the display awake".to_owned(),
-                ),
-                (false, false) => unreachable!(),
-            };
-            items.push(LiveActivity {
-                kind: LiveActivityKind::FocusMode,
-                priority: 30,
-                icon,
-                label,
-                detail: None,
-                accessible_label,
-                tone: LiveActivityTone::Muted,
-                action: UserAction::OpenShellHub(ShellRoute::Hub),
-            });
+        // These are independent switches with separate actions in the
+        // activity list. Count them separately in the compact badge too.
+        for (enabled, kind, icon, label, description) in [
+            (
+                input.dnd_enabled,
+                LiveActivityKind::FocusMode,
+                "☾",
+                "Do Not Disturb",
+                "Do Not Disturb is enabled",
+            ),
+            (
+                input.caffeine_enabled,
+                LiveActivityKind::KeepAwake,
+                "☀",
+                "Keep awake",
+                "Automatic idle actions are on hold",
+            ),
+        ] {
+            if enabled {
+                items.push(LiveActivity {
+                    kind,
+                    priority: 30,
+                    icon,
+                    label: label.into(),
+                    detail: None,
+                    accessible_label: description.into(),
+                    tone: LiveActivityTone::Muted,
+                    action: UserAction::OpenShellHub(ShellRoute::Hub),
+                });
+            }
         }
 
         items.sort_by_key(|item| std::cmp::Reverse(item.priority));
@@ -531,23 +598,122 @@ impl crate::presentation::Scene {
         theme: crate::ThemeMode,
         tokens: Option<crate::shell_palette::SemanticTokens>,
     ) -> bool {
+        self.add_live_activity_with_state(queue, theme, tokens, &Default::default(), 12.)
+    }
+
+    /// Only use space left between real targets. Keeping this in the shared
+    /// scene makes the GTK button, Cairo hit map and painted capsule agree.
+    pub fn add_live_activity_with_state(
+        &mut self,
+        queue: &LiveActivityQueue,
+        theme: crate::ThemeMode,
+        tokens: Option<crate::shell_palette::SemanticTokens>,
+        interaction: &crate::presentation::InteractionState,
+        font_size: f32,
+    ) -> bool {
         use crate::presentation::{
             HitRegion, NodeId, Rect, SceneNode, Stroke, TextAlign, VisualState,
         };
         let Some(primary) = queue.primary() else {
             return false;
         };
-        let Some(text) = queue.compact_pill_text() else {
-            return false;
-        };
-        if !self.viewport.width.is_finite()
-            || !self.viewport.height.is_finite()
-            || self.viewport.width < 520.0
-            || self.viewport.height < 20.0
+        let w = self.viewport.width;
+        let h = self.viewport.height;
+        if !w.is_finite()
+            || !h.is_finite()
+            || w < 520.
+            || h < 20.
+            || self.hits.iter().any(|hit| hit.id == NodeId::LiveActivity)
         {
             return false;
         }
-
+        // Generic bars place status cells before tags. Desktop headers use
+        // the opposite order. Subtract their actual rectangles instead of
+        // inferring a left or right side from the control's semantic name.
+        let mut occupied = Vec::new();
+        let mut reserve = |r: Rect| {
+            if r.x.is_finite()
+                && r.width.is_finite()
+                && r.width > 0.
+                && r.y.is_finite()
+                && r.height.is_finite()
+                && r.height > 0.
+                && r.y < h
+                && r.bottom() > 0.
+            {
+                occupied.push(((r.x - 6.).max(6.), (r.right() + 6.).min(w - 6.)));
+            }
+        };
+        for hit in &self.hits {
+            if !matches!(
+                hit.id,
+                NodeId::Client | NodeId::ClientIcon | NodeId::Background
+            ) {
+                reserve(hit.bounds);
+            }
+        }
+        // Non-clickable labels need space too. Client title and icon may
+        // be replaced together by the activity capsule below.
+        for node in &self.nodes {
+            if !matches!(
+                node.id(),
+                NodeId::Client | NodeId::ClientIcon | NodeId::Background
+            ) {
+                reserve(node.bounds());
+            }
+        }
+        occupied.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut gaps = Vec::new();
+        let mut cursor = 6.;
+        for (start, end) in occupied {
+            if start > cursor {
+                gaps.push((cursor, start));
+            }
+            cursor = cursor.max(end);
+        }
+        if cursor < w - 6. {
+            gaps.push((cursor, w - 6.));
+        }
+        let Some((left, right)) = gaps
+            .into_iter()
+            .filter(|(a, b)| b - a >= 34.)
+            .max_by(|a, b| {
+                let aw = a.1 - a.0;
+                let bw = b.1 - b.0;
+                aw.total_cmp(&bw).then_with(|| {
+                    let ad = ((a.0 + a.1) * 0.5 - w * 0.5).abs();
+                    let bd = ((b.0 + b.1) * 0.5 - w * 0.5).abs();
+                    bd.total_cmp(&ad)
+                })
+            })
+        else {
+            return false;
+        };
+        let room = right - left;
+        let size = font_size.clamp(11., (h * 0.55).clamp(11., 20.));
+        let more = queue.secondary_count();
+        let badge = if more > 0 && room >= 64. {
+            size * 2.5
+        } else {
+            0.
+        };
+        let length: f32 = primary
+            .label
+            .chars()
+            .map(|ch| if ch.is_ascii() { 0.64 } else { 1. })
+            .sum();
+        let width = (length * size + 46. + badge)
+            .ceil()
+            .clamp(108., 290.)
+            .min(room);
+        let height = (h - 10.).clamp(18., 34.);
+        let x = ((w - width) * 0.5)
+            .floor()
+            .clamp(left, (right - width).max(left));
+        let y = ((h - height) * 0.5).floor();
+        let bounds = Rect::new(x, y, width, height);
+        let hovered = interaction.hovered() == Some(NodeId::LiveActivity);
+        let pressed = interaction.pressed() == Some(NodeId::LiveActivity);
         let base = crate::shell_palette::ShellPalette::for_dark(theme == crate::ThemeMode::Dark);
         let palette = tokens.map_or(base, |t| base.with_tokens(t));
         let (fill_f, stroke_f, text_color) = match primary.tone {
@@ -584,71 +750,122 @@ impl crate::presentation::Scene {
             }
         };
 
-        let char_count = text.chars().count() as f32;
-        let max_pill_w = (self.viewport.width * 0.28).clamp(120.0, 260.0);
-        let pill_w = (char_count * 7.4 + 26.0).clamp(96.0, max_pill_w);
-        let pill_h = (self.viewport.height - 10.0).clamp(18.0, 28.0);
-        let pill_y = ((self.viewport.height - pill_h) * 0.5).floor();
-        let pill_x = ((self.viewport.width - pill_w) * 0.5).floor();
-        let bounds = Rect::new(pill_x, pill_y, pill_w, pill_h);
-
-        // Trim any centered Client title node so it never paints under the capsule.
-        let gap = 10.0;
-        for node in &mut self.nodes {
-            if let SceneNode::Text {
-                id: NodeId::Client,
-                bounds: client_bounds,
-                ..
-            } = node
-                && client_bounds.right() > bounds.x - gap
-                && client_bounds.x < bounds.right() + gap
-            {
-                let left_room = (bounds.x - gap - client_bounds.x).max(0.0);
-                let right_start = bounds.right() + gap;
-                let right_room = (client_bounds.right() - right_start).max(0.0);
-                if left_room >= right_room && left_room >= 48.0 {
-                    client_bounds.width = left_room;
-                } else if right_room >= 48.0 {
-                    client_bounds.x = right_start;
-                    client_bounds.width = right_room;
-                } else {
-                    client_bounds.width = 0.0;
-                }
-            }
+        // Keep the title and its icon together. Restore both on the
+        // next scene without an activity, even at a different width.
+        if self.nodes.iter().any(|n| {
+            matches!(n.id(), NodeId::Client | NodeId::ClientIcon)
+                && n.bounds().right() > x - 8.
+                && n.bounds().x < bounds.right() + 8.
+        }) {
+            self.nodes
+                .retain(|n| !matches!(n.id(), NodeId::Client | NodeId::ClientIcon));
+            self.hits.retain(|hit| hit.id != NodeId::Client);
         }
-
         let state = VisualState {
             urgent: primary.tone == LiveActivityTone::Urgent,
             selected: primary.tone == LiveActivityTone::Accent,
             occupied: true,
-            hovered: false,
+            hovered,
         };
-        let radius = pill_h * 0.5;
+        let mut fill = srgb_rgba(fill_f);
+        let mut stroke_color = srgb_rgba(stroke_f);
+        if pressed || hovered {
+            stroke_color = text_color;
+            stroke_color.alpha = if pressed { 0.9 } else { 0.55 };
+            fill.alpha = 1.;
+        }
+        let id = NodeId::LiveActivity;
+        let radius = height * 0.5;
         self.nodes.push(SceneNode::RoundedRect {
-            id: NodeId::LiveActivity,
+            id,
             bounds,
             radius,
-            fill: srgb_rgba(fill_f),
+            fill,
             stroke: Some(Stroke {
-                color: srgb_rgba(stroke_f),
-                width: 1.0,
+                color: stroke_color,
+                width: if pressed { 2. } else { 1. },
             }),
             state,
         });
-        self.nodes.push(SceneNode::Text {
-            id: NodeId::LiveActivity,
-            bounds: bounds.inset(10.0, 0.0),
-            text,
-            size: 11.5,
-            color: text_color,
-            align: TextAlign::Center,
-            state,
-        });
+        let icon_only = width - badge < 78.;
+        let icon_width = if icon_only { width - badge } else { 32. };
+        let icon_x = x + if icon_only { 0. } else { 2. };
+        let accent = match primary.tone {
+            LiveActivityTone::Active => srgb_rgba(palette.accent),
+            _ => text_color,
+        };
+        if primary.kind == LiveActivityKind::MediaPlaying {
+            for (i, fraction) in [0.27, 0.56, 0.38, 0.21].into_iter().enumerate() {
+                let bh = (height * fraction).round();
+                self.nodes.push(SceneNode::RoundedRect {
+                    id,
+                    bounds: Rect::new(
+                        icon_x + (icon_width - 15.) * 0.5 + i as f32 * 4.,
+                        y + (height - bh) * 0.5,
+                        3.,
+                        bh,
+                    ),
+                    radius: 1.5,
+                    fill: accent,
+                    stroke: None,
+                    state,
+                });
+            }
+        } else {
+            self.nodes.push(SceneNode::Text {
+                id,
+                bounds: Rect::new(icon_x, y, icon_width, height),
+                text: primary.icon.into(),
+                size: size + 2.,
+                color: accent,
+                align: TextAlign::Center,
+                state,
+            });
+        }
+        if !icon_only {
+            self.nodes.push(SceneNode::Text {
+                id,
+                bounds: Rect::new(x + 33., y, width - badge - 44., height),
+                text: primary.label.clone(),
+                size,
+                color: text_color,
+                align: TextAlign::Center,
+                state,
+            });
+        }
+        if badge > 0. {
+            let mut tint = text_color;
+            tint.alpha = 0.13;
+            let side = (height - 8.).min(badge - 3.);
+            let badge_bounds = Rect::new(
+                bounds.right() - badge,
+                y + (height - side) * 0.5,
+                badge - 5.,
+                side,
+            );
+            self.nodes.push(SceneNode::RoundedRect {
+                id,
+                bounds: badge_bounds,
+                radius: side * 0.5,
+                fill: tint,
+                stroke: None,
+                state,
+            });
+            self.nodes.push(SceneNode::Text {
+                id,
+                bounds: badge_bounds,
+                text: format!("+{more}"),
+                size: (size - 1.).max(10.).min(side),
+                color: text_color,
+                align: TextAlign::Center,
+                state,
+            });
+        }
         self.hits.push(HitRegion {
             id: NodeId::LiveActivity,
             bounds,
-            primary: Some(primary.action),
-            secondary: Some(UserAction::OpenShellHub(ShellRoute::Hub)),
+            primary: Some(UserAction::OpenShellHub(ShellRoute::LiveActivities)),
+            secondary: Some(primary.action),
             scroll_up: None,
             scroll_down: None,
         });
@@ -719,8 +936,8 @@ mod tests {
         });
         assert_eq!(queue.primary().unwrap().kind, LiveActivityKind::Recording);
         assert_eq!(queue.primary().unwrap().label, "REC 02:05");
-        assert_eq!(queue.secondary_count(), 5);
-        assert_eq!(queue.compact_pill_text().as_deref(), Some("● REC 02:05 +5"));
+        assert_eq!(queue.secondary_count(), 6);
+        assert_eq!(queue.compact_pill_text().as_deref(), Some("● REC 02:05 +6"));
         let kinds: Vec<_> = queue.items().iter().map(|i| i.kind).collect();
         assert_eq!(
             kinds,
@@ -731,6 +948,7 @@ mod tests {
                 LiveActivityKind::EvaVoice,
                 LiveActivityKind::MediaPlaying,
                 LiveActivityKind::FocusMode,
+                LiveActivityKind::KeepAwake,
             ]
         );
     }
@@ -797,25 +1015,17 @@ mod tests {
             .iter()
             .find(|h| h.id == NodeId::LiveActivity)
             .expect("live activity hit target");
-        assert_eq!(hit.primary, Some(UserAction::OpenShellHub(ShellRoute::Hub)));
-        assert!(hit.bounds.contains(Point::new(640.0, 21.0)));
-
-        let client_bounds = scene
-            .nodes
-            .iter()
-            .find_map(|node| match node {
-                SceneNode::Text {
-                    id: NodeId::Client,
-                    bounds,
-                    ..
-                } => Some(*bounds),
-                _ => None,
-            })
-            .unwrap();
-        assert!(
-            client_bounds.right() <= hit.bounds.x || client_bounds.x >= hit.bounds.right(),
-            "client title {client_bounds:?} must not overlap live activity {hit:?}"
+        assert_eq!(
+            hit.primary,
+            Some(UserAction::OpenShellHub(ShellRoute::LiveActivities))
         );
+        assert_eq!(
+            hit.secondary,
+            Some(UserAction::OpenShellHub(ShellRoute::Hub))
+        );
+        assert!(hit.bounds.contains(Point::new(640.0, 21.0)));
+        assert!(scene.nodes_for(NodeId::Client).next().is_none());
+        assert!(!scene.add_live_activity(&queue, crate::ThemeMode::Dark, None));
 
         // Narrow bars defer cleanly.
         let mut narrow = Scene {
@@ -825,6 +1035,76 @@ mod tests {
             hits: Vec::new(),
         };
         assert!(!narrow.add_live_activity(&queue, crate::ThemeMode::Dark, None));
+    }
+
+    #[test]
+    fn activity_reserves_real_free_intervals_and_rejects_duplicate_registration() {
+        use crate::presentation::{HitRegion, NodeId, Rect, Scene, Size};
+        let queue = LiveActivityQueue::resolve(LiveActivityInput {
+            recording_active: true,
+            ..Default::default()
+        });
+        let mut scene = Scene {
+            viewport: Size::new(600., 42.),
+            clip: Rect::new(0., 0., 600., 42.),
+            nodes: vec![],
+            hits: vec![],
+        };
+        let hit = |id, x, width| HitRegion {
+            id,
+            bounds: Rect::new(x, 0., width, 42.),
+            primary: None,
+            secondary: None,
+            scroll_up: None,
+            scroll_down: None,
+        };
+        // Semantic order deliberately differs from left-to-right order.
+        scene.hits.push(hit(NodeId::LayoutButton, 400., 200.));
+        scene
+            .hits
+            .push(hit(NodeId::ShellHub(ShellRoute::Hub), 0., 354.));
+        assert!(scene.add_live_activity(&queue, crate::ThemeMode::Dark, None));
+        let bounds = scene.hits.last().unwrap().bounds;
+        assert_eq!(bounds.x, 360.);
+        assert_eq!(bounds.width, 34.);
+        assert!(!scene.add_live_activity(&queue, crate::ThemeMode::Dark, None));
+        let mut blocked = Scene {
+            viewport: Size::new(600., 42.),
+            clip: scene.clip,
+            nodes: vec![],
+            hits: vec![hit(NodeId::LayoutButton, 0., 600.)],
+        };
+        assert!(!blocked.add_live_activity(&queue, crate::ThemeMode::Dark, None));
+        blocked.hits.clear();
+        blocked.viewport.width = 519.;
+        assert!(!blocked.add_live_activity(&queue, crate::ThemeMode::Dark, None));
+    }
+
+    #[cfg(feature = "theme-ipc")]
+    #[test]
+    fn unified_feed_uses_one_request_and_preserves_media() {
+        use std::io::{BufRead, BufReader, Write};
+        let sock =
+            std::env::temp_dir().join(format!("xbar-live-single-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(conn.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert!(line.contains("get_live_activity"));
+            conn.write_all(br#"{"ok":true,"data":{"recording_active":false,"remote_clients":2,"eva_listening":true,"media":{"playback":"Playing","title":"Track","artist":null,"player":"test"}}}
+"#).unwrap();
+        });
+        let feed = fetch_live_activity_feed_from_path(&sock).unwrap();
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+        assert_eq!(feed.snapshot.remote_clients, 2);
+        assert!(feed.snapshot.eva_listening);
+        assert_eq!(feed.media.as_ref().unwrap().title.as_deref(), Some("Track"));
+        assert_eq!(feed.into_queue().items().len(), 3);
     }
 
     #[cfg(feature = "theme-ipc")]
@@ -843,12 +1123,14 @@ mod tests {
         let listener = UnixListener::bind(&sock).expect("bind test unix socket");
 
         let server = std::thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let (mut conn, _) = listener.accept().expect("accept ipc client");
                 let mut line = String::new();
                 let mut reader = BufReader::new(conn.try_clone().unwrap());
                 reader.read_line(&mut line).unwrap();
-                let reply = if line.contains("get_recording_status") {
+                let reply = if line.contains("get_live_activity") {
+                    r#"{"success":false,"error":"unknown query"}"#
+                } else if line.contains("get_recording_status") {
                     r#"{"success":true,"data":{"active":true,"elapsed_secs":75.4}}"#
                 } else if line.contains("get_dnd") {
                     r#"{"success":true,"data":{"enabled":true}}"#
@@ -874,6 +1156,76 @@ mod tests {
         assert_eq!((snapshot.agents_running, snapshot.agents_waiting), (2, 1));
         let queue = snapshot.into_queue(None);
         assert_eq!(queue.primary().unwrap().label, "REC 01:15");
-        assert_eq!(queue.compact_pill_text().as_deref(), Some("● REC 01:15 +2"));
+        assert_eq!(queue.compact_pill_text().as_deref(), Some("● REC 01:15 +3"));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_transport_tests {
+    use super::*;
+    #[test]
+    fn feed_keeps_media_and_activity_in_one_wire_sample() {
+        let feed = LiveActivityFeed {
+            snapshot: LiveActivitySnapshot {
+                agents_waiting: 1,
+                ..Default::default()
+            },
+            media: Some(MediaState {
+                playback: MediaPlayback::Playing,
+                title: Some("Track".into()),
+                ..Default::default()
+            }),
+        };
+        let value = serde_json::to_value(&feed).unwrap();
+        assert_eq!(value["agents_waiting"], 1);
+        assert!(value.get("snapshot").is_none());
+        assert_eq!(
+            serde_json::from_value::<LiveActivityFeed>(value).unwrap(),
+            feed
+        );
+        assert_eq!(feed.into_queue().items().len(), 2);
+        assert!(LiveActivityFeed::default().into_queue().items().is_empty());
+    }
+
+    #[test]
+    fn partial_snapshots_default_inactive_fields_and_roundtrip_all_sources() {
+        let partial: LiveActivitySnapshot =
+            serde_json::from_str(r#"{"remote_clients":2,"eva_listening":true}"#).unwrap();
+        assert_eq!(partial.remote_clients, 2);
+        assert!(partial.eva_listening);
+        assert!(!partial.recording_active);
+        let snapshot = LiveActivitySnapshot {
+            recording_active: true,
+            recording_elapsed_secs: Some(3661),
+            agents_waiting: 4,
+            dnd_enabled: true,
+            caffeine_enabled: true,
+            ..partial
+        };
+        let encoded = serde_json::to_vec(&snapshot).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<LiveActivitySnapshot>(&encoded).unwrap(),
+            snapshot
+        );
+        let queue = snapshot.into_queue(None);
+        assert_eq!(queue.primary().unwrap().kind, LiveActivityKind::Recording);
+        assert_eq!(
+            queue
+                .items()
+                .iter()
+                .find(|x| x.kind == LiveActivityKind::RemoteControl)
+                .unwrap()
+                .action,
+            UserAction::OpenShellHub(ShellRoute::RemoteControl)
+        );
+        assert_eq!(
+            queue
+                .items()
+                .iter()
+                .find(|x| x.kind == LiveActivityKind::AgentWaiting)
+                .unwrap()
+                .action,
+            UserAction::OpenShellHub(ShellRoute::AgentSessions)
+        );
     }
 }

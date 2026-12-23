@@ -1,7 +1,7 @@
 use super::{Action, Hit, Panel};
 use anyhow::Result;
 use cairo::{Context, LinearGradient};
-use xbar_core::components::Interaction;
+use xbar_core::components::{DockIndicator, Interaction};
 use xbar_core::model::{BarSnapshot, ShellRoute, TagId, UserAction};
 use xbar_core::shell_palette::{Color, ShellPalette};
 thread_local! {
@@ -743,12 +743,6 @@ impl Painter<'_> {
             )?;
             cx += 154.0;
         }
-        let first_task_hit = self.panel.hits.len();
-        let hovered_task_axis = self.panel.hovered.and_then(|hovered| {
-            let rel = hovered.checked_sub(first_task_hit)?;
-            (rel < task_count).then_some((cx + rel as f64 * stride + task_width * 0.5) as f32)
-        });
-        let motion_enabled = self.tokens.is_none_or(|tokens| tokens.motion_ms > 0);
         for task in self
             .tasks
             .iter()
@@ -757,11 +751,7 @@ impl Painter<'_> {
             .take(task_count)
         {
             let item_axis = (cx + task_width * 0.5) as f32;
-            let scale = xbar_core::components::DockMagnification::DEFAULT.scale_for_item(
-                item_axis,
-                hovered_task_axis,
-                motion_enabled,
-            );
+            let scale = self.panel.dock.motion.scale_for_item(item_axis);
             self.task_button([cx, cy, task_width, size], task, scale)?;
             cx += stride;
         }
@@ -860,7 +850,7 @@ impl Painter<'_> {
         let max_icon = (h - 3.0).max(base_icon).min((w - 4.0).max(base_icon));
         let icon_size = (base_icon * f64::from(icon_scale)).min(max_icon);
         let lift =
-            f64::from(xbar_core::components::DockMagnification::DEFAULT.lift_px(icon_scale, 2.5));
+            f64::from(xbar_core::components::DockMagnification::DEFAULT.lift_px(icon_scale, 3.0));
         let ix = x + if compact {
             (w - icon_size) / 2.0
         } else {
@@ -891,17 +881,22 @@ impl Painter<'_> {
                 false,
             )?;
         }
-        if task.is_focused {
-            let pill_w = 14.0_f64.min((w * 0.35).max(4.0));
-            let pill_x = x + (w - pill_w) / 2.0;
-            let pill_y = y + h - 3.5;
-            rounded(self.ctx, pill_x, pill_y, pill_w, 2.2, 1.1);
-            color(self.ctx, self.palette().button(true, Interaction::Rest).ink);
-            self.ctx.fill()?;
-        } else if task.is_minimized {
-            color(self.ctx, self.palette().muted_ink);
-            self.ctx
-                .arc(x + w - 9.0, y + h - 8.0, 1.8, 0.0, std::f64::consts::TAU);
+        let mark = DockIndicator::for_task(task.is_focused, task.is_minimized);
+        let [mx, my, mw, mh] = mark.bounds(rect.map(|v| v as f32)).map(f64::from);
+        let palette = self.palette();
+        let mut ink = match mark {
+            DockIndicator::Focused => palette.accent,
+            _ => palette.ink,
+        };
+        if mark != DockIndicator::Focused {
+            ink[3] *= 0.84;
+        }
+        color(self.ctx, ink);
+        rounded(self.ctx, mx, my, mw, mh, mh * 0.5);
+        if mark == DockIndicator::Minimized {
+            self.ctx.set_line_width(1.4);
+            self.ctx.stroke()?;
+        } else {
             self.ctx.fill()?;
         }
         Ok(())
@@ -1426,8 +1421,53 @@ mod tests {
             },
             hits: vec![],
             hovered: None,
+            dock: Default::default(),
             pressed: None,
         }
+    }
+
+    #[test]
+    fn translated_dock_hits_follow_the_button_and_wait_to_preview() {
+        use std::time::{Duration, Instant};
+        use xbar_core::edge_shell::EdgeShellConfig;
+
+        let mut panel = panel(BarEdge::Bottom, 0);
+        panel.reveal = EdgeReveal::new(RevealMode::Hover);
+        let preview = super::super::Preview {
+            window: xbar_core::WindowToken(42),
+            session: 10,
+            generation: 12,
+            geometry: xbar_core::DockItemGeometry::new(40, 12, 32, 24),
+        };
+        panel.hits.push(Hit {
+            rect: [40., 12., 32., 24.],
+            enabled: true,
+            slider: None,
+            slider_value: None,
+            action: Action::Model(preview.action(true, false)),
+        });
+        let now = Instant::now();
+        let config = EdgeShellConfig::default();
+        panel.reveal.enter(now, &config);
+        let start = panel.reveal.deadline().unwrap();
+        panel.reveal.tick_animated(start, 200);
+        panel
+            .reveal
+            .tick_animated(start + Duration::from_millis(100), 200);
+        // Halfway through, the icon is 44 physical pixels below its anchor.
+        let (x, y) = panel.local(56, 68);
+        assert!(panel.hits[0].contains(x, y));
+        let (x, y) = panel.local(56, 24);
+        assert!(!panel.hits[0].contains(x, y));
+        panel.hovered = Some(0);
+        assert_eq!(panel.hover_preview(), None);
+        panel
+            .reveal
+            .tick_animated(start + Duration::from_millis(200), 200);
+        assert_eq!(panel.hover_preview(), Some(preview));
+        panel.reveal.dismiss();
+        assert_eq!(panel.hover_preview(), None);
+        assert_eq!(Panel::motion_ms(None), 0);
     }
 
     #[test]

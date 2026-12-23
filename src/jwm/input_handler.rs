@@ -804,6 +804,14 @@ impl Jwm {
         } else {
             None
         };
+        if self.features.system_ui.is_window_switcher() {
+            self.features.system_ui.set_switcher_card_capacity(
+                crate::backend::compositor_common::switcher_cards::capacity(
+                    viewport.width as f32 / content_scale.unwrap_or(1.),
+                ),
+            );
+            self.refresh_switcher_metadata();
+        }
         if self.features.system_ui.shell_hub_uses_output_scale()
             || self.features.system_ui.is_appearance_picker()
         {
@@ -1047,10 +1055,13 @@ impl Jwm {
                     parts.hint = parts.hint.replace("1–9  select", "↑/↓  select");
                 }
             }
+            let switcher = self.switcher_cards();
             SystemUiOverlay {
+                switcher,
                 title: parts.title,
                 reserved_digits,
                 notice_board,
+                activity_rows: self.features.system_ui.activity_rows(),
                 row_details: self.features.system_ui.clipboard_details(),
                 picker_detail: self.features.system_ui.launcher_detail().or_else(|| {
                     self.features
@@ -1110,6 +1121,7 @@ impl Jwm {
                         cells: overview.cells.clone(),
                         cols: overview.cols,
                         selected: overview.selected,
+                        drag: overview.drag_feedback(),
                         // The on-screen tag's cell draws live window textures;
                         // the compositor falls back to the wireframe for any
                         // window whose texture it cannot find.
@@ -1175,7 +1187,7 @@ impl Jwm {
         Some(backend.key_ops().clean_mods(mask).contains(Mods::CAPS))
     }
 
-    fn system_ui_char(keysym: u32, mods: Mods) -> Option<char> {
+    pub(crate) fn system_ui_char(keysym: u32, mods: Mods) -> Option<char> {
         let mut ch = char::from_u32(xkbcommon::xkb::keysym_to_utf32(
             xkbcommon::xkb::Keysym::new(keysym),
         ))?;
@@ -2266,6 +2278,7 @@ impl Jwm {
                     return Ok(());
                 };
                 backend.window_ops().close_window(client.win)?;
+                self.retire_expose_search_window(window);
                 // Rebuild in place through the same call that entered
                 // expose: the compositors rebuild each thumbnail's label
                 // texture with the entry set it names, so grid and labels
@@ -2290,6 +2303,13 @@ impl Jwm {
                     return Ok(());
                 };
                 backend.window_ops().close_window(client.win)?;
+                self.retire_expose_search_window(window);
+                if self.expose_search_has_windows() {
+                    self.refresh_expose_search(backend);
+                    if self.expose_search_has_windows() {
+                        return Ok(());
+                    }
+                }
                 return self.apply_expose_action(backend, expose_plan::plan_escape());
             }
         }
@@ -2983,6 +3003,8 @@ impl Jwm {
             self.handle_bluetooth_picker_key(backend, keys::KEY_Return, Mods::empty());
         } else if self.features.system_ui.audio_picker_direction().is_some() {
             self.use_selected_audio_device(backend);
+        } else if self.features.system_ui.is_live_activities() {
+            self.activate_activity(backend, 0);
         } else if self.features.system_ui.is_media_players_picker() {
             self.apply_selected_media_player(backend);
         } else if self.features.system_ui.is_clipboard_picker() {
@@ -3345,12 +3367,25 @@ impl Jwm {
         state_bits: u16,
         repeat: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(overview) = self.features.system_ui.tags_overview_mut() {
+            overview.cancel_dismiss_for_press(keycode);
+        }
         let debug_keys = std::env::var("JWM_DEBUG_KEYS")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
         let keysym = backend.key_ops_mut().keysym_from_keycode(keycode)?;
         let clean_state = self.clean_mask(backend, state_bits);
+        if keysym == keys::KEY_Escape
+            && self.layout_cancel_key(clean_state)
+            && !self.features.system_ui.is_active()
+            && !backend.compositor_session_locked()
+        {
+            if !repeat {
+                self.cancel_pointer_drag(backend);
+            }
+            return Ok(());
+        }
         let trace_terminal_chord = self.terminal_focus_trace.enabled()
             && matches!(keysym, 0x006e | 0x004e)
             && clean_state.contains(Mods::ALT | Mods::SHIFT);
@@ -3474,6 +3509,9 @@ impl Jwm {
         // consumed until the gesture commits or cancels — even the screenshot
         // exception below has to wait.
         if self.features.system_ui.is_window_switcher() {
+            if self.switcher_key_decision(backend, keycode, keysym, repeat) {
+                return Ok(());
+            }
             // Closing advances the highlight to another application. A held
             // Delete/BackSpace must not turn one close into a cascade through
             // the MRU list; navigation keys still repeat normally.
@@ -3650,7 +3688,9 @@ impl Jwm {
             if self.features.system_ui.is_tags_overview() {
                 let handled = match keysym {
                     keys::KEY_Escape => {
-                        self.cancel_tags_overview(backend);
+                        if !repeat {
+                            self.escape_tags_overview(backend, keycode);
+                        }
                         true
                     }
                     keys::KEY_Return | keys::KEY_KP_Enter => {
@@ -3829,7 +3869,9 @@ impl Jwm {
                 return Ok(());
             }
             if keysym == keys::KEY_Escape && !locked {
-                if self.features.system_ui_return_to_hub {
+                if self.features.system_ui.cancel_activity_confirmation() {
+                    self.sync_system_ui(backend);
+                } else if self.features.system_ui_return_to_hub {
                     self.return_to_shell_hub(backend);
                 } else {
                     self.close_system_ui(backend);
@@ -4039,6 +4081,26 @@ impl Jwm {
                     }
                     self.sync_system_ui(backend);
                 }
+                return Ok(());
+            }
+            if self.features.system_ui.is_live_activities() {
+                match keysym {
+                    keys::KEY_Up => self.features.system_ui.move_selection(-1),
+                    keys::KEY_Down | keys::KEY_Tab => self.features.system_ui.move_selection(1),
+                    keys::KEY_Left | keys::KEY_Right | keys::KEY_Return | keys::KEY_space
+                        if clean_state.is_empty() && !repeat =>
+                    {
+                        let skip = match keysym {
+                            keys::KEY_Left => -1,
+                            keys::KEY_Right => 1,
+                            _ => 0,
+                        };
+                        self.activate_activity(backend, skip);
+                        return Ok(());
+                    }
+                    _ => return Ok(()),
+                }
+                self.sync_system_ui(backend);
                 return Ok(());
             }
             // Before the clipboard's type-to-filter arm so printable keys
@@ -4561,7 +4623,16 @@ impl Jwm {
         }
 
         if self.features.expose_active {
+            if self.features.expose_client_keys.decision.is_some() {
+                return Ok(());
+            }
+            if self.edit_expose_search(backend, keysym, clean_state) {
+                return Ok(());
+            }
             if self.expose_transfer_key(backend, keysym, clean_state, repeat)? {
+                return Ok(());
+            }
+            if self.defer_expose_key(backend, keycode, keysym, repeat) {
                 return Ok(());
             }
             if keysym == keys::KEY_Escape {
@@ -4592,6 +4663,9 @@ impl Jwm {
             }
             if keysym == keys::KEY_Return || keysym == keys::KEY_KP_Enter {
                 let hit = backend.compositor_expose_selected();
+                if hit.is_none() && self.features.expose_client_keys.order.is_empty() {
+                    return Ok(());
+                }
                 return self.apply_expose_action(backend, expose_plan::plan_click(hit));
             }
             // Key repeat can browse, but must not close newly highlighted cells.
@@ -5059,7 +5133,7 @@ impl Jwm {
         if self.features.expose_active {
             let (x, y) = self.last_mouse_root;
             let point = [x as f32, y as f32];
-            if self.intercept_expose_press(detail_btn, point) {
+            if self.intercept_expose_press(backend, detail_btn, point) {
                 return Ok(PointerPressDisposition::Consumed);
             }
             match expose_plan::expose_press(detail_btn) {
@@ -6952,6 +7026,7 @@ mod tests {
         keysym: std::sync::Arc<std::sync::atomic::AtomicU32>,
         grabs: std::sync::Arc<Mutex<Vec<bool>>>,
         key_grabs: std::sync::Arc<Mutex<Vec<Vec<(Mods, u32)>>>>,
+        release_needs_grab: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl RepeatDispatchKeys {
@@ -6962,6 +7037,11 @@ mod tests {
     }
 
     impl crate::backend::api::KeyOps for RepeatDispatchKeys {
+        fn modal_key_release_needs_grab(&self) -> bool {
+            self.release_needs_grab
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+
         fn grab_keys(
             &self,
             _root: WindowId,
@@ -9173,6 +9253,130 @@ mod tests {
     }
 
     #[test]
+    fn tags_overview_escape_cancels_a_press_before_closing_and_ignores_key_repeat() {
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        backend.compositor_enabled = true;
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        jwm.features.system_ui.tags_overview_mut().unwrap().pending =
+            Some(crate::jwm::features::tags_overview::PendingCellPress {
+                cell: 0,
+                window: None,
+                dragging: false,
+            });
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Escape,
+            Mods::empty(),
+            false,
+        );
+        assert!(jwm.features.system_ui.is_tags_overview());
+        assert!(
+            jwm.features
+                .system_ui
+                .tags_overview()
+                .unwrap()
+                .pending
+                .is_none()
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Escape,
+            Mods::empty(),
+            true,
+        );
+        assert!(jwm.features.system_ui.is_tags_overview());
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Escape,
+            Mods::empty(),
+            false,
+        );
+        assert!(!jwm.features.system_ui.is_tags_overview());
+    }
+
+    #[test]
+    fn tags_overview_x11_escape_holds_the_grab_until_its_matching_release() {
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        backend.compositor_enabled = true;
+        input
+            .release_needs_grab
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Escape,
+            Mods::empty(),
+            false,
+        );
+        assert!(jwm.features.system_ui.is_tags_overview());
+        assert_ne!(input.grabs.lock().unwrap().last(), Some(&false));
+        // Rebuilds and repeated Escape presses cannot lose the paired code.
+        jwm.refresh_tags_overview();
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Escape,
+            Mods::empty(),
+            true,
+        );
+        assert!(!jwm.release_tags_overview_escape(&mut backend, 2));
+        assert!(jwm.features.system_ui.is_tags_overview());
+        assert!(jwm.release_tags_overview_escape(&mut backend, 1));
+        assert!(!jwm.features.system_ui.is_tags_overview());
+        assert_eq!(input.grabs.lock().unwrap().last(), Some(&false));
+        assert!(!jwm.release_tags_overview_escape(&mut backend, 1));
+    }
+
+    #[test]
+    fn tags_overview_x11_drag_escape_release_cannot_close_and_new_keys_cancel_pending_dismissal() {
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        backend.compositor_enabled = true;
+        input
+            .release_needs_grab
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        jwm.features.system_ui.tags_overview_mut().unwrap().pending =
+            Some(crate::jwm::features::tags_overview::PendingCellPress {
+                cell: 0,
+                window: None,
+                dragging: false,
+            });
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Escape,
+            Mods::empty(),
+            false,
+        );
+        assert!(!jwm.release_tags_overview_escape(&mut backend, 1));
+        assert!(jwm.features.system_ui.is_tags_overview());
+        // A genuine subsequent operation resumes ordinary overview policy.
+        input.select(keys::KEY_Escape);
+        jwm.on_key_press_internal_with_repeat(&mut backend, 1, 0, false)
+            .unwrap();
+        input.select(keys::KEY_Right);
+        jwm.on_key_press_internal_with_repeat(&mut backend, 2, 0, false)
+            .unwrap();
+        assert!(!jwm.release_tags_overview_escape(&mut backend, 1));
+        assert!(jwm.features.system_ui.is_tags_overview());
+        jwm.cancel_tags_overview(&mut backend);
+        assert_eq!(input.grabs.lock().unwrap().last(), Some(&false));
+    }
+
+    #[test]
     fn tags_overview_shift_enter_moves_once_and_waits_for_an_explicit_follow() {
         for enter in [keys::KEY_Return, keys::KEY_KP_Enter] {
             let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
@@ -10966,6 +11170,161 @@ mod tests {
             .cells[tag]
             .cell;
         [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5]
+    }
+
+    fn enter_expose_query(jwm: &mut Jwm, backend: &mut ConfigureReplyBackend, query: &str) {
+        assert!(jwm.edit_expose_search(backend, keys::KEY_slash, Mods::empty()));
+        for ch in query.chars() {
+            assert!(jwm.edit_expose_search(backend, ch as u32, Mods::empty()));
+        }
+    }
+
+    #[test]
+    fn expose_backspace_cannot_close_windows_while_editing_an_empty_field() {
+        let (mut jwm, mut backend, _) = expose_drag_fixture(2);
+        let original = backend.expose_windows.clone();
+        assert!(!jwm.edit_expose_search(&mut backend, keys::KEY_BackSpace, Mods::empty()));
+        enter_expose_query(&mut jwm, &mut backend, "x");
+        for mods in [Mods::empty(), Mods::empty(), Mods::CONTROL] {
+            assert!(jwm.edit_expose_search(&mut backend, keys::KEY_BackSpace, mods));
+            assert_eq!(backend.expose_windows, original);
+            assert!(!jwm.expose_search_has_query());
+        }
+    }
+
+    #[test]
+    fn expose_search_restores_opening_order_and_presearch_selection() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(3);
+        let windows = backend.expose_windows.clone();
+        jwm.state.clients[clients[0]].class = "Notebook".into();
+        jwm.state.clients[clients[1]].class = "Browser".into();
+        jwm.state.clients[clients[2]].instance = "Notebook".into();
+        backend.compositor_expose_select(Some(windows[2]));
+        enter_expose_query(&mut jwm, &mut backend, "notebook");
+        assert_eq!(backend.expose_windows, [windows[0], windows[2]]);
+        assert_eq!(backend.compositor_expose_selected(), Some(windows[2]));
+        backend.compositor_expose_select(Some(windows[0]));
+        assert!(jwm.edit_expose_search(&mut backend, keys::KEY_Escape, Mods::empty()));
+        assert_eq!(backend.expose_windows, windows);
+        assert_eq!(backend.compositor_expose_selected(), Some(windows[2]));
+        assert!(jwm.features.expose_active);
+        assert!(!jwm.edit_expose_search(&mut backend, keys::KEY_Escape, Mods::empty()));
+    }
+
+    #[test]
+    fn expose_search_keeps_empty_results_and_does_not_admit_late_or_reused_clients() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(2);
+        let windows = backend.expose_windows.clone();
+        jwm.state.clients[clients[0]].name = "Alpha".into();
+        jwm.state.clients[clients[1]].name = "Beta".into();
+        enter_expose_query(&mut jwm, &mut backend, "missing");
+        assert!(backend.expose_windows.is_empty());
+        assert!(jwm.features.expose_active);
+        assert_eq!(backend.compositor_expose_selected(), None);
+        let input = RepeatDispatchKeys::default();
+        backend.key_ops = Box::new(input.clone());
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Return,
+            Mods::empty(),
+            false,
+        );
+        assert!(jwm.features.expose_active);
+        jwm.state.clients.remove(clients[0]);
+        let monitor = jwm.state.monitor_order[0];
+        let replacement = add_floating_configure_client(&mut jwm, windows[0], monitor, 0, false);
+        jwm.state.clients[replacement].name = "Replacement".into();
+        add_floating_configure_client(&mut jwm, WindowId::from_raw(0x8fff), monitor, 0, false);
+        assert!(jwm.edit_expose_search(&mut backend, keys::KEY_Escape, Mods::empty()));
+        assert_eq!(backend.expose_windows, [windows[1]]);
+    }
+
+    #[test]
+    fn closing_the_only_search_match_cannot_resurrect_a_delayed_close() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(2);
+        let windows = backend.expose_windows.clone();
+        jwm.state.clients[clients[0]].name = "Alpha".into();
+        jwm.state.clients[clients[1]].name = "Beta".into();
+        enter_expose_query(&mut jwm, &mut backend, "alpha");
+        assert_eq!(backend.expose_windows, [windows[0]]);
+        jwm.close_expose_highlighted(&mut backend).unwrap();
+        assert!(jwm.features.expose_active);
+        assert!(backend.expose_windows.is_empty());
+        assert!(jwm.state.clients.contains_key(clients[0]));
+        assert!(jwm.edit_expose_search(&mut backend, keys::KEY_Escape, Mods::empty()));
+        assert_eq!(backend.expose_windows, [windows[1]]);
+    }
+
+    #[test]
+    fn moving_the_only_search_match_keeps_zero_results_and_retires_the_source() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(2);
+        let windows = backend.expose_windows.clone();
+        jwm.state.clients[clients[0]].name = "Alpha".into();
+        jwm.state.clients[clients[1]].name = "Beta".into();
+        enter_expose_query(&mut jwm, &mut backend, "alpha");
+        let drop = expose_drop_point(&jwm, 1);
+        assert!(jwm.start_expose_press(&mut backend, windows[0], [400., 350.]));
+        jwm.move_expose_pointer(&mut backend, drop);
+        jwm.release_expose_press(&mut backend, drop).unwrap();
+        assert!(jwm.features.expose_active);
+        assert!(backend.expose_windows.is_empty());
+        assert_eq!(jwm.state.clients[clients[0]].state.tags, 2);
+        assert_eq!(jwm.expose_search_total(), 1);
+        // A later return to the active tag cannot admit a retired identity.
+        jwm.state.clients[clients[0]].state.tags = 1;
+        assert!(jwm.edit_expose_search(&mut backend, keys::KEY_Escape, Mods::empty()));
+        assert_eq!(backend.expose_windows, [windows[1]]);
+    }
+
+    #[test]
+    fn clicking_the_search_field_keeps_the_grid_open_and_lets_m_enter_text() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(2);
+        let windows = backend.expose_windows.clone();
+        jwm.state.clients[clients[0]].name = "Mercury".into();
+        jwm.state.clients[clients[1]].name = "Venus".into();
+        let font = crate::backend::compositor_font::ui_font_pixel_size(
+            crate::config::CONFIG.load().system_ui_font(),
+        );
+        let bar = crate::backend::compositor_common::expose::search::SearchBar::new(
+            [0., 0., 1280., 800.],
+            font,
+        )
+        .unwrap();
+        let [x, y, w, h] = bar.rect;
+        let point = [x + w * 0.5, y + h * 0.5];
+        assert!(jwm.intercept_expose_press(&mut backend, 1, point));
+        jwm.release_expose_press(&mut backend, point).unwrap();
+        assert!(jwm.features.expose_active);
+        assert_eq!(backend.expose_windows, windows);
+        assert!(jwm.edit_expose_search(&mut backend, keys::KEY_m, Mods::empty()));
+        assert_eq!(backend.expose_windows, [windows[0]]);
+    }
+
+    #[test]
+    fn escape_cancels_the_search_drag_before_clearing_its_query() {
+        let (mut jwm, mut backend, clients) = expose_drag_fixture(2);
+        let window = backend.expose_windows[0];
+        jwm.state.clients[clients[0]].name = "Alpha".into();
+        jwm.state.clients[clients[1]].name = "Beta".into();
+        enter_expose_query(&mut jwm, &mut backend, "alpha");
+        let drop = expose_drop_point(&jwm, 1);
+        assert!(jwm.start_expose_press(&mut backend, window, [400., 350.]));
+        jwm.move_expose_pointer(&mut backend, drop);
+        assert!(!jwm.edit_expose_search(&mut backend, keys::KEY_Escape, Mods::empty()));
+        assert!(
+            jwm.expose_transfer_key(&mut backend, keys::KEY_Escape, Mods::empty(), false)
+                .unwrap()
+        );
+        assert!(jwm.expose_search_has_query());
+        assert!(jwm.features.expose_active);
+        jwm.release_expose_press(&mut backend, drop).unwrap();
+        assert_eq!(jwm.state.clients[clients[0]].state.tags, 1);
+        assert!(jwm.edit_expose_search(&mut backend, keys::KEY_Escape, Mods::empty()));
+        assert!(!jwm.expose_search_has_query());
+        assert!(jwm.features.expose_active);
+        assert_eq!(backend.expose_windows.len(), 2);
     }
 
     #[test]

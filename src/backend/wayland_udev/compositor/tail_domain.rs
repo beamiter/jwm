@@ -374,6 +374,7 @@ impl WaylandCompositor {
             // domain, stage and (absent) blocker, so they count as it: the
             // gate stays the conservative superset it promises to be.
             system_ui: self.system_ui.is_some()
+                || self.dock_group.is_some()
                 || self.system_ui_dismiss.is_some()
                 || !self.monitor_shades.is_empty(),
             recording_region_overlay: self.recording_region_overlay.is_some()

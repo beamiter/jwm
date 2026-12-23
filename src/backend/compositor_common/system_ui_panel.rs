@@ -1067,6 +1067,8 @@ pub(crate) fn lock_card_origin(viewport: Rect, panel_w: f32, panel_h: f32) -> [f
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct HitGeometry {
     panel: Rect,
+    /// Actual visible card rectangles of the submitted MRU page.
+    switcher: Option<[Rect; super::switcher_cards::MAX_CARDS]>,
     items: Option<Rect>,
     row_height: f32,
     rows: usize,
@@ -1108,6 +1110,18 @@ pub(crate) enum Hit {
 }
 
 impl HitGeometry {
+    pub(crate) fn for_switcher(geometry: &super::switcher_cards::Geometry) -> Self {
+        let mut hit = Self::new(
+            geometry.panel,
+            &PanelContents::default(),
+            geometry.cards.len(),
+        );
+        hit.switcher = Some(std::array::from_fn(|i| {
+            geometry.cards.get(i).map_or([0.; 4], |card| card.rect)
+        }));
+        hit
+    }
+
     #[must_use]
     pub(crate) fn new(panel: Rect, contents: &PanelContents, rows: usize) -> Self {
         let pad = card_pad(panel[2]);
@@ -1129,6 +1143,7 @@ impl HitGeometry {
         });
         Self {
             panel,
+            switcher: None,
             items,
             row_height: contents.row_height,
             rows,
@@ -1229,6 +1244,12 @@ impl HitGeometry {
                 Some(frame) if contains(frame, x, y) => Hit::Preview,
                 _ => Hit::Outside,
             };
+        }
+        if let Some(cards) = self.switcher {
+            return cards
+                .iter()
+                .position(|&rect| contains(rect, x, y))
+                .map_or(Hit::Panel, |i| Hit::Item(i, 0.));
         }
         if let Some(buttons) = self.preview_buttons
             && let Some(action) = buttons.hit(x, y)
@@ -3041,9 +3062,39 @@ mod query_clear_tests {
     }
 
     #[test]
+    fn switcher_hit_follows_painted_cards_and_never_activates_the_gutters() {
+        use crate::backend::compositor_common::switcher_cards;
+        for viewport in [
+            [-1280., 0., 1280., 800.],
+            [0., 0., 740., 650.],
+            [0., 0., 380., 650.],
+        ] {
+            let count = switcher_cards::capacity(viewport[2]);
+            let geometry = switcher_cards::geometry(viewport, count).unwrap();
+            let hit = HitGeometry::for_switcher(&geometry);
+            for card in &geometry.cards {
+                let [x, y, w, h] = card.rect;
+                assert_eq!(
+                    hit.hit_test(f64::from(x + w * 0.5), f64::from(y + h * 0.5)),
+                    Hit::Item(card.index, 0.)
+                );
+                assert_eq!(
+                    hit.hit_test(f64::from(x + w + 1.), f64::from(y + h * 0.5)),
+                    Hit::Panel
+                );
+            }
+            assert_eq!(
+                hit.hit_test(f64::from(viewport[0]), f64::from(viewport[1])),
+                Hit::Outside
+            );
+        }
+    }
+
+    #[test]
     fn clear_target_is_opt_in_and_works_without_results() {
         let geometry = HitGeometry {
             panel: [0.0, 0.0, 200.0, 100.0],
+            switcher: None,
             items: None,
             row_height: 0.0,
             rows: 0,

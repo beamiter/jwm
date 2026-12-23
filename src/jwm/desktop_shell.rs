@@ -1,5 +1,7 @@
 //! One shared sidebar host per compositor session. Its lifetime, IPC snapshot
 //! and role registry do not depend on the selected top-bar frontend.
+mod dock_hover;
+
 use std::collections::{HashMap, HashSet};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -43,6 +45,7 @@ pub(crate) struct ShellPanel {
 #[derive(Default)]
 pub(crate) struct DesktopShellSupervisor {
     child: Option<Child>,
+    hover: Option<dock_hover::Lease>,
     started: Option<Instant>,
     heartbeat: Option<Instant>,
     next_health: Option<Instant>,
@@ -244,10 +247,12 @@ impl Jwm {
                 .next_legacy_scan
                 .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
         });
-        match (host, legacy) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (left, right) => left.or(right),
-        }
+        let hover = self
+            .desktop_shell
+            .hover
+            .as_ref()
+            .map(|lease| lease.until.saturating_duration_since(now));
+        host.into_iter().chain(legacy).chain(hover).min()
     }
 
     pub(crate) fn ensure_desktop_shell_running(&mut self, backend: &mut dyn Backend, now: Instant) {
@@ -330,6 +335,7 @@ impl Jwm {
                     .failed(now, format!("host spawn failed: {error}")),
             }
         }
+        self.reconcile_dock_hover(backend, now);
         if before && !self.desktop_shell.reserves_space() {
             let monitors = self
                 .state
@@ -622,6 +628,9 @@ impl Jwm {
         self.synchronize_desktop_shell_output_identities();
         if args["output_identity"].as_u64() != Some(self.desktop_shell_output_identity(key)) {
             return IpcResponse::err("stale desktop shell output identity");
+        }
+        if args["name"].as_str() == Some("preview_task") && args.get("command").is_none() {
+            return self.dock_hover_action(backend, key, &args["args"]);
         }
         let command: Option<WmCommand> = match args
             .get("command")

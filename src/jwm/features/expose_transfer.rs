@@ -24,6 +24,7 @@ pub(super) struct Source {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Gesture {
+    SearchInput,
     ClickTag(usize),
     Pointer {
         source: Source,
@@ -169,10 +170,39 @@ impl Jwm {
         true
     }
 
-    pub(crate) fn intercept_expose_press(&mut self, button: u8, point: [f32; 2]) -> bool {
+    pub(crate) fn intercept_expose_press(
+        &mut self,
+        backend: &mut dyn Backend,
+        button: u8,
+        point: [f32; 2],
+    ) -> bool {
         let grid = &self.features.expose_client_keys;
-        if grid.transfer.is_some() {
+        if grid.transfer.is_some() || grid.decision.is_some() {
             return true;
+        }
+        let (w, h) = backend
+            .compositor_expose_size()
+            .unwrap_or((self.s_w as u32, self.s_h as u32));
+        let font =
+            crate::backend::compositor_font::ui_font_pixel_size(CONFIG.load().system_ui_font());
+        if let Some(bar) = crate::backend::compositor_common::expose::search::SearchBar::new(
+            [0., 0., w as f32, h as f32],
+            font,
+        ) {
+            let [x, y, w, h] = bar.rect;
+            if point[0] >= x && point[0] < x + w && point[1] >= y && point[1] < y + h {
+                if button == 1 {
+                    if let Some(search) = &mut self.features.expose_client_keys.search {
+                        if !search.editing && search.query.is_empty() {
+                            search.origin = backend.compositor_expose_selected();
+                        }
+                        search.editing = true;
+                    }
+                    self.features.expose_client_keys.transfer = Some(Gesture::SearchInput);
+                    self.publish_expose_search(backend);
+                }
+                return true;
+            }
         }
         if let Some(shelf) = &grid.shelf
             && tags_grid::panel_contains(&shelf.geometry, point[0], point[1])
@@ -246,6 +276,9 @@ impl Jwm {
         point: [f32; 2],
     ) -> Result<()> {
         match self.features.expose_client_keys.transfer {
+            Some(Gesture::SearchInput) => {
+                self.cancel_expose_transfer(backend);
+            }
             None | Some(Gesture::Keyboard { .. }) => {}
             Some(Gesture::ClickTag(index)) => {
                 self.cancel_expose_transfer(backend);
@@ -294,6 +327,16 @@ impl Jwm {
             return Ok(());
         }
         self.move_client_to_monitor_tag(backend, source.key, monitor, mask)?;
+        if self.live_expose_client(source.window).is_none() {
+            self.retire_expose_search_window(source.window);
+        }
+        if self.expose_search_has_query() {
+            self.refresh_expose_search(backend);
+            if !self.expose_search_has_windows() {
+                return self.apply_expose_action(backend, expose_plan::plan_escape());
+            }
+            return Ok(());
+        }
         // Keep the published order even after arrange changes the stack.
         // An active tag on a different display may keep the moved client visible.
         let windows =

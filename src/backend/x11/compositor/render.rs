@@ -2283,6 +2283,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let geometry = grid_layout::grid_geometry(viewport, grid.cells.len(), grid.cols);
         let [panel_x, panel_y, panel_w, panel_h] = geometry.panel;
         let accent = self.border_gradient_color_a;
+        let drag_target = grid.drag.as_ref().and_then(|drag| drag.target);
         let scrim_a = self.overlay_scrim_envelope(panel_w, panel_h);
 
         // The grid repaints on every client damage and every pointer motion
@@ -2461,17 +2462,70 @@ impl<C: CompositorConnection> Compositor<C> {
                         1.6,
                         [accent[0], accent[1], accent[2], 0.75],
                     );
+                    let width = (cell_rect[2] * 0.22)
+                        .clamp(8., 38.)
+                        .min(cell_rect[2] - 4.)
+                        .max(0.);
+                    self.sysui_fill_rounded(
+                        cell_rect[0] + (cell_rect[2] - width) * 0.5,
+                        cell_rect[1] + cell_rect[3] - 5.,
+                        width,
+                        2.,
+                        1.,
+                        accent,
+                    );
                 }
-                if selected {
-                    // The gate: an accent ring around the cell being shown.
+                if selected || drag_target == Some(index) {
+                    // The destination keeps a stronger ring while a window is held.
                     self.sysui_stroke_rounded(
                         cell_rect[0] - 2.0,
                         cell_rect[1] - 2.0,
                         cell_rect[2] + 4.0,
                         cell_rect[3] + 4.0,
                         film::cell_radius(cell_rect[2], cell_rect[3]) + lw.min(2.0),
-                        1.8,
+                        if drag_target == Some(index) { 2.6 } else { 1.8 },
                         [accent[0], accent[1], accent[2], 0.95],
+                    );
+                }
+            }
+
+            if let Some((source, destination)) = grid_layout::drag_frames(grid, &geometry) {
+                if let Some(rect) = destination {
+                    if let Some(window) = grid_layout::drag_preview(grid)
+                        && u32::try_from(window.raw())
+                            .ok()
+                            .and_then(|raw| self.windows.get(&raw))
+                            .is_some_and(|texture| {
+                                !texture.fading_out && !texture.native_lifetime_ended
+                            })
+                    {
+                        // Preview uses the same live-only identity and shared
+                        // destination rectangle as the other compositors.
+                        let live = crate::backend::api::LiveTagsCell {
+                            cell: 0,
+                            windows: vec![(window, [0., 0., 1., 1.])],
+                        };
+                        self.render_tags_grid_live_cell(proj, rect, &live, line, 1.);
+                    }
+                }
+                self.sysui_stroke_rounded(
+                    source[0],
+                    source[1],
+                    source[2],
+                    source[3],
+                    film::window_radius(source[2], source[3]),
+                    1.8,
+                    UiPalette::faded(accent, 0.85),
+                );
+                if let Some(rect) = destination {
+                    self.sysui_stroke_rounded(
+                        rect[0],
+                        rect[1],
+                        rect[2],
+                        rect[3],
+                        film::window_radius(rect[2], rect[3]),
+                        2.2,
+                        accent,
                     );
                 }
             }
@@ -3053,6 +3107,87 @@ impl<C: CompositorConnection> Compositor<C> {
         self.needs_render = true;
     }
 
+    unsafe fn paint_switcher_cards(
+        &mut self,
+        proj: &[f32; 16],
+        overlay: &crate::backend::api::SystemUiOverlay,
+        strip: &crate::backend::api::SwitcherCards,
+        geometry: &crate::backend::compositor_common::switcher_cards::Geometry,
+        style: &panel::ControlStyle<'_>,
+    ) {
+        unsafe {
+            let Some((labels, _, _)) = self.sysui_textures[2] else {
+                self.gl.bind_vertex_array(None);
+                self.gl.use_program(None);
+                return;
+            };
+            self.system_ui_hit_geometry = Some(panel::HitGeometry::for_switcher(geometry));
+            for control in geometry.controls(overlay, style, self.system_ui_hovered) {
+                self.paint_panel_control(control);
+            }
+            for (card, entry) in geometry.cards.iter().zip(&strip.cards) {
+                let Some(window) = entry.window else { continue };
+                let source = u32::try_from(window.raw()).ok().and_then(|id| {
+                    self.minimized_render_source(id, ThumbnailPurpose::HoverPreview)
+                });
+                if let Some(source) = source
+                    && let Some(image) = panel::letterbox(card.preview, source.width, source.height)
+                {
+                    self.paint_system_ui_preview(proj, source, image, 1.);
+                }
+            }
+            for control in geometry.foreground(overlay, style) {
+                self.paint_panel_control(control);
+            }
+            if let Some(target) = overlay.selected.and_then(|index| geometry.indicator(index)) {
+                let indicator = self.system_ui_highlight.advance_panel(
+                    std::time::Instant::now(),
+                    target,
+                    crate::config::CONFIG.load().motion_enabled(),
+                    true,
+                );
+                self.needs_render |= self.system_ui_highlight.animating(target);
+                self.paint_panel_control(panel::Control {
+                    rect: indicator,
+                    radius: indicator[3] * 0.5,
+                    fill: style.accent,
+                    stroke: None,
+                });
+            }
+            self.gl.use_program(Some(self.hud_text_program));
+            self.gl.uniform_matrix_4_f32_slice(
+                self.hud_text_uniforms.projection.as_ref(),
+                false,
+                proj,
+            );
+            self.gl
+                .uniform_1_i32(self.hud_text_uniforms.texture.as_ref(), 0);
+            self.gl
+                .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), 1.);
+            self.gl.active_texture(glow::TEXTURE0);
+            let draw = |texture, [x, y, w, h]: panel::Rect| {
+                self.gl
+                    .uniform_4_f32(self.hud_text_uniforms.rect.as_ref(), x, y, w, h);
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            };
+            draw(labels, geometry.panel);
+            if let Some(icons) = self.system_ui_row_icons.as_deref() {
+                for (card, entry) in geometry.cards.iter().zip(&strip.cards) {
+                    if entry.window.is_some()
+                        && let Some(path) = icons.get(card.index).and_then(|p| p.as_deref())
+                        && let Some(&(tex, w, h)) = self.system_ui_row_icon_cache.get(path)
+                        && let Some(rect) = panel::letterbox(card.icon, w as f32, h as f32)
+                    {
+                        draw(tex, rect);
+                    }
+                }
+            }
+            self.gl.bind_vertex_array(None);
+            self.gl.use_program(None);
+        }
+    }
+
     /// The list-card panel of the system UI: sections, the selection pill and
     /// hover cue, the scrollbar, and the launcher/switcher row icons. The
     /// filmstrip and the tags grid branch off in
@@ -3116,7 +3251,12 @@ impl<C: CompositorConnection> Compositor<C> {
         // backdrop; every other panel drops out of the bar like the OSD.
         let dock = self.island_dock_in(viewport);
         let motion_enabled = crate::config::CONFIG.load().motion_enabled();
-        let (panel_w, panel_h, radius_top, radius, content_a) = if overlay.locked {
+        let switcher = overlay.switcher_geometry(viewport);
+        let (panel_w, panel_h, radius_top, radius, content_a) = if let Some(geo) = &switcher {
+            // A held chord can finish on its first frame. Open at the
+            // final hit geometry and animate only the selection marker.
+            (geo.panel[2], geo.panel[3], radius, radius, 1.)
+        } else if overlay.locked {
             (panel_w, panel_h, radius, radius, 1.0)
         } else {
             let (w, h) = self.system_ui_island.advance_with_motion(
@@ -3136,7 +3276,9 @@ impl<C: CompositorConnection> Compositor<C> {
             let opened = (w / panel_w.max(1.0)).clamp(0.0, 1.0);
             (w, h, r_top, r, opened * opened)
         };
-        let (x, y) = if overlay.locked {
+        let (x, y) = if let Some(geo) = &switcher {
+            (geo.panel[0], geo.panel[1])
+        } else if overlay.locked {
             let [ox, oy] = panel::lock_card_origin(viewport, panel_w, panel_h);
             (ox, oy)
         } else {
@@ -3281,6 +3423,16 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.ui_fill_island(
                     proj, ui, x, y, panel_w, panel_h, radius, radius_top, panel_fill, 1.0,
                 );
+            }
+
+            if let (Some(geometry), Some(strip)) = (&switcher, overlay.switcher.as_ref()) {
+                let style = panel::ControlStyle {
+                    ui,
+                    accent,
+                    opacity: 1.,
+                };
+                self.paint_switcher_cards(proj, overlay, strip, geometry, &style);
+                return;
             }
 
             let card = [x, y, panel_w, panel_h];
@@ -5211,7 +5363,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.screenshot_freeze_pending,
                 self.screenshot_freeze_fbo.is_some(),
             )
-            || self.system_ui.is_some()
+            || self.system_ui.is_some() || self.dock_group.is_some()
             || self.system_ui_dismiss.is_some()
             || self.window_reflow.is_animating()
             || self.eva_overlay.visible() || self.companion_node.is_some()
@@ -5584,6 +5736,149 @@ impl<C: CompositorConnection> Compositor<C> {
             // entry for a later retry and let the bar's icon remain visible.
             ThumbnailSource::CpuSnapshot | ThumbnailSource::Placeholder => None,
         }
+    }
+
+    fn render_dock_group(&mut self, projection: &[f32; 16]) {
+        if self.dock_group.is_none() {
+            for (_, texture, _, _) in self.dock_group_labels.drain(..) {
+                unsafe {
+                    self.gl.delete_texture(texture);
+                }
+            }
+        }
+        if self.system_ui.is_some() {
+            return;
+        }
+        let Some(group) = self.dock_group.take() else {
+            return;
+        };
+        let Some((frame, cards)) = crate::backend::compositor_common::dock_group::frames(&group)
+        else {
+            self.dock_group = Some(group);
+            return;
+        };
+        let ui = ui_theme::palette();
+        let config = crate::config::CONFIG.load();
+        let font = config.system_ui_font();
+        let width = cards.first().map_or(160, |r| (r[2] - 12.).max(1.) as u32);
+        use crate::backend::compositor_common::dock_group;
+        let label_px = dock_group::label_size(font);
+        if dock_group::labels_changed(
+            self.dock_group_label_style.as_ref(),
+            width,
+            font,
+            &ui,
+            self.dock_group_labels.iter().map(|item| item.0.as_str()),
+            &group,
+        ) {
+            self.dock_group_label_style = Some(dock_group::LabelStyle::new(width, font, &ui));
+            for (_, texture, _, _) in self.dock_group_labels.drain(..) {
+                unsafe {
+                    self.gl.delete_texture(texture);
+                }
+            }
+            for item in &group.windows {
+                let (pixels, w, h) = dock_group::raster_label(&item.title, font, width, &ui);
+                unsafe {
+                    let Ok(texture) = self.gl.create_texture() else {
+                        // Keep a missing slot so the next title cannot shift.
+                        self.dock_group_label_style = None;
+                        break;
+                    };
+                    self.gl.active_texture(glow::TEXTURE0);
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    self.gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MIN_FILTER,
+                        glow::LINEAR as i32,
+                    );
+                    self.gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MAG_FILTER,
+                        glow::LINEAR as i32,
+                    );
+                    self.gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA as i32,
+                        w as i32,
+                        h as i32,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&pixels)),
+                    );
+                    self.dock_group_labels
+                        .push((item.title.clone(), texture, w, h));
+                }
+            }
+        }
+        let mut backing = ui.panel;
+        backing[3] = 0.96;
+        let mut inner = ui.field;
+        inner[3] = 0.98;
+        let accent = ui.panel_accent(UiPalette::configured_accent(&config));
+        unsafe {
+            // The prior Dock pass releases the quad, including on frames
+            // where no regular window geometry was submitted.
+            self.gl.bind_vertex_array(Some(self.quad_vao));
+            self.ui_fill_island(
+                projection, &ui, frame[0], frame[1], frame[2], frame[3], 16., 16., backing, 1.,
+            );
+            for (i, (item, rect)) in group.windows.iter().zip(cards).enumerate() {
+                if i == group.selected {
+                    self.ui_fill_island(
+                        projection,
+                        &ui,
+                        rect[0] - 2.,
+                        rect[1] - 2.,
+                        rect[2] + 4.,
+                        rect[3] + 4.,
+                        10.,
+                        10.,
+                        accent,
+                        1.,
+                    );
+                }
+                self.ui_fill_island(
+                    projection, &ui, rect[0], rect[1], rect[2], rect[3], 8., 8., inner, 1.,
+                );
+                let source = self.minimized_render_source(
+                    item.window.raw() as u32,
+                    ThumbnailPurpose::HoverPreview,
+                );
+                let label_h = self
+                    .dock_group_labels
+                    .get(i)
+                    .map_or(label_px + 12., |x| x.3 as f32);
+                let image_frame = dock_group::image_frame(rect, label_h);
+                if let Some(source) = source
+                    && let Some(image) = panel::letterbox(image_frame, source.width, source.height)
+                {
+                    self.paint_system_ui_preview(projection, source, image, 1.);
+                }
+                if let Some((texture, w, h)) = self
+                    .dock_group_labels
+                    .get(i)
+                    .map(|(_, texture, w, h)| (*texture, *w, *h))
+                {
+                    let label = MinimizedRenderSource {
+                        texture,
+                        width: w as f32,
+                        height: h as f32,
+                        has_alpha: true,
+                        uv_rect: [0., 0., 1., 1.],
+                    };
+                    let Some(label_rect) = dock_group::label_frame(rect, w, h) else {
+                        continue;
+                    };
+                    self.paint_system_ui_preview(projection, label, label_rect, 1.);
+                }
+            }
+            self.gl.bind_vertex_array(None);
+            self.gl.use_program(None);
+        }
+        self.dock_group = Some(group);
     }
 
     fn render_dock_preview(&mut self, projection: &[f32; 16]) {
@@ -6445,7 +6740,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     self.expose_active,
                     !self.expose_entries.is_empty(),
                 ),
-                self.dock_preview.is_some(),
+                self.dock_preview.is_some() || self.dock_group.is_some(),
                 self.system_ui.is_some(),
             );
         let native_loss_purge = self.unredirected_window.is_none()
@@ -6505,7 +6800,7 @@ impl<C: CompositorConnection> Compositor<C> {
             || self.toast_stack.needs_frames(std::time::Instant::now())
             || self.osd_slot.needs_frames(std::time::Instant::now())
             || self.eva_overlay.needs_frame(std::time::Instant::now())
-            || self.system_ui.is_some()
+            || self.system_ui.is_some() || self.dock_group.is_some()
             || self.system_ui_dismiss.is_some()
             || self.window_reflow.is_animating()
             || explicit_render;
@@ -8673,6 +8968,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
         self.render_minimized_dock_items(&proj);
         self.render_dock_preview(&proj);
+        self.render_dock_group(&proj);
 
         // === Pass 3c: Window tab bars ===
         if self.window_tabs_enabled && !self.window_groups.is_empty() {
@@ -9004,7 +9300,7 @@ impl<C: CompositorConnection> Compositor<C> {
         }
 
         // === Pass 5f: Expose/Mission Control overlay ===
-        if !self.expose_entries.is_empty() {
+        if self.expose_active || !self.expose_entries.is_empty() {
             self.render_expose(&proj);
         }
 

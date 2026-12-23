@@ -44,14 +44,23 @@ pub(crate) fn release_commit_mods() -> Mods {
 /// Use the same modifiers that own the gesture, even when the user has
 /// rebound the switcher. Releasing any of several held modifiers commits.
 pub(crate) fn keyboard_hint(held: Mods) -> String {
-    let release = match held & release_commit_mods() {
-        Mods::ALT => "Release Alt",
-        Mods::SUPER => "Release Super",
-        Mods::CONTROL => "Release Ctrl",
-        mods if mods.is_empty() => "Enter",
-        _ => "Release a modifier",
+    let release = release_label(held);
+    let release = if release == "Enter" {
+        "Enter".into()
+    } else {
+        format!("Release {release}")
     };
     format!("1–9  select   {release}  switch    Del  close    Esc  cancel")
+}
+
+pub(crate) fn release_label(held: Mods) -> &'static str {
+    match held & release_commit_mods() {
+        Mods::ALT => "Alt",
+        Mods::SUPER => "Super",
+        Mods::CONTROL => "Ctrl",
+        mods if mods.is_empty() => "Enter",
+        _ => "a modifier",
+    }
 }
 
 /// Which modifier a released key stands for, when it is one the gesture can
@@ -133,6 +142,19 @@ pub(crate) fn release_commits(
 }
 
 /// What a button press over the open switcher panel does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitcherDecision {
+    Key {
+        keycode: u8,
+        commit: bool,
+    },
+    Pointer {
+        button: u8,
+        target: Option<(u64, ClientKey)>,
+    },
+}
+
+/// One physical decision retains the modal grab through its release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SwitcherPress {
     /// Button 1: commit the row under the pointer, or cancel when the press
@@ -257,6 +279,39 @@ pub(crate) fn commit_disposition<T: Copy>(
 }
 
 impl SystemUiState {
+    pub(crate) fn switcher_decision(&self) -> Option<SwitcherDecision> {
+        match self {
+            Self::ListPanel {
+                kind: super::system_ui::ListKind::SwitcherCards { decision, .. },
+                ..
+            } => *decision,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_switcher_decision(&mut self, next: Option<SwitcherDecision>) -> bool {
+        if let Self::ListPanel {
+            kind: super::system_ui::ListKind::SwitcherCards { decision, .. },
+            ..
+        } = self
+        {
+            *decision = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn select_switcher_card_target(&mut self, visual_row: usize) -> Option<(u64, ClientKey)> {
+        self.switcher_card_rows()?;
+        self.visible_row_target(visual_row)?;
+        // The pointer and numbered badges refer to the same frozen page.
+        // General list selection resumes keyboard following and would move
+        // the page when clicking its first card from the selected tail.
+        self.select_switcher_row(visual_row);
+        self.selected_switcher_target()
+    }
+
     /// Point at a numbered window without committing. Keep the displayed
     /// page steady: otherwise pressing 1 after End could scroll the list up
     /// and a repeated key would select a different window each time.
@@ -325,7 +380,346 @@ impl SystemUiState {
     }
 }
 
+/// A title stays a single bounded line even when a client supplied control
+/// characters or many paragraphs. Layout still performs pixel-width fitting.
+fn card_label(value: &str, limit: usize) -> String {
+    let mut label = String::new();
+    let mut space = false;
+    let mut count = 0;
+    for ch in value.chars() {
+        if ch.is_whitespace() {
+            space = !label.is_empty();
+        } else if !ch.is_control() {
+            if space {
+                if count == limit {
+                    break;
+                }
+                label.push(' ');
+                count += 1;
+                space = false;
+            }
+            if count == limit {
+                break;
+            }
+            label.push(ch);
+            count += 1;
+        }
+    }
+    label.trim_end().to_owned()
+}
+
+/// Unknown applications each retain their own identity. Class and instance
+/// namespaces are distinct, matching the existing application switcher scope.
+fn card_application(class: &str, instance: &str, window: u64) -> String {
+    let class = class.trim();
+    let instance = instance.trim();
+    if !class.is_empty() && !class.eq_ignore_ascii_case("unknown") {
+        format!("class:{}", class.to_ascii_lowercase())
+    } else if !instance.is_empty() && !instance.eq_ignore_ascii_case("unknown") {
+        format!("instance:{}", instance.to_ascii_lowercase())
+    } else {
+        format!("window:{window}")
+    }
+}
+
 impl Jwm {
+    /// Retain X11's keyboard grab until its closing key receives key-up.
+    /// A fresh operation cancels an older unfinished key decision.
+    pub(crate) fn switcher_key_decision(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+        keycode: u8,
+        keysym: u32,
+        repeat: bool,
+    ) -> bool {
+        if self.features.system_ui.switcher_card_rows().is_none() {
+            return false;
+        }
+        match self.features.system_ui.switcher_decision() {
+            Some(SwitcherDecision::Pointer { button, .. }) => {
+                if keysym == keys::KEY_Escape {
+                    self.features.system_ui.set_switcher_decision(Some(
+                        SwitcherDecision::Pointer {
+                            button,
+                            target: None,
+                        },
+                    ));
+                }
+                return true;
+            }
+            Some(SwitcherDecision::Key { keycode: held, .. }) if repeat || held == keycode => {
+                return true;
+            }
+            Some(_) => {
+                self.features.system_ui.set_switcher_decision(None);
+            }
+            None => {}
+        }
+        if !repeat
+            && backend.key_ops().modal_key_release_needs_grab()
+            && matches!(
+                keysym,
+                keys::KEY_Escape | keys::KEY_Return | keys::KEY_KP_Enter
+            )
+        {
+            self.features
+                .system_ui
+                .set_switcher_decision(Some(SwitcherDecision::Key {
+                    keycode,
+                    commit: keysym != keys::KEY_Escape,
+                }));
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn switcher_decision_release(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+        keycode: u8,
+    ) -> bool {
+        match self.features.system_ui.switcher_decision() {
+            Some(SwitcherDecision::Key {
+                keycode: held,
+                commit,
+            }) if held == keycode => {
+                self.features.system_ui.set_switcher_decision(None);
+                if commit {
+                    if let Err(error) = self.commit_window_switcher(backend) {
+                        log::error!("Window switcher commit failed: {error}");
+                    }
+                } else {
+                    self.cancel_window_switcher(backend);
+                }
+                true
+            }
+            // A modifier can be released while a card or closing key remains
+            // held. Its release cannot commit a second, unrelated selection.
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub(crate) fn switcher_pointer_decision(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+        button: u8,
+    ) -> bool {
+        use crate::backend::api::SystemUiHitTarget;
+        if self.features.system_ui.switcher_card_rows().is_none() {
+            return false;
+        }
+        if let Some(SwitcherDecision::Pointer { button: held, .. }) =
+            self.features.system_ui.switcher_decision()
+        {
+            if button == 3 {
+                self.features
+                    .system_ui
+                    .set_switcher_decision(Some(SwitcherDecision::Pointer {
+                        button: held,
+                        target: None,
+                    }));
+            }
+            // The first press keeps ownership. A second button or wheel
+            // cannot close a different client while that decision is held.
+            return true;
+        }
+        if !matches!(button, 1 | 3) {
+            return false;
+        }
+        let target = if button == 1 {
+            let (x, y) = self.last_mouse_root;
+            match backend.compositor_system_ui_hit_test(x, y) {
+                SystemUiHitTarget::Item(row, _) => self
+                    .features
+                    .system_ui
+                    .select_switcher_card_target(row)
+                    .filter(|&(window, key)| self.live_switcher_client(window, key).is_some()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.features
+            .system_ui
+            .set_switcher_decision(Some(SwitcherDecision::Pointer { button, target }));
+        self.sync_system_ui(backend);
+        true
+    }
+
+    pub(crate) fn release_switcher_pointer(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+        button: u8,
+    ) -> bool {
+        use crate::backend::api::SystemUiHitTarget;
+        let Some(SwitcherDecision::Pointer {
+            button: held,
+            target,
+        }) = self.features.system_ui.switcher_decision()
+        else {
+            return false;
+        };
+        if held != button {
+            return true;
+        }
+        self.features.system_ui.set_switcher_decision(None);
+        let (x, y) = self.last_mouse_root;
+        let hit =
+            if let SystemUiHitTarget::Item(row, _) = backend.compositor_system_ui_hit_test(x, y) {
+                self.features.system_ui.select_switcher_card_target(row)
+            } else {
+                None
+            };
+        if target.is_some() && target == hit {
+            if let Err(error) = self.commit_window_switcher(backend) {
+                log::error!("Window switcher pointer commit failed: {error}");
+            }
+        } else {
+            self.cancel_window_switcher(backend);
+        }
+        true
+    }
+
+    /// Refresh only the frozen keyboard card rows. A replaced or ineligible
+    /// instance loses every metadata channel, including the ordinary-list
+    /// fallback and asynchronously decoded application icon.
+    pub(crate) fn refresh_switcher_metadata(&mut self) {
+        if self.touchpad_switcher_active() {
+            return;
+        }
+        let Some((_, rows, _)) = self.features.system_ui.switcher_card_rows() else {
+            return;
+        };
+        let updates: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                match row.data {
+                    RowData::WindowSwitcher { window, client_key } => self
+                        .live_switcher_client(window, client_key)
+                        .and_then(|key| {
+                            let client = self.state.clients.get(key)?;
+                            let monitor = self.state.monitors.get(client.mon?)?;
+                            let entry = SwitcherEntry {
+                                window,
+                                client_key: key,
+                                title: client.name.clone(),
+                                class: client.class.clone(),
+                                instance: client.instance.clone(),
+                                monitor: monitor.num,
+                                on_selected_monitor: client.mon == self.state.sel_mon,
+                                minimized: client.state.is_hidden,
+                            };
+                            Some((switcher_row(&entry), switcher_row_icon(&entry)))
+                        }),
+                    _ => None,
+                }
+                .unwrap_or_else(|| ("Unavailable window".into(), None))
+            })
+            .collect();
+        if let SystemUiState::ListPanel {
+            rows, row_icons, ..
+        } = &mut self.features.system_ui
+        {
+            for (row, (text, _)) in rows.iter_mut().zip(&updates) {
+                if row.text != *text {
+                    row.text.clone_from(text);
+                }
+            }
+            let icons: Vec<_> = updates.into_iter().map(|(_, icon)| icon).collect();
+            if *row_icons != icons {
+                *row_icons = icons;
+            }
+        }
+    }
+
+    /// Project the frozen MRU IDs into the existing visible slice. A stale
+    /// managed instance receives an inert placeholder rather than another
+    /// window's pixels, title or application identity.
+    pub(crate) fn switcher_cards(&self) -> Option<crate::backend::api::SwitcherCards> {
+        use crate::backend::api::{SwitcherCard, SwitcherCards};
+        use std::collections::HashMap;
+        if self.touchpad_switcher_active() {
+            return None;
+        }
+        let (application_only, rows, visible) = self.features.system_ui.switcher_card_rows()?;
+        let mut counts = HashMap::<String, usize>::new();
+        let mut identities = Vec::with_capacity(rows.len());
+        for row in rows {
+            let identity = match row.data {
+                RowData::WindowSwitcher { window, client_key } => {
+                    self.live_switcher_client(window, client_key).map(|key| {
+                        let client = &self.state.clients[key];
+                        let app = card_application(&client.class, &client.instance, window);
+                        *counts.entry(app.clone()).or_default() += 1;
+                        (key, app)
+                    })
+                }
+                _ => None,
+            };
+            identities.push(identity);
+        }
+        let mut ordinals = HashMap::<&str, usize>::new();
+        let mut cards = Vec::with_capacity(visible.len());
+        for (index, identity) in identities.iter().enumerate() {
+            let ordinal = identity.as_ref().map_or(1, |(_, app)| {
+                let ordinal = ordinals.entry(app).or_default();
+                *ordinal += 1;
+                *ordinal
+            });
+            if !visible.contains(&index) {
+                continue;
+            }
+            let card = match identity {
+                Some((key, app)) => {
+                    let client = &self.state.clients[*key];
+                    let application = card_label(
+                        if client.class.trim().is_empty()
+                            || client.class.eq_ignore_ascii_case("unknown")
+                        {
+                            &client.instance
+                        } else {
+                            &client.class
+                        },
+                        80,
+                    );
+                    let title = card_label(&client.name, 200);
+                    SwitcherCard {
+                        window: Some(client.win),
+                        title: if title.is_empty() {
+                            application.clone()
+                        } else {
+                            title
+                        },
+                        application,
+                        other_screen: client
+                            .mon
+                            .filter(|&mon| Some(mon) != self.state.sel_mon)
+                            .map(|mon| self.state.monitors[mon].num),
+                        minimized: client.state.is_hidden,
+                        ordinal,
+                        count: counts[app],
+                    }
+                }
+                None => SwitcherCard {
+                    window: None,
+                    title: "Unavailable window".into(),
+                    application: String::new(),
+                    other_screen: None,
+                    minimized: false,
+                    ordinal: 1,
+                    count: 1,
+                },
+            };
+            cards.push(card);
+        }
+        Some(SwitcherCards {
+            cards,
+            application_only,
+            release: release_label(self.features.window_switcher_mods).into(),
+        })
+    }
+
     /// Focus, close and touchpad preview all act on a frozen row. The same
     /// client can move off-tag or onto a locked head while the gesture is
     /// open, so validate its current eligibility as well as its identity.
@@ -1066,6 +1460,340 @@ mod tests {
             .unwrap();
         assert_eq!(jwm.get_selected_client_key(), Some(other));
         assert!(!jwm.features.system_ui.is_active());
+    }
+
+    fn card_panel(count: u64, selected: usize, capacity: usize) -> SystemUiState {
+        let SystemUiState::ListPanel { rows, .. } = switcher_panel(count, selected) else {
+            unreachable!()
+        };
+        SystemUiState::switcher_with_icons(
+            ListKind::SwitcherCards {
+                application_only: false,
+                capacity,
+                decision: None,
+            },
+            rows,
+            Vec::new(),
+            selected,
+        )
+    }
+
+    #[test]
+    fn card_pages_pin_digits_to_the_visible_cards_and_resize_without_changing_selection() {
+        let mut panel = card_panel(20, 19, 3);
+        assert_eq!(panel.switcher_card_rows().unwrap().2, 17..20);
+        assert!(panel.select_switcher_row(0));
+        assert_eq!(selected_window(&panel), Some(17));
+        assert_eq!(panel.switcher_card_rows().unwrap().2, 17..20);
+        assert!(panel.select_switcher_row(2));
+        assert_eq!(selected_window(&panel), Some(19));
+        assert!(!panel.select_switcher_row(3));
+        assert_eq!(panel.switcher_card_rows().unwrap().2, 17..20);
+        panel.set_switcher_card_capacity(2);
+        assert_eq!(selected_window(&panel), Some(19));
+        assert_eq!(panel.switcher_card_rows().unwrap().2, 18..20);
+        panel.page_selection(-1);
+        assert_eq!(selected_window(&panel), Some(17));
+        assert_eq!(panel.switcher_card_rows().unwrap().2, 16..18);
+        assert!(panel.select_visible_row(0).is_some());
+        assert_eq!(selected_window(&panel), Some(16));
+        let SystemUiState::ListPanel { list_scroll, .. } = &mut panel else {
+            unreachable!()
+        };
+        *list_scroll = Some(4.35);
+        assert_eq!(panel.switcher_card_rows().unwrap().2, 4..6);
+        assert_eq!(panel.pointer_scroll_fraction(), 0.);
+        assert!(!panel.select_switcher_row(2));
+        assert!(panel.select_switcher_row(0));
+        assert_eq!(selected_window(&panel), Some(4));
+    }
+
+    #[test]
+    fn frozen_card_projection_keeps_mru_groups_and_rejects_stale_instances() {
+        use crate::backend::common_define::WindowId;
+        use crate::core::models::WMClient;
+        let mut backend = SnapshotBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        let mut add = |raw, class: &str, instance: &str, title: &str| {
+            let mut client = WMClient::new(WindowId::from_raw(raw));
+            client.mon = Some(monitor);
+            client.class = class.into();
+            client.instance = instance.into();
+            client.name = title.into();
+            client.state.tags = jwm.state.monitors[monitor].get_active_tags();
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, monitor);
+            key
+        };
+        let keys = [
+            add(10, "Editor", "first", "One\n document"),
+            add(11, "Browser", "second", "Browser"),
+            add(12, "EDITOR", "third", "Another"),
+            add(13, "unknown", "", "Unnamed A"),
+            add(14, "", "", "Unnamed B"),
+        ];
+        let _late = add(15, "Editor", "late", "Late application");
+        jwm.state.clients[keys[2]].state.is_hidden = true;
+        let rows = keys
+            .iter()
+            .map(|&key| {
+                let window = jwm.state.clients[key].win.raw();
+                ListRow {
+                    key: window.to_string(),
+                    text: "frozen row".into(),
+                    data: RowData::WindowSwitcher {
+                        window,
+                        client_key: key,
+                    },
+                }
+            })
+            .collect();
+        jwm.features.system_ui = SystemUiState::switcher_with_icons(
+            ListKind::SwitcherCards {
+                application_only: false,
+                capacity: 5,
+                decision: None,
+            },
+            rows,
+            Vec::new(),
+            0,
+        );
+        jwm.features.window_switcher_mods = Mods::SUPER;
+        let payload = jwm.switcher_cards().unwrap();
+        assert_eq!(payload.release, "Super");
+        assert!(!payload.application_only);
+        assert_eq!(
+            payload
+                .cards
+                .iter()
+                .map(|card| card.window.unwrap().raw())
+                .collect::<Vec<_>>(),
+            [10, 11, 12, 13, 14]
+        );
+        assert_eq!(payload.cards[0].title, "One document");
+        assert_eq!((payload.cards[0].ordinal, payload.cards[0].count), (1, 2));
+        assert_eq!((payload.cards[2].ordinal, payload.cards[2].count), (2, 2));
+        assert!(payload.cards[2].minimized);
+        assert_eq!(payload.cards[3].count, 1);
+        assert_eq!(payload.cards[4].count, 1);
+        jwm.state.clients.remove(keys[0]);
+        let mut replacement = WMClient::new(WindowId::from_raw(10));
+        replacement.mon = Some(monitor);
+        replacement.name = "New private window".into();
+        replacement.state.tags = jwm.state.monitors[monitor].get_active_tags();
+        let replacement = jwm.insert_client(replacement);
+        jwm.attach_to_monitor(replacement, monitor);
+        jwm.refresh_switcher_metadata();
+        let parts = jwm.features.system_ui.overlay_parts();
+        assert_eq!(parts.items[0], "Unavailable window");
+        assert!(parts.icons.as_ref().is_none_or(|icons| icons[0].is_none()));
+        let next = jwm.switcher_cards().unwrap();
+        assert_eq!(next.cards[0].window, None);
+        assert_eq!(next.cards[0].title, "Unavailable window");
+        assert!(next.cards[0].application.is_empty());
+        assert_eq!((next.cards[2].ordinal, next.cards[2].count), (1, 1));
+        assert_eq!(next.cards.len(), 5);
+        // Retag events invalidate every metadata path even without external
+        // IPC subscribers. The next flush retains the frozen position only.
+        jwm.system_ui_dirty = false;
+        jwm.state.clients[keys[2]].state.tags = 0;
+        jwm.refresh_launcher_window_location(keys[2]);
+        assert!(jwm.system_ui_dirty);
+        jwm.refresh_switcher_metadata();
+        let parts = jwm.features.system_ui.overlay_parts();
+        assert_eq!(parts.items[2], "Unavailable window");
+        assert!(parts.icons.as_ref().is_none_or(|icons| icons[2].is_none()));
+        assert_eq!(jwm.switcher_cards().unwrap().cards[2].window, None);
+    }
+
+    #[test]
+    fn keyboard_card_decision_keeps_release_ownership_until_the_matching_code() {
+        let mut backend = SnapshotBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        jwm.features.system_ui = card_panel(3, 1, 3);
+        jwm.features
+            .system_ui
+            .set_switcher_decision(Some(SwitcherDecision::Key {
+                keycode: 9,
+                commit: false,
+            }));
+        assert!(jwm.switcher_key_decision(&mut backend, 9, keys::KEY_Escape, true));
+        assert!(jwm.switcher_decision_release(&mut backend, 64));
+        assert!(jwm.features.system_ui.is_window_switcher());
+        assert!(jwm.switcher_decision_release(&mut backend, 9));
+        assert!(!jwm.features.system_ui.is_active());
+        assert!(!jwm.switcher_decision_release(&mut backend, 9));
+        jwm.features.system_ui = card_panel(3, 1, 3);
+        jwm.features
+            .system_ui
+            .set_switcher_decision(Some(SwitcherDecision::Key {
+                keycode: 9,
+                commit: false,
+            }));
+        assert!(!jwm.switcher_key_decision(&mut backend, 23, keys::KEY_Tab, false));
+        assert_eq!(jwm.features.system_ui.switcher_decision(), None);
+        assert!(!jwm.switcher_decision_release(&mut backend, 9));
+        assert!(jwm.features.system_ui.is_window_switcher());
+    }
+
+    #[test]
+    fn pointer_card_release_commits_only_its_original_live_target_and_can_cancel() {
+        use crate::{backend::common_define::WindowId, core::models::WMClient};
+        for cancel in [false, true] {
+            let mut backend = SnapshotBackend::new();
+            let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+            let monitor = jwm.state.monitor_order[0];
+            let mut client = WMClient::new(WindowId::from_raw(42));
+            client.mon = Some(monitor);
+            client.name = "Original window".into();
+            client.state.tags = jwm.state.monitors[monitor].get_active_tags();
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, monitor);
+            let rows = vec![ListRow {
+                key: "42".into(),
+                text: "Original window".into(),
+                data: RowData::WindowSwitcher {
+                    window: 42,
+                    client_key: key,
+                },
+            }];
+            jwm.features.system_ui = SystemUiState::switcher_with_icons(
+                ListKind::SwitcherCards {
+                    application_only: false,
+                    capacity: 3,
+                    decision: None,
+                },
+                rows,
+                Vec::new(),
+                0,
+            );
+            backend.hit = SystemUiHitTarget::Item(0, 0.);
+            assert!(jwm.switcher_pointer_decision(&mut backend, 1));
+            assert_eq!(
+                jwm.features.system_ui.switcher_decision(),
+                Some(SwitcherDecision::Pointer {
+                    button: 1,
+                    target: Some((42, key))
+                })
+            );
+            assert!(jwm.switcher_decision_release(&mut backend, 64));
+            assert!(jwm.features.system_ui.is_window_switcher());
+            if cancel {
+                assert!(jwm.switcher_key_decision(&mut backend, 9, keys::KEY_Escape, false));
+                assert!(matches!(
+                    jwm.features.system_ui.switcher_decision(),
+                    Some(SwitcherDecision::Pointer { target: None, .. })
+                ));
+            }
+            assert!(jwm.release_switcher_pointer(&mut backend, 1));
+            assert!(!jwm.features.system_ui.is_active());
+            if !cancel {
+                assert_eq!(jwm.get_selected_client_key(), Some(key));
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_first_card_on_the_last_page_keeps_the_page_through_press_and_release() {
+        use crate::{backend::common_define::WindowId, core::models::WMClient};
+        let mut backend = SnapshotBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        jwm.state.monitors[monitor].geometry.m_w = 1280;
+        jwm.state.monitors[monitor].geometry.m_h = 800;
+        let capacity = crate::backend::compositor_common::switcher_cards::capacity(1280.);
+        let mut keys = Vec::new();
+        let mut rows = Vec::new();
+        for index in 0..capacity + 4 {
+            let window = (index + 1) as u64;
+            let mut client = WMClient::new(WindowId::from_raw(window));
+            client.mon = Some(monitor);
+            client.state.tags = jwm.state.monitors[monitor].get_active_tags();
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, monitor);
+            keys.push(key);
+            rows.push(ListRow {
+                key: window.to_string(),
+                text: format!("Window {window}"),
+                data: RowData::WindowSwitcher {
+                    window,
+                    client_key: key,
+                },
+            });
+        }
+        jwm.features.system_ui = SystemUiState::switcher_with_icons(
+            ListKind::SwitcherCards {
+                application_only: false,
+                capacity,
+                decision: None,
+            },
+            rows,
+            Vec::new(),
+            capacity + 3,
+        );
+        assert_eq!(
+            jwm.features.system_ui.switcher_card_rows().unwrap().2,
+            4..capacity + 4
+        );
+        backend.hit = SystemUiHitTarget::Item(0, 0.);
+        assert!(jwm.switcher_pointer_decision(&mut backend, 1));
+        assert_eq!(
+            jwm.features.system_ui.switcher_card_rows().unwrap().2,
+            4..capacity + 4
+        );
+        assert_eq!(jwm.features.system_ui.selected_switcher_window(), Some(5));
+        assert_eq!(
+            jwm.features.system_ui.switcher_decision(),
+            Some(SwitcherDecision::Pointer {
+                button: 1,
+                target: Some((5, keys[4]))
+            })
+        );
+        assert!(jwm.release_switcher_pointer(&mut backend, 1));
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(jwm.get_selected_client_key(), Some(keys[4]));
+    }
+
+    #[test]
+    fn card_labels_and_application_scope_are_bounded_and_unambiguous() {
+        assert_eq!(card_label("  one\n two\tthree  ", 8), "one two");
+        assert_eq!(card_label(&"é".repeat(300), 200).chars().count(), 200);
+        assert_eq!(
+            card_application(" editor ", "ignored", 1),
+            card_application("EDITOR", "other", 2)
+        );
+        assert_ne!(
+            card_application("", "Editor", 1),
+            card_application("Editor", "", 2)
+        );
+        assert_ne!(
+            card_application("unknown", "", 1),
+            card_application("unknown", "", 2)
+        );
+        for (mods, label) in [
+            (Mods::ALT, "Alt"),
+            (Mods::SUPER, "Super"),
+            (Mods::CONTROL, "Ctrl"),
+            (Mods::empty(), "Enter"),
+        ] {
+            assert_eq!(release_label(mods), label);
+        }
+        let SystemUiState::ListPanel { rows, .. } = switcher_panel(3, 1) else {
+            unreachable!()
+        };
+        let panel = SystemUiState::switcher_with_icons(
+            ListKind::SwitcherCards {
+                application_only: true,
+                capacity: 2,
+                decision: None,
+            },
+            rows,
+            Vec::new(),
+            1,
+        );
+        assert!(panel.switcher_card_rows().unwrap().0);
+        assert!(switcher_panel(3, 1).switcher_card_rows().is_none());
     }
 
     #[test]

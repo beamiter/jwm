@@ -1,6 +1,6 @@
 //! One cached text surface for the entire Hub. The compositor paints the
 //! stateful controls underneath and uploads media artwork independently.
-mod icons;
+pub(super) mod icons;
 
 use super::{Bitmap, panel, ui_theme};
 use panel::hub::{HubGrid, INSET, Role};

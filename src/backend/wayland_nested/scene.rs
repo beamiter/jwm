@@ -6,12 +6,12 @@ use super::{NestedCursor, SharedState, input::ImePointerRegion};
 use crate::backend::common_define::WindowId;
 use crate::backend::wayland::state::{ImPopupAnchor, JwmWaylandState};
 use crate::sync_ext::MutexExt;
+use smithay::backend::renderer::Color32F;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::{AsRenderElements, Id, Kind};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
-use smithay::backend::renderer::{Color32F, ImportAll, ImportMem};
 use smithay::desktop::layer_map_for_output;
 use smithay::desktop::space::SurfaceTree;
 use smithay::desktop::utils::bbox_from_surface_tree;
@@ -23,16 +23,35 @@ use smithay::wayland::shell::wlr_layer::Layer;
 use std::collections::HashSet;
 use std::sync::Mutex;
 
+#[path = "panel_blur.rs"]
+mod panel_blur;
+#[path = "panel_render.rs"]
+mod panel_render;
+#[path = "panel_state.rs"]
+pub(crate) mod panel_state;
+use panel_state::PanelState;
+#[path = "workspace_preview.rs"]
+mod workspace_preview;
+
 smithay::backend::renderer::element::render_elements! {
-    pub NestedElement<R> where R: ImportAll + ImportMem;
-    Surface=WaylandSurfaceRenderElement<R>,
+    pub NestedElement<=GlesRenderer>;
+    Workspace=workspace_preview::Thumbnail,
+    Glass=smithay::backend::renderer::gles::element::TextureShaderElement,
+    Surface=WaylandSurfaceRenderElement<GlesRenderer>,
     Solid=SolidColorRenderElement,
-    Preview=crate::backend::wayland::preview::PreviewElement<R>,
-    Memory=smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement<R>,
+    Preview=crate::backend::wayland::preview::PreviewElement<GlesRenderer>,
+    Memory=smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement<GlesRenderer>,
 }
 
 pub(crate) struct Scene {
+    pub(crate) expose: panel_render::overview::Overview,
+    pub(crate) panel: PanelState,
+    panel_renderer: panel_render::PanelRenderer,
     pub(crate) dock_preview: Option<crate::backend::wayland::preview::Preview>,
+    pub(crate) dock_group: Option<crate::backend::api::DockGroupPreview>,
+    group_background: Id,
+    pub(crate) group_titles: crate::backend::wayland::preview::GroupTitles,
+    group_selection: [Id; 4],
     pub(crate) preview_edge: xbar_core::BarEdge,
     pub(crate) eva_overlay: crate::backend::wayland::eva::EvaElement,
     pub(crate) companion_node: crate::backend::wayland::eva::CompanionElement,
@@ -43,14 +62,21 @@ pub(crate) struct Scene {
 
 #[derive(Default)]
 pub(crate) struct Frame {
-    pub(crate) elements: Vec<NestedElement<GlesRenderer>>,
+    panel_hit: Option<panel_render::PanelHit>,
+    pub(crate) elements: Vec<NestedElement>,
     visible: HashSet<Weak<WlSurface>>,
     roots: Vec<WlSurface>,
     ime_regions: Vec<ImePointerRegion>,
 }
 
 impl Frame {
-    pub(crate) fn presented(self, output: &Output, shared: &Mutex<SharedState>) {
+    pub(crate) fn presented(
+        self,
+        output: &Output,
+        shared: &Mutex<SharedState>,
+        panel: &mut PanelState,
+    ) {
+        panel.presented(self.panel_hit);
         shared.lock_safe().ime_pointer_regions = self.ime_regions;
         super::send_frames(output, &self.roots, &self.visible);
     }
@@ -59,7 +85,14 @@ impl Frame {
 impl Scene {
     pub(crate) fn new() -> Self {
         Self {
+            expose: Default::default(),
+            panel: PanelState::default(),
+            panel_renderer: Default::default(),
             dock_preview: None,
+            dock_group: None,
+            group_background: Id::new(),
+            group_titles: Default::default(),
+            group_selection: std::array::from_fn(|_| Id::new()),
             preview_edge: xbar_core::BarEdge::Top,
             eva_overlay: Default::default(),
             companion_node: Default::default(),
@@ -77,7 +110,9 @@ impl Scene {
             self.dock_preview = None;
             return true;
         }
-        self.eva_overlay.needs_frame()
+        self.expose.animating()
+            || self.panel_renderer.needs_frame()
+            || self.eva_overlay.needs_frame()
     }
 
     pub(crate) fn build(
@@ -89,6 +124,9 @@ impl Scene {
         size: (i32, i32),
         lock_shield: Option<Id>,
     ) -> Frame {
+        if lock_shield.is_some() || self.dock_group.is_none() {
+            self.group_titles.clear();
+        }
         let wm_grab = {
             let mut input = shared.lock_safe();
             input.ime_pointer_regions.clear();
@@ -111,7 +149,9 @@ impl Scene {
             scale: Scale::from(output.current_scale().fractional_scale()),
             bounds: Rectangle::from_size(size.into()),
         };
+        let desktop_start = builder.frame.elements.len();
         if let Some(shield) = lock_shield {
+            self.panel_renderer.clear();
             if let Some(surface) = state
                 .lock_surfaces
                 .get(&output.name())
@@ -122,6 +162,27 @@ impl Scene {
             // Never collect client callbacks, previews or input targets from
             // behind the opaque shield, even before the lock surface maps.
             builder.backdrop(shield);
+        } else if self
+            .panel
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.locked)
+        {
+            // The WM unlock prompt owns an opaque scene even if its texture
+            // cannot be imported. Never draw a client behind the card.
+            self.panel_renderer
+                .append(&mut builder, &self.panel, state, size, desktop_start);
+            builder.backdrop(self.background_id.clone());
+        } else if self.expose.active() && self.panel.overlay.is_none() {
+            self.panel_renderer.clear();
+            // Collect the normal visible roots and their frame callbacks
+            // once. Replace the desktop copies with the live grid, leaving
+            // the cursor above and the user's wallpaper below it.
+            builder.windows(state);
+            builder.frame.elements.truncate(desktop_start);
+            self.expose.append(&mut builder, state, size);
+            builder.layers([Layer::Bottom, Layer::Background]);
+            builder.backdrop(self.background_id.clone());
         } else {
             if let Some(element) = self.companion_node.render(builder.renderer) {
                 builder.frame.elements.push(NestedElement::Memory(element));
@@ -130,7 +191,8 @@ impl Scene {
                 builder.frame.elements.push(NestedElement::Memory(element));
             }
             builder.layers([Layer::Overlay, Layer::Top]);
-            if let Some(preview) = self.dock_preview
+            if !wm_grab
+                && let Some(preview) = self.dock_preview
                 && let Some((elements, surface)) = crate::backend::wayland::preview::render(
                     builder.renderer,
                     state,
@@ -146,11 +208,94 @@ impl Scene {
                     .elements
                     .extend(elements.into_iter().map(NestedElement::Preview));
             }
+            if !wm_grab
+                && let Some(group) = &self.dock_group
+                && let Some((frame, cards)) =
+                    crate::backend::compositor_common::dock_group::frames(group)
+            {
+                // Nested outputs use local scene coordinates. Reject a
+                // foreign viewport rather than painting it over this output.
+                if crate::backend::wayland::preview::group_fits_output(group.output, size) {
+                    let label_height = crate::backend::wayland::preview::group_label_height();
+                    for title in self.group_titles.render(builder.renderer, group, &cards) {
+                        builder.frame.elements.push(NestedElement::Memory(title));
+                    }
+                    for (item, card) in group.windows.iter().zip(&cards) {
+                        if let Some((elements, surface)) =
+                            crate::backend::wayland::preview::render_at(
+                                builder.renderer,
+                                state,
+                                item.window,
+                                crate::backend::api::CompositorRect::new(
+                                    card[0] + 6.,
+                                    card[1] + 6.,
+                                    card[2] - 12.,
+                                    (card[3] - label_height - 12.).max(1.),
+                                ),
+                            )
+                        {
+                            builder.track(&surface);
+                            builder
+                                .frame
+                                .elements
+                                .extend(elements.into_iter().map(NestedElement::Preview));
+                        }
+                    }
+                    let palette = crate::backend::compositor_common::ui_theme::palette();
+                    if let Some(card) = cards.get(group.selected) {
+                        let config = crate::config::CONFIG.load();
+                        let color = palette.panel_accent(crate::backend::compositor_common::ui_theme::UiPalette::configured_accent(&config));
+                        let [x, y, w, h] = *card;
+                        let h = (h - label_height - 6.).max(1.);
+                        for (id, rect) in self.group_selection.iter().zip([
+                            [x, y, w, 2.],
+                            [x, y + h - 2., w, 2.],
+                            [x, y, 2., h],
+                            [x + w - 2., y, 2., h],
+                        ]) {
+                            builder.frame.elements.push(NestedElement::Solid(
+                                SolidColorRenderElement::new(
+                                    id.clone(),
+                                    Rectangle::<i32, Physical>::new(
+                                        (rect[0].round() as i32, rect[1].round() as i32).into(),
+                                        (rect[2].ceil() as i32, rect[3].ceil() as i32).into(),
+                                    ),
+                                    0usize,
+                                    Color32F::new(color[0], color[1], color[2], 1.),
+                                    Kind::Unspecified,
+                                ),
+                            ));
+                        }
+                    }
+                    builder.frame.elements.push(NestedElement::Solid(
+                        SolidColorRenderElement::new(
+                            self.group_background.clone(),
+                            Rectangle::<i32, Physical>::new(
+                                (frame[0].round() as i32, frame[1].round() as i32).into(),
+                                (frame[2].ceil() as i32, frame[3].ceil() as i32).into(),
+                            ),
+                            0usize,
+                            Color32F::new(palette.panel[0], palette.panel[1], palette.panel[2], 1.),
+                            Kind::Unspecified,
+                        ),
+                    ));
+                }
+            }
             builder.windows(state);
             builder.layers([Layer::Bottom, Layer::Background]);
             builder.backdrop(self.background_id.clone());
+            // Only desktop layers participate in backdrop sampling. Restore
+            // front-to-back order with the cursor above all panel elements.
+            let panel_start = builder.frame.elements.len();
+            self.panel_renderer
+                .append(&mut builder, &self.panel, state, size, desktop_start);
+            let count = builder.frame.elements.len() - panel_start;
+            builder.frame.elements[desktop_start..].rotate_right(count);
         }
-        let frame = builder.frame;
+        let mut frame = builder.frame;
+        if wm_grab {
+            frame.ime_regions.clear();
+        }
         for gone in self.surfaces_on_output.difference(&frame.visible) {
             if let Ok(surface) = gone.upgrade() {
                 output.leave(&surface);
