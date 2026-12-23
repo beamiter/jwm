@@ -172,7 +172,16 @@ impl Library {
                 return Err("Music library was created by a newer version".into());
             }
             if version < 2 {
+                // Only build this index while the tracks table is new and empty.
+                // Creating it on a populated legacy catalog at open would hold
+                // the writer lock while playback and queue workers need it.
+                let fresh_tracks = version == 0 && !table_exists(&transaction, "tracks")?;
                 transaction.execute_batch(SCHEMA)?;
+                if fresh_tracks {
+                    transaction.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS tracks_by_root ON tracks(root_id);",
+                    )?;
+                }
             }
             if version >= 3 && !table_exists(&transaction, "queue_playback")? {
                 return Err("Unrecognized development playback schema".into());
@@ -1472,6 +1481,63 @@ mod queue_tests {
 #[cfg(test)]
 mod initialization_tests {
     use super::*;
+
+    fn has_root_index(connection: &Connection) -> bool {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='tracks_by_root' AND tbl_name='tracks')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn fresh_catalog_index_does_not_rebuild_populated_legacy_catalogs() {
+        let root = std::env::temp_dir().join(format!("jwm-music-root-index-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for version in [0, 1, 2] {
+            let database = root.join(format!("legacy-{version}.sqlite3"));
+            // Simulate a catalog written before the index existed, including
+            // version zero databases with an already populated tracks table.
+            let library = Library::open(&database).unwrap();
+            assert!(has_root_index(&library.connection));
+            library
+                .connection
+                .execute_batch(
+                    "DROP INDEX tracks_by_root;
+                     INSERT INTO roots VALUES(1,'/music');
+                     INSERT INTO tracks VALUES(1,1,'/music/一.flac','old','title','','',NULL);
+                     INSERT INTO queue_items(track_id,identity) VALUES(1,'old');",
+                )
+                .unwrap();
+            library
+                .connection
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+            drop(library);
+            let library = Library::open(&database).unwrap();
+            assert!(!has_root_index(&library.connection));
+            assert_eq!(library.search("title", 10).unwrap().len(), 1);
+            assert_eq!(library.queue().unwrap().len(), 1);
+        }
+        let database = root.join("fresh.sqlite3");
+        let library = Library::open(&database).unwrap();
+        assert!(has_root_index(&library.connection));
+        let column: String = library
+            .connection
+            .query_row(
+                "SELECT name FROM pragma_index_info('tracks_by_root')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(column, "root_id");
+        drop(library);
+        assert!(has_root_index(&Library::open(&database).unwrap().connection));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn two_workers_can_initialize_the_same_fresh_wal_library() {
         let root = std::env::temp_dir().join(format!("jwm-music-init-{}", std::process::id()));
@@ -1488,6 +1554,7 @@ mod initialization_tests {
                         let library = Library::open(&database).unwrap();
                         assert!(library.roots().unwrap().is_empty());
                         assert!(library.queue().unwrap().is_empty());
+                        assert!(has_root_index(&library.connection));
                     })
                 })
                 .collect();
