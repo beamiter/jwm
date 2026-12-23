@@ -69,6 +69,11 @@ monorepo use independent Semantic Versions.
 
 ### Window navigation and workspaces
 
+- In **Alt+O**, identify workspaces by the frontmost application and
+  window count. **Tab** and **Shift+Tab** skip unoccupied workspaces.
+  Press **Enter** to open the selection.
+- Within **Alt+Tab**, press the backtick key to cycle through windows of
+  the highlighted application. Hold **Shift** to cycle backwards.
 - Restore Alt+H/L to narrow or widen the master area with `setmfact`.
   Alt+Ctrl+Left/Right still resizes the focused window. Existing key lists
   keep their [configured bindings](docs/layout-resizing.md#existing-configuration-files).
@@ -103,6 +108,8 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- In **Alt+F11**, choose **Urgent** or **Actions** to find matching
+  notifications inside collapsed groups. The shortcuts are **U** and **A**.
 - Find a pinned screenshot with `is:pinned type:image` in the clipboard
   picker, or search notifications with `app:mail has:actions`. A click
   on a row awaiting a live refresh shows the updated list first.
@@ -125,6 +132,8 @@ monorepo use independent Semantic Versions.
 
 ### Launcher and shell search
 
+- In **Alt+R**, choose a search scope above the query or use **Ctrl+Tab**
+  and **Ctrl+Shift+Tab** to change scopes while keeping the search text.
 - Find a specific open window by combining title, class and instance in
   **Alt+R**. Try `/class:firefox title:report` or `窗口：类名：Firefox 标题：项目`.
 - Filter by screen, workspace and state with `/screen:other tag:3 is:minimized`.

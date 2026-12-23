@@ -67,8 +67,11 @@ not a new tiling paradigm and not a feature-count race.
 
 | Task | How to do it |
 | --- | --- |
+| [Browse occupied workspaces](docs/tags-overview.md) | Press **Alt+O**, then **Tab** to skip empty workspaces. Press **Enter** to switch. |
+| [Change search scope](docs/launcher.md#search-scopes) | In **Alt+R**, type a name and press **Ctrl+Tab** to cycle through applications, windows and other results. |
+| [Find alerts in a group](docs/notifications.md#notification-center) | In **Alt+F11**, press **U** for urgent messages or **A** for messages with actions. |
 | [Move a focused window](docs/tags-overview.md) | Press **Alt+O**, select a workspace with the arrows and press **Shift+Enter**. Use **Enter** to follow or **Esc** to stay. |
-| [Switch within one application](docs/window-switcher.md#windows-of-the-current-application) | Hold **Super** and tap **grave** (backtick). Add **Shift** to go back. |
+| [Switch within one application](docs/window-switcher.md#windows-of-the-current-application) | Hold **Super** and tap **grave** (backtick). Inside **Alt+Tab**, backtick cycles through the highlighted app’s windows. |
 | [Convert units](docs/launcher.md#unit-conversions) | Press **Alt+R** and type `90 km/h to m/s`, `3亩转平方米` or `1.5 hours in minutes`. Press **Enter** to copy the number. |
 | [Find a previous copy](docs/clipboard.md#find-a-copy) | Press **Ctrl+Alt+V** and type `type:link guide` or `状态：多行`. |
 | [Quiet one notification sender](docs/notifications.md#notification-center) | Press **Alt+F11**, select a message and press **m** for one hour of quiet. Press it again to resume. |

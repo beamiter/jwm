@@ -103,6 +103,17 @@ hidden in its stack. Choose **Show** or press `E` to expand one sender,
 then **Collapse** or `E` to fold it again. **Recent** or `G` restores
 chronological order. The history on disk keeps its original order.
 
+To find an alert inside a collapsed group, choose **Urgent** or press
+`U`. Choose **Actions** or press `A` to see messages with buttons.
+The toolbar shows each shortcut when it has matches. Its count includes
+every matching message, even when several are grouped under one sender.
+A message can count towards both totals.
+
+Both shortcuts start an editable search. For example, press `A` and type
+`app:mail` to find mail with action buttons. Choosing a filter never runs
+an action or dismisses a message. Press `Esc` or choose **Done** to
+return to the previous view. The keys also work in the compact list.
+
 Choose **Dismiss** for one notification. **Clear group** or `Ctrl+Delete`
 asks before removing every notification from the selected sender. Check
 the name and count, then confirm or press `Esc` to cancel. A history change
@@ -161,6 +172,7 @@ Press `Esc` once to return to the full history and its shortcuts below.
 | `Enter` | invoke the button under the cursor, or dismiss when there is none |
 | `d` / `Delete` / middle click | dismiss the selected (or pointed) notification |
 | `m` | mute the selected sender for one hour or unmute it early |
+| `u` / `a` | start a search for `is:critical` / `has:actions` |
 | `c` | clear the whole history |
 | `Esc` or `Alt+F11` | close the panel — the key that opened it also dismisses it |
 | another panel key | hand the screen to that panel, closing this one |

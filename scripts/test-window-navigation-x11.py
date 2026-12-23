@@ -122,9 +122,9 @@ def run_case(binary, backend, work, children):
 
     # Alt+Tab initially selects row 1. A single wheel step on a short
     # list must select row 2 even though the viewport has nothing to scroll.
-    # The card is docked at the top. Park the pointer over its header
-    # before establishing an explicit MRU order of C, B, D, A.
-    xdo("mousemove", width // 2, 44)
+    # Park over the second of four centered cards before establishing
+    # the explicit MRU order C, B, D, A. Scrolling outside is inert.
+    xdo("mousemove", width * 3 // 8, monitor["h"] // 2)
     for index in reversed(range(4)):
         FIXTURE.command(ipc, "focus_tab", [str(monitor["num"]), str(index)])
     wait(lambda: selected() == c, "switcher starting focus")
@@ -180,7 +180,10 @@ def run_case(binary, backend, work, children):
     # numbered result should still point to the sole matching window.
     xdo("key", "alt+r")
     wait(lambda: panel() == "launcher", "numbered window search")
-    xdo("type", "--clearmodifiers", "--delay", 30, "/instance:workreport")
+    # Move from an empty app search to Windows, then to Settings and back.
+    # The instance filter must survive all three scope changes.
+    xdo("type", "--clearmodifiers", "--delay", 30, "apps:instance:workreport")
+    xdo("key", "ctrl+Tab", "ctrl+Tab", "ctrl+shift+Tab")
     xdo("key", "ctrl+2")
     require(panel() == "launcher" and selected() == targets["personal"],
             "unused launcher shortcut changed focus")
@@ -255,6 +258,18 @@ def run_case(binary, backend, work, children):
     xdo("key", "1", "keyup", "Super_L")
     wait(lambda: not panel() and selected() == workbox, "same-app digit on Super release")
 
+    # Start on C, highlight workreport, then jump backwards to the last
+    # Study window on another page. Focus must stay on C until Alt is up.
+    for target in (workbox, a, b, d, targets["personal"], targets["workreport"], c):
+        FIXTURE.command(ipc, "focus_tab", [str(monitor["num"]), str(tabs().index(target))])
+        wait(lambda: selected() == target, f"mixed-app MRU at {target}")
+    xdo("keydown", "Alt_L", "key", "Tab")
+    wait(lambda: panel() == "window_switcher", "mixed-app switcher")
+    xdo("key", "shift+grave")
+    require(panel() == "window_switcher" and selected() == c, "backtick committed early")
+    xdo("keyup", "Alt_L")
+    wait(lambda: not panel() and selected() == workbox, "highlighted app across pages")
+
     # Send one window from the combined view to tag 3 without following it.
     # Enter follows the move only on a separate press.
     moved = selected()
@@ -271,6 +286,19 @@ def run_case(binary, backend, work, children):
     wait(lambda: not panel() and query("get_monitors")[0]["active_tags"] == 4
          and any(w["id"] == moved and w["is_focused"] for w in query("get_windows")),
          "follow keyboard workspace move")
+
+    # Workspace 3 is the last occupied cell. Jump over all empty workspaces
+    # in both directions, only switching the view on confirmation.
+    for key, expected in [("Tab", 1), ("shift+Tab", 4)]:
+        xdo("key", "alt+o")
+        wait(lambda: panel() == "tags_overview", "workspace cycle")
+        previous = query("get_monitors")[0]["active_tags"]
+        xdo("key", key)
+        require(panel() == "tags_overview" and query("get_monitors")[0]["active_tags"] == previous,
+                "Tab committed a workspace before Enter")
+        xdo("key", "Return")
+        wait(lambda: not panel() and query("get_monitors")[0]["active_tags"] == expected,
+             f"cycle occupied workspaces with {key}")
 
 
 def main():

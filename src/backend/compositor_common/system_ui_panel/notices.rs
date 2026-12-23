@@ -10,6 +10,8 @@ use xbar_core::components::{DualPaneLayout, Interaction};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeButton {
+    Urgent,
+    Actionable,
     Group,
     Search,
     Read(u32),
@@ -52,6 +54,9 @@ pub struct NoticeBoard {
     pub searching: bool,
     pub grouped: bool,
     pub confirming: bool,
+    /// Whole-history counts, including messages in folded groups.
+    pub urgent: usize,
+    pub actionable: usize,
     pub message: String,
 }
 
@@ -96,7 +101,9 @@ impl Metrics {
             .max(344.)
             .min(available)
             .max(pitch * rows.min(capacity) as f32 + 4.);
-        let toolbar = [(font * 12.8).ceil().max(204.), (font + 11.).ceil().max(27.)];
+        // Reserve a stable slot for each shortcut. A live notification
+        // must not push Search or Group away from a waiting pointer.
+        let toolbar = [(font * 25.6).ceil().max(408.), (font + 11.).ceil().max(27.)];
         Some(Self {
             list_width: split.list[2],
             detail_width: split.preview?[2],
@@ -117,6 +124,10 @@ impl Metrics {
             h,
         ]
     }
+
+    pub(crate) fn title_width(self) -> u32 {
+        (self.content_width() - self.toolbar[0] - GAP).max(0.) as u32
+    }
 }
 
 const PAD: f32 = 16.;
@@ -129,6 +140,8 @@ impl NoticeBoard {
         self.grouped == other.grouped
             && self.searching == other.searching
             && self.confirming == other.confirming
+            && self.urgent == other.urgent
+            && self.actionable == other.actionable
             && self.message == other.message
             && match (&self.current, &other.current) {
                 (None, None) => true,
@@ -161,14 +174,15 @@ impl NoticeBoard {
             }
             .into();
         }
-        let mut hints = vec![
-            "/  search",
-            if self.grouped {
-                "G  recent"
-            } else {
-                "G  group"
-            },
-        ];
+        let mut hints = vec!["/  search"];
+        if self.metrics.list_width > 375. {
+            hints.extend(["U  urgent", "A  with actions"]);
+        }
+        hints.push(if self.grouped {
+            "G  recent"
+        } else {
+            "G  group"
+        });
         if let Some(d) = &self.current {
             if d.group_size > 1 {
                 hints.push(if d.expanded {
@@ -196,12 +210,18 @@ impl NoticeBoard {
     }
 
     fn toolbar_slots(&self) -> impl Iterator<Item = (NoticeButton, Rect)> {
+        use NoticeButton::*;
         let [w, h] = self.metrics.toolbar;
-        let split = (w * 0.57).round();
+        let pitch = (w * 0.25).round();
+        let group = 2. * pitch;
+        let search = group + ((w - group) * 0.57).round();
+        let browsing = !self.confirming && !self.searching;
+        let urgent = if self.actionable > 0 { 0. } else { pitch };
         [
-            (!self.confirming && !self.searching)
-                .then_some((NoticeButton::Group, [0., 0., split - GAP, h])),
-            (!self.confirming).then_some((NoticeButton::Search, [split, 0., w - split, h])),
+            (browsing && self.urgent > 0).then_some((Urgent, [urgent, 0., pitch - GAP, h])),
+            (browsing && self.actionable > 0).then_some((Actionable, [pitch, 0., pitch - GAP, h])),
+            browsing.then_some((Group, [group, 0., search - group - GAP, h])),
+            (!self.confirming).then_some((Search, [search, 0., w - search, h])),
         ]
         .into_iter()
         .flatten()
@@ -272,12 +292,14 @@ impl NoticeBoard {
     pub(crate) fn toolbar_buttons(&self) -> impl Iterator<Item = Button> + '_ {
         self.toolbar_slots().map(|(button, rect)| {
             let label = match button {
-                NoticeButton::Group if self.grouped => "Recent",
-                NoticeButton::Group => "Group by app",
-                _ if self.searching => "Done",
-                _ => "Search",
+                NoticeButton::Urgent => format!("Urgent  {}", self.urgent),
+                NoticeButton::Actionable => format!("Actions  {}", self.actionable),
+                NoticeButton::Group if self.grouped => "Recent".into(),
+                NoticeButton::Group => "Group by app".into(),
+                _ if self.searching => "Done".into(),
+                _ => "Search".into(),
             };
-            (button, rect, label.into())
+            (button, rect, label)
         })
     }
 
@@ -325,13 +347,13 @@ impl NoticeBoard {
             .find_map(|(button, rect)| contains(rect, x, y).then_some(button))
     }
 
-    pub(crate) fn controls(
-        &self,
+    pub(crate) fn controls<'a>(
+        &'a self,
         card: Rect,
         frame: Rect,
-        style: &ControlStyle<'_>,
+        style: &'a ControlStyle<'_>,
         state: SystemUiButtonState,
-    ) -> impl Iterator<Item = Control> + '_ {
+    ) -> impl Iterator<Item = Control> + 'a {
         let ink = style.ui.hint_ink;
         let opacity = style.opacity;
         let bg = Control {
@@ -342,9 +364,23 @@ impl NoticeBoard {
         };
         let [r, g, b, _] = style.accent;
         let buttons = self.slots(card, frame).map(move |(button, rect)| {
+            let interaction = state.interaction(SystemUiButton::Notice(button));
+            match button {
+                NoticeButton::Urgent => {
+                    return ControlStyle {
+                        accent: style.ui.urgency_critical(),
+                        ..*style
+                    }
+                    .choice_button(rect, true, interaction);
+                }
+                NoticeButton::Actionable | NoticeButton::Group | NoticeButton::Search => {
+                    return style.choice_button(rect, false, interaction);
+                }
+                _ => {}
+            }
             let focus = matches!(button, NoticeButton::Action(_, index)
                 if self.current.as_ref().is_some_and(|d| d.cursor == index));
-            let strength = match state.interaction(SystemUiButton::Notice(button)) {
+            let strength = match interaction {
                 Interaction::Press => 0.24,
                 Interaction::Hover => 0.14,
                 _ => 0.,
@@ -401,7 +437,7 @@ impl NoticeBoard {
                 stroke: Some(ink(0.12)),
             });
             let accent = match row.urgency {
-                2 => [0.92, 0.32, 0.23, style.opacity],
+                2 => ui_theme::UiPalette::faded(style.ui.urgency_critical(), style.opacity),
                 0 => ink(0.4),
                 _ => ui_theme::UiPalette::faded(style.accent, 0.84 * style.opacity),
             };

@@ -26,6 +26,7 @@
 
 pub(crate) mod hub;
 pub(crate) mod notices;
+pub(crate) mod scopes;
 
 /// A rectangle in screen pixels: `[x, y, w, h]`.
 pub(crate) type Rect = [f32; 4];
@@ -1083,6 +1084,7 @@ pub(crate) struct HitGeometry {
     query_field: Option<Rect>,
     query_clear: bool,
     preview_buttons: Option<PreviewButtons>,
+    launcher_tabs: Option<scopes::PlacedTabs>,
     detail_frame: Option<Rect>,
     scroll_track: Option<Rect>,
     list_viewport: Option<crate::backend::api::SystemUiListViewport>,
@@ -1091,6 +1093,7 @@ pub(crate) struct HitGeometry {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Hit {
+    LauncherScope(scopes::LauncherScope),
     Outside,
     Panel,
     /// The wallpaper side-preview card — apply, do not dismiss or pick a row.
@@ -1156,6 +1159,7 @@ impl HitGeometry {
             query_field: contents.query_field,
             query_clear: false,
             preview_buttons: None,
+            launcher_tabs: None,
             detail_frame: contents.detail_frame,
             scroll_track: contents.scroll_track,
             list_viewport: contents.list_viewport,
@@ -1172,6 +1176,12 @@ impl HitGeometry {
     #[must_use]
     pub(crate) fn with_preview_buttons(mut self, buttons: Option<PreviewButtons>) -> Self {
         self.preview_buttons = buttons;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_launcher_tabs(mut self, tabs: Option<scopes::PlacedTabs>) -> Self {
+        self.launcher_tabs = tabs;
         self
     }
 
@@ -1259,6 +1269,11 @@ impl HitGeometry {
                 .iter()
                 .position(|&rect| contains(rect, x, y))
                 .map_or(Hit::Panel, |i| Hit::Item(i, 0.));
+        }
+        if let Some(tabs) = self.launcher_tabs
+            && let Some(scope) = tabs.hit(x, y)
+        {
+            return Hit::LauncherScope(scope);
         }
         if let Some(buttons) = self.preview_buttons
             && let Some(action) = buttons.hit(x, y)
@@ -3122,6 +3137,7 @@ mod query_clear_tests {
             query_field: Some([10.0, 10.0, 180.0, 32.0]),
             query_clear: false,
             preview_buttons: None,
+            launcher_tabs: None,
             detail_frame: None,
             scroll_track: None,
             list_viewport: None,

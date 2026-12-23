@@ -1029,66 +1029,7 @@ pub(crate) struct ToastTextureSet {
     pub(crate) buttons: Vec<Option<(u32, u32, u32)>>,
 }
 
-/// Everything one rasterized tags-grid label depends on, so the cache can
-/// answer "are these textures still the right pixels?" without consulting a
-/// dirty flag it cannot see: `sysui_text_dirty` is consumed by the panel's own
-/// text pass (`update_system_ui_textures`) before the grid draws.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct TagsGridLabelKey {
-    /// Font description the labels were rasterized with.
-    font: String,
-    /// Pixel size, as bits so a degenerate (NaN) size still compares equal to
-    /// itself instead of forcing a rebuild every frame.
-    size_bits: u32,
-    /// The occupied and empty inks, in that order; a theme change moves them.
-    inks: [[u8; 4]; 2],
-    /// `(tag_index, occupied)` per drawn cell, in draw order: the label text
-    /// and which of the two inks it took.
-    cells: Vec<(usize, Option<i32>, bool)>,
-}
-
-impl TagsGridLabelKey {
-    /// True when labels baked for this key are still exactly right for a grid
-    /// about to be drawn with `font`/`size`/`inks` over `cells`.
-    pub(crate) fn matches<I>(&self, font: &str, size: f32, inks: &[[u8; 4]; 2], cells: I) -> bool
-    where
-        I: ExactSizeIterator<Item = (usize, Option<i32>, bool)>,
-    {
-        self.font == font
-            && self.size_bits == size.to_bits()
-            && self.inks == *inks
-            && self.cells.len() == cells.len()
-            && self
-                .cells
-                .iter()
-                .copied()
-                .zip(cells)
-                .all(|(old, new)| old == new)
-    }
-
-    /// Record the key the freshly rasterized labels belong to, reusing the
-    /// allocations the previous key already owns.
-    pub(crate) fn refresh<I>(&mut self, font: &str, size: f32, inks: [[u8; 4]; 2], cells: I)
-    where
-        I: Iterator<Item = (usize, Option<i32>, bool)>,
-    {
-        self.font.clear();
-        self.font.push_str(font);
-        self.size_bits = size.to_bits();
-        self.inks = inks;
-        self.cells.clear();
-        self.cells.extend(cells);
-    }
-
-    /// Forget the key so the next grid frame rasterizes from scratch. Called
-    /// wherever the textures it describes are deleted.
-    pub(crate) fn forget(&mut self) {
-        self.font.clear();
-        self.cells.clear();
-        self.size_bits = 0;
-        self.inks = [[0; 4]; 2];
-    }
-}
+use crate::backend::compositor_common::tags_grid::TagsGridLabelKey;
 
 #[allow(dead_code)]
 pub(crate) struct WaylandCompositor {
@@ -3677,8 +3618,6 @@ impl Drop for WaylandCompositor {
 
 #[cfg(test)]
 mod vrr_report_contract_tests {
-    use super::TagsGridLabelKey;
-
     /// The compact source of one `fn`/`struct` item, without whitespace.
     fn compact_item(source: &str, needle: &str) -> String {
         let start = source.find(needle).expect("source item missing");
@@ -3735,35 +3674,6 @@ mod vrr_report_contract_tests {
         );
         assert!(metrics.contains("current_refresh_rate:self.frame_clock.hz"));
         assert!(!metrics.contains("vrr_max_fps"));
-    }
-
-    #[test]
-    fn a_tags_grid_label_key_covers_every_input_its_pixels_have() {
-        let inks = [[255, 255, 255, 255], [128, 128, 128, 255]];
-        let cells = [(0usize, None, true), (1, None, false), (2, None, true)];
-        let mut key = TagsGridLabelKey::default();
-        // A fresh key matches nothing: the labels have not been baked yet.
-        assert!(!key.matches("Sans 12", 19.2, &inks, cells.iter().copied()));
-
-        key.refresh("Sans 12", 19.2, inks, cells.iter().copied());
-        assert!(key.matches("Sans 12", 19.2, &inks, cells.iter().copied()));
-
-        // Font, size, either ink, an occupancy flip, a different tag, and a
-        // shorter or longer grid each change the pixels.
-        assert!(!key.matches("Serif 12", 19.2, &inks, cells.iter().copied()));
-        assert!(!key.matches("Sans 12", 24.0, &inks, cells.iter().copied()));
-        let dim_ink = [inks[0], [64, 64, 64, 255]];
-        assert!(!key.matches("Sans 12", 19.2, &dim_ink, cells.iter().copied()));
-        let flipped = [(0usize, None, false), (1, None, false), (2, None, true)];
-        assert!(!key.matches("Sans 12", 19.2, &inks, flipped.iter().copied()));
-        let renumbered = [(3usize, None, true), (1, None, false), (2, None, true)];
-        assert!(!key.matches("Sans 12", 19.2, &inks, renumbered.iter().copied()));
-        assert!(!key.matches("Sans 12", 19.2, &inks, cells[..2].iter().copied()));
-
-        // Forgetting the key is what freeing the textures does, and it must
-        // leave no key a later grid could match against.
-        key.forget();
-        assert!(!key.matches("Sans 12", 19.2, &inks, cells.iter().copied()));
     }
 
     #[test]

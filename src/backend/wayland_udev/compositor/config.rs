@@ -415,7 +415,7 @@ impl WaylandCompositor {
         // row of the panel it replaced. An update to the *same* panel — a
         // keystroke, a finished scan — keeps both, which is the whole point of
         // carrying them.
-        let identity = overlay.as_ref().map_or("", |o| o.title.as_str());
+        let identity = overlay.as_ref().map_or("", |o| o.panel_identity());
         let identity_changed = identity != self.system_ui_identity || viewport_changed;
         if identity_changed {
             self.system_ui_identity = identity.to_string();
@@ -578,6 +578,7 @@ impl WaylandCompositor {
             Some(Hit::Query) => SystemUiHitTarget::Query,
             Some(Hit::SnapRatio(ratio)) => SystemUiHitTarget::SnapRatio(ratio),
             Some(Hit::QueryClear) => SystemUiHitTarget::QueryClear,
+            Some(Hit::LauncherScope(scope)) => SystemUiHitTarget::LauncherScope(scope),
             Some(Hit::PreviewAction(action)) => SystemUiHitTarget::PreviewAction(action),
             Some(Hit::Scrollbar(t)) => SystemUiHitTarget::Scrollbar(t),
             Some(Hit::Preview) => SystemUiHitTarget::Preview,

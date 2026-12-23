@@ -304,6 +304,7 @@ mod tests {
             .map(|i| TagsGridCell {
                 tag_index: i % 9,
                 output_number: Some((i / 9) as i32),
+                summary: Default::default(),
                 windows: vec![],
                 occupied: false,
                 urgent: false,

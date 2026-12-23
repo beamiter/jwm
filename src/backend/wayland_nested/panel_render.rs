@@ -357,7 +357,9 @@ impl PanelRenderer {
             .as_ref()
             .is_some_and(|s| s.blink && self.caret != caret_phase());
         if changed || icons_changed || blink || self.sheet.is_none() {
-            if geometry_changed || old.is_none_or(|o| o.title != overlay.title) {
+            if geometry_changed
+                || old.is_none_or(|o| o.panel_identity() != overlay.panel_identity())
+            {
                 self.width_floor = 0.;
             }
             let (full, detail) =
@@ -822,8 +824,17 @@ impl Painter<'_> {
                 image.is_some(),
                 overlay.launcher_preview().is_some(),
             );
+            let tabs = overlay
+                .launcher_tabs
+                .and_then(|tabs| tabs.place(card, &layout, sizes.title));
+            if let Some(tabs) = tabs {
+                for control in tabs.controls(&self.style, self.state.buttons) {
+                    canvas.control(control);
+                }
+            }
             hit = Some(
                 HitGeometry::new(card, &layout, overlay.items.len())
+                    .with_launcher_tabs(tabs)
                     .with_query_clear(field.clear)
                     .with_preview_buttons(footer)
                     .with_side_preview(side),

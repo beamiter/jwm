@@ -458,35 +458,6 @@ fn dirty_below_requires_full_blur_redraw(
         })
 }
 
-/// Everything the tags-grid cell labels are rasterised from, in one
-/// comparable value: the digit each cell draws (`tag_index + 1`) and the ink
-/// its occupancy picks, the system-UI font description and its pixel size.
-/// The two inks are carried whole rather than as a theme name, because they
-/// are what actually reaches the rasteriser — a palette edit that changed the
-/// ink without changing the theme's name would otherwise leave stale pixels
-/// on screen.
-///
-/// Nothing else moves the pixels: a label is drawn at its raster size, and
-/// only its origin follows the selected cell's lift.
-fn tags_grid_label_key(
-    cells: &[crate::backend::api::TagsGridCell],
-    font: &str,
-    size: f32,
-    item_ink: [u8; 4],
-    hint_ink: [u8; 4],
-) -> TagsGridLabelKey {
-    TagsGridLabelKey {
-        cells: cells
-            .iter()
-            .map(|cell| (cell.tag_index, cell.output_number, cell.occupied))
-            .collect(),
-        font: font.to_string(),
-        size_bits: size.to_bits(),
-        item_ink,
-        hint_ink,
-    }
-}
-
 /// The composite overlay's INPUT shape for the toast cards drawn last frame:
 /// one server rectangle per card, in root coordinates.
 ///
@@ -2290,7 +2261,7 @@ impl<C: CompositorConnection> Compositor<C> {
         // while it is open — its live cell shows real window textures — so the
         // labels are cached and only re-rasterised when what they are made of
         // changes.
-        self.refresh_tags_grid_labels(&grid.cells);
+        self.refresh_tags_grid_labels(&grid.cells, &geometry);
 
         unsafe {
             self.gl.bind_vertex_array(Some(self.quad_vao));
@@ -2373,15 +2344,12 @@ impl<C: CompositorConnection> Compositor<C> {
             for (index, cell) in geometry.cells.iter().enumerate() {
                 let selected = index == grid.selected;
                 let scale = if selected {
-                    film::selected_scale(cell.cell)
+                    grid_layout::selected_scale(cell.cell)
                 } else {
                     1.0
                 };
-                let pivot = film::center(cell.cell);
-                let cell_rect = film::scaled_about(cell.cell, pivot, scale);
-                let frame = film::scaled_about(cell.frame, pivot, scale);
+                let (cell_rect, frame) = grid_layout::presented_cell(cell, selected);
                 let cr = film::cell_radius(cell_rect[2], cell_rect[3]);
-                let wr = film::window_radius(frame[2], frame[3]);
                 let lw = film::line_width(frame[2], frame[3]);
 
                 self.sysui_fill_rounded(
@@ -2409,29 +2377,12 @@ impl<C: CompositorConnection> Compositor<C> {
                     // windows' own textures, scaled into the same rectangles.
                     self.render_tags_grid_live_cell(proj, frame, live, ink, scale);
                 }
-                // The frame's border sits above the cell's content, so a live
-                // thumbnail ends exactly at the frame edge.
-                self.sysui_stroke_rounded(
-                    frame[0],
-                    frame[1],
-                    frame[2],
-                    frame[3],
-                    wr,
-                    lw * scale,
-                    UiPalette::faded(ink, 0.6),
-                );
                 if live.is_none() {
                     for window in &content.windows {
                         let rect = film::window_rect(frame, *window);
-                        self.sysui_stroke_rounded(
-                            rect[0],
-                            rect[1],
-                            rect[2],
-                            rect[3],
-                            film::window_radius(rect[2], rect[3]),
-                            film::line_width(rect[2], rect[3]) * scale,
-                            ink,
-                        );
+                        self.paint_panel_control(grid_layout::silhouette(
+                            rect, ink, accent, selected,
+                        ));
                     }
                 }
 
@@ -2551,13 +2502,12 @@ impl<C: CompositorConnection> Compositor<C> {
                     continue;
                 };
                 let scale = if index == grid.selected {
-                    film::selected_scale(cell.cell)
+                    grid_layout::selected_scale(cell.cell)
                 } else {
                     1.0
                 };
-                let pivot = film::center(cell.cell);
-                let cell_rect = film::scaled_about(cell.cell, pivot, scale);
-                let [tx, ty] = grid_layout::label_origin(cell, cell_rect, scale);
+                let (cell_rect, _) = grid_layout::presented_cell(cell, scale > 1.);
+                let [tx, ty] = grid_layout::label_origin(cell, cell_rect, scale).map(f32::round);
                 let max_w = grid_layout::label_max_width(cell_rect, scale);
                 self.gl.uniform_4_f32(
                     self.hud_text_uniforms.rect.as_ref(),
@@ -2583,7 +2533,10 @@ impl<C: CompositorConnection> Compositor<C> {
                     Some([x, y]) => (x, y),
                     // The caption is centred on the grid rather than aligned
                     // to the panel's text column.
-                    None => (caption[0] - w as f32 * 0.5, caption[1] - h as f32 * 0.5),
+                    None => (
+                        (caption[0] - w as f32 * 0.5).round(),
+                        (caption[1] - h as f32 * 0.5).round(),
+                    ),
                 };
                 self.gl.uniform_4_f32(
                     self.hud_text_uniforms.rect.as_ref(),
@@ -2607,32 +2560,39 @@ impl<C: CompositorConnection> Compositor<C> {
     /// backend forces a repaint on pointer motion — a rasterise + upload +
     /// delete per cell per frame is pure waste.
     ///
-    /// [`tags_grid_label_key`] names everything the pixels are made of, so a
-    /// theme or font reload under an open grid still rebuilds.
-    fn refresh_tags_grid_labels(&mut self, cells: &[crate::backend::api::TagsGridCell]) {
-        let ui = ui_theme::palette();
+    /// The key also covers width, theme and font changes under an open grid.
+    fn refresh_tags_grid_labels(
+        &mut self,
+        cells: &[crate::backend::api::TagsGridCell],
+        geometry: &crate::backend::compositor_common::tags_grid::TagsGridGeometry,
+    ) {
         let config = crate::config::CONFIG.load();
         let description = config.system_ui_font();
         let size = crate::backend::compositor_font::ui_font_pixel_size(description);
-        let key = tags_grid_label_key(cells, description, size, ui.item_ink, ui.hint_ink);
-        if self.tags_grid_labels_key.as_ref() == Some(&key) {
+        let style = geometry.label_style(description, size, ui_theme::palette());
+        if self
+            .tags_grid_labels_key
+            .as_ref()
+            .is_some_and(|key| key.matches(style, cells))
+        {
             return;
         }
         self.free_tags_grid_labels();
         let mut labels = Vec::with_capacity(cells.len());
         for (index, content) in cells.iter().enumerate() {
-            let color = if content.occupied {
-                ui.item_ink
-            } else {
-                ui.hint_ink
-            };
-            let text = content.display_label();
-            if let Some((tex, w, h)) = self.rasterize_toast_text(&text, description, size, color) {
+            let text = style.text(content);
+            if let Some((tex, w, h)) =
+                self.rasterize_toast_text(&text, description, style.size, style.ink(content))
+            {
                 labels.push((index, tex, w, h));
             }
         }
+        if labels.len() == cells.len() {
+            self.tags_grid_labels_key
+                .get_or_insert_default()
+                .refresh(style, cells);
+        }
         self.tags_grid_label_textures = labels;
-        self.tags_grid_labels_key = Some(key);
     }
 
     /// Drop the cached tags-grid labels and forget their key. Every path that
@@ -3467,8 +3427,17 @@ impl<C: CompositorConnection> Compositor<C> {
             let field = panel_text::SearchField::new(&layout, overlay, &style, query, trailing);
             let buttons =
                 panel::PreviewButtons::layout([x, y, panel_w, panel_h], &layout, button_sizes);
+            let tabs = overlay
+                .launcher_tabs
+                .and_then(|tabs| tabs.place(card, &layout, raw_sizes.title));
+            if let Some(tabs) = tabs {
+                for control in tabs.controls(&style, self.system_ui_buttons) {
+                    self.paint_panel_control(control);
+                }
+            }
             self.system_ui_hit_geometry = Some(
                 panel::HitGeometry::new([x, y, panel_w, panel_h], &layout, overlay.items.len())
+                    .with_launcher_tabs(tabs)
                     .with_query_clear(field.clear)
                     .with_preview_buttons(buttons)
                     .with_side_preview(preview_frame),
@@ -10079,8 +10048,8 @@ mod tests {
         intersect_gl_scissors, is_opaque_occluder, minimized_dock_requires_composition,
         off_scene_damage_is_visible, presented_scene_copy_plan, rect_covers_output,
         resolve_and_draw_each, rotate_ordinary_tfp_order, screenshot_freeze_change_needed,
-        screenshot_freeze_requires_composition, tags_grid_label_key,
-        tfp_budget_skip_needs_followup_frame, tfp_refresh_is_latency_critical, toast_input_shape,
+        screenshot_freeze_requires_composition, tfp_budget_skip_needs_followup_frame,
+        tfp_refresh_is_latency_critical, toast_input_shape,
         transformed_overlays_require_full_redraw, transition_capture_plan, wallpaper_blend_plan,
         window_prefers_direct_presentation,
     };
@@ -10172,59 +10141,6 @@ mod tests {
         // rectangle can carry.
         let clamped = toast_input_shape(&[toast_card(1, [-1.0e9, 20.0, 2.0e9, 120.0])]);
         assert_eq!(clamped, vec![(i16::MIN, 20, u16::MAX, 120)]);
-    }
-
-    fn tags_cell(tag_index: usize, occupied: bool) -> crate::backend::api::TagsGridCell {
-        crate::backend::api::TagsGridCell {
-            tag_index,
-            output_number: None,
-            windows: Vec::new(),
-            occupied,
-            urgent: false,
-            active: false,
-        }
-    }
-
-    #[test]
-    fn the_tags_grid_label_key_moves_with_every_input_that_moves_the_pixels() {
-        const INK: [u8; 4] = [200, 210, 220, 255];
-        const DIM: [u8; 4] = [110, 120, 130, 255];
-        let cells = vec![tags_cell(0, true), tags_cell(1, false)];
-        let base = tags_grid_label_key(&cells, "Sans 11", 14.0, INK, DIM);
-
-        // Identical inputs must reuse the cache; the whole point is that a
-        // steady grid does not re-rasterise while it repaints.
-        assert!(base == tags_grid_label_key(&cells, "Sans 11", 14.0, INK, DIM));
-
-        // The digit comes from the tag index...
-        let renumbered = vec![tags_cell(0, true), tags_cell(4, false)];
-        assert!(base != tags_grid_label_key(&renumbered, "Sans 11", 14.0, INK, DIM));
-        // ...the ink from occupancy...
-        let filled = vec![tags_cell(0, true), tags_cell(1, true)];
-        assert!(base != tags_grid_label_key(&filled, "Sans 11", 14.0, INK, DIM));
-        // ...and a cell appearing or disappearing changes the sequence.
-        assert!(base != tags_grid_label_key(&cells[..1], "Sans 11", 14.0, INK, DIM));
-
-        // Font, size and both theme inks are inputs the raster reads, so a
-        // reload under an open grid must not leave the old pixels up.
-        assert!(base != tags_grid_label_key(&cells, "Serif 11", 14.0, INK, DIM));
-        assert!(base != tags_grid_label_key(&cells, "Sans 11", 18.0, INK, DIM));
-        assert!(base != tags_grid_label_key(&cells, "Sans 11", 14.0, DIM, DIM));
-        assert!(base != tags_grid_label_key(&cells, "Sans 11", 14.0, INK, INK));
-
-        // A font description whose size parses as NaN must still hit its own
-        // cache; comparing the raw f32 would rebuild on every frame instead.
-        let degenerate = tags_grid_label_key(&cells, "Sans", f32::NAN, INK, DIM);
-        assert!(degenerate == tags_grid_label_key(&cells, "Sans", f32::NAN, INK, DIM));
-        assert!(degenerate != base);
-
-        // Fields the labels do not draw must not churn the cache: a window
-        // moving inside a cell, an urgency dot, the tag becoming current.
-        let mut noisy = cells.clone();
-        noisy[0].windows.push([0.1, 0.1, 0.4, 0.4]);
-        noisy[0].urgent = true;
-        noisy[1].active = true;
-        assert!(base == tags_grid_label_key(&noisy, "Sans 11", 14.0, INK, DIM));
     }
 
     #[test]

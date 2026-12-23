@@ -188,9 +188,15 @@ impl SystemUiState {
         let Some(metrics) = Metrics::new(viewport, font, searching, self.list_panel()?.1.len())
         else {
             if let Some(v) = self.notice_view_mut() {
-                *v = NoticeView::default();
+                if searching {
+                    // The query bar alone may have forced the compact layout.
+                    // The full list still has room for groups after Escape.
+                    v.capacity = None;
+                } else {
+                    *v = NoticeView::default();
+                }
             }
-            if view.grouped {
+            if view.grouped && !searching {
                 self.rebuild_notification_rows(center, notifications::now_unix_ms(), false);
             }
             return None;
@@ -291,6 +297,15 @@ impl SystemUiState {
         } else {
             message.clone()
         };
+        // Count matching messages before grouping, even if the selected
+        // representative of a stack is a newer, routine notification.
+        let count = |term| {
+            let terms = [term];
+            center
+                .recent()
+                .filter(|r| notifications::matches_search(r, &terms))
+                .count()
+        };
         Some(NoticeBoard {
             metrics,
             rows: visible,
@@ -298,6 +313,8 @@ impl SystemUiState {
             grouped,
             searching,
             confirming,
+            urgent: count(notifications::SearchTerm::Critical),
+            actionable: count(notifications::SearchTerm::Actions),
             message,
         })
     }
@@ -371,6 +388,10 @@ mod tests {
         let expanded = view(&mut panel, &center);
         assert_eq!(expanded.rows[1].id, old);
         assert!(expanded.current.unwrap().expanded);
+        panel.edit_notification_query(&center, NotificationEdit::Search("is:critical "));
+        assert!(panel.selected_notification().is_none());
+        panel.edit_notification_query(&center, NotificationEdit::Cancel);
+        assert!(view(&mut panel, &center).current.unwrap().expanded);
         panel.read_notice(old);
         panel.toggle_notice_groups(&center, Some(old));
         post(&mut center, "Mail", 0);
@@ -405,7 +426,7 @@ mod tests {
         assert!(panel.selected_notice_group(&center).is_none());
         post(&mut center, "Build", 0);
         panel.refresh_notification_center(&center, 4000);
-        panel.edit_notification_query(&center, NotificationEdit::Search);
+        panel.edit_notification_query(&center, NotificationEdit::Search(""));
         panel.request_notice_clear(&center, current);
         assert_eq!(panel.notice_clear_pending(), None);
         let board = panel.prepare_notices(&center, [740., 650.], 17.6).unwrap();
@@ -417,6 +438,121 @@ mod tests {
         );
         assert_eq!(board.toolbar_buttons().count(), 1, "only end search");
         assert_eq!(center.len(), 3);
+    }
+
+    #[test]
+    fn shortcuts_count_hidden_messages_and_open_editable_search_without_invoking() {
+        use crate::backend::api::NoticeButton;
+        let mut center = NotificationCenter::new();
+        let older = post(&mut center, "Build", 0);
+        let alert = center.push(
+            &NotificationRequest {
+                app: "Build".into(),
+                summary: "Disk full".into(),
+                urgency: 2,
+                ..Default::default()
+            },
+            1000,
+            false,
+        );
+        let newest = post(&mut center, "Build", 0);
+        let mut panel = SystemUiState::notification_center(&center, 2000);
+        let prepare = |panel: &mut SystemUiState, center: &NotificationCenter| {
+            panel.prepare_notices(center, [1280., 800.], 18.).unwrap()
+        };
+        prepare(&mut panel, &center);
+        panel.toggle_notice_groups(&center, None);
+        let board = prepare(&mut panel, &center);
+        assert_eq!(board.rows.len(), 1);
+        assert_eq!(board.rows[0].id, newest);
+        assert_eq!((board.urgent, board.actionable), (1, 2));
+        let labels: Vec<_> = board.toolbar_buttons().map(|(_, _, s)| s).collect();
+        assert_eq!(labels, ["Urgent  1", "Actions  2", "Recent", "Search"]);
+
+        panel.edit_notification_query(&center, NotificationEdit::Search("is:critical "));
+        let results = prepare(&mut panel, &center);
+        assert_eq!(results.rows[0].id, alert);
+        assert_eq!(results.toolbar_buttons().count(), 1);
+        assert_eq!(panel.selected_notification(), Some((alert, None)));
+        panel.edit_notification_query(&center, NotificationEdit::Type('d'));
+        assert_eq!(panel.search_query(), Some("is:critical d"));
+        assert!(panel.prepare_notices(&center, [500., 400.], 18.).is_none());
+        panel.edit_notification_query(&center, NotificationEdit::Cancel);
+        assert!(prepare(&mut panel, &center).grouped);
+
+        // Keep the representative and its actions fixed. A replacement
+        // hidden behind it should invalidate the toolbar alone.
+        panel.edit_notification_query(&center, NotificationEdit::Search("has:actions "));
+        assert_eq!(panel.selected_notification_cursor(), Some((newest, 0)));
+        panel.edit_notification_query(&center, NotificationEdit::Cancel);
+        assert!(prepare(&mut panel, &center).same_detail(&board));
+        post(&mut center, "Build", alert);
+        panel.refresh_notification_center(&center, 3000);
+        let changed = prepare(&mut panel, &center);
+        assert_eq!(changed.rows, board.rows);
+        assert!(!changed.same_detail(&board));
+        assert_eq!((changed.urgent, changed.actionable), (0, 3));
+        assert!(
+            !changed
+                .toolbar_buttons()
+                .any(|(b, _, _)| b == NoticeButton::Urgent)
+        );
+        assert!(center.get(older).is_some());
+        assert_eq!(center.len(), 3);
+    }
+
+    #[test]
+    fn toolbar_targets_match_paint_across_scales_and_theme_overrides() {
+        use crate::backend::api::{NoticeButton, SystemUiButton, SystemUiButtonState};
+        use crate::backend::compositor_common::{system_ui_panel::ControlStyle, ui_theme::UiTheme};
+        let mut center = NotificationCenter::new();
+        post(&mut center, "Chat", 0);
+        center.push(
+            &NotificationRequest {
+                app: "Calendar".into(),
+                summary: "Alert".into(),
+                urgency: 2,
+                ..Default::default()
+            },
+            1000,
+            false,
+        );
+        let mut panel = SystemUiState::notification_center(&center, 2000);
+        for (width, height, px) in [(740., 650., 17.6), (1440., 900., 24.)] {
+            let board = panel.prepare_notices(&center, [width, height], px).unwrap();
+            let m = board.metrics;
+            let card = [0., 0., width, height];
+            let frame = [width - m.detail_width - 20., 88., m.detail_width, m.height];
+            let [left, top, _, _] = m.toolbar_frame(card, frame);
+            assert!(left > width - 20. - m.content_width() + m.title_width() as f32);
+            for theme in [UiTheme::Paper, UiTheme::GlassDark] {
+                let style = ControlStyle {
+                    ui: theme.palette(),
+                    accent: [0.2, 0.7, 0.4, 1.],
+                    opacity: 1.,
+                };
+                let button = SystemUiButton::Notice(NoticeButton::Actionable);
+                let state = SystemUiButtonState {
+                    hovered: Some(button),
+                    pressed: Some(button),
+                };
+                let mut controls = board.controls(card, frame, &style, state).skip(1);
+                for (button, [x, y, w, h], _) in board.toolbar_buttons() {
+                    let rect = [left + x, top + y, w, h];
+                    let paint = controls.next().unwrap();
+                    assert_eq!(paint.rect, rect);
+                    let cy = rect[1] + h * 0.5;
+                    assert_eq!(
+                        board.button_hit(card, frame, rect[0] + w * 0.5, cy),
+                        Some(button)
+                    );
+                    assert_eq!(board.button_hit(card, frame, rect[0] - 3., cy), None);
+                    if button == NoticeButton::Actionable {
+                        assert_eq!(paint.stroke, Some(style.accent));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

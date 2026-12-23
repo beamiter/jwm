@@ -3,6 +3,31 @@
 use super::{ROW_LABELS, Size, SystemUiOverlay, panel, ui_theme};
 use crate::backend::api::SystemUiPicker;
 
+/// All scope labels occupy the existing title slot. The selected pill and
+/// hover/press materials are composited independently below the glyphs.
+pub(super) fn scope_labels(
+    tabs: crate::backend::api::LauncherTabs,
+    description: &str,
+    scale: f32,
+    ui: &ui_theme::UiPalette,
+) -> Option<super::Bitmap> {
+    let (w, h) = tabs.size;
+    let mut sheet = super::surface::Surface::new(w, h, description, scale)?;
+    for (scope, label, [x, _, width, _]) in tabs.buttons([0., 0.]) {
+        let ink = if scope == tabs.active {
+            ui.panel_title_ink
+        } else {
+            ui.item_ink
+        };
+        let image = super::font::render_ui_rows(label, description, tabs.px, scale, ink, 0.);
+        if image.1 == 0 || image.1 as f32 > width * scale || image.2 > sheet.image.2 {
+            return None;
+        }
+        sheet.centered(image, x + width * 0.5, h * 0.5);
+    }
+    Some(sheet.image)
+}
+
 const PAD: f32 = 6.0;
 const GAP: f32 = 14.0;
 
@@ -197,6 +222,92 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn launcher_scope_switch_keeps_the_width_floor_but_refreshes_content() {
+        use crate::backend::api::{LauncherScope, LauncherTabs};
+        let mut apps = fixture(SystemUiPicker::Launcher);
+        apps.title = "Applications".into();
+        apps.launcher_tabs = LauncherTabs::new(LauncherScope::Apps, 1200., "monospace", 18.);
+        let mut windows = apps.clone();
+        windows.title = "Windows".into();
+        windows.launcher_tabs = LauncherTabs::new(LauncherScope::Windows, 1200., "monospace", 18.);
+        windows.picker = None;
+        windows.scroll = None;
+        assert_eq!(apps.panel_identity(), windows.panel_identity());
+        assert!(super::super::invalidations(Some(&apps), Some(&windows), false).0);
+        windows.launcher_tabs = None;
+        assert_ne!(apps.panel_identity(), windows.panel_identity());
+    }
+
+    #[test]
+    fn launcher_scope_labels_and_hits_share_the_title_across_scales_and_themes() {
+        use crate::backend::api::{
+            LauncherScope, LauncherTabs, SystemUiButton, SystemUiButtonState,
+        };
+        use ui_theme::UiTheme;
+
+        let font = "monospace 11";
+        for (screen, px, scale, count) in [
+            (1280., 18., 1., 6),
+            (360., 22., 1.5, 3),
+            (1280., 28., 2., 6),
+        ] {
+            let tabs = LauncherTabs::new(LauncherScope::Windows, screen, font, px).unwrap();
+            let sizes = panel::SectionSizes {
+                title: tabs.size,
+                query: (200., 22.),
+                ..Default::default()
+            };
+            let (w, h) = panel::target_size(&sizes, screen, 0.);
+            let card = [24., 50., w, h];
+            let layout = panel::contents(card, &sizes, 0, None, None);
+            assert!(tabs.place([24., 50., 32., h], &layout, tabs.size).is_none());
+            assert!(tabs.place(card, &layout, (0., 0.)).is_none());
+            for theme in [UiTheme::Glass, UiTheme::GlassDark] {
+                let ui = theme.palette();
+                let (rgba, tw, th) = scope_labels(tabs, font, scale, ui).unwrap();
+                assert!(rgba.chunks_exact(4).any(|pixel| pixel[3] > 0));
+                let placed = tabs
+                    .place(card, &layout, (tw as f32 / scale, th as f32 / scale))
+                    .unwrap();
+                let geometry =
+                    panel::HitGeometry::new(card, &layout, 0).with_launcher_tabs(Some(placed));
+                let style = panel::ControlStyle {
+                    ui,
+                    opacity: 1.,
+                    accent: [0.1, 0.4, 0.8, 1.],
+                };
+                assert_eq!(placed.controls(&style, Default::default()).count(), 1);
+                let buttons: Vec<_> = tabs.buttons(layout.title).collect();
+                assert_eq!(buttons.len(), count);
+                if count == 3 {
+                    assert_eq!(buttons[0].0, LauncherScope::Apps);
+                    assert_eq!(buttons[2].0, LauncherScope::Settings);
+                }
+                for (scope, _, rect @ [x, y, width, height]) in buttons {
+                    assert_eq!(
+                        geometry.hit_test((x + 0.5 * width).into(), (y + 0.5 * height).into()),
+                        panel::Hit::LauncherScope(scope),
+                    );
+                    assert_eq!(
+                        geometry.hit_test((x + width + 1.).into(), (y + 2.).into()),
+                        panel::Hit::Panel
+                    );
+                    let state = SystemUiButtonState {
+                        hovered: Some(SystemUiButton::LauncherScope(scope)),
+                        pressed: None,
+                    };
+                    assert!(
+                        placed
+                            .controls(&style, state)
+                            .any(|button| button.rect == rect)
+                    );
+                }
+            }
+        }
+        assert!(LauncherTabs::new(LauncherScope::All, 96., font, 32.).is_none());
     }
 
     #[test]

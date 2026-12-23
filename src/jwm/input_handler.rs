@@ -736,6 +736,17 @@ impl Jwm {
         }
     }
 
+    pub(crate) fn select_launcher_scope(
+        &mut self,
+        backend: &mut dyn Backend,
+        scope: crate::backend::api::LauncherScope,
+    ) {
+        if self.features.system_ui.set_launcher_scope(scope) {
+            self.system_ui_query_replace = false;
+            self.sync_system_ui(backend);
+        }
+    }
+
     pub(crate) fn clear_system_ui_query(&mut self) {
         self.system_ui_query_replace = false;
         if self.features.system_ui.searching_notifications() {
@@ -1069,8 +1080,26 @@ impl Jwm {
                     parts.hint = parts.hint.replace("1–9  select", "↑/↓  select");
                 }
             }
+            let launcher_tabs = self.features.system_ui.launcher_scope().and_then(|scope| {
+                if self.key_bindings.iter().any(|binding| {
+                    binding.key_sym == keys::KEY_Tab
+                        && (binding.mask & binding_modifiers()) == Mods::CONTROL
+                        && binding.func_opt.is_some_and(|func| {
+                            Self::opens_system_ui_panel(func) || Self::is_native_screenshot(func)
+                        })
+                }) {
+                    parts.hint = parts.hint.replace("Ctrl+Tab scope   ", "");
+                }
+                crate::backend::api::LauncherTabs::new(
+                    scope,
+                    viewport.width as f32 / content_scale.unwrap_or(1.),
+                    font,
+                    pixels,
+                )
+            });
             let switcher = self.switcher_cards();
             SystemUiOverlay {
+                launcher_tabs,
                 snap_assist: self.snap_assist_overlay(),
                 switcher_can_restore_pair: self.selected_pair_member(backend),
                 switcher,
@@ -2147,14 +2176,21 @@ impl Jwm {
             _ => {
                 // The binding that opened the panel, pressed again, steps the
                 // list — for a custom key (Mod4+j, Mod1+grave, ...) just as
-                // for the Tab default above. A custom digit binding also
-                // takes precedence over the numbered row shortcut.
+                // for the Tab default above. Custom bindings take precedence
+                // over both same-application and numbered shortcuts.
                 if let Some(arg) = switcher_binding_step(&self.key_bindings, keysym, mods) {
                     self.window_switcher(backend, &arg)?;
-                } else if let Some(row) = numbered_row_shortcut(keysym)
-                    && self.features.system_ui.select_switcher_row(row)
-                {
-                    self.sync_system_ui(backend);
+                } else {
+                    let changed = match keysym {
+                        keys::KEY_grave | keys::KEY_asciitilde => {
+                            self.cycle_switcher_application(mods.contains(Mods::SHIFT))
+                        }
+                        _ => numbered_row_shortcut(keysym)
+                            .is_some_and(|row| self.features.system_ui.select_switcher_row(row)),
+                    };
+                    if changed {
+                        self.sync_system_ui(backend);
+                    }
                 }
             }
         }
@@ -2356,7 +2392,7 @@ impl Jwm {
             {
                 return false;
             }
-            NotificationEdit::Search
+            NotificationEdit::Search("")
         } else if keysym == keys::KEY_Escape {
             NotificationEdit::Cancel
         } else if mods == Mods::CONTROL
@@ -2416,11 +2452,14 @@ impl Jwm {
             return;
         }
         match button {
-            Search => {
-                let edit = if self.features.system_ui.searching_notifications() {
-                    NotificationEdit::Cancel
-                } else {
-                    NotificationEdit::Search
+            Search | Urgent | Actionable => {
+                let edit = match button {
+                    Urgent => NotificationEdit::Search("is:critical "),
+                    Actionable => NotificationEdit::Search("has:actions "),
+                    _ if self.features.system_ui.searching_notifications() => {
+                        NotificationEdit::Cancel
+                    }
+                    _ => NotificationEdit::Search(""),
                 };
                 self.features
                     .system_ui
@@ -3833,6 +3872,18 @@ impl Jwm {
                     return Ok(());
                 }
             }
+            // A configured Shift+Tab toggle keeps priority over reverse cycling.
+            if (clean_state - Mods::SHIFT).is_empty()
+                && matches!(keysym, keys::KEY_Tab | keys::KEY_ISO_Left_Tab)
+                && let Some(grid) = self.features.system_ui.tags_overview_mut()
+            {
+                let backwards =
+                    clean_state.contains(Mods::SHIFT) || keysym == keys::KEY_ISO_Left_Tab;
+                if grid.cycle_occupied(backwards) {
+                    self.sync_system_ui(backend);
+                }
+                return Ok(());
+            }
             // Control and its digit can arrive in one batch. A modifier-only
             // press must not clear a pending launcher refresh before the digit.
             if self.features.system_ui.is_launcher()
@@ -4003,6 +4054,17 @@ impl Jwm {
                 }
                 return Ok(());
             }
+            if (clean_state - Mods::SHIFT) == Mods::CONTROL
+                && matches!(keysym, keys::KEY_Tab | keys::KEY_ISO_Left_Tab)
+                && let Some(scope) = self.features.system_ui.launcher_scope()
+            {
+                if !repeat {
+                    let backward =
+                        clean_state.contains(Mods::SHIFT) || keysym == keys::KEY_ISO_Left_Tab;
+                    self.select_launcher_scope(backend, scope.adjacent(backward));
+                }
+                return Ok(());
+            }
             // Keep ordinary Tab and Shift+Tab for row navigation. Configured
             // panel toggles and the clear-history prompt have priority above.
             if self.features.system_ui.is_clipboard_picker()
@@ -4061,6 +4123,8 @@ impl Jwm {
                         .selected_notification_cursor()
                         .map(|(id, _)| id);
                     let button = match keysym {
+                        keys::KEY_u if clean_state.is_empty() => Some(NoticeButton::Urgent),
+                        keys::KEY_a if clean_state.is_empty() => Some(NoticeButton::Actionable),
                         keys::KEY_g if clean_state.is_empty() => Some(NoticeButton::Group),
                         keys::KEY_e if clean_state.is_empty() => selected.map(NoticeButton::Expand),
                         keys::KEY_Delete if clean_state == Mods::CONTROL => {
@@ -7662,6 +7726,65 @@ mod tests {
     }
 
     #[test]
+    fn notification_shortcuts_filter_before_typing_and_never_run_an_action() {
+        use crate::jwm::features::{
+            SystemUiState,
+            notifications::{NotificationAction, NotificationRequest},
+        };
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let mut post = |urgent| {
+            jwm.features.notifications.push(
+                &NotificationRequest {
+                    app: "Updates".into(),
+                    summary: "Update available".into(),
+                    urgency: if urgent { 2 } else { 1 },
+                    actions: if urgent {
+                        Vec::new()
+                    } else {
+                        vec![NotificationAction {
+                            key: "default".into(),
+                            label: "Restart".into(),
+                        }]
+                    },
+                    ..Default::default()
+                },
+                1_000,
+                false,
+            )
+        };
+        let alert = post(true);
+        let action = post(false);
+        jwm.features.system_ui =
+            SystemUiState::notification_center(&jwm.features.notifications, 1_000);
+        let mut press = |jwm: &mut Jwm, key| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, Mods::empty(), false);
+        };
+        for (symbol, query, selected) in [
+            (keys::KEY_u, "is:critical ", alert),
+            (keys::KEY_a, "has:actions ", action),
+        ] {
+            press(&mut jwm, symbol);
+            assert_eq!(jwm.features.system_ui.search_query(), Some(query));
+            assert_eq!(
+                jwm.features.system_ui.selected_notification_cursor(),
+                Some((selected, 0))
+            );
+            press(&mut jwm, keys::KEY_u);
+            press(&mut jwm, keys::KEY_a);
+            assert_eq!(
+                jwm.features.system_ui.search_query().unwrap(),
+                format!("{query}ua")
+            );
+            assert_eq!(jwm.features.system_ui.selected_notification(), None);
+            press(&mut jwm, keys::KEY_Return);
+            press(&mut jwm, keys::KEY_Escape);
+            assert_eq!(jwm.features.system_ui.search_query(), None);
+            assert!(jwm.features.notifications.get(alert).is_some());
+            assert!(jwm.features.notifications.get(action).is_some());
+        }
+    }
+
+    #[test]
     fn notification_search_treats_shortcut_characters_as_text_until_escape() {
         use crate::jwm::features::{SystemUiState, notifications::NotificationRequest};
         let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
@@ -8794,6 +8917,39 @@ mod tests {
     }
 
     #[test]
+    fn launcher_scope_cycle_works_on_empty_results_and_respects_toggles() {
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui = repeat_test_launcher();
+        jwm.features.system_ui.push_char('字');
+        jwm.arm_system_ui_query_replace();
+        let ctrl = Mods::CONTROL | Mods::CAPS | Mods::NUMLOCK;
+        for (key, mods, repeat, query) in [
+            (keys::KEY_Tab, ctrl, false, "apps:字"),
+            (keys::KEY_Tab, ctrl, true, "apps:字"),
+            (keys::KEY_Tab, Mods::empty(), false, "apps:字"),
+            (keys::KEY_Tab, ctrl, false, "/字"),
+            (keys::KEY_a, Mods::empty(), false, "/字a"),
+            (keys::KEY_ISO_Left_Tab, ctrl, false, "apps:字a"),
+            (keys::KEY_Tab, ctrl | Mods::SHIFT, false, "字a"),
+            (keys::KEY_Tab, ctrl | Mods::SHIFT, false, "sessions:字a"),
+            (keys::KEY_Tab, ctrl, false, "字a"),
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, repeat);
+            assert_eq!(jwm.features.system_ui.search_query(), Some(query));
+            assert!(!jwm.system_ui_query_replace);
+        }
+        jwm.key_bindings.push(WMKey::new(
+            Mods::CONTROL,
+            keys::KEY_Tab,
+            Some(Jwm::app_launcher),
+            WMArgEnum::Int(0),
+        ));
+        dispatch_shell_test_key(&mut jwm, &mut backend, &input, keys::KEY_Tab, ctrl, false);
+        assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
     fn launcher_digits_type_normally_and_never_commit_inline_actions() {
         use crate::jwm::features::SystemUiState;
         let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
@@ -9535,6 +9691,68 @@ mod tests {
         assert!(jwm.features.system_ui.is_tags_overview());
         jwm.cancel_tags_overview(&mut backend);
         assert_eq!(input.grabs.lock().unwrap().last(), Some(&false));
+    }
+
+    #[test]
+    fn tags_overview_custom_toggle_precedes_reverse_cycling() {
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        backend.compositor_enabled = true;
+        jwm.key_bindings.push(WMKey::new(
+            Mods::SHIFT,
+            keys::KEY_Tab,
+            Some(Jwm::toggle_tags_overview),
+            WMArgEnum::Int(0),
+        ));
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        assert!(jwm.features.system_ui.is_tags_overview());
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Tab,
+            Mods::SHIFT,
+            false,
+        );
+        assert!(!jwm.features.system_ui.is_tags_overview());
+    }
+
+    #[test]
+    fn tags_overview_tab_skips_empty_cells_and_waits_for_enter() {
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        backend.compositor_enabled = true;
+        let mon = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(mon);
+        for (id, mask) in [(51, 1), (52, 8)] {
+            let key =
+                add_floating_configure_client(&mut jwm, WindowId::from_raw(id), mon, 0, false);
+            jwm.state.clients[key].state.tags = mask;
+        }
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        for (symbol, mods, expected) in [
+            (keys::KEY_Tab, Mods::empty(), 3),
+            (keys::KEY_Tab, Mods::SHIFT, 0),
+            (keys::KEY_ISO_Left_Tab, Mods::SHIFT, 3),
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, symbol, mods, false);
+            assert_eq!(
+                jwm.features.system_ui.tags_overview().unwrap().selected,
+                expected
+            );
+            assert_eq!(jwm.state.monitors[mon].get_active_tags(), 1);
+        }
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_Return,
+            Mods::empty(),
+            false,
+        );
+        assert!(!jwm.features.system_ui.is_tags_overview());
+        assert_eq!(jwm.state.monitors[mon].get_active_tags(), 8);
     }
 
     #[test]
@@ -11190,6 +11408,77 @@ mod tests {
             );
             assert_eq!(jwm.get_selected_client_key(), previous_focus);
         }
+    }
+
+    #[test]
+    fn switcher_backtick_follows_highlighted_app_across_pages_and_yields_to_bindings() {
+        use crate::jwm::types::{WMFuncType, WMKey};
+
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        let clients = [
+            "Mail", "Editor", "Editor", "Web", "Chat", "Mail", "editor", "EDITOR",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let window = WindowId::from_raw(100 + index as u64);
+            let key = add_floating_configure_client(&mut jwm, window, monitor, 0, false);
+            jwm.state.clients[key].class = name.into();
+            key
+        })
+        .collect::<Vec<_>>();
+        jwm.state.monitors[monitor].set_selected_client_for_current_tag(Some(clients[0]));
+        let mut entries = jwm.window_switcher_snapshot();
+        entries.sort_by_key(|entry| entry.window);
+        jwm.features.window_switcher_mods = Mods::ALT;
+        jwm.install_window_cards(&mut backend, &entries, false, 1);
+        // One peer becomes unavailable after the snapshot, another is minimized.
+        jwm.state.clients[clients[2]].state.tags = 0;
+        jwm.state.clients[clients[6]].state.is_hidden = true;
+        for (key, mods, expected) in [
+            (keys::KEY_grave, Mods::ALT, 106),
+            (keys::KEY_grave, Mods::ALT, 107),
+            (keys::KEY_grave, Mods::ALT, 101),
+            (keys::KEY_grave, Mods::ALT | Mods::SHIFT, 107),
+            (keys::KEY_Tab, Mods::ALT, 100),
+            (keys::KEY_grave, Mods::ALT, 105),
+        ] {
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, mods, false);
+            assert_eq!(
+                jwm.features.system_ui.selected_switcher_window(),
+                Some(expected)
+            );
+            let page = jwm.switcher_cards().unwrap();
+            assert!(page.cards.iter().any(|card| {
+                card.window == Some(WindowId::from_raw(expected)) && card.cycle_group.is_some()
+            }));
+            assert_eq!(jwm.get_selected_client_key(), Some(clients[0]));
+            assert!(jwm.state.clients[clients[6]].state.is_hidden);
+        }
+
+        jwm.key_bindings.push(WMKey::new(
+            Mods::ALT,
+            keys::KEY_grave,
+            Some(Jwm::window_switcher as WMFuncType),
+            WMArgEnum::Int(-1),
+        ));
+        assert!(
+            jwm.switcher_cards()
+                .unwrap()
+                .cards
+                .iter()
+                .all(|c| c.cycle_group.is_none())
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_grave,
+            Mods::ALT,
+            false,
+        );
+        assert_eq!(jwm.features.system_ui.selected_switcher_window(), Some(104));
     }
 
     #[test]

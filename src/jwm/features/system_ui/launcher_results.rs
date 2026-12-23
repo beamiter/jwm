@@ -2,7 +2,7 @@
 //! change so painting, pointer hit-testing and Enter all see the same action.
 
 use super::{LaunchEntry, LauncherRow, OverlayParts, SystemUiState};
-use crate::backend::api::PickerDetail;
+use crate::backend::api::{LauncherScope, PickerDetail};
 use crate::jwm::features::launcher::{AgentEntry, CalculationDetails};
 use crate::jwm::features::launcher::{QueryMode, format_conversion, format_result};
 use std::os::unix::fs::PermissionsExt;
@@ -349,6 +349,47 @@ impl SystemUiState {
             caption: caption.into(),
             color: None,
         })
+    }
+
+    /// Keep scopes available when no results match. Inline responses and
+    /// the minimized-window picker each have their own heading and actions.
+    fn scoped_query(&self) -> Option<(LauncherScope, &str)> {
+        match self {
+            Self::Launcher {
+                query,
+                restore_targets: None,
+                inline: None,
+                ..
+            } => Some(crate::jwm::features::launcher::query_scope(query)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn launcher_scope(&self) -> Option<LauncherScope> {
+        self.scoped_query().map(|(scope, _)| scope)
+    }
+
+    pub(crate) fn set_launcher_scope(&mut self, target: LauncherScope) -> bool {
+        let Some((current, rest)) = self.scoped_query() else {
+            return false;
+        };
+        let prefix = match target {
+            LauncherScope::All => "",
+            LauncherScope::Apps => "apps:",
+            LauncherScope::Windows => "/",
+            LauncherScope::Settings => "settings:",
+            LauncherScope::Scenes => "scenes:",
+            LauncherScope::Sessions => "sessions:",
+        };
+        if current == target || prefix.len() + rest.chars().count() > super::MAX_SHELL_QUERY_CHARS {
+            return false;
+        }
+        let next = format!("{prefix}{rest}");
+        if let Self::Launcher { query, .. } = self {
+            *query = next;
+        }
+        self.refresh_matches();
+        true
     }
 
     /// Only ranked results have numbered actions. Inline commands, copied
