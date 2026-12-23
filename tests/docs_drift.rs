@@ -645,7 +645,7 @@ fn default_binding_chords() -> BTreeSet<Chord> {
 }
 
 #[test]
-fn control_center_chords_are_default_bindings() {
+fn control_center_chords_match_default_bindings_and_modal_navigation() {
     let control_center = doc("docs/control-center.md");
     // The Bluetooth picker once documented `Alt+Ctrl+F12` as its close key;
     // no default binding uses that chord in either spelling.
@@ -656,8 +656,42 @@ fn control_center_chords_are_default_bindings() {
         );
     }
 
-    // Every window-manager chord the page names (one with Alt, Ctrl or Super;
-    // `Shift+Tab` alone is in-panel navigation) must be a default binding.
+    // Ctrl+Left/Right are modal Hub navigation, not global keybindings.
+    // Require the shipped handler to consume those exact chords before
+    // horizontal adjustment, rather than exempting arbitrary Ctrl chords.
+    let handler = fs::read_to_string(repository_root().join("src/jwm/input_handler.rs")).unwrap();
+    let region = handler
+        .split_once("fn handle_control_center_key(")
+        .expect("control center handler")
+        .1;
+    let modal = region
+        .split_once("let horizontal_adjustment")
+        .expect("horizontal adjustment classification")
+        .1
+        .split_once("let direction =")
+        .expect("the regular direction/adjustment paths")
+        .0;
+    let modal: String = modal.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(
+        modal.contains(concat!(
+            "ifmods==Mods::CONTROL",
+            "&&self.features.system_ui.hub_grid().is_some()",
+            "&&matches!(keysym,keys::KEY_Left|keys::KEY_Right){",
+            "letdx=ifkeysym==keys::KEY_Left{-1}else{1};",
+            "ifself.features.system_ui.navigate_hub_grid(dx,0){",
+            "self.sync_system_ui(backend);}",
+            "return;}"
+        )),
+        "Ctrl+Left/Right must move Hub focus without falling through to adjustment"
+    );
+    let modal_chords: BTreeSet<_> = ["Ctrl+Left", "Ctrl+Right"]
+        .into_iter()
+        .map(|span| doc_chord(span).unwrap())
+        .collect();
+    let mut documented_modal = BTreeSet::new();
+
+    // Every global chord the page names (one with Alt, Ctrl or Super;
+    // Shift+Tab alone is in-panel navigation) must be a default binding.
     let bindings = default_binding_chords();
     assert!(
         !bindings.is_empty(),
@@ -672,11 +706,16 @@ fn control_center_chords_are_default_bindings() {
         if chord.modifiers.iter().all(|modifier| *modifier == "shift") {
             continue;
         }
+        if modal_chords.contains(&chord) {
+            documented_modal.insert(chord);
+            continue;
+        }
         checked += 1;
         if !bindings.contains(&chord) {
             violations.push(format!("`{span}`"));
         }
     }
+    assert_eq!(documented_modal, modal_chords);
     assert!(
         checked > 3,
         "expected docs/control-center.md to name its chords, checked {checked}"

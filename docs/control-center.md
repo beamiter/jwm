@@ -29,9 +29,9 @@ When the complete grid would not fit, it uses the scrolling list.
 
 The arrow keys move between tiles. Controls with an existing horizontal
 action keep it. For example, on Volume the left and right arrows adjust
-the level. Use `Ctrl+Left` or `Ctrl+Right` to move sideways without
-changing the control. `Tab` and `Shift+Tab` step through the same controls
-in both layouts. Headings and gaps are inert.
+the level. In the grid, use `Ctrl+Left` or `Ctrl+Right` to move sideways
+without changing the control. `Tab` and `Shift+Tab` step through the same
+controls in both layouts. Headings and gaps are inert.
 
 The shortcuts open these pages.
 
