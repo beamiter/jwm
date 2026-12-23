@@ -315,7 +315,42 @@ os.execv(real, [real, *sys.argv[1:]])
         media_wait(lambda: property_value("CanGoNext").unpack())
         # An explicit source revokes a prepared automatic handover immediately.
         subprocess.run([str(binary_dir / "jwm-music"),str(explicit)],env=environment,check=True,timeout=10)
-        media_wait(lambda:property_value("Metadata").lookup_value("xesam:url",None).unpack()==explicit.as_uri() and property_value("Position").unpack()>2_100_000)
+        if args.parked_scan:
+            # Keep the original explicit-open acceptance and deadline. Record
+            # only bounded fixture state after the open request was submitted.
+            handover_samples = []
+            opened_at = time.monotonic()
+            def explicit_advancing():
+                sample_metadata = property_value("Metadata")
+                url = sample_metadata.lookup_value("xesam:url",None)
+                uri = url.unpack() if url is not None else ""
+                track = sample_metadata.lookup_value("mpris:trackid",None)
+                source = {explicit.as_uri():"explicit",queue_first.as_uri():"first",
+                          queue_second.as_uri():"second"}.get(uri,"other" if uri else "none")
+                state = property_value("PlaybackStatus").unpack()
+                position = property_value("Position").unpack()
+                track_changed = track is not None and track.unpack() != queue_track
+                key = (source,state,track_changed)
+                sample = (round((time.monotonic()-opened_at)*1000),key,position)
+                # The first and final sample are retained even if transitions
+                # exceed the cap; paths and track IDs are not logged.
+                if not handover_samples or handover_samples[-1][1] != key:
+                    if len(handover_samples) < 12:
+                        handover_samples.append(sample)
+                handover_tail[:] = [sample]
+                return uri == explicit.as_uri() and position > 2_100_000
+            handover_tail = []
+            try:
+                media_wait(explicit_advancing)
+            finally:
+                try:
+                    diagnostic_queue = queue_state()
+                except sqlite3.Error:
+                    diagnostic_queue = "unavailable"
+                print("PARKED explicit handover transitions:",handover_samples,
+                      "last:",handover_tail, "queue:",diagnostic_queue,flush=True)
+        else:
+            media_wait(lambda:property_value("Metadata").lookup_value("xesam:url",None).unpack()==explicit.as_uri() and property_value("Position").unpack()>2_100_000)
         assert not property_value("CanGoNext").unpack()
         call(player_interface,"Stop")
         assert queue_button.queryAction().doAction(0)

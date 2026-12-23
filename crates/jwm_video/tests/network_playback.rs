@@ -19,7 +19,13 @@ fn until(engine: &Engine, mut condition: impl FnMut() -> bool) -> Vec<String> {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    panic!("network wait: {errors:?}")
+    panic!(
+        "network wait: {errors:?}; status={} generation={} frames={} position={}",
+        engine.network_status(),
+        engine.source_generation(),
+        engine.decoded_frames(),
+        engine.position()
+    )
 }
 #[test]
 #[ignore = "controlled loopback HTTP(S) server and real GStreamer"]
@@ -248,7 +254,25 @@ fn selected_http_media_range_live_cancel_error_and_local_recovery() {
     let previous = engine.source_generation();
     engine.stop().unwrap();
     engine.play().unwrap();
-    let errors = until(&engine, || engine.decoded_frames() > 0);
+    // A decoded preroll frame is not a playback acknowledgement.
+    let mut first_playing_position = None;
+    let errors = until(&engine, || {
+        if engine.source_generation() == previous
+            || engine.decoded_frames() == 0
+            || engine.network_status() != "Playing"
+        {
+            return false;
+        }
+        let generation = engine.source_generation();
+        let position = engine.position();
+        let (first_generation, first_position) =
+            *first_playing_position.get_or_insert((generation, position));
+        if first_generation != generation {
+            first_playing_position = Some((generation, position));
+            return false;
+        }
+        position > first_position + 0.05
+    });
     assert!(errors.is_empty(), "{errors:?}");
     assert_ne!(engine.source_generation(), previous);
     assert_eq!(engine.network_status(), "Playing");
