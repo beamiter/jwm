@@ -47,12 +47,46 @@ jobs:
       - name: Native viewer damage mapping and upload regressions
         run: |
           set -euo pipefail
+          # Pin the full inventory: damage gained the fragmented-slot coverage test.
           for filter in 'remote::wayland_viewer::damage::tests::' 'remote::wayland_viewer::upload_tests::'; do
+            case "$filter" in
+              *::damage::tests::)
+                names=(
+                  every_small_pixel_patch_matches_complete_upload_at_odd_scaling_boundaries
+                  unscaled_chunks_and_clipped_patches_preserve_black_bars_and_untouched_bytes
+                  sparse_updates_write_only_spans_and_keepalive_writes_nothing
+                  alternating_slots_accumulate_updates_while_held_and_unknown_delta_rebuilds
+                  fragmented_slot_damage_stays_bounded_and_covers_all_changes
+                  full_width_patches_batch_rows_and_rebuild_letterboxing
+                  patch_short_writes_interruptions_and_failures_do_not_clear_dirty_state
+                  invalid_damage_or_upload_inputs_never_seek_or_write
+                )
+                ;;
+              *::upload_tests::)
+                names=(
+                  incremental_damage_requires_the_exact_frame_baseline_and_geometry
+                  validated_unchanged_frame_preserves_empty_damage_without_losing_sequence
+                  chunk_upload_matches_old_rows_for_odd_scaling_black_bars_and_reused_scratch
+                  counting_writer_observes_chunk_calls_instead_of_rows_and_no_tail_garbage
+                  short_writes_and_interrupted_preserve_exact_pixels
+                  write_zero_and_mid_upload_error_stop_without_further_writes
+                  invalid_scratch_or_dimensions_write_nothing
+                )
+                ;;
+              *) exit 1 ;;
+            esac
             listed="$(cargo test --locked --no-default-features --features remote-wayland,backend-wayland-udev --lib "$filter" -- --list)"
-            test "$(printf '%s\n' "$listed" | grep -c ': test$')" -eq 7
+            printf '%s\n' "$listed"
+            test "$(printf '%s\n' "$listed" | grep -c ': test$')" -eq "${#names[@]}"
+            for name in "${names[@]}"; do
+              printf '%s\n' "$listed" | grep -Fxq "${filter}${name}: test"
+            done
             ignored="$(cargo test --locked --no-default-features --features remote-wayland,backend-wayland-udev --lib "$filter" -- --ignored --list)"
             test "$(printf '%s\n' "$ignored" | grep -c ': test$' || true)" -eq 0
-            cargo test --locked --no-default-features --features remote-wayland,backend-wayland-udev --lib "$filter" -- --test-threads=1
+            log="$(mktemp)"
+            cargo test --locked --no-default-features --features remote-wayland,backend-wayland-udev --lib "$filter" -- --test-threads=1 | tee "$log"
+            grep -Fq "test result: ok. ${#names[@]} passed; 0 failed; 0 ignored;" "$log"
+            rm -f "$log"
           done
       - name: Cumulative native viewer damage and held SHM pixels
         run: |
