@@ -744,7 +744,12 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let query_generation = Arc::new(AtomicU64::new(0));
     let latest = Arc::clone(&query_generation);
     std::thread::spawn(move || {
-        query_worker(query_requests, query_events, Library::open_default(), &latest);
+        query_worker(
+            query_requests,
+            query_events,
+            Library::open_default(),
+            &latest,
+        );
     });
     std::thread::spawn(move || playback_worker(playback_requests, playback_events));
     std::thread::spawn(move || worker(requests, events, worker_cancelled));
@@ -1559,7 +1564,9 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     list.set_sensitive(false);
                     *pending_query.borrow_mut() = Some(search.text().to_string());
                 }
-                Event::QueryError(id, message) if id == query_generation.load(Ordering::Acquire) => {
+                Event::QueryError(id, message)
+                    if id == query_generation.load(Ordering::Acquire) =>
+                {
                     status.set_text(&message);
                 }
                 Event::Queue(entries, message) => {
