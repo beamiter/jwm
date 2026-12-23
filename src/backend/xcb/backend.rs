@@ -5727,6 +5727,12 @@ impl KeyOps for XcbKeyOps {
         true
     }
 
+    fn modal_key_still_down(&self, code: u8) -> bool {
+        self.conn
+            .wait_for_reply(self.conn.send_request(&x::QueryKeymap {}))
+            .is_ok_and(|reply| crate::backend::x11::wm::key_repeat::held(reply.keys(), code))
+    }
+
     fn ungrab_keyboard(&self) -> XcbResult<()> {
         self.conn
             .send_and_check_request(&x::UngrabKeyboard {

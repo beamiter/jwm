@@ -456,6 +456,12 @@ impl CompositorWorkspaceEffects for WaylandX11Backend {
         }
     }
 
+    fn compositor_set_pair_palette(&mut self, palette: Option<crate::backend::api::PairPalette>) {
+        nested::set_pair_menu(self.state.get_mut(), &self.shared, palette.is_some());
+        if self.scene.pair_divider.set_palette(palette) {
+            self.request_render();
+        }
+    }
     fn compositor_set_pair_divider(&mut self, state: Option<crate::backend::api::PairDivider>) {
         self.shared.lock_safe().pair_divider = state;
         if self.scene.pair_divider.set(state) {

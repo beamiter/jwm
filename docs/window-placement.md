@@ -526,12 +526,26 @@ window retains its own size constraints. If either client cannot fit, both
 windows keep their original placement. Double-click the handle to swap
 windows while preserving the divider position.
 
+Right-click the handle to open the pair controls. The panel shows both
+window titles, the current split and three ratio choices. Use the arrow
+keys to move between adjacent buttons, or `Tab` and `Shift+Tab` to cycle
+through available actions. Hovering a ratio or selecting it with the
+keyboard previews the split. Press `Enter` to apply the choice.
+
+The panel also accepts `1`, `2` and `3` for the three ratios, `S` to swap,
+`M` to minimize both, `U` to recall the previous split and `D` to detach.
+Press `Esc` or click outside to close the panel without changing either
+window. A mouse action completes only when released on the control where
+it started.
+
 The following actions are also available in custom bindings and over IPC.
 They affect the most recently confirmed pair in the current session.
 
 | Action | Effect |
 | --- | --- |
 | `snap_pair_ratio` | Set the left pane's percentage using an integer from 25 to 75. Nearby presets use the same snapping rule as dragging. |
+| `snap_pair_menu` | Open the pair controls while a visible pair is available. |
+| `snap_pair_recall` | Restore the previous confirmed split. Repeat to switch back. |
 | `snap_pair_swap` | Exchange the two windows. |
 | `snap_pair_minimize` | Minimize both windows together. |
 | `snap_pair_restore` | Restore the windows to their slots and return focus to the previously active member if possible. |
@@ -543,9 +557,23 @@ For example, give the left window 40% of the work area with
 jwm-tool msg snap_pair_ratio --args '{"value":40}'
 ```
 
+Changing the divider or a same-side snap command remembers the preceding
+confirmed split. Repeating the current ratio leaves that history intact.
+Swapping the windows or minimizing and restoring the pair keeps the saved
+split. Recall is available only while the same two windows still own their
+recorded frames. A size constraint that prevents a recall leaves the
+windows and saved split in place.
+
+In `Alt+Tab`, select a minimized member and press `Shift+Enter` to restore the
+whole pair and focus that member. The switcher shows this shortcut when it
+is available. Ordinary Enter or modifier release restores only the selected
+window, which ends its relationship with the member left minimized.
+
 `get_status.snap_pair` reports activity, minimization, the current left width
-and global split coordinate, and the proposed split during a drag. Manually
-restoring just one minimized member ends the relationship.
+and global split coordinate, the proposed split during a drag and the
+previous split when available. The `menu` flag identifies an open panel.
+`switcher_member` indicates that the selected switcher row can restore a
+pair without exposing its window IDs or titles.
 
 ### Fullscreen and picture-in-picture
 

@@ -141,6 +141,11 @@ flowchart TD
   - A [shared divider](window-placement.md#adjusting-a-window-pair) previews complementary frames before committing either window. Users can adjust the ratio, swap positions and minimize or restore the pair together.
   - The [desktop clock](../crates/jwm_desktop_clock/README.md#resident-desktop-widget) stores a separate position for each output. Dragging the face leaves its timer and alarm controls available. Bottom-layer widgets on Wayland receive pointer input only where higher surfaces leave them exposed.
 
+- **Phase C14 (Split controls and ratio history)**
+  - Right-clicking a [shared divider](window-placement.md#adjusting-a-window-pair) opens a panel with both window titles and a preview of the chosen split. Mouse and keyboard actions commit on matching release.
+  - A pair remembers its previous confirmed boundary. Users can switch between the last two splits while both original windows are still eligible.
+  - The window switcher offers `Shift+Enter` when it can restore both members of a minimized pair. Ordinary confirmation continues to restore the selected window independently.
+
 ### Pillar D — Desktop Dynamic Island Live Activities (AI & Cross-Device Unfair Advantage)
 - **Phase D1 (Unified Live Activity Model — Landed in this cycle)**:
   - Introduce `crates/xbar_core/src/live_activity.rs`: a pure, priority-ordered `LiveActivityQueue` that synthesizes Recording, Agent Waiting/Running, Remote Sharing, Eva Voice, Active Media, and Focus Modes (DND / Caffeine) into bounded compact/expanded island capsules with accessible labels, semantic tones, and typed `UserAction` routes.

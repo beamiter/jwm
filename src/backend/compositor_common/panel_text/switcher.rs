@@ -37,6 +37,26 @@ fn application_label(raw: &str) -> &str {
     }
 }
 
+fn pair_restore_hint(release: &str, width: f32, font: &str, px: f32) -> String {
+    let normal = if release.is_empty() || release == "Enter" {
+        "Enter"
+    } else {
+        release
+    };
+    let long = if normal == "Enter" {
+        "Enter restores one · Shift+Enter restores both · Esc cancels".into()
+    } else {
+        format!("Release {normal} for one · Shift+Enter restores both · Esc cancels")
+    };
+    let short = format!("{normal}: one · Shift+Enter: both");
+    for text in [long, short, "Enter one · Shift+Enter both".into()] {
+        if compositor_font::fit_ui_text(&text, font, px, width.max(0.) as u32) == text {
+            return text;
+        }
+    }
+    "Shift+Enter both".into()
+}
+
 fn label(
     surface: &mut Surface<'_>,
     text: &str,
@@ -154,6 +174,8 @@ pub(super) fn raster(
         } else {
             "Tab chooses · [ ] ratio · Enter fills · Esc skips".into()
         }
+    } else if overlay.switcher_can_restore_pair {
+        pair_restore_hint(release, geo.footer[2], font, (px * 0.78).max(12.))
     } else if release.is_empty() || release == "Enter" {
         "Enter to switch  ·  Esc to cancel".to_owned()
     } else if geo.footer[2] < 550. {
@@ -345,6 +367,25 @@ mod tests {
         overlay.selected = Some(0);
         overlay.items.pop();
         assert!(overlay.switcher_geometry(view).is_none());
+    }
+
+    #[test]
+    fn pair_restore_hint_is_visible_and_invalidates_the_switcher_labels() {
+        let mut overlay = fixture();
+        let geometry = switcher_cards::geometry([0., 0., 1280., 800.], 2).unwrap();
+        let ordinary = raster(&overlay, &geometry, 1., None, |_| false);
+        overlay.switcher_can_restore_pair = true;
+        assert_ne!(ordinary, raster(&overlay, &geometry, 1., None, |_| false));
+        let other = fixture();
+        assert!(super::super::invalidations(Some(&other), Some(&overlay), false).0);
+        for width in [280., 334., 600., 1000.] {
+            let text = pair_restore_hint("Alt", width, "DejaVu Sans 11", 14.);
+            assert!(text.contains("Shift+Enter") && !text.contains('…'));
+            assert_eq!(
+                compositor_font::fit_ui_text(&text, "DejaVu Sans 11", 14., width as u32),
+                text
+            );
+        }
     }
 
     #[test]

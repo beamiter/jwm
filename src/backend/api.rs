@@ -104,6 +104,28 @@ pub struct PairDivider {
     pub dragging: bool,
 }
 
+/// Actions on the last confirmed pair. Ratios are always left to right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairAction {
+    Ratio(u8),
+    Swap,
+    Minimize,
+    Detach,
+    Undo,
+}
+
+/// Presentation only. The WM keeps member identity and action ownership.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairPalette {
+    pub divider: PairDivider,
+    pub left_title: String,
+    pub right_title: String,
+    pub selected: PairAction,
+    pub hovered: Option<PairAction>,
+    pub pressed: Option<PairAction>,
+    pub can_undo: bool,
+}
+
 /// Extra feedback for layout gestures. The ordinary snap target still
 /// owns the primary rectangle, opacity, and screenshot exclusion.
 #[derive(Clone, Debug, PartialEq)]
@@ -1399,6 +1421,8 @@ pub struct SystemUiOverlay {
     /// The keyboard switcher shares the list's visible indices and actions.
     pub switcher: Option<SwitcherCards>,
     pub snap_assist: Option<SnapAssist>,
+    /// Shift+Enter can restore the selected minimized pair.
+    pub switcher_can_restore_pair: bool,
     pub picker_detail: Option<PickerDetail>,
     pub activity_rows: Vec<ActivityRow>,
     pub notice_board:
@@ -3502,6 +3526,11 @@ pub trait KeyOps: Send {
     fn modal_key_release_needs_grab(&self) -> bool {
         false
     }
+    /// X11's classic autorepeat emits a release while a key is still
+    /// physically down. Only query this for a pending modal decision.
+    fn modal_key_still_down(&self, _keycode: u8) -> bool {
+        false
+    }
     /// Release the keyboard grab.
     fn ungrab_keyboard(&self) -> Result<(), BackendError> {
         Ok(())
@@ -4378,6 +4407,7 @@ pub trait CompositorWorkspaceEffects: Send {
     /// outline or a capture selection must never show placement cues.
     fn compositor_set_snap_hint(&mut self, _hint: Option<SnapHint>) {}
     fn compositor_set_pair_divider(&mut self, _divider: Option<PairDivider>) {}
+    fn compositor_set_pair_palette(&mut self, _palette: Option<PairPalette>) {}
     fn compositor_pair_divider(&self) -> Option<PairDivider> {
         None
     }

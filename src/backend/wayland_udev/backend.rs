@@ -481,7 +481,7 @@ fn divider_button_route(
         }
         return true;
     }
-    if button != 0x110
+    if !matches!(button, 0x110 | 0x111)
         || !pressed
         || state_locked
         || !shared.session_active
@@ -514,7 +514,9 @@ fn divider_button_route(
     let [x, y, w, h] = geometry.hit;
     let (px, py) = (shared.pointer_x, shared.pointer_y);
     if px >= f64::from(x) && py >= f64::from(y) && px < f64::from(x + w) && py < f64::from(y + h) {
-        shared.pair_divider_held = true;
+        // A right press opens a modal palette. Its physical release is
+        // fenced by ButtonRoutes and must not leave a left-drag owner.
+        shared.pair_divider_held = button == 0x110;
         true
     } else {
         false
@@ -894,6 +896,7 @@ struct SharedState {
     scroll_capture_active: bool,
     /// True while JWM's built-in launcher or lock screen owns all input.
     system_ui_grab_active: bool,
+    pair_palette_active: bool,
     pair_divider: Option<crate::backend::api::PairDivider>,
     pair_divider_held: bool,
     wm_swipe_panel: Option<u64>,
@@ -937,6 +940,7 @@ impl Default for SharedState {
             screenshot_grab_active: false,
             scroll_capture_active: false,
             system_ui_grab_active: false,
+            pair_palette_active: false,
             pair_divider: None,
             pair_divider_held: false,
             wm_swipe_panel: None,
@@ -5623,7 +5627,7 @@ impl CompositorWorkspaceEffects for UdevBackend {
         }
         {
             let mut shared = self.shared.lock_safe();
-            shared.system_ui_grab_active = overlay.is_some();
+            shared.system_ui_grab_active = overlay.is_some() || shared.pair_palette_active;
             shared.wm_swipe_panel = overlay
                 .as_ref()
                 .filter(|ui| !ui.locked)
@@ -5841,6 +5845,26 @@ impl CompositorWorkspaceEffects for UdevBackend {
         }
     }
 
+    fn compositor_set_pair_palette(&mut self, palette: Option<crate::backend::api::PairPalette>) {
+        {
+            let mut shared = self.shared.lock_safe();
+            shared.pair_palette_active = palette.is_some();
+            shared.system_ui_grab_active =
+                shared.pair_palette_active || self.compositor_desired.system_ui.is_some();
+            shared.wm_swipe_panel = None;
+            let modal = shared.system_ui_grab_active
+                || shared.screenshot_grab_active
+                || !shared.session_active;
+            shared.touch_routes.set_modal(modal);
+            let button_modal = !shared.session_active || (modal && !self.state.session_locked);
+            shared.button_routes.set_modal(button_modal);
+        }
+        reconcile_touch_routes(&mut self.state, &self.shared);
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.set_pair_palette(palette);
+        }
+        self.request_render();
+    }
     fn compositor_set_pair_divider(&mut self, state: Option<crate::backend::api::PairDivider>) {
         self.shared.lock_safe().pair_divider = state;
         if let Some(compositor) = self.compositor.as_mut() {
@@ -10451,6 +10475,36 @@ mod udev_backend_selection_tests {
         assert!(divider_button_route(
             &mut s, 0x110, false, false, false, false
         ));
+    }
+
+    #[test]
+    fn divider_context_press_keeps_the_modal_handoff_and_release_out_of_clients() {
+        use crate::backend::api::{CompositorRect, PairDivider};
+        let mut shared = SharedState::default();
+        shared.pointer_x = 400.;
+        shared.pointer_y = 350.;
+        shared.pair_divider = Some(PairDivider {
+            work_area: CompositorRect::new(0., 50., 800., 600.),
+            split_x: 400.,
+            proposed_x: None,
+            hovered: true,
+            dragging: false,
+        });
+        assert!(divider_button_route(
+            &mut shared,
+            0x111,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!shared.pair_divider_held);
+        assert!(!shared.button_routes.button(0x111, true, false));
+        shared.button_routes.set_modal(true);
+        shared.button_routes.set_modal(false);
+        assert!(!shared.button_routes.button(0x111, false, true));
+        assert!(shared.button_routes.button(0x110, true, true));
+        assert!(shared.button_routes.button(0x110, false, true));
     }
 
     #[test]

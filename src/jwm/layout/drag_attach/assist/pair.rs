@@ -206,6 +206,11 @@ impl Jwm {
         self.features.snap_pair = Some(SnapPair {
             layout: updated,
             partner_origin: second,
+            previous_split: if updated.split_x() != pair.layout.split_x() {
+                Some(pair.layout.split_x())
+            } else {
+                pair.previous_split
+            },
             ..pair
         });
         for (key, _) in old {
@@ -215,6 +220,27 @@ impl Jwm {
             self.broadcast_window_state_ipc(backend, key);
         }
         Ok(true)
+    }
+
+    /// History is exposed only while both original members still own their
+    /// confirmed frames. A minimized pair retains it for its next restore.
+    pub(crate) fn snap_pair_previous_split(&self, backend: &dyn Backend) -> Option<i32> {
+        self.snap_pair_current(backend)?.previous_split
+    }
+
+    /// Repeated recall toggles between the two most recently confirmed
+    /// boundaries. Rejected size hints never consume the saved choice.
+    pub(crate) fn recall_snap_pair(&mut self, backend: &mut dyn Backend) -> Result<bool> {
+        let Some(pair) = self
+            .snap_pair_current(backend)
+            .filter(|pair| !pair.minimized)
+        else {
+            return Ok(false);
+        };
+        let Some(split) = pair.previous_split else {
+            return Ok(false);
+        };
+        self.commit_snap_pair(backend, &pair.layout.with_split(split))
     }
 
     pub(crate) fn swap_snap_pair(&mut self, backend: &mut dyn Backend) -> Result<bool> {

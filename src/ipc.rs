@@ -301,7 +301,9 @@ pub const IPC_REGISTRY: IpcRegistry = IpcRegistry {
         "smov",
         "snap",
         "snap_pair_detach",
+        "snap_pair_menu",
         "snap_pair_minimize",
+        "snap_pair_recall",
         "snap_pair_ratio",
         "snap_pair_restore",
         "snap_pair_swap",
@@ -1655,6 +1657,8 @@ pub fn dispatch_command(name: &str, args: &Value) -> Result<(WMFuncType, WMArgEn
             Ok((Jwm::focus_tab, WMArgEnum::StringVec(cmd)))
         }
         "refocus" => Ok((Jwm::refocus, parse_int_arg(args, 0)?)),
+        "snap_pair_menu" => Ok((Jwm::snap_pair_menu, WMArgEnum::Int(0))),
+        "snap_pair_recall" => Ok((Jwm::snap_pair_recall, WMArgEnum::Int(0))),
         "snap_pair_ratio" => {
             let value = parse_int_arg(args, 0)?;
             if !matches!(value, WMArgEnum::Int(25..=75)) {
@@ -3254,6 +3258,8 @@ mod tests {
     #[test]
     fn snap_pair_commands_validate_the_left_pane_percentage() {
         for command in [
+            "snap_pair_menu",
+            "snap_pair_recall",
             "snap_pair_swap",
             "snap_pair_minimize",
             "snap_pair_restore",

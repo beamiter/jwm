@@ -1168,6 +1168,10 @@ impl Jwm {
             "snap_pair_detach"
         } else if eq!(Jwm::snap_pair_minimize) {
             "snap_pair_minimize"
+        } else if eq!(Jwm::snap_pair_menu) {
+            "snap_pair_menu"
+        } else if eq!(Jwm::snap_pair_recall) {
+            "snap_pair_recall"
         } else if eq!(Jwm::snap_pair_ratio) {
             "snap_pair_ratio"
         } else if eq!(Jwm::snap_pair_restore) {

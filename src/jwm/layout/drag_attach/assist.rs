@@ -65,6 +65,8 @@ pub(crate) struct SnapPair {
     partner_window: WindowId,
     partner_origin: Rect,
     minimized: bool,
+    /// Previous confirmed left-to-right boundary of this same pair.
+    previous_split: Option<i32>,
 }
 
 fn ratio_for_direction(direction: SnapDirection, left: bool) -> Option<SnapPairRatio> {
@@ -340,6 +342,7 @@ impl Jwm {
             partner_window: client.win,
             partner_origin: expected,
             minimized: false,
+            previous_split: None,
         });
         true
     }
@@ -380,17 +383,11 @@ impl Jwm {
         let Some(ratio) = ratio_for_direction(direction, left) else {
             return Ok(false);
         };
-        match self.apply_snap_assist_pair(backend, &pair.layout, pair.partner, ratio) {
-            Ok(true) => {
-                self.remember_snap_pair(backend, pair.layout.anchor, pair.partner);
-                Ok(true)
-            }
-            Ok(false) => {
-                self.features.snap_pair = Some(pair);
-                Ok(true)
-            }
-            Err(error) => Err(error),
-        }
+        // Reuse the continuous commit so every successful ratio change
+        // records the same history, including changes from either member.
+        self.features.snap_pair = Some(pair);
+        let proposed = pair.layout.with_ratio(ratio);
+        self.commit_snap_pair(backend, &proposed).map(|_| true)
     }
 
     fn restore_snap_assist_geometry(
@@ -767,5 +764,147 @@ mod tests {
         assert!(wm.snap_pair_current(&backend).is_none());
         assert!(!wm.minimize_snap_pair(&mut backend, false).unwrap());
         assert!(wm.state.clients[anchor].state.is_hidden);
+    }
+    #[test]
+    fn ratio_history_toggles_exactly_and_same_boundary_keeps_the_saved_choice() {
+        let (mut wm, mut backend, anchor, partner) = confirmed();
+        let start = wm.snap_pair_current(&backend).unwrap().layout();
+        assert_eq!(wm.snap_pair_previous_split(&backend), None);
+        assert!(!wm.recall_snap_pair(&mut backend).unwrap());
+        let changed = start.with_split(start.work.x + 308);
+        assert!(wm.commit_snap_pair(&mut backend, &changed).unwrap());
+        assert_eq!(wm.snap_pair_previous_split(&backend), Some(start.split_x()));
+        let unchanged = wm.snap_pair_current(&backend).unwrap().layout();
+        assert!(wm.commit_snap_pair(&mut backend, &unchanged).unwrap());
+        assert_eq!(wm.snap_pair_previous_split(&backend), Some(start.split_x()));
+        for split in [start.split_x(), changed.split_x(), start.split_x()] {
+            assert!(wm.recall_snap_pair(&mut backend).unwrap());
+            let pair = wm.snap_pair_current(&backend).unwrap();
+            assert_eq!(pair.layout().split_x(), split);
+            assert_eq!(
+                live_rect(&wm.state.clients[anchor]).x + wm.state.clients[anchor].geometry.w,
+                live_rect(&wm.state.clients[partner]).x
+            );
+        }
+    }
+
+    #[test]
+    fn recall_preserves_history_through_swap_minimization_and_constraint_refusal() {
+        let (mut wm, mut backend, anchor, partner) = confirmed();
+        let initial = wm.snap_pair_current(&backend).unwrap().layout();
+        let next = initial.with_split(initial.work.x + 308);
+        assert!(wm.commit_snap_pair(&mut backend, &next).unwrap());
+        assert!(wm.swap_snap_pair(&mut backend).unwrap());
+        assert_eq!(
+            wm.snap_pair_previous_split(&backend),
+            Some(initial.split_x())
+        );
+        assert!(wm.minimize_snap_pair(&mut backend, true).unwrap());
+        assert!(!wm.recall_snap_pair(&mut backend).unwrap());
+        assert_eq!(
+            wm.snap_pair_previous_split(&backend),
+            Some(initial.split_x())
+        );
+        assert!(wm.minimize_snap_pair(&mut backend, false).unwrap());
+        let original = [anchor, partner].map(|key| wm.state.clients[key].geometry.clone());
+        wm.state.clients[anchor].size_hints.min_w = initial.work.w;
+        assert!(!wm.recall_snap_pair(&mut backend).unwrap());
+        assert_eq!(
+            wm.snap_pair_previous_split(&backend),
+            Some(initial.split_x())
+        );
+        assert_eq!(
+            [anchor, partner].map(|key| wm.state.clients[key].geometry.clone()),
+            original
+        );
+        wm.state.clients[anchor].size_hints.min_w = 0;
+        assert!(wm.recall_snap_pair(&mut backend).unwrap());
+        assert_eq!(
+            wm.snap_pair_current(&backend).unwrap().members(),
+            [partner, anchor]
+        );
+        assert_eq!(
+            wm.snap_pair_current(&backend).unwrap().layout().split_x(),
+            initial.split_x()
+        );
+        wm.state.clients[partner].geometry.x += 1;
+        assert_eq!(wm.snap_pair_previous_split(&backend), None);
+        assert!(!wm.recall_snap_pair(&mut backend).unwrap());
+    }
+
+    #[test]
+    fn linked_fraction_commands_record_the_previous_confirmed_boundary() {
+        let (mut wm, mut backend, anchor, partner) = confirmed();
+        let initial = wm.snap_pair_current(&backend).unwrap().layout();
+        assert!(
+            wm.apply_linked_snap(&mut backend, anchor, SnapDirection::LeftThird)
+                .unwrap()
+        );
+        assert_eq!(
+            wm.snap_pair_previous_split(&backend),
+            Some(initial.split_x())
+        );
+        assert!(
+            wm.apply_linked_snap(&mut backend, partner, SnapDirection::Right)
+                .unwrap()
+        );
+        assert_eq!(
+            wm.snap_pair_previous_split(&backend),
+            Some(initial.work.x + initial.work.w / 3)
+        );
+        assert!(wm.recall_snap_pair(&mut backend).unwrap());
+        assert_eq!(
+            wm.snap_pair_current(&backend).unwrap().layout().split_x(),
+            initial.work.x + initial.work.w / 3
+        );
+    }
+
+    fn select_minimized_pair_member(wm: &mut Jwm, selected: ClientKey) {
+        use crate::jwm::features::system_ui::{ListRow, RowData, SystemUiState};
+        let window = wm.state.clients[selected].win.raw();
+        wm.features.system_ui = SystemUiState::window_switcher(
+            vec![ListRow {
+                key: window.to_string(),
+                text: "Paired window".into(),
+                data: RowData::WindowSwitcher {
+                    window,
+                    client_key: selected,
+                },
+            }],
+            0,
+        );
+    }
+
+    #[test]
+    fn explicit_switcher_pair_restore_restores_both_while_ordinary_confirmation_restores_one() {
+        let (mut wm, mut backend, anchor, partner) = confirmed();
+        let initial = wm.snap_pair_current(&backend).unwrap().layout();
+        assert!(
+            wm.commit_snap_pair(&mut backend, &initial.with_split(initial.work.x + 308))
+                .unwrap()
+        );
+        let positions = [anchor, partner].map(|key| live_rect(&wm.state.clients[key]));
+        assert!(wm.minimize_snap_pair(&mut backend, true).unwrap());
+        select_minimized_pair_member(&mut wm, partner);
+        wm.commit_window_switcher_pair(&mut backend).unwrap();
+        assert!(
+            !wm.state.clients[anchor].state.is_hidden && !wm.state.clients[partner].state.is_hidden
+        );
+        assert_eq!(
+            [anchor, partner].map(|key| live_rect(&wm.state.clients[key])),
+            positions
+        );
+        assert_eq!(wm.get_selected_client_key(), Some(partner));
+        assert!(wm.snap_pair_current(&backend).is_some());
+        assert_eq!(
+            wm.snap_pair_previous_split(&backend),
+            Some(initial.split_x())
+        );
+        assert!(wm.minimize_snap_pair(&mut backend, true).unwrap());
+        select_minimized_pair_member(&mut wm, partner);
+        wm.commit_window_switcher(&mut backend).unwrap();
+        assert!(!wm.state.clients[partner].state.is_hidden);
+        assert!(wm.state.clients[anchor].state.is_hidden);
+        assert!(wm.snap_pair_current(&backend).is_none());
     }
 }

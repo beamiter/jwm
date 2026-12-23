@@ -933,6 +933,9 @@ macro_rules! delegate_compositor_capabilities {
                 }
             }
 
+            fn compositor_set_pair_palette(&mut self, palette: Option<crate::backend::api::PairPalette>) {
+                if let Some(compositor)=self.compositor.as_mut(){compositor.set_pair_palette(palette);}
+            }
             fn compositor_set_pair_divider(&mut self, state: Option<crate::backend::api::PairDivider>) {
                 if let Some(compositor)=self.compositor.as_mut() {compositor.set_pair_divider(state);}
             }

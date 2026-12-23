@@ -13,6 +13,12 @@ impl Divider {
     pub(crate) fn state(&self) -> Option<PairDivider> {
         self.state.state()
     }
+    pub(crate) fn set_palette(
+        &mut self,
+        palette: Option<crate::backend::api::PairPalette>,
+    ) -> bool {
+        self.state.set_palette(palette)
+    }
     pub(crate) fn set(&mut self, state: Option<PairDivider>) -> bool {
         let changed = self.state.set(state);
         if changed {

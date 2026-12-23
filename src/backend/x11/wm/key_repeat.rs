@@ -5,6 +5,11 @@
 //! Keep only the immediately preceding raw release: no timer, down-key latch,
 //! or focus-dependent cleanup can turn a held shortcut into a new gesture.
 
+/// XQueryKeymap orders keys least-significant bit first within each byte.
+pub(crate) fn held(keys: &[u8; 32], code: u8) -> bool {
+    keys[usize::from(code / 8)] & (1 << (code % 8)) != 0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KeyIdentity {
     pub keycode: u8,
@@ -47,6 +52,17 @@ impl ClassicKeyRepeat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modal_repeat_checks_only_the_armed_code() {
+        let mut keys = [0; 32];
+        keys[1] = 2;
+        keys[31] = 128;
+        assert!(super::held(&keys, 9));
+        assert!(super::held(&keys, 255));
+        assert!(!super::held(&keys, 8));
+        assert!(!super::held(&keys, 254));
+    }
 
     fn key(time: u32) -> KeyIdentity {
         KeyIdentity {

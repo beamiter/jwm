@@ -5950,6 +5950,14 @@ mod key_ops {
             true
         }
 
+        fn modal_key_still_down(&self, code: u8) -> bool {
+            self.conn
+                .query_keymap()
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|reply| crate::backend::x11::wm::key_repeat::held(&reply.keys, code))
+        }
+
         fn ungrab_keyboard(&self) -> Result<(), BackendError> {
             self.conn.ungrab_keyboard(x11rb::CURRENT_TIME)?;
             self.conn.flush()?;

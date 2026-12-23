@@ -3999,7 +3999,7 @@ impl Jwm {
     ) -> Result<bool, Box<dyn std::error::Error>> {
         self.cancel_pointer_scroll(backend);
         self.cancel_touchpad_gesture(backend, false);
-        let mut closed = false;
+        let mut closed = self.close_pair_menu(backend);
         if self.features.overview.active {
             self.features.overview.deactivate();
             backend.compositor_set_overview_mode(false, &[]);
@@ -4044,6 +4044,15 @@ impl Jwm {
     /// entry paths refuse instead of stacking. Only called on an entry path,
     /// where the entering mode's own flag is necessarily clear.
     pub(crate) fn grab_holding_mode_on_screen(&self) -> Option<&'static str> {
+        self.other_grab_holding_mode().or_else(|| {
+            self.features
+                .pair_input
+                .menu_open()
+                .then_some("split controls")
+        })
+    }
+
+    pub(crate) fn other_grab_holding_mode(&self) -> Option<&'static str> {
         let features = &self.features;
         if features.system_ui.is_active() {
             Some("a system UI panel")

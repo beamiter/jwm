@@ -1,5 +1,6 @@
 //! Interaction state for the last confirmed pair. The geometry planner is
 //! shared with Snap Assist and owns validation and the two-window commit.
+mod menu;
 use super::{
     Jwm,
     layout::{SnapPair, SnapPairLayout},
@@ -29,6 +30,7 @@ struct Drag {
 
 #[derive(Debug, Default)]
 pub(crate) struct PairInput {
+    menu: Option<menu::Menu>,
     drag: Option<Drag>,
     retired: bool,
     last_click: Option<([WindowId; 2], Instant)>,
@@ -37,6 +39,10 @@ pub(crate) struct PairInput {
 }
 
 impl PairInput {
+    pub(crate) fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
     pub(crate) fn dragging(&self) -> bool {
         self.drag.is_some()
     }
@@ -66,6 +72,9 @@ impl Jwm {
             .filter(|d| Some(d.layout) == layout);
         serde_json::json!({
             "active":pair.is_some(),
+            "menu":self.features.pair_input.menu_open(),
+            "previous_split_x":self.snap_pair_previous_split(backend),
+            "switcher_member":self.selected_pair_member(backend),
             "dragging":drag.is_some(),
             "minimized":pair.is_some_and(SnapPair::minimized),
             "split_x":layout.map(SnapPairLayout::split_x),
@@ -75,7 +84,7 @@ impl Jwm {
     }
 
     fn visible_pair(&self, backend: &dyn Backend) -> Option<SnapPair> {
-        if self.grab_holding_mode_on_screen().is_some()
+        if self.other_grab_holding_mode().is_some()
             || self.drag_ctl.is_some()
             || self.wallpaper_drag.is_some()
             || self.tab_drag.is_some()
@@ -95,11 +104,17 @@ impl Jwm {
         if self.features.snap_pair.is_none()
             && self.features.pair_input.published.is_none()
             && !self.features.pair_input.dragging()
+            && !self.features.pair_input.menu_open()
         {
             return;
         }
         self.reconcile_snap_pair(backend);
         let pair = self.visible_pair(backend);
+        if let Some(menu) = &self.features.pair_input.menu
+            && !pair.is_some_and(|p| menu.owns(p))
+        {
+            self.close_pair_menu(backend);
+        }
         if let Some(drag) = self.features.pair_input.drag
             && !pair.is_some_and(|p| p.layout() == drag.layout && p.windows() == drag.members)
         {
@@ -138,7 +153,7 @@ impl Jwm {
         if self.features.pair_input.dragging() {
             return true;
         }
-        if button != 1 {
+        if !matches!(button, 1 | 3) {
             return false;
         }
         self.features.pair_input.retired = false;
@@ -155,6 +170,12 @@ impl Jwm {
         let Some(pair) = self.visible_pair(backend) else {
             return false;
         };
+        if button == 3 {
+            if let Err(error) = self.open_pair_menu(backend, pair) {
+                log::warn!("Cannot open split controls: {error}");
+            }
+            return true;
+        }
         let events = EventMaskBits::BUTTON_PRESS
             | EventMaskBits::BUTTON_RELEASE
             | EventMaskBits::POINTER_MOTION;
@@ -347,6 +368,7 @@ impl Jwm {
         backend: &mut dyn Backend,
         _: &WMArgEnum,
     ) -> Result<()> {
+        self.close_pair_menu(backend);
         self.cancel_pair_drag(backend);
         self.features.snap_pair = None;
         self.features.pair_input.restore_focus = None;

@@ -741,6 +741,38 @@ impl Jwm {
         self.apply_switcher_selection(backend, selected)
     }
 
+    /// Shift+Enter is an explicit request to restore both windows of a
+    /// minimized pair. Ordinary switcher confirmation keeps its single-window
+    /// behavior and a stale pair cannot capture a different selected client.
+    pub(crate) fn commit_window_switcher_pair(
+        &mut self,
+        backend: &mut dyn Backend,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.features.system_ui.is_window_switcher() {
+            return Ok(());
+        }
+        if self.features.snap_assist.is_some() {
+            return self.commit_window_switcher(backend);
+        }
+        let selected = self
+            .features
+            .system_ui
+            .selected_switcher_target()
+            .and_then(|(window, key)| self.live_switcher_client(window, key));
+        let group = self.snap_pair_current(backend).filter(|pair| {
+            pair.minimized() && selected.is_some_and(|key| pair.members().contains(&key))
+        });
+        let Some(pair) = group else {
+            return self.commit_window_switcher(backend);
+        };
+        self.close_system_ui(backend);
+        if !self.minimize_snap_pair(backend, false)? {
+            return Ok(());
+        }
+        let selected = selected.filter(|key| pair.members().contains(key));
+        self.apply_switcher_selection(backend, selected)
+    }
+
     fn apply_switcher_selection(
         &mut self,
         backend: &mut dyn Backend,

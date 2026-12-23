@@ -1072,6 +1072,7 @@ impl Jwm {
             let switcher = self.switcher_cards();
             SystemUiOverlay {
                 snap_assist: self.snap_assist_overlay(),
+                switcher_can_restore_pair: self.selected_pair_member(backend),
                 switcher,
                 title: parts.title,
                 reserved_digits,
@@ -2093,6 +2094,9 @@ impl Jwm {
         backend.compositor_set_system_ui_hover(None);
         match keysym {
             keys::KEY_Escape => self.cancel_window_switcher(backend),
+            keys::KEY_Return | keys::KEY_KP_Enter if mods.contains(Mods::SHIFT) => {
+                self.commit_window_switcher_pair(backend)?
+            }
             keys::KEY_Return | keys::KEY_KP_Enter => self.commit_window_switcher(backend)?,
             keys::KEY_Delete | keys::KEY_BackSpace => self.close_window_switcher_row(backend)?,
             keys::KEY_Home => {
@@ -3524,7 +3528,13 @@ impl Jwm {
         // consumed until the gesture commits or cancels — even the screenshot
         // exception below has to wait.
         if self.features.system_ui.is_window_switcher() {
-            if self.switcher_key_decision(backend, keycode, keysym, repeat) {
+            if self.switcher_key_decision(
+                backend,
+                keycode,
+                keysym,
+                repeat,
+                clean_state.contains(Mods::SHIFT),
+            ) {
                 return Ok(());
             }
             if self.snap_assist_key(backend, keysym) {

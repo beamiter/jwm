@@ -346,6 +346,16 @@ pub(crate) fn set_expose(state: &mut JwmWaylandState, shared: &Mutex<SharedState
 
 // A delayed panel update must not release Exposé's keyboard or cursor.
 // Restore the original seat only after the last modal surface closes.
+pub(crate) fn set_pair_menu(
+    state: &mut JwmWaylandState,
+    shared: &Mutex<SharedState>,
+    active: bool,
+) {
+    if shared.lock_safe().pair_menu_active != active {
+        set_modal(state, shared, |s| s.pair_menu_active = active);
+    }
+}
+
 fn set_modal(
     state: &mut JwmWaylandState,
     shared: &Mutex<SharedState>,
@@ -354,7 +364,7 @@ fn set_modal(
     let (opened, closed, mode) = {
         let mut s = shared.lock_safe();
         update(&mut s);
-        let active = s.expose_active || s.panel_active;
+        let active = s.expose_active || s.panel_active || s.pair_menu_active;
         let changed = s.system_ui_grab_active != active;
         s.system_ui_grab_active = active;
         (changed && active, changed && !active, s.scroll_mode(state))
@@ -640,7 +650,7 @@ fn pointer_event(
     // the pointer. Keep the whole hold with the WM, including its release
     // after cancellation. A previously grabbed application keeps ownership.
     let starts_divider = matches!(button, Some((code, ButtonState::Pressed))
-    if pointer_button_detail(code)==1
+    if matches!(pointer_button_detail(code),1|3)
         && !state.session_locked
         && !state.point_in_monitor_shade(location)
         && state.popup_grab_toplevel.is_none()
@@ -1585,7 +1595,10 @@ mod nested_input_tests {
         set_system_ui(state, &shared, Some(&SystemUiOverlay::default()));
         set_expose(state, &shared, false);
         assert!(shared.lock_safe().system_ui_grab_active);
+        set_pair_menu(state, &shared, true);
         set_system_ui(state, &shared, None);
+        assert!(shared.lock_safe().system_ui_grab_active);
+        set_pair_menu(state, &shared, false);
         assert!(!shared.lock_safe().system_ui_grab_active);
     }
 

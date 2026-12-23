@@ -117,9 +117,23 @@ pub(crate) fn raster(state: &PairDivider) -> (Vec<u8>, u32, u32) {
     let text = if state.dragging {
         format!("{percent}% / {}%  ·  Esc cancels", 100 - percent)
     } else {
-        "Drag to resize · Double-click to swap".into()
+        "Drag to resize · Double-click swaps · Right-click opens controls".into()
     };
-    let budget = (g.work[2] - 28.).clamp(1., 420.) as u32;
+    let budget = (g.work[2] - 28.).clamp(1., 640.) as u32;
+    let text = if !state.dragging {
+        [
+            text,
+            "Drag · Double-click swaps · Right-click controls".into(),
+            "Drag to resize · Right-click for controls".into(),
+            "Drag · Right-click controls".into(),
+            "Right-click for controls".into(),
+        ]
+        .into_iter()
+        .find(|text| compositor_font::fit_ui_text(text, font, px * 0.86, budget) == *text)
+        .unwrap_or_else(|| "Right-click".into())
+    } else {
+        text
+    };
     super::expose::label::raster(
         &text,
         font,
@@ -149,17 +163,20 @@ struct Badge<T> {
     font: String,
     ink: [u8; 4],
     panel: Rect,
+    palette: Option<crate::backend::api::PairPalette>,
     texture: T,
     size: [f32; 2],
 }
 pub(crate) struct Overlay<T> {
     state: Option<PairDivider>,
+    palette: Option<crate::backend::api::PairPalette>,
     badge: Option<Badge<T>>,
 }
 impl<T> Default for Overlay<T> {
     fn default() -> Self {
         Self {
             state: None,
+            palette: None,
             badge: None,
         }
     }
@@ -174,8 +191,22 @@ impl<T> Overlay<T> {
             return false;
         }
         self.state = state;
+        if state.is_none() {
+            self.palette = None;
+        }
         true
     }
+    pub(crate) fn set_palette(
+        &mut self,
+        palette: Option<crate::backend::api::PairPalette>,
+    ) -> bool {
+        if self.palette == palette {
+            return false;
+        }
+        self.palette = palette;
+        true
+    }
+
     pub(crate) fn release(&mut self, mut delete: impl FnMut(T)) {
         if let Some(b) = self.badge.take() {
             delete(b.texture);
@@ -186,7 +217,10 @@ impl<T> Overlay<T> {
         mut upload: impl FnMut(&[u8], u32, u32) -> Option<T>,
         delete: impl FnMut(T),
     ) {
-        let Some(state) = self.state.filter(|s| s.hovered || s.dragging) else {
+        let Some(state) = self
+            .state
+            .filter(|s| s.hovered || s.dragging || self.palette.is_some())
+        else {
             self.release(delete);
             return;
         };
@@ -194,18 +228,26 @@ impl<T> Overlay<T> {
         let font = cfg.system_ui_font();
         let ui = ui_theme::palette();
         if self.badge.as_ref().is_some_and(|b| {
-            b.state == state && b.font == font && b.ink == ui.item_ink && b.panel == ui.panel
+            b.state == state
+                && b.palette == self.palette
+                && b.font == font
+                && b.ink == ui.item_ink
+                && b.panel == ui.panel
         }) {
             return;
         }
         self.release(delete);
-        let (data, w, h) = raster(&state);
+        let (data, w, h) = self
+            .palette
+            .as_ref()
+            .map_or_else(|| raster(&state), super::pair_palette::raster);
         if w > 0
             && h > 0
             && let Some(texture) = upload(&data, w, h)
         {
             self.badge = Some(Badge {
                 state,
+                palette: self.palette.clone(),
                 font: font.into(),
                 ink: ui.item_ink,
                 panel: ui.panel,
@@ -217,7 +259,12 @@ impl<T> Overlay<T> {
     pub(crate) fn badge(&self) -> Option<(&T, Rect)> {
         let state = self.state?;
         let b = self.badge.as_ref()?;
-        Some((&b.texture, label_rect(&state, b.size)?))
+        let rect = if let Some(palette) = &self.palette {
+            super::pair_palette::geometry(palette)?.panel
+        } else {
+            label_rect(&state, b.size)?
+        };
+        Some((&b.texture, rect))
     }
 }
 

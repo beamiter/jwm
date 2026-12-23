@@ -541,6 +541,10 @@ impl WMController for Jwm {
         _time: u32,
         repeat: bool,
     ) {
+        if self.features.pair_input.menu_open() {
+            self.pair_menu_key(backend, keycode, mods, repeat);
+            return;
+        }
         if self.features.pair_input.dragging() {
             if backend.key_ops_mut().keysym_from_keycode(keycode).ok() == Some(keys::KEY_Escape) {
                 self.cancel_pair_drag(backend);
@@ -589,6 +593,10 @@ impl WMController for Jwm {
         state_after: Option<u16>,
         _time: u32,
     ) {
+        if self.features.pair_input.menu_open() {
+            self.pair_menu_key_up(backend, keycode);
+            return;
+        }
         let precision_move = self.drag_ctl.as_ref().is_some_and(|ctl| {
             ctl.activated && matches!(ctl.mode, DragMode::MoveFloat | DragMode::ClientMove)
         });
@@ -679,6 +687,10 @@ impl WMController for Jwm {
         detail: u8,
         time: u32,
     ) {
+        if self.features.pair_input.menu_open() {
+            self.pair_menu_button(backend, detail, false);
+            return;
+        }
         if self.release_pair_drag(backend, detail, time) {
             return;
         }
@@ -1164,6 +1176,11 @@ impl WMController for Jwm {
         root_y: f64,
         time: u32,
     ) {
+        if self.features.pair_input.menu_open() {
+            self.last_mouse_root = (root_x, root_y);
+            self.pair_menu_motion(backend);
+            return;
+        }
         if self.features.pair_input.dragging() {
             self.last_mouse_root = (root_x, root_y);
             self.move_pair_drag(backend);
@@ -1603,7 +1620,8 @@ impl WMController for Jwm {
             return;
         }
         self.last_mouse_root = (root_x, root_y);
-        if self.features.pair_input.dragging()
+        if self.features.pair_input.menu_open()
+            || self.features.pair_input.dragging()
             || self.features.pair_input.covers(self.last_mouse_root)
         {
             return;
@@ -1934,6 +1952,10 @@ impl Jwm {
     ) -> PointerPressDisposition {
         // The existing left-button grab owns this gesture until its own
         // release. Extra presses cannot start a tab/window/modal action.
+        if self.features.pair_input.menu_open() {
+            self.pair_menu_button(backend, detail, true);
+            return PointerPressDisposition::Consumed;
+        }
         if self.begin_pair_drag(backend, detail, state) {
             return PointerPressDisposition::Consumed;
         }

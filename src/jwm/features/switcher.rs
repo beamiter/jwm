@@ -147,6 +147,7 @@ pub enum SwitcherDecision {
     Key {
         keycode: u8,
         commit: bool,
+        restore_pair: bool,
     },
     Pointer {
         button: u8,
@@ -431,6 +432,7 @@ impl Jwm {
         keycode: u8,
         keysym: u32,
         repeat: bool,
+        restore_pair: bool,
     ) -> bool {
         if self.features.system_ui.switcher_card_rows().is_none() {
             return false;
@@ -467,6 +469,7 @@ impl Jwm {
                 .set_switcher_decision(Some(SwitcherDecision::Key {
                     keycode,
                     commit: keysym != keys::KEY_Escape,
+                    restore_pair,
                 }));
             return true;
         }
@@ -482,10 +485,19 @@ impl Jwm {
             Some(SwitcherDecision::Key {
                 keycode: held,
                 commit,
+                restore_pair,
             }) if held == keycode => {
+                if backend.key_ops().modal_key_still_down(keycode) {
+                    return true;
+                }
                 self.features.system_ui.set_switcher_decision(None);
                 if commit {
-                    if let Err(error) = self.commit_window_switcher(backend) {
+                    let result = if restore_pair {
+                        self.commit_window_switcher_pair(backend)
+                    } else {
+                        self.commit_window_switcher(backend)
+                    };
+                    if let Err(error) = result {
                         log::error!("Window switcher commit failed: {error}");
                     }
                 } else {
@@ -1622,8 +1634,9 @@ mod tests {
             .set_switcher_decision(Some(SwitcherDecision::Key {
                 keycode: 9,
                 commit: false,
+                restore_pair: false,
             }));
-        assert!(jwm.switcher_key_decision(&mut backend, 9, keys::KEY_Escape, true));
+        assert!(jwm.switcher_key_decision(&mut backend, 9, keys::KEY_Escape, true, false));
         assert!(jwm.switcher_decision_release(&mut backend, 64));
         assert!(jwm.features.system_ui.is_window_switcher());
         assert!(jwm.switcher_decision_release(&mut backend, 9));
@@ -1635,8 +1648,9 @@ mod tests {
             .set_switcher_decision(Some(SwitcherDecision::Key {
                 keycode: 9,
                 commit: false,
+                restore_pair: false,
             }));
-        assert!(!jwm.switcher_key_decision(&mut backend, 23, keys::KEY_Tab, false));
+        assert!(!jwm.switcher_key_decision(&mut backend, 23, keys::KEY_Tab, false, false));
         assert_eq!(jwm.features.system_ui.switcher_decision(), None);
         assert!(!jwm.switcher_decision_release(&mut backend, 9));
         assert!(jwm.features.system_ui.is_window_switcher());
@@ -1685,7 +1699,7 @@ mod tests {
             assert!(jwm.switcher_decision_release(&mut backend, 64));
             assert!(jwm.features.system_ui.is_window_switcher());
             if cancel {
-                assert!(jwm.switcher_key_decision(&mut backend, 9, keys::KEY_Escape, false));
+                assert!(jwm.switcher_key_decision(&mut backend, 9, keys::KEY_Escape, false, false));
                 assert!(matches!(
                     jwm.features.system_ui.switcher_decision(),
                     Some(SwitcherDecision::Pointer { target: None, .. })

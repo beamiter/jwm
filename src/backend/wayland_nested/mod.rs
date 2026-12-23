@@ -12,7 +12,7 @@ mod server;
 mod window;
 
 pub(crate) use cursor::NestedCursor;
-pub(crate) use input::{input_ops, process_input, set_expose, set_system_ui};
+pub(crate) use input::{input_ops, process_input, set_expose, set_pair_menu, set_system_ui};
 pub(crate) use output::Host;
 pub(crate) use scene::Scene;
 pub(crate) use scene::panel_state;
@@ -51,6 +51,7 @@ pub(crate) struct SharedState {
     pub(crate) system_ui_grab_active: bool,
     expose_active: bool,
     panel_active: bool,
+    pair_menu_active: bool,
     key_bindings: Vec<(Mods, KeySym)>,
     keysym_table: [KeySym; 256],
     suppressed_keycodes: HashSet<u8>,
@@ -93,6 +94,7 @@ impl SharedState {
             system_ui_grab_active: false,
             expose_active: false,
             panel_active: false,
+            pair_menu_active: false,
             key_bindings: bindings_for_lookup(
                 crate::config::CONFIG
                     .load()

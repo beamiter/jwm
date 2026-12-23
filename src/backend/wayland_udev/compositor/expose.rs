@@ -122,6 +122,12 @@ impl WaylandCompositor {
     /// true when this overlay draws into the common linear-sRGB target
     /// (deferred routes), false when it draws into the encoded output target
     /// (legacy and early-fallback routes — the historical SDR draw).
+    pub(crate) fn set_pair_palette(&mut self, palette: Option<crate::backend::api::PairPalette>) {
+        if self.pair_divider.set_palette(palette) {
+            self.needs_render = true;
+        }
+    }
+
     pub(crate) fn set_pair_divider(&mut self, state: Option<crate::backend::api::PairDivider>) {
         if self.pair_divider.set(state) {
             self.needs_render = true;

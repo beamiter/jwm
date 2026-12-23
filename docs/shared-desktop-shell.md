@@ -131,6 +131,14 @@ place. A confirmed pair responds together to same-side fractional snap
 commands while both windows keep their recorded placement. Set
 `behavior.snap_assist = false` to turn off this continuation.
 
+A confirmed pair has a shared divider handle. Right-click it for the pair
+controls, with its two window titles, ratios, swap, minimize, previous split
+and detach actions. Tab and Enter navigate these controls. Esc or an outside
+click closes the panel. The previous split can be recalled repeatedly to
+switch between the last two confirmed ratios. In Alt+Tab, Shift+Enter on a
+minimized member restores the whole pair. The normal confirmation keeps
+its single-window restore behavior.
+
 Press `Alt+E` for the [live window overview](expose.md). Type part of a
 title or application name to filter the grid. Drag a matching window to
 the workspace strip to move it without following. Press `Esc` to cancel
