@@ -2079,7 +2079,8 @@ mod tests {
         let (jobs, requests) = mpsc::sync_channel(1);
         let (events, replies) = mpsc::sync_channel(4);
         let path = database.clone();
-        let worker = std::thread::spawn(move || query_worker(requests, events, Library::open(&path)));
+        let worker =
+            std::thread::spawn(move || query_worker(requests, events, Library::open(&path)));
         let result = |id| match replies.recv_timeout(Duration::from_secs(2)).unwrap() {
             Event::Results(actual, tracks) => {
                 assert_eq!(actual, id);
