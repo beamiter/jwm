@@ -220,10 +220,19 @@ def main():
     p.add_argument("--evidence", required=True, type=Path)
     p.add_argument("--video", action="store_true", help="exercise the seeded Video citation instead of a text quote")
     p.add_argument("--capture-video", action="store_true", help="create a fresh citation through the live Video controls")
+    p.add_argument("--frame-witness", action="store_true", help="require an exact marked X11 window capture before track inspection")
     args = p.parse_args()
+    if args.frame_witness and not args.capture_video:
+        p.error("--frame-witness requires --capture-video")
+    if args.frame_witness:
+        from video_frame_witness import sample_window
+        from video_seek_frame_receipt import observe_seek_frame
     if args.video and args.capture_video:
         p.error("choose seeded or live Video, not both")
     args.video |= args.capture_video
+    repeat_video = os.environ.get("JWM_TEST_REPEAT_VIDEO_CITATION") == "1"
+    if repeat_video and not args.video:
+        p.error("repeat Video citation requires seeded or live Video")
     fixture = json.loads(args.fixture.read_text())
     data = args.fixture.resolve().parent
     expected_root = Path(fixture["root"]).resolve(strict=True)
@@ -313,8 +322,10 @@ def main():
     opened_details = set()
 
     initial_preroll = PrerollEvidence()
+    frame_witness = None
 
-    def owned_video(expected=fixture, *, initial_started=None):
+    def owned_video(expected=fixture, *, initial_started=None, witness_started=None):
+        nonlocal frame_witness
         windows = video_windows()
         if len(windows) != 1:
             return None
@@ -325,10 +336,40 @@ def main():
         launch = inspect_launch(pid, video_binary, expected)
         owner = bus_call("GetNameOwner", mpris)
         owner_pid = bus_call("GetConnectionUnixProcessID", owner)
-        properties = conn.call_sync(
-            owner, mpris_path, "org.freedesktop.DBus.Properties", "GetAll",
-            GLib.Variant("(s)", (player_iface,)), None, Gio.DBusCallFlags.NONE, 3000, None,
-        ).unpack()[0]
+        def read_state():
+            return conn.call_sync(
+                owner, mpris_path, "org.freedesktop.DBus.Properties", "GetAll",
+                GLib.Variant("(s)", (player_iface,)), None, Gio.DBusCallFlags.NONE, 3000, None,
+            ).unpack()[0]
+
+        if witness_started is not None:
+            verify_fresh_player(pid, owner, closed_players)
+            if owner_pid != pid:
+                raise RuntimeError("Video frame witness window and MPRIS owners differ")
+            identity = (window, pid, owner)
+            if frame_witness is not None and frame_witness["identity"] != identity:
+                raise RuntimeError("Video frame witness source window changed")
+            if frame_witness is None:
+                def still_owned():
+                    return (video_windows() == {window}
+                            and pid_for_window(window) == pid
+                            and bus_call("GetNameOwner", mpris) == owner
+                            and bus_call("GetConnectionUnixProcessID", owner) == pid)
+                observed = observe_seek_frame(
+                    launch.start_ns, 0, witness_started, time.monotonic_ns,
+                    still_owned, lambda: sample_window(window), read_state=read_state,
+                )
+                if observed is None:
+                    return None
+                frame_witness = {
+                    "identity": identity,
+                    "frame": observed["frame"],
+                    "source": observed["source"],
+                    "sample_start_ns_after_input": observed["sample_start_ns_after_seek"],
+                    "sample_end_ns_after_input": observed["sample_end_ns_after_seek"],
+                    "scope": "first matching X11 window capture observed, not first paint",
+                }
+        properties = read_state()
         if initial_started is not None:
             initial_preroll.observe(launch, owner_pid, properties,
                                     (time.monotonic_ns() - initial_started) // 1_000_000)
@@ -533,7 +574,7 @@ def main():
                 view = app(pid)
                 return (window, view, proof, owner) if view is not None else None
 
-            _, draft_player, opened_capture, capture_owner = until(
+            capture_window, draft_player, opened_capture, capture_owner = until(
                 "Video launched by this Notes draft", capture_player, (*transient, ValueError))
             verify_fresh_player(opened_capture["pid"], capture_owner, closed_players)
 
@@ -600,6 +641,14 @@ def main():
             activate(until(done, lambda: dialog_control(done), transient))
             until("the citation track dialog closes", lambda: track_dialog() is None, transient)
 
+            capture_seek_frames = {}
+            def capture_window_owned():
+                pid = opened_capture["pid"]
+                return (video_windows() == {capture_window}
+                        and pid_for_window(capture_window) == pid
+                        and bus_call("GetNameOwner", mpris) == capture_owner
+                        and bus_call("GetConnectionUnixProcessID", capture_owner) == pid)
+
             expected_reopen.update(start_ns=1_400_000_000, end_ns=2_600_000_000)
             for key, label, display in (
                 ("start_ns", "Set A", "A 1.400 s · B —"),
@@ -607,12 +656,31 @@ def main():
             ):
                 target_us = expected_reopen[key] // 1_000
                 track_id = properties()["Metadata"]["mpris:trackid"]
+                seek_started = time.monotonic_ns()
                 player_call("SetPosition", GLib.Variant("(ox)", (track_id, target_us)))
                 until(f"exact seek before {label}", lambda: (
                     (state := properties()).get("PlaybackStatus") == "Paused" and
                     state.get("Position") == target_us
                 ), transient)
-                activate(controls(label))
+                control = controls(label)
+                if args.frame_witness:
+                    def sample_mark_target():
+                        def same_paused_position(state):
+                            return (state.get("PlaybackStatus") == "Paused"
+                                    and state.get("Position") == target_us
+                                    and state.get("Metadata", {}).get("mpris:trackid") == track_id)
+
+                        if not same_paused_position(properties()):
+                            return None
+                        result = observe_seek_frame(
+                            expected_reopen[key], 0, seek_started, time.monotonic_ns,
+                            capture_window_owned, lambda: sample_window(capture_window),
+                        )
+                        return result if result is not None and same_paused_position(properties()) else None
+                    capture_seek_frames[label] = until(
+                        f"exact owned pixels before {label}", sample_mark_target, transient,
+                    )
+                activate(control)
                 until(display, lambda: any(node.get_name() == display and
                                            node.get_state_set().contains(Atspi.StateType.SHOWING)
                                            for node in traverse(draft_player)), transient)
@@ -698,6 +766,7 @@ def main():
         if xwindow not in original_windows:
             raise RuntimeError("owning Files window lost before activation")
         send_key(wid, "End", "Left", "Left")
+        follow_started = time.monotonic_ns()
         follow_citation(wid)
 
         def routed():
@@ -720,12 +789,59 @@ def main():
                 windows = xsearch("--pid", str(files.pid))
                 return next(iter(windows - prior)) if prior <= windows and len(windows - prior) == 1 else None
 
-            new_window = until("new Files window from Notes", lambda: new_files_window(original_windows))
-            video = until("new, independently witnessed paused Video", lambda: owned_video(expected_reopen), (*transient, ValueError))
+            if args.frame_witness:
+                video = until("fresh Video, exact frame capture and paused track state",
+                              lambda: owned_video(expected_reopen, witness_started=follow_started),
+                              (*transient, ValueError))
+                new_window = until("new Files window from Notes", lambda: new_files_window(original_windows))
+            else:
+                new_window = until("new Files window from Notes", lambda: new_files_window(original_windows))
+                video = until("new, independently witnessed paused Video", lambda: owned_video(expected_reopen), (*transient, ValueError))
             video_window, owner, launch, state = video
             verify_fresh_player(launch.pid, owner, closed_players)
             receipt = {"window": video_window, "launch": asdict(launch), "state": state}
+            if args.frame_witness:
+                receipt["frame_witness"] = frame_witness
+                receipt["capture_seek_frames"] = capture_seek_frames
             close_video(video)
+            if repeat_video:
+                def ensure_originals():
+                    stat = source.stat()
+                    if (wid not in xsearch("--pid", str(notes_pid))
+                            or note.read_bytes() != initial + suffix
+                            or source.read_bytes() != baseline_source
+                            or stat.st_ino != fixture["source_inode"]
+                            or stat.st_dev != fixture["source_device"]):
+                        raise RuntimeError("original Notes window, draft or media version changed")
+
+                ensure_originals()
+                repeated_prior = xsearch("--pid", str(files.pid))
+                xdotool("windowfocus", "--sync", wid)
+                if args.frame_witness:
+                    frame_witness = None
+                repeated_started = time.monotonic_ns()
+                follow_citation(wid)
+                repeated_files = until("second new Files window from the same citation",
+                                       lambda: new_files_window(repeated_prior))
+                reopened = until("second independently witnessed paused Video",
+                                 lambda: owned_video(
+                                     expected_reopen,
+                                     witness_started=repeated_started if args.frame_witness else None,
+                                 ), (*transient, ValueError))
+                second_window, second_owner, second_launch, second_state = reopened
+                verify_fresh_player(second_launch.pid, second_owner, closed_players)
+                ensure_originals()
+                second_receipt = {
+                    "routed_window": repeated_files, "window": second_window,
+                    "launch": asdict(second_launch), "state": second_state,
+                }
+                if args.frame_witness:
+                    if frame_witness is None:
+                        raise RuntimeError("second Video reopened without its own marked frame")
+                    second_receipt["frame_witness"] = frame_witness
+                close_video(reopened)
+                ensure_originals()
+                receipt["second_open"] = second_receipt
 
             # Same path and exact bytes must never authorize a replacement inode.
             moved = home / "original-outside-notebook.mkv"

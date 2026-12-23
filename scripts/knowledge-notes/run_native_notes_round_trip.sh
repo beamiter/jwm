@@ -20,12 +20,49 @@ export XDG_DATA_HOME="$work/data"
 export TMPDIR=/tmp
 export CARGO_PROFILE_DEV_DEBUG=0
 export JWM_EDITOR_PRIVATE_X11=1
+case ${JWM_TEST_REPEAT_VIDEO_CITATION:-0} in
+    0) ;;
+    1)
+        [[ ${3-} == --video || ${3-} == --capture-video ]] || {
+            echo 'Repeat Video citation requires a Video mode' >&2; exit 2;
+        }
+        [[ "$driver" == "$repo/scripts/knowledge-notes" ]] || {
+            echo 'Repeat Video driver must come from the checkout being measured' >&2; exit 2;
+        }
+        [[ -z "$(git status --porcelain=v1 --untracked-files=normal)" ]] || {
+            echo 'Repeat Video requires a clean checkout; commit the candidate locally first' >&2; exit 2;
+        }
+        ;;
+    *) echo 'JWM_TEST_REPEAT_VIDEO_CITATION must be 0 or 1' >&2; exit 2 ;;
+esac
+witness=()
+generator_witness=()
+case ${JWM_VIDEO_FRAME_WITNESS:-0} in
+    0) ;;
+    1)
+        [[ ${3-} == --capture-video ]] || { echo 'Frame witness requires --capture-video' >&2; exit 2; }
+        [[ "$driver" == "$repo/scripts/knowledge-notes" ]] || {
+            echo 'Frame witness driver must come from the checkout being measured' >&2; exit 2;
+        }
+        source_status=$(git status --porcelain=v1 --untracked-files=normal)
+        [[ -z "$source_status" ]] || {
+            echo 'Frame witness requires a clean checkout; commit the candidate locally first' >&2; exit 2;
+        }
+        witness=(--frame-witness)
+        generator_witness=(--frame-witness 0)
+        ;;
+    *) echo 'JWM_VIDEO_FRAME_WITNESS must be 0 or 1' >&2; exit 2 ;;
+esac
 tools=(cargo dbus-run-session xvfb-run xdotool xprop)
 if [[ ${3-} == --video || ${3-} == --capture-video ]]; then
     tools+=(ffmpeg ffprobe)
 fi
 if [[ ${3-} == --capture-video ]]; then
     tools+=(xclip)
+fi
+if (( ${#witness[@]} )); then
+    tools+=(import)
+    /usr/bin/python3 -c 'from PIL import Image, ImageChops'
 fi
 for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 2; }
@@ -46,7 +83,10 @@ if [[ ${3-} == --video || ${3-} == --capture-video ]]; then
             mpris::tests::mpris_position_uses_exact_integer_microseconds --exact
     fi
     export JWM_VIDEO_TEST_FIXTURE="$work/fixture.mkv"
-    python3 crates/jwm_video/tests/make-knowledge-video.py "$JWM_VIDEO_TEST_FIXTURE"
+    python3 crates/jwm_video/tests/make-knowledge-video.py "$JWM_VIDEO_TEST_FIXTURE" "${generator_witness[@]}"
+    if (( ${#witness[@]} )); then
+        /usr/bin/python3 "$driver/video_frame_witness.py" "$JWM_VIDEO_TEST_FIXTURE" --source 0
+    fi
     cargo test --locked --manifest-path crates/jwm_knowledge/Cargo.toml \
         --target-dir "$work/build" --features media-reader --test native_video_editor_seed -- \
         seed_native_video_notes_round_trip --exact --ignored
@@ -61,4 +101,4 @@ timeout --kill-after=5s 100s dbus-run-session -- \
     xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp -noreset' \
     /usr/bin/python3 "$driver/native_notes_round_trip.py" \
     --bin-dir "$work/build/debug" --fixture "$fixture" \
-    --evidence "$evidence" "${mode[@]}"
+    --evidence "$evidence" "${mode[@]}" "${witness[@]}"

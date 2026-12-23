@@ -6,7 +6,27 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-def build(destination):
+def video_source(witness):
+    base = "color=c=black:size=320x180:rate=25:duration=4"
+    if witness is None:
+        return base
+    for color, x, y in (("red", 32, 24), ("lime", 264, 48), ("blue", 56, 112)):
+        base += f",drawbox=x={x-12}:y={y-12}:w=24:h=24:c={color}:t=fill"
+    for bit in range(9):
+        x = 99 + 14 * bit
+        base += f",drawbox=x={x}:y=68:w=12:h=12:c=cyan:t=fill"
+        if bit < 7:
+            enable = f"mod(floor(n/{1 << bit}),2)"
+        elif bit == 7:
+            enable = str(witness)
+        else:
+            terms = "+".join(f"mod(floor(n/{1 << i}),2)" for i in range(7))
+            enable = f"mod({terms}+{witness},2)"
+        base += f",drawbox=x={x}:y=68:w=12:h=12:c=magenta:t=fill:enable='{enable}'"
+    return base
+
+
+def build(destination, witness=None):
     with TemporaryDirectory(prefix="jwm-multitrack-") as scratch:
         folder = Path(scratch)
         subs = [folder / "default.srt", folder / "selected.srt"]
@@ -14,7 +34,7 @@ def build(destination):
             path.write_text(f"1\n00:00:01,000 --> 00:00:02,250\n{marker}\n\n")
         subprocess.run([
             "ffmpeg", "-nostdin", "-v", "error", "-y",
-            "-f", "lavfi", "-i", "color=c=black:size=320x180:rate=25:duration=4",
+            "-f", "lavfi", "-i", video_source(witness),
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
             "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=4",
             "-i", str(subs[0]), "-i", str(subs[1]),
@@ -61,7 +81,8 @@ def verify(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
+    parser.add_argument("--frame-witness", type=int, choices=(0, 1))
     args = parser.parse_args()
-    build(args.out)
+    build(args.out, args.frame_witness)
     verify(args.out)
     print("PASS 4 s; video, 440/880 Hz audio, decoy/evidence subtitles; non-default tracks distinguishable")

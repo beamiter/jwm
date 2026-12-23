@@ -2,6 +2,11 @@ name: Knowledge Notes to Video citation
 
 on:
   workflow_dispatch:
+    inputs:
+      marked_repeat:
+        description: 'Also verify exact painted fixture frames and reopen the same citation twice'
+        type: boolean
+        default: false
   push:
     branches: [master]
     paths:
@@ -56,10 +61,17 @@ jobs:
 
   private-x11-live-capture:
     if: github.repository == 'beamiter/jwm'
+    name: ${{ matrix.marked_repeat && 'private-x11-live-capture-marked' || 'private-x11-live-capture' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        marked_repeat: ${{ fromJSON((github.event_name == 'push' || inputs.marked_repeat) && '[false,true]' || '[false]') }}
     env:
       RUSTUP_TOOLCHAIN: '1.92.0'
+      JWM_VIDEO_FRAME_WITNESS: "${{ matrix.marked_repeat && '1' || '0' }}"
+      JWM_TEST_REPEAT_VIDEO_CITATION: "${{ matrix.marked_repeat && '1' || '0' }}"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -78,21 +90,25 @@ jobs:
           trap 'rm -f -- "$sources"' EXIT
           /usr/bin/python3 scripts/ci-native-ubuntu-source.py \
             /etc/apt/sources.list.d/ubuntu.sources > "$sources"
+          witness_deps=()
+          if [[ "$JWM_VIDEO_FRAME_WITNESS" == 1 ]]; then
+            witness_deps=(imagemagick python3-pil)
+          fi
           JWM_CI_APT_SOURCES="$sources" bash scripts/ci-install-deps.sh build-essential pkg-config libcairo2-dev libpango1.0-dev libgtk-4-dev libjpeg-dev libglib2.0-dev libxkbcommon-dev libxkbcommon-x11-dev xvfb xauth xdotool xclip x11-utils dbus-x11 at-spi2-core libatk-adaptor gir1.2-atspi-2.0 python3-gi \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x gstreamer1.0-gl ffmpeg
+            gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x gstreamer1.0-gl ffmpeg "${witness_deps[@]}"
       - name: Capture, save and reopen a new A–B citation through the real Notes and Video controls
         run: bash scripts/knowledge-notes/run_native_notes_round_trip.sh . "$RUNNER_TEMP/knowledge-video-live-capture.json" --capture-video
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: knowledge-video-live-capture-x11-${{ github.sha }}
+          name: knowledge-video-live-capture-x11-${{ github.sha }}${{ env.JWM_VIDEO_FRAME_WITNESS == '1' && '-marked-repeat' || '' }}
           path: ${{ runner.temp }}/knowledge-video-live-capture.json
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: failure()
         with:
-          name: knowledge-video-live-capture-failure-${{ github.sha }}
+          name: knowledge-video-live-capture-failure-${{ github.sha }}${{ env.JWM_VIDEO_FRAME_WITNESS == '1' && '-marked-repeat' || '' }}
           path: ${{ runner.temp }}/knowledge-video-live-capture.failure.json
           if-no-files-found: ignore
           retention-days: 7
