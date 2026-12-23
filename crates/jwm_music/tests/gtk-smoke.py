@@ -310,10 +310,29 @@ os.execv(real, [real, *sys.argv[1:]])
             assert rows[0] == (first_id,str(queue_first),1)
             assert len(rows) == 2 and rows[1][1:] == (str(queue_second),1) and published == 1
         queue_button = wait(lambda all_nodes: next((node for node in all_nodes if node.name == "Play queue"),None))
+        previous_track = property_value("Metadata").lookup_value("mpris:trackid",None).unpack()
         assert queue_button.queryAction().doAction(0)
-        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_first.as_uri())
-        queue_track = property_value("Metadata").lookup_value("mpris:trackid",None).unpack()
-        media_wait(lambda: property_value("CanGoNext").unpack())
+        # AT-SPI can acknowledge doAction before GTK emits clicked. The
+        # stopped queue from the parked prelude may retain the same URI.
+        # Require a newly accepted playback before testing its revocation.
+        queue_ack = []
+        def acknowledged_queue_start():
+            observed = property_value("Metadata")
+            track = observed.lookup_value("mpris:trackid",None)
+            uri = observed.lookup_value("xesam:url",None)
+            if track is None or uri is None or track.unpack() == previous_track or uri.unpack() != queue_first.as_uri():
+                return False
+            if (property_value("PlaybackStatus").unpack() != "Playing"
+                    or property_value("Position").unpack() <= 50_000
+                    or not property_value("CanGoNext").unpack()):
+                return False
+            confirmed = property_value("Metadata").lookup_value("mpris:trackid",None)
+            if confirmed is None or confirmed.unpack() != track.unpack():
+                return False
+            queue_ack[:] = [track.unpack()]
+            return True
+        media_wait(acknowledged_queue_start)
+        queue_track, = queue_ack
         # An explicit source revokes a prepared automatic handover immediately.
         subprocess.run([str(binary_dir / "jwm-music"),str(explicit)],env=environment,check=True,timeout=10)
         if args.parked_scan:
