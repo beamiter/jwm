@@ -61,17 +61,20 @@ jobs:
 
   private-x11-live-capture:
     if: github.repository == 'beamiter/jwm'
-    name: ${{ matrix.marked_repeat && 'private-x11-live-capture-marked' || 'private-x11-live-capture' }}
+    name: ${{ matrix.scenario == 'ordinary' && 'private-x11-live-capture' || format('private-x11-live-capture-{0}', matrix.scenario) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
       fail-fast: false
+      # Retain the Cairo witness unchanged; compare the same exact frame gates
+      # with GTK's legacy GL renderer, which can draw GskGLShaderNode.
       matrix:
-        marked_repeat: ${{ fromJSON((github.event_name == 'push' || inputs.marked_repeat) && '[false,true]' || '[false]') }}
+        scenario: ${{ fromJSON((github.event_name == 'push' || inputs.marked_repeat) && '["ordinary","marked","marked-gl"]' || '["ordinary"]') }}
     env:
       RUSTUP_TOOLCHAIN: '1.92.0'
-      JWM_VIDEO_FRAME_WITNESS: "${{ matrix.marked_repeat && '1' || '0' }}"
-      JWM_TEST_REPEAT_VIDEO_CITATION: "${{ matrix.marked_repeat && '1' || '0' }}"
+      JWM_VIDEO_FRAME_WITNESS: "${{ matrix.scenario != 'ordinary' && '1' || '0' }}"
+      JWM_TEST_REPEAT_VIDEO_CITATION: "${{ matrix.scenario != 'ordinary' && '1' || '0' }}"
+      JWM_VIDEO_WITNESS_RENDERER: "${{ matrix.scenario == 'marked-gl' && 'gl' || 'cairo' }}"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -101,14 +104,14 @@ jobs:
         run: bash scripts/knowledge-notes/run_native_notes_round_trip.sh . "$RUNNER_TEMP/knowledge-video-live-capture.json" --capture-video
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: knowledge-video-live-capture-x11-${{ github.sha }}${{ env.JWM_VIDEO_FRAME_WITNESS == '1' && '-marked-repeat' || '' }}
+          name: knowledge-video-live-capture-x11-${{ github.sha }}${{ matrix.scenario == 'marked-gl' && '-marked-repeat-gl' || matrix.scenario == 'marked' && '-marked-repeat' || '' }}
           path: ${{ runner.temp }}/knowledge-video-live-capture.json
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: failure()
         with:
-          name: knowledge-video-live-capture-failure-${{ github.sha }}${{ env.JWM_VIDEO_FRAME_WITNESS == '1' && '-marked-repeat' || '' }}
+          name: knowledge-video-live-capture-failure-${{ github.sha }}${{ matrix.scenario == 'marked-gl' && '-marked-repeat-gl' || matrix.scenario == 'marked' && '-marked-repeat' || '' }}
           path: |
             ${{ runner.temp }}/knowledge-video-live-capture.failure.json
             ${{ runner.temp }}/knowledge-video-live-capture.failure.png

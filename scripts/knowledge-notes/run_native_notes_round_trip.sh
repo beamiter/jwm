@@ -53,6 +53,18 @@ case ${JWM_VIDEO_FRAME_WITNESS:-0} in
         ;;
     *) echo 'JWM_VIDEO_FRAME_WITNESS must be 0 or 1' >&2; exit 2 ;;
 esac
+renderer=${JWM_VIDEO_WITNESS_RENDERER:-cairo}
+case "$renderer" in
+    cairo) ;;
+    gl)
+        (( ${#witness[@]} )) || { echo 'GL comparison requires frame witness' >&2; exit 2; }
+        ;;
+    *) echo 'Witness renderer must be cairo or gl' >&2; exit 2 ;;
+esac
+witness_renderer=()
+if (( ${#witness[@]} )); then
+    witness_renderer=(--witness-renderer "$renderer")
+fi
 tools=(cargo dbus-run-session xvfb-run xdotool xprop)
 if [[ ${3-} == --video || ${3-} == --capture-video ]]; then
     tools+=(ffmpeg ffprobe)
@@ -101,4 +113,4 @@ timeout --kill-after=5s 100s dbus-run-session -- \
     xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp -noreset' \
     /usr/bin/python3 "$driver/native_notes_round_trip.py" \
     --bin-dir "$work/build/debug" --fixture "$fixture" \
-    --evidence "$evidence" "${mode[@]}" "${witness[@]}"
+    --evidence "$evidence" "${mode[@]}" "${witness[@]}" "${witness_renderer[@]}"

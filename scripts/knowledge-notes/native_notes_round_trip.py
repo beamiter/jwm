@@ -221,7 +221,11 @@ def main():
     p.add_argument("--video", action="store_true", help="exercise the seeded Video citation instead of a text quote")
     p.add_argument("--capture-video", action="store_true", help="create a fresh citation through the live Video controls")
     p.add_argument("--frame-witness", action="store_true", help="require an exact marked X11 window capture before track inspection")
+    p.add_argument("--witness-renderer", choices=("cairo", "gl"), default="cairo",
+                   help="requested GTK renderer for the private marked-frame comparison")
     args = p.parse_args()
+    if args.witness_renderer != "cairo" and not args.frame_witness:
+        p.error("--witness-renderer gl requires --frame-witness")
     if args.frame_witness and not args.capture_video:
         p.error("--frame-witness requires --capture-video")
     witness_evidence = None
@@ -283,7 +287,7 @@ def main():
     env = dict(os.environ, XDG_DATA_HOME=str(data), HOME=str(home / "home"),
                XDG_CONFIG_HOME=str(home / "config"), XDG_CACHE_HOME=str(home / "cache"),
                XDG_STATE_HOME=str(home / "state"), GDK_BACKEND="x11",
-               GSK_RENDERER="cairo", GTK_A11Y="atspi", GIO_USE_VFS="local",
+               GSK_RENDERER=args.witness_renderer, GTK_A11Y="atspi", GIO_USE_VFS="local",
                GIO_USE_VOLUME_MONITOR="unix", GSETTINGS_BACKEND="memory",
                XDG_SESSION_TYPE="x11", WINIT_UNIX_BACKEND="x11", LC_ALL="C.UTF-8")
     for name in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
@@ -291,6 +295,8 @@ def main():
     for name in ("WAYLAND_SOCKET", "WAYLAND_DISPLAY", "AT_SPI_BUS_ADDRESS",
                  "NO_AT_BRIDGE", "GTK_MODULES"):
         env.pop(name, None)
+    if args.frame_witness:
+        print(f"Marked frame witness requested GSK_RENDERER={args.witness_renderer}", flush=True)
     if args.video:
         # Isolated CI has no audio hardware. Keep real stream selection and
         # decoding without routing fixture audio outside the private session.
@@ -927,6 +933,7 @@ def main():
         args.evidence.write_text(json.dumps({
             "schema": 1, "commit": os.environ["JWM_EDITOR_CHECKOUT"],
             "backend": "private X11 with AT-SPI",
+            **({"requested_gsk_renderer": args.witness_renderer} if args.frame_witness else {}),
             "entry": "public Files citation route; selected the scoped Markdown document", "files_window": xwindow, "notes_window": wid,
             "routed_window": new_window, "excerpt_uri": expected_reopen["excerpt_uri"],
             "save": asdict(save), "predates_autosave": None if args.capture_video else save.predates_autosave,
@@ -938,7 +945,8 @@ def main():
     except Exception:
         if witness_evidence is not None and witness_evidence.stage is not None:
             failure = {"schema": 1, "commit": os.environ["JWM_EDITOR_CHECKOUT"],
-                       "kind": "marked-frame-witness", **witness_evidence.report()}
+                       "kind": "marked-frame-witness", "requested_gsk_renderer": args.witness_renderer,
+                       **witness_evidence.report()}
             args.evidence.with_suffix(".failure.json").write_text(json.dumps(failure, indent=2) + "\n")
             witness_evidence.write_failure_image(args.evidence.with_suffix(".failure.png"))
         raise
