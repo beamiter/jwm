@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Exercise native Video timeline previews on a private D-Bus and X11 session."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ import time
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
+parser.add_argument("--observe-baseline", action="store_true", help="observe pre-coalescing binary without asserting in-motion success")
 parser.add_argument("--private-bus-child", action="store_true", help=argparse.SUPPRESS)
 args = parser.parse_args()
 if not args.private_bus_child:
@@ -24,7 +26,8 @@ if not args.private_bus_child:
             "GTK_A11Y":"atspi","NO_AT_BRIDGE":"0","GDK_BACKEND":"x11"}
         try:
             result=subprocess.call(["xvfb-run", "-a", "dbus-run-session", "--", sys.executable,
-                __file__, "--private-bus-child", "--binary", str(args.binary.resolve())],env=environment)
+                __file__, "--private-bus-child", "--binary", str(args.binary.resolve()),
+                *(["--observe-baseline"] if args.observe_baseline else [])],env=environment)
         finally:
             # Portal and GVfs services may leave disconnected FUSE mounts
             # after the private bus exits. Release only this test's mounts.
@@ -43,6 +46,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
     for name in ("PULSE_SERVER","WAYLAND_DISPLAY","WAYLAND_SOCKET"):env.pop(name,None)
     movie=root/"tiles.mp4"
     subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","color=c=red:size=320x180:rate=30:duration=2","-f","lavfi","-i","color=c=blue:size=320x180:rate=30:duration=2","-filter_complex","[0:v][1:v]concat=n=2:v=1:a=0[out]","-map","[out]","-c:v","libx264","-preset","ultrafast","-g","30","-pix_fmt","yuv420p",str(movie)],check=True)
+    print("TIMELINE_SOURCE_SHA256",hashlib.sha256(movie.read_bytes()).hexdigest(),flush=True)
     launcher=root/"jwm-video";shutil.copy2(args.binary,launcher)
     log=(root/"video.log").open("w+");process=subprocess.Popen([str(launcher),"--",str(movie)],env=env,stdout=log,stderr=log)
     bus=Gio.bus_get_sync(Gio.BusType.SESSION,None);destination="org.mpris.MediaPlayer2.jwm_video";path="/org/mpris/MediaPlayer2";interface="org.mpris.MediaPlayer2.Player"
@@ -213,22 +217,48 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
         motion.start()
         try:
             def while_moving():
-                assert motion.is_alive() and not motion_errors,"continuous motion ended before matching preview"
-                return len(motion_times)>=5 and preview_caption()==endpoints[0]
-            wait(while_moving)
-            first_caption_ms=(time.monotonic()-motion_times[0])*1000
-            assert motion.is_alive() and not motion_errors
-            jitter_pixels=desktop_blue("hover-jitter",timeout=2)
-            assert motion.is_alive() and not motion_errors,"motion ended before matching pixels were captured"
-            assert jitter_pixels[0]-baseline[0]>10_000 and jitter_pixels[1]>50_000,(baseline,jitter_pixels)
-            assert preview_caption()==endpoints[0],"preview vanished while motion continued"
-            assert_unchanged("during same-timestamp motion")
-            stamps=motion_times[:]
-            maximum_gap=max(b-a for a,b in zip(stamps,stamps[1:]))
-            print(f"TIMELINE_SAME_BUCKET_MOTION_MS {first_caption_ms:.3f} max_input_gap_ms={maximum_gap*1000:.3f}",flush=True)
-            assert maximum_gap<.12 and time.monotonic()-stamps[-1]<.12, "motion trace has a debounce-length gap"
+                assert not motion_errors,motion_errors
+                if not motion.is_alive():
+                    assert args.observe_baseline,"continuous motion ended before matching preview"
+                    return "idle"
+                if len(motion_times)>=5 and preview_caption()==endpoints[0]:
+                    return "active"
+                return None
+            observed=wait(while_moving)
+            if observed=="active":
+                first_caption_ms=(time.monotonic()-motion_times[0])*1000
+                assert motion.is_alive() and not motion_errors
+                jitter_pixels=desktop_blue("hover-jitter",timeout=2)
+                pixels_observed_ms=(time.monotonic()-motion_times[0])*1000
+                assert motion.is_alive() and not motion_errors,"motion ended before matching pixels were captured"
+                assert jitter_pixels[0]-baseline[0]>10_000 and jitter_pixels[1]>50_000,(baseline,jitter_pixels)
+                assert preview_caption()==endpoints[0],"preview vanished while motion continued"
+                assert_unchanged("during same-timestamp motion")
+                stamps=motion_times[:]
+                maximum_gap=max(b-a for a,b in zip(stamps,stamps[1:]))
+                print(f"TIMELINE_SAME_BUCKET_MOTION_MS {first_caption_ms:.3f} max_input_gap_ms={maximum_gap*1000:.3f}",flush=True)
+                assert maximum_gap<.12 and time.monotonic()-stamps[-1]<.12, "motion trace has a debounce-length gap"
+                print(f"TIMELINE_COMPARISON during_motion=1 caption_ms={first_caption_ms:.3f} pixels_observed_ms={pixels_observed_ms:.3f}",flush=True)
+            else:
+                # Only the explicit baseline observer may reach this branch.
+                # A missing in-motion image is not sufficient: prove the old
+                # product still renders the identical target once motion ends.
+                assert args.observe_baseline and observed=="idle"
+                assert len(motion_times)==120 and not motion_errors
+                wait(lambda: preview_caption()==endpoints[0])
+                idle_caption_ms=(time.monotonic()-motion_times[-1])*1000
+                jitter_pixels=desktop_blue("hover-after-idle",timeout=2)
+                idle_pixels_ms=(time.monotonic()-motion_times[-1])*1000
+                assert jitter_pixels[0]-baseline[0]>10_000 and jitter_pixels[1]>50_000,(baseline,jitter_pixels)
+                assert preview_caption()==endpoints[0],"idle preview vanished"
+                assert_unchanged("after same-timestamp motion")
+                print(f"TIMELINE_COMPARISON during_motion=0 idle_caption_ms={idle_caption_ms:.3f} idle_pixels_observed_ms={idle_pixels_ms:.3f}",flush=True)
             motion.join(timeout=8)
             assert not motion.is_alive() and not motion_errors,motion_errors
+            assert len(motion_times)==120,"incomplete motion trace"
+            maximum_gap=max(b-a for a,b in zip(motion_times,motion_times[1:]))
+            assert maximum_gap<.12,"completed motion trace has a debounce-length gap"
+            print(f"TIMELINE_COMPARISON_INPUT count={len(motion_times)} max_gap_ms={maximum_gap*1000:.3f}",flush=True)
         finally:
             motion_stop.set()
             motion.join(timeout=2)
