@@ -346,8 +346,8 @@ fn acknowledged_transport(
     pending.set(None);
     Some(state)
 }
+struct QueryJob(u64, String);
 enum Job {
-    Query(u64, String),
     Add(PathBuf),
     Scan(PathBuf),
     Remove(PathBuf),
@@ -369,6 +369,7 @@ enum PlaybackJob {
 }
 enum Event {
     Results(u64, Vec<Track>),
+    QueryError(u64, String),
     Roots(Vec<PathBuf>),
     Changed(String),
     Error(String),
@@ -405,11 +406,6 @@ fn worker(jobs: mpsc::Receiver<Job>, events: mpsc::SyncSender<Event>, cancel: Ar
         {
             return;
         }
-        if let Ok(tracks) = library.search("", 50)
-            && events.send(Event::Results(0, tracks)).is_err()
-        {
-            return;
-        }
     }
     while let Ok(job) = jobs.recv() {
         let Some(library) = library.as_mut() else {
@@ -417,9 +413,6 @@ fn worker(jobs: mpsc::Receiver<Job>, events: mpsc::SyncSender<Event>, cancel: Ar
             continue;
         };
         let result = match job {
-            Job::Query(id, query) => library
-                .search(&query, 50)
-                .map(|tracks| Event::Results(id, tracks)),
             Job::Add(path) => library
                 .add_root(&path)
                 .map(|_| Event::Changed("Folder added. Select it and scan to index music.".into())),
@@ -443,6 +436,32 @@ fn worker(jobs: mpsc::Receiver<Job>, events: mpsc::SyncSender<Event>, cancel: Ar
                 .send(Event::Roots(library.roots().unwrap_or_default()))
                 .is_err()
         {
+            return;
+        }
+    }
+}
+// Read committed catalog snapshots on a separate connection while filesystem
+// enumeration and metadata extraction occupy the mutation worker.
+fn query_worker(
+    jobs: mpsc::Receiver<QueryJob>,
+    events: mpsc::SyncSender<Event>,
+    library: jwm_music::Result<Library>,
+) {
+    let respond = |id, query: &str| {
+        let result = library
+            .as_ref()
+            .map_err(|error| error.to_string())
+            .and_then(|library| library.search(query, 50).map_err(|error| error.to_string()));
+        events.send(match result {
+            Ok(tracks) => Event::Results(id, tracks),
+            Err(error) => Event::QueryError(id, error),
+        })
+    };
+    if respond(0, "").is_err() {
+        return;
+    }
+    while let Ok(QueryJob(id, query)) = jobs.recv() {
+        if respond(id, &query).is_err() {
             return;
         }
     }
@@ -703,11 +722,16 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         }
     };
     let (jobs, requests) = mpsc::sync_channel(8);
+    let (query_jobs, query_requests) = mpsc::sync_channel(1);
     let (play_jobs, playback_requests) = mpsc::sync_channel(8);
     let (events, replies) = mpsc::sync_channel(16);
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = Arc::clone(&cancelled);
     let playback_events = events.clone();
+    let query_events = events.clone();
+    std::thread::spawn(move || {
+        query_worker(query_requests, query_events, Library::open_default());
+    });
     std::thread::spawn(move || playback_worker(playback_requests, playback_events));
     std::thread::spawn(move || worker(requests, events, worker_cancelled));
     let window = gtk::ApplicationWindow::builder()
@@ -1452,14 +1476,15 @@ fn open(app: &gtk::Application) -> ExternalOpen {
             return gtk::glib::ControlFlow::Break;
         }
         let query = pending_query.borrow_mut().take();
-        if let Some(query) = query
-            && let Err(error) = jobs.try_send(Job::Query(generation.get(), query))
-        {
-            let job = match error {
-                mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => job,
-            };
-            if let Job::Query(_, query) = job {
-                *pending_query.borrow_mut() = Some(query);
+        if let Some(query) = query {
+            match query_jobs.try_send(QueryJob(generation.get(), query)) {
+                Ok(()) => (),
+                Err(mpsc::TrySendError::Full(QueryJob(_, query))) => {
+                    *pending_query.borrow_mut() = Some(query);
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    status.set_text("Music search worker is unavailable. Restart the application.");
+                }
             }
         }
         for _ in 0..16 {
@@ -1515,7 +1540,14 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 Event::Changed(message) => {
                     let _ = play_jobs.try_send(PlaybackJob::QueueRead);
                     status.set_text(&message);
+                    // Reject any result started before the newly published
+                    // catalog, even if the search text did not change.
+                    generation.set(generation.get().wrapping_add(1));
+                    list.set_sensitive(false);
                     *pending_query.borrow_mut() = Some(search.text().to_string());
+                }
+                Event::QueryError(id, message) if id == generation.get() => {
+                    status.set_text(&message);
                 }
                 Event::Queue(entries, message) => {
                     if let Some((from, target)) = engine.prepared_pair()
@@ -2030,6 +2062,68 @@ fn open(app: &gtk::Application) -> ExternalOpen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn query_worker_reads_committed_rows_during_write_and_refreshes_after_publish() {
+        let root =
+            std::env::temp_dir().join(format!("jwm-music-query-worker-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("catalog.sqlite3");
+        drop(Library::open(&database).unwrap());
+        let mut writer = rusqlite::Connection::open(&database).unwrap();
+        writer
+            .execute_batch(
+                "INSERT INTO roots VALUES(1,'/music');
+                 INSERT INTO tracks VALUES(1,1,'/music/a.flac','a','Old song','','',NULL);",
+            )
+            .unwrap();
+        let (jobs, requests) = mpsc::sync_channel(1);
+        let (events, replies) = mpsc::sync_channel(4);
+        let path = database.clone();
+        let worker = std::thread::spawn(move || query_worker(requests, events, Library::open(&path)));
+        let result = |id| match replies.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Event::Results(actual, tracks) => {
+                assert_eq!(actual, id);
+                tracks
+                    .into_iter()
+                    .map(|track| track.title)
+                    .collect::<Vec<_>>()
+            }
+            _ => panic!("expected search results"),
+        };
+        assert_eq!(result(0), ["Old song"]);
+        let transaction = writer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        transaction
+            .execute_batch(
+                "UPDATE tracks SET title='New song' WHERE id=1;
+                 INSERT INTO tracks VALUES(2,1,'/music/b.flac','b','Second song','','',NULL);",
+            )
+            .unwrap();
+        jobs.send(QueryJob(1, "Old song".into())).unwrap();
+        assert_eq!(result(1), ["Old song"]);
+        jobs.send(QueryJob(2, "New song".into())).unwrap();
+        assert!(result(2).is_empty());
+        transaction.commit().unwrap();
+        jobs.send(QueryJob(3, "Old song".into())).unwrap();
+        assert!(result(3).is_empty());
+        jobs.send(QueryJob(4, "New song".into())).unwrap();
+        assert_eq!(result(4), ["New song"]);
+        jobs.send(QueryJob(5, "Second song".into())).unwrap();
+        assert_eq!(result(5), ["Second song"]);
+        jobs.send(QueryJob(6, "x".repeat(4097))).unwrap();
+        assert!(matches!(
+            replies.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::QueryError(6, _)
+        ));
+        jobs.send(QueryJob(7, "New song".into())).unwrap();
+        assert_eq!(result(7), ["New song"]);
+        drop(jobs);
+        worker.join().unwrap();
+        drop(writer);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn older_handover_ack_does_not_consume_new_transport_intent() {
         let pending = Cell::new(Some((9, "Paused")));
