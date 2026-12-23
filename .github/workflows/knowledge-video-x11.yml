@@ -109,6 +109,8 @@ jobs:
         if: failure()
         with:
           name: knowledge-video-live-capture-failure-${{ github.sha }}${{ env.JWM_VIDEO_FRAME_WITNESS == '1' && '-marked-repeat' || '' }}
-          path: ${{ runner.temp }}/knowledge-video-live-capture.failure.json
+          path: |
+            ${{ runner.temp }}/knowledge-video-live-capture.failure.json
+            ${{ runner.temp }}/knowledge-video-live-capture.failure.png
           if-no-files-found: ignore
           retention-days: 7

@@ -1,5 +1,6 @@
 """Independent, test-only evidence for the frame shown before capturing A or B."""
 from copy import deepcopy
+import hashlib
 
 FRAME_NS = 40_000_000
 FRAME_COUNT = 100
@@ -17,11 +18,15 @@ class FrameWitnessEvidence:
     def __init__(self):
         self.stage = None
         self.stages = {}
+        self._failure_png = None
+        self._failure_image = None
 
     def begin(self, stage, target_ns):
         if stage not in self.STAGES or stage in self.stages:
             raise ValueError("invalid or repeated frame witness stage")
         self.stage = stage
+        self._failure_png = None
+        self._failure_image = None
         self.stages[stage] = {"expected_frame": target_ns // FRAME_NS, "expected_source": 0,
                               "counts": {}, "first": None, "last": None, "last_by_outcome": {},
                               "completed": False}
@@ -41,6 +46,29 @@ class FrameWitnessEvidence:
             if key not in self.OUTCOMES:
                 key = details["outcome"] = "observer_error"
             stage["counts"][key] = stage["counts"].get(key, 0) + 1
+            image = details.get("image", {})
+            png = image.pop("_fixture_png", None)
+            # Only the very same already sampled image, bracketed by both
+            # successful owner checks. No new capture and no root screenshot.
+            if key in ("owner_before", "owner_after", "matched", "matched_waiting_controls"):
+                self._failure_png = None
+                self._failure_image = None
+            elif key in ("unrecognizable", "wrong_marker", "post_state_mismatch") and (
+                details.get("owned_before") is True and details.get("owned_after") is True
+                and isinstance(png, bytes) and png.startswith(b"\x89PNG\r\n\x1a\n")
+                and len(png) <= 2 * 1024 * 1024
+                and 0 < image.get("width", 0) <= 1280
+                and 0 < image.get("height", 0) <= 900
+            ):
+                self._failure_png = png
+                self._failure_image = {
+                    "stage": self.stage, "outcome": key,
+                    "reason": image.get("reason"),
+                    "width": image["width"], "height": image["height"],
+                    "sample_start_ns": details.get("sample_start_ns"),
+                    "sample_end_ns": details.get("sample_end_ns"),
+                    "bytes": len(png), "sha256": hashlib.sha256(png).hexdigest(),
+                }
             snapshot = deepcopy(details)
             if stage["first"] is None:
                 stage["first"] = snapshot
@@ -49,9 +77,20 @@ class FrameWitnessEvidence:
 
     def complete(self):
         self.stages[self.stage]["completed"] = True
+        self._failure_png = None
+        self._failure_image = None
+
+    def write_failure_image(self, path):
+        if self._failure_png is not None:
+            # Exclusive output; no overwrite of an existing artifact.
+            with path.open("xb") as stream:
+                stream.write(self._failure_png)
 
     def report(self):
-        return {"stage": self.stage, "stages": self.stages}
+        report = {"stage": self.stage, "stages": self.stages}
+        if self._failure_image is not None:
+            report["failure_image"] = self._failure_image
+        return report
 
 
 def state_bits(state, target_us, track_id):

@@ -118,3 +118,47 @@ class VideoSeekFrameReceiptTests(unittest.TestCase):
         self.assertFalse(witness.report()["stages"]["set_b"]["completed"])
         with self.assertRaises(ValueError):
             witness.begin("set_a", 1_400_000_000)
+
+    def test_failed_samples_retain_only_one_owned_bounded_png(self):
+        import hashlib
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        png = b"\x89PNG\r\n\x1a\n" + b"fixture-test"
+        witness = FrameWitnessEvidence()
+        witness.begin("set_a", 1_400_000_000)
+
+        def sample(details, *, owned=True, outcome="unrecognizable", payload=png, width=960):
+            details.update(outcome=outcome, owned_before=owned, owned_after=owned,
+                           sample_start_ns=11, sample_end_ns=15,
+                           image={"width": width, "height": 640, "reason": "anchor_missing",
+                                  "_fixture_png": payload})
+
+        # Image bytes must never enter the JSON snapshot, even on rejection.
+        for opts in ({"owned": False}, {"width": 1281}, {"payload": png + bytes(2 * 1024 * 1024)},
+                     {"payload": b"not a png"}, {"outcome": "capture_error"}):
+            witness.poll(lambda d: sample(d, **opts))
+            self.assertNotIn("failure_image", witness.report())
+            json.dumps(witness.report())
+        witness.poll(sample)
+        report = witness.report()
+        self.assertEqual(report["failure_image"]["sha256"], hashlib.sha256(png).hexdigest())
+        self.assertEqual(report["failure_image"]["stage"], "set_a")
+        json.dumps(report)
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / "failure.png"
+            witness.write_failure_image(target)
+            self.assertEqual(target.read_bytes(), png)
+            with self.assertRaises(FileExistsError):
+                witness.write_failure_image(target)
+            # A later failed ownership check invalidates the retained image.
+            witness.poll(lambda d: sample(d, owned=False, outcome="owner_after"))
+            self.assertNotIn("failure_image", witness.report())
+            witness.write_failure_image(Path(folder) / "unowned.png")
+            self.assertFalse((Path(folder) / "unowned.png").exists())
+        witness.poll(sample)
+        witness.complete()
+        self.assertNotIn("failure_image", witness.report())
+        witness.begin("set_b", 2_600_000_000)
+        self.assertNotIn("failure_image", witness.report())

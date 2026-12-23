@@ -940,6 +940,7 @@ def main():
             failure = {"schema": 1, "commit": os.environ["JWM_EDITOR_CHECKOUT"],
                        "kind": "marked-frame-witness", **witness_evidence.report()}
             args.evidence.with_suffix(".failure.json").write_text(json.dumps(failure, indent=2) + "\n")
+            witness_evidence.write_failure_image(args.evidence.with_suffix(".failure.png"))
         raise
     finally:
         if files.poll() is None:

@@ -1,3 +1,4 @@
+import os
 import re
 import subprocess
 from io import BytesIO
@@ -86,7 +87,14 @@ def sample_window(window, details=None):
         timeout=2, check=True,
     )
     with Image.open(BytesIO(result.stdout)) as image:
-        return frame_id(image, details)
+        observed = frame_id(image, details)
+        # Retain only an already captured, bounded fixture image in memory.
+        # The receipt checks ownership again before accepting it for failure evidence.
+        if (details is not None and os.environ.get("JWM_EDITOR_PRIVATE_X11") == "1"
+                and image.format == "PNG" and 0 < image.width <= 1280 and 0 < image.height <= 900
+                and len(result.stdout) <= 2 * 1024 * 1024):
+            details["_fixture_png"] = result.stdout
+        return observed
 
 
 def verify_fixture(path, source):
