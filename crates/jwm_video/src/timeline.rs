@@ -187,7 +187,11 @@ impl Timeline {
             && self.requested.get().is_none()
             && let Some((_, seconds)) = target
         {
-            match self.worker.borrow().request(&self.engine, f64::from_bits(seconds)) {
+            match self
+                .worker
+                .borrow()
+                .request(&self.engine, f64::from_bits(seconds))
+            {
                 Ok(_) => self.requested.set(target),
                 Err(error) => {
                     self.label.set_text(&error);
