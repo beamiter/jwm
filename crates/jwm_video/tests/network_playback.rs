@@ -20,7 +20,7 @@ fn until(engine: &Engine, mut condition: impl FnMut() -> bool) -> Vec<String> {
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!(
-        "network wait: {errors:?}; status={} generation={} frames={} position={}",
+        "network wait: {errors:?}; status={} generation={:?} frames={} position={}",
         engine.network_status(),
         engine.source_generation(),
         engine.decoded_frames(),
