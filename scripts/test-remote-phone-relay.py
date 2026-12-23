@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Test phone HTTPS through a private JWM relay, with no Internet access.
 
-The default test uses two loopback addresses. --netns requires Linux user and
+The default test uses two loopback addresses and Python 3.11+ for the
+registration fault proxy. --netns requires Linux user and
 network namespaces, Python 3.12+, iproute2 and util-linux. The desktop and
 phone then use disjoint networks with no default routes. Only the relay can
 see both networks. Both modes need Xvfb and xdotool.
 """
 import argparse
+import asyncio
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 import errno
 import hashlib
@@ -20,11 +22,46 @@ import socket
 import ssl
 import subprocess
 import tempfile
+from threading import Event, Thread
 import time
 
 HERE = Path(__file__).resolve().parent
 phone = runpy.run_path(str(HERE / 'test-remote-phone.py'))
 launch, require, stop, wait_for = (phone[name] for name in ('launch', 'require', 'stop', 'wait_for'))
+
+
+@contextmanager
+def interrupt_registration(endpoint):
+    """Drop one new host connection without disturbing established browser streams."""
+    proxy_base = runpy.run_path(str(HERE / 'remote-fault-proxy.py'))['Proxy']
+    arm, dropped, replaced = Event(), Event(), Event()
+
+    class RegistrationProxy(proxy_base):
+        async def _session(self, client):
+            if arm.is_set() and not dropped.is_set():
+                client.close()
+                dropped.set()
+                return
+            if dropped.is_set():
+                replaced.set()
+            await super()._session(client)
+
+    host, port = endpoint.split(':')
+    with asyncio.Runner() as runner:
+        loop = runner.get_loop()
+        proxy = RegistrationProxy((host, int(port)))
+        address, port = runner.run(proxy.start())
+        thread = Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        try:
+            yield f'{address}:{port}', arm, replaced
+        finally:
+            try:
+                asyncio.run_coroutine_threadsafe(proxy.close(), loop).result(timeout=5)
+            finally:
+                loop.call_soon_threadsafe(loop.stop)
+                thread.join(timeout=5)
+                require(not thread.is_alive(), 'registration proxy did not stop')
 
 
 def separate_networks(cleanup):
@@ -113,8 +150,8 @@ def run(binary, work, netns):
         endpoint = wait_for('relay startup', lambda: re.search(
             rf'relay listening on ({re.escape(upstream)}:\d+)', log.read_text()), service)[1]
 
-        def route(label='home', access=key):
-            return ['--relay', f'{label}@{endpoint}', '--relay-key-file', access]
+        def route(label='home', access=key, address=endpoint):
+            return ['--relay', f'{label}@{address}', '--relay-key-file', access]
 
         def reject(reason, **kwargs):
             process = subprocess.run([*desktop, binary, 'phone', *route(**kwargs), '--public-host', public],
@@ -129,7 +166,11 @@ def run(binary, work, netns):
             xdo('mousemove', '10', '20')
             before = xdo('getmouselocation', '--shell')
             host_log = work / f'host-{mode}'
-            host = start(desktop, host_log, 'phone', *route(), '--public-host', public,
+            interrupt = mode == 'control' and not netns
+            address = endpoint
+            if interrupt:
+                address, arm, replaced = cleanup.enter_context(interrupt_registration(endpoint))
+            host = start(desktop, host_log, 'phone', *route(address=address), '--public-host', public,
                          *(['--allow-input'] if control else []), environment=desktop_env)
 
             def announcement(pattern):
@@ -197,6 +238,12 @@ def run(binary, work, netns):
                 time.sleep(.11)
                 recovered = request('/frame', 200, token=token, reuse=conn, frame_id=0)
                 require(image == recovered, 'unchanged JPEG unavailable after a lost response')
+                if interrupt:
+                    # Completing another exchange forces a fresh outbound registration.
+                    arm.set()
+                    request('/frame', 204, token=token, frame_id=1)
+                    wait_for('replacement phone registration', replaced.is_set, host, service)
+                    request('/frame', 204, token=token, reuse=conn, frame_id=1)
                 # An idle pair of keep-alive streams must leave room for a
                 # new browser. The third response closes its stream promptly.
                 with connection() as second, connection() as third:

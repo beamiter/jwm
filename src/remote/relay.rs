@@ -223,6 +223,41 @@ pub(super) struct Access<'a> {
     host_registered: bool,
 }
 
+fn relay_io_kind(error: &(dyn std::error::Error + 'static)) -> Option<io::ErrorKind> {
+    error
+        .downcast_ref::<io::Error>()
+        .map(io::Error::kind)
+        .or_else(|| match error.downcast_ref::<ProtocolError>() {
+            Some(ProtocolError::Io(error)) => Some(error.kind()),
+            _ => None,
+        })
+}
+
+fn transient_io(kind: Option<io::ErrorKind>) -> bool {
+    matches!(
+        kind,
+        Some(
+            io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+        )
+    )
+}
+
+fn wait_for_retry(delay: Duration, shutdown: &AtomicBool) {
+    let until = Instant::now() + delay;
+    while Instant::now() < until && !shutdown.load(Ordering::Acquire) {
+        std::thread::sleep((until - Instant::now()).min(Duration::from_millis(POLL_MS.into())));
+    }
+}
+
 impl Access<'_> {
     /// Renew a lost registration without changing destinations or permissions.
     /// Bad credentials and invalid protocol messages are terminal.
@@ -245,13 +280,7 @@ impl Access<'_> {
                 Err(_) if shutdown.load(Ordering::Acquire) => return Ok(None),
                 Err(error) => error,
             };
-            let kind = error
-                .downcast_ref::<io::Error>()
-                .map(io::Error::kind)
-                .or_else(|| match error.downcast_ref::<ProtocolError>() {
-                    Some(ProtocolError::Io(error)) => Some(error.kind()),
-                    _ => None,
-                });
+            let kind = relay_io_kind(error.as_ref());
             // After a route change the old socket may still look alive at
             // the relay. Let its heartbeat or idle deadline expire without
             // ever evicting an existing host. New hosts fail immediately.
@@ -269,24 +298,7 @@ impl Access<'_> {
             // Retry DNS for known routes, never malformed protocol replies.
             let lookup =
                 self.host_registered && connect_failed && kind == Some(io::ErrorKind::InvalidData);
-            if !stale
-                && !lookup
-                && !matches!(
-                    kind,
-                    Some(
-                        io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::ConnectionRefused
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::WouldBlock
-                            | io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::BrokenPipe
-                            | io::ErrorKind::NotConnected
-                            | io::ErrorKind::NetworkUnreachable
-                            | io::ErrorKind::HostUnreachable
-                    )
-                )
-            {
+            if !stale && !lookup && !transient_io(kind) {
                 return Err(error);
             }
             progress(ShareProgress::Reconnecting);
@@ -298,12 +310,7 @@ impl Access<'_> {
             } else {
                 eprintln!("jwm-remote: relay unavailable ({error}); retrying in {delay}s");
             }
-            let until = Instant::now() + backoff;
-            while Instant::now() < until && !shutdown.load(Ordering::Acquire) {
-                std::thread::sleep(
-                    (until - Instant::now()).min(Duration::from_millis(POLL_MS.into())),
-                );
-            }
+            wait_for_retry(backoff, shutdown);
             backoff = (backoff * 2).min(Duration::from_secs(30));
         }
         Ok(None)

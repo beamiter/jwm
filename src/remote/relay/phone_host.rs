@@ -7,6 +7,10 @@ use std::sync::Mutex;
 
 mod check;
 
+// New browser requests queue behind this one dial. Leave time to try
+// another connection before the browser's five-second request deadline.
+const REFILL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub struct PhoneRelay {
     target: RelayTarget,
     key: Zeroizing<Vec<u8>>,
@@ -25,7 +29,7 @@ impl PhoneRelay {
         // requests the same name. The tag is independent of browser credentials.
         registration.extend_from_slice(&rand::random::<[u8; 16]>());
         registration.extend_from_slice(target.id().as_bytes());
-        let (first, port) = register(&target, &key, &registration)?;
+        let (first, port) = register(&target, &key, &registration, CONNECT_TIMEOUT)?;
         Ok(Self {
             target,
             key,
@@ -45,17 +49,35 @@ impl PhoneRelay {
         // handshake limit. Register one slot at a time per machine, then
         // let all registered slots wait for browsers concurrently.
         let mut first = self.first.lock().unwrap();
-        if shutdown.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        let slot = match first.take() {
-            Some(first) => first,
-            None => {
-                let (slot, port) = register(&self.target, &self.key, &self.registration)?;
-                if port != self.port {
-                    return Err("relay phone port changed, restart phone sharing".into());
+        let mut delays = [200, 400, 800].into_iter();
+        let slot = loop {
+            if shutdown.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            if let Some(slot) = first.take() {
+                break slot;
+            }
+            // A failed extra dial does not imply the established streams
+            // are dead. Retry only this registration, never a rejected
+            // route or a lost pairing.
+            match register(
+                &self.target,
+                &self.key,
+                &self.registration,
+                REFILL_CONNECT_TIMEOUT,
+            ) {
+                Ok((slot, port)) if port == self.port => break slot,
+                Ok(_) => return Err("relay phone port changed, restart phone sharing".into()),
+                Err(error) if transient_io(relay_io_kind(error.as_ref())) => {
+                    let Some(delay) = delays.next() else {
+                        return Err(error);
+                    };
+                    eprintln!(
+                        "jwm-remote: phone relay slot unavailable ({error}), retrying in {delay}ms"
+                    );
+                    wait_for_retry(Duration::from_millis(delay), shutdown);
                 }
-                slot
+                Err(error) => return Err(error),
             }
         };
         drop(first);
@@ -63,12 +85,18 @@ impl PhoneRelay {
     }
 }
 
-fn register(target: &RelayTarget, key: &[u8], request: &[u8]) -> RemoteResult<(Control, u16)> {
-    let socket = connect_with_timeout(target.address(), CONNECT_TIMEOUT)?;
+fn register(
+    target: &RelayTarget,
+    key: &[u8],
+    request: &[u8],
+    connect_timeout: Duration,
+) -> RemoteResult<(Control, u16)> {
+    let socket = connect_with_timeout(target.address(), connect_timeout)?;
     let mut control = Control::register(socket, key, request)?;
     let _deadline = TcpStreamDeadline::arm(control.socket(), SETUP_TIMEOUT)?;
     let (kind, body) = control.reader.read_message().map_err(|error| {
-        io::Error::other(format!(
+        let kind = relay_io_kind(&error).unwrap_or(io::ErrorKind::InvalidData);
+        io::Error::new(kind, format!(
             "phone registration failed, check the relay version and configured phone routes: {error}"
         ))
     })?;

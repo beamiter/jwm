@@ -206,6 +206,11 @@ fn dispatch(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // The last worker can exit before the next loop condition.
+                // Let serve report the original listener error in that case.
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 return Err("phone listener stopped".into());
             }
         }
