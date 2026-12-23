@@ -409,13 +409,33 @@ impl Engine {
     /// Native GTK paintable uses shared GL textures when its GDK platform
     /// supports them. Native system-memory and mapped RGBA remain fallbacks.
     pub fn new_native(silent: bool) -> Result<Self, String> {
+        Self::new_native_with_gl(silent, true)
+    }
+
+    /// A GDK GL context alone does not mean the window renderer can display
+    /// every GL snapshot node. Cairo cannot draw the alpha premultiply shader
+    /// used by older GTK paintable sinks. Choose the existing host-memory
+    /// presentation path before opening any source in that case.
+    pub fn new_native_for_renderer(
+        silent: bool,
+        renderer: Option<&gtk::gsk::Renderer>,
+    ) -> Result<Self, String> {
+        let allow_gl = renderer.is_some_and(|renderer| !renderer.is::<gtk::gsk::CairoRenderer>());
+        Self::new_native_with_gl(silent, allow_gl)
+    }
+
+    fn new_native_with_gl(silent: bool, allow_gl: bool) -> Result<Self, String> {
         if !gtk::is_initialized_main_thread() {
             return Err("Native presentation requires the initialized GTK main thread".into());
         }
         let engine = Self::new(silent)?;
-        if let Err(error) = engine.configure_native(true) {
-            engine.notice(format!("GL presentation unavailable · {error}"));
-            if let Err(error) = engine.configure_native(false) {
+        if let Err(error) = engine.configure_native(allow_gl) {
+            if allow_gl {
+                engine.notice(format!("GL presentation unavailable · {error}"));
+                if let Err(error) = engine.configure_native(false) {
+                    engine.notice(format!("Native presentation unavailable · {error}"));
+                }
+            } else {
                 engine.notice(format!("Native presentation unavailable · {error}"));
             }
         }

@@ -213,22 +213,27 @@ fn open_window(
     controls: Rc<jwm_video::mpris::MediaControls>,
     service: Option<Rc<jwm_mpris::Service>>,
 ) {
-    let engine = match Engine::new_native(false) {
-        Ok(engine) => engine,
-        Err(error) => {
-            eprintln!("Cannot start video engine: {error}");
-            return;
-        }
-    };
-    let resume_error = jwm_video::resume::ResumeStore::default_directory()
-        .and_then(|directory| engine.enable_resume(&directory))
-        .err();
     let window = gtk::ApplicationWindow::builder()
         .application(application)
         .title("JWM Video")
         .default_width(960)
         .default_height(640)
         .build();
+    // Realize without presenting. GTK decides the renderer for this actual
+    // surface; the requested GSK_RENDERER may have fallen back to Cairo.
+    gtk::prelude::WidgetExt::realize(&window);
+    let renderer = window.renderer();
+    let engine = match Engine::new_native_for_renderer(false, renderer.as_ref()) {
+        Ok(engine) => engine,
+        Err(error) => {
+            eprintln!("Cannot start video engine: {error}");
+            window.destroy();
+            return;
+        }
+    };
+    let resume_error = jwm_video::resume::ResumeStore::default_directory()
+        .and_then(|directory| engine.enable_resume(&directory))
+        .err();
     controls.activate(&engine, &window);
     {
         let controls = controls.clone();
