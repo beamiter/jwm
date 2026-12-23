@@ -34,6 +34,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-gtk-") as temporary:
         "GTK_A11Y": "atspi",
         "NO_AT_BRIDGE": "0",
         "GDK_BACKEND": "x11",
+        "JWM_MUSIC_TRACE_TRANSPORT": "1",
         "GST_PLUGIN_FEATURE_RANK": "pulsesink:0,alsasink:0,osssink:0,oss4sink:0,jackaudiosink:0,openalsink:0,decklinkaudiosink:0",
     }
     for name in ("PULSE_SERVER", "PIPEWIRE_REMOTE", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
@@ -467,4 +468,9 @@ os.execv(real, [real, *sys.argv[1:]])
         if process.poll() is None:
             process.terminate()
             process.wait(timeout=5)
+        log.flush()
+        log.seek(0)
+        for line in log:
+            if line.startswith("MUSIC_TRANSPORT "):
+                print(line.rstrip(),flush=True)
         log.close()
