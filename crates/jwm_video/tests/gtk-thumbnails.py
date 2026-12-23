@@ -11,6 +11,29 @@ import tempfile
 import threading
 import time
 
+# One low bit per channel byte; bit_count measures matching pixels, not bytes
+# of color or alpha. Process one scanline at a time to exclude row padding.
+_LOW_CHANNEL = bytes(int(value < 30) for value in range(256))
+_HIGH_CHANNEL = bytes(int(value > 220) for value in range(256))
+
+
+def count_blue_red(pixels, width, height, stride, channels):
+    assert channels in (3, 4) and width > 0 and height > 0
+    assert stride >= width * channels
+    assert len(pixels) >= (height - 1) * stride + width * channels
+    pixels = bytes(pixels)
+    blue = red = 0
+    for y in range(height):
+        row = pixels[y * stride:y * stride + width * channels]
+        r, g, b = row[0::channels], row[1::channels], row[2::channels]
+        low_g = int.from_bytes(g.translate(_LOW_CHANNEL), "little")
+        blue += (int.from_bytes(b.translate(_HIGH_CHANNEL), "little")
+                 & int.from_bytes(r.translate(_LOW_CHANNEL), "little") & low_g).bit_count()
+        red += (int.from_bytes(r.translate(_HIGH_CHANNEL), "little")
+                & int.from_bytes(b.translate(_LOW_CHANNEL), "little") & low_g).bit_count()
+    return blue, red
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
 parser.add_argument("--observe-baseline", action="store_true", help="observe pre-coalescing binary without asserting in-motion success")
@@ -91,10 +114,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
         capture_returned=time.monotonic_ns()
         image=GdkPixbuf.Pixbuf.new_from_file(str(picture));pixels=image.get_pixels()
         decoded=time.monotonic_ns()
-        blue=0;red=0
-        for y in range(image.get_height()):
-            for x in range(image.get_width()):
-                i=y*image.get_rowstride()+x*image.get_n_channels();r,g,b=pixels[i:i+3];blue+=b>220 and r<30 and g<30;red+=r>220 and g<30 and b<30
+        blue,red=count_blue_red(pixels,image.get_width(),image.get_height(),image.get_rowstride(),image.get_n_channels())
         counted=time.monotonic_ns()
         print(f"TIMELINE_WINDOW_PIXELS {name} blue={blue} red={red}",flush=True)
         if os.environ.get("JWM_VIDEO_THUMB_GUI_EVIDENCE"):
