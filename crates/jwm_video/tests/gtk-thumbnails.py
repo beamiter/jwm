@@ -7,6 +7,7 @@ import subprocess
 import sys
 import shutil
 import tempfile
+import threading
 import time
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -101,9 +102,14 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
                         i=y*image.get_rowstride()+x*image.get_n_channels();r,g,b=pixels[i:i+3];red+=r>220 and g<30 and b<30
                 print(f"TIMELINE_POPUP red={red}",flush=True);return red
         return 0
-    def move(ratio):
+    def slider_point(ratio, offset=0):
         rect=slider.queryComponent().getExtents(pyatspi.WINDOW_COORDS)
-        subprocess.run(["xdotool","mousemove","--sync",str(int(geometry["X"])+rect.x+int(rect.width*ratio)),str(int(geometry["Y"])+rect.y+rect.height//2)],check=True)
+        return (int(geometry["X"])+rect.x+int(rect.width*ratio)+offset,
+                int(geometry["Y"])+rect.y+rect.height//2)
+
+    def move(ratio, offset=0):
+        x,y=slider_point(ratio,offset)
+        subprocess.run(["xdotool","mousemove","--sync",str(x),str(y)],check=True)
 
     def player_state():
         return call("org.freedesktop.DBus.Properties", "GetAll",
@@ -153,6 +159,64 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
                     print(f"TIMELINE_FOLLOWUP_CAPTURE_FAILED {type(error).__name__}", flush=True)
             raise
         assert_unchanged("after hover")
+        # Verify both jitter endpoints resolve to the identical displayed
+        # timestamp before testing motion. Do not infer bucket equality from
+        # nominal widget geometry (theme padding and thumb width can differ).
+        def clear_hover():
+            subprocess.run(["xdotool","mousemove","0","0"],check=True)
+            wait(lambda:not children() and not preview_caption())
+        def preview_caption():
+            return next((n.name for n in nodes() if n.name.startswith("Preview 00:")
+                         and n.getState().contains(pyatspi.STATE_SHOWING)),None)
+        endpoints=[]
+        for offset in (-1,1):
+            clear_hover()
+            move(.75,offset)
+            endpoints.append(wait(preview_caption))
+        assert endpoints[0]==endpoints[1] and endpoints[0].startswith("Preview 00:03."), endpoints
+        clear_hover()
+        x1,y1=slider_point(.75,-1)
+        x2,y2=slider_point(.75,1)
+        assert y1==y2 and x2-x1==2
+        # Feed real alternating X11 motion for 3s at 25ms intervals.
+        # Require the matching caption and pixels BEFORE the injector exits.
+        motion_times=[]
+        motion_errors=[]
+        motion_stop=threading.Event()
+        def inject_motion():
+            try:
+                for i in range(120):
+                    if motion_stop.is_set():break
+                    x=x1 if i%2==0 else x2
+                    subprocess.run(["xdotool","mousemove",str(x),str(y1)],check=True,timeout=.5)
+                    motion_times.append(time.monotonic())
+                    if motion_stop.wait(.025):break
+            except Exception as error:
+                motion_errors.append(type(error).__name__)
+        motion=threading.Thread(target=inject_motion)
+        motion.start()
+        try:
+            def while_moving():
+                assert motion.is_alive() and not motion_errors,"continuous motion ended before matching preview"
+                return len(motion_times)>=5 and preview_caption()==endpoints[0]
+            wait(while_moving)
+            first_caption_ms=(time.monotonic()-motion_times[0])*1000
+            assert motion.is_alive() and not motion_errors
+            jitter_pixels=desktop_blue("hover-jitter",timeout=2)
+            assert motion.is_alive() and not motion_errors,"motion ended before matching pixels were captured"
+            assert jitter_pixels[0]-baseline[0]>10_000 and jitter_pixels[1]>50_000,(baseline,jitter_pixels)
+            assert preview_caption()==endpoints[0],"preview vanished while motion continued"
+            assert_unchanged("during same-timestamp motion")
+            stamps=motion_times[:]
+            maximum_gap=max(b-a for a,b in zip(stamps,stamps[1:]))
+            print(f"TIMELINE_SAME_BUCKET_MOTION_MS {first_caption_ms:.3f} max_input_gap_ms={maximum_gap*1000:.3f}",flush=True)
+            assert maximum_gap<.12 and time.monotonic()-stamps[-1]<.12, "motion trace has a debounce-length gap"
+            motion.join(timeout=8)
+            assert not motion.is_alive() and not motion_errors,motion_errors
+        finally:
+            motion_stop.set()
+            motion.join(timeout=2)
+            assert not motion.is_alive(),"motion injector did not stop"
         assert not (root/"wrong-image").exists(),"worker followed the replaced launcher instead of the loaded executable"
         subprocess.run(["xdotool","mousemove","0","0"],check=True);wait(lambda:not children());time.sleep(.1);hidden=desktop_blue("leave");assert abs(hidden[0]-baseline[0])<500
         move(.25);wait(lambda:any(n.name.startswith("Preview 00:") and .7<float(n.name.split(":")[-1])<1.3 for n in nodes()));red=desktop_blue("hover-red");assert abs(red[0]-baseline[0])<500 and popup_red()>10_000
