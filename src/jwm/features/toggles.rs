@@ -1466,6 +1466,13 @@ impl Jwm {
                 job.started().then(|| self.track_background_job(job));
         }
 
+        self.launcher_from_snapshot(None)
+    }
+
+    fn launcher_from_snapshot(
+        &mut self,
+        back: Option<Box<super::system_ui::LauncherReturn>>,
+    ) -> SystemUiState {
         let indexing = self.features.launcher_catalog.is_empty()
             && crate::jwm::features::connectivity::job_in_flight(
                 self.features.launcher_catalog_job.as_ref(),
@@ -1475,9 +1482,48 @@ impl Jwm {
             self.launcher_window_snapshot(),
             indexing,
             CONFIG.load().workscenes().to_vec(),
+            if back.is_some() {
+                self.build_shell_hub_state().launcher_controls()
+            } else {
+                Vec::new()
+            },
+            back,
         );
         launcher.set_agent_sessions(&self.agent_sessions_snapshot());
         launcher
+    }
+
+    /// Both panels already own the same modal grabs. Move focus without
+    /// invoking the control or starting any hardware probes.
+    pub(crate) fn open_launcher_control(
+        &mut self,
+        backend: &mut dyn Backend,
+        target: super::ControlKind,
+    ) {
+        let mut hub = self.build_shell_hub_state();
+        if hub.focus_launcher_control(&mut self.features.system_ui, target) {
+            self.system_ui_query_replace = false;
+            self.reset_system_ui_buttons(backend);
+            self.cancel_pointer_scroll(backend);
+            self.features.system_ui = hub;
+        } else {
+            self.features
+                .system_ui
+                .set_launcher_controls(hub.launcher_controls());
+        }
+        self.sync_system_ui(backend);
+    }
+
+    pub(crate) fn return_to_settings_launcher(&mut self, backend: &mut dyn Backend) {
+        let Some(back) = self.features.system_ui.take_launcher_return() else {
+            return;
+        };
+        self.reset_system_ui_buttons(backend);
+        self.cancel_pointer_scroll(backend);
+        self.system_ui_query_replace = false;
+        self.control_slider_drag = None;
+        self.features.system_ui = self.launcher_from_snapshot(Some(back));
+        self.sync_system_ui(backend);
     }
 
     pub(crate) fn remote_control(
@@ -1712,6 +1758,23 @@ impl Jwm {
     /// the selected action even when async hardware rows were inserted or
     /// removed.
     pub(crate) fn refresh_open_control_center(&mut self) {
+        if self.features.system_ui.is_launcher() {
+            if self.features.system_ui.launcher_scope()
+                != Some(crate::backend::api::LauncherScope::Settings)
+            {
+                // Invalidate an old snapshot when a device changes outside
+                // Settings. The next visit will rebuild it from cached state.
+                if let SystemUiState::Launcher { controls, .. } = &mut self.features.system_ui {
+                    controls.clear();
+                }
+                return;
+            }
+            let next = self.build_shell_hub_state().launcher_controls();
+            if self.features.system_ui.set_launcher_controls(next) {
+                self.mark_system_ui_dirty();
+            }
+            return;
+        }
         if !matches!(
             self.features.system_ui,
             crate::jwm::features::SystemUiState::ControlCenter { .. }
@@ -1725,6 +1788,12 @@ impl Jwm {
         };
         let mut rebuilt = self.build_shell_hub_state();
         rebuilt.restore_hub_search(&self.features.system_ui);
+        if let SystemUiState::ControlCenter {
+            launcher_return, ..
+        } = &mut rebuilt
+        {
+            *launcher_return = self.features.system_ui.take_launcher_return();
+        }
         rebuilt.restore_control_selection_kind(selected_kind, selected);
         self.features.system_ui = rebuilt;
         // Rebuilt in memory only. Half this function's callers — a
@@ -2513,7 +2582,11 @@ impl Jwm {
         if self.toggle_off_system_ui(backend, SystemUiState::is_calendar) {
             return Ok(());
         }
-        self.prepare_system_ui(backend, "the calendar", SystemUiPointerGrab::Buttons)?;
+        self.prepare_system_ui(
+            backend,
+            "the calendar",
+            SystemUiPointerGrab::ButtonsAndMotion,
+        )?;
         self.features.system_ui =
             crate::jwm::features::SystemUiState::calendar(chrono::Local::now().naive_local());
         self.sync_system_ui(backend);
@@ -3578,7 +3651,11 @@ impl Jwm {
         if self.toggle_off_system_ui(backend, SystemUiState::is_notification_center) {
             return Ok(());
         }
-        self.prepare_system_ui(backend, "notification center", SystemUiPointerGrab::Buttons)?;
+        self.prepare_system_ui(
+            backend,
+            "notification center",
+            SystemUiPointerGrab::ButtonsAndMotion,
+        )?;
         self.features.system_ui = crate::jwm::features::SystemUiState::notification_center(
             &self.features.notifications,
             crate::jwm::features::notifications::now_unix_ms(),
@@ -4123,7 +4200,18 @@ impl Jwm {
         backend: &mut dyn Backend,
         _arg: &WMArgEnum,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.do_not_disturb = !self.do_not_disturb;
+        self.features.notifications.clear_quiet_timer();
+        self.apply_do_not_disturb(backend, !self.do_not_disturb, true);
+        Ok(())
+    }
+
+    pub(crate) fn apply_do_not_disturb(
+        &mut self,
+        backend: &mut dyn Backend,
+        enabled: bool,
+        show_osd: bool,
+    ) {
+        self.do_not_disturb = enabled;
         // IPC, key bindings, and panel activation must repaint the same row.
         if self.features.system_ui.is_control_center() {
             self.features.system_ui.update_control(
@@ -4131,6 +4219,10 @@ impl Jwm {
                 0,
                 self.do_not_disturb,
             );
+            self.mark_system_ui_dirty();
+        } else if self.features.system_ui.is_notification_center()
+            || self.features.system_ui.update_launcher_dnd(enabled)
+        {
             self.mark_system_ui_dirty();
         }
         log::info!("DND {}", if self.do_not_disturb { "ON" } else { "OFF" });
@@ -4141,11 +4233,12 @@ impl Jwm {
         // The OSD is the honest surface for DND itself: toasts are DND-gated
         // (a "Do Not Disturb On" toast would be swallowed by the state it
         // announces), the OSD is not.
-        backend.compositor_show_osd(
-            crate::backend::api::OsdKind::DoNotDisturb(self.do_not_disturb),
-            0,
-        );
-        Ok(())
+        if show_osd {
+            backend.compositor_show_osd(
+                crate::backend::api::OsdKind::DoNotDisturb(self.do_not_disturb),
+                0,
+            );
+        }
     }
 
     /// 切换 debug 看板(HUD): 显示 FPS / 帧周期 / 内存 / CPU / 渲染分区耗时

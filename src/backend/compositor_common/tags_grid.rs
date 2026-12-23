@@ -78,15 +78,24 @@ impl TagsGridGeometry {
 
 impl LabelStyle<'_> {
     pub(crate) fn ink(&self, cell: &TagsGridCell) -> [u8; 4] {
-        self.inks[usize::from(!cell.occupied)]
+        self.inks[usize::from(!cell.occupied || cell.summary.matches == Some(0))]
     }
 
     /// Never truncate a workspace number to make room for an application
     /// name. Narrow cells fall back to their original numeric label.
     pub(crate) fn text(&self, cell: &TagsGridCell) -> String {
         use crate::backend::compositor_font::{fit_ui_text, measure_ui_text_width};
-        let number = cell.display_label();
-        let count = cell.summary.count;
+        let mut number = cell.display_label();
+        let count = cell.summary.matches.unwrap_or(cell.summary.count);
+        if cell.summary.matches == Some(0) {
+            return number;
+        }
+        if cell.summary.matches.is_some() {
+            let marked = format!("{number}  •");
+            if measure_ui_text_width(&marked, self.font, self.size) <= self.width {
+                number = marked;
+            }
+        }
         let Some(app) = &cell.summary.application else {
             if count > 0 {
                 let unit = if count == 1 { "window" } else { "windows" };
@@ -346,6 +355,30 @@ pub(crate) fn selected_scale(cell: Rect) -> f32 {
     layout_strip::selected_scale(cell).min(1.04)
 }
 
+/// A match gets a tinted surface as well as a text marker. The normal
+/// selection ring, current workspace and urgent indicator stay independent.
+pub(crate) fn cell_fill(
+    cell: &TagsGridCell,
+    ui: &ui_theme::UiPalette,
+    accent: [f32; 4],
+    selected: bool,
+) -> [f32; 4] {
+    let alpha = if selected { 1. } else { 0.7 };
+    match cell.summary.matches {
+        None => ui_theme::UiPalette::faded(ui.chip, alpha),
+        Some(0) => ui_theme::UiPalette::faded(ui.chip, 0.38),
+        Some(_) => {
+            let tint = if selected { 0.25 } else { 0.16 };
+            let mut fill = ui.chip;
+            for i in 0..3 {
+                fill[i] += (accent[i] - fill[i]) * tint;
+            }
+            fill[3] = 0.96;
+            fill
+        }
+    }
+}
+
 /// Silhouettes mark actual windows. A full-size parked window should read
 /// differently from a vacant workspace, even without an application name.
 pub(crate) fn silhouette(
@@ -392,7 +425,7 @@ pub fn drag_frames(grid: &TagsGrid, geo: &TagsGridGeometry) -> Option<(Rect, Opt
     }
     let map = |index| {
         grid.cells.get(index)?;
-        let (_, frame) = presented_cell(geo.cells.get(index)?, grid.selected == index);
+        let (_, frame) = presented_cell(geo.cells.get(index)?, grid.highlights(index));
         (frame[2] > 0. && frame[3] > 0.).then(|| layout_strip::window_rect(frame, window))
     };
     let source = map(drag.source)?;
@@ -600,6 +633,14 @@ mod tests {
                 },
                 ..Default::default()
             },
+            TagsGridCell {
+                tag_index: 1,
+                summary: TagsGridSummary {
+                    matches: Some(1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
         ] {
             assert!(!key.matches(style, &[cells[0].clone(), change]));
         }
@@ -628,11 +669,17 @@ mod tests {
             summary: TagsGridSummary {
                 application: Some("Notes".into()),
                 count: 3,
+                ..Default::default()
             },
             ..Default::default()
         };
         let style = geom(9, 3).label_style("Sans 11", 16., ui_theme::palette());
         assert_eq!(style.text(&cell), "2 · 9   Notes  +2");
+        cell.summary.matches = Some(1);
+        assert_eq!(style.text(&cell), "2 · 9  •   Notes");
+        cell.summary.matches = Some(0);
+        assert_eq!(style.text(&cell), "2 · 9");
+        cell.summary.matches = None;
         cell.summary.application = Some("Calendar".repeat(12).into());
         for width in [64, 88, 128, 220] {
             let text = LabelStyle { width, ..style }.text(&cell);

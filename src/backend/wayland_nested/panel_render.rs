@@ -824,6 +824,20 @@ impl Painter<'_> {
                 image.is_some(),
                 overlay.launcher_preview().is_some(),
             );
+            if let Some((month, origin)) = overlay.calendar.zip(layout.items) {
+                for control in month.controls(origin, &self.style, self.state.buttons) {
+                    canvas.control(control);
+                }
+            }
+            let quiet_bar = overlay
+                .quiet_bar
+                .as_ref()
+                .and_then(|header| header.bar.place(card, &layout, sizes.title));
+            if let Some(bar) = quiet_bar {
+                for control in bar.controls(&self.style, self.state.buttons) {
+                    canvas.control(control);
+                }
+            }
             let tabs = overlay
                 .search_tabs
                 .and_then(|tabs| tabs.place(card, &layout, sizes.title));
@@ -835,6 +849,8 @@ impl Painter<'_> {
             hit = Some(
                 HitGeometry::new(card, &layout, overlay.items.len())
                     .with_search_tabs(tabs)
+                    .with_quiet_bar(quiet_bar)
+                    .with_calendar(overlay.calendar, &layout)
                     .with_query_clear(field.clear)
                     .with_preview_buttons(footer)
                     .with_side_preview(side),

@@ -64,6 +64,9 @@ and the separate restore picker keep their own controls.
 | `/github firefox`, `windows: github firefox` or `窗口：github firefox` | Open windows matching both terms |
 | `/class:firefox title:项目` or `窗口：类名：Firefox 标题：项目` | Firefox windows with 项目 in the title |
 | `/screen:other tag:3 is:minimized` or `窗口：屏幕：其他 工作区：3 状态：最小化` | Minimized windows on workspace 3 that would open on another screen |
+| `settings: dnd` or `设置：勿扰` | Do Not Disturb in Control Center |
+| `settings: brightness` or `设置：亮度` | Display brightness, when available |
+| `settings: bar size` or `设置：状态栏大小` | Status bar size on all screens |
 | `settings: remote desktop` or `设置：远控` | Shell Hub controls |
 | `settings: motion` or `设置：字体 18` | [Appearance](ui-theme.md#appearance-settings) with the filter already applied |
 | `sessions: project` or `会话：project` | Registered agent sessions |
@@ -79,6 +82,19 @@ matches. Each word can come from a different field on the same result.
 For example, a translated keyword and the original application name can
 both contribute. A single word cannot span two window fields or join
 unrelated keyword aliases.
+
+### Find a control
+
+Choose **Settings** and type a control name. Results use the controls
+available in Control Center. The preview shows the current value where
+available and explains which keys to use after opening the control.
+For example, search for `settings: bar size` and press `Enter` to highlight
+**Bar size** in Control Center. Use `Left` or `Right` there to resize the bar.
+
+Opening a control by click, `Enter` or `Ctrl+1` through `Ctrl+9` leaves
+its value unchanged. Press `Esc` in Control Center to return to your
+search and selection. If a device disappears, choose another result before
+activating it.
 
 ## Pointer
 

@@ -19,7 +19,7 @@ pub struct HubSearch {
 impl ControlKind {
     /// Search stable control names and aliases. A track title, device name
     /// or changing reading must never promote an unrelated action.
-    fn search_terms(self) -> &'static str {
+    pub(crate) fn search_terms(self) -> &'static str {
         use ControlKind::*;
         match self {
             Shell(route) => route.search_terms(),
@@ -28,7 +28,7 @@ impl ControlKind {
             Volume => "volume sound mute speaker audio 音量 声音 静音",
             Brightness => "brightness display backlight 亮度 显示 背光",
             BarPosition => "bar edge position placement 状态栏 位置 方向",
-            BarThickness => "bar size thickness height 状态栏 大小 高度",
+            BarThickness => "bar size thickness height 状态栏 大小 高度 状态栏大小 状态栏高度",
             BarPadding => "bar margin padding gap 状态栏 间距 边距",
             AudioOutput => "output audio speaker headphones sound 输出 扬声器 耳机 音频",
             AudioInput => "input audio microphone mic mute 输入 麦克风 录音 静音",
@@ -208,6 +208,122 @@ fn label_value(entry: &ControlEntry, title: &str) -> String {
         .unwrap_or(&entry.label)
         .trim()
         .to_owned()
+}
+
+/// Only stable control names participate in matching. The preview carries
+/// safe display values, never live device names, network IDs or media titles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherControl {
+    pub(crate) kind: ControlKind,
+    pub(crate) title: &'static str,
+    pub(super) value: String,
+    pub(super) action: &'static str,
+}
+
+impl ControlEntry {
+    pub(super) fn launcher_control(&self) -> Option<LauncherControl> {
+        use ControlKind::*;
+        let (title, action) = match self.kind {
+            // The launcher already opens these pages directly.
+            Shell(_) => return None,
+            Volume => (
+                "Volume",
+                "Use ← and → to adjust the volume. Press Enter to mute or unmute.",
+            ),
+            Brightness => ("Brightness", "Use ← and → to adjust display brightness."),
+            Network => (
+                "Network",
+                "In Control Center, press Enter to enable Wi-Fi or choose a network.",
+            ),
+            Bluetooth => (
+                "Bluetooth",
+                "In Control Center, press Enter to enable Bluetooth or choose a device.",
+            ),
+            Media => (
+                "Now playing",
+                "In Control Center, press Enter to play or pause. Use ← and → to change tracks.",
+            ),
+            BarPosition => (
+                "Bar edge",
+                "Use ← and → to move the bar on this screen. Changes save automatically.",
+            ),
+            BarThickness => (
+                "Bar size",
+                "Use ← and → to resize the bar on all screens. Changes save automatically.",
+            ),
+            BarPadding => (
+                "Bar margin",
+                "Use ← and → to adjust the margin on all screens. Changes save automatically.",
+            ),
+            AudioOutput => (
+                "Audio output",
+                "In Control Center, press Enter to choose a playback device.",
+            ),
+            AudioInput => (
+                "Audio input",
+                "In Control Center, press Enter to choose a microphone. Press M to mute or unmute.",
+            ),
+            PowerProfile => (
+                "Power Profile",
+                "Use ← and → to cycle through available power profiles.",
+            ),
+            NightLight => (
+                "Night Light",
+                "In Control Center, press Enter to turn the warmer display colors on or off.",
+            ),
+            DoNotDisturb => (
+                "Do Not Disturb",
+                "In Control Center, press Enter to silence or resume notifications.",
+            ),
+            Caffeine => (
+                "Caffeine",
+                "In Control Center, press Enter to keep the computer awake or resume normal sleep.",
+            ),
+            Battery => ("Battery", "Check the battery charge and power source."),
+            Cpu => ("CPU", "Check processor usage."),
+            Memory => ("Memory", "Check how much memory is in use."),
+            NetworkThroughput => ("Network I/O", "Check upload and download speeds."),
+            LockScreen => (
+                "Lock Screen",
+                "Press Enter again in Control Center to lock the desktop.",
+            ),
+            LockMonitor => (
+                "Lock This Monitor",
+                "Press Enter again in Control Center to lock the current display.",
+            ),
+            UnlockMonitor => (
+                "Unlock Monitor",
+                "In Control Center, press Enter to open the password prompt for the last locked display.",
+            ),
+            Session => (
+                "Session",
+                "In Control Center, press Enter to view session and power options.",
+            ),
+        };
+        let value = match self.kind {
+            Volume if self.enabled => "Muted".into(),
+            Volume | Brightness | Battery => format!("{}%", self.percent),
+            BarPosition | BarThickness | BarPadding => label_value(self, title)
+                .trim_start_matches("· ")
+                .replace("[ ", "· ")
+                .trim_end_matches(" ]")
+                .replace("all screens  ", "all screens · ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            Network | Bluetooth | NightLight | DoNotDisturb | Caffeine => {
+                if self.enabled { "On" } else { "Off" }.into()
+            }
+            Media => if self.enabled { "Playing" } else { "Paused" }.into(),
+            _ => String::new(),
+        };
+        Some(LauncherControl {
+            kind: self.kind,
+            title,
+            value,
+            action,
+        })
+    }
 }
 
 fn tile(

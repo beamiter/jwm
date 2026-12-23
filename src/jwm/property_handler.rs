@@ -176,6 +176,13 @@ impl Jwm {
             }
         }
         self.refresh_launcher_window_location(client_key);
+        if self.features.system_ui.tags_overview().is_some_and(|grid| {
+            grid.workspace_query()
+                .is_some_and(|query| !query.trim().is_empty())
+                && grid.client_keys.get(&win.raw()) == Some(&client_key)
+        }) {
+            self.refresh_tags_overview();
+        }
         // Dedicated title topic for lightweight subscribers; full WindowInfo
         // on window/state so get_windows polls are not required after a rename.
         self.broadcast_ipc_event(

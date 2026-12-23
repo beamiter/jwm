@@ -4,7 +4,7 @@ mod activities;
 pub use activities::ActivityAction;
 mod appearance;
 mod hub;
-pub use hub::HubSearch;
+pub use hub::{HubSearch, LauncherControl};
 mod notices;
 pub use notices::NoticeView;
 mod launcher_results;
@@ -29,7 +29,7 @@ use crate::jwm::features::shell_hub::ShellHubRoute;
 /// any query the single-line panels can display usefully.
 const MAX_SHELL_QUERY_CHARS: usize = 256;
 
-fn delete_last_query_word(query: &mut String) {
+pub(super) fn delete_last_query_word(query: &mut String) {
     let keep = query
         .trim_end()
         .trim_end_matches(|ch: char| !ch.is_whitespace())
@@ -37,7 +37,7 @@ fn delete_last_query_word(query: &mut String) {
     query.truncate(keep);
 }
 
-fn push_shell_query(query: &mut String, ch: char) -> bool {
+pub(super) fn push_shell_query(query: &mut String, ch: char) -> bool {
     if query.chars().count() >= MAX_SHELL_QUERY_CHARS {
         return false;
     }
@@ -287,6 +287,15 @@ impl ListSlice {
     }
 }
 
+/// Keep just the original settings query and selection when opening a
+/// control. The launcher reuses its history and rebuilds live rows on return.
+#[derive(Debug, Clone)]
+pub struct LauncherReturn {
+    query: String,
+    control: ControlKind,
+    usage: super::launcher::UsageStore,
+}
+
 #[derive(Debug, Default)]
 pub enum SystemUiState {
     #[default]
@@ -301,6 +310,7 @@ pub enum SystemUiState {
         windows: Vec<crate::jwm::features::launcher::WindowEntry>,
         sessions: Vec<crate::jwm::features::launcher::AgentEntry>,
         scenes: Vec<super::workscenes::Workscene>,
+        controls: Vec<LauncherControl>,
         matches: Vec<crate::jwm::features::launcher::LauncherRow>,
         selected: usize,
         /// Launch history, so what the user actually runs is at the top.
@@ -383,6 +393,7 @@ pub enum SystemUiState {
         visible_lines: usize,
         grid: Option<Arc<crate::backend::compositor_common::system_ui_panel::hub::HubGrid>>,
         search: Option<Box<HubSearch>>,
+        launcher_return: Option<Box<LauncherReturn>>,
     },
     /// Notifications, Wi-Fi networks, Bluetooth devices, and wallpapers are
     /// all the same panel: a scrolling list with a status line and an
@@ -417,6 +428,9 @@ pub enum SystemUiState {
     },
     Calendar {
         view: crate::jwm::features::CalendarView,
+        /// Retain 31 when browsing through a shorter month.
+        preferred_day: u32,
+        copied: Option<bool>,
         /// The clock line above the grid, captured when the card opened.
         clock: String,
     },
@@ -1500,6 +1514,7 @@ impl Clone for SystemUiState {
                 windows,
                 sessions,
                 scenes,
+                controls,
                 matches,
                 selected,
                 usage,
@@ -1513,6 +1528,7 @@ impl Clone for SystemUiState {
                 windows: windows.clone(),
                 sessions: sessions.clone(),
                 scenes: scenes.clone(),
+                controls: controls.clone(),
                 matches: matches.clone(),
                 selected: *selected,
                 usage: usage.clone(),
@@ -1577,6 +1593,7 @@ impl Clone for SystemUiState {
                 visible_lines,
                 grid,
                 search,
+                launcher_return,
             } => Self::ControlCenter {
                 entries: entries.clone(),
                 selected: *selected,
@@ -1585,6 +1602,7 @@ impl Clone for SystemUiState {
                 visible_lines: *visible_lines,
                 grid: grid.clone(),
                 search: search.clone(),
+                launcher_return: launcher_return.clone(),
             },
             Self::ListPanel {
                 list_scroll,
@@ -1610,7 +1628,14 @@ impl Clone for SystemUiState {
                 query: query.clone(),
                 empty: empty.clone(),
             },
-            Self::Calendar { view, clock } => Self::Calendar {
+            Self::Calendar {
+                view,
+                clock,
+                preferred_day,
+                copied,
+            } => Self::Calendar {
+                preferred_day: *preferred_day,
+                copied: *copied,
                 view: *view,
                 clock: clock.clone(),
             },
@@ -1778,7 +1803,7 @@ impl SystemUiState {
         windows: Vec<crate::jwm::features::launcher::WindowEntry>,
         indexing: bool,
     ) -> Self {
-        Self::open_launcher_with_scenes(entries, windows, indexing, Vec::new())
+        Self::open_launcher_with_scenes(entries, windows, indexing, Vec::new(), Vec::new(), None)
     }
 
     pub(crate) fn open_launcher_with_scenes(
@@ -1786,15 +1811,22 @@ impl SystemUiState {
         windows: Vec<crate::jwm::features::launcher::WindowEntry>,
         indexing: bool,
         scenes: Vec<super::workscenes::Workscene>,
+        controls: Vec<LauncherControl>,
+        back: Option<Box<LauncherReturn>>,
     ) -> Self {
-        let usage = crate::jwm::features::launcher::UsageStore::load();
+        let (query, usage, target) = if let Some(back) = back {
+            (back.query, back.usage, Some(back.control))
+        } else {
+            (String::new(), super::launcher::UsageStore::load(), None)
+        };
         let mut state = Self::Launcher {
             list_scroll: None,
-            query: String::new(),
+            query,
             entries,
             windows,
             sessions: Vec::new(),
             scenes,
+            controls,
             matches: Vec::new(),
             selected: 0,
             usage,
@@ -1805,6 +1837,16 @@ impl SystemUiState {
         // An empty query is not "no ranking": it is the moment the ranking
         // matters most, because the top row is one keystroke from launching.
         state.refresh_matches();
+        if let Some(target) = target
+            && let Self::Launcher {
+                matches, selected, ..
+            } = &mut state
+        {
+            *selected = matches
+                .iter()
+                .position(|row| *row == LauncherRow::Control(target))
+                .unwrap_or(usize::MAX);
+        }
         state
     }
 
@@ -1823,6 +1865,7 @@ impl SystemUiState {
                 .collect(),
             sessions: Vec::new(),
             scenes: Vec::new(),
+            controls: Vec::new(),
             matches: Vec::new(),
             selected: 0,
             usage: Default::default(),
@@ -2237,6 +2280,7 @@ impl SystemUiState {
             visible_lines: SHELL_HUB_VISIBLE_LINES,
             grid: None,
             search: None,
+            launcher_return: None,
         }
     }
 
@@ -2244,6 +2288,8 @@ impl SystemUiState {
     pub fn calendar(now: chrono::NaiveDateTime) -> Self {
         Self::Calendar {
             view: crate::jwm::features::CalendarView::new(now.date()),
+            preferred_day: chrono::Datelike::day(&now),
+            copied: None,
             clock: crate::jwm::features::calendar::clock_line(&now),
         }
     }
@@ -2267,11 +2313,48 @@ impl SystemUiState {
         }
     }
 
+    pub(crate) fn selected_date(&self) -> Option<chrono::NaiveDate> {
+        let Self::Calendar {
+            view,
+            preferred_day,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let length = super::calendar::days_in_month(view.year, view.month);
+        chrono::NaiveDate::from_ymd_opt(view.year, view.month, (*preferred_day).min(length))
+    }
+
+    pub(crate) fn select_date(&mut self, date: chrono::NaiveDate) {
+        use chrono::Datelike;
+        if let Self::Calendar {
+            view,
+            preferred_day,
+            copied,
+            ..
+        } = self
+        {
+            view.year = date.year();
+            view.month = date.month();
+            *preferred_day = date.day();
+            *copied = None;
+        }
+    }
+
     /// Step the shown month, year, or jump back to today.
     pub fn shift_calendar(&mut self, months: i32, years: i32, to_today: bool) {
-        if let Self::Calendar { view, .. } = self {
+        if let Self::Calendar {
+            view,
+            preferred_day,
+            copied,
+            ..
+        } = self
+        {
+            *copied = None;
             if to_today {
                 view.reset();
+                *preferred_day = chrono::Datelike::day(&view.today);
                 return;
             }
             if months != 0 {
@@ -6337,8 +6420,8 @@ impl SystemUiState {
             // the headline, the highlighted tag's name as the caption (the
             // single `items` row), and the footer.
             Self::TagsOverview(overview) => OverlayParts {
-                title: "Workspaces".into(),
-                query: None,
+                title: overview.workspace_heading(),
+                query: overview.workspace_query().map(str::to_owned),
                 items: vec![overview.caption()],
                 icons: None,
                 selected: Some(0),
@@ -6350,10 +6433,18 @@ impl SystemUiState {
                     "Release to open    Esc or right-click to cancel"
                 } else if overview.just_transferred() {
                     "Enter  follow window    Esc  stay here    Arrows  select another workspace"
+                } else if overview.workspace_query().is_some() {
+                    if overview.workspace_query().is_some_and(|q| q.trim().is_empty()) {
+                        "Esc  leave search    Type a window title or app name"
+                    } else if !overview.has_workspace_match() {
+                        "Esc  clear search    Backspace  edit"
+                    } else {
+                        "Tab  next    Esc  clear search    Enter  open    Shift+Tab  previous"
+                    }
                 } else if overview.has_keyboard_source() {
-                    "Arrows  select    Tab  occupied    Enter  open    Shift+Enter  move window    Esc  close"
+                    "Tab  occupied    Esc  close    /  search    Enter  open    Shift+Enter  move window"
                 } else {
-                    "Arrows  select    Tab  occupied    Enter  open    Drag a window to move    Esc  close"
+                    "Tab  occupied    Esc  close    /  search    Enter  open    Drag a window to move"
                 }.into(),
                 scroll: None,
             },
@@ -6436,6 +6527,7 @@ impl SystemUiState {
                 restore_targets,
                 sessions,
                 scenes,
+                controls,
                 ..
             } => {
                 if let Some(response) = inline {
@@ -6476,6 +6568,10 @@ impl SystemUiState {
                             LauncherRow::Session(index) => {
                                 row_icons.push(None);
                                 sessions[*index].row()
+                            }
+                            LauncherRow::Control(kind) => {
+                                row_icons.push(None);
+                                controls.iter().find(|c| c.kind == *kind).map_or_else(String::new, |c| c.row())
                             }
                             LauncherRow::Setting(route) => {
                                 row_icons.push(None);
@@ -6533,6 +6629,8 @@ impl SystemUiState {
                         } else {
                             "Ctrl+Tab scope   title: class: instance: tag: screen: is:   Esc close".into()
                         }
+                    } else if self.selected_launcher_control().is_some() {
+                        "Enter or Ctrl+1–9 show in Control Center   Ctrl+Tab scope   Esc close".into()
                     } else if self.launcher_shortcuts_enabled() {
                         "Enter or Ctrl+1–9 open   Ctrl+Tab scope   > command   Esc close".into()
                     } else {
@@ -6875,7 +6973,7 @@ impl SystemUiState {
                     scroll,
                 }
             }
-            Self::Calendar { view, clock } => {
+            Self::Calendar { view, clock, .. } => {
                 let mut items = vec![clock.clone(), String::new()];
                 items.extend(crate::jwm::features::calendar::month_grid(view));
                 OverlayParts {
@@ -9534,6 +9632,7 @@ mod tests {
             visible_lines: SHELL_HUB_VISIBLE_LINES,
             grid: None,
             search: None,
+            launcher_return: None,
         };
 
         let wide = panel.overlay_parts();
@@ -9574,6 +9673,7 @@ mod tests {
             visible_lines: SHELL_HUB_VISIBLE_LINES,
             grid: None,
             search: None,
+            launcher_return: None,
         };
 
         // SOUND & DISPLAY heading, Volume, SYSTEM heading, Battery.
@@ -12492,6 +12592,7 @@ Keywords=action-only;
             windows: Vec::new(),
             sessions: Vec::new(),
             scenes: Vec::new(),
+            controls: Vec::new(),
             matches: Vec::new(),
             selected: 0,
             usage: crate::jwm::features::launcher::UsageStore::default(),
@@ -12558,6 +12659,7 @@ Keywords=action-only;
             windows: windows.to_vec(),
             sessions: Vec::new(),
             scenes: Vec::new(),
+            controls: Vec::new(),
             matches: Vec::new(),
             selected: 0,
             usage: crate::jwm::features::launcher::UsageStore::parse(usage),
@@ -12609,6 +12711,97 @@ Keywords=action-only;
                 .iter()
                 .any(|row| row.contains("Forget"))
         );
+    }
+
+    #[test]
+    fn launcher_control_results_use_cached_availability_aliases_and_safe_values() {
+        use ControlKind::*;
+        let hub = SystemUiState::control_center(&ControlCenterInputs {
+            shell_hub: true,
+            brightness: Some(72),
+            audio_output: Some("private-device-id"),
+            resources: Some(&crate::jwm::features::ResourceState {
+                net_present: true,
+                ..Default::default()
+            }),
+            status_bar: Some(BarControls {
+                monitor: 0,
+                position: xbar_core::placement::BarEdge::Top,
+                thickness: 40,
+                padding: 6,
+            }),
+            ..Default::default()
+        });
+        let controls = hub.launcher_controls();
+        let search = |query: &str| {
+            let mut launcher = launcher_with(&[], "");
+            launcher.set_launcher_controls(controls.clone());
+            for ch in query.chars() {
+                launcher.push_char(ch);
+            }
+            launcher
+        };
+        for (query, kind, value) in [
+            ("settings: dnd", DoNotDisturb, "Off"),
+            ("设置：勿扰", DoNotDisturb, "Off"),
+            ("设置：亮度", Brightness, "72%"),
+            ("settings: bar size", BarThickness, "40 px"),
+            ("设置：状态栏大小", BarThickness, "40 px"),
+            ("settings: output", AudioOutput, "playback device"),
+        ] {
+            let mut launcher = search(query);
+            assert_eq!(launcher.selected_launcher_control(), Some(kind), "{query}");
+            let detail = launcher.launcher_detail().unwrap();
+            assert_eq!(detail.category, "Control Center");
+            assert!(detail.body.contains(value), "{query}: {}", detail.body);
+            assert!(!detail.body.contains("private-device-id"));
+            assert!(launcher.overlay_parts().items[0].contains(&detail.title));
+            launcher.set_launcher_entries(Arc::from([]));
+            assert_eq!(launcher.selected_launcher_control(), Some(kind));
+        }
+        for query in [
+            "dnd",
+            "apps:dnd",
+            "settings:private-device-id",
+            "settings:bluetooth",
+        ] {
+            assert!(
+                search(query).selected_launcher_control().is_none(),
+                "{query}"
+            );
+        }
+        assert_eq!(
+            search("settings: motion").selected_setting(),
+            Some(super::super::shell_hub::ShellHubRoute::Theme)
+        );
+
+        // "dnd" is also a scattered subsequence of "download".
+        assert_eq!(search("settings:dnd").overlay_parts().items.len(), 1);
+        assert_eq!(
+            search("settings:download").selected_launcher_control(),
+            Some(NetworkThroughput)
+        );
+        for title in ["Bar size", "Bar edge", "Bar margin"] {
+            assert!(
+                search("settings:bar")
+                    .overlay_parts()
+                    .items
+                    .iter()
+                    .any(|row| row.contains(title))
+            );
+        }
+
+        let mut launcher = search("设置：亮度");
+        let mut without_display = SystemUiState::control_center(&ControlCenterInputs {
+            shell_hub: true,
+            ..Default::default()
+        });
+        assert!(!without_display.focus_launcher_control(&mut launcher, Brightness));
+        assert_eq!(launcher.search_query(), Some("设置：亮度"));
+        assert!(launcher.set_launcher_controls(without_display.launcher_controls()));
+        assert!(launcher.selected_launcher_control().is_none());
+        assert!(launcher.set_launcher_controls(controls));
+        assert!(launcher.selected_launcher_control().is_none());
     }
 
     #[test]
@@ -12876,6 +13069,7 @@ Keywords=action-only;
             windows: Vec::new(),
             sessions: Vec::new(),
             scenes: Vec::new(),
+            controls: Vec::new(),
             matches: Vec::new(),
             selected: 0,
             usage: crate::jwm::features::launcher::UsageStore::default(),

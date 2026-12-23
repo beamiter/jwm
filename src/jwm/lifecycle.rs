@@ -1518,10 +1518,17 @@ impl Jwm {
         // and outlives a reload that did not touch the setting; a
         // configuration whose value moved — an edit, a `set_config` — wins,
         // and bars hear about it the same way they hear about the toggle.
+        let previous_quiet = self.features.notifications.quiet_until();
         let dnd = self
             .features
             .notifications
             .reconcile_do_not_disturb(self.do_not_disturb, cfg.behavior().do_not_disturb);
+        if self.features.system_ui.is_notification_center()
+            && (dnd != self.do_not_disturb
+                || previous_quiet != self.features.notifications.quiet_until())
+        {
+            self.mark_system_ui_dirty();
+        }
         if dnd != self.do_not_disturb {
             self.do_not_disturb = dnd;
             info!("[config] DND {}", if dnd { "ON" } else { "OFF" });

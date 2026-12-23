@@ -773,6 +773,8 @@ pub enum LauncherRow {
     App(usize),
     /// Canonical Shell Hub route, shared by pointer and keyboard activation.
     Setting(super::shell_hub::ShellHubRoute),
+    /// Focus a specific available control without triggering it.
+    Control(super::system_ui::ControlKind),
     Session(usize),
     Scene(usize),
     SplitLayout(SplitLayoutAction),
@@ -1158,6 +1160,15 @@ pub fn rank_rows(
     apps: &[AppCandidate<'_>],
     windows: &[WindowEntry],
 ) -> Vec<LauncherRow> {
+    rank_rows_with_controls(mode, apps, windows, &[])
+}
+
+pub(super) fn rank_rows_with_controls(
+    mode: &QueryMode,
+    apps: &[AppCandidate<'_>],
+    windows: &[WindowEntry],
+    controls: &[super::system_ui::LauncherControl],
+) -> Vec<LauncherRow> {
     let (needle, want_apps, want_windows) = match mode {
         QueryMode::Answer(_)
         | QueryMode::Conversion { .. }
@@ -1254,13 +1265,43 @@ pub fn rank_rows(
                     .score(keywords.split_whitespace(), &[])
                     .map(|score| (route, score))
             })
+            .map(|(route, score)| (LauncherRow::Setting(route), route.label(), score))
             .collect();
-        settings.sort_by_key(|(route, score)| (Reverse(*score), route.label()));
+        // Preserve ordinary app searches and the existing route order on ties.
+        if matches!(mode, QueryMode::Settings(_)) {
+            // An exact name or alias such as "dnd" makes a scattered match
+            // like "download" noise. Keep substrings, all-word hits and routes.
+            let exact = !needle.is_empty()
+                && controls.iter().any(|control| {
+                    control.title.eq_ignore_ascii_case(needle)
+                        || control
+                            .kind
+                            .search_terms()
+                            .split_whitespace()
+                            .any(|term| term == needle)
+                });
+            settings.extend(controls.iter().filter_map(|control| {
+                let terms = control.kind.search_terms();
+                let title = control.title.to_lowercase();
+                let fields = std::iter::once(title.as_str()).chain(terms.split_whitespace());
+                query
+                    .score(fields, &[])
+                    .filter(|score| !exact || !matches!(score, MatchScore::Subsequence(_)))
+                    .map(|score| (LauncherRow::Control(control.kind), control.title, score))
+            }));
+        }
+        settings.sort_by_key(|(row, title, score)| {
+            (
+                Reverse(*score),
+                matches!(row, LauncherRow::Control(_)),
+                *title,
+            )
+        });
         rows.extend(
             settings
                 .into_iter()
                 .take(MAX_RESULTS - rows.len())
-                .map(|(route, _)| LauncherRow::Setting(route)),
+                .map(|(row, _, _)| row),
         );
     }
     rows

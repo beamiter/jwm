@@ -69,6 +69,10 @@ monorepo use independent Semantic Versions.
 
 ### Window navigation and workspaces
 
+- Type a window title or application name in **Alt+O** to highlight
+  workspaces where it appears. **Tab** cycles through matches. **Esc**
+  restores the previous selection without changing your workspace.
+
 - In **Alt+E**, press **Ctrl+Tab** or **Ctrl+click** a window to see
   just that app’s windows. Press **Ctrl+Tab** again to restore the
   previous search and selection.
@@ -113,6 +117,14 @@ monorepo use independent Semantic Versions.
   unpinned. Restoring a nonempty snapshot with no unique match reports failure.
 
 ### Shell pickers and input diagnostics
+
+- In **Alt+R**, search for `settings: dnd` or `设置：亮度` and press **Enter**
+  to highlight the control. **Esc** returns to the same search result.
+- In **Alt+F11**, choose 15 minutes, 30 minutes or one hour of quiet.
+  The panel shows when alerts will resume. Press **Q** to resume early.
+- In **Alt+F9**, select a date to see its week number and distance from
+  today. **Shift** with the arrow keys moves by days or weeks. **Enter**
+  copies the date in ISO format.
 
 - In **Alt+F10**, press **/** or **Ctrl+F** to find controls and shortcuts
   in English or Chinese. Press **Esc** to return to the original selection.

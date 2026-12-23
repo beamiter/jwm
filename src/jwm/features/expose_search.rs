@@ -40,7 +40,7 @@ impl Search {
     }
 }
 
-fn matches(query: &str, name: &str, class: &str, instance: &str) -> bool {
+pub(super) fn matches(query: &str, name: &str, class: &str, instance: &str) -> bool {
     let haystack = format!("{name} {class} {instance}").to_lowercase();
     query
         .split_whitespace()

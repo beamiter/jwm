@@ -5,6 +5,7 @@ Build jwm first. Requires Xvfb with GLX, dbus-run-session, xmessage and xdotool.
 Each test owns its display, runtime directory, session bus and all test windows.
 """
 import argparse
+import datetime
 import importlib.util
 import json
 from pathlib import Path
@@ -362,6 +363,54 @@ def run_case(binary, backend, work, children):
          any(w["id"] == moved and w["is_focused"] for w in query("get_windows")),
          "focus remaining window")
 
+    # Filter workspaces by a window on tag 1. A miss must stay open.
+    xdo("key", "alt+o")
+    wait(lambda: panel() == "tags_overview", "workspace search")
+    xdo("type", "--clearmodifiers", "--delay", 40, "nomatchingtitle")
+    xdo("key", "Return")
+    require(panel() == "tags_overview" and query("get_monitors")[0]["active_tags"] == 4,
+            "empty workspace search switched the view")
+    xdo("key", "ctrl+u")
+    xdo("type", "--clearmodifiers", "--delay", 40, "memo")
+    xdo("key", "Return")
+    wait(lambda: not panel() and query("get_monitors")[0]["active_tags"] == 1,
+         "workspace found by window title")
+
+    # Enter opens the matching control. Only a separate action may change it.
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "settings search")
+    xdo("type", "--clearmodifiers", "--delay", 35, "settings: dnd")
+    xdo("key", "Return")
+    wait(lambda: panel() == "control_center", "launcher control")
+    require(query("get_dnd")["enabled"] == initial, "deep link changed DND")
+    xdo("key", "Escape")
+    wait(lambda: panel() == "launcher", "return to settings search")
+    xdo("key", "Return")
+    wait(lambda: panel() == "control_center", "preserved launcher selection")
+    xdo("key", "Escape", "Escape")
+    wait(lambda: not panel(), "close settings search")
+
+    xdo("key", "alt+F11")
+    wait(lambda: panel() == "notification_center", "notification center")
+    xdo("key", "F1")
+    wait(lambda: query("get_dnd")["enabled"], "timed quiet period")
+    xdo("key", "q")
+    wait(lambda: not query("get_dnd")["enabled"], "early end of quiet period")
+    xdo("key", "Escape")
+    wait(lambda: not panel(), "close notifications")
+
+    # Allow the local clock to cross midnight while the panel opens.
+    before = datetime.date.today()
+    xdo("key", "alt+F9")
+    wait(lambda: panel() == "calendar", "calendar")
+    expected = {(day + datetime.timedelta(days=8)).isoformat()
+                for day in (before, datetime.date.today())}
+    xdo("key", "shift+Right", "shift+Down", "Return")
+    wait(lambda: any(row["preview"] in expected for row in query("get_clipboard")["entries"]),
+         "calendar copied the selected date")
+    xdo("key", "Escape")
+    wait(lambda: not panel(), "close calendar")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -372,7 +421,8 @@ def main():
             children = FIXTURE.Children()
             try:
                 run_case(args.jwm.resolve(), backend, Path(tmp), children)
-                print(f"PASS {backend} focus, tabs, workspace overview, switcher, Expose, launcher, controls and layouts")
+                print(f"PASS {backend} focus, tabs, workspace search, switcher, Expose, "
+                      "launcher, controls, layouts, timed quiet and calendar")
             except Exception:
                 log = Path(tmp) / "jwm.log"
                 if log.exists():

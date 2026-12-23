@@ -3,6 +3,7 @@
 //! are shared. Positions and text budgets always use logical pixels.
 
 mod activities;
+mod calendar;
 mod detail;
 mod filmstrip;
 mod hub;
@@ -208,6 +209,7 @@ pub(crate) fn invalidations(
                 || old.query_prompt != new.query_prompt
                 || old.picker != new.picker
                 || old.search_tabs != new.search_tabs
+                || old.quiet_bar != new.quiet_bar
                 || old.snap_assist != new.snap_assist
                 || old.switcher_can_restore_pair != new.switcher_can_restore_pair
                 || old.switcher != new.switcher
@@ -219,6 +221,7 @@ pub(crate) fn invalidations(
                 || old.row_details != new.row_details
                 || old.preview_actions != new.preview_actions
                 || old.hub_grid != new.hub_grid
+                || old.calendar != new.calendar
                 || grid_shape(old) != grid_shape(new)
                 || film_shape(old) != film_shape(new)
                 || old.notices().map(|b| (&b.metrics, &b.rows))
@@ -350,13 +353,33 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         .map_or(content_width, |board| board.metrics.title_width());
     let mut scope_labels = overlay
         .search_tabs
-        .and_then(|tabs| picker::scope_labels(tabs, &description, scale, ui));
+        .and_then(|tabs| picker::scope_labels(tabs, &description, scale, ui))
+        .or_else(|| {
+            overlay.quiet_bar.as_deref().and_then(|bar| {
+                notices::quiet_title(bar, &overlay.title, &description, size, scale)
+            })
+        });
+    if overlay.tags_grid.is_some()
+        && let Some(query) = overlay.query.as_deref()
+    {
+        scope_labels = search::workspace_header(
+            query,
+            &overlay.title,
+            &description,
+            title_size,
+            scale,
+            title_width,
+        );
+    }
     let title = if scope_labels.is_some() {
         String::new()
     } else {
         fit(&overlay.title, title_size, title_width)
     };
-    let query = overlay.query.clone();
+    let query = overlay
+        .query
+        .clone()
+        .filter(|_| overlay.tags_grid.is_none());
     let trailing = if query.as_deref() == Some("")
         && !overlay.locked
         && let Some(prompt) = overlay.query_prompt
@@ -427,6 +450,15 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         };
         grid_bitmap = Some(notices::rows(board, &description, size, scale, icon_slot));
     }
+    if let Some(month) = overlay.calendar {
+        content_width = month.width as u32;
+        grid_bitmap = Some(calendar::raster(
+            month,
+            overlay.items.first().map_or("", String::as_str),
+            &description,
+            scale,
+        ));
+    }
     if film_caption.is_some() {
         grid_bitmap = film_caption;
     }
@@ -463,15 +495,18 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     let hint = if (overlay.picker == Some(crate::backend::api::SystemUiPicker::Clipboard)
         && overlay.query_prompt.is_some())
         || overlay.notices().is_some()
+        || overlay.quiet_bar.is_some()
         || overlay.tags_grid.is_some()
         || overlay.filmstrip.is_some()
         || overlay.search_tabs.is_some()
+        || overlay.calendar.is_some()
     {
         // Show only complete commands. A clipped bulk-delete label can lose
         // the distinction between keeping pins and clearing all history.
         let mut text = overlay.hint.as_str();
         while font::measure_ui_text_width(text, &description, hint_size) > content_width {
             let gap = if overlay.notices().is_some()
+                || overlay.quiet_bar.is_some()
                 || overlay.tags_grid.is_some()
                 || overlay.filmstrip.is_some()
             {
@@ -489,7 +524,7 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     } else {
         fit(&overlay.hint, hint_size, content_width)
     };
-    let has_query = overlay.query.is_some();
+    let has_query = query.is_some();
     [
         (title, title_size, ui.panel_title_ink, 0.0),
         (query.unwrap_or_default(), query_size, ui.query_ink, 0.0),

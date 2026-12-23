@@ -803,6 +803,7 @@ impl WMController for Jwm {
                 backend.compositor_set_system_ui_buttons(Default::default());
                 if end == Some(origin) {
                     match origin {
+                        SystemUiButton::Calendar(action) => self.activate_calendar(backend, action),
                         SystemUiButton::SnapRatio(index) => self.choose_snap_ratio(backend, index),
                         SystemUiButton::Preview(action) => {
                             self.finish_appearance_preview(backend, action)
@@ -2209,6 +2210,7 @@ impl Jwm {
                     }
                     SystemUiHitTarget::SnapRatio(_)
                     | SystemUiHitTarget::Notice(_)
+                    | SystemUiHitTarget::Calendar(_)
                     | SystemUiHitTarget::PreviewAction(_)
                     | SystemUiHitTarget::SearchScope(_)
                     | SystemUiHitTarget::QueryClear => {
@@ -4778,6 +4780,36 @@ mod tests {
             jwm.features.system_ui.is_locked(),
             "the lock screen must ignore scrim clicks"
         );
+    }
+
+    #[test]
+    fn notification_quiet_requires_matching_release_and_ends_only_its_timer() {
+        use crate::backend::api::NoticeButton::{EndQuiet, QuietFor};
+        use crate::jwm::features::SystemUiState;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.s_w = 1280;
+        jwm.s_h = 800;
+        jwm.features.system_ui = SystemUiState::notification_center(&jwm.features.notifications, 0);
+        jwm.sync_system_ui(&mut backend);
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert!(overlay.quiet_bar.is_some());
+        backend.system_ui_hit = SystemUiHitTarget::Notice(QuietFor(15));
+        capture_press(&mut jwm, &mut backend, 10., 10.);
+        backend.system_ui_hit = SystemUiHitTarget::Notice(QuietFor(30));
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert!(!jwm.do_not_disturb);
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        let until = jwm.features.notifications.quiet_until().unwrap();
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert!(overlay.quiet_bar.as_ref().unwrap().status.contains("until"));
+        backend.system_ui_hit = SystemUiHitTarget::Notice(EndQuiet(until));
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert!(!jwm.do_not_disturb);
+        assert!(jwm.features.notifications.quiet_until().is_none());
+        assert!(jwm.features.system_ui.is_notification_center());
     }
 
     #[test]
@@ -7905,6 +7937,7 @@ mod tests {
             visible_lines: SHELL_HUB_VISIBLE_LINES,
             grid: None,
             search: None,
+            launcher_return: None,
         };
         jwm.sync_system_ui(&mut backend);
         let initial = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
@@ -8154,6 +8187,7 @@ mod tests {
             visible_lines: crate::jwm::features::system_ui::SHELL_HUB_VISIBLE_LINES,
             grid: None,
             search: None,
+            launcher_return: None,
         };
         backend.system_ui_hit = SystemUiHitTarget::Item(0, 0.0);
         send_test_scroll(
@@ -8239,6 +8273,29 @@ mod tests {
                 .next_wakeup(std::time::Instant::now()),
             None
         );
+    }
+
+    #[test]
+    fn calendar_press_can_be_cancelled_and_does_not_follow_a_new_date() {
+        use crate::backend::api::CalendarAction;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let next = date.succ_opt().unwrap();
+        jwm.features.system_ui =
+            crate::jwm::features::SystemUiState::calendar(date.and_hms_opt(8, 30, 0).unwrap());
+        let cell = |date| SystemUiHitTarget::Calendar(CalendarAction::Select(date));
+        backend.system_ui_hit = cell(next);
+        capture_press(&mut jwm, &mut backend, 10., 12.);
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(date));
+        backend.system_ui_hit = cell(date);
+        capture_release(&mut jwm, &mut backend, 30., 12.);
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(date));
+        backend.system_ui_hit = cell(next);
+        capture_press(&mut jwm, &mut backend, 10., 12.);
+        capture_release(&mut jwm, &mut backend, 10., 12.);
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(next));
+        assert_eq!(jwm.features.system_ui.calendar_view().unwrap().year, 2027);
     }
 
     #[test]
@@ -18460,6 +18517,7 @@ impl Jwm {
             self.chord_armed_until
                 .map(|deadline| deadline.saturating_duration_since(now)),
         );
+        next = min_optional_duration(next, self.features.notifications.quiet_wakeup(now));
         if let Some(picker) = self.layout_picker_wakeup(now) {
             next = min_optional_duration(next, Some(picker.min(FRAME_INTERVAL)));
         }
@@ -18903,6 +18961,7 @@ impl EventHandler for Jwm {
         // Settle an already failed current encoder before answering status or
         // accepting commands. This is an atomic snapshot, never a writer wait.
         self.poll_recording_failure(backend);
+        self.expire_notification_quiet(backend, now);
         self.process_commands_from_status_bar(backend);
         self.process_ipc(backend);
         self.poll_config_reload(backend, now);

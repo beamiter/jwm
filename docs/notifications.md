@@ -384,6 +384,33 @@ subscription topic carrying `notification/posted`, `notification/closed`, and
 
 ## Do Not Disturb
 
+Open the notification center with **Alt+F11**. Choose **15m**, **30m** or
+**1h** next to **Quiet** to pause banners. These controls also work with an
+empty history. For example, press **F2** before a half-hour meeting. The
+header shows the local end time. Closing the center leaves the timer running.
+
+| Key | Action |
+|---|---|
+| `F1` | Start 15 minutes of quiet |
+| `F2` | Start 30 minutes of quiet |
+| `F3` | Start one hour of quiet |
+| `Q` or **End** | End this timer early |
+
+Leave search or a pending group-clear confirmation with **Esc** before
+using these shortcuts. Narrow displays keep the keyboard shortcuts even
+when there is too little room for the buttons.
+
+A timer can start only when Do Not Disturb is off. If **DND on** appears,
+the existing manual or configured setting stays in charge. The regular
+control-center switch and IPC toggle cancel a running timer. A configuration
+reload that changes the setting also cancels the timer, including a change
+to `true` while quiet is active. Reloading unrelated settings keeps the
+deadline. Timers last for the current session only.
+
+The timer uses the same notification rules as global Do Not Disturb.
+Suppressed messages remain in history. Ending the timer leaves individual
+sender mutes in place and does not replay old banners.
+
 `toggle_dnd` (also a control-center row) suppresses toast cards and unmaps
 X11 notification windows from external daemons. Suppressed notifications are
 still recorded, marked in the notification center, and still emit their

@@ -3,7 +3,7 @@
 
 use super::{ListKind, ListRow, RowData, SystemUiState};
 use crate::backend::compositor_common::system_ui_panel::notices::{
-    Metrics, NoticeBoard, NoticeDetail, NoticeRow,
+    Metrics, NoticeBoard, NoticeDetail, NoticeRow, QuietBar, QuietHeader,
 };
 use crate::jwm::features::notifications::{self, NotificationCenter, NotificationRecord};
 
@@ -74,6 +74,44 @@ impl SystemUiState {
             } => Some(view),
             _ => None,
         }
+    }
+
+    pub(crate) fn prepare_quiet_bar(
+        &self,
+        parts: &mut super::OverlayParts,
+        width: f32,
+        font: f32,
+        enabled: bool,
+        until: Option<u64>,
+    ) -> Option<Box<QuietHeader>> {
+        if !self.is_notification_center() || self.notice_clear_pending().is_some() {
+            return None;
+        }
+        if enabled && until.is_none() {
+            parts.title = format!("DND on  ·  {}", parts.title);
+            return None;
+        }
+        let mut status = until
+            .and_then(notifications::quiet_label)
+            .unwrap_or_else(|| "Quiet".into());
+        if !self.searching_notifications() {
+            let command = if until.is_some() {
+                "Q  end quiet"
+            } else {
+                "F1–F3  quiet 15m / 30m / 1h"
+            };
+            parts.hint = format!("{command}    {}", parts.hint);
+            if let Some(bar) = QuietBar::new(width, font, until) {
+                if bar.label_width < 8.5 * font {
+                    status = status.replace("Quiet until", "Until");
+                }
+                return Some(Box::new(QuietHeader { bar, status }));
+            }
+        }
+        if until.is_some() {
+            parts.title = format!("{status}  ·  {}", parts.title);
+        }
+        None
     }
 
     pub(crate) fn notifications_grouped(&self) -> bool {
@@ -499,6 +537,41 @@ mod tests {
         );
         assert!(center.get(older).is_some());
         assert_eq!(center.len(), 3);
+    }
+
+    #[test]
+    fn notification_quiet_controls_use_the_painted_title_even_without_rows() {
+        use crate::backend::compositor_common::system_ui_panel::{Hit, HitGeometry, PanelContents};
+        let center = NotificationCenter::new();
+        let panel = SystemUiState::notification_center(&center, 0);
+        for (width, px) in [(184., 17.), (420., 18.), (640., 26.)] {
+            let mut parts = panel.overlay_parts();
+            for until in [None, Some(123456789)] {
+                let bar = panel
+                    .prepare_quiet_bar(&mut parts, width, px, until.is_some(), until)
+                    .unwrap()
+                    .bar;
+                let card = [-600., 80., width + 40., 340.];
+                let layout = PanelContents {
+                    title: [-580., 100.],
+                    ..Default::default()
+                };
+                assert!(bar.place(card, &layout, (0., 0.)).is_none());
+                let placed = bar.place(card, &layout, bar.size).unwrap();
+                let hits = HitGeometry::new(card, &layout, 0).with_quiet_bar(Some(placed));
+                assert_eq!(
+                    placed.buttons().count(),
+                    if until.is_some() { 1 } else { 3 }
+                );
+                for (button, _, [x, y, w, h]) in placed.buttons() {
+                    assert!(x >= layout.title[0] && x + w <= layout.title[0] + width + 0.01);
+                    assert_eq!(
+                        hits.panel_hit((x + w / 2.) as f64, (y + h / 2.) as f64, None),
+                        Hit::Notice(button)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

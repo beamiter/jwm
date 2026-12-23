@@ -24,6 +24,7 @@
 //! hit-test dead zone — because both renderers must place it identically and
 //! its arithmetic is exactly as pure as the card's.
 
+pub(crate) mod calendar;
 pub(crate) mod hub;
 pub(crate) mod notices;
 pub(crate) mod scopes;
@@ -1085,6 +1086,8 @@ pub(crate) struct HitGeometry {
     query_clear: bool,
     preview_buttons: Option<PreviewButtons>,
     search_tabs: Option<scopes::PlacedTabs>,
+    quiet_bar: Option<notices::QuietBar>,
+    calendar: Option<(calendar::CalendarGrid, [f32; 2])>,
     detail_frame: Option<Rect>,
     scroll_track: Option<Rect>,
     list_viewport: Option<crate::backend::api::SystemUiListViewport>,
@@ -1094,6 +1097,7 @@ pub(crate) struct HitGeometry {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Hit {
     SearchScope(scopes::SearchScope),
+    Calendar(calendar::CalendarAction),
     Outside,
     Panel,
     /// The wallpaper side-preview card — apply, do not dismiss or pick a row.
@@ -1160,6 +1164,8 @@ impl HitGeometry {
             query_clear: false,
             preview_buttons: None,
             search_tabs: None,
+            quiet_bar: None,
+            calendar: None,
             detail_frame: contents.detail_frame,
             scroll_track: contents.scroll_track,
             list_viewport: contents.list_viewport,
@@ -1180,8 +1186,23 @@ impl HitGeometry {
     }
 
     #[must_use]
+    pub(crate) fn with_calendar(
+        mut self,
+        month: Option<calendar::CalendarGrid>,
+        layout: &PanelContents,
+    ) -> Self {
+        self.calendar = month.zip(layout.items);
+        self
+    }
+
     pub(crate) fn with_search_tabs(mut self, tabs: Option<scopes::PlacedTabs>) -> Self {
         self.search_tabs = tabs;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_quiet_bar(mut self, quiet_bar: Option<notices::QuietBar>) -> Self {
+        self.quiet_bar = quiet_bar;
         self
     }
 
@@ -1204,6 +1225,13 @@ impl HitGeometry {
         y: f64,
         overlay: Option<&crate::backend::api::SystemUiOverlay>,
     ) -> Hit {
+        if let Some(bar) = self.quiet_bar
+            && let Some((button, _, _)) = bar
+                .buttons()
+                .find(|(_, _, rect)| contains(*rect, x as f32, y as f32))
+        {
+            return Hit::Notice(button);
+        }
         if let Some(board) = overlay.and_then(|ui| ui.notices()) {
             let (px, py) = (x as f32, y as f32);
             if !contains(self.panel, px, py) {
@@ -1275,6 +1303,11 @@ impl HitGeometry {
                 .iter()
                 .position(|&rect| contains(rect, x, y))
                 .map_or(Hit::Panel, |i| Hit::Item(i, 0.));
+        }
+        if let Some((month, [left, top])) = self.calendar {
+            return month
+                .hit(x - left, y - top)
+                .map_or(Hit::Panel, Hit::Calendar);
         }
         if let Some(tabs) = self.search_tabs
             && let Some(scope) = tabs.hit(x, y)
@@ -1852,6 +1885,14 @@ impl PickerPanes {
             overlay.list_viewport,
         )
         .with_scroll_drag_t(overlay.scroll_drag_t);
+        if let Some(month) = overlay.calendar
+            && let Some([x, y]) = layout.items
+            && (x + month.width > card[0] + card[2] || y + month.height() > card[1] + card[3])
+        {
+            layout.items = None;
+            layout.hint = None;
+            layout.divider = None;
+        }
         if let Some(grid) = overlay.hub()
             && let Some(origin) = layout.items
         {
@@ -3144,6 +3185,8 @@ mod query_clear_tests {
             query_clear: false,
             preview_buttons: None,
             search_tabs: None,
+            quiet_bar: None,
+            calendar: None,
             detail_frame: None,
             scroll_track: None,
             list_viewport: None,

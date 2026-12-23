@@ -3,6 +3,47 @@ use super::{Bitmap, font};
 
 const MAX_WIDTH: u32 = 4096;
 
+/// The workspace grid already reserves one title band. Keep the count
+/// pinned to its far side while the query scrolls to its newest character.
+pub(super) fn workspace_header(
+    query: &str,
+    count: &str,
+    description: &str,
+    size: f32,
+    scale: f32,
+    width: u32,
+) -> Option<Bitmap> {
+    let ui = super::ui_theme::palette();
+    let size = size.min(22.);
+    let right_size = (size * 0.82).max(12.);
+    let width = width.min(MAX_WIDTH);
+    let count = if font::measure_ui_text_width(count, description, right_size) > width / 2 {
+        count.split_whitespace().next().unwrap_or_default()
+    } else {
+        count
+    };
+    let badge = font::render_ui_rows(count, description, right_size, scale, ui.hint_ink, 0.);
+    let free = width.saturating_sub((badge.1 as f32 / scale).ceil() as u32);
+    let text = if query.is_empty() {
+        "Find a window or application".into()
+    } else {
+        format!("{query}│")
+    };
+    let field = raster(
+        &text,
+        description,
+        size,
+        scale,
+        free.saturating_sub(12),
+        ui.panel_title_ink,
+    );
+    let height = field.2.max(badge.2) as f32 / scale;
+    let mut surface = super::surface::Surface::new(width as f32, height, description, scale)?;
+    surface.put(field, 0., height * 0.5);
+    surface.put(badge, free as f32, height * 0.5);
+    Some(surface.image)
+}
+
 fn pixel_size(size: f32) -> f32 {
     if size.is_finite() {
         size.clamp(1.0, 128.0)

@@ -10,6 +10,8 @@ use xbar_core::components::{DualPaneLayout, Interaction};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeButton {
+    QuietFor(u8),
+    EndQuiet(u64),
     Urgent,
     Actionable,
     Group,
@@ -21,6 +23,102 @@ pub enum NoticeButton {
     Confirm(u32),
     Cancel(u32),
     Action(u32, usize),
+}
+
+/// Localized deadline and the matching button identities, rendered together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuietHeader {
+    pub(crate) bar: QuietBar,
+    pub(crate) status: String,
+}
+
+/// The timer remains available on the compact list and even when the
+/// inbox is empty. Its text, controls and release targets share one layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct QuietBar {
+    pub(crate) size: super::Size,
+    pub(crate) label_width: f32,
+    origin: [f32; 2],
+    until: Option<u64>,
+}
+
+impl QuietBar {
+    const GAP: f32 = 5.;
+
+    pub(crate) fn new(available: f32, font: f32, until: Option<u64>) -> Option<Self> {
+        let width = available.min((font * 26.).max(420.));
+        let height = (font + 11.).ceil().max(27.);
+        let slot = (font * 3.1).ceil().max(46.);
+        let controls = if until.is_some() {
+            slot
+        } else {
+            (slot * 3. + 2. * Self::GAP).min(width * 0.72)
+        };
+        let label_width = width - controls - 8.;
+        let minimum = if until.is_some() {
+            6. * font
+        } else {
+            2.4 * font
+        };
+        (label_width >= minimum).then_some(Self {
+            size: (width, height),
+            label_width,
+            origin: [0.; 2],
+            until,
+        })
+    }
+
+    pub(crate) fn buttons(self) -> impl Iterator<Item = (NoticeButton, &'static str, Rect)> {
+        let [x, y] = self.origin;
+        let (width, height) = self.size;
+        let start = self.label_width + 8.;
+        let remaining = width - start;
+        let pitch = (remaining + Self::GAP) / 3.;
+        let actions = [(15, "15m"), (30, "30m"), (60, "1h")];
+        actions
+            .into_iter()
+            .enumerate()
+            .filter_map(move |(i, (mins, label))| {
+                if let Some(until) = self.until {
+                    return (i == 0).then_some((
+                        NoticeButton::EndQuiet(until),
+                        "End",
+                        [x + start, y, remaining, height],
+                    ));
+                }
+                Some((
+                    NoticeButton::QuietFor(mins),
+                    label,
+                    [x + start + i as f32 * pitch, y, pitch - Self::GAP, height],
+                ))
+            })
+    }
+
+    pub(crate) fn place(
+        mut self,
+        card: Rect,
+        layout: &PanelContents,
+        title: super::Size,
+    ) -> Option<Self> {
+        self.origin = layout.title;
+        let (w, h) = self.size;
+        ((title.0 - w).abs() < 1.
+            && (title.1 - h).abs() < 1.
+            && self.origin[0] + w <= card[0] + card[2]
+            && self.origin[1] + h <= card[1] + card[3])
+            .then_some(self)
+    }
+
+    pub(crate) fn controls(
+        self,
+        style: &ControlStyle<'_>,
+        state: SystemUiButtonState,
+    ) -> impl Iterator<Item = Control> {
+        self.buttons().map(move |(button, _, rect)| {
+            let interaction = state.interaction(SystemUiButton::Notice(button));
+            style.choice_button(rect, self.until.is_some(), interaction)
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

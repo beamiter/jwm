@@ -7420,7 +7420,7 @@ impl WaylandCompositor {
             let dim_line = UiPalette::ink(ui.hint_ink, 0.55);
 
             for (index, cell) in geometry.cells.iter().enumerate() {
-                let selected = index == grid.selected;
+                let selected = grid.highlights(index);
                 let scale = if selected {
                     grid_layout::selected_scale(cell.cell)
                 } else {
@@ -7430,6 +7430,9 @@ impl WaylandCompositor {
                 let cr = film::cell_radius(cell_rect[2], cell_rect[3]);
                 let lw = film::line_width(frame[2], frame[3]);
 
+                let Some(content) = grid.cells.get(index) else {
+                    continue;
+                };
                 self.sysui_fill_rounded(
                     gl,
                     cell_rect[0],
@@ -7437,19 +7440,15 @@ impl WaylandCompositor {
                     cell_rect[2],
                     cell_rect[3],
                     cr,
-                    if selected {
-                        UiPalette::faded(ui.chip, 1.0)
-                    } else {
-                        UiPalette::faded(ui.chip, 0.7)
-                    },
+                    grid_layout::cell_fill(content, ui, accent, selected),
                 );
-
-                let Some(content) = grid.cells.get(index) else {
-                    continue;
-                };
                 // Occupied tags (minimized windows included) draw in the
                 // bright ink; empty ones sit back in the dim tone.
-                let ink = if content.occupied { line } else { dim_line };
+                let ink = if content.occupied && content.summary.matches != Some(0) {
+                    line
+                } else {
+                    dim_line
+                };
                 let live = grid.live_for_cell(index);
                 if let Some(live) = live {
                     // The on-screen tag's cell swaps its wireframes for the
@@ -7596,7 +7595,7 @@ impl WaylandCompositor {
                 let Some(cell) = geometry.cells.get(*index) else {
                     continue;
                 };
-                let scale = if *index == grid.selected {
+                let scale = if grid.highlights(*index) {
                     grid_layout::selected_scale(cell.cell)
                 } else {
                     1.0
@@ -8517,6 +8516,20 @@ impl WaylandCompositor {
             let field = panel_text::SearchField::new(&layout, overlay, &style, query, trailing);
             let buttons =
                 panel::PreviewButtons::layout([x, y, panel_w, panel_h], &layout, button_sizes);
+            if let Some((month, origin)) = overlay.calendar.zip(layout.items) {
+                for control in month.controls(origin, &style, self.system_ui_buttons) {
+                    self.paint_panel_control(gl, control);
+                }
+            }
+            let quiet_bar = overlay
+                .quiet_bar
+                .as_ref()
+                .and_then(|header| header.bar.place(card, &layout, raw_sizes.title));
+            if let Some(bar) = quiet_bar {
+                for control in bar.controls(&style, self.system_ui_buttons) {
+                    self.paint_panel_control(gl, control);
+                }
+            }
             let tabs = overlay
                 .search_tabs
                 .and_then(|tabs| tabs.place(card, &layout, raw_sizes.title));
@@ -8528,6 +8541,8 @@ impl WaylandCompositor {
             self.system_ui_hit_geometry = Some(
                 panel::HitGeometry::new([x, y, panel_w, panel_h], &layout, overlay.items.len())
                     .with_search_tabs(tabs)
+                    .with_quiet_bar(quiet_bar)
+                    .with_calendar(overlay.calendar, &layout)
                     .with_query_clear(field.clear)
                     .with_preview_buttons(buttons)
                     .with_side_preview(preview_frame),

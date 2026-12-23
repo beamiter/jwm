@@ -1,7 +1,10 @@
 //! Single-row responses replace the ranked list. Resolve them on a query
 //! change so painting, pointer hit-testing and Enter all see the same action.
 
-use super::{LaunchEntry, LauncherRow, OverlayParts, SystemUiState};
+use super::{
+    ControlKind, LaunchEntry, LauncherControl, LauncherReturn, LauncherRow, OverlayParts,
+    SystemUiState,
+};
 use crate::backend::api::{LauncherScope, PickerDetail};
 use crate::jwm::features::launcher::{AgentEntry, CalculationDetails};
 use crate::jwm::features::launcher::{QueryMode, format_conversion, format_result};
@@ -172,6 +175,7 @@ pub(super) enum RefreshSource<'a> {
     Sessions(&'a [AgentEntry]),
     // Existing row indices remain stable when an entry changes in place.
     Windows,
+    Controls,
 }
 
 // Bound untrusted catalog fields before they reach the shared text rasterizer.
@@ -184,7 +188,145 @@ pub(crate) fn detail_line(value: &str, limit: usize) -> String {
     out
 }
 
+impl LauncherControl {
+    pub(super) fn row(&self) -> String {
+        if self.value.is_empty() {
+            format!("{}  ·  Control Center", self.title)
+        } else {
+            format!("{}  ·  {}", self.title, self.value)
+        }
+    }
+}
+
 impl SystemUiState {
+    pub(crate) fn launcher_controls(&self) -> Vec<LauncherControl> {
+        let Self::ControlCenter { entries, .. } = self else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter_map(|entry| entry.launcher_control())
+            .collect()
+    }
+
+    /// A DND timer or IPC event changes the reading, never the search key.
+    /// Update that one cached value without rebuilding or sorting the catalog.
+    pub(crate) fn update_launcher_dnd(&mut self, enabled: bool) -> bool {
+        let Self::Launcher {
+            controls, matches, ..
+        } = self
+        else {
+            return false;
+        };
+        let Some(dnd) = controls
+            .iter_mut()
+            .find(|c| c.kind == ControlKind::DoNotDisturb)
+        else {
+            return false;
+        };
+        let value = if enabled { "On" } else { "Off" };
+        if dnd.value == value {
+            return false;
+        }
+        dnd.value = value.into();
+        matches.contains(&LauncherRow::Control(ControlKind::DoNotDisturb))
+    }
+
+    pub(crate) fn set_launcher_controls(&mut self, next: Vec<LauncherControl>) -> bool {
+        let Self::Launcher {
+            controls,
+            query,
+            restore_targets: None,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if *controls == next {
+            return false;
+        }
+        let first_load = controls.is_empty();
+        *controls = next;
+        if crate::jwm::features::launcher::query_scope(query).0 == LauncherScope::Settings {
+            self.refresh_launcher_matches(if first_load {
+                RefreshSource::Edit
+            } else {
+                RefreshSource::Controls
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn selected_launcher_control(&self) -> Option<ControlKind> {
+        let Self::Launcher {
+            matches,
+            selected,
+            inline: None,
+            restore_targets: None,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        match matches.get(*selected)? {
+            LauncherRow::Control(kind) => Some(*kind),
+            _ => None,
+        }
+    }
+
+    /// Check availability again before moving the query out of the launcher.
+    /// A disappearing device must never redirect Enter to the next tile.
+    pub(crate) fn focus_launcher_control(
+        &mut self,
+        launcher: &mut Self,
+        target: ControlKind,
+    ) -> bool {
+        let Self::ControlCenter {
+            entries,
+            selected,
+            launcher_return,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let Some(index) = entries.iter().position(|e| e.kind == target) else {
+            return false;
+        };
+        let Self::Launcher { query, usage, .. } = launcher else {
+            return false;
+        };
+        *selected = index;
+        *launcher_return = Some(Box::new(LauncherReturn {
+            query: std::mem::take(query),
+            control: target,
+            usage: std::mem::take(usage),
+        }));
+        true
+    }
+
+    pub(crate) fn has_launcher_return(&self) -> bool {
+        matches!(
+            self,
+            Self::ControlCenter {
+                launcher_return: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn take_launcher_return(&mut self) -> Option<Box<LauncherReturn>> {
+        let Self::ControlCenter {
+            launcher_return, ..
+        } = self
+        else {
+            return None;
+        };
+        launcher_return.take()
+    }
+
     /// Details follow the selected typed result without resolving icons or reading files.
     pub(crate) fn launcher_detail(&self) -> Option<PickerDetail> {
         if let Self::Launcher {
@@ -200,6 +342,7 @@ impl SystemUiState {
             windows,
             sessions,
             scenes,
+            controls,
             matches,
             selected,
             inline: None,
@@ -261,6 +404,20 @@ impl SystemUiState {
                         )
                     },
                     "Enter to focus",
+                )
+            }
+            LauncherRow::Control(kind) => {
+                let control = controls.iter().find(|c| c.kind == *kind)?;
+                let body = if control.value.is_empty() {
+                    control.action.into()
+                } else {
+                    format!("{}\n{}", control.value, control.action)
+                };
+                (
+                    "Control Center",
+                    control.title,
+                    body,
+                    "Enter to show this control",
                 )
             }
             LauncherRow::Setting(route) => {
@@ -438,6 +595,7 @@ impl SystemUiState {
             windows,
             sessions,
             scenes,
+            controls,
             matches,
             selected,
             usage,
@@ -496,7 +654,11 @@ impl SystemUiState {
         // Every ordering rule — what was typed first, then windows
         // before applications on a tie, then history — lives in the
         // ranker, where it is a unit test rather than a live session.
-        *matches = launcher::rank_rows(&mode, &candidates, windows);
+        *matches = if controls.is_empty() {
+            launcher::rank_rows(&mode, &candidates, windows)
+        } else {
+            launcher::rank_rows_with_controls(&mode, &candidates, windows, controls)
+        };
         if restore_targets.is_none() {
             let mut session_rows = launcher::split_layout_rows(&mode);
             session_rows.extend(launcher::session_rows(&mode, sessions));
@@ -582,6 +744,7 @@ mod tests {
             }],
             sessions: Vec::new(),
             scenes: Vec::new(),
+            controls: Vec::new(),
             matches: vec![LauncherRow::App(0), LauncherRow::Window(0)],
             selected: 0,
             usage: crate::jwm::features::launcher::UsageStore::parse(""),

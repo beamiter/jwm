@@ -67,6 +67,10 @@ not a new tiling paradigm and not a feature-count race.
 
 | Task | How to do it |
 | --- | --- |
+| [Go to a setting](docs/launcher.md#find-a-control) | In **Alt+R**, search for `settings: bar size` and press **Enter**. Use the arrow keys to adjust it or **Esc** to return to your search. |
+| [Find a workspace](docs/tags-overview.md#find-a-workspace) | Open **Alt+O**, type a window title or app name, then press **Tab** to compare matches and **Enter** to switch. |
+| [Pause alerts for a meeting](docs/notifications.md#do-not-disturb) | In **Alt+F11**, press **F2** for 30 minutes of quiet. Press **Q** in the same panel to end it early. |
+| [Copy a date](docs/calendar.md) | Press **Alt+F9**, select a day or use **Shift** with the arrow keys, then press **Enter** to copy it in ISO format. |
 | [Find a control](docs/control-center.md#finding-controls) | Press **Alt+F10**, then **Ctrl+F**. Type `dnd` or `勿扰` and press **Enter** to toggle Do Not Disturb. |
 | [Browse one app’s windows](docs/expose.md#seeing-one-application) | In **Alt+E**, highlight a window and press **Ctrl+Tab**. Press **Ctrl+Tab** again to restore your search and selection. |
 | [Compare window layouts](docs/layout-picker.md#controls) | Press **Alt+Space**, release **Alt** and press **P** to pause the countdown. Use **1–9** to preview layouts and **Enter** to apply one. |

@@ -1,45 +1,46 @@
 # Calendar
 
-`Alt+F9` (`calendar`) opens a month card: the full date and time on top, then
-the month laid out as a grid with today in brackets.
+Press **Alt+F9** or click the status bar clock to open the calendar.
+Select a day to see its weekday, ISO week number and distance from today.
+Choose **Copy date**, **Enter** or **Ctrl+C** to copy a date such as
+`2026-12-31`. The card stays open so you can check another date. Moving
+the selection or browsing a month leaves the clipboard untouched.
+
+The calendar opens on today. Its clock and date reflect the time it
+opened. Reopen it to update them. The month stays six weeks tall, with
+Monday first, so the controls stay put as you browse. A ring marks today
+and a filled circle marks your selection. The dimmer dates belong to
+adjacent months. Selecting one takes you to that date.
+
+## Keyboard
 
 | Key | Action |
 | --- | --- |
-| `Left` / `Right` | previous / next month |
-| `Up` / `Down`, `Page Up` / `Page Down` | previous / next year |
-| `t` / `Home` / `End` | back to the month containing today |
-| vertical or horizontal wheel | previous / next month (pointer twin of `Left` / `Right`) |
-| `Shift` + vertical or horizontal wheel | previous / next year (pointer twin of `Up` / `Down`) |
-| `Esc` or `Alt+F9` | close — the key that opened the card also dismisses it |
-| another panel key | hand the screen to that panel, closing the card |
+| `Shift+Left` / `Shift+Right` | Select the previous or next day. |
+| `Shift+Up` / `Shift+Down` | Select the same weekday one week earlier or later. |
+| `Left` / `Right` | Browse the previous or next month. |
+| `Up` / `Down`, `Page Up` / `Page Down` | Browse the previous or next year. |
+| `t`, `Home` or `End` | Select today. |
+| `Enter` or `Ctrl+C` | Copy the selected date in ISO format. |
+| `Esc` | Return to Control Center if you opened the calendar there, or close the card. |
+| `Alt+F9` | Toggle the calendar. |
 
-The grid's blank edge cells answer the pointer: a click on a leading cell
-before the 1st — where the previous month's tail days would sit — flips to
-the previous month, a click on a trailing cell past the month's end flips to
-the next, and a click on today's bracketed cell returns to the current
-month, the pointer counterparts of `Left`/`Right` and `t`. The weekday
-header's left three cells (`Mo`–`We`) step a year back and the right three
-(`Fr`–`Su`) step a year forward — the pointer twin of `Up`/`Down`; the
-middle (`Th`) stays inert. A click on the clock line returns to the month
-containing today — the pointer twin of `t` / `Home` / `End`. Clicks on ordinary
-days and the blank row remain no-ops. The footer hint advertises the gesture:
-`←/→  month    ↑/↓  year    t  today    click edge days  month    click weekday sides  year    click clock  today    Esc  close`.
+Monthly and yearly navigation remember the day you chose. For example,
+starting on January 31 in a leap year, press **Right** twice to visit
+February 29 and March 31. Choosing a specific day sets a new preference.
 
-Weeks start on Monday (the ISO week). Today is only bracketed in its own
-month, so paging away makes it clear you are looking somewhere else.
+## Pointer
 
-The clock line is captured when the card opens and does not tick — the card is
-a glance, not a widget, and a repainting clock would keep the compositor busy
-for no reason. Close and reopen for the current time.
+Use the arrows next to **Today** or the vertical or horizontal wheel to
+change months. Hold **Shift** while scrolling to change years. The weekday
+headers **Mo** through **We** go back one year and **Fr** through **Su**
+go forward one year. Click **Today** or the clock to return to today.
+Press a date or a button and release on the same target to choose it.
+Move away before releasing to cancel.
 
-Everything about the layout is pure and takes the date as an argument, so
-month lengths, leap years (including the 1900/2000 century rule), the weekday
-the first falls on, the year rollover at December, and the mapping from a
-clicked grid cell to its month flip are unit tested against fixed dates
-rather than whatever "today" happens to be.
+On very small outputs the calendar falls back to text with the selected
+date in the heading. Its blank edge cells change the month. All keyboard
+gestures remain available.
 
-`jwm-tool health` prints compact `system_ui` for calendar operators.
-
-The status bar clock opens this card: left-click asks JWM for Calendar
-(the same `parameter=4` route as `Alt+F9` from the bar's shell command);
-right-click still toggles seconds on the pill itself.
+The status bar clock's right button toggles seconds on the clock itself.
+`jwm-tool health` shows the open panel in its compact `system_ui` summary.

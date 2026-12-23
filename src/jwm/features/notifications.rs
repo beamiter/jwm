@@ -50,14 +50,7 @@ impl SenderMute {
     }
 
     pub(crate) fn quiet_label(&self) -> Option<String> {
-        let deadline = self
-            .until_ms
-            .and_then(|until| i64::try_from(until).ok())
-            .and_then(chrono::DateTime::from_timestamp_millis)?;
-        Some(format!(
-            "Quiet until {}",
-            deadline.with_timezone(&chrono::Local).format("%H:%M")
-        ))
+        quiet_label(self.until_ms?)
     }
 
     pub(crate) fn hint(&self) -> &'static str {
@@ -67,6 +60,14 @@ impl SenderMute {
             "m mute 1h"
         }
     }
+}
+
+pub(crate) fn quiet_label(until_ms: u64) -> Option<String> {
+    let deadline = chrono::DateTime::from_timestamp_millis(i64::try_from(until_ms).ok()?)?;
+    Some(format!(
+        "Quiet until {}",
+        deadline.with_timezone(&chrono::Local).format("%H:%M")
+    ))
 }
 
 fn mute_active(until_ms: u64, now_ms: u64) -> bool {
@@ -183,6 +184,12 @@ pub struct NotificationRequest {
     pub actions: Vec<NotificationAction>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct QuietTimer {
+    deadline: Instant,
+    until_ms: u64,
+}
+
 /// Bounded, ordered notification history. Oldest record first.
 #[derive(Debug, Default)]
 pub struct NotificationCenter {
@@ -194,6 +201,8 @@ pub struct NotificationCenter {
     /// The configuration's Do-Not-Disturb value the runtime toggle was last
     /// reconciled with; `None` until the configuration has been seen.
     config_do_not_disturb: Option<bool>,
+    /// Only a session that turned DND on may turn it back off.
+    quiet_timer: Option<QuietTimer>,
     /// Session-only deadlines by exact displayed sender. History may change
     /// independently, so cap these even if all muted rows have been removed.
     muted_senders: BTreeMap<String, u64>,
@@ -628,8 +637,26 @@ impl NotificationCenter {
     /// the configuration's value as the baseline for the next apply.
     pub fn reconcile_do_not_disturb(&mut self, runtime: bool, config: bool) -> bool {
         let next = do_not_disturb_after_config_apply(runtime, self.config_do_not_disturb, config);
+        // A changed config owns the setting even when the new value is
+        // already true thanks to our timer.
+        if self.config_do_not_disturb != Some(config) {
+            self.clear_quiet_timer();
+        }
         self.config_do_not_disturb = Some(config);
         next
+    }
+
+    pub(crate) fn quiet_until(&self) -> Option<u64> {
+        self.quiet_timer.map(|timer| timer.until_ms)
+    }
+
+    pub(crate) fn clear_quiet_timer(&mut self) {
+        self.quiet_timer = None;
+    }
+
+    pub(crate) fn quiet_wakeup(&self, now: Instant) -> Option<Duration> {
+        self.quiet_timer
+            .map(|timer| timer.deadline.saturating_duration_since(now))
     }
 
     /// Drop one record. Returns false when the identifier is unknown, which
@@ -1396,6 +1423,48 @@ fn history_path_from_dirs(xdg_data_home: Option<&Path>, home: Option<&Path>) -> 
 }
 
 impl crate::jwm::Jwm {
+    /// A manual or configured DND session is never converted to a timer.
+    pub(crate) fn start_notification_quiet(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+        minutes: u8,
+    ) {
+        if self.do_not_disturb || !matches!(minutes, 15 | 30 | 60) {
+            return;
+        }
+        let duration = Duration::from_secs(u64::from(minutes) * 60);
+        self.features.notifications.quiet_timer = Some(QuietTimer {
+            deadline: Instant::now() + duration,
+            until_ms: now_unix_ms().saturating_add(duration.as_millis() as u64),
+        });
+        self.apply_do_not_disturb(backend, true, false);
+    }
+
+    pub(crate) fn end_notification_quiet(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+        until_ms: u64,
+    ) {
+        if self.features.notifications.quiet_until() == Some(until_ms) {
+            self.features.notifications.clear_quiet_timer();
+            self.apply_do_not_disturb(backend, false, false);
+        }
+    }
+
+    pub(crate) fn expire_notification_quiet(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+        now: Instant,
+    ) {
+        // A wall-clock jump backwards cannot prolong the session. Check the
+        // wall clock too on resume where CLOCK_MONOTONIC excludes sleep.
+        if let Some(timer) = self.features.notifications.quiet_timer
+            && (now >= timer.deadline || now_unix_ms() >= timer.until_ms)
+        {
+            self.end_notification_quiet(backend, timer.until_ms);
+        }
+    }
+
     /// Record a notification and show it as a native toast when allowed.
     /// Return the identifier the sender should use to replace or close it.
     ///
@@ -3267,6 +3336,108 @@ mod tests {
         assert_eq!(backend.toasts.len(), 3);
         assert!(jwm.invoke_notification_action(id, "open"));
         assert!(!jwm.do_not_disturb);
+    }
+
+    #[test]
+    fn notification_quiet_timer_expires_once_and_preserves_history_and_critical_toasts() {
+        let mut backend = ToastCaptureBackend::new();
+        let mut jwm = crate::Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        jwm.features.notifications = NotificationCenter::new();
+        jwm.do_not_disturb = false;
+        jwm.start_notification_quiet(&mut backend, 15);
+        let timer = jwm.features.notifications.quiet_timer.unwrap();
+        assert!(jwm.do_not_disturb);
+        assert_eq!(
+            jwm.features
+                .notifications
+                .quiet_wakeup(timer.deadline - Duration::from_secs(51)),
+            Some(Duration::from_secs(51))
+        );
+        let held = jwm.post_notification(&mut backend, &request("Held"), 0);
+        assert!(jwm.features.notifications.get(held).unwrap().suppressed);
+        let urgent = NotificationRequest {
+            urgency: 2,
+            ..request("Urgent")
+        };
+        // Global DND also holds urgent app toasts. JWM's own critical
+        // failures still use the distinct system-toast rule.
+        let held_urgent = jwm.post_notification(&mut backend, &urgent, 0);
+        assert!(
+            jwm.features
+                .notifications
+                .get(held_urgent)
+                .unwrap()
+                .suppressed
+        );
+        assert!(backend.toasts.is_empty());
+        assert!(jwm.push_system_toast(
+            &mut backend,
+            crate::backend::api::ToastNotification {
+                title: "Reload failed".into(),
+                urgency: 2,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(backend.toasts.len(), 1);
+        jwm.expire_notification_quiet(&mut backend, timer.deadline - Duration::from_millis(1));
+        assert!(jwm.do_not_disturb);
+        jwm.expire_notification_quiet(&mut backend, timer.deadline);
+        assert!(!jwm.do_not_disturb);
+        assert!(
+            jwm.features
+                .notifications
+                .quiet_wakeup(timer.deadline)
+                .is_none()
+        );
+        jwm.post_notification(&mut backend, &request("After"), 0);
+        assert_eq!(backend.toasts.len(), 2);
+        assert_eq!(jwm.features.notifications.len(), 3);
+        assert!(jwm.features.notifications.get(held).unwrap().suppressed);
+    }
+
+    #[test]
+    fn notification_quiet_timer_never_overrides_manual_or_configured_dnd() {
+        use crate::jwm::types::WMArgEnum;
+        let mut backend = ToastCaptureBackend::new();
+        let mut jwm = crate::Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        jwm.features.notifications = NotificationCenter::new();
+        jwm.features
+            .notifications
+            .reconcile_do_not_disturb(false, false);
+        jwm.do_not_disturb = true;
+        jwm.start_notification_quiet(&mut backend, 15);
+        assert_eq!(jwm.features.notifications.quiet_until(), None);
+        jwm.toggle_dnd(&mut backend, &WMArgEnum::Int(0)).unwrap();
+        jwm.start_notification_quiet(&mut backend, 30);
+        let old = jwm.features.notifications.quiet_timer.unwrap();
+        jwm.toggle_dnd(&mut backend, &WMArgEnum::Int(0)).unwrap();
+        jwm.toggle_dnd(&mut backend, &WMArgEnum::Int(0)).unwrap();
+        jwm.end_notification_quiet(&mut backend, old.until_ms);
+        jwm.expire_notification_quiet(&mut backend, old.deadline);
+        assert!(jwm.do_not_disturb);
+        assert!(jwm.features.notifications.quiet_timer.is_none());
+        jwm.toggle_dnd(&mut backend, &WMArgEnum::Int(0)).unwrap();
+        jwm.start_notification_quiet(&mut backend, 60);
+        let timer = jwm.features.notifications.quiet_timer.unwrap();
+        jwm.end_notification_quiet(&mut backend, old.until_ms);
+        assert!(
+            jwm.features
+                .notifications
+                .reconcile_do_not_disturb(true, false)
+        );
+        assert_eq!(
+            jwm.features.notifications.quiet_until(),
+            Some(timer.until_ms)
+        );
+        // A new true file setting takes ownership even when DND was already on.
+        assert!(
+            jwm.features
+                .notifications
+                .reconcile_do_not_disturb(true, true)
+        );
+        jwm.expire_notification_quiet(&mut backend, timer.deadline);
+        assert!(jwm.do_not_disturb);
+        assert_eq!(jwm.features.notifications.quiet_until(), None);
     }
 
     #[test]

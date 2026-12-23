@@ -30,13 +30,14 @@ like the other shell cards.
 | Key | Action |
 | --- | --- |
 | `Left` / `Right` / `Up` / `Down` | move the highlight through the grid |
-| `Tab` / `Shift+Tab` | highlight the next / previous occupied workspace across unlocked displays |
+| Type, `/` or `Ctrl+F` | find a workspace by window title or application |
+| `Tab` / `Shift+Tab` | highlight the next / previous occupied workspace, restricted to matches during search |
 | `Home` / `End` | jump to the first / last cell (no commit) |
 | `Page Up` / `Page Down` | jump by one grid row (no commit) |
 | `Return` / keypad `Enter` | open the chosen tag, or close an untouched overview without switching |
 | `Shift+Enter` / `Shift+keypad Enter` | move the focused window to the highlighted workspace and keep the grid open |
-| `1`–`9` | jump to that tag on the highlighted display and close |
-| `Esc` | cancel a held press or drag, otherwise close without switching |
+| `1`–`9` | jump to that tag on the highlighted display, or type digits in an active search |
+| `Esc` | cancel a held press or drag, clear a search, or close without switching |
 | `Alt+O` | close without switching (the key is a toggle) |
 
 Use `Tab` to browse workspaces with windows. From the last occupied
@@ -45,9 +46,33 @@ Press `Enter` to switch or `Esc` to leave the view unchanged.
 
 Arrow keys stop at the grid's edges, and `Down` from a
 full row into an incomplete bottom row stays put — the highlight only ever
-sits on a real cell, so `Return` never surprises you. The digit keys work
-with modifiers held too: the panel holds the keyboard grab, so the global
-`Mod1+N` bindings never see the key, and the panel answers it in their place.
+sits on a real cell, so `Return` never surprises you. `Alt+1` through
+`Alt+9` still jump directly while searching.
+
+## Find a workspace
+
+Type a window title, application class, app ID or instance name. For
+example, type `report 3` to find workspaces with a window matching both
+words, in any order and with any capitalization. Start with `/` or
+`Ctrl+F` to enter a number first. `BackSpace` removes one character and
+`Ctrl+BackSpace` or `Ctrl+W` removes a word. `Ctrl+U` clears the whole
+field and keeps it ready for typing.
+
+The header shows your query and the number of matching workspaces.
+Matches stay in place and get an accent tint. Where space permits, their
+labels show a dot and the first matching application. The caption counts
+matching windows on the selected workspace. Window titles are used for
+matching and stay out of the labels.
+
+`Tab` and `Shift+Tab` cycle through matches across unlocked displays.
+`Enter` opens the highlighted workspace. With an empty field or no matches, both `Enter`
+and `Shift+Enter` leave your desktop alone. `Esc` clears the search and
+restores the previous highlight. Press it again to leave the overview.
+Pressing a cell ends the search so a click or drag can target any workspace.
+
+Minimized windows are searchable and stay minimized. The search excludes
+sticky windows, windows on every workspace, swallowed parents, docks and
+desktop layers. Each workspace containing a match counts once.
 
 ## Move a window with the keyboard
 

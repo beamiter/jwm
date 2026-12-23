@@ -1,7 +1,36 @@
 //! Fitted notification copy shares the board's control rectangles.
 use super::{
-    Bitmap, detail::excerpt, font, panel::notices::NoticeBoard, surface::Surface, ui_theme,
+    Bitmap, detail::excerpt, font, panel, panel::notices::NoticeBoard, surface::Surface, ui_theme,
 };
+
+pub(super) fn quiet_title(
+    header: &panel::notices::QuietHeader,
+    title: &str,
+    description: &str,
+    size: f32,
+    scale: f32,
+) -> Option<Bitmap> {
+    let bar = header.bar;
+    let (width, height) = bar.size;
+    let mut sheet = Surface::new(width, height, description, scale)?;
+    let ui = ui_theme::palette();
+    // Keep the status beside its controls. On a narrow card the deadline
+    // takes precedence over the inbox name and count.
+    let status = sheet.label(&header.status, size, bar.label_width, ui.item_ink);
+    let left = (bar.label_width - status.1 as f32 / scale).max(0.);
+    if left >= 7. * size {
+        let title = sheet.label(title, size * 1.15, left - 14., ui.panel_title_ink);
+        sheet.put(title, 0., height * 0.5);
+        sheet.put(status, left, height * 0.5);
+    } else {
+        sheet.put(status, 0., height * 0.5);
+    }
+    for (_, label, [x, _, w, h]) in bar.buttons() {
+        let text = sheet.label(label, (size * 0.84).round().max(14.), w - 6., ui.item_ink);
+        sheet.centered(text, x + w * 0.5, h * 0.5);
+    }
+    Some(sheet.image)
+}
 
 pub(super) fn rows(
     board: &NoticeBoard,

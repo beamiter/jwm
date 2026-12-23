@@ -10746,6 +10746,69 @@ fn wayland_notice_actions_keep_list_texture_at_fractional_scale() {
     }
 }
 
+/// Verify the full month texture and the submitted action map together.
+#[test]
+fn wayland_calendar_buttons_follow_the_submitted_fractional_grid() {
+    use crate::backend::api::{
+        CalendarGrid, SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiViewport,
+    };
+    use crate::backend::compositor_common::{dynamic_island::IslandDock, system_ui_panel as panel};
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = smithay::backend::renderer::gles::ffi::Gles2::load_with(|symbol| {
+        egl::get_proc_address(symbol) as *const c_void
+    });
+    const SCALE: f32 = 1.5;
+    let today = chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+    let month = CalendarGrid::new([800., 600.], 18., today, today, None).unwrap();
+    let overlay = SystemUiOverlay {
+        items: vec!["Thursday, 29 February 2024 • 12:00".into()],
+        calendar: Some(month),
+        hint: "Enter  copy".into(),
+        viewport: SystemUiViewport::fullscreen(1200, 900),
+        content_scale: Some(SCALE),
+        ..Default::default()
+    };
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, 1200, 900, false).unwrap();
+        let draw = |c: &mut super::WaylandCompositor| {
+            c.force_full_redraw();
+            assert!(c.render_frame(&gl, &[], None, false, false, false, None, false));
+        };
+        compositor.set_system_ui(Some(overlay));
+        draw(&mut compositor);
+        let dims = |i: usize| {
+            let (_, w, h) = compositor.sysui_textures[i].unwrap();
+            (w as f32 / SCALE, h as f32 / SCALE)
+        };
+        let raw = panel::SectionSizes {
+            items: dims(2),
+            hint: dims(3),
+            ..Default::default()
+        };
+        assert_eq!(raw.items, (month.width, month.height()));
+        let (w, h) = panel::target_size(&raw, 800., 0.);
+        compositor
+            .system_ui_island
+            .advance_with_motion(std::time::Instant::now(), w, h, false);
+        draw(&mut compositor);
+        let frame = IslandDock::for_bar(None, [0., 0., 800., 600.]).contained_rect(w, h, 0.);
+        let [left, top] = panel::contents(frame, &raw, 1, None, None).items.unwrap();
+        for (action, [x, y, width, height]) in month.buttons() {
+            let hit = compositor.system_ui_hit_test(
+                f64::from((left + x + width * 0.5) * SCALE),
+                f64::from((top + y + height * 0.5) * SCALE),
+            );
+            assert_eq!(hit, Hit::Calendar(action));
+        }
+        assert!(
+            compositor
+                .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
+        );
+    }
+}
+
 /// Real GLES output uses the same logical tile map at fractional scale.
 #[test]
 fn wayland_hub_tiles_keep_hits_and_textures_at_fractional_scale() {

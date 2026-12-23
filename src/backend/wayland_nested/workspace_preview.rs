@@ -98,7 +98,7 @@ pub(super) fn tiles(grid: &TagsGrid, geo: &tags_grid::TagsGridGeometry) -> Vec<T
         let Some(live) = grid.live_for_cell(index) else {
             continue;
         };
-        let (_, frame) = tags_grid::presented_cell(cell, grid.selected == index);
+        let (_, frame) = tags_grid::presented_cell(cell, grid.highlights(index));
         for (outline, (window, norm)) in content.windows.iter().zip(&live.windows).rev() {
             if outline != norm
                 || !norm.iter().all(|v| v.is_finite())

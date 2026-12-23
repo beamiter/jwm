@@ -110,17 +110,21 @@ pub(super) fn draw(
             let Some(content) = grid.cells.get(i) else {
                 continue;
             };
-            let selected = i == grid.selected;
+            let selected = grid.highlights(i);
             let (rect, frame) = tags_grid::presented_cell(cell, selected);
             canvas.round(
                 rect,
                 film::cell_radius(rect[2], rect[3]),
-                UiPalette::faded(ui.chip, if selected { 1. } else { 0.7 }),
+                tags_grid::cell_fill(content, ui, accent, selected),
                 None,
             );
             // An unavailable client surface still has a visible placement.
             // Live elements are inserted between this scene and foreground().
-            let ink = if content.occupied { line } else { dim };
+            let ink = if content.occupied && content.summary.matches != Some(0) {
+                line
+            } else {
+                dim
+            };
             for window in &content.windows {
                 let rect = film::window_rect(frame, *window);
                 canvas.control(tags_grid::silhouette(rect, ink, accent, selected));
@@ -150,7 +154,7 @@ pub(super) fn foreground(
         let Some(content) = grid.cells.get(i) else {
             continue;
         };
-        let selected = i == grid.selected;
+        let selected = grid.highlights(i);
         let scale = if selected {
             tags_grid::selected_scale(cell.cell)
         } else {

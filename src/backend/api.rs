@@ -1436,6 +1436,8 @@ pub struct SystemUiOverlay {
     pub picker: Option<SystemUiPicker>,
     /// Search scopes stay reachable even when the selected provider has no rows.
     pub search_tabs: Option<SearchTabs>,
+    /// Six weeks of day targets and fixed navigation controls.
+    pub calendar: Option<CalendarGrid>,
     /// The keyboard switcher shares the list's visible indices and actions.
     pub switcher: Option<SwitcherCards>,
     pub snap_assist: Option<SnapAssist>,
@@ -1443,6 +1445,8 @@ pub struct SystemUiOverlay {
     pub switcher_can_restore_pair: bool,
     pub picker_detail: Option<PickerDetail>,
     pub activity_rows: Vec<ActivityRow>,
+    pub quiet_bar:
+        Option<Box<crate::backend::compositor_common::system_ui_panel::notices::QuietHeader>>,
     pub notice_board:
         Option<Box<crate::backend::compositor_common::system_ui_panel::notices::NoticeBoard>>,
     /// Bindings with priority over numbered rows. Bit zero represents digit 1.
@@ -1586,6 +1590,9 @@ impl PreviewAction {
     }
 }
 
+pub use crate::backend::compositor_common::system_ui_panel::calendar::{
+    CalendarAction, CalendarGrid,
+};
 pub use crate::backend::compositor_common::system_ui_panel::notices::NoticeButton;
 pub use crate::backend::compositor_common::system_ui_panel::scopes::{
     ClipboardScope, LauncherScope, SearchScope, SearchTabs,
@@ -1596,6 +1603,7 @@ pub use crate::backend::compositor_common::system_ui_panel::scopes::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemUiButton {
     SearchScope(SearchScope),
+    Calendar(CalendarAction),
     SnapRatio(u8),
     Notice(NoticeButton),
     QueryClear,
@@ -1630,6 +1638,7 @@ impl SystemUiButtonState {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SystemUiHitTarget {
     SearchScope(SearchScope),
+    Calendar(CalendarAction),
     SnapRatio(u8),
     /// No system-UI frame has been painted yet (or this backend has no
     /// compositor hit map). Input should be left untouched.
@@ -1664,6 +1673,7 @@ impl SystemUiHitTarget {
             Self::SnapRatio(ratio) => Some(SystemUiButton::SnapRatio(ratio)),
             Self::QueryClear => Some(SystemUiButton::QueryClear),
             Self::SearchScope(scope) => Some(SystemUiButton::SearchScope(scope)),
+            Self::Calendar(action) => Some(SystemUiButton::Calendar(action)),
             Self::Notice(button) => Some(SystemUiButton::Notice(button)),
             Self::PreviewAction(action) => Some(SystemUiButton::Preview(action)),
             _ => None,
@@ -1675,6 +1685,9 @@ impl SystemUiOverlay {
     /// Keep width and focus stable while the heading changes. Results
     /// have their own width, independent of the full two-column Hub.
     pub(crate) fn panel_identity(&self) -> &str {
+        if self.calendar.is_some() {
+            return "Calendar";
+        }
         if self.control_center && self.hub_search_active {
             return if self.query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
                 "JWM matching controls"
@@ -1959,6 +1972,15 @@ pub struct TagsGridDrag {
 }
 
 impl TagsGrid {
+    /// No cell is lifted when the workspace query has no matches.
+    pub(crate) fn highlights(&self, index: usize) -> bool {
+        self.selected == index
+            && self
+                .cells
+                .get(index)
+                .is_some_and(|cell| cell.summary.matches != Some(0))
+    }
+
     /// The live payload a renderer applies to cell `index`, when the grid
     /// carries one for it: the on-screen tag's cell draws the windows' own
     /// textures instead of wireframes, while every other cell keeps its
@@ -2037,6 +2059,8 @@ pub struct TagsGridCell {
 pub struct TagsGridSummary {
     pub count: usize,
     pub application: Option<std::sync::Arc<str>>,
+    /// Number of matching local windows while searching. None outside search.
+    pub matches: Option<usize>,
 }
 
 impl TagsGridCell {

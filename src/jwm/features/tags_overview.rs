@@ -29,6 +29,8 @@ use crate::jwm::features::toggles::{SystemUiPointerGrab, configured_feature_togg
 use crate::jwm::types::WMArgEnum;
 use std::collections::HashMap;
 
+mod search;
+
 /// One client's slice of the snapshot, narrow enough for the cell builder to
 /// be tested without a window manager.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +106,7 @@ pub struct TagsOverviewState {
     pub selected: usize,
     /// Unlike the opening highlight, this selection can switch the view.
     selection_explicit: bool,
+    search: Option<search::Search>,
     keyboard_source: Option<KeyboardSource>,
     /// The pointer press waiting for its release, if one is down.
     pub pending: Option<PendingCellPress>,
@@ -166,6 +169,7 @@ impl TagsOverviewState {
             cols: 1,
             selected: 0,
             selection_explicit: false,
+            search: None,
             keyboard_source: None,
             pending: None,
             drag_target: None,
@@ -222,6 +226,12 @@ impl TagsOverviewState {
             format!("Move to {label}")
         } else if self.just_transferred() {
             format!("Moved to {label}")
+        } else if let Some(matches) = cell.summary.matches {
+            match matches {
+                0 => "No matching workspaces".into(),
+                1 => format!("{label}  ·  1 matching window"),
+                n => format!("{label}  ·  {n} matching windows"),
+            }
         } else {
             let current = if cell.active { "  ·  Current" } else { "" };
             match cell.summary.count {
@@ -265,8 +275,19 @@ impl TagsOverviewState {
         if self.pending.is_some() {
             return false;
         }
-        move_expose_selection(Some(self.selected), direction, self.cells.len(), self.cols)
-            .is_some_and(|next| self.select_cell(next))
+        let mut index = self.selected;
+        while let Some(next) =
+            move_expose_selection(Some(index), direction, self.cells.len(), self.cols)
+        {
+            if next == index {
+                break;
+            }
+            if self.matches_search(next) {
+                return self.select_cell(next);
+            }
+            index = next;
+        }
+        false
     }
 
     /// Tab walks only occupied workspaces in display order. An empty
@@ -278,7 +299,7 @@ impl TagsOverviewState {
         }
         let next = (1..len)
             .map(|step| (self.selected + if backwards { len - step } else { step }) % len)
-            .find(|&index| self.cells[index].occupied);
+            .find(|&index| self.cells[index].occupied && self.matches_search(index));
         next.is_some_and(|index| self.select_cell(index))
     }
 
@@ -289,8 +310,13 @@ impl TagsOverviewState {
         if self.cells.is_empty() || self.pending.is_some() {
             return false;
         }
-        let next = if to_end { self.cells.len() - 1 } else { 0 };
-        self.select_cell(next)
+        let mut candidates = (0..self.cells.len()).filter(|&i| self.matches_search(i));
+        let next = if to_end {
+            candidates.next_back()
+        } else {
+            candidates.next()
+        };
+        next.is_some_and(|index| self.select_cell(index))
     }
 
     /// Page Up / Page Down: jump by one grid row (`cols` cells), clamping at
@@ -306,7 +332,12 @@ impl TagsOverviewState {
         } else {
             self.selected.saturating_add(step).min(self.cells.len() - 1)
         };
-        self.select_cell(next)
+        let next = if direction < 0 {
+            (0..=next).rev().find(|&i| self.matches_search(i))
+        } else {
+            (next..self.cells.len()).find(|&i| self.matches_search(i))
+        };
+        next.is_some_and(|index| self.select_cell(index))
     }
 
     fn select_cell(&mut self, next: usize) -> bool {
@@ -603,6 +634,9 @@ impl Jwm {
         &mut self,
         backend: &mut dyn Backend,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.workspace_search_ready(backend) {
+            return Ok(());
+        }
         let Some(overview) = self.features.system_ui.tags_overview() else {
             return Ok(());
         };
@@ -644,7 +678,7 @@ impl Jwm {
     /// An X11 grab has to survive the key release which dismisses it.
     /// Native Wayland input already retains ownership of suppressed keys.
     pub(crate) fn escape_tags_overview(&mut self, backend: &mut dyn Backend, keycode: u8) {
-        if self.cancel_tags_overview_drag(backend) {
+        if self.cancel_tags_overview_drag(backend) || self.leave_workspace_search(backend) {
             return;
         }
         if backend.key_ops().modal_key_release_needs_grab() {
@@ -735,6 +769,8 @@ impl Jwm {
         }
         overview.selected = index;
         overview.selection_explicit = true;
+        // A deliberate digit or cell click names its target directly.
+        overview.search = None;
         self.confirm_tags_overview(backend)
     }
 
@@ -810,6 +846,7 @@ impl Jwm {
             }
         }
         if let Some(index) = hit
+            && overview.matches_search(index)
             && overview.selected != index
         {
             overview.selected = index;
@@ -841,6 +878,11 @@ impl Jwm {
                         dragging: false,
                     });
                     overview.drag_target = None;
+                    // A direct press starts a normal gesture on the full grid.
+                    // Every workspace stays available as a drop target.
+                    if overview.search.take().is_some() {
+                        self.refresh_tags_overview();
+                    }
                     self.sync_system_ui(backend);
                 }
             }
@@ -920,7 +962,11 @@ impl Jwm {
             return Ok(());
         }
         // A focus, tag or output change can precede the next panel flush.
-        self.refresh_tags_overview();
+        if overview.search.is_none() {
+            self.refresh_tags_overview();
+        } else if !self.workspace_search_ready(backend) {
+            return Ok(());
+        }
         let Some(overview) = self.features.system_ui.tags_overview() else {
             return Ok(());
         };
@@ -1010,7 +1056,7 @@ impl Jwm {
             overview.cells.len(),
             overview.cols,
         );
-        tags_grid::cell_at(&geometry, Some(overview.selected), x as f32, y as f32)
+        tags_grid::cell_at(&geometry, overview.highlight(), x as f32, y as f32)
     }
 
     /// Resolve the panel, cell and wireframe under a press against a single
@@ -1027,10 +1073,10 @@ impl Jwm {
             overview.cols,
         );
         let (x, y) = (x as f32, y as f32);
-        let hit = tags_grid::cell_at(&geometry, Some(overview.selected), x, y);
+        let hit = tags_grid::cell_at(&geometry, overview.highlight(), x, y);
         let window = hit.and_then(|index| {
             let cell = geometry.cells.get(index)?;
-            let (_, frame) = tags_grid::presented_cell(cell, index == overview.selected);
+            let (_, frame) = tags_grid::presented_cell(cell, Some(index) == overview.highlight());
             let outlines = &overview.cells.get(index)?.windows;
             let outline = tags_grid::frame_window_at(frame, outlines, x, y)?;
             overview.drag_source(index, outline)
@@ -1070,6 +1116,9 @@ impl Jwm {
         {
             rebuilt.selected = index;
             rebuilt.selection_explicit = true;
+        }
+        if let Some(search) = &overview.search {
+            self.refresh_workspace_search(&mut rebuilt, search);
         }
         let same_layout = overview.monitor == rebuilt.monitor
             && overview.cols == rebuilt.cols
@@ -1442,6 +1491,67 @@ mod tests {
                 .is_none()
         );
         assert_eq!(jwm.state.clients[key].state.tags, 1);
+    }
+
+    #[test]
+    fn workspace_search_respects_monitor_locks_and_updates_titles_without_showing_them() {
+        use crate::backend::common_define::Mods;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        let notes = attach_window(&mut jwm, left, 41);
+        jwm.state.clients[notes].class = "Editor".into();
+        jwm.state.clients[notes].name = "Q4 private notes".into();
+        jwm.state.clients[notes].state.tags = 2 | 4;
+        let hidden = attach_window(&mut jwm, right, 42);
+        jwm.state.clients[hidden].state.is_hidden = true;
+        jwm.state.clients[hidden].instance = "Q4".into();
+        jwm.state.clients[hidden].state.tags = 8;
+        for id in 43..=46 {
+            let key = attach_window(&mut jwm, left, id);
+            jwm.state.clients[key].name = "Q4".into();
+            match id {
+                43 => jwm.state.clients[key].state.is_sticky = true,
+                44 => jwm.state.clients[key].state.is_swallowed = true,
+                45 => jwm.state.clients[key].state.tags = u32::MAX,
+                _ => jwm.state.clients[key].state.is_dock = true,
+            }
+        }
+        let search = |jwm: &mut Jwm, backend: &mut LockSpyBackend| {
+            jwm.toggle_tags_overview(backend, &WMArgEnum::Int(0))
+                .unwrap();
+            for c in "q4".chars() {
+                assert!(jwm.edit_workspace_search(backend, c as u32, Mods::empty()));
+            }
+        };
+        search(&mut jwm, &mut backend);
+        let grid = jwm.features.system_ui.tags_overview_mut().unwrap();
+        assert_eq!(grid.workspace_heading(), "3 workspaces");
+        assert_eq!(grid.cells[0].summary.matches, Some(0));
+        assert_eq!(grid.cells[1].summary.application.as_deref(), Some("Editor"));
+        assert_eq!(grid.targets[grid.selected], (left, 1));
+        assert!(grid.cycle_occupied(true));
+        assert_eq!(grid.targets[grid.selected], (right, 3));
+        assert_eq!(jwm.state.sel_mon, Some(left));
+        jwm.cancel_tags_overview(&mut backend);
+        jwm.lock_monitor(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        search(&mut jwm, &mut backend);
+        assert_eq!(
+            jwm.features
+                .system_ui
+                .tags_overview()
+                .unwrap()
+                .workspace_heading(),
+            "2 workspaces"
+        );
+        jwm.state.clients[notes].name = "Other".into();
+        jwm.refresh_tags_overview();
+        let grid = jwm.features.system_ui.tags_overview().unwrap();
+        assert_eq!(grid.workspace_heading(), "0 workspaces");
+        assert!(grid.targets.iter().all(|(m, _)| *m == left));
     }
 
     #[test]

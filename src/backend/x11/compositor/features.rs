@@ -460,6 +460,7 @@ impl<C: CompositorConnection> Compositor<C> {
             Some(Hit::Query) => SystemUiHitTarget::Query,
             Some(Hit::SnapRatio(ratio)) => SystemUiHitTarget::SnapRatio(ratio),
             Some(Hit::QueryClear) => SystemUiHitTarget::QueryClear,
+            Some(Hit::Calendar(action)) => SystemUiHitTarget::Calendar(action),
             Some(Hit::SearchScope(scope)) => SystemUiHitTarget::SearchScope(scope),
             Some(Hit::PreviewAction(action)) => SystemUiHitTarget::PreviewAction(action),
             Some(Hit::Scrollbar(t)) => SystemUiHitTarget::Scrollbar(t),
