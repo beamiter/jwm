@@ -18,6 +18,7 @@ on:
       - 'crates/jwm_files/src/content_search_ui.rs'
       - 'scripts/install-native-apps.sh'
       - 'scripts/test-native-content-install.py'
+      - 'scripts/test-native-content-install-lifecycle.py'
       - 'scripts/test-native-recent-content.py'
       - 'scripts/test-native-content-search.py'
       - 'scripts/test-content-gstreamer.py'
@@ -39,6 +40,7 @@ on:
       - 'crates/jwm_files/src/content_search_ui.rs'
       - 'scripts/install-native-apps.sh'
       - 'scripts/test-native-content-install.py'
+      - 'scripts/test-native-content-install-lifecycle.py'
       - 'scripts/test-native-recent-content.py'
       - 'scripts/test-native-content-search.py'
       - 'scripts/test-content-gstreamer.py'
@@ -174,6 +176,8 @@ jobs:
           /usr/bin/python3 crates/jwm_video/tests/gtk-subtitle-delay.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             --evidence-dir artifacts/content-suite/video-subtitle-pixels \
             2>&1 | tee artifacts/content-suite/video-subtitle-gtk.log
+      - name: Verify private install teardown contracts
+        run: /usr/bin/python3 scripts/test-native-content-install-lifecycle.py -v
       - name: Verify media plugins and native installation
         run: |
           set -o pipefail
