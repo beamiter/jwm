@@ -85,14 +85,27 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
             time.sleep(.02)
         log.flush();log.seek(0);raise AssertionError("Thumbnail UI timeout\n"+log.read())
     def desktop_blue(name, *, timeout=None):
-        picture=root/(name+".png");subprocess.run(["import","-window","root",str(picture)],check=True,timeout=timeout)
-        image=GdkPixbuf.Pixbuf.new_from_file(str(picture));pixels=image.get_pixels();blue=0;red=0
+        picture=root/(name+".png")
+        capture_started=time.monotonic_ns()
+        subprocess.run(["import","-window","root",str(picture)],check=True,timeout=timeout)
+        capture_returned=time.monotonic_ns()
+        image=GdkPixbuf.Pixbuf.new_from_file(str(picture));pixels=image.get_pixels()
+        decoded=time.monotonic_ns()
+        blue=0;red=0
         for y in range(image.get_height()):
             for x in range(image.get_width()):
                 i=y*image.get_rowstride()+x*image.get_n_channels();r,g,b=pixels[i:i+3];blue+=b>220 and r<30 and g<30;red+=r>220 and g<30 and b<30
+        counted=time.monotonic_ns()
         print(f"TIMELINE_WINDOW_PIXELS {name} blue={blue} red={red}",flush=True)
         if os.environ.get("JWM_VIDEO_THUMB_GUI_EVIDENCE"):
             destination=Path(os.environ["JWM_VIDEO_THUMB_GUI_EVIDENCE"]);destination.mkdir(parents=True,exist_ok=True);shutil.copyfile(picture,destination/picture.name)
+        ended=time.monotonic_ns()
+        # This measures the observer, not the compositor's first paint. Keep
+        # the full pixel gate and both arms' first-input clock unchanged.
+        print(f"TIMELINE_OBSERVER {name} capture_ms={(capture_returned-capture_started)/1e6:.3f} "
+              f"png_decode_ms={(decoded-capture_returned)/1e6:.3f} "
+              f"pixel_count_ms={(counted-decoded)/1e6:.3f} "
+              f"evidence_ms={(ended-counted)/1e6:.3f}",flush=True)
         return blue,red
     def popup_red():
         identifiers=subprocess.run(["xdotool","search","--onlyvisible","--name","^jwm-video$"],capture_output=True,text=True).stdout.split()
