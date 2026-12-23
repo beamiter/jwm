@@ -399,13 +399,12 @@ fn worker(jobs: mpsc::Receiver<Job>, events: mpsc::SyncSender<Event>, cancel: Ar
             None
         }
     };
-    if let Some(library) = &library {
-        if events
+    if let Some(library) = &library
+        && events
             .send(Event::Roots(library.roots().unwrap_or_default()))
             .is_err()
-        {
-            return;
-        }
+    {
+        return;
     }
     while let Ok(job) = jobs.recv() {
         let Some(library) = library.as_mut() else {
