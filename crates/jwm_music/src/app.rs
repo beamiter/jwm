@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
@@ -439,31 +439,44 @@ fn worker(jobs: mpsc::Receiver<Job>, events: mpsc::SyncSender<Event>, cancel: Ar
         }
     }
 }
+// The one-slot FIFO may contain a request that became obsolete while the
+// running query was busy. Skip it before entering SQLite, but keep the UI's
+// generation checks for requests superseded during execution.
+fn dispatch_latest_queries(
+    jobs: mpsc::Receiver<QueryJob>,
+    latest: &AtomicU64,
+    mut respond: impl FnMut(u64, &str) -> bool,
+) {
+    if latest.load(Ordering::Acquire) == 0 && !respond(0, "") {
+        return;
+    }
+    while let Ok(QueryJob(id, query)) = jobs.recv() {
+        if id == latest.load(Ordering::Acquire) && !respond(id, &query) {
+            return;
+        }
+    }
+}
+
 // Read committed catalog snapshots on a separate connection while filesystem
 // enumeration and metadata extraction occupy the mutation worker.
 fn query_worker(
     jobs: mpsc::Receiver<QueryJob>,
     events: mpsc::SyncSender<Event>,
     library: jwm_music::Result<Library>,
+    latest: &AtomicU64,
 ) {
-    let respond = |id, query: &str| {
+    dispatch_latest_queries(jobs, latest, |id, query| {
         let result = library
             .as_ref()
             .map_err(|error| error.to_string())
             .and_then(|library| library.search(query, 50).map_err(|error| error.to_string()));
-        events.send(match result {
-            Ok(tracks) => Event::Results(id, tracks),
-            Err(error) => Event::QueryError(id, error),
-        })
-    };
-    if respond(0, "").is_err() {
-        return;
-    }
-    while let Ok(QueryJob(id, query)) = jobs.recv() {
-        if respond(id, &query).is_err() {
-            return;
-        }
-    }
+        events
+            .send(match result {
+                Ok(tracks) => Event::Results(id, tracks),
+                Err(error) => Event::QueryError(id, error),
+            })
+            .is_ok()
+    });
 }
 fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<Event>) {
     let mut library = Library::open_default();
@@ -728,8 +741,10 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let worker_cancelled = Arc::clone(&cancelled);
     let playback_events = events.clone();
     let query_events = events.clone();
+    let query_generation = Arc::new(AtomicU64::new(0));
+    let latest = Arc::clone(&query_generation);
     std::thread::spawn(move || {
-        query_worker(query_requests, query_events, Library::open_default());
+        query_worker(query_requests, query_events, Library::open_default(), &latest);
     });
     std::thread::spawn(move || playback_worker(playback_requests, playback_events));
     std::thread::spawn(move || worker(requests, events, worker_cancelled));
@@ -989,7 +1004,6 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     window.set_child(Some(&layout));
     let tracks: Rc<RefCell<Vec<Track>>> = Rc::new(RefCell::new(Vec::new()));
     let root_paths = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
-    let generation = Rc::new(Cell::new(0u64));
     let play_generation = Rc::new(Cell::new(0u64));
     let current = Rc::new(RefCell::new(None));
     let queue_entries = Rc::new(RefCell::new(Vec::<QueueEntry>::new()));
@@ -1030,12 +1044,12 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let pending_seek = Rc::new(Cell::new(None::<f64>));
     let updating_seek = Rc::new(Cell::new(false));
     {
-        let generation = Rc::clone(&generation);
+        let generation = Arc::clone(&query_generation);
         let pending = Rc::clone(&pending_query);
         let list = list.clone();
         search.connect_changed(move |search| {
             list.set_sensitive(false);
-            generation.set(generation.get().wrapping_add(1));
+            generation.fetch_add(1, Ordering::AcqRel);
             *pending.borrow_mut() = Some(search.text().to_string());
         });
     }
@@ -1476,7 +1490,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         }
         let query = pending_query.borrow_mut().take();
         if let Some(query) = query {
-            match query_jobs.try_send(QueryJob(generation.get(), query)) {
+            match query_jobs.try_send(QueryJob(query_generation.load(Ordering::Acquire), query)) {
                 Ok(()) => (),
                 Err(mpsc::TrySendError::Full(QueryJob(_, query))) => {
                     *pending_query.borrow_mut() = Some(query);
@@ -1491,7 +1505,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 break;
             };
             match event {
-                Event::Results(id, found) if id == generation.get() => {
+                Event::Results(id, found) if id == query_generation.load(Ordering::Acquire) => {
                     while let Some(child) = list.first_child() {
                         list.remove(&child);
                     }
@@ -1541,11 +1555,11 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     status.set_text(&message);
                     // Reject any result started before the newly published
                     // catalog, even if the search text did not change.
-                    generation.set(generation.get().wrapping_add(1));
+                    query_generation.fetch_add(1, Ordering::AcqRel);
                     list.set_sensitive(false);
                     *pending_query.borrow_mut() = Some(search.text().to_string());
                 }
-                Event::QueryError(id, message) if id == generation.get() => {
+                Event::QueryError(id, message) if id == query_generation.load(Ordering::Acquire) => {
                     status.set_text(&message);
                 }
                 Event::Queue(entries, message) => {
@@ -2062,6 +2076,49 @@ fn open(app: &gtk::Application) -> ExternalOpen {
 mod tests {
     use super::*;
     #[test]
+    fn obsolete_queued_queries_never_enter_sql_even_for_same_text_refresh() {
+        for same_text in [false, true] {
+            let latest = Arc::new(AtomicU64::new(0));
+            let worker_latest = Arc::clone(&latest);
+            let (jobs, requests) = mpsc::sync_channel(1);
+            let (entered, observed) = mpsc::sync_channel(4);
+            let (release, wait) = mpsc::sync_channel(0);
+            let worker = std::thread::spawn(move || {
+                dispatch_latest_queries(requests, &worker_latest, |id, query| {
+                    entered.send((id, query.to_owned())).unwrap();
+                    if id == 1 {
+                        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    }
+                    true
+                });
+            });
+            assert_eq!(
+                observed.recv_timeout(Duration::from_secs(2)).unwrap(),
+                (0, String::new())
+            );
+            latest.store(1, Ordering::Release);
+            jobs.send(QueryJob(1, "A".into())).unwrap();
+            assert_eq!(
+                observed.recv_timeout(Duration::from_secs(2)).unwrap(),
+                (1, "A".into())
+            );
+            latest.store(2, Ordering::Release);
+            jobs.send(QueryJob(2, "B".into())).unwrap();
+            latest.store(3, Ordering::Release);
+            release.send(()).unwrap();
+            let text = if same_text { "B" } else { "C" };
+            jobs.send(QueryJob(3, text.into())).unwrap();
+            assert_eq!(
+                observed.recv_timeout(Duration::from_secs(2)).unwrap(),
+                (3, text.into())
+            );
+            drop(jobs);
+            worker.join().unwrap();
+            assert!(observed.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn query_worker_reads_committed_rows_during_write_and_refreshes_after_publish() {
         let root =
             std::env::temp_dir().join(format!("jwm-music-query-worker-{}", std::process::id()));
@@ -2078,8 +2135,15 @@ mod tests {
         let (jobs, requests) = mpsc::sync_channel(1);
         let (events, replies) = mpsc::sync_channel(4);
         let path = database.clone();
-        let worker =
-            std::thread::spawn(move || query_worker(requests, events, Library::open(&path)));
+        let latest = Arc::new(AtomicU64::new(0));
+        let worker_latest = Arc::clone(&latest);
+        let worker = std::thread::spawn(move || {
+            query_worker(requests, events, Library::open(&path), &worker_latest);
+        });
+        let submit = |id, text: String| {
+            latest.store(id, Ordering::Release);
+            jobs.send(QueryJob(id, text)).unwrap();
+        };
         let result = |id| match replies.recv_timeout(Duration::from_secs(2)).unwrap() {
             Event::Results(actual, tracks) => {
                 assert_eq!(actual, id);
@@ -2100,23 +2164,23 @@ mod tests {
                  INSERT INTO tracks VALUES(2,1,'/music/b.flac','b','Second song','','',NULL);",
             )
             .unwrap();
-        jobs.send(QueryJob(1, "Old song".into())).unwrap();
+        submit(1, "Old song".into());
         assert_eq!(result(1), ["Old song"]);
-        jobs.send(QueryJob(2, "New song".into())).unwrap();
+        submit(2, "New song".into());
         assert!(result(2).is_empty());
         transaction.commit().unwrap();
-        jobs.send(QueryJob(3, "Old song".into())).unwrap();
+        submit(3, "Old song".into());
         assert!(result(3).is_empty());
-        jobs.send(QueryJob(4, "New song".into())).unwrap();
+        submit(4, "New song".into());
         assert_eq!(result(4), ["New song"]);
-        jobs.send(QueryJob(5, "Second song".into())).unwrap();
+        submit(5, "Second song".into());
         assert_eq!(result(5), ["Second song"]);
-        jobs.send(QueryJob(6, "x".repeat(4097))).unwrap();
+        submit(6, "x".repeat(4097));
         assert!(matches!(
             replies.recv_timeout(Duration::from_secs(2)).unwrap(),
             Event::QueryError(6, _)
         ));
-        jobs.send(QueryJob(7, "New song".into())).unwrap();
+        submit(7, "New song".into());
         assert_eq!(result(7), ["New song"]);
         drop(jobs);
         worker.join().unwrap();
