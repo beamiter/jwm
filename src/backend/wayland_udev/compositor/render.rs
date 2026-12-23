@@ -5018,7 +5018,9 @@ impl WaylandCompositor {
         // u_scene_linear already tracks the bound target via
         // `sync_overlay_color_domain`, so this draw needs no per-route branch.
         self.render_snap_preview(gl, &projection, tail_draws_linear);
-        self.render_pair_divider(gl, &projection, tail_draws_linear);
+        if !self.pair_divider.palette_open() {
+            self.render_pair_divider(gl, &projection, tail_draws_linear);
+        }
 
         // =================================================================
         // 14. Overview overlay
@@ -5318,6 +5320,10 @@ impl WaylandCompositor {
             self.render_osd(gl, &projection, tail_draws_linear);
             self.render_companion_node(gl, &projection, tail_draws_linear);
             self.render_eva_overlay(gl, &projection, tail_draws_linear);
+            if self.pair_divider.palette_open() {
+                gl.BindFramebuffer(ffi::FRAMEBUFFER, chrome_target);
+                self.render_pair_divider(gl, &projection, tail_draws_linear);
+            }
 
             // Modal system UI (launcher, prompts, tags grid, control center,
             // lock shield) over the toasts — its scrim dims them — and under

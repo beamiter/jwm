@@ -774,6 +774,57 @@ pub enum LauncherRow {
     Setting(super::shell_hub::ShellHubRoute),
     Session(usize),
     Scene(usize),
+    SplitLayout(SplitLayoutAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitLayoutAction {
+    Restore,
+    Save,
+    Forget,
+}
+
+impl SplitLayoutAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Restore => "Restore saved split",
+            Self::Save => "Save current split",
+            Self::Forget => "Forget saved split",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Restore => {
+                "Arrange the two matching floating apps in this workspace using the saved divider position."
+            }
+            Self::Save => {
+                "Remember this split's two app identities and divider position. Replaces the previous saved split."
+            }
+            Self::Forget => "Remove the saved split layout. Open windows keep their positions.",
+        }
+    }
+}
+
+/// Only an explicit action phrase exposes layout memory. Provider-scoped
+/// searches and ordinary app/window queries retain their existing meaning.
+pub fn split_layout_rows(mode: &QueryMode) -> Vec<LauncherRow> {
+    let QueryMode::Search(query) = mode else {
+        return Vec::new();
+    };
+    let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    let actions: &[SplitLayoutAction] = match query.as_str() {
+        "split" | "分屏" => &[SplitLayoutAction::Restore, SplitLayoutAction::Save],
+        "restore split" | "恢复分屏" => &[SplitLayoutAction::Restore],
+        "save split" | "保存分屏" => &[SplitLayoutAction::Save],
+        "forget split" | "忘记分屏" => &[SplitLayoutAction::Forget],
+        _ => &[],
+    };
+    actions
+        .iter()
+        .copied()
+        .map(LauncherRow::SplitLayout)
+        .collect()
 }
 
 /// What the query is asking for, decided once so the panel and the ranker
@@ -3248,5 +3299,39 @@ mod calculation_detail_tests {
         );
         assert!(!details.lines.iter().any(|line| line.ends_with("mi")));
         assert!(calculation_details("=-1 K to C").is_none());
+    }
+}
+
+#[cfg(test)]
+mod split_layout_tests {
+    use super::*;
+
+    #[test]
+    fn split_memory_requires_explicit_general_search_phrases() {
+        assert_eq!(
+            split_layout_rows(&parse_query(" SPLIT ")),
+            [
+                LauncherRow::SplitLayout(SplitLayoutAction::Restore),
+                LauncherRow::SplitLayout(SplitLayoutAction::Save),
+            ]
+        );
+        assert_eq!(
+            split_layout_rows(&parse_query("forget   split")),
+            [LauncherRow::SplitLayout(SplitLayoutAction::Forget),]
+        );
+        for query in [
+            "spl",
+            "split editor",
+            "editor split",
+            "apps: split",
+            "windows: split",
+            "settings: split",
+            "scenes: split",
+            "sessions: split",
+            "> restore split",
+        ] {
+            assert!(split_layout_rows(&parse_query(query)).is_empty(), "{query}");
+        }
+        assert!(split_layout_rows(&QueryMode::Restore("split".into())).is_empty());
     }
 }

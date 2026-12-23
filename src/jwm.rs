@@ -1168,6 +1168,10 @@ impl Jwm {
             "snap_pair_detach"
         } else if eq!(Jwm::snap_pair_minimize) {
             "snap_pair_minimize"
+        } else if eq!(Jwm::snap_pair_forget) {
+            "snap_pair_forget"
+        } else if eq!(Jwm::snap_pair_load) {
+            "snap_pair_load"
         } else if eq!(Jwm::snap_pair_menu) {
             "snap_pair_menu"
         } else if eq!(Jwm::snap_pair_recall) {
@@ -1176,6 +1180,8 @@ impl Jwm {
             "snap_pair_ratio"
         } else if eq!(Jwm::snap_pair_restore) {
             "snap_pair_restore"
+        } else if eq!(Jwm::snap_pair_save) {
+            "snap_pair_save"
         } else if eq!(Jwm::snap_pair_swap) {
             "snap_pair_swap"
         } else if eq!(Jwm::snap_window) {

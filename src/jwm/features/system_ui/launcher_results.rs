@@ -55,6 +55,11 @@ impl LauncherInline {
                 Some(calculation(format_conversion(*value), Some(*unit)))
             }
             QueryMode::CalculatorHint(message) => Some(Self::CalculatorHint(message)),
+            QueryMode::Search(_)
+                if !crate::jwm::features::launcher::split_layout_rows(mode).is_empty() =>
+            {
+                None
+            }
             QueryMode::Search(_) => command(query, indexing, |program| {
                 if program.contains('/') {
                     return executable_file(program);
@@ -170,7 +175,7 @@ pub(super) enum RefreshSource<'a> {
 }
 
 // Bound untrusted catalog fields before they reach the shared text rasterizer.
-pub(super) fn detail_line(value: &str, limit: usize) -> String {
+pub(crate) fn detail_line(value: &str, limit: usize) -> String {
     let mut chars = value.chars().take(limit * 2).filter(|ch| !ch.is_control() && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
     let mut out: String = chars.by_ref().take(limit).collect();
     if chars.next().is_some() {
@@ -297,6 +302,12 @@ impl SystemUiState {
                     "Enter to open",
                 )
             }
+            LauncherRow::SplitLayout(action) => (
+                "Split layout",
+                action.label(),
+                action.description().into(),
+                "Enter to apply",
+            ),
             LauncherRow::Scene(index) => {
                 let scene = scenes.get(*index)?;
                 (
@@ -446,7 +457,8 @@ impl SystemUiState {
         // ranker, where it is a unit test rather than a live session.
         *matches = launcher::rank_rows(&mode, &candidates, windows);
         if restore_targets.is_none() {
-            let mut session_rows = launcher::session_rows(&mode, sessions);
+            let mut session_rows = launcher::split_layout_rows(&mode);
+            session_rows.extend(launcher::session_rows(&mode, sessions));
             session_rows.extend(launcher::scene_rows(&mode, scenes));
             if !session_rows.is_empty() {
                 session_rows.extend(

@@ -1079,11 +1079,21 @@ impl Jwm {
                 notice_board,
                 activity_rows: self.features.system_ui.activity_rows(),
                 row_details: self.features.system_ui.clipboard_details(),
-                picker_detail: self.features.system_ui.launcher_detail().or_else(|| {
-                    self.features
-                        .system_ui
-                        .clipboard_detail(&self.features.clipboard)
-                }),
+                picker_detail: self
+                    .features
+                    .system_ui
+                    .launcher_detail()
+                    .map(|mut detail| {
+                        if let Some(action) = self.features.system_ui.selected_split_layout() {
+                            self.describe_split_action(backend, action, &mut detail);
+                        }
+                        detail
+                    })
+                    .or_else(|| {
+                        self.features
+                            .system_ui
+                            .clipboard_detail(&self.features.clipboard)
+                    }),
                 query: parts.query,
                 query_prompt: self.features.system_ui.search_prompt(),
                 preview_actions,
@@ -2764,6 +2774,19 @@ impl Jwm {
                 log::warn!("Launcher: this backend cannot set the clipboard");
             }
             self.close_system_ui(backend);
+            return Ok(true);
+        }
+        if let Some(action) = self.features.system_ui.selected_split_layout() {
+            use crate::jwm::features::launcher::SplitLayoutAction;
+            self.close_system_ui(backend);
+            let arg = &WMArgEnum::Int(0);
+            // A rejected placement already has actionable toast feedback.
+            // Consume the launcher confirmation even when no windows moved.
+            let _ = match action {
+                SplitLayoutAction::Restore => self.snap_pair_load(backend, arg),
+                SplitLayoutAction::Save => self.snap_pair_save(backend, arg),
+                SplitLayoutAction::Forget => self.snap_pair_forget(backend, arg),
+            };
             return Ok(true);
         }
         if let Some(scene) = self.features.system_ui.selected_scene().cloned() {

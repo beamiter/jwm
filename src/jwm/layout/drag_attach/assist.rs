@@ -1,10 +1,14 @@
 //! Snap Assist reuses the floating-window placement contract. A proposed
 //! pair owns no live geometry until both windows pass admission and hints.
 use super::{Backend, ClientKey, Jwm, MonitorKey, Rect, SnapDirection, snap_rect};
+mod memory;
 mod pair;
 use crate::{
     backend::common_define::WindowId,
     core::models::{ClientGeometry, SizeHints, WMClient},
+};
+pub(crate) use memory::{
+    SavedSnapPair, SavedSnapPairError, SavedSnapPairRestore, SnapPairIdentity,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -436,7 +440,7 @@ mod tests {
         key
     }
 
-    fn setup() -> (Jwm, DisplaySpyBackend, ClientKey, ClientKey) {
+    pub(super) fn setup() -> (Jwm, DisplaySpyBackend, ClientKey, ClientKey) {
         let mut backend = DisplaySpyBackend::new(vec![output(1, -741, 0, 741, 650)]);
         let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
         let monitor = jwm.state.monitor_order[0];

@@ -112,6 +112,16 @@ pub enum PairAction {
     Minimize,
     Detach,
     Undo,
+    Save,
+    Recall,
+}
+
+/// Stable application names and ratio, supplied by the saved-layout owner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairMemoryPreview {
+    pub left_app: String,
+    pub right_app: String,
+    pub left_percent: u8,
 }
 
 /// Presentation only. The WM keeps member identity and action ownership.
@@ -124,6 +134,9 @@ pub struct PairPalette {
     pub hovered: Option<PairAction>,
     pub pressed: Option<PairAction>,
     pub can_undo: bool,
+    pub can_save: bool,
+    pub can_recall: bool,
+    pub memory: Option<PairMemoryPreview>,
 }
 
 /// Extra feedback for layout gestures. The ordinary snap target still

@@ -196,6 +196,12 @@ impl<T> Overlay<T> {
         }
         true
     }
+    /// The palette holds a modal grab. Draw it with modal panels, above
+    /// transient feedback, while the ordinary handle stays in the snap pass.
+    pub(crate) fn palette_open(&self) -> bool {
+        self.palette.is_some()
+    }
+
     pub(crate) fn set_palette(
         &mut self,
         palette: Option<crate::backend::api::PairPalette>,

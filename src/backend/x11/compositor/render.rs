@@ -9365,7 +9365,9 @@ impl<C: CompositorConnection> Compositor<C> {
 
         if !has_pending_screenshot {
             self.render_snap_preview(&proj);
-            self.render_pair_divider(&proj);
+            if !self.pair_divider.palette_open() {
+                self.render_pair_divider(&proj);
+            }
         }
 
         // === Pass 5e: Annotations overlay ===
@@ -9783,6 +9785,9 @@ impl<C: CompositorConnection> Compositor<C> {
         self.render_osd(&proj);
         self.render_companion_node(&proj);
         self.render_eva_overlay(&proj);
+        if !has_pending_screenshot && self.pair_divider.palette_open() {
+            self.render_pair_divider(&proj);
+        }
 
         // The shades again, this time over the late chrome. The toast stack
         // and the OSD hang off the *virtual* screen's bar, so on a

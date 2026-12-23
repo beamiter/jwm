@@ -4570,10 +4570,13 @@ impl Config {
             "zoom" => Some(Jwm::zoom),
             "snap_pair_detach" => Some(Jwm::snap_pair_detach),
             "snap_pair_minimize" => Some(Jwm::snap_pair_minimize),
+            "snap_pair_forget" => Some(Jwm::snap_pair_forget),
+            "snap_pair_load" => Some(Jwm::snap_pair_load),
             "snap_pair_menu" => Some(Jwm::snap_pair_menu),
             "snap_pair_recall" => Some(Jwm::snap_pair_recall),
             "snap_pair_ratio" => Some(Jwm::snap_pair_ratio),
             "snap_pair_restore" => Some(Jwm::snap_pair_restore),
+            "snap_pair_save" => Some(Jwm::snap_pair_save),
             "snap_pair_swap" => Some(Jwm::snap_pair_swap),
             "snap_window" => Some(Jwm::snap_window),
 

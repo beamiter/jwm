@@ -9,6 +9,7 @@ pub use notices::NoticeView;
 mod launcher_results;
 pub use launcher_results::LauncherInline;
 use launcher_results::RefreshSource;
+pub(crate) use launcher_results::detail_line;
 
 use crate::backend::compositor_common::switcher_cards::MAX_CARDS;
 use crate::core::models::ClientKey;
@@ -5990,6 +5991,23 @@ impl SystemUiState {
         }
     }
 
+    pub fn selected_split_layout(&self) -> Option<super::launcher::SplitLayoutAction> {
+        let Self::Launcher {
+            matches,
+            selected,
+            restore_targets: None,
+            inline: None,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        match matches.get(*selected)? {
+            LauncherRow::SplitLayout(action) => Some(*action),
+            _ => None,
+        }
+    }
+
     pub fn selected_scene(&self) -> Option<&super::workscenes::Workscene> {
         let Self::Launcher {
             scenes,
@@ -6406,6 +6424,10 @@ impl SystemUiState {
                         .skip(start)
                         .take(slice.rendered)
                         .map(|row| match row {
+                            LauncherRow::SplitLayout(action) => {
+                                row_icons.push(None);
+                                action.label().to_owned()
+                            }
                             LauncherRow::Scene(index) => {
                                 row_icons.push(None);
                                 format!("[Scene] {} · preview layout and recovery actions", scenes[*index].name)
@@ -12467,6 +12489,48 @@ Keywords=action-only;
         };
         state.refresh_matches();
         state
+    }
+
+    #[test]
+    fn launcher_split_actions_share_rows_details_and_activation_identity() {
+        use super::super::launcher::SplitLayoutAction;
+        for (query, action) in [
+            ("restore split", SplitLayoutAction::Restore),
+            ("恢复分屏", SplitLayoutAction::Restore),
+            ("save split", SplitLayoutAction::Save),
+            ("保存分屏", SplitLayoutAction::Save),
+            ("forget split", SplitLayoutAction::Forget),
+            ("忘记分屏", SplitLayoutAction::Forget),
+        ] {
+            let mut state = launcher_with(&[("restore", false), ("save", false)], "");
+            for ch in query.chars() {
+                state.push_char(ch);
+            }
+            assert_eq!(state.selected_split_layout(), Some(action));
+            assert_eq!(state.launcher_detail().unwrap().title, action.label());
+            assert!(state.overlay_parts().items[0].contains(action.label()));
+            assert!(state.selected_launch().is_none());
+            assert!(state.launcher_command().is_none());
+            state.set_launcher_entries(Arc::from([]));
+            assert_eq!(state.selected_split_layout(), Some(action));
+        }
+        let mut state = launcher_with(&[], "");
+        for ch in "split".chars() {
+            state.push_char(ch);
+        }
+        assert_eq!(
+            state.selected_split_layout(),
+            Some(SplitLayoutAction::Restore)
+        );
+        state.move_selection(1);
+        assert_eq!(state.selected_split_layout(), Some(SplitLayoutAction::Save));
+        assert!(
+            !state
+                .overlay_parts()
+                .items
+                .iter()
+                .any(|row| row.contains("Forget"))
+        );
     }
 
     #[test]

@@ -146,6 +146,11 @@ flowchart TD
   - A pair remembers its previous confirmed boundary. Users can switch between the last two splits while both original windows are still eligible.
   - The window switcher offers `Shift+Enter` when it can restore both members of a minimized pair. Ordinary confirmation continues to restore the selected window independently.
 
+- **Phase C15 (Saved split layout)**
+  - The shared pair panel saves one explicit [split layout](window-placement.md#saving-a-split-layout), with app identities and the continuous divider proportion. A preview shows the saved apps and ratio. `K` saves and `R` restores.
+  - Launcher searches `split` and `分屏` expose typed save and restore actions, including after restarting JWM or ending the live pair. Restore fits the saved proportion to the selected display's current work area.
+  - Matching requires one visible floating window per identity on the selected workspace. Invalid, missing, ambiguous and incompatible candidates keep their placement. Saving replaces the previous layout. Forgetting removes only the saved memory.
+
 ### Pillar D — Desktop Dynamic Island Live Activities (AI & Cross-Device Unfair Advantage)
 - **Phase D1 (Unified Live Activity Model — Landed in this cycle)**:
   - Introduce `crates/xbar_core/src/live_activity.rs`: a pure, priority-ordered `LiveActivityQueue` that synthesizes Recording, Agent Waiting/Running, Remote Sharing, Eva Voice, Active Media, and Focus Modes (DND / Caffeine) into bounded compact/expanded island capsules with accessible labels, semantic tones, and typed `UserAction` routes.

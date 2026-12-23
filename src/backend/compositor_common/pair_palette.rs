@@ -13,9 +13,11 @@ use xbar_core::components::Interaction;
 pub(crate) struct Geometry {
     pub panel: Rect,
     pub actions: Vec<(PairAction, Rect)>,
+    disabled: Vec<(PairAction, Rect)>,
     titles: [Rect; 2],
     diagram: Rect,
     footer: Rect,
+    memory: Rect,
 }
 impl Geometry {
     /// Follow the painted rows. Vertical movement chooses the nearest
@@ -62,14 +64,15 @@ pub(crate) fn geometry(state: &PairPalette) -> Option<Geometry> {
     let cfg = crate::config::CONFIG.load();
     let font = compositor_font::ui_font_pixel_size(cfg.system_ui_font()).clamp(14., 32.);
     let width = (work.width - 24.).min(436.);
-    let pad = 16.;
-    let gap = 8.;
-    let head = (font * 2.2 + 28.).min(work.height * 0.25);
-    let foot = (font + 16.).min(work.height * 0.12);
+    let pad = (work.height * 0.043).min(16.);
+    let gap = 6.;
+    let head = (font * 2.2 + 28.).min(work.height * 0.20);
+    let foot = (font + 16.).min(work.height * 0.085);
+    let memory = (font * 1.4 + 8.).min(work.height * 0.085);
     let row = (font * 2. + 10.)
         .max(42.)
-        .min((work.height - 16. - pad * 2. - head - gap * 3. - foot) / 3.);
-    let height = pad * 2. + head + row * 3. + gap * 3. + foot;
+        .min((work.height - 16. - pad * 2. - head - gap * 4. - foot - memory) / 4.);
+    let height = pad * 2. + head + row * 4. + gap * 4. + foot + memory;
     let x =
         (state.divider.split_x - width * 0.5).clamp(work.x + 8., work.x + work.width - width - 8.);
     let y = (work.y + (work.height - height) * 0.5).max(work.y + 8.);
@@ -77,7 +80,8 @@ pub(crate) fn geometry(state: &PairPalette) -> Option<Geometry> {
     let third = (inner - gap * 2.) / 3.;
     let half = (inner - gap) / 2.;
     let top = y + pad + head;
-    let mut actions = Vec::with_capacity(7);
+    let mut actions = Vec::with_capacity(9);
+    let mut disabled = Vec::with_capacity(3);
     for i in 0..3 {
         actions.push((
             PairAction::Ratio(i),
@@ -103,19 +107,55 @@ pub(crate) fn geometry(state: &PairPalette) -> Option<Geometry> {
             PairAction::Undo,
             [x + pad, top + 2. * (row + gap), half, row],
         ));
+    } else {
+        disabled.push((
+            PairAction::Undo,
+            [x + pad, top + 2. * (row + gap), half, row],
+        ));
     }
     actions.push((
         PairAction::Detach,
         [x + pad + half + gap, top + 2. * (row + gap), half, row],
     ));
+    let memory_y = top + 3. * (row + gap);
+    for (i, action, enabled) in [
+        (0, PairAction::Save, state.can_save),
+        (1, PairAction::Recall, state.can_recall),
+    ] {
+        let rect = [
+            x + pad + i as f32 * (half + gap),
+            memory_y + memory,
+            half,
+            row,
+        ];
+        if enabled {
+            actions.push((action, rect));
+        } else {
+            disabled.push((action, rect));
+        }
+    }
+    let diagram_h = 24f32.min(head * 0.4);
+    let title_y = y + pad + diagram_h + 6.;
     Some(Geometry {
         panel: [x, y, width, height],
         actions,
-        diagram: [x + pad, y + pad, inner, 24.],
+        disabled,
+        diagram: [x + pad, y + pad, inner, diagram_h],
         titles: [
-            [x + pad, y + pad + 30., half, font * 1.4],
-            [x + pad + half + gap, y + pad + 30., half, font * 1.4],
+            [
+                x + pad,
+                title_y,
+                half,
+                (head - diagram_h - 6.).min(font * 1.4),
+            ],
+            [
+                x + pad + half + gap,
+                title_y,
+                half,
+                (head - diagram_h - 6.).min(font * 1.4),
+            ],
         ],
+        memory: [x + pad, memory_y, inner, memory],
         footer: [x + pad, y + height - foot - pad, inner, foot],
     })
 }
@@ -211,6 +251,8 @@ fn action_label(action: PairAction) -> (&'static str, &'static str) {
         PairAction::Minimize => ("M", "Minimize"),
         PairAction::Undo => ("U", "Previous"),
         PairAction::Detach => ("D", "Unlink"),
+        PairAction::Save => ("K", "Save"),
+        PairAction::Recall => ("R", "Recall"),
     }
 }
 
@@ -229,6 +271,20 @@ fn action_text(
     rim: [u8; 4],
 ) {
     let [x, y, w, h] = rect;
+    if w < 120. {
+        text(
+            pixels,
+            size,
+            origin,
+            [x + 5., y, (w - 10.).max(0.), h],
+            &format!("{key} {label}"),
+            font,
+            px * 0.72,
+            ink,
+            true,
+        );
+        return;
+    }
     let side = (px * 1.2).clamp(20., 30.).min(h - 8.);
     let cap = [x + 9., y + (h - side) * 0.5, side, side];
     paint(
@@ -371,7 +427,10 @@ pub(crate) fn raster(state: &PairPalette) -> (Vec<u8>, u32, u32) {
         let mut control = style.choice_button(rect, action == state.selected, interaction);
         control.radius = 9.;
         paint(&mut pixels, size, origin, control);
-        let (key, label) = action_label(action);
+        let (key, mut label) = action_label(action);
+        if action == PairAction::Save && state.memory.is_some() {
+            label = "Update";
+        }
         action_text(
             &mut pixels,
             size,
@@ -386,11 +445,7 @@ pub(crate) fn raster(state: &PairPalette) -> (Vec<u8>, u32, u32) {
             ui.hint_ink,
         );
     }
-    if !state.can_undo
-        && let Some(&(_, right)) = g.actions.iter().find(|&&(a, _)| a == PairAction::Detach)
-    {
-        let [rx, ry, rw, rh] = right;
-        let rect = [rx - rw - 8., ry, rw, rh];
+    for &(action, rect) in &g.disabled {
         let mut inactive = style.choice_button(rect, false, Interaction::Rest);
         inactive.radius = 9.;
         inactive.fill[3] *= 0.35;
@@ -403,13 +458,17 @@ pub(crate) fn raster(state: &PairPalette) -> (Vec<u8>, u32, u32) {
         for (channel, background) in muted[..3].iter_mut().zip(ui.panel) {
             *channel = (*channel as f32 * 0.48 + background * 255. * 0.52).round() as u8;
         }
+        let (key, mut label) = action_label(action);
+        if action == PairAction::Save && state.memory.is_some() {
+            label = "Update";
+        }
         action_text(
             &mut pixels,
             size,
             origin,
             rect,
-            "U",
-            "Previous",
+            key,
+            label,
             font,
             px,
             muted,
@@ -417,11 +476,71 @@ pub(crate) fn raster(state: &PairPalette) -> (Vec<u8>, u32, u32) {
             muted,
         );
     }
-    let hint = if w < 340. {
-        "Enter applies · Esc closes"
+    let [mx, my, mw, mh] = g.memory;
+    if let Some(memory) = &state.memory {
+        let percent = memory.left_percent.clamp(1, 99);
+        for (i, label) in [
+            format!(
+                "Saved {percent}% · {}",
+                memory
+                    .left_app
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&memory.left_app)
+            ),
+            format!(
+                "{}% · {}",
+                100 - percent,
+                memory
+                    .right_app
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&memory.right_app)
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let half = (mw - 6.) * 0.5;
+            text(
+                &mut pixels,
+                size,
+                origin,
+                [mx + i as f32 * (half + 6.), my, half, mh],
+                label,
+                font,
+                px * 0.72,
+                ui.hint_ink,
+                false,
+            );
+        }
     } else {
-        "Arrows choose · Enter applies · Esc closes"
-    };
+        text(
+            &mut pixels,
+            size,
+            origin,
+            g.memory,
+            if state.can_save {
+                "Save this split to reuse its layout"
+            } else {
+                "Save needs distinct app identities"
+            },
+            font,
+            px * 0.72,
+            ui.hint_ink,
+            false,
+        );
+    }
+    let hint = [
+        "Arrows choose · Enter applies · Esc closes",
+        "Enter applies · Esc closes",
+        "Enter · Esc",
+    ]
+    .into_iter()
+    .find(|hint| {
+        compositor_font::fit_ui_text(hint, font, px * 0.72, g.footer[2].max(0.) as u32) == *hint
+    })
+    .unwrap_or("Enter · Esc");
     text(
         &mut pixels,
         size,
@@ -457,6 +576,9 @@ mod tests {
             hovered: None,
             pressed: None,
             can_undo: false,
+            can_save: true,
+            can_recall: false,
+            memory: None,
         }
     }
 
@@ -514,5 +636,63 @@ mod tests {
         let g = geometry(&palette).unwrap();
         assert_eq!(g.neighbor(Detach, Left), Some(Undo));
         assert_eq!(g.neighbor(Undo, Up), Some(Swap));
+    }
+
+    #[test]
+    fn memory_actions_share_hit_geometry_and_skip_disabled_slots() {
+        use crate::backend::api::ExposeNavDirection::{Down, Left, Right, Up};
+        for work in [[0., 0., 240., 280.], [-741., 37., 741., 613.]] {
+            for (can_save, can_recall) in
+                [(false, false), (true, false), (true, true), (false, true)]
+            {
+                let mut state = fixture(work);
+                state.can_save = can_save;
+                state.can_recall = can_recall;
+                let g = geometry(&state).unwrap();
+                let [x, y, w, h] = g.panel;
+                for &(action, [ax, ay, aw, ah]) in g.actions.iter().chain(&g.disabled) {
+                    assert!(aw > 0. && ah > 0.);
+                    assert!(ax >= x && ay >= y && ax + aw <= x + w && ay + ah <= y + h);
+                    let hit = g.hit(ax + aw * 0.5, ay + ah * 0.5);
+                    assert_eq!(
+                        hit,
+                        g.actions
+                            .iter()
+                            .any(|&(a, _)| a == action)
+                            .then_some(action)
+                    );
+                }
+                assert_eq!(
+                    g.actions.iter().any(|&(a, _)| a == PairAction::Save),
+                    can_save
+                );
+                assert_eq!(
+                    g.actions.iter().any(|&(a, _)| a == PairAction::Recall),
+                    can_recall
+                );
+                if can_recall {
+                    assert_eq!(g.neighbor(PairAction::Recall, Up), Some(PairAction::Detach));
+                    assert_eq!(
+                        g.neighbor(PairAction::Detach, Down),
+                        Some(PairAction::Recall)
+                    );
+                    assert_eq!(
+                        g.neighbor(PairAction::Recall, Left),
+                        can_save.then_some(PairAction::Save)
+                    );
+                }
+                if can_save {
+                    assert_eq!(
+                        g.neighbor(PairAction::Save, Right),
+                        can_recall.then_some(PairAction::Recall)
+                    );
+                }
+                for &(_, rect) in g.actions.iter().chain(&g.disabled) {
+                    assert!(
+                        rect[1] + rect[3] <= g.memory[1] || rect[1] >= g.memory[1] + g.memory[3]
+                    );
+                }
+            }
+        }
     }
 }

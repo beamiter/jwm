@@ -9,7 +9,10 @@
 // grid cells, bstack columns … all fall out of the same mechanism.
 
 mod assist;
-pub(crate) use assist::{SnapPair, SnapPairLayout, SnapPairRatio};
+pub(crate) use assist::{
+    SavedSnapPair, SavedSnapPairError, SavedSnapPairRestore, SnapPair, SnapPairIdentity,
+    SnapPairLayout, SnapPairRatio,
+};
 
 use super::helpers::tiled_client_border_width;
 use crate::backend::api::{Backend, MaximizeAxes, NetWmAction};

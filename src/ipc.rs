@@ -301,11 +301,14 @@ pub const IPC_REGISTRY: IpcRegistry = IpcRegistry {
         "smov",
         "snap",
         "snap_pair_detach",
+        "snap_pair_forget",
+        "snap_pair_load",
         "snap_pair_menu",
         "snap_pair_minimize",
         "snap_pair_recall",
         "snap_pair_ratio",
         "snap_pair_restore",
+        "snap_pair_save",
         "snap_pair_swap",
         "snap_window",
         "spawn",
@@ -1657,6 +1660,8 @@ pub fn dispatch_command(name: &str, args: &Value) -> Result<(WMFuncType, WMArgEn
             Ok((Jwm::focus_tab, WMArgEnum::StringVec(cmd)))
         }
         "refocus" => Ok((Jwm::refocus, parse_int_arg(args, 0)?)),
+        "snap_pair_forget" => Ok((Jwm::snap_pair_forget, WMArgEnum::Int(0))),
+        "snap_pair_load" => Ok((Jwm::snap_pair_load, WMArgEnum::Int(0))),
         "snap_pair_menu" => Ok((Jwm::snap_pair_menu, WMArgEnum::Int(0))),
         "snap_pair_recall" => Ok((Jwm::snap_pair_recall, WMArgEnum::Int(0))),
         "snap_pair_ratio" => {
@@ -1669,6 +1674,7 @@ pub fn dispatch_command(name: &str, args: &Value) -> Result<(WMFuncType, WMArgEn
         "snap_pair_detach" => Ok((Jwm::snap_pair_detach, WMArgEnum::Int(0))),
         "snap_pair_minimize" => Ok((Jwm::snap_pair_minimize, WMArgEnum::Int(0))),
         "snap_pair_restore" => Ok((Jwm::snap_pair_restore, WMArgEnum::Int(0))),
+        "snap_pair_save" => Ok((Jwm::snap_pair_save, WMArgEnum::Int(0))),
         "snap_pair_swap" => Ok((Jwm::snap_pair_swap, WMArgEnum::Int(0))),
         "snap_window" | "snap" => {
             let direction = parse_snap_direction_arg(args)?;
@@ -3258,8 +3264,11 @@ mod tests {
     #[test]
     fn snap_pair_commands_validate_the_left_pane_percentage() {
         for command in [
+            "snap_pair_forget",
+            "snap_pair_load",
             "snap_pair_menu",
             "snap_pair_recall",
+            "snap_pair_save",
             "snap_pair_swap",
             "snap_pair_minimize",
             "snap_pair_restore",

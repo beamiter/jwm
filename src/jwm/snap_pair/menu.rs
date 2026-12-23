@@ -6,7 +6,7 @@ use crate::backend::{
     common_define::keys,
     compositor_common::pair_palette,
 };
-use PairAction::{Detach, Minimize, Ratio, Swap, Undo};
+use PairAction::{Detach, Minimize, Ratio, Recall, Save, Swap, Undo};
 
 #[derive(Debug)]
 pub(super) struct Menu {
@@ -55,6 +55,8 @@ impl Menu {
             keys::KEY_s => Some(Swap),
             keys::KEY_m => Some(Minimize),
             keys::KEY_d => Some(Detach),
+            keys::KEY_k if self.model.can_save => Some(Save),
+            keys::KEY_r if self.model.can_recall => Some(Recall),
             keys::KEY_u if self.model.can_undo => Some(Undo),
             _ => {
                 match key {
@@ -79,7 +81,13 @@ impl Menu {
                         }
                     }
                     keys::KEY_Home => self.model.selected = Ratio(0),
-                    keys::KEY_End => self.model.selected = Detach,
+                    keys::KEY_End => {
+                        if let Some((action, _)) =
+                            pair_palette::geometry(&self.model)?.actions.last()
+                        {
+                            self.model.selected = *action;
+                        }
+                    }
                     _ => return None,
                 }
                 self.navigated = true;
@@ -183,7 +191,11 @@ impl Jwm {
                 .take(160)
                 .collect()
         });
+        let (memory, can_recall) = self.split_memory_preview(backend);
         let model = PairPalette {
+            memory,
+            can_recall,
+            can_save: self.capture_saved_snap_pair(backend).is_ok(),
             divider,
             left_title,
             right_title,
@@ -247,6 +259,15 @@ impl Jwm {
             Minimize => self.snap_pair_minimize(backend, &none),
             Detach => self.snap_pair_detach(backend, &none),
             Undo => self.snap_pair_recall(backend, &none),
+            Save | Recall => {
+                // Both actions report their own actionable result.
+                let _ = if action == Save {
+                    self.snap_pair_save(backend, &none)
+                } else {
+                    self.snap_pair_load(backend, &none)
+                };
+                return;
+            }
         };
         if let Err(error) = result {
             log::warn!("Cannot update the split: {error}");
@@ -400,6 +421,64 @@ mod tests {
         wm.snap_pair_menu(&mut backend, &WMArgEnum::Int(0)).unwrap();
         assert!(wm.features.pair_input.menu_open());
         (wm, backend)
+    }
+
+    #[test]
+    fn memory_actions_follow_enabled_navigation_and_recheck_before_commit() {
+        let (mut wm, mut backend) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("split-layout.json");
+        wm.features.pair_input.memory = super::super::memory::SplitMemory::new(path.clone());
+        let menu = wm.features.pair_input.menu.as_mut().unwrap();
+        assert_eq!(menu.selection(keys::KEY_r, false), None);
+        wm.close_pair_menu(&mut backend);
+        let pair = wm.snap_pair_current(&backend).unwrap();
+        let [left, right] = pair.members();
+        wm.state.clients[left].class = "Text".into();
+        wm.state.clients[right].class = "Docs".into();
+        let arg = &WMArgEnum::Int(0);
+        wm.snap_pair_menu(&mut backend, arg).unwrap();
+        let menu = wm.features.pair_input.menu.as_mut().unwrap();
+        menu.selection(keys::KEY_End, false);
+        assert_eq!(menu.model.selected, Save);
+        assert_eq!(menu.selection(keys::KEY_k, false), Some(Some(Save)));
+        assert!(!path.exists());
+        wm.finish_pair_menu(&mut backend, Some(Save));
+        assert!(path.exists());
+        use crate::jwm::features::launcher::SplitLayoutAction;
+        let mut detail = crate::backend::api::PickerDetail::default();
+        wm.describe_split_action(&backend, SplitLayoutAction::Restore, &mut detail);
+        assert_eq!(detail.caption, "Enter to restore");
+        assert!(detail.body.contains("50%   Text") && detail.body.contains("50%   Docs"));
+        wm.describe_split_action(&backend, SplitLayoutAction::Save, &mut detail);
+        assert_eq!(detail.caption, "Enter to update");
+        wm.snap_pair_ratio(&mut backend, &WMArgEnum::Int(40))
+            .unwrap();
+        wm.snap_pair_menu(&mut backend, arg).unwrap();
+        let menu = wm.features.pair_input.menu.as_mut().unwrap();
+        menu.selection(keys::KEY_End, false);
+        assert_eq!(menu.model.selected, Recall);
+        assert_eq!(menu.selection(keys::KEY_r, false), Some(Some(Recall)));
+        assert!(wm.snap_pair_forget(&mut backend, arg).is_err());
+        let changed = wm.snap_pair_current(&backend).unwrap().layout();
+        wm.state.clients[right].class = "Other".into();
+        wm.describe_split_action(&backend, SplitLayoutAction::Restore, &mut detail);
+        assert_eq!(detail.caption, "Unavailable");
+        assert!(detail.body.contains("floating windows"));
+        wm.finish_pair_menu(&mut backend, Some(Recall));
+        assert_eq!(wm.snap_pair_current(&backend).unwrap().layout(), changed);
+        wm.state.clients[right].class = "Docs".into();
+        wm.snap_pair_detach(&mut backend, arg).unwrap();
+        wm.snap_pair_load(&mut backend, arg).unwrap();
+        let restored = wm.snap_pair_current(&backend).unwrap();
+        assert_eq!(restored.layout().split_x(), pair.layout().split_x());
+        assert_eq!(restored.members(), [left, right]);
+        wm.snap_pair_forget(&mut backend, arg).unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            wm.snap_pair_current(&backend).unwrap().layout(),
+            restored.layout()
+        );
     }
 
     #[test]

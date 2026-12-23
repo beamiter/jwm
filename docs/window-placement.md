@@ -534,6 +534,9 @@ keyboard previews the split. Press `Enter` to apply the choice.
 
 The panel also accepts `1`, `2` and `3` for the three ratios, `S` to swap,
 `M` to minimize both, `U` to recall the previous split and `D` to detach.
+`K` saves the current layout and `R` restores the saved layout when its
+two app windows are available. These actions are also reachable through
+the panel's normal keyboard traversal and pointer controls.
 Press `Esc` or click outside to close the panel without changing either
 window. A mouse action completes only when released on the control where
 it started.
@@ -574,6 +577,55 @@ and global split coordinate, the proposed split during a drag and the
 previous split when available. The `menu` flag identifies an open panel.
 `switcher_member` indicates that the selected switcher row can restore a
 pair without exposing its window IDs or titles.
+
+### Saving a split layout
+
+Save one split explicitly using the pair panel's `Save` button or `K`.
+The panel previews the saved applications and left-to-right ratio, and
+`Recall` or `R` restores that layout when its windows are ready. Saving
+again replaces the previous saved layout. The continuous divider position
+is preserved as a fraction of the work area.
+
+The launcher provides the following exact queries in its general search.
+They share the same pointer and Enter actions. Scoped application and
+window searches keep their usual behavior.
+
+| Query | Action |
+| --- | --- |
+| `split` or `分屏` | Show `Restore saved split` and `Save current split`. |
+| `restore split` or `恢复分屏` | Restore the saved layout. |
+| `save split` or `保存分屏` | Replace the saved layout with the current confirmed pair. |
+| `forget split` or `忘记分屏` | Remove the saved layout and keep current window positions. |
+
+Restore works after the live pair ends or JWM restarts. Open the two apps
+as floating windows on the selected display's current workspace. Each
+saved class and instance must identify one eligible visible window.
+Hidden, tiled, fullscreen, maximized, sticky and locked windows are
+ineligible. A missing or duplicate match, or a window that cannot fit its
+slot, leaves both windows in place. Restore does not open applications or
+move windows from other workspaces. It projects the saved proportion onto
+the selected display's current work area, accounting for its size and
+origin, and creates a new linked pair after both windows pass validation.
+
+Custom bindings and IPC expose `snap_pair_save`, `snap_pair_load` and
+`snap_pair_forget`. For example, restore the saved layout with
+
+```sh
+jwm-tool msg snap_pair_load
+```
+
+`snap_pair_load` uses the saved application identities and proportion.
+`snap_pair_recall` continues to toggle the previous divider boundary of
+the current live pair. `snap_pair_restore` continues to unminimize that
+pair. The three operations have separate state and eligibility checks.
+
+The saved layout lives in `$XDG_STATE_HOME/jwm/split-layout.json`, with
+`~/.local/state/jwm/split-layout.json` as the normal fallback. Its versioned
+record stores application classes, instances and the relative boundary.
+It omits window titles, process IDs and launch commands. Saving uses the
+private atomic session-state writer. Automatic session checkpoints do not
+replace this explicit choice. `get_status.snap_pair.memory` reports the
+saved applications, ratio, readiness and a reason when restore is unavailable.
 
 ### Fullscreen and picture-in-picture
 

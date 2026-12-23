@@ -1,5 +1,6 @@
 //! Interaction state for the last confirmed pair. The geometry planner is
 //! shared with Snap Assist and owns validation and the two-window commit.
+mod memory;
 mod menu;
 use super::{
     Jwm,
@@ -30,6 +31,7 @@ struct Drag {
 
 #[derive(Debug, Default)]
 pub(crate) struct PairInput {
+    memory: memory::SplitMemory,
     menu: Option<menu::Menu>,
     drag: Option<Drag>,
     retired: bool,
@@ -72,6 +74,7 @@ impl Jwm {
             .filter(|d| Some(d.layout) == layout);
         serde_json::json!({
             "active":pair.is_some(),
+            "memory":self.split_memory_summary(backend),
             "menu":self.features.pair_input.menu_open(),
             "previous_split_x":self.snap_pair_previous_split(backend),
             "switcher_member":self.selected_pair_member(backend),

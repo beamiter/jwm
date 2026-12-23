@@ -139,6 +139,15 @@ switch between the last two confirmed ratios. In Alt+Tab, Shift+Enter on a
 minimized member restores the whole pair. The normal confirmation keeps
 its single-window restore behavior.
 
+The pair controls also offer `Save` (`K`) and `Recall` (`R`) for one saved
+split layout. This memory survives restarting JWM. To restore after the
+live pair has ended, open the launcher and search `split` or `分屏`, then
+choose `Restore saved split`. Restore matches two distinct floating apps
+on the current workspace and fits the saved proportion to the selected
+display. Missing or ambiguous matches leave the windows in place. See
+[saved split layouts](window-placement.md#saving-a-split-layout) for the
+search phrases, persistence and IPC actions.
+
 Press `Alt+E` for the [live window overview](expose.md). Type part of a
 title or application name to filter the grid. Drag a matching window to
 the workspace strip to move it without following. Press `Esc` to cancel

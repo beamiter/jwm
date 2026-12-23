@@ -1223,7 +1223,7 @@ fn sweep_orphaned_session_temporaries(parent: &Path) {
     }
 }
 
-fn atomic_write_session(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(super) fn atomic_write_session(path: &Path, contents: &[u8]) -> io::Result<()> {
     atomic_write_session_with_sync(path, contents, |parent, _temporary| {
         fs::File::open(parent)?.sync_all()
     })
@@ -1303,17 +1303,40 @@ fn load_session_snapshot(path: &Path) -> Result<SessionSnapshot, Box<dyn std::er
     // Open once without following a final symlink, then validate and read that
     // same inode. Reopening by path after validation would let a concurrent
     // replacement bypass the ownership, mode and size checks below.
-    let file = OpenOptions::new()
+    load_open_session_snapshot(open_session_state(path)?, path)
+}
+
+fn open_session_state(path: &Path) -> io::Result<fs::File> {
+    OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    load_open_session_snapshot(file, path)
+        .open(path)
 }
 
 fn load_open_session_snapshot(
     file: fs::File,
     path: &Path,
 ) -> Result<SessionSnapshot, Box<dyn std::error::Error>> {
+    let json = read_open_session_state(file, path, MAX_SESSION_BYTES)?;
+    let snapshot = migrate_session_json(&json)
+        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+    Ok(snapshot)
+}
+
+/// Other explicit layout state shares the snapshot file's owner, mode and
+/// descriptor checks, with its own smaller limit and independent lifetime.
+pub(super) fn read_session_state(
+    path: &Path,
+    limit: u64,
+) -> Result<String, Box<dyn std::error::Error>> {
+    read_open_session_state(open_session_state(path)?, path, limit)
+}
+
+fn read_open_session_state(
+    file: fs::File,
+    path: &Path,
+    limit: u64,
+) -> Result<String, Box<dyn std::error::Error>> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(format!("session path is not a regular file: {}", path.display()).into());
@@ -1328,16 +1351,24 @@ fn load_open_session_snapshot(
         )
         .into());
     }
-    if metadata.len() > MAX_SESSION_BYTES {
-        return Err(format!("session file exceeds the 4 MiB limit: {}", path.display()).into());
+    if metadata.len() > limit {
+        return Err(format!(
+            "session file exceeds the {limit} byte limit: {}",
+            path.display()
+        )
+        .into());
     }
     // The inode may grow after metadata(); cap the descriptor itself and read
     // one sentinel byte so an exact-limit file remains distinguishable from
     // an oversized one.
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_SESSION_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SESSION_BYTES {
-        return Err(format!("session file exceeds the 4 MiB limit: {}", path.display()).into());
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "session file exceeds the {limit} byte limit: {}",
+            path.display()
+        )
+        .into());
     }
     let json = String::from_utf8(bytes).map_err(|error| {
         io::Error::new(
@@ -1345,9 +1376,7 @@ fn load_open_session_snapshot(
             format!("session file is not valid UTF-8: {error}"),
         )
     })?;
-    let snapshot = migrate_session_json(&json)
-        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
-    Ok(snapshot)
+    Ok(json)
 }
 
 /// The floating rect a floating client is saved with: its resting
