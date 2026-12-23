@@ -450,9 +450,33 @@ jobs:
           set -euo pipefail
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           filter='remote::host::wayland_viewer_integration::host_lossless_integration::'
+          # Keep all static-lossless and scroll integration cases; scheduler
+          # benchmarks have their own mandatory steps above.
+          names=(
+            actual_static_lossless_tcp_recovers_exact_gl_and_subtolerance_edit
+            actual_static_lossless_tcp_default_off_never_sends_png
+            actual_static_lossless_tcp_requires_host_permission
+            exact_pixel_sse_detects_single_channel_subtolerance_edit
+            actual_static_lossless_tcp_blinking_tile_does_not_starve_exact_text
+            blink_exclusion_is_exactly_one_tile_not_neighboring_edges
+            first_mismatch_preserves_offsets_at_row_boundaries_and_tail
+            blink_row_oracle_matches_full_pixel_reference
+            blink_actual_timestamp_not_poll_order_decides_deadline
+            scroll_integration::actual_scroll_copy_preserves_exact_interior_and_repairs_exposed_edges
+            scroll_integration::scroll_oracle_copies_exact_rows_in_both_directions
+          )
           listed="$(env -u DISPLAY -u WAYLAND_DISPLAY cargo test --locked --no-default-features --features remote-wayland,backend-wayland-udev --lib "$filter" -- --skip scheduler_benchmark --list)"
-          test "$(printf '%s\n' "$listed" | grep -c ': test$')" -eq 10
-          env -u DISPLAY -u WAYLAND_DISPLAY cargo test --locked --no-default-features --features remote-wayland,backend-wayland-udev --lib "$filter" -- --skip scheduler_benchmark --test-threads=1 --nocapture
+          printf '%s\n' "$listed"
+          test "$(printf '%s\n' "$listed" | grep -c ': test$')" -eq "${#names[@]}"
+          for name in "${names[@]}"; do
+            printf '%s\n' "$listed" | grep -Fxq "${filter}${name}: test"
+          done
+          ignored="$(env -u DISPLAY -u WAYLAND_DISPLAY cargo test --locked --no-default-features --features remote-wayland,backend-wayland-udev --lib "$filter" -- --skip scheduler_benchmark --ignored --list)"
+          test "$(printf '%s\n' "$ignored" | grep -c ': test$' || true)" -eq 0
+          log="$(mktemp)"
+          env -u DISPLAY -u WAYLAND_DISPLAY cargo test --locked --no-default-features --features remote-wayland,backend-wayland-udev --lib "$filter" -- --skip scheduler_benchmark --test-threads=1 --nocapture | tee "$log"
+          grep -Fq "test result: ok. ${#names[@]} passed; 0 failed; 0 ignored;" "$log"
+          rm -f "$log"
       - name: Lossless popup and passive resize family exact pixels and epoch fences
         run: |
           set -euo pipefail
