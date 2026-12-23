@@ -224,9 +224,11 @@ def main():
     args = p.parse_args()
     if args.frame_witness and not args.capture_video:
         p.error("--frame-witness requires --capture-video")
+    witness_evidence = None
     if args.frame_witness:
         from video_frame_witness import sample_window
-        from video_seek_frame_receipt import observe_seek_frame
+        from video_seek_frame_receipt import FrameWitnessEvidence, observe_seek_frame, state_bits
+        witness_evidence = FrameWitnessEvidence()
     if args.video and args.capture_video:
         p.error("choose seeded or live Video, not both")
     args.video |= args.capture_video
@@ -324,9 +326,11 @@ def main():
     initial_preroll = PrerollEvidence()
     frame_witness = None
 
-    def owned_video(expected=fixture, *, initial_started=None, witness_started=None):
+    def owned_video(expected=fixture, *, initial_started=None, witness_started=None, witness_details=None):
         nonlocal frame_witness
         windows = video_windows()
+        if witness_details is not None:
+            witness_details["window_count"] = len(windows)
         if len(windows) != 1:
             return None
         window = next(iter(windows))
@@ -345,9 +349,13 @@ def main():
         if witness_started is not None:
             verify_fresh_player(pid, owner, closed_players)
             if owner_pid != pid:
+                if witness_details is not None:
+                    witness_details["outcome"] = "owner_before"
                 raise RuntimeError("Video frame witness window and MPRIS owners differ")
             identity = (window, pid, owner)
             if frame_witness is not None and frame_witness["identity"] != identity:
+                if witness_details is not None:
+                    witness_details["outcome"] = "owner_before"
                 raise RuntimeError("Video frame witness source window changed")
             if frame_witness is None:
                 def still_owned():
@@ -357,7 +365,9 @@ def main():
                             and bus_call("GetConnectionUnixProcessID", owner) == pid)
                 observed = observe_seek_frame(
                     launch.start_ns, 0, witness_started, time.monotonic_ns,
-                    still_owned, lambda: sample_window(window), read_state=read_state,
+                    still_owned, lambda: sample_window(
+                        window, witness_details.setdefault("image", {}) if witness_details is not None else None
+                    ), read_state=read_state, details=witness_details,
                 )
                 if observed is None:
                     return None
@@ -369,6 +379,8 @@ def main():
                     "sample_end_ns_after_input": observed["sample_end_ns_after_seek"],
                     "scope": "first matching X11 window capture observed, not first paint",
                 }
+            elif witness_details is not None:
+                witness_details["outcome"] = "matched_waiting_controls"
         properties = read_state()
         if initial_started is not None:
             initial_preroll.observe(launch, owner_pid, properties,
@@ -657,33 +669,57 @@ def main():
                 target_us = expected_reopen[key] // 1_000
                 track_id = properties()["Metadata"]["mpris:trackid"]
                 seek_started = time.monotonic_ns()
+                if witness_evidence is not None:
+                    witness_evidence.begin("set_a" if key == "start_ns" else "set_b", expected_reopen[key])
                 player_call("SetPosition", GLib.Variant("(ox)", (track_id, target_us)))
-                until(f"exact seek before {label}", lambda: (
-                    (state := properties()).get("PlaybackStatus") == "Paused" and
-                    state.get("Position") == target_us
-                ), transient)
+
+                def exact_seek(details=None):
+                    state = properties()
+                    ready = state.get("PlaybackStatus") == "Paused" and state.get("Position") == target_us
+                    if details is not None:
+                        details["pre_state"] = state_bits(state, target_us, track_id)
+                        details["outcome"] = "seek_state_ready" if ready else "seek_state_wait"
+                    return ready
+
+                until(f"exact seek before {label}",
+                      (lambda: witness_evidence.poll(exact_seek)) if witness_evidence is not None else exact_seek,
+                      transient)
                 control = controls(label)
                 if args.frame_witness:
-                    def sample_mark_target():
+                    def sample_mark_target(details):
                         def same_paused_position(state):
                             return (state.get("PlaybackStatus") == "Paused"
                                     and state.get("Position") == target_us
                                     and state.get("Metadata", {}).get("mpris:trackid") == track_id)
 
-                        if not same_paused_position(properties()):
+                        state = properties()
+                        details["pre_state"] = state_bits(state, target_us, track_id)
+                        if not same_paused_position(state):
+                            details["outcome"] = "pre_state_mismatch"
                             return None
                         result = observe_seek_frame(
                             expected_reopen[key], 0, seek_started, time.monotonic_ns,
-                            capture_window_owned, lambda: sample_window(capture_window),
+                            capture_window_owned, lambda: sample_window(capture_window, details.setdefault("image", {})),
+                            details=details,
                         )
-                        return result if result is not None and same_paused_position(properties()) else None
+                        if result is None:
+                            return None
+                        state = properties()
+                        details["post_state"] = state_bits(state, target_us, track_id)
+                        if not same_paused_position(state):
+                            details["outcome"] = "post_state_mismatch"
+                            return None
+                        return result
                     capture_seek_frames[label] = until(
-                        f"exact owned pixels before {label}", sample_mark_target, transient,
+                        f"exact owned pixels before {label}",
+                        lambda: witness_evidence.poll(sample_mark_target), transient,
                     )
                 activate(control)
                 until(display, lambda: any(node.get_name() == display and
                                            node.get_state_set().contains(Atspi.StateType.SHOWING)
                                            for node in traverse(draft_player)), transient)
+                if witness_evidence is not None:
+                    witness_evidence.complete()
 
             def media_rows():
                 database = data / "jwm" / "knowledge" / "knowledge.sqlite"
@@ -767,6 +803,8 @@ def main():
             raise RuntimeError("owning Files window lost before activation")
         send_key(wid, "End", "Left", "Left")
         follow_started = time.monotonic_ns()
+        if witness_evidence is not None:
+            witness_evidence.begin("first_return", expected_reopen["start_ns"])
         follow_citation(wid)
 
         def routed():
@@ -791,7 +829,8 @@ def main():
 
             if args.frame_witness:
                 video = until("fresh Video, exact frame capture and paused track state",
-                              lambda: owned_video(expected_reopen, witness_started=follow_started),
+                              lambda: witness_evidence.poll(lambda details: owned_video(
+                                  expected_reopen, witness_started=follow_started, witness_details=details)),
                               (*transient, ValueError))
                 new_window = until("new Files window from Notes", lambda: new_files_window(original_windows))
             else:
@@ -804,6 +843,8 @@ def main():
                 receipt["frame_witness"] = frame_witness
                 receipt["capture_seek_frames"] = capture_seek_frames
             close_video(video)
+            if witness_evidence is not None:
+                witness_evidence.complete()
             if repeat_video:
                 def ensure_originals():
                     stat = source.stat()
@@ -820,14 +861,16 @@ def main():
                 if args.frame_witness:
                     frame_witness = None
                 repeated_started = time.monotonic_ns()
+                if witness_evidence is not None:
+                    witness_evidence.begin("second_return", expected_reopen["start_ns"])
                 follow_citation(wid)
                 repeated_files = until("second new Files window from the same citation",
                                        lambda: new_files_window(repeated_prior))
                 reopened = until("second independently witnessed paused Video",
-                                 lambda: owned_video(
-                                     expected_reopen,
-                                     witness_started=repeated_started if args.frame_witness else None,
-                                 ), (*transient, ValueError))
+                                 (lambda: witness_evidence.poll(lambda details: owned_video(
+                                     expected_reopen, witness_started=repeated_started, witness_details=details
+                                 ))) if witness_evidence is not None else lambda: owned_video(expected_reopen),
+                                 (*transient, ValueError))
                 second_window, second_owner, second_launch, second_state = reopened
                 verify_fresh_player(second_launch.pid, second_owner, closed_players)
                 ensure_originals()
@@ -842,6 +885,8 @@ def main():
                 close_video(reopened)
                 ensure_originals()
                 receipt["second_open"] = second_receipt
+                if witness_evidence is not None:
+                    witness_evidence.complete()
 
             # Same path and exact bytes must never authorize a replacement inode.
             moved = home / "original-outside-notebook.mkv"
@@ -890,6 +935,12 @@ def main():
             "scope": ("live Video → Notes → Files → fresh Video; not audible/pixel evidence" if args.capture_video else
                       "seeded Notes → Files → Video; not Video capture or audible/pixel evidence" if args.video else "Notes → Files exact text"),
         }, ensure_ascii=False, indent=2) + "\n")
+    except Exception:
+        if witness_evidence is not None and witness_evidence.stage is not None:
+            failure = {"schema": 1, "commit": os.environ["JWM_EDITOR_CHECKOUT"],
+                       "kind": "marked-frame-witness", **witness_evidence.report()}
+            args.evidence.with_suffix(".failure.json").write_text(json.dumps(failure, indent=2) + "\n")
+        raise
     finally:
         if files.poll() is None:
             import signal
