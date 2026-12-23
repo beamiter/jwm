@@ -222,10 +222,13 @@ impl TagsOverviewState {
             format!("Move to {label}")
         } else if self.just_transferred() {
             format!("Moved to {label}")
-        } else if cell.active {
-            format!("{label}  ·  Current")
         } else {
-            label
+            let current = if cell.active { "  ·  Current" } else { "" };
+            match cell.summary.count {
+                0 => format!("{label}{current}"),
+                1 => format!("{label}{current}  ·  1 window"),
+                count => format!("{label}{current}  ·  {count} windows"),
+            }
         }
     }
 
@@ -262,15 +265,21 @@ impl TagsOverviewState {
         if self.pending.is_some() {
             return false;
         }
-        match move_expose_selection(Some(self.selected), direction, self.cells.len(), self.cols) {
-            Some(next) if next != self.selected => {
-                self.selected = next;
-                self.selection_explicit = true;
-                self.transferred = None;
-                true
-            }
-            _ => false,
+        move_expose_selection(Some(self.selected), direction, self.cells.len(), self.cols)
+            .is_some_and(|next| self.select_cell(next))
+    }
+
+    /// Tab walks only occupied workspaces in display order. An empty
+    /// selection is a valid starting point, including after moving a window.
+    pub(crate) fn cycle_occupied(&mut self, backwards: bool) -> bool {
+        let len = self.cells.len();
+        if self.pending.is_some() || self.selected >= len {
+            return false;
         }
+        let next = (1..len)
+            .map(|step| (self.selected + if backwards { len - step } else { step }) % len)
+            .find(|&index| self.cells[index].occupied);
+        next.is_some_and(|index| self.select_cell(index))
     }
 
     /// Jump the highlight to the first or last cell. Returns whether the
@@ -281,13 +290,7 @@ impl TagsOverviewState {
             return false;
         }
         let next = if to_end { self.cells.len() - 1 } else { 0 };
-        if self.selected == next {
-            return false;
-        }
-        self.selected = next;
-        self.selection_explicit = true;
-        self.transferred = None;
-        true
+        self.select_cell(next)
     }
 
     /// Page Up / Page Down: jump by one grid row (`cols` cells), clamping at
@@ -303,6 +306,10 @@ impl TagsOverviewState {
         } else {
             self.selected.saturating_add(step).min(self.cells.len() - 1)
         };
+        self.select_cell(next)
+    }
+
+    fn select_cell(&mut self, next: usize) -> bool {
         if self.selected == next {
             return false;
         }
@@ -433,6 +440,7 @@ fn build_cells_with_ids(
             tag_index,
             output_number: None,
             windows: Vec::new(),
+            summary: Default::default(),
             occupied: false,
             urgent: false,
             active: (active_tags >> tag_index) & 1 != 0,
@@ -456,6 +464,11 @@ fn build_cells_with_ids(
             }
             if !floats_everywhere {
                 cell.occupied = true;
+                // A swallowed parent contributes to urgency, but should
+                // not inflate the number of windows the user can return to.
+                if !client.swallowed {
+                    cell.summary.count += 1;
+                }
                 // Like the status bar's urgent mask: the window's hidden or
                 // swallowed state is irrelevant — a minimized window still
                 // demands attention.
@@ -1096,7 +1109,8 @@ impl Jwm {
 
     /// Snapshot all unlocked outputs and open on the selected monitor.
     pub(super) fn tags_overview_state(&self, mon_key: MonitorKey) -> TagsOverviewState {
-        let tags_length = CONFIG.load().tags_length();
+        let config = CONFIG.load();
+        let tags_length = config.tags_length();
         let mut desktop = TagsOverviewState {
             monitor: Some(mon_key),
             ..TagsOverviewState::empty()
@@ -1109,12 +1123,29 @@ impl Jwm {
                 continue;
             };
             let g = &output.geometry;
-            let local = TagsOverviewState::new(
+            let mut local = TagsOverviewState::new(
                 &self.tags_overview_frames(monitor, &mut desktop.client_keys),
                 output.get_active_tags(),
                 [g.w_x, g.w_y, g.w_w, g.w_h],
                 tags_length,
             );
+            for (cell, ids) in local.cells.iter_mut().zip(&local.window_ids) {
+                if cell.summary.count == 0 {
+                    continue;
+                }
+                // Use the same stacking order as pointer picking. A sticky
+                // panel over the workspace must not name every destination.
+                if let Some(client) = ids.iter().rev().find_map(|id| {
+                    let client = self.state.clients.get(*desktop.client_keys.get(id)?)?;
+                    (!client.state.is_sticky
+                        && client.state.tags & config.tagmask() != config.tagmask())
+                    .then_some(client)
+                }) {
+                    let name =
+                        super::switcher::card_application_label(&client.class, &client.instance);
+                    cell.summary.application = (!name.is_empty()).then(|| name.into());
+                }
+            }
             let offset = desktop.cells.len();
             desktop.output_geometry.push((
                 monitor,
@@ -1411,6 +1442,64 @@ mod tests {
                 .is_none()
         );
         assert_eq!(jwm.state.clients[key].state.tags, 1);
+    }
+
+    #[test]
+    fn workspace_summaries_and_tab_follow_local_windows_across_unlocked_outputs() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        let editor = attach_window(&mut jwm, left, 41);
+        jwm.state.clients[editor].class = "Notes".into();
+        jwm.state.clients[editor].name = "Private document".into();
+        let hidden = attach_window(&mut jwm, left, 42);
+        jwm.state.clients[hidden].state.is_hidden = true;
+        let parent = attach_window(&mut jwm, left, 43);
+        jwm.state.clients[parent].state.is_swallowed = true;
+        let sticky = attach_window(&mut jwm, left, 44);
+        jwm.state.clients[sticky].state.is_sticky = true;
+        let everywhere = attach_window(&mut jwm, left, 45);
+        jwm.state.clients[everywhere].state.tags = u32::MAX;
+        let music = attach_window(&mut jwm, right, 46);
+        jwm.state.clients[music].state.tags = 4;
+        jwm.state.clients[music].state.is_hidden = true;
+        let mut grid = jwm.tags_overview_state(left);
+        assert_eq!(grid.cells[0].summary.count, 2);
+        assert_eq!(grid.cells[0].summary.application.as_deref(), Some("Notes"));
+        assert_eq!(grid.cells[1].summary.count, 0);
+        assert!(grid.cycle_occupied(false));
+        assert_eq!(grid.targets[grid.selected], (right, 2));
+        assert_eq!(grid.cells[grid.selected].summary.count, 1);
+        assert!(grid.cells[grid.selected].summary.application.is_none());
+        assert!(grid.cycle_occupied(false));
+        assert_eq!(grid.selected, 0);
+        assert!(grid.cycle_occupied(true));
+        assert_eq!(grid.targets[grid.selected], (right, 2));
+        jwm.lock_monitor(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        let mut filtered = jwm.tags_overview_state(left);
+        assert!(!filtered.cycle_occupied(false));
+        assert!(!filtered.selection_explicit);
+    }
+
+    #[test]
+    fn occupied_cycle_preserves_held_gestures_and_an_untouched_peek() {
+        let mut grid = TagsOverviewState::new(&[], 1, WORK, 4);
+        assert!(!grid.cycle_occupied(true));
+        assert!(!grid.selection_explicit);
+        grid.cells[3].occupied = true;
+        grid.pending = Some(PendingCellPress {
+            cell: 0,
+            window: Some(1),
+            dragging: true,
+        });
+        assert!(!grid.cycle_occupied(false));
+        assert_eq!(grid.selected, 0);
+        grid.pending = None;
+        assert!(grid.cycle_occupied(false));
+        assert_eq!(grid.selected, 3);
+        assert!(grid.selection_explicit);
     }
 
     #[test]
@@ -2221,7 +2310,7 @@ mod tests {
     #[test]
     fn caption_names_only_a_live_drop_target_and_distinguishes_the_current_view() {
         let mut state = TagsOverviewState::new(&[win_frame(7, 1, WORK)], 1, WORK, 9);
-        assert_eq!(state.caption(), "Workspace 1  ·  Current");
+        assert_eq!(state.caption(), "Workspace 1  ·  Current  ·  1 window");
         state.pending = Some(PendingCellPress {
             cell: 0,
             window: Some(7),

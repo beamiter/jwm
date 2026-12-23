@@ -353,6 +353,9 @@ impl Jwm {
         }
 
         self.refresh_launcher_window_location(client_key);
+        // A late WM_CLASS may supply or replace a workspace's application
+        // label without changing window geometry or triggering an arrange.
+        self.refresh_tags_overview();
         // A selected client's title icon and a hidden client's Dock identity
         // both derive from this field. Toolkits may publish WM_CLASS after
         // mapping, so refresh either projection immediately rather than
@@ -585,6 +588,39 @@ mod tests {
     use super::allowed_actions_for;
     use crate::Jwm;
     use crate::backend::api::AllowedAction;
+
+    #[test]
+    fn late_class_change_refreshes_the_open_workspace_label() {
+        use crate::backend::common_define::WindowId;
+        use crate::core::models::WMClient;
+        use crate::jwm::features::monitor_lock::test_support::LockSpyBackend;
+        use crate::jwm::types::WMArgEnum;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let monitor = jwm.state.monitor_order[0];
+        jwm.state.sel_mon = Some(monitor);
+        let mut client = WMClient::new(WindowId::from_raw(41));
+        client.mon = Some(monitor);
+        client.class = "Initial".into();
+        client.state.tags = 1;
+        client.geometry.w = 300;
+        client.geometry.h = 200;
+        let key = jwm.insert_client(client);
+        jwm.attach_to_monitor(key, monitor);
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        let label = |jwm: &Jwm| {
+            jwm.features.system_ui.tags_overview().unwrap().cells[0]
+                .summary
+                .application
+                .clone()
+        };
+        assert_eq!(label(&jwm).as_deref(), Some("Initial"));
+        jwm.handle_class_change(&mut backend, key).unwrap();
+        assert_eq!(label(&jwm).as_deref(), Some("App"));
+        assert!(jwm.system_ui_dirty);
+    }
 
     #[test]
     fn normal_hints_change_refreshes_allowed_actions() {

@@ -7330,29 +7330,17 @@ impl WaylandCompositor {
         let config = crate::config::CONFIG.load();
         let description = config.system_ui_font();
         let text_size = crate::backend::compositor_font::ui_font_pixel_size(description);
-        let inks = [ui.item_ink, ui.hint_ink];
+        let style = geometry.label_style(description, text_size, ui);
         let drawn = grid.cells.len().min(geometry.cells.len());
-        let label_cells = || {
-            grid.cells[..drawn]
-                .iter()
-                .map(|content| (content.tag_index, content.output_number, content.occupied))
-        };
-        if !self
-            .tags_grid_labels_key
-            .matches(description, text_size, &inks, label_cells())
-        {
+        let cells = &grid.cells[..drawn];
+        if !self.tags_grid_labels_key.matches(style, cells) {
             unsafe { self.clear_tags_grid_labels(gl) };
             let mut baked = 0usize;
-            for (index, content) in grid.cells[..drawn].iter().enumerate() {
-                let color = if content.occupied {
-                    ui.item_ink
-                } else {
-                    ui.hint_ink
-                };
-                let text = content.display_label();
-                if let Some((tex, w, h)) =
-                    unsafe { rasterize_toast_text(gl, &text, description, text_size, color) }
-                {
+            for (index, content) in cells.iter().enumerate() {
+                let text = style.text(content);
+                if let Some((tex, w, h)) = unsafe {
+                    rasterize_toast_text(gl, &text, description, style.size, style.ink(content))
+                } {
                     self.tags_grid_labels.push((index, tex, w, h));
                     baked += 1;
                 }
@@ -7361,8 +7349,7 @@ impl WaylandCompositor {
             // came back empty is retried next frame — the cleared key already
             // matches nothing — rather than cached as permanently unlabeled.
             if baked == drawn {
-                self.tags_grid_labels_key
-                    .refresh(description, text_size, inks, label_cells());
+                self.tags_grid_labels_key.refresh(style, cells);
             }
         }
 
@@ -7435,15 +7422,12 @@ impl WaylandCompositor {
             for (index, cell) in geometry.cells.iter().enumerate() {
                 let selected = index == grid.selected;
                 let scale = if selected {
-                    film::selected_scale(cell.cell)
+                    grid_layout::selected_scale(cell.cell)
                 } else {
                     1.0
                 };
-                let pivot = film::center(cell.cell);
-                let cell_rect = film::scaled_about(cell.cell, pivot, scale);
-                let frame = film::scaled_about(cell.frame, pivot, scale);
+                let (cell_rect, frame) = grid_layout::presented_cell(cell, selected);
                 let cr = film::cell_radius(cell_rect[2], cell_rect[3]);
-                let wr = film::window_radius(frame[2], frame[3]);
                 let lw = film::line_width(frame[2], frame[3]);
 
                 self.sysui_fill_rounded(
@@ -7480,30 +7464,12 @@ impl WaylandCompositor {
                         scene_linear,
                     );
                 }
-                // The frame's border sits above the cell's content, so a live
-                // thumbnail ends exactly at the frame edge.
-                self.sysui_stroke_rounded(
-                    gl,
-                    frame[0],
-                    frame[1],
-                    frame[2],
-                    frame[3],
-                    wr,
-                    lw * scale,
-                    UiPalette::faded(ink, 0.6),
-                );
                 if live.is_none() {
                     for window in &content.windows {
                         let rect = film::window_rect(frame, *window);
-                        self.sysui_stroke_rounded(
+                        self.paint_panel_control(
                             gl,
-                            rect[0],
-                            rect[1],
-                            rect[2],
-                            rect[3],
-                            film::window_radius(rect[2], rect[3]),
-                            film::line_width(rect[2], rect[3]) * scale,
-                            ink,
+                            grid_layout::silhouette(rect, ink, accent, selected),
                         );
                     }
                 }
@@ -7631,13 +7597,12 @@ impl WaylandCompositor {
                     continue;
                 };
                 let scale = if *index == grid.selected {
-                    film::selected_scale(cell.cell)
+                    grid_layout::selected_scale(cell.cell)
                 } else {
                     1.0
                 };
-                let pivot = film::center(cell.cell);
-                let cell_rect = film::scaled_about(cell.cell, pivot, scale);
-                let [tx, ty] = grid_layout::label_origin(cell, cell_rect, scale);
+                let (cell_rect, _) = grid_layout::presented_cell(cell, scale > 1.);
+                let [tx, ty] = grid_layout::label_origin(cell, cell_rect, scale).map(f32::round);
                 let max_w = grid_layout::label_max_width(cell_rect, scale);
                 gl.Uniform4f(text_rect, tx, ty, (*w as f32).min(max_w), *h as f32);
                 gl.BindTexture(ffi::TEXTURE_2D, *tex);
@@ -7659,7 +7624,10 @@ impl WaylandCompositor {
                     Some([x, y]) => (x, y),
                     // The caption is centred on the grid rather than aligned
                     // to the panel's text column.
-                    None => (caption[0] - w as f32 * 0.5, caption[1] - h as f32 * 0.5),
+                    None => (
+                        (caption[0] - w as f32 * 0.5).round(),
+                        (caption[1] - h as f32 * 0.5).round(),
+                    ),
                 };
                 gl.Uniform4f(text_rect, tx, ty, w as f32, h as f32);
                 gl.BindTexture(ffi::TEXTURE_2D, tex);
@@ -8549,8 +8517,17 @@ impl WaylandCompositor {
             let field = panel_text::SearchField::new(&layout, overlay, &style, query, trailing);
             let buttons =
                 panel::PreviewButtons::layout([x, y, panel_w, panel_h], &layout, button_sizes);
+            let tabs = overlay
+                .launcher_tabs
+                .and_then(|tabs| tabs.place(card, &layout, raw_sizes.title));
+            if let Some(tabs) = tabs {
+                for control in tabs.controls(&style, self.system_ui_buttons) {
+                    self.paint_panel_control(gl, control);
+                }
+            }
             self.system_ui_hit_geometry = Some(
                 panel::HitGeometry::new([x, y, panel_w, panel_h], &layout, overlay.items.len())
+                    .with_launcher_tabs(tabs)
                     .with_query_clear(field.clear)
                     .with_preview_buttons(buttons)
                     .with_side_preview(preview_frame),

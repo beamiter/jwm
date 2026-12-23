@@ -187,11 +187,19 @@ pub(crate) fn invalidations(
 ) -> (bool, bool) {
     match (old, new) {
         (Some(old), Some(new)) => {
+            // The overview fits its header and footer to the grid width.
+            // Individual workspace labels have their own texture cache.
+            let grid_shape = |ui: &SystemUiOverlay| {
+                ui.tags_grid
+                    .as_ref()
+                    .map(|grid| (grid.cells.len(), grid.cols))
+            };
             let full = viewport_changed
                 || old.title != new.title
                 || old.query != new.query
                 || old.query_prompt != new.query_prompt
                 || old.picker != new.picker
+                || old.launcher_tabs != new.launcher_tabs
                 || old.snap_assist != new.snap_assist
                 || old.switcher_can_restore_pair != new.switcher_can_restore_pair
                 || old.switcher != new.switcher
@@ -203,6 +211,7 @@ pub(crate) fn invalidations(
                 || old.row_details != new.row_details
                 || old.preview_actions != new.preview_actions
                 || old.hub_grid != new.hub_grid
+                || grid_shape(old) != grid_shape(new)
                 || old.notices().map(|b| (&b.metrics, &b.rows))
                     != new.notices().map(|b| (&b.metrics, &b.rows))
                 || old.items != new.items
@@ -279,10 +288,21 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             (size * 1.1).round(),
             (size * 0.9).round().max(14.0),
         )
+    } else if overlay.tags_grid.is_some() {
+        (
+            (size * 1.28).round().min(26.),
+            size,
+            (size * 0.94).round().min(20.),
+        )
     } else {
         (size, size, size)
     };
     let mut content_width = panel::max_content_width(viewport[2]);
+    if let Some(grid) = &overlay.tags_grid {
+        let geo = super::tags_grid::grid_geometry(viewport, grid.cells.len(), grid.cols);
+        let inset = geo.title[0] - geo.panel[0];
+        content_width = (geo.panel[2] - 2. * inset).floor() as u32;
+    }
     if let Some((width, _)) = activities::metrics(overlay, viewport, size) {
         content_width = width as u32;
     }
@@ -304,7 +324,17 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             0
         });
     let fit = |s: &str, px: f32, width: u32| font::fit_ui_text_lines(s, &description, px, width);
-    let title = fit(&overlay.title, title_size, content_width);
+    let title_width = overlay
+        .notices()
+        .map_or(content_width, |board| board.metrics.title_width());
+    let mut scope_labels = overlay
+        .launcher_tabs
+        .and_then(|tabs| picker::scope_labels(tabs, &description, scale, ui));
+    let title = if scope_labels.is_some() {
+        String::new()
+    } else {
+        fit(&overlay.title, title_size, title_width)
+    };
     let query = overlay.query.clone();
     let trailing = if query.as_deref() == Some("")
         && !overlay.locked
@@ -409,13 +439,17 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     let hint = if (overlay.picker == Some(crate::backend::api::SystemUiPicker::Clipboard)
         && overlay.hint.starts_with("Ctrl+Tab "))
         || overlay.notices().is_some()
+        || overlay.tags_grid.is_some()
+        || overlay.launcher_tabs.is_some()
     {
         // Show only complete commands. A clipped bulk-delete label can lose
         // the distinction between keeping pins and clearing all history.
         let mut text = overlay.hint.as_str();
         while font::measure_ui_text_width(text, &description, hint_size) > content_width {
-            let gap = if overlay.notices().is_some() {
+            let gap = if overlay.notices().is_some() || overlay.tags_grid.is_some() {
                 "    "
+            } else if overlay.launcher_tabs.is_some() {
+                "   "
             } else {
                 "  "
             };
@@ -441,7 +475,11 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     .chain(buttons)
     .enumerate()
     .map(move |(slot, (text, px, ink, pitch))| {
-        if slot == 2
+        if slot == 0
+            && let Some(bitmap) = scope_labels.take()
+        {
+            bitmap
+        } else if slot == 2
             && let Some(bitmap) = grid_bitmap.take()
         {
             bitmap
@@ -462,6 +500,34 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
 mod tests {
     use super::*;
     use crate::backend::api::SystemUiListViewport;
+
+    #[test]
+    fn workspace_text_refits_on_grid_shape_changes_only() {
+        use crate::backend::api::{TagsGrid, TagsGridCell};
+
+        let old = SystemUiOverlay {
+            title: "Workspaces".into(),
+            hint: "Arrows  select    Tab  occupied".into(),
+            tags_grid: Some(TagsGrid {
+                cells: vec![TagsGridCell::default(); 9],
+                cols: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut new = old.clone();
+        let changed = |ui: &SystemUiOverlay| invalidations(Some(&old), Some(ui), false).0;
+        let grid = new.tags_grid.as_mut().unwrap();
+        grid.selected = 1;
+        grid.cells[1].summary.application = Some("Notes".into());
+        assert!(!changed(&new));
+        new.tags_grid.as_mut().unwrap().cols = 4;
+        assert!(changed(&new));
+        let grid = new.tags_grid.as_mut().unwrap();
+        grid.cols = 3;
+        grid.cells.push(TagsGridCell::default());
+        assert!(changed(&new));
+    }
 
     #[test]
     fn field_hit_follows_the_visible_icon_including_during_opening() {

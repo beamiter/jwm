@@ -44,6 +44,20 @@ searches the complete catalog, and `apps:` lists both sources.
 
 ## Search scopes
 
+Choose **All**, **Apps**, **Windows**, **Settings**, **Scenes** or **Sessions**
+above the search field. Press `Ctrl+Tab` to move forward and `Ctrl+Shift+Tab`
+to move back. Regular `Tab` still moves between results. For example, type
+`Firefox` and choose **Windows** to switch to an existing browser window.
+Choose **Apps** to look for the application instead. Switching scopes keeps
+the words you typed, updates the editable prefix and returns to the first
+result. Press `Enter` to activate it.
+
+On narrow screens the arrows beside the current scope cycle through the same
+choices. If even that control won't fit, the keyboard shortcuts still work.
+You can change scopes with an empty result list. A switch that would exceed
+the 256-character input limit leaves your query intact. Commands, calculations
+and the separate restore picker keep their own controls.
+
 | Query | Results |
 | --- | --- |
 | `apps: studio visual` or `应用：studio visual` | Applications only, even if the first word names an executable |

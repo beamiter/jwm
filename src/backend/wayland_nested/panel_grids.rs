@@ -122,7 +122,8 @@ pub(super) fn draw(
             // Live elements are inserted between this scene and foreground().
             let ink = if content.occupied { line } else { dim };
             for window in &content.windows {
-                outline(canvas, film::window_rect(frame, *window), ink);
+                let rect = film::window_rect(frame, *window);
+                canvas.control(tags_grid::silhouette(rect, ink, accent, selected));
             }
         }
     }
@@ -143,6 +144,7 @@ pub(super) fn foreground(
     let config = crate::config::CONFIG.load();
     let description = config.system_ui_font();
     let font_size = crate::backend::compositor_font::ui_font_pixel_size(description);
+    let style = geo.label_style(description, font_size, ui);
     let target = grid.drag.as_ref().and_then(|drag| drag.target);
     for (i, cell) in geo.cells.iter().enumerate() {
         let Some(content) = grid.cells.get(i) else {
@@ -150,20 +152,11 @@ pub(super) fn foreground(
         };
         let selected = i == grid.selected;
         let scale = if selected {
-            film::selected_scale(cell.cell)
+            tags_grid::selected_scale(cell.cell)
         } else {
             1.
         };
-        let (rect, frame) = tags_grid::presented_cell(cell, selected);
-        let ink = UiPalette::ink(
-            if content.occupied {
-                ui.item_ink
-            } else {
-                ui.hint_ink
-            },
-            0.48,
-        );
-        outline(canvas, frame, ink);
+        let (rect, _) = tags_grid::presented_cell(cell, selected);
 
         // The persistent current-workspace mark sits inside the cell. The
         // keyboard selection stays outside, so the two remain distinguishable.
@@ -196,25 +189,15 @@ pub(super) fn foreground(
             canvas.round(dot, dot[2] * 0.5, config.behavior().attention_color, None);
         }
         let [x, y] = tags_grid::label_origin(cell, rect, scale);
-        let budget = tags_grid::label_max_width(rect, scale).floor().max(0.) as u32;
-        let px = (font_size * scale).min((frame[1] - y).max(1.) * 0.75);
-        let text = crate::backend::compositor_font::fit_ui_text(
-            &content.display_label(),
-            description,
-            px,
-            budget,
-        );
         let bitmap = crate::backend::compositor_font::render_ui_text_to_rgba(
-            &text,
+            &style.text(content),
             description,
-            px,
-            if content.occupied {
-                ui.item_ink
-            } else {
-                ui.hint_ink
-            },
+            style.size,
+            style.ink(content),
         );
-        canvas.bitmap(bitmap, x, y);
+        if bitmap.1 as f32 <= tags_grid::label_max_width(rect, scale) {
+            canvas.bitmap(bitmap, x.round(), y.round());
+        }
     }
     if let Some((source, destination)) = tags_grid::drag_frames(grid, geo) {
         canvas.shape(

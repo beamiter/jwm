@@ -1388,6 +1388,9 @@ pub struct SwitcherCard {
     /// One-based position among this application's eligible snapshot rows.
     pub ordinal: usize,
     pub count: usize,
+    /// Opaque, page-local identity for cards reachable with the same-app
+    /// shortcut. Never infer membership from a shortened display name.
+    pub cycle_group: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1431,6 +1434,8 @@ pub struct SystemUiOverlay {
     /// screen.
     pub scroll: Option<ScrollWindow>,
     pub picker: Option<SystemUiPicker>,
+    /// Search scopes stay reachable even when the selected provider has no rows.
+    pub launcher_tabs: Option<LauncherTabs>,
     /// The keyboard switcher shares the list's visible indices and actions.
     pub switcher: Option<SwitcherCards>,
     pub snap_assist: Option<SnapAssist>,
@@ -1580,11 +1585,13 @@ impl PreviewAction {
 }
 
 pub use crate::backend::compositor_common::system_ui_panel::notices::NoticeButton;
+pub use crate::backend::compositor_common::system_ui_panel::scopes::{LauncherScope, LauncherTabs};
 
 /// Buttons live outside the scrolling rows. Their identities are stable
 /// across scaling and independent of the keyboard selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemUiButton {
+    LauncherScope(LauncherScope),
     SnapRatio(u8),
     Notice(NoticeButton),
     QueryClear,
@@ -1618,6 +1625,7 @@ impl SystemUiButtonState {
 /// without moving any policy into a renderer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SystemUiHitTarget {
+    LauncherScope(LauncherScope),
     SnapRatio(u8),
     /// No system-UI frame has been painted yet (or this backend has no
     /// compositor hit map). Input should be left untouched.
@@ -1651,6 +1659,7 @@ impl SystemUiHitTarget {
         match self {
             Self::SnapRatio(ratio) => Some(SystemUiButton::SnapRatio(ratio)),
             Self::QueryClear => Some(SystemUiButton::QueryClear),
+            Self::LauncherScope(scope) => Some(SystemUiButton::LauncherScope(scope)),
             Self::Notice(button) => Some(SystemUiButton::Notice(button)),
             Self::PreviewAction(action) => Some(SystemUiButton::Preview(action)),
             _ => None,
@@ -1659,6 +1668,16 @@ impl SystemUiHitTarget {
 }
 
 impl SystemUiOverlay {
+    /// A provider change updates the heading inside the same launcher.
+    /// Keep its width floor so a click never moves the other scope tabs.
+    pub(crate) fn panel_identity(&self) -> &str {
+        if self.launcher_tabs.is_some() {
+            "JWM launcher"
+        } else {
+            &self.title
+        }
+    }
+
     pub(crate) fn switcher_geometry(
         &self,
         viewport: [f32; 4],
@@ -1984,6 +2003,9 @@ pub struct TagsGridCell {
     /// Window outlines in `0.0..=1.0` of the cell's exposed frame, back to
     /// front.
     pub windows: Vec<[f32; 4]>,
+    /// Local window count and frontmost outlined application. The summary
+    /// never contains document titles or pixels from parked windows.
+    pub summary: TagsGridSummary,
     /// The tag holds windows at all, minimized and swallowed ones included —
     /// which `windows` cannot say, because those draw no outline.
     pub occupied: bool,
@@ -1993,6 +2015,12 @@ pub struct TagsGridCell {
     pub urgent: bool,
     /// The tag is currently visible on the monitor.
     pub active: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TagsGridSummary {
+    pub count: usize,
+    pub application: Option<std::sync::Arc<str>>,
 }
 
 impl TagsGridCell {

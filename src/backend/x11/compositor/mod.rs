@@ -307,25 +307,7 @@ impl<T> CompositorConnection for T where
 {
 }
 
-/// Everything the tags-grid cell labels' pixels are made of. The digit comes
-/// from the tag index and the ink from `occupied`, so the cell sequence
-/// covers the content; the font description and its pixel size cover a font
-/// change; the two inks cover a theme change under a grid that is still open
-/// (the palette is read at raster time, and `apply_config` cannot reach a
-/// cache it does not know about). Nothing else scales the labels: they are
-/// drawn at their raster size, and only their origin follows the selected
-/// cell's lift.
-#[derive(PartialEq)]
-pub(crate) struct TagsGridLabelKey {
-    /// `(tag_index, occupied)` for every cell, in grid order.
-    cells: Vec<(usize, Option<i32>, bool)>,
-    font: String,
-    /// Pixel size as bits, so a degenerate (NaN) size still compares equal to
-    /// itself instead of missing the cache on every single frame.
-    size_bits: u32,
-    item_ink: [u8; 4],
-    hint_ink: [u8; 4],
-}
+use crate::backend::compositor_common::tags_grid::TagsGridLabelKey;
 
 /// Cached textures for one toast card: title/body in fixed slots, plus one
 /// label texture per action button.

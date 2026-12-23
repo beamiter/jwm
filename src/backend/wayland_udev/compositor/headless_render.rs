@@ -10421,8 +10421,8 @@ fn wayland_launcher_window_detail_updates_at_fractional_scale_without_replacing_
     };
     use crate::backend::{
         api::{
-            PickerDetail, ScrollWindow, SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiPicker,
-            SystemUiViewport,
+            LauncherScope, LauncherTabs, PickerDetail, ScrollWindow, SystemUiHitTarget as Hit,
+            SystemUiOverlay, SystemUiPicker, SystemUiViewport,
         },
         common_define::WindowId,
     };
@@ -10444,7 +10444,17 @@ fn wayland_launcher_window_detail_updates_at_fractional_scale_without_replacing_
             compositor.install_minimized_snapshot_for_tests(id, texture, 128, 96);
             compositor.minimized_windows.insert(id);
         }
+        let config = crate::config::CONFIG.load();
+        let font = config.system_ui_font();
+        let tabs = LauncherTabs::new(
+            LauncherScope::Windows,
+            W as f32 / SCALE,
+            font,
+            crate::backend::compositor_font::ui_font_pixel_size(font),
+        )
+        .unwrap();
         let mut overlay = SystemUiOverlay {
+            launcher_tabs: Some(tabs),
             title: "Launcher".into(),
             query: Some("windows: preview".into()),
             query_prompt: Some("Search"),
@@ -10504,6 +10514,15 @@ fn wayland_launcher_window_detail_updates_at_fractional_scale_without_replacing_
         let card = IslandDock::for_bar(None, viewport).contained_rect(width, height, 0.);
         let layout = panes.layout(card, &raw, &overlay, overlay.selected);
         let detail = layout.detail_frame.expect("launcher detail pane");
+        for (scope, _, [x, y, w, h]) in tabs.buttons(layout.title) {
+            assert_eq!(
+                compositor.system_ui_hit_test(
+                    f64::from((x + w * 0.5) * SCALE),
+                    f64::from((y + h * 0.5) * SCALE),
+                ),
+                Hit::LauncherScope(scope)
+            );
+        }
         assert_eq!(
             compositor.system_ui_hit_test(
                 f64::from((detail[0] + detail[2] * 0.5) * SCALE),
@@ -10608,6 +10627,8 @@ fn wayland_notice_actions_keep_list_texture_at_fractional_scale() {
         searching: false,
         grouped: false,
         confirming: false,
+        urgent: 0,
+        actionable: 1,
         message: String::new(),
     };
     let mut overlay = SystemUiOverlay {
@@ -10662,17 +10683,21 @@ fn wayland_notice_actions_keep_list_texture_at_fractional_scale() {
         let before = render(&mut compositor);
         let cached = compositor.sysui_textures[2];
         let mut targets = [None, None];
+        let mut filter = false;
         for y in 0..H {
             for x in 0..W {
-                if let Hit::Notice(NoticeButton::Action(actual, index)) =
-                    compositor.system_ui_hit_test(x as f64, y as f64)
-                {
-                    if actual == id && index < 2 {
+                match compositor.system_ui_hit_test(x as f64, y as f64) {
+                    Hit::Notice(NoticeButton::Actionable) => filter = true,
+                    Hit::Notice(NoticeButton::Action(actual, index))
+                        if actual == id && index < 2 =>
+                    {
                         targets[index].get_or_insert((x, y));
                     }
+                    _ => {}
                 }
             }
         }
+        assert!(filter, "the Actions filter has its own hit region");
         let (x, y) = targets[0].expect("first action target");
         let (other, _) = targets[1].expect("second action target");
         let mut gap = false;
@@ -11130,6 +11155,7 @@ fn wayland_expose_transfer_paints_shelf_without_rebuilding_labels() {
         .map(|i| TagsGridCell {
             tag_index: i,
             output_number: Some(0),
+            summary: Default::default(),
             windows: Vec::new(),
             occupied: i == 0,
             urgent: false,

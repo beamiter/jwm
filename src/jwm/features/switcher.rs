@@ -409,14 +409,25 @@ fn card_label(value: &str, limit: usize) -> String {
     label.trim_end().to_owned()
 }
 
+fn application_name(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty() && !value.eq_ignore_ascii_case("unknown")).then_some(value)
+}
+
+/// Use the same fallback and single-line limit on every window card.
+pub(super) fn card_application_label(class: &str, instance: &str) -> String {
+    application_name(class)
+        .or_else(|| application_name(instance))
+        .map(|name| card_label(name, 80))
+        .unwrap_or_default()
+}
+
 /// Unknown applications each retain their own identity. Class and instance
 /// namespaces are distinct, matching the existing application switcher scope.
 fn card_application(class: &str, instance: &str, window: u64) -> String {
-    let class = class.trim();
-    let instance = instance.trim();
-    if !class.is_empty() && !class.eq_ignore_ascii_case("unknown") {
+    if let Some(class) = application_name(class) {
         format!("class:{}", class.to_ascii_lowercase())
-    } else if !instance.is_empty() && !instance.eq_ignore_ascii_case("unknown") {
+    } else if let Some(instance) = application_name(instance) {
         format!("instance:{}", instance.to_ascii_lowercase())
     } else {
         format!("window:{window}")
@@ -645,6 +656,61 @@ impl Jwm {
         }
     }
 
+    /// The ordinal badge and keyboard navigation must agree even after
+    /// retagging, a monitor lock or a client ID being reused.
+    fn live_switcher_application(&self, data: &RowData) -> Option<(ClientKey, String)> {
+        let &RowData::WindowSwitcher { window, client_key } = data else {
+            return None;
+        };
+        let key = self.live_switcher_client(window, client_key)?;
+        let client = &self.state.clients[key];
+        Some((
+            key,
+            card_application(&client.class, &client.instance, window),
+        ))
+    }
+
+    /// Walk peers of the highlighted card across the frozen MRU list.
+    /// Keep the full list in place so Tab immediately resumes normal browsing.
+    pub(crate) fn cycle_switcher_application(&mut self, backwards: bool) -> bool {
+        use super::system_ui::ListKind;
+        let SystemUiState::ListPanel {
+            kind:
+                ListKind::SwitcherCards {
+                    application_only: false,
+                    decision: None,
+                    ..
+                },
+            rows,
+            selected,
+            ..
+        } = &self.features.system_ui
+        else {
+            return false;
+        };
+        if self.features.snap_assist.is_some() || self.touchpad_switcher_active() {
+            return false;
+        }
+        let Some((_, origin)) = rows
+            .get(*selected)
+            .and_then(|row| self.live_switcher_application(&row.data))
+        else {
+            return false;
+        };
+        for step in 1..rows.len() {
+            let offset = if backwards { rows.len() - step } else { step };
+            let candidate = &rows[(*selected + offset) % rows.len()];
+            if self
+                .live_switcher_application(&candidate.data)
+                .is_some_and(|(_, app)| app == origin)
+            {
+                self.features.system_ui.move_selection(offset as isize);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Project the frozen MRU IDs into the existing visible slice. A stale
     /// managed instance receives an inert placeholder rather than another
     /// window's pixels, title or application identity.
@@ -655,46 +721,38 @@ impl Jwm {
             return None;
         }
         let (application_only, rows, visible) = self.features.system_ui.switcher_card_rows()?;
-        let mut counts = HashMap::<String, usize>::new();
-        let mut identities = Vec::with_capacity(rows.len());
-        for row in rows {
-            let identity = match row.data {
-                RowData::WindowSwitcher { window, client_key } => {
-                    self.live_switcher_client(window, client_key).map(|key| {
-                        let client = &self.state.clients[key];
-                        let app = card_application(&client.class, &client.instance, window);
-                        *counts.entry(app.clone()).or_default() += 1;
-                        (key, app)
-                    })
-                }
-                _ => None,
-            };
-            identities.push(identity);
-        }
-        let mut ordinals = HashMap::<&str, usize>::new();
-        let mut cards = Vec::with_capacity(visible.len());
-        for (index, identity) in identities.iter().enumerate() {
-            let ordinal = identity.as_ref().map_or(1, |(_, app)| {
-                let ordinal = ordinals.entry(app).or_default();
-                *ordinal += 1;
-                *ordinal
+        let cycle_shortcut = !application_only
+            && self.features.snap_assist.is_none()
+            && crate::jwm::input_handler::switcher_binding_step(
+                &self.key_bindings,
+                keys::KEY_grave,
+                self.features.window_switcher_mods,
+            )
+            .is_none();
+        // Assign each live application a small index. Count every row but
+        // retain just the visible identities and their one-based ordinals.
+        let mut groups = HashMap::new();
+        let mut counts = Vec::new();
+        let mut identities = Vec::with_capacity(visible.len());
+        for (index, row) in rows.iter().enumerate() {
+            let identity = self.live_switcher_application(&row.data).map(|(key, app)| {
+                let group = *groups.entry(app).or_insert_with(|| {
+                    counts.push(0);
+                    counts.len() - 1
+                });
+                counts[group] += 1;
+                (key, group, counts[group])
             });
-            if !visible.contains(&index) {
-                continue;
+            if visible.contains(&index) {
+                identities.push(identity);
             }
+        }
+        let mut cards = Vec::with_capacity(identities.len());
+        for identity in identities {
             let card = match identity {
-                Some((key, app)) => {
-                    let client = &self.state.clients[*key];
-                    let application = card_label(
-                        if client.class.trim().is_empty()
-                            || client.class.eq_ignore_ascii_case("unknown")
-                        {
-                            &client.instance
-                        } else {
-                            &client.class
-                        },
-                        80,
-                    );
+                Some((key, group, ordinal)) => {
+                    let client = &self.state.clients[key];
+                    let application = card_application_label(&client.class, &client.instance);
                     let title = card_label(&client.name, 200);
                     SwitcherCard {
                         window: Some(client.win),
@@ -710,7 +768,8 @@ impl Jwm {
                             .map(|mon| self.state.monitors[mon].num),
                         minimized: client.state.is_hidden,
                         ordinal,
-                        count: counts[app],
+                        count: counts[group],
+                        cycle_group: (cycle_shortcut && counts[group] > 1).then_some(group),
                     }
                 }
                 None => SwitcherCard {
@@ -721,6 +780,7 @@ impl Jwm {
                     minimized: false,
                     ordinal: 1,
                     count: 1,
+                    cycle_group: None,
                 },
             };
             cards.push(card);
@@ -764,17 +824,9 @@ impl Jwm {
             return Vec::new();
         };
         let origin = entries.remove(index);
-        let class = origin.class.trim();
-        let instance = origin.instance.trim();
-        entries.retain(|entry| {
-            if class.is_empty() {
-                !instance.is_empty()
-                    && entry.class.trim().is_empty()
-                    && entry.instance.trim().eq_ignore_ascii_case(instance)
-            } else {
-                entry.class.trim().eq_ignore_ascii_case(class)
-            }
-        });
+        let app = card_application(&origin.class, &origin.instance, origin.window);
+        entries
+            .retain(|entry| card_application(&entry.class, &entry.instance, entry.window) == app);
         // A single-window app has nowhere to switch. Avoid taking grabs
         // and leave the user's focus and MRU order exactly as they were.
         if !entries.is_empty() {
@@ -1436,6 +1488,9 @@ mod tests {
         assert!(ids(&jwm).is_empty());
         jwm.state.clients[origin].class.clear();
         assert_eq!(ids(&jwm), [4, 5]);
+        jwm.state.clients[origin].class = " unknown ".into();
+        assert_eq!(ids(&jwm), [4, 5]);
+        jwm.state.clients[classless].class = "Unknown".into();
         jwm.state.clients[origin].instance.clear();
         jwm.state.clients[classless].instance.clear();
         assert!(ids(&jwm).is_empty());
@@ -1609,6 +1664,9 @@ mod tests {
         assert_eq!(next.cards[0].window, None);
         assert_eq!(next.cards[0].title, "Unavailable window");
         assert!(next.cards[0].application.is_empty());
+        assert_eq!(next.cards[0].cycle_group, None);
+        assert!(!jwm.cycle_switcher_application(false));
+        assert_eq!(jwm.features.system_ui.selected_switcher_window(), Some(10));
         assert_eq!((next.cards[2].ordinal, next.cards[2].count), (1, 1));
         assert_eq!(next.cards.len(), 5);
         // Retag events invalidate every metadata path even without external
@@ -1778,6 +1836,15 @@ mod tests {
     fn card_labels_and_application_scope_are_bounded_and_unambiguous() {
         assert_eq!(card_label("  one\n two\tthree  ", 8), "one two");
         assert_eq!(card_label(&"é".repeat(300), 200).chars().count(), 200);
+        assert_eq!(card_application_label("unknown", " UNKNOWN "), "");
+        assert_eq!(card_application_label(" unknown ", "My\nApp"), "My App");
+        assert_eq!(card_application_label("Editor", "MyApp"), "Editor");
+        assert_eq!(
+            card_application_label(&"文".repeat(120), "")
+                .chars()
+                .count(),
+            80
+        );
         assert_eq!(
             card_application(" editor ", "ignored", 1),
             card_application("EDITOR", "other", 2)

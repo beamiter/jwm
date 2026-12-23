@@ -12,7 +12,7 @@
 //! and the window manager hit-test against it without any of them exchanging
 //! coordinates.
 
-use crate::backend::api::TagsGrid;
+use crate::backend::api::{TagsGrid, TagsGridCell, TagsGridSummary};
 use crate::backend::common_define::WindowId;
 use crate::backend::compositor_common::layout_strip::{self, Rect};
 use crate::backend::compositor_common::ui_theme;
@@ -46,6 +46,128 @@ pub struct TagsGridGeometry {
     /// The column count actually used (clamped to the cell count).
     pub cols: u32,
     pub rows: u32,
+}
+
+/// Every cell uses the same unlifted label budget. Changing the highlight
+/// moves the label without refitting text or uploading new textures.
+#[derive(Clone, Copy)]
+pub(crate) struct LabelStyle<'a> {
+    font: &'a str,
+    pub size: f32,
+    width: u32,
+    inks: [[u8; 4]; 2],
+}
+
+impl TagsGridGeometry {
+    pub(crate) fn label_style<'a>(
+        &self,
+        font: &'a str,
+        size: f32,
+        ui: &ui_theme::UiPalette,
+    ) -> LabelStyle<'a> {
+        let cell = &self.cells[0]; // grid_geometry always emits at least one cell
+        let height = cell.frame[1] - cell.cell[1] - cell.label_offset[1];
+        LabelStyle {
+            font,
+            size: size.min((height - 1.).max(1.)),
+            width: label_max_width(cell.cell, 1.).floor() as u32,
+            inks: [ui.item_ink, ui.hint_ink],
+        }
+    }
+}
+
+impl LabelStyle<'_> {
+    pub(crate) fn ink(&self, cell: &TagsGridCell) -> [u8; 4] {
+        self.inks[usize::from(!cell.occupied)]
+    }
+
+    /// Never truncate a workspace number to make room for an application
+    /// name. Narrow cells fall back to their original numeric label.
+    pub(crate) fn text(&self, cell: &TagsGridCell) -> String {
+        use crate::backend::compositor_font::{fit_ui_text, measure_ui_text_width};
+        let number = cell.display_label();
+        let count = cell.summary.count;
+        let Some(app) = &cell.summary.application else {
+            if count > 0 {
+                let unit = if count == 1 { "window" } else { "windows" };
+                let full = format!("{number}   {count} {unit}");
+                if measure_ui_text_width(&full, self.font, self.size) <= self.width {
+                    return full;
+                }
+            }
+            return number;
+        };
+        let suffix = if count > 1 {
+            format!("  +{}", count - 1)
+        } else {
+            String::new()
+        };
+        let fixed = format!("{number}   {suffix}");
+        let space = self
+            .width
+            .saturating_sub(measure_ui_text_width(&fixed, self.font, self.size));
+        let name = fit_ui_text(app, self.font, self.size, space);
+        if name.is_empty() || name == "…" {
+            return number;
+        }
+        format!("{number}   {name}{suffix}")
+    }
+}
+
+/// Only raster inputs belong here. Motion, selection, urgency and window
+/// outlines are composited separately. Compare borrowed inputs on hot frames.
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct TagsGridLabelKey {
+    font: String,
+    size_bits: u32,
+    width: u32,
+    inks: [[u8; 4]; 2],
+    cells: Vec<(usize, Option<i32>, bool, TagsGridSummary)>,
+}
+
+impl TagsGridLabelKey {
+    pub(crate) fn matches(&self, style: LabelStyle<'_>, cells: &[TagsGridCell]) -> bool {
+        self.font == style.font
+            && self.size_bits == style.size.to_bits()
+            && self.width == style.width
+            && self.inks == style.inks
+            && self.cells.len() == cells.len()
+            && self
+                .cells
+                .iter()
+                .zip(cells)
+                .all(|((tag, output, occupied, summary), cell)| {
+                    *tag == cell.tag_index
+                        && *output == cell.output_number
+                        && *occupied == cell.occupied
+                        && summary == &cell.summary
+                })
+    }
+
+    pub(crate) fn refresh(&mut self, style: LabelStyle<'_>, cells: &[TagsGridCell]) {
+        self.font.clear();
+        self.font.push_str(style.font);
+        self.size_bits = style.size.to_bits();
+        self.width = style.width;
+        self.inks = style.inks;
+        self.cells.clear();
+        self.cells.extend(cells.iter().map(|cell| {
+            (
+                cell.tag_index,
+                cell.output_number,
+                cell.occupied,
+                cell.summary.clone(),
+            )
+        }));
+    }
+
+    pub(crate) fn forget(&mut self) {
+        self.font.clear();
+        self.cells.clear();
+        self.width = 0;
+        self.size_bits = 0;
+        self.inks = [[0; 4]; 2];
+    }
 }
 
 /// Padding between the panel edge and its contents.
@@ -90,7 +212,7 @@ fn cell_gap(screen_w: f32) -> f32 {
     }
 }
 /// Band at the top of a cell holding the tag number.
-const LABEL_H: f32 = 20.0;
+const LABEL_H: f32 = 26.0;
 /// Inset between a cell's edge and its wireframe frame.
 const FRAME_PAD: f32 = 7.0;
 
@@ -191,7 +313,7 @@ pub fn grid_geometry(viewport: Rect, count: usize, cols: u32) -> TagsGridGeometr
         let frame_pad = FRAME_PAD
             .min(cell_w * 0.2)
             .min(((cell_h - label_h).max(0.0)) * 0.45);
-        let label_text = 14.0_f32.min(label_h * 0.7).max(1.0).min(label_h);
+        let label_text = 18.0_f32.min(label_h * 0.7).max(1.0).min(label_h);
         cells.push(GridCell {
             cell: [x, y, cell_w, cell_h],
             frame: [
@@ -218,19 +340,41 @@ pub fn grid_geometry(viewport: Rect, count: usize, cols: u32) -> TagsGridGeometr
     }
 }
 
-/// A cell's card and frame as they are presented. The selected cell is
-/// lifted by [`layout_strip::SELECTED_SCALE`] about its own centre — card,
-/// frame, wireframes and live thumbnails together — and that is exactly
-/// what both renderers draw. The hit-test has to read the same rectangles:
-/// against the unscaled ones every press on the lifted cell (which, since
-/// the hover moves the highlight, is the cell under the pointer) lands
-/// twelve percent off what the eye sees.
+/// Limit the lift in two dimensions. Even on the widest card, its edge
+/// moves only 5.2 px into the 10 px gutter, leaving the next number clear.
+pub(crate) fn selected_scale(cell: Rect) -> f32 {
+    layout_strip::selected_scale(cell).min(1.04)
+}
+
+/// Silhouettes mark actual windows. A full-size parked window should read
+/// differently from a vacant workspace, even without an application name.
+pub(crate) fn silhouette(
+    rect: Rect,
+    ink: [f32; 4],
+    accent: [f32; 4],
+    selected: bool,
+) -> super::system_ui_panel::Control {
+    use ui_theme::UiPalette;
+    super::system_ui_panel::Control {
+        rect,
+        radius: layout_strip::cell_radius(rect[2], rect[3]),
+        fill: if selected {
+            UiPalette::faded(accent, 0.18)
+        } else {
+            UiPalette::faded(ink, 0.15)
+        },
+        stroke: Some(UiPalette::faded(if selected { accent } else { ink }, 0.65)),
+    }
+}
+
+/// The card, window outlines, live thumbnails and hit targets all lift
+/// about the same centre.
 pub fn presented_cell(cell: &GridCell, selected: bool) -> (Rect, Rect) {
     if !selected {
         return (cell.cell, cell.frame);
     }
+    let scale = selected_scale(cell.cell);
     let pivot = layout_strip::center(cell.cell);
-    let scale = layout_strip::selected_scale(cell.cell);
     (
         layout_strip::scaled_about(cell.cell, pivot, scale),
         layout_strip::scaled_about(cell.frame, pivot, scale),
@@ -382,6 +526,127 @@ mod tests {
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
         a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    #[test]
+    fn tags_grid_label_key_covers_raster_inputs_but_ignores_motion() {
+        let style = LabelStyle {
+            font: "Sans 11",
+            size: 14.,
+            width: 180,
+            inks: [[200, 210, 220, 255], [110, 120, 130, 255]],
+        };
+        let cells = [
+            TagsGridCell {
+                occupied: true,
+                ..Default::default()
+            },
+            TagsGridCell {
+                tag_index: 1,
+                ..Default::default()
+            },
+        ];
+        let mut key = TagsGridLabelKey::default();
+        assert!(!key.matches(style, &cells));
+        key.refresh(style, &cells);
+        assert!(key.matches(style, &cells));
+        for changed in [
+            LabelStyle {
+                font: "Serif 11",
+                ..style
+            },
+            LabelStyle { size: 18., ..style },
+            LabelStyle { width: 90, ..style },
+            LabelStyle {
+                inks: [style.inks[0]; 2],
+                ..style
+            },
+            LabelStyle {
+                inks: [style.inks[1]; 2],
+                ..style
+            },
+        ] {
+            assert!(!key.matches(changed, &cells));
+        }
+        assert!(!key.matches(style, &cells[..1]));
+        for change in [
+            TagsGridCell {
+                tag_index: 4,
+                ..Default::default()
+            },
+            TagsGridCell {
+                tag_index: 1,
+                output_number: Some(2),
+                ..Default::default()
+            },
+            TagsGridCell {
+                tag_index: 1,
+                occupied: true,
+                ..Default::default()
+            },
+            TagsGridCell {
+                tag_index: 1,
+                summary: TagsGridSummary {
+                    count: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            TagsGridCell {
+                tag_index: 1,
+                summary: TagsGridSummary {
+                    application: Some("Notes".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            assert!(!key.matches(style, &[cells[0].clone(), change]));
+        }
+        let mut moving = cells.clone();
+        moving[0].windows.push([0.1, 0.1, 0.4, 0.4]);
+        moving[0].urgent = true;
+        moving[1].active = true;
+        assert!(key.matches(style, &moving));
+        let degenerate = LabelStyle {
+            size: f32::NAN,
+            ..style
+        };
+        key.refresh(degenerate, &cells);
+        assert!(key.matches(degenerate, &cells));
+        assert!(!key.matches(style, &cells));
+        key.forget();
+        assert!(!key.matches(degenerate, &cells));
+    }
+
+    #[test]
+    fn application_labels_keep_the_address_and_respect_the_badge_budget() {
+        use crate::backend::compositor_font::measure_ui_text_width;
+        let mut cell = TagsGridCell {
+            tag_index: 8,
+            output_number: Some(1),
+            summary: TagsGridSummary {
+                application: Some("Notes".into()),
+                count: 3,
+            },
+            ..Default::default()
+        };
+        let style = geom(9, 3).label_style("Sans 11", 16., ui_theme::palette());
+        assert_eq!(style.text(&cell), "2 · 9   Notes  +2");
+        cell.summary.application = Some("Calendar".repeat(12).into());
+        for width in [64, 88, 128, 220] {
+            let text = LabelStyle { width, ..style }.text(&cell);
+            assert!(text.starts_with("2 · 9"));
+            assert!(
+                measure_ui_text_width(&text, style.font, style.size) <= width,
+                "{text}"
+            );
+        }
+        assert_eq!(LabelStyle { width: 18, ..style }.text(&cell), "2 · 9");
+        cell.summary.application = None;
+        assert_eq!(style.text(&cell), "2 · 9   3 windows");
+        cell.summary.count = 0;
+        assert_eq!(style.text(&cell), "2 · 9");
     }
 
     fn dragging_grid() -> TagsGrid {
@@ -549,7 +814,7 @@ mod tests {
 
     #[test]
     fn the_selected_cell_is_hit_where_its_lift_draws_it() {
-        use crate::backend::compositor_common::layout_strip::{scaled_about, selected_scale};
+        use crate::backend::compositor_common::layout_strip::scaled_about;
 
         let g = geom(9, 4);
         let index = 5;
@@ -578,14 +843,11 @@ mod tests {
         assert_eq!(cell_at(&g, None, x, y), None, "unscaled: the gap");
         assert_eq!(cell_at(&g, Some(index), x, y), Some(index));
 
-        // The lifted card is on top of the neighbour it overhangs; past the
-        // card's own edge the neighbour answers again.
-        let neighbour = &g.cells[index - 1];
-        let nx = neighbour.cell[0] + neighbour.cell[2] - 1.0;
-        assert_eq!(cell_at(&g, None, nx, y), Some(index - 1));
-        assert!(card[0] <= nx, "the lift must reach into the neighbour");
-        assert_eq!(cell_at(&g, Some(index), nx, y), Some(index));
-        assert_eq!(cell_at(&g, Some(index), card[0] - 2.0, y), Some(index - 1));
+        // The outer focus ring fits between cells without hiding a label.
+        for (other, neighbour) in g.cells.iter().enumerate() {
+            let ring = [card[0] - 2., card[1] - 2., card[2] + 4., card[3] + 4.];
+            assert!(other == index || !rects_overlap(ring, neighbour.cell));
+        }
 
         // A wireframe on the lifted cell is hit at its drawn rectangle: the
         // left edge of a left-half window sits left of the unscaled frame.
@@ -610,7 +872,14 @@ mod tests {
         // cell `index - 1` is painted under it. Answering the selected cell
         // first would hand that strip — visibly the neighbour's card — to
         // the selected tag, and a press there would jump to the wrong tag.
-        let g = geom(9, 4);
+        // Exercise paint-order hit testing even when a custom grid has
+        // touching cards, unlike the normal layout with its 10 px gutter.
+        let mut g = geom(9, 4);
+        for (i, cell) in g.cells.iter_mut().enumerate() {
+            let offset = CELL_GAP * (i % 4) as f32;
+            cell.cell[0] -= offset;
+            cell.frame[0] -= offset;
+        }
         let index = 5;
         let (card, _) = presented_cell(&g.cells[index], true);
         let right = &g.cells[index + 1];

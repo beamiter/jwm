@@ -41,6 +41,8 @@ returns to the previous layout.
 The starting window and its peers must all qualify for the regular list.
 The switcher groups them by X11 class or Wayland app ID, ignoring ASCII
 case. When both lack a class it uses matching nonempty instance names.
+The placeholder `unknown` counts as missing in either field. Anonymous
+windows stay separate even when their titles match.
 With no focused window or no eligible peer, the shortcut leaves focus
 alone. The snapshot keeps its scope until the gesture ends, including
 when you use Tab, the wheel, or a custom switcher binding.
@@ -72,12 +74,29 @@ switcher panel. Pressing Tab while holding the modifier changes the
 highlight. Focus changes when the modifier is released or a selection is
 confirmed.
 
+### Jump between windows of the highlighted app
+
+While holding **Alt** in **Alt+Tab**, highlight any window and press the
+**backtick** key to jump to the next window of that app. Hold **Shift** to
+go back. For example, from a browser, tab to an editor and tap backtick
+to cycle through its documents, even on other pages. **Tab** continues
+through all windows from there. Release **Alt** to switch or press **Esc**
+to cancel.
+
+The jump skips unavailable windows and wraps in the original order. A
+single window stays selected. The switcher outlines the position labels
+of the highlighted app and its visible peers. If a custom switcher binding
+owns the backtick chord, that binding keeps its action and the panel omits
+the corresponding shortcut hint. Outside the panel, **Alt** plus backtick
+keeps its existing layout action.
+
 ## Window cards
 
 The keyboard switcher presents a horizontal page of window cards. The page
 contains up to five cards, adapting to the output width, density and font.
 A 740-pixel window normally fits three cards, while a narrow window or a
-large font can use one. The header shows the total window count. Home,
+large font can use one. The header shows the total window count and, for
+longer lists, the visible range, such as `6–10 / 14`. Home,
 End and the page keys reach entries beyond the current page.
 
 Cards keep the most-recently-used order, with the selected monitor first.
@@ -124,6 +143,7 @@ A failed restore also cancels the switch.
 | Key | Action |
 | --- | --- |
 | `Tab` / `Shift+Tab`, `Up` / `Down`, `Left` / `Right` | move the highlight, wrapping around both ends |
+| Backtick / Shift+Backtick in Alt+Tab | next / previous window of the highlighted app |
 | `Home` / `End` | jump to the newest / oldest window |
 | `Page Up` / `Page Down` | step by one visible page without wrapping |
 | displayed digit | highlight the window beside that number on the current page |

@@ -16,6 +16,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::backend::api::LauncherScope;
 use crate::backend::compositor_common::row_icons::WINDOW_ROW_GLYPH;
 use crate::core::models::{ClientKey, MonitorKey};
 
@@ -866,21 +867,39 @@ pub(super) fn parse_for_panel(query: &str) -> (QueryMode, Option<CalculationDeta
     parse_query_inner(query, true)
 }
 
-fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<CalculationDetails>) {
-    let trimmed = query.trim();
-    if let Some((prefix, rest)) = trimmed.split_once([':', '：']) {
-        let needle = || rest.trim().to_lowercase();
-        match prefix.to_ascii_lowercase().as_str() {
-            "apps" | "app" | "应用" => return (QueryMode::Apps(needle()), None),
-            "windows" | "window" | "窗口" => return (QueryMode::Windows(needle()), None),
-            "scenes" | "scene" | "场景" => return (QueryMode::Scenes(needle()), None),
-            "sessions" | "session" | "agent" | "会话" => {
-                return (QueryMode::Sessions(needle()), None);
-            }
-            "settings" | "setting" | "设置" => return (QueryMode::Settings(needle()), None),
-            _ => {}
-        }
+/// Split only the leading provider. Switching the scope of a search must
+/// preserve the user's case, field filters and trailing spaces.
+pub(super) fn query_scope(query: &str) -> (LauncherScope, &str) {
+    let trimmed = query.trim_start();
+    if let Some(rest) = trimmed.strip_prefix(WINDOWS_PREFIX) {
+        return (LauncherScope::Windows, rest);
     }
+    if let Some((prefix, rest)) = trimmed.split_once([':', '：']) {
+        let scope = match prefix.to_ascii_lowercase().as_str() {
+            "apps" | "app" | "应用" => LauncherScope::Apps,
+            "windows" | "window" | "窗口" => LauncherScope::Windows,
+            "scenes" | "scene" | "场景" => LauncherScope::Scenes,
+            "sessions" | "session" | "agent" | "会话" => LauncherScope::Sessions,
+            "settings" | "setting" | "设置" => LauncherScope::Settings,
+            _ => return (LauncherScope::All, query),
+        };
+        return (scope, rest);
+    }
+    (LauncherScope::All, query)
+}
+
+fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<CalculationDetails>) {
+    let (scope, rest) = query_scope(query);
+    let needle = || rest.trim().to_lowercase();
+    match scope {
+        LauncherScope::Apps => return (QueryMode::Apps(needle()), None),
+        LauncherScope::Windows => return (QueryMode::Windows(needle()), None),
+        LauncherScope::Scenes => return (QueryMode::Scenes(needle()), None),
+        LauncherScope::Sessions => return (QueryMode::Sessions(needle()), None),
+        LauncherScope::Settings => return (QueryMode::Settings(needle()), None),
+        LauncherScope::All => {}
+    }
+    let trimmed = query.trim();
     let mut steps = Vec::new();
     if let Some(value) = evaluate_expression(query, explain.then_some(&mut steps)) {
         let details =
@@ -890,11 +909,7 @@ fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<Calculati
     if let Some(response) = conversion::parse(trimmed, explain) {
         return response;
     }
-    let mode = match query.trim_start().strip_prefix(WINDOWS_PREFIX) {
-        Some(rest) => QueryMode::Windows(rest.trim().to_lowercase()),
-        None => QueryMode::Search(trimmed.to_lowercase()),
-    };
-    (mode, None)
+    (QueryMode::Search(trimmed.to_lowercase()), None)
 }
 
 /// A restriction applies only to its own field. A title containing the

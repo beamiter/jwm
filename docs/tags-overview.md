@@ -7,7 +7,7 @@ work with the remaining displays. The locked display's row, previews and
 drop targets return after unlock.
 
 The **Workspaces** panel shows a live view of each display's primary
-workspace. Other cells show window outlines. A short accent line marks the
+workspace. Other cells show tinted window outlines. A short accent line marks the
 current workspace, while an outer border follows the selection. On a single
 display the grid uses the fewest columns that preserve the row count for
 its aspect ratio. Nine workspaces on a typical laptop form a 3×3 grid.
@@ -30,6 +30,7 @@ like the other shell cards.
 | Key | Action |
 | --- | --- |
 | `Left` / `Right` / `Up` / `Down` | move the highlight through the grid |
+| `Tab` / `Shift+Tab` | highlight the next / previous occupied workspace across unlocked displays |
 | `Home` / `End` | jump to the first / last cell (no commit) |
 | `Page Up` / `Page Down` | jump by one grid row (no commit) |
 | `Return` / keypad `Enter` | open the chosen tag, or close an untouched overview without switching |
@@ -38,7 +39,11 @@ like the other shell cards.
 | `Esc` | cancel a held press or drag, otherwise close without switching |
 | `Alt+O` | close without switching (the key is a toggle) |
 
-Movement clamps at the grid's edges instead of wrapping, and `Down` from a
+Use `Tab` to browse workspaces with windows. From the last occupied
+workspace, `Tab` returns to the first. `Shift+Tab` wraps in reverse.
+Press `Enter` to switch or `Esc` to leave the view unchanged.
+
+Arrow keys stop at the grid's edges, and `Down` from a
 full row into an incomplete bottom row stays put — the highlight only ever
 sits on a real cell, so `Return` never surprises you. The digit keys work
 with modifiers held too: the panel holds the keyboard grab, so the global
@@ -88,9 +93,8 @@ Left/Right. Middle-click confirms the selection like `Return`.
   leaves the highlight where it is. The highlighted cell is drawn slightly
   lifted, and the hit-test reads it lifted too, so a press lands on the cell
   the eye sees rather than on the smaller rectangle underneath — including
-  the sliver of gap the lift now covers. Where the lift overhangs a
-  neighbour, the card painted last owns the pixel, which is again what is
-  drawn on top.
+  the sliver of gap the lift now covers. The focus ring leaves the
+  neighbouring workspace numbers visible.
 - Clicking a cell without dragging opens that tag and closes the overview.
 - Middle-click anywhere on the grab works like Enter: it opens the chosen
   tag or closes an untouched overview without switching.
@@ -115,6 +119,11 @@ Left/Right. Middle-click confirms the selection like `Return`.
 
 ## What the cells show
 
+- A label such as **2   Notes  +1** identifies workspace 2, the frontmost
+  local application and one more window. The caption below the grid gives
+  the total, including minimized windows. Sticky windows, windows on every
+  tag and swallowed parents are excluded from the count. Document titles
+  stay out of the labels. Narrow cells keep the workspace number first.
 - Each display's primary on-screen tag shows the windows' own textures
   scaled to their outlines. A clock or video updates directly in the grid.
   A window whose texture is unavailable keeps its outline. Parked windows

@@ -57,6 +57,36 @@ fn pair_restore_hint(release: &str, width: f32, font: &str, px: f32) -> String {
     "Shift+Enter both".into()
 }
 
+fn navigation_hint(release: &str, same_app: bool, width: f32, font: &str, px: f32) -> String {
+    let commit = if release.is_empty() || release == "Enter" {
+        "Enter".to_owned()
+    } else {
+        format!("Release {release}")
+    };
+    let fits = |text: &str| {
+        compositor_font::fit_ui_text(text, font, px, (width - 1.).max(0.) as u32) == text
+    };
+    if same_app {
+        for text in [
+            format!(
+                "{commit} to switch · Tab next · Shift+Tab previous · Backtick same app · Esc cancel"
+            ),
+            format!("{commit} to switch · Tab next · Backtick same app · Esc cancel"),
+            format!("{commit} · Backtick same app · Esc cancel"),
+        ] {
+            if fits(&text) {
+                return text;
+            }
+        }
+    }
+    let long = format!("{commit} to switch · Tab next · Shift+Tab previous · Esc cancel");
+    if fits(&long) {
+        long
+    } else {
+        format!("{commit} to switch · Esc to cancel")
+    }
+}
+
 fn label(
     surface: &mut Surface<'_>,
     text: &str,
@@ -110,6 +140,9 @@ pub(super) fn raster(
     let config = crate::config::CONFIG.load();
     let font = config.system_ui_font();
     let px = compositor_font::ui_font_pixel_size(font);
+    // Keep shortcut and position labels legible at the default density.
+    // The shared label helper still fits the text to short viewports.
+    let secondary = (px * 0.90).max(13.);
     let ui = ui_theme::palette();
     let [x, y, w, h] = geo.panel;
     let Some(mut surface) = Surface::new(w, h, font, scale) else {
@@ -143,8 +176,7 @@ pub(super) fn raster(
     let total = overlay
         .scroll
         .map_or(switcher.cards.len(), |scroll| scroll.total);
-    let count = if overlay.snap_assist.is_some()
-        && let Some(page) = overlay.scroll
+    let count = if let Some(page) = overlay.scroll
         && page.visible < total
     {
         let first = page.first + 1;
@@ -159,7 +191,7 @@ pub(super) fn raster(
     label(
         &mut surface,
         &count,
-        px * 0.80,
+        secondary,
         geo.counter,
         origin,
         ui.hint_ink,
@@ -175,18 +207,20 @@ pub(super) fn raster(
             "Tab chooses · [ ] ratio · Enter fills · Esc skips".into()
         }
     } else if overlay.switcher_can_restore_pair {
-        pair_restore_hint(release, geo.footer[2], font, (px * 0.78).max(12.))
-    } else if release.is_empty() || release == "Enter" {
-        "Enter to switch  ·  Esc to cancel".to_owned()
-    } else if geo.footer[2] < 550. {
-        format!("Release {release} to switch  ·  Esc to cancel")
+        pair_restore_hint(release, geo.footer[2], font, secondary)
     } else {
-        format!("Release {release} to switch  ·  Tab next  ·  Shift+Tab previous  ·  Esc cancel")
+        navigation_hint(
+            release,
+            switcher.cards.iter().any(|c| c.cycle_group.is_some()),
+            geo.footer[2],
+            font,
+            secondary,
+        )
     };
     label(
         &mut surface,
         &hint,
-        (px * 0.78).max(12.),
+        secondary,
         geo.footer,
         origin,
         ui.hint_ink,
@@ -220,7 +254,7 @@ pub(super) fn raster(
         label(
             &mut surface,
             title,
-            px * 0.94,
+            px * 1.05,
             card.title,
             origin,
             ui.item_ink,
@@ -229,7 +263,7 @@ pub(super) fn raster(
         label(
             &mut surface,
             location.as_deref().unwrap_or(app),
-            (px * 0.78).max(12.),
+            secondary,
             card.subtitle,
             origin,
             ui.hint_ink,
@@ -240,11 +274,11 @@ pub(super) fn raster(
             label(
                 &mut surface,
                 &ordinal,
-                (px * 0.76).max(12.),
+                secondary,
                 card.ordinal,
                 origin,
                 ui.hint_ink,
-                Align::Right,
+                Align::Center,
             );
         }
         if overlay.reserved_digits & (1 << card.index) == 0 {
@@ -252,7 +286,7 @@ pub(super) fn raster(
             label(
                 &mut surface,
                 &key,
-                (px * 0.74).max(12.),
+                secondary,
                 card.keycap,
                 origin,
                 ui.item_ink,
@@ -273,7 +307,7 @@ pub(super) fn raster(
             label(
                 &mut surface,
                 &letter,
-                (px * 0.78).max(12.),
+                secondary,
                 card.icon,
                 origin,
                 ui.item_ink,
@@ -290,7 +324,7 @@ pub(super) fn raster(
             label(
                 &mut surface,
                 state,
-                (px * 0.76).max(12.),
+                secondary,
                 rect,
                 origin,
                 ui.item_ink,
@@ -332,6 +366,7 @@ mod tests {
                         other_screen: None,
                         ordinal: 1,
                         count: 2,
+                        cycle_group: Some(0),
                         minimized: false,
                     },
                     SwitcherCard {
@@ -341,6 +376,7 @@ mod tests {
                         other_screen: Some(2),
                         ordinal: 2,
                         count: 2,
+                        cycle_group: None,
                         minimized: true,
                     },
                 ],
@@ -386,6 +422,40 @@ mod tests {
                 text
             );
         }
+    }
+
+    #[test]
+    fn switcher_navigation_hints_fit_without_dropping_the_commit_key() {
+        let font = "DejaVu Sans 11";
+        for (width, px) in [(280., 12.), (440., 16.), (920., 14.)] {
+            let text = navigation_hint("Super", true, width, font, px);
+            assert!(text.contains("Release Super") && text.contains("Esc"));
+            assert_eq!(
+                compositor_font::fit_ui_text(&text, font, px, width as u32),
+                text
+            );
+            if width >= 440. {
+                assert!(text.contains("Backtick"));
+            }
+        }
+        assert!(!navigation_hint("Alt", false, 1200., font, 14.).contains("Backtick"));
+    }
+
+    #[test]
+    fn switcher_range_tracks_visible_cards_and_reuses_text_for_in_page_moves() {
+        use crate::backend::api::ScrollWindow;
+        let mut overlay = fixture();
+        let geometry = switcher_cards::geometry([0., 0., 740., 480.], 2).unwrap();
+        overlay.scroll = Some(ScrollWindow {
+            first: 0,
+            visible: 2,
+            total: 9,
+        });
+        let initial = raster(&overlay, &geometry, 1.5, None, |_| false);
+        overlay.selected = Some(1);
+        assert_eq!(initial, raster(&overlay, &geometry, 1.5, None, |_| false));
+        overlay.scroll.as_mut().unwrap().first = 7;
+        assert_ne!(initial, raster(&overlay, &geometry, 1.5, None, |_| false));
     }
 
     #[test]

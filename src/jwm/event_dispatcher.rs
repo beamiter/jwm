@@ -812,6 +812,9 @@ impl WMController for Jwm {
                             self.sync_system_ui(backend);
                         }
                         SystemUiButton::QueryClear => {}
+                        SystemUiButton::LauncherScope(scope) => {
+                            self.select_launcher_scope(backend, scope)
+                        }
                         SystemUiButton::Notice(button) => {
                             self.activate_notice_button(backend, button)
                         }
@@ -2198,6 +2201,7 @@ impl Jwm {
                     SystemUiHitTarget::SnapRatio(_)
                     | SystemUiHitTarget::Notice(_)
                     | SystemUiHitTarget::PreviewAction(_)
+                    | SystemUiHitTarget::LauncherScope(_)
                     | SystemUiHitTarget::QueryClear => {
                         let pressed = hit.button();
                         self.cancel_pointer_scroll(backend);
@@ -4570,6 +4574,29 @@ mod tests {
     }
 
     #[test]
+    fn launcher_scope_click_commits_on_same_button_release_and_preserves_focus() {
+        use crate::backend::api::LauncherScope::{Apps, Windows};
+        use crate::jwm::features::SystemUiState;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features.system_ui =
+            SystemUiState::open_launcher(Default::default(), Vec::new(), false);
+        jwm.features.system_ui.push_char('x');
+        jwm.arm_system_ui_query_replace();
+        backend.system_ui_hit = SystemUiHitTarget::LauncherScope(Apps);
+        capture_press(&mut jwm, &mut backend, 30., 14.);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("x"));
+        backend.system_ui_hit = SystemUiHitTarget::LauncherScope(Windows);
+        capture_release(&mut jwm, &mut backend, 110., 14.);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("x"));
+        capture_press(&mut jwm, &mut backend, 110., 14.);
+        capture_release(&mut jwm, &mut backend, 110., 14.);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("/x"));
+        assert!(!jwm.system_ui_query_replace);
+        assert_eq!(backend.system_ui_buttons, SystemUiButtonState::default());
+    }
+
+    #[test]
     fn launcher_repaints_reranked_windows_before_accepting_a_row_click() {
         use crate::core::models::WMClient;
         use crate::jwm::features::SystemUiState;
@@ -6434,6 +6461,30 @@ mod tests {
             2_000,
         );
         id
+    }
+
+    #[test]
+    fn notification_filter_release_must_match_the_pressed_shortcut() {
+        use crate::backend::api::NoticeButton;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        let id = notification_center_with_chips(&mut jwm);
+        let shortcut = SystemUiHitTarget::Notice(NoticeButton::Actionable);
+        backend.system_ui_hit = shortcut;
+        capture_press(&mut jwm, &mut backend, 40., 30.);
+        assert_eq!(jwm.features.system_ui.search_query(), None);
+        backend.system_ui_hit = SystemUiHitTarget::Notice(NoticeButton::Search);
+        capture_release(&mut jwm, &mut backend, 100., 30.);
+        assert_eq!(jwm.features.system_ui.search_query(), None);
+        backend.system_ui_hit = shortcut;
+        capture_press(&mut jwm, &mut backend, 40., 30.);
+        capture_release(&mut jwm, &mut backend, 40., 30.);
+        assert_eq!(jwm.features.system_ui.search_query(), Some("has:actions "));
+        assert_eq!(
+            jwm.features.system_ui.selected_notification_cursor(),
+            Some((id, 1))
+        );
+        assert!(jwm.features.notifications.get(id).is_some());
     }
 
     #[test]

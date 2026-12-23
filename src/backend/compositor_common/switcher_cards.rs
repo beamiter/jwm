@@ -149,7 +149,7 @@ pub(crate) fn assist_geometry(
         viewport
     };
     let metrics = Metrics::current();
-    let reserve = (metrics.font * 2.5 + 24.).min(area[3] * 0.25);
+    let reserve = (metrics.font * 2.5 + 24.).min(area[3] * 0.25).floor();
     let mut geo = layout(
         [area[0], area[1] + reserve, area[2], area[3] - reserve],
         count,
@@ -206,8 +206,10 @@ fn layout(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
         (height * 0.86 - bands - title_height - subtitle_height - 3. * inset - text_gap).max(0.),
     );
     let card_height = preview_height + title_height + subtitle_height + 3. * inset + text_gap;
-    let panel_width = count as f32 * card_width + gap * (count - 1) as f32 + 2. * pad;
-    let panel_height = (bands + card_height).min(height);
+    // The text sheet allocates whole pixels. Match its bounds so the GPU
+    // won't resample every glyph to fit a fractional panel at native scale.
+    let panel_width = (count as f32 * card_width + gap * (count - 1) as f32 + 2. * pad).ceil();
+    let panel_height = (bands + card_height).ceil().min(height.floor());
     let x = vx + ((width - panel_width) * 0.5).round().max(0.);
     let y = vy + ((height - panel_height) * 0.42).round().max(0.);
     let top = y + pad + header_height + gap;
@@ -357,6 +359,10 @@ impl Geometry {
                 });
             }
         }
+        let group = overlay
+            .switcher
+            .as_ref()
+            .and_then(|page| page.cards.get(overlay.selected?)?.cycle_group);
         for card in &self.cards {
             let selected = overlay.selected == Some(card.index);
             let hover = hovered == Some(card.index);
@@ -407,6 +413,22 @@ impl Geometry {
                 fill: UiPalette::faded(style.accent, style.opacity * 0.13),
                 stroke: None,
             });
+            // Outline the existing position labels of the highlighted app.
+            // No extra text layer or target moves when the group changes.
+            if let Some(group) = group
+                && overlay
+                    .switcher
+                    .as_ref()
+                    .and_then(|page| page.cards.get(card.index))
+                    .is_some_and(|data| data.cycle_group == Some(group))
+            {
+                controls.push(Control {
+                    rect: card.ordinal,
+                    radius: card.ordinal[3] * 0.5,
+                    fill: UiPalette::faded(ui.field, style.opacity),
+                    stroke: Some(UiPalette::faded(style.accent, style.opacity * 0.72)),
+                });
+            }
         }
         controls
     }
@@ -535,6 +557,8 @@ mod tests {
                         let viewport = [-w, 135., w, h];
                         let layout = layout(viewport, count, m).unwrap();
                         assert!(inside(viewport, layout.panel));
+                        assert_eq!(layout.panel[2].fract(), 0.);
+                        assert_eq!(layout.panel[3].fract(), 0.);
                         for card in &layout.cards {
                             assert!(inside(layout.panel, card.rect));
                             for rect in [
@@ -551,6 +575,49 @@ mod tests {
                         }
                     }
                     assert!(layout([0., 0., w, h], capacity + 1, m).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_app_badges_follow_selection_across_themes_without_moving_targets() {
+        use crate::backend::api::{SwitcherCard, SwitcherCards};
+        use crate::backend::compositor_common::ui_theme::UiTheme;
+        let mut overlay = SystemUiOverlay {
+            switcher: Some(SwitcherCards {
+                cards: [Some(1), None, Some(1)]
+                    .map(|group| SwitcherCard {
+                        cycle_group: group,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for theme in [UiTheme::Glass, UiTheme::GlassDark] {
+            let style = ControlStyle {
+                ui: theme.palette(),
+                accent: [0.2, 0.6, 0.7, 1.],
+                opacity: 0.8,
+            };
+            for (width, m) in [(620., metrics(0.8, 14.)), (1440., metrics(1.25, 28.))] {
+                let geo = layout([0., 0., width, 600.], 3, m).unwrap();
+                for selected in [0, 1, 2] {
+                    overlay.selected = Some(selected);
+                    let controls = geo.controls(&overlay, &style, Some(1), Default::default());
+                    for card in &geo.cards {
+                        let badge = controls.iter().find(|control| control.rect == card.ordinal);
+                        assert_eq!(badge.is_some(), selected != 1 && card.index != 1);
+                        if let Some(badge) = badge {
+                            assert!(inside(card.rect, badge.rect));
+                            assert_eq!(
+                                badge.stroke,
+                                Some(UiPalette::faded(style.accent, style.opacity * 0.72))
+                            );
+                        }
+                    }
                 }
             }
         }

@@ -564,7 +564,7 @@ pub enum ListKind {
 }
 
 pub(crate) enum NotificationEdit {
-    Search,
+    Search(&'static str),
     Cancel,
     Type(char),
     Backspace,
@@ -642,7 +642,7 @@ impl ListKind {
                 "Esc close  / search  d dismiss  c clear  Click/Enter  Left/Right  1-6"
             }
             Self::NotificationSearch(_) => {
-                "Esc end search   \u{f060}/\u{f061} select   Enter activate   Del dismiss   Ctrl+U clear filter"
+                "Esc end search   ←/→ action   Enter activate   Del dismiss   Ctrl+U clear filter"
             }
             Self::Clipboard => {
                 "Ctrl+Tab filter  Ctrl+P pin  Enter copy  Ctrl+Shift+Del keep pins  Del forget  Ctrl+Del clear all"
@@ -2482,8 +2482,10 @@ impl SystemUiState {
             return;
         };
         match edit {
-            NotificationEdit::Search if matches!(kind, ListKind::Notifications(_)) => {
+            NotificationEdit::Search(initial) if matches!(kind, ListKind::Notifications(_)) => {
                 *kind = ListKind::NotificationSearch(kind.notices().unwrap());
+                query.clear();
+                query.push_str(initial);
             }
             _ if !matches!(kind, ListKind::NotificationSearch(_)) => return,
             NotificationEdit::Cancel => {
@@ -2502,7 +2504,7 @@ impl SystemUiState {
             }
             NotificationEdit::DeleteWord => delete_last_query_word(query),
             NotificationEdit::Clear => query.clear(),
-            NotificationEdit::Search => return,
+            NotificationEdit::Search(_) => return,
         }
         self.resume_keyboard_viewport();
         self.rebuild_notification_rows(center, super::notifications::now_unix_ms(), false);
@@ -2528,7 +2530,9 @@ impl SystemUiState {
         let viewport = self.list_viewport_anchor();
         let mut view = self.notice_view().unwrap();
         view.confirm = None;
-        if let Some(id) = view.expanded {
+        // Editing a filter may hide the expanded sender without changing
+        // its identity. Only a history update can invalidate that sender.
+        if refreshing && let Some(id) = view.expanded {
             let same_sender = self.list_panel().is_some_and(|(_, rows, _)| {
                 rows.iter().any(|r| {
                     matches!(&r.data,RowData::Notification{id:old,sender:Some(sender),..}
@@ -6310,9 +6314,9 @@ impl SystemUiState {
                 } else if overview.just_transferred() {
                     "Enter  follow window    Esc  stay here    Arrows  select another workspace"
                 } else if overview.has_keyboard_source() {
-                    "Arrows  select    Enter  open    Shift+Enter  move window    1–9  jump    Esc  close"
+                    "Arrows  select    Tab  occupied    Enter  open    Shift+Enter  move window    Esc  close"
                 } else {
-                    "Arrows  select    Enter  open    1–9  jump    Drag a window to move    Esc  close"
+                    "Arrows  select    Tab  occupied    Enter  open    Drag a window to move    Esc  close"
                 }.into(),
                 scroll: None,
             },
@@ -6488,14 +6492,14 @@ impl SystemUiState {
                         "Click/Enter  restore    ↑/↓  select    Esc  cancel".into()
                     } else if matches!(mode, Some(QueryMode::Windows(_))) {
                         if self.launcher_shortcuts_enabled() {
-                            "Enter or Ctrl+1–9 focus   title: class: instance: tag: screen: is:".into()
+                            "Enter or Ctrl+1–9 focus   Ctrl+Tab scope   title: class: instance: tag: screen: is:".into()
                         } else {
-                            "Enter focus   title: class: instance: tag: screen: is:   Esc close".into()
+                            "Ctrl+Tab scope   title: class: instance: tag: screen: is:   Esc close".into()
                         }
                     } else if self.launcher_shortcuts_enabled() {
-                        "Enter or Ctrl+1–9 open   / windows   > command   Esc close".into()
+                        "Enter or Ctrl+1–9 open   Ctrl+Tab scope   > command   Esc close".into()
                     } else {
-                        "Enter  open    /  windows    >  command    Esc  close"
+                        "Ctrl+Tab scope   Ctrl+U clear   Esc close"
                             .into()
                     },
                     scroll,
@@ -10707,9 +10711,9 @@ mod tests {
     fn notification_search_hint_explains_what_enter_will_do() {
         let center = center_with_actions();
         let mut panel = SystemUiState::notification_center(&center, 2_000);
-        panel.edit_notification_query(&center, NotificationEdit::Search);
+        panel.edit_notification_query(&center, NotificationEdit::Search(""));
         let hint = panel.overlay_parts().hint;
-        assert!(hint.contains("\u{f060}/\u{f061} select"));
+        assert!(hint.contains("←/→ action"));
         assert!(hint.contains("Enter activate"));
         assert!(!hint.contains("1-6"));
         panel.move_selection(1);
@@ -10835,7 +10839,7 @@ mod tests {
         let id = center.push(&item, 4_000, true);
         let mut panel = SystemUiState::notification_center(&center, 4_000);
         panel.move_notification_action(1);
-        panel.edit_notification_query(&center, NotificationEdit::Search);
+        panel.edit_notification_query(&center, NotificationEdit::Search(""));
         for ch in "完成 MAIL progress".chars() {
             panel.edit_notification_query(&center, NotificationEdit::Type(ch));
         }
@@ -13217,6 +13221,62 @@ Keywords=action-only;
             assert!(state.selected_window().is_none());
             assert_eq!(state.select_visible_row(0), None);
         }
+    }
+
+    #[test]
+    fn launcher_scope_changes_reuse_the_ranker_and_preserve_the_search() {
+        use crate::backend::api::LauncherScope::{All, Apps, Sessions, Settings, Windows};
+        let mut launcher =
+            launcher_with_windows(&[("Editor", false)], &[test_window("Editor", "editor")], "");
+        for ch in "应用：EDitor ".chars() {
+            launcher.push_char(ch);
+        }
+        assert_eq!(launcher.launcher_scope(), Some(Apps));
+        assert_eq!(launcher.selected_launch().unwrap().id, "Editor");
+        assert!(!launcher.set_launcher_scope(Apps));
+        assert_eq!(launcher.search_query(), Some("应用：EDitor "));
+        assert!(launcher.set_launcher_scope(Windows));
+        assert_eq!(launcher.search_query(), Some("/EDitor "));
+        assert!(launcher.selected_window().is_some());
+        assert!(launcher.selected_launch().is_none());
+        assert!(launcher.set_launcher_scope(Sessions));
+        assert_eq!(launcher.overlay_parts().selected, None);
+        assert_eq!(launcher.launcher_scope(), Some(Sessions));
+        assert!(launcher.set_launcher_scope(All));
+        assert_eq!(launcher.search_query(), Some("EDitor "));
+        assert!(launcher.selected_window().is_some());
+        launcher.clear_search_query();
+        assert!(launcher.set_launcher_scope(Settings));
+        assert_eq!(launcher.search_query(), Some("settings:"));
+        assert!(launcher.selected_setting().is_some());
+        launcher.clear_search_query();
+        assert_eq!(launcher.launcher_scope(), Some(All));
+    }
+
+    #[test]
+    fn launcher_scope_changes_protect_inline_actions_restore_and_the_query_limit() {
+        use crate::backend::api::LauncherScope;
+        for query in ["=1+2", "> ", "> alpha"] {
+            let mut launcher = launcher_with(&[("alpha", false)], "");
+            for ch in query.chars() {
+                launcher.push_char(ch);
+            }
+            assert_eq!(launcher.launcher_scope(), None);
+            assert!(!launcher.set_launcher_scope(LauncherScope::Windows));
+            assert_eq!(launcher.search_query(), Some(query));
+        }
+        let mut restore = SystemUiState::open_restore_preview(Vec::new(), Vec::new());
+        assert!(!restore.set_launcher_scope(LauncherScope::Apps));
+        let mut launcher = launcher_with(&[], "");
+        let query = "界".repeat(MAX_SHELL_QUERY_CHARS - 1);
+        for ch in query.chars() {
+            launcher.push_char(ch);
+        }
+        assert!(!launcher.set_launcher_scope(LauncherScope::Apps));
+        assert!(launcher.set_launcher_scope(LauncherScope::Windows));
+        assert_eq!(launcher.search_query().unwrap(), format!("/{query}"));
+        assert!(launcher.set_launcher_scope(LauncherScope::All));
+        assert_eq!(launcher.search_query(), Some(query.as_str()));
     }
 
     #[test]
