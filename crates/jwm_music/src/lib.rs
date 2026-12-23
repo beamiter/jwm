@@ -1494,7 +1494,8 @@ mod initialization_tests {
 
     #[test]
     fn fresh_catalog_index_does_not_rebuild_populated_legacy_catalogs() {
-        let root = std::env::temp_dir().join(format!("jwm-music-root-index-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("jwm-music-root-index-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         for version in [0, 1, 2] {
             let database = root.join(format!("legacy-{version}.sqlite3"));
@@ -1534,7 +1535,9 @@ mod initialization_tests {
             .unwrap();
         assert_eq!(column, "root_id");
         drop(library);
-        assert!(has_root_index(&Library::open(&database).unwrap().connection));
+        assert!(has_root_index(
+            &Library::open(&database).unwrap().connection
+        ));
         std::fs::remove_dir_all(root).unwrap();
     }
 
