@@ -20,6 +20,10 @@ import time
 from editor_window_receipt import reader_receipt
 from notes_key_sequence import SaveObservation, follow_citation, persist_before_follow, send_key, xdotool
 from video_capture_receipt import captured_note_uri, inspect_capture_launch
+from picture_capture_receipt import (
+    inspect_picture_launch, picture_rows, sample_picture, source_version,
+    verify_picture_row, video_caret_left_count,
+)
 from video_launch_receipt import (
     PrerollEvidence, inspect_launch, verify_fresh_player, verify_player_state, verify_selected_tracks,
 )
@@ -221,6 +225,7 @@ def main():
     p.add_argument("--evidence", required=True, type=Path)
     p.add_argument("--video", action="store_true", help="exercise the seeded Video citation instead of a text quote")
     p.add_argument("--capture-video", action="store_true", help="create a fresh citation through the live Video controls")
+    p.add_argument("--mixed-picture", action="store_true", help="extend marked Video with a real Picture citation in the same saved note")
     p.add_argument("--frame-witness", action="store_true", help="require an exact marked X11 window capture before track inspection")
     p.add_argument("--witness-renderer", choices=("cairo", "gl"), default="cairo",
                    help="requested GTK renderer for the private marked-frame comparison")
@@ -230,16 +235,19 @@ def main():
     if args.frame_witness and not args.capture_video:
         p.error("--frame-witness requires --capture-video")
     witness_evidence = None
+    mixed_stage = None
     if args.frame_witness:
         from video_frame_witness import sample_window
         from video_seek_frame_receipt import FrameWitnessEvidence, observe_seek_frame, state_bits
-        witness_evidence = FrameWitnessEvidence()
+        witness_evidence = FrameWitnessEvidence(mixed_picture=args.mixed_picture)
     if args.video and args.capture_video:
         p.error("choose seeded or live Video, not both")
     args.video |= args.capture_video
     repeat_video = os.environ.get("JWM_TEST_REPEAT_VIDEO_CITATION") == "1"
     if repeat_video and not args.video:
         p.error("repeat Video citation requires seeded or live Video")
+    if args.mixed_picture and not (args.capture_video and args.frame_witness and repeat_video):
+        p.error("mixed Picture requires live marked repeated Video")
     fixture = json.loads(args.fixture.read_text())
     data = args.fixture.resolve().parent
     expected_root = Path(fixture["root"]).resolve(strict=True)
@@ -252,6 +260,14 @@ def main():
         note.parent != expected_root or source.parent != expected_root or
         not re.fullmatch(r"jwm-knowledge:excerpt/[0-9a-f]{32}", fixture["excerpt_uri"])):
         raise RuntimeError("requires private X11, D-Bus and generated local fixture")
+    picture_fixture = fixture.get("picture") if args.mixed_picture else None
+    if args.mixed_picture:
+        if not picture_fixture:
+            raise RuntimeError("missing registered Picture fixture")
+        picture_path = Path(picture_fixture["path"]).resolve(strict=True)
+        if (picture_path.parent != expected_root or picture_path == source or
+                source_version(picture_path) != picture_fixture["source_version"]):
+            raise RuntimeError("unexpected or stale Picture fixture")
     if xsearch("--name", ".+"):
         raise RuntimeError("private display is not empty")
 
@@ -279,6 +295,9 @@ def main():
     program = (args.bin_dir / "jwm-files").resolve(strict=True)
     notes_binary = (args.bin_dir / "jwm-notes").resolve(strict=True)
     video_binary = (args.bin_dir / "jwm-video").resolve(strict=True) if args.video else None
+    picture_binary = (args.bin_dir / "jwm-image-viewer").resolve(strict=True) if args.mixed_picture else None
+    if picture_binary and picture_binary.parent != notes_binary.parent:
+        raise RuntimeError("Picture executable is not an exact sibling")
     if program.parent != notes_binary.parent or (video_binary and video_binary.parent != program.parent):
         raise RuntimeError("real application executables must be siblings")
     home = data.parent
@@ -545,6 +564,7 @@ def main():
         if note.read_bytes() != initial:
             raise RuntimeError("opening Notes unexpectedly changed the fixture")
         opened_capture = None
+        mixed_receipt = None
         expected_reopen = fixture.copy()
         if args.capture_video:
             # The seeded URI was used only to enter the correct Files space.
@@ -898,7 +918,201 @@ def main():
                 if witness_evidence is not None:
                     witness_evidence.complete()
 
+            if args.mixed_picture:
+                mixed_stage = "prepare_picture_line"
+                database = data / "jwm" / "knowledge" / "knowledge.sqlite"
+                original_picture = picture_path.read_bytes()
+                rows_before_picture = picture_rows(database)
+                if rows_before_picture:
+                    raise RuntimeError("Picture excerpt must not be seeded")
+                before_picture = initial + suffix
+                if note.read_bytes() != before_picture:
+                    raise RuntimeError("saved Video draft changed before Picture capture")
+                xdotool("windowfocus", "--sync", wid)
+                send_key(wid, "ctrl+End", "Return", "ctrl+s")
+                picture_draft = before_picture + b"\n"
+                until("exact Picture insertion line", lambda: note.read_bytes() == picture_draft)
+                mixed_stage = "picture_command"
+                send_key(wid, "ctrl+k")
+                until("focused Picture command search", lambda: any(
+                    n.get_name() == "搜索命令" and n.get_state_set().contains(Atspi.StateType.FOCUSED)
+                    for n in traverse(notes_app)), transient)
+                xdotool("type", "--clearmodifiers", "picture")
+
+                def picture_command_center():
+                    root = app(notes_pid)
+                    if root is None:
+                        return None
+                    option = named(traverse(root), "插入 Picture 区域引用", Atspi,
+                                   {roles.PUSH_BUTTON, roles.LIST_ITEM}, require_action=True)
+                    return control_center(option, Atspi) if option is not None else None
+
+                center = until("exact Picture citation palette command", picture_command_center, transient)
+                if xdotool("getwindowfocus") != wid or pid_for_window(wid) != notes_pid:
+                    raise RuntimeError("Notes lost focus before Picture capture")
+                click_center(wid, center)
+                until("scoped Picture source picker", lambda: any(
+                    n.get_name() == "选择已收录的 Picture 文件"
+                    and n.get_state_set().contains(Atspi.StateType.SHOWING)
+                    for n in traverse(notes_app)), transient)
+                subprocess.run(["xclip", "-selection", "clipboard", "-in"], input=os.fsencode(picture_path),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
+                send_key(wid, "ctrl+v", "Return")
+
+                def owned_picture():
+                    matches = []
+                    for window in xsearch("--class", "org.jwm"):
+                        pid = pid_for_window(window)
+                        if pid is None:
+                            continue
+                        try:
+                            if Path(f"/proc/{pid}/exe").resolve(strict=True) != picture_binary:
+                                continue
+                            proof = inspect_picture_launch(pid, notes_pid, picture_binary, picture_fixture)
+                        except (FileNotFoundError, ValueError):
+                            continue
+                        matches.append((window, proof))
+                    if len(matches) > 1:
+                        raise RuntimeError("more than one private Picture capture")
+                    return matches[0] if matches else None
+
+                mixed_stage = "picture_owned_window"
+                picture_window, picture_launch = until("Picture from the exact Notes process", owned_picture)
+                def capture_picture_pixels():
+                    if owned_picture() != (picture_window, picture_launch):
+                        raise RuntimeError("private Picture owner changed before sampling")
+                    pixels = sample_picture(picture_window)
+                    if owned_picture() != (picture_window, picture_launch):
+                        raise RuntimeError("private Picture owner changed during sampling")
+                    return pixels
+                mixed_stage = "picture_capture_pixels"
+                capture_pixels = until("live oriented Picture quadrants", capture_picture_pixels,
+                                       (subprocess.CalledProcessError, subprocess.TimeoutExpired))
+                if note.read_bytes() != picture_draft or picture_rows(database) != rows_before_picture:
+                    raise RuntimeError("Picture capture changed the note before explicit send")
+                mixed_stage = "picture_send"
+                xdotool("windowfocus", "--sync", picture_window)
+                send_key(picture_window, "Right", "Down", "shift+Right", "Return")
+                until("private Picture closes after one send", lambda: (
+                    picture_window not in xsearch("--pid", str(picture_launch["pid"]))
+                    and not Path(f"/proc/{picture_launch['pid']}").exists()))
+                xdotool("windowfocus", "--sync", wid)
+                send_key(wid, "ctrl+s")
+
+                def observed_picture_save():
+                    saved = note.read_bytes()
+                    if saved == picture_draft:
+                        return None
+                    uri = captured_note_uri(saved, picture_draft, len(picture_draft), expected_reopen["excerpt_uri"])
+                    return saved, uri
+
+                mixed_stage = "picture_save"
+                saved, picture_uri = until("one Picture citation inserted into the same saved note", observed_picture_save)
+                captured_picture_rows = picture_rows(database)
+                picture_anchor = verify_picture_row(captured_picture_rows, rows_before_picture, picture_uri, picture_fixture)
+                suffix = saved[len(initial):]
+                if media_rows() != (rows_before | {saved_id: rows_before[seed_id]}):
+                    raise RuntimeError("Picture capture changed existing Video citations")
+
+                # Close only the live editor, then reopen the same registered
+                # note through the original Files owner, never a new seeded note.
+                mixed_stage = "notes_restart"
+                old_notes_pid, old_wid = notes_pid, wid
+                send_key(wid, "ctrl+w")
+                until("owned Notes process closed", lambda: (
+                    old_wid not in xsearch("--pid", str(old_notes_pid))
+                    and not Path(f"/proc/{old_notes_pid}").exists()))
+                xdotool("windowfocus", "--sync", xwindow)
+                click(until("same registered Markdown row after Notes close", observed_registered_note, transient),
+                      Atspi, xwindow)
+                activate(until("same note edit action", lambda: named(
+                    traverse(files_app), "在 Notes 中编辑", Atspi, {roles.PUSH_BUTTON}, require_action=True), transient))
+                wid, notes_pid = until("fresh scoped Notes process for the mixed saved draft", observed_editor)
+                if notes_pid == old_notes_pid or note.read_bytes() != saved:
+                    raise RuntimeError("restart did not preserve the saved mixed note")
+                notes_app = until("reopened Notes accessibility root", lambda: app(notes_pid), transient)
+                xdotool("windowfocus", "--sync", wid)
+                until("reopened Notes editor focused", lambda: any(
+                    n.get_name() == "备忘录正文" and n.get_state_set().contains(Atspi.StateType.FOCUSED)
+                    for n in traverse(notes_app)), transient)
+
+                def follow_picture():
+                    prior = xsearch("--pid", str(files.pid))
+                    accessible = tuple(files_app.get_child_at_index(i) for i in range(files_app.get_child_count()))
+                    xdotool("windowfocus", "--sync", wid)
+                    send_key(wid, "ctrl+End", "Left", "Left")
+                    follow_citation(wid)
+                    def observed_picture():
+                        window = new_files_window(prior)
+                        if not window or pid_for_window(window) != files.pid:
+                            return None
+                        candidates = [files_app.get_child_at_index(i) for i in range(files_app.get_child_count())]
+                        fresh = [node for node in candidates if node and node not in accessible]
+                        if len(fresh) != 1:
+                            return None
+                        labels = {n.get_name() for n in traverse(fresh[0])
+                                  if n.get_state_set().contains(Atspi.StateType.SHOWING)}
+                        region_label = "图片区域（9, 17）至（26, 49），原图 32 × 64 像素"
+                        if not {"已定位图片摘录原文。", str(picture_path), region_label} <= labels:
+                            return None
+                        pictures = [n for n in traverse(fresh[0]) if n.get_name() == "原图"
+                                    and n.get_state_set().contains(Atspi.StateType.SHOWING)]
+                        if len(pictures) != 1 or pictures[0].get_component_iface() is None:
+                            return None
+                        bounds = pictures[0].get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+                        pixels = sample_picture(window, (bounds.x, bounds.y, bounds.x+bounds.width, bounds.y+bounds.height))
+                        if pixels is None:
+                            return None
+                        if new_files_window(prior) != window or pid_for_window(window) != files.pid:
+                            raise RuntimeError("Picture reader owner changed during sampling")
+                        if note.read_bytes() != saved or picture_path.read_bytes() != original_picture or (
+                            source_version(picture_path) != picture_fixture["source_version"]
+                        ):
+                            raise RuntimeError("saved note or unchanged Picture source changed")
+                        return {"window": window, "region": region_label, "pixels": pixels}
+                    return until("exact Picture source, region label and oriented pixels in new Files window",
+                                 observed_picture, (*transient, subprocess.CalledProcessError, subprocess.TimeoutExpired))
+
+                mixed_stage = "picture_first_reopen"
+                mixed_receipt = {
+                    "capture": picture_launch, "capture_pixels": capture_pixels,
+                    "uri": picture_uri, "anchor": picture_anchor, "restarted_notes_pid": notes_pid,
+                    "first_picture": follow_picture(),
+                }
+
+                # Reopen the EARLIER Video citation after restart by moving
+                # through the exact canonical suffix, independent of line wrap.
+                def seek_video_caret():
+                    xdotool("windowfocus", "--sync", wid)
+                    send_key(wid, "ctrl+End", *(["Left"] * video_caret_left_count(saved, expected_reopen["excerpt_uri"])))
+
+                mixed_stage = "video_after_restart"
+                seek_video_caret()
+                prior = xsearch("--pid", str(files.pid))
+                follow_started = time.monotonic_ns()
+                witness_evidence.begin("mixed_video_after_restart", expected_reopen["start_ns"])
+                frame_witness = None
+                follow_citation(wid)
+                new_files = until("new Files window for earlier Video after restart", lambda: new_files_window(prior))
+                reopened = until("exact earlier Video after mixed Notes restart", lambda: witness_evidence.poll(
+                    lambda details: owned_video(expected_reopen, witness_started=follow_started, witness_details=details)),
+                    (*transient, ValueError))
+                video_window, owner, launch, state = reopened
+                verify_fresh_player(launch.pid, owner, closed_players)
+                if frame_witness is None:
+                    raise RuntimeError("mixed Video did not show its own marked frame")
+                mixed_receipt["video_after_restart"] = {
+                    "routed_window": new_files, "window": video_window,
+                    "launch": asdict(launch), "state": state, "frame_witness": frame_witness,
+                }
+                close_video(reopened)
+                witness_evidence.complete()
+                seek_video_caret()
+                print("Live mixed Picture capture, saved Notes restart and both exact source opens: PASS", flush=True)
+
             # Same path and exact bytes must never authorize a replacement inode.
+            if args.mixed_picture:
+                mixed_stage = "video_replacement_refusal"
             moved = home / "original-outside-notebook.mkv"
             source.rename(moved)
             shutil.copyfile(moved, source)
@@ -963,6 +1177,14 @@ def main():
                 }
                 print("REPLACEMENT_REFUSAL_FAILURE " + json.dumps(failure, sort_keys=True), flush=True)
                 raise
+            if args.mixed_picture:
+                mixed_stage = "picture_after_video_replacement"
+                mixed_receipt["picture_after_video_replacement"] = follow_picture()
+                if picture_rows(database) != captured_picture_rows:
+                    raise RuntimeError("Picture receipt unexpectedly changed after reopening")
+                verify_picture_row(picture_rows(database), rows_before_picture, picture_uri, picture_fixture)
+                receipt["mixed_picture"] = mixed_receipt
+                print("Video replacement visibly refused; unchanged Picture citation still reopens: PASS", flush=True)
         else:
             new_window, receipt = until(
                 "new Files window and exact second quote", routed, (*transient, ReceiptNotReady)
@@ -981,7 +1203,8 @@ def main():
             "save": asdict(save), "predates_autosave": None if args.capture_video else save.predates_autosave,
             "receipt": receipt, "capture": opened_capture,
             "citation_input": "live Video send, not seeded or typed citation" if args.capture_video else "typed fixture URI, not clipboard",
-            "scope": ("live Video → Notes → Files → fresh Video; not audible/pixel evidence" if args.capture_video else
+            "scope": ("live Video and Picture → same saved Notes → fresh Notes → exact Video and picture pixels; not physical input or audible evidence" if args.mixed_picture else
+                      "live Video → Notes → Files → fresh Video; not audible/pixel evidence" if args.capture_video else
                       "seeded Notes → Files → Video; not Video capture or audible/pixel evidence" if args.video else "Notes → Files exact text"),
         }, ensure_ascii=False, indent=2) + "\n")
     except Exception:
@@ -989,6 +1212,9 @@ def main():
             failure = {"schema": 1, "commit": os.environ["JWM_EDITOR_CHECKOUT"],
                        "kind": "marked-frame-witness", "requested_gsk_renderer": args.witness_renderer,
                        **witness_evidence.report()}
+            if args.mixed_picture and mixed_stage is not None:
+                failure["mixed_stage"] = mixed_stage
+                print("MIXED_PICTURE_FAILURE " + json.dumps({"stage": mixed_stage}), flush=True)
             args.evidence.with_suffix(".failure.json").write_text(json.dumps(failure, indent=2) + "\n")
             witness_evidence.write_failure_image(args.evidence.with_suffix(".failure.png"))
         raise

@@ -15,14 +15,15 @@ class FrameWitnessEvidence:
                 "clock_error", "unrecognizable", "wrong_marker", "matched",
                 "matched_waiting_controls", "observer_error")
 
-    def __init__(self):
+    def __init__(self, *, mixed_picture=False):
+        self.allowed_stages = self.STAGES + (("mixed_video_after_restart",) if mixed_picture else ())
         self.stage = None
         self.stages = {}
         self._failure_png = None
         self._failure_image = None
 
     def begin(self, stage, target_ns):
-        if stage not in self.STAGES or stage in self.stages:
+        if stage not in self.allowed_stages or stage in self.stages:
             raise ValueError("invalid or repeated frame witness stage")
         self.stage = stage
         self._failure_png = None

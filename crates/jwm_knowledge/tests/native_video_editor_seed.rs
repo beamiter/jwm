@@ -94,6 +94,54 @@ fn seed_native_video_notes_round_trip() {
         store.media_excerpts(space, source.document_id()).unwrap(),
         std::slice::from_ref(&saved)
     );
+    // Only the composed GUI lane gets an additional registered source.
+    // No Picture excerpt is seeded; Notes must create it through live capture.
+    let mixed = std::env::var_os("JWM_TEST_MIXED_PICTURE_CITATION").as_deref()
+        == Some(std::ffi::OsStr::new("1"));
+    #[cfg(not(feature = "image-reader"))]
+    assert!(!mixed, "mixed citation requires image-reader");
+    #[cfg(feature = "image-reader")]
+    let picture = mixed.then(|| {
+        use jwm_knowledge::image_workspace::{self, CollectImage, PreviewSize};
+        let filename = "不对称图片.jpg";
+        let path = root.join(filename);
+        fs::write(
+            &path,
+            include_bytes!("../../jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg"),
+        )
+        .unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let image = image_workspace::register_expected_image(
+            &mut store,
+            space,
+            &root,
+            Path::new(filename),
+            FileIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            CollectImage {
+                collection: None,
+                size: PreviewSize::Original,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(image.frame().dimensions(), (32, 64));
+        assert!(
+            store
+                .image_excerpts(space, image.document_id())
+                .unwrap()
+                .is_empty()
+        );
+        let version = jwm_content_core::FileVersion::from(&metadata).cache_key_bytes();
+        serde_json::json!({
+            "path": path, "document": image.document_id(),
+            "source_version": version.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "frame": {"width":32,"height":64},
+            "region": {"left":9,"top":17,"right":26,"bottom":49},
+        })
+    });
     let filename = "Video research note.md";
     let root_entry = store.roots(space).unwrap().pop().unwrap();
     let note_id = store
@@ -139,6 +187,14 @@ fn seed_native_video_notes_round_trip() {
         "start_ns": start, "end_ns": end, "audio_ordinal": 1, "subtitle_ordinal": 1,
         "expected_subtitle": "SAVED TRACK TWO",
     });
+    #[cfg(feature = "image-reader")]
+    let receipt = {
+        let mut receipt = receipt;
+        if let Some(picture) = picture {
+            receipt["picture"] = picture;
+        }
+        receipt
+    };
     fs::write(
         data.join("video-editor-fixture.json"),
         serde_json::to_vec_pretty(&receipt).unwrap(),

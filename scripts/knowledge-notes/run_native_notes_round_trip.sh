@@ -53,6 +53,17 @@ case ${JWM_VIDEO_FRAME_WITNESS:-0} in
         ;;
     *) echo 'JWM_VIDEO_FRAME_WITNESS must be 0 or 1' >&2; exit 2 ;;
 esac
+mixed=()
+case ${JWM_TEST_MIXED_PICTURE_CITATION:-0} in
+    0) ;;
+    1)
+        [[ ${3-} == --capture-video && ${JWM_TEST_REPEAT_VIDEO_CITATION:-0} == 1 && ${JWM_VIDEO_FRAME_WITNESS:-0} == 1 ]] || {
+            echo 'Mixed citation requires live, repeated, marked Video acceptance' >&2; exit 2;
+        }
+        mixed=(--mixed-picture)
+        ;;
+    *) echo 'JWM_TEST_MIXED_PICTURE_CITATION must be 0 or 1' >&2; exit 2 ;;
+esac
 renderer=${JWM_VIDEO_WITNESS_RENDERER:-cairo}
 case "$renderer" in
     cairo) ;;
@@ -80,10 +91,17 @@ for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 2; }
 done
 /usr/bin/python3 -c 'import gi; gi.require_version("Atspi", "2.0"); from gi.repository import Atspi'
+if (( ${#mixed[@]} )); then
+    /usr/bin/python3 -m unittest discover -s "$driver" -p 'test_picture_capture_receipt.py' -v
+fi
 cargo build --locked --manifest-path crates/jwm_files/Cargo.toml \
     --target-dir "$work/build" --bin jwm-files
 cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml \
     --target-dir "$work/build" --bin jwm-notes --no-default-features --features accessibility
+if (( ${#mixed[@]} )); then
+    cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml \
+        --target-dir "$work/build" --bin jwm-image-viewer --no-default-features --features accessibility
+fi
 mode=()
 if [[ ${3-} == --video || ${3-} == --capture-video ]]; then
     mode=("$3")
@@ -100,7 +118,7 @@ if [[ ${3-} == --video || ${3-} == --capture-video ]]; then
         /usr/bin/python3 "$driver/video_frame_witness.py" "$JWM_VIDEO_TEST_FIXTURE" --source 0
     fi
     cargo test --locked --manifest-path crates/jwm_knowledge/Cargo.toml \
-        --target-dir "$work/build" --features media-reader --test native_video_editor_seed -- \
+        --target-dir "$work/build" --features media-reader,image-reader --test native_video_editor_seed -- \
         seed_native_video_notes_round_trip --exact --ignored
     cargo test --locked --manifest-path crates/jwm_knowledge/Cargo.toml \
         --target-dir "$work/build" --features media-reader,image-reader --test native_video_editor_seed -- \
@@ -112,8 +130,13 @@ else
         seed_native_editor_round_trip --exact --ignored
     fixture="$work/data/editor-fixture.json"
 fi
-timeout --kill-after=5s 100s dbus-run-session -- \
+# The composed lane adds a second capture, a fresh Notes process and two
+# Picture reads. Existing Video-only runs keep their exact overall deadline;
+# each original per-stage assertion and deadline is also unchanged.
+deadline=100s
+if (( ${#mixed[@]} )); then deadline=160s; fi
+timeout --kill-after=5s "$deadline" dbus-run-session -- \
     xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp -noreset' \
     /usr/bin/python3 "$driver/native_notes_round_trip.py" \
     --bin-dir "$work/build/debug" --fixture "$fixture" \
-    --evidence "$evidence" "${mode[@]}" "${witness[@]}" "${witness_renderer[@]}"
+    --evidence "$evidence" "${mode[@]}" "${witness[@]}" "${witness_renderer[@]}" "${mixed[@]}"
