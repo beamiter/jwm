@@ -18,7 +18,10 @@ import sys
 import time
 
 from editor_window_receipt import reader_receipt
-from notes_key_sequence import SaveObservation, follow_citation, persist_before_follow, send_key, xdotool
+from notes_key_sequence import (
+    SaveObservation, follow_citation, persist_before_follow, send_key, xdotool,
+    raise_owned_window, click_owned_center,
+)
 from video_capture_receipt import captured_note_uri, inspect_capture_launch
 from picture_capture_receipt import (
     inspect_picture_launch, picture_rows, sample_picture, source_version,
@@ -929,7 +932,10 @@ def main():
                 before_picture = initial + suffix
                 if note.read_bytes() != before_picture:
                     raise RuntimeError("saved Video draft changed before Picture capture")
-                xdotool("windowfocus", "--sync", wid)
+                # Earlier Files/Video returns have opened windows above
+                # Notes. On Xvfb focus alone does not change stacking.
+                # Return to the exact Notes window before entering its palette.
+                raise_owned_window(wid, notes_pid, pid_for_window)
                 send_key(wid, "ctrl+End", "Return", "ctrl+s")
                 picture_draft = before_picture + b"\n"
                 until("exact Picture insertion line", lambda: note.read_bytes() == picture_draft)
@@ -951,16 +957,16 @@ def main():
                 center = until("exact Picture citation palette command", picture_command_center, transient)
                 if xdotool("getwindowfocus") != wid or pid_for_window(wid) != notes_pid:
                     raise RuntimeError("Notes lost focus before Picture capture")
-                click_center(wid, center)
                 try:
+                    click_owned_center(wid, center, notes_pid, pid_for_window)
                     until("scoped Picture source picker", lambda: any(
                         n.get_name() == "选择已收录的 Picture 文件"
                         and n.get_state_set().contains(Atspi.StateType.SHOWING)
                         for n in traverse(notes_app)), transient)
                 except Exception:
-                    # No extra input, focus changes or observation on the
-                    # successful path. Diagnose the same failed gate after
-                    # its original deadline, before fixture cleanup.
+                    # No compensating input or retries. Diagnose a pointer
+                    # ownership mismatch or the unchanged chooser gate after
+                    # failure, before fixture cleanup.
                     picture_command_failure = {
                         "click_center_window": list(center),
                         "expected_notes_pid": notes_pid, "expected_window": wid,
@@ -1053,7 +1059,7 @@ def main():
                     return original_editor_route in tuple(
                         files_app.get_child_at_index(i) for i in range(files_app.get_child_count()))
                 until("original Files accessibility window retained", original_route_present, transient)
-                xdotool("windowfocus", "--sync", xwindow)
+                raise_owned_window(xwindow, files.pid, pid_for_window)
                 click(until("same registered Markdown row in the ORIGINAL Files window",
                             lambda: observed_registered_note(original_editor_route), transient), Atspi, xwindow)
                 activate(until("same note edit action in original Files window", lambda: named(

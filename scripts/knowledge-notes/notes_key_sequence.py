@@ -28,6 +28,32 @@ def send_key(window: str, *keys: str) -> None:
     xdotool("key", "--clearmodifiers", *keys)
 
 
+def raise_owned_window(window, expected_pid, owner, *, driver=xdotool):
+    """Direct focus is not a stack raise on the private Xvfb desktop."""
+    if owner(window) != expected_pid:
+        raise RuntimeError("window owner changed before foreground activation")
+    driver("windowraise", window)
+    driver("windowfocus", "--sync", window)
+    if owner(window) != expected_pid or driver("getwindowfocus") != window:
+        raise RuntimeError("foreground window does not match the selected process")
+
+
+def click_owned_center(window, center, expected_pid, owner, *, driver=xdotool):
+    """Deliver exactly one physical click, only to the foreground fixture."""
+    if owner(window) != expected_pid or driver("getwindowfocus") != window:
+        raise RuntimeError("owned window lost focus before pointer move")
+    driver("mousemove", "--window", window, *map(str, center))
+    lines = driver("getmouselocation", "--shell").splitlines()
+    values = [line.partition("=")[2] for line in lines if line.startswith("WINDOW=")]
+    if len(values) != 1 or not values[0].isdigit() or not window.isdigit():
+        raise RuntimeError("pointer target could not be witnessed")
+    if int(values[0]) != int(window):
+        raise RuntimeError(f"pointer target {values[0]} is not the expected window {window}")
+    if owner(window) != expected_pid or driver("getwindowfocus") != window:
+        raise RuntimeError("owned window changed after pointer move")
+    driver("click", "1")
+
+
 def persist_before_follow(
     window: str, note: Path, initial: bytes, expected: bytes, edit, *, timeout: float = 5
 ) -> SaveObservation:

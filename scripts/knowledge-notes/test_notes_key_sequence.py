@@ -31,3 +31,36 @@ class SequenceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "lost focus"):
                 send_key("20", "ctrl+Return")
             tool.assert_called_once_with("getwindowfocus")
+
+    def test_foreground_raise_is_owner_checked(self):
+        from notes_key_sequence import raise_owned_window
+        calls = []
+        def driver(*args):
+            calls.append(args)
+            if args == ("getwindowfocus",):
+                return "20"
+        raise_owned_window("20", 42, lambda _: 42, driver=driver)
+        self.assertEqual(calls, [("windowraise","20"),("windowfocus","--sync","20"),("getwindowfocus",)])
+        calls.clear()
+        with self.assertRaises(RuntimeError):
+            raise_owned_window("20",42,lambda _:7,driver=driver)
+        self.assertEqual(calls, [])
+
+    def test_physical_click_only_after_pointer_and_focus_witness(self):
+        from notes_key_sequence import click_owned_center
+        for target in ("20", "21", "missing"):
+            calls = []
+            def driver(*args):
+                calls.append(args)
+                if args == ("getwindowfocus",):
+                    return "20"
+                if args == ("getmouselocation","--shell"):
+                    return "X=480\nY=220\nSCREEN=0\n"+("WINDOW="+target if target!="missing" else "")
+            if target == "20":
+                click_owned_center("20",(480,220),42,lambda _:42,driver=driver)
+                self.assertEqual(calls.count(("click","1")),1)
+            else:
+                with self.assertRaises(RuntimeError):
+                    click_owned_center("20",(480,220),42,lambda _:42,driver=driver)
+                self.assertNotIn(("click","1"),calls)
+            self.assertEqual(calls.count(("mousemove","--window","20","480","220")),1)
