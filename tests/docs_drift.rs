@@ -684,7 +684,79 @@ fn control_center_chords_match_default_bindings_and_modal_navigation() {
         )),
         "Ctrl+Left/Right must move Hub focus without falling through to adjustment"
     );
-    let modal_chords: BTreeSet<_> = ["Ctrl+Left", "Ctrl+Right"]
+    // Other documented modal chords have their own scoped production
+    // dispatch. Keep them out of the global binding set only while those
+    // exact handlers still own the keys.
+    let compact: String = handler
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::chars)
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    let hub_search = compact
+        .split_once("fnedit_hub_search(")
+        .expect("Hub search handler")
+        .1
+        .split_once("fnedit_notification_search(")
+        .expect("next search handler")
+        .0;
+    assert!(
+        hub_search.contains(concat!(
+            "if!self.features.system_ui.searching_hub(){",
+            "if(key==keys::KEY_slash&&mods.is_empty())",
+            "||(key==keys::KEY_f&&mods==Mods::CONTROL){",
+            "self.features.system_ui.begin_hub_search();",
+            "self.system_ui_query_replace=false;returntrue;}returnfalse;}"
+        )) && compact.contains(concat!(
+            "ifself.features.system_ui.shell_hub_uses_output_scale()",
+            "&&self.edit_hub_search(keysym,clean_state,repeat){",
+            "self.control_slider_drag=None;self.cancel_pointer_scroll(backend);",
+            "self.sync_system_ui(backend);returnOk(());}"
+        )),
+        "Ctrl+F must enter Hub search and be consumed by modal dispatch"
+    );
+    assert!(
+        hub_search.contains(concat!(
+            "elseifmods==Mods::CONTROL",
+            "&&matches!(key,keys::KEY_BackSpace|keys::KEY_w|keys::KEY_u){",
+            "returnfalse;}"
+        )) && compact.contains(concat!(
+            "ifclean_state==Mods::CONTROL",
+            "&&matches!(keysym,keys::KEY_BackSpace|keys::KEY_w|keys::KEY_u)",
+            "&&letSome(query)=self.features.system_ui.search_query(){",
+            "if!query.is_empty(){",
+            "ifself.features.system_ui.searching_hub(){",
+            "self.control_slider_drag=None;self.cancel_pointer_scroll(backend);}",
+            "ifself.system_ui_query_replace||keysym==keys::KEY_u{",
+            "self.clear_system_ui_query();}else{",
+            "self.features.system_ui.delete_search_word(&self.features.clipboard);}",
+            "self.sync_system_ui(backend);}returnOk(());}"
+        )),
+        "Ctrl+W/U must edit only an active query and consume even an empty field"
+    );
+    let wifi = compact
+        .split_once("fnhandle_wifi_picker_key(")
+        .expect("Wi-Fi handler")
+        .1
+        .split_once("fnrequest_wifi_rescan_with(")
+        .expect("next Wi-Fi handler")
+        .0;
+    assert!(
+        wifi.contains("letprompting=self.features.system_ui.is_prompting_wifi_passphrase();")
+            && wifi.contains(concat!(
+                "elseifprompting&&keysym==keys::KEY_u&&(mods-Mods::CAPS)==Mods::CONTROL{",
+                "self.features.system_ui.clear_wifi_passphrase();}"
+            ))
+            && compact.contains(concat!(
+                "ifself.features.system_ui.is_wifi_picker(){",
+                "ifrepeat&&matches!(keysym,keys::KEY_Return|keys::KEY_KP_Enter){returnOk(());}",
+                "ifself.features.system_ui.is_prompting_wifi_passphrase(){",
+                "char_mods|=backend.key_ops().clean_mods(state_bits)&Mods::CAPS;}",
+                "self.handle_wifi_picker_key(backend,keysym,char_mods);returnOk(());}"
+            )),
+        "Ctrl+U must clear only an active Wi-Fi passphrase prompt"
+    );
+    let modal_chords: BTreeSet<_> = ["Ctrl+Left", "Ctrl+Right", "Ctrl+F", "Ctrl+W", "Ctrl+U"]
         .into_iter()
         .map(|span| doc_chord(span).unwrap())
         .collect();
