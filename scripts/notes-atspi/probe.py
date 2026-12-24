@@ -231,45 +231,89 @@ def clipped_gap(atspi, current, window, send, transport_error):
             return r.x, r.y, r.width, r.height
         return conflict_tree_snapshot(current, sample, transport_error)
 
-    first_bounds = wait(lambda: bounds(INITIAL), 5)
-    second_bounds = wait(lambda: bounds(second), 5)
-    if first_bounds is None or second_bounds is None:
+    # Winit's X11 XI2 implementation can deliver a line event for both
+    # the press and release of a non-emulated wheel button. Observe the
+    # settled displacement of an independently un-clipped fourth row.
+    # Both 36 and 72 px produce a partial first visible row and a 4 px gap.
+    titles = (INITIAL, second, "JWM Keys target 01", "JWM Keys target 02")
+    initial = [wait(lambda title=title: bounds(title), 5) for title in titles]
+    if any(rect is None for rect in initial):
         raise ProbeError("clipped-gap-initial-rows-missing")
-    x, top, width, height = first_bounds
+    x, top, width, height = initial[0]
     if (width < 20 or height != 44
-            or second_bounds != (x, top + 48, width, 44)):
+            or any(rect != (x, top + i * 48, width, 44)
+                   for i, rect in enumerate(initial))):
         raise ProbeError("clipped-gap-unexpected-unscrolled-geometry")
-    # Fixed 1x logical geometry has been checked above. The first row's
-    # *unclipped* start, not its post-scroll accessible height, locates the gap.
-    x += 10
+    press_x = x + 10
 
     def click(y):
-        send("mousemove", str(x), str(y), "click", "1")
+        send("mousemove", str(press_x), str(y), "click", "1")
 
     click(top + 60)
     if not wait(lambda: window(second), 5):
         raise ProbeError("clipped-gap-second-not-opened")
-    if not wait(lambda: bounds(second) == second_bounds, 5):
+    if not wait(lambda: bounds(titles[3]) == initial[3], 5):
         raise ProbeError("clipped-gap-unscrolled-row-moved")
-    send("mousemove", str(x), str(top + 60), "click", "5")
-    moved = (second_bounds[0], top + 12, width, 44)
-    if not wait(lambda: bounds(second) == moved, 5):
+    send("mousemove", str(press_x), str(top + 60), "click", "5")
+    samples = []
+    previous = None
+    repeated = 0
+
+    def settled_scroll():
+        nonlocal previous, repeated
+        rect = bounds(titles[3])
+        if rect != previous or not samples:
+            samples.append(rect)
+            del samples[:-8]
+        repeated = repeated + 1 if rect == previous else 1
+        previous = rect
+        if rect is None:
+            return None
+        displacement = initial[3][1] - rect[1]
+        if rect != (x, initial[3][1] - displacement, width, 44):
+            return None
+        return displacement if displacement in (36, 72) and repeated >= 3 else None
+
+    displacement = wait(settled_scroll, 5)
+    print(json.dumps({"phase": "clipped-gap-wheel",
+                      "initial_anchor": initial[3], "observed_anchor": samples,
+                      "settled_displacement": displacement}), flush=True)
+    if displacement is None:
         raise ProbeError("clipped-gap-wheel-not-observed")
-    click(top + 10)
-    # A vacant gap must not activate the old first-row hit. Observe the same
-    # real focused X11 window repeatedly, before the positive click controls.
+    clipped_index = displacement // 48
+    visible_bottom = 44 + clipped_index * 48 - displacement
+    next_top = 48 + clipped_index * 48 - displacement
+    clipped_title, next_title = titles[clipped_index:clipped_index + 2]
+    moved_next = (x, top + next_top, width, 44)
+    moved_anchor = (x, initial[3][1] - displacement, width, 44)
+
+    def moved_rows():
+        # Only assert the clipped row's origin, not its hit height: the old
+        # erroneous hit height must be tested by the gap click itself.
+        clipped = bounds(clipped_title)
+        return (clipped is not None and clipped[:3] == (x, top, width)
+                and bounds(next_title) == moved_next
+                and bounds(titles[3]) == moved_anchor)
+
+    if not wait(moved_rows, 5):
+        raise ProbeError("clipped-gap-partial-row-not-observed")
+    click(top + next_top + 8)
+    if not wait(lambda: window(next_title), 5) or not wait(moved_rows, 5):
+        raise ProbeError("clipped-gap-next-row-not-opened")
+    click(top + visible_bottom + 2)
+    # Observe the same real focused window repeatedly before positive controls.
     until = time.monotonic() + 0.75
     while time.monotonic() < until:
-        if not window(second):
+        if not window(next_title):
             raise ProbeError("clipped-gap-opened-another-note")
         time.sleep(0.02)
-    click(top + 4)
-    if not wait(lambda: window(INITIAL), 5):
+    click(top + visible_bottom // 2)
+    if not wait(lambda: window(clipped_title), 5):
         raise ProbeError("clipped-gap-visible-first-not-opened")
-    if not wait(lambda: bounds(second) == moved, 5):
+    if not wait(moved_rows, 5):
         raise ProbeError("clipped-gap-row-moved-after-first-open")
-    click(top + 20)
-    if not wait(lambda: window(second), 5):
+    click(top + next_top + 8)
+    if not wait(lambda: window(next_title), 5):
         raise ProbeError("clipped-gap-visible-second-not-opened")
     return "notes-clipped-gap-preserves-editor-and-visible-rows-open"
 

@@ -222,22 +222,26 @@ class TestProbe(unittest.TestCase):
             self.run_probe()
 
 class TestClippedGap(unittest.TestCase):
-    def run_fixture(self, old_hit=False, wheel=True, scale=1):
+    def run_fixture(self, old_hit=False, wheel=36, scale=1):
         title = probe.INITIAL
         scroll = 0
-        second = "JWM Keys target 00"
+        titles = (probe.INITIAL, "JWM Keys target 00", "JWM Keys target 01",
+                  "JWM Keys target 02")
         clock = 0.0
         clicks = []
         atspi = SimpleNamespace(Role=Role, CoordType=SimpleNamespace(SCREEN=1))
 
         def current():
             nodes = []
-            for i, label in enumerate((probe.INITIAL, second)):
-                node = Node(label, Role.LIST_ITEM)
+            for i, label in enumerate(titles):
                 raw_y = 200 + i * 48 - scroll
                 top = max(raw_y, 200)
                 bottom = raw_y + 44
-                rect = SimpleNamespace(x=8, y=top, width=220, height=(bottom-top)*scale)
+                if bottom <= top:
+                    continue
+                node = Node(label, Role.LIST_ITEM)
+                rect = SimpleNamespace(x=8, y=top, width=220,
+                                       height=(44 if old_hit else bottom-top)*scale)
                 node.get_component_iface = lambda rect=rect: SimpleNamespace(
                     get_extents=lambda _: rect)
                 nodes.append(node)
@@ -250,12 +254,13 @@ class TestClippedGap(unittest.TestCase):
             y = int(argv[2])
             clicks.append((y, argv[4]))
             if argv[4] == "5":
-                if wheel:
-                    scroll += 36
+                scroll += wheel
                 return
-            for i, label in reversed(list(enumerate((probe.INITIAL, second)))):
+            for i, label in reversed(list(enumerate(titles))):
                 raw = 200 + i * 48 - scroll
                 top = max(200, raw)
+                if raw + 44 <= top:
+                    continue
                 bottom = top + 44 if old_hit else raw + 44
                 if top <= y < bottom:
                     title = label
@@ -268,19 +273,28 @@ class TestClippedGap(unittest.TestCase):
         from unittest.mock import patch
         with patch.object(probe.time, "monotonic", lambda: clock), patch.object(probe.time, "sleep", sleep):
             outcome = probe.clipped_gap(atspi, current, lambda expected: title == expected, send, OSError)
-        self.assertEqual(clicks, [(260, "1"), (260, "5"), (210, "1"), (204, "1"), (220, "1")])
+        self.assertEqual(clicks[:2], [(260, "1"), (260, "5")])
+        self.assertEqual(clicks[2:], [(220, "1"), (210, "1"), (204, "1"), (220, "1")]
+                         if wheel == 36 else
+                         [(232, "1"), (222, "1"), (210, "1"), (232, "1")])
         return outcome
 
     def test_fixed_geometry_and_positive_controls(self):
-        self.assertEqual(self.run_fixture(), "notes-clipped-gap-preserves-editor-and-visible-rows-open")
+        for wheel in (36, 72):
+            with self.subTest(wheel=wheel):
+                self.assertEqual(self.run_fixture(wheel=wheel), "notes-clipped-gap-preserves-editor-and-visible-rows-open")
 
     def test_old_geometry_rejected(self):
-        with self.assertRaisesRegex(probe.ProbeError, "clipped-gap-opened-another-note"):
-            self.run_fixture(old_hit=True)
+        for wheel in (36, 72):
+            with self.subTest(wheel=wheel):
+                with self.assertRaisesRegex(probe.ProbeError, "clipped-gap-opened-another-note"):
+                    self.run_fixture(old_hit=True, wheel=wheel)
 
     def test_unobserved_wheel_rejected(self):
-        with self.assertRaisesRegex(probe.ProbeError, "clipped-gap-wheel-not-observed"):
-            self.run_fixture(wheel=False)
+        for wheel in (0, 48, 108):
+            with self.subTest(wheel=wheel):
+                with self.assertRaisesRegex(probe.ProbeError, "clipped-gap-wheel-not-observed"):
+                    self.run_fixture(wheel=wheel)
 
     def test_unexpected_geometry_rejected(self):
         with self.assertRaisesRegex(probe.ProbeError, "clipped-gap-unexpected-unscrolled-geometry"):
