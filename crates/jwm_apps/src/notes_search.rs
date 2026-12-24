@@ -568,6 +568,18 @@ fn query_snapshot(
     bound: Option<(usize, Instant)>,
     snapshot: &mut Snapshot,
 ) -> Result<(), String> {
+    query_snapshot_impl(connection, root, query, cancelled, bound, snapshot, false)
+}
+
+fn query_snapshot_impl(
+    connection: &Connection,
+    root: &Path,
+    query: &str,
+    cancelled: &AtomicBool,
+    bound: Option<(usize, Instant)>,
+    snapshot: &mut Snapshot,
+    legacy_empty_body: bool,
+) -> Result<(), String> {
     let text = query_text(query).unwrap_or("");
     snapshot.metrics.fts_used = text.chars().count() >= 3 && text.len() <= 1024;
     let expression = format!("\"{}\"", text.replace('"', "\"\""));
@@ -597,6 +609,11 @@ fn query_snapshot(
         ) SELECT d.path,d.title,d.body,d.stamp FROM picked JOIN documents AS d ON d.id=picked.id ORDER BY d.modified DESC,d.nanos DESC,d.path"
     } else if snapshot.metrics.fts_used {
         "SELECT path,title,body,stamp FROM documents WHERE id IN(SELECT rowid FROM document_search WHERE document_search MATCH ?1) ORDER BY modified DESC,nanos DESC,path"
+    } else if query.is_empty() && !legacy_empty_body {
+        // The unfiltered title list doesn't inspect note bodies. Do not put
+        // arbitrarily large bodies in SQLite's sorter or copy them into Rust.
+        // All rows still undergo the same opened-file and stamp validation.
+        "SELECT path,title,'' AS body,stamp FROM documents WHERE ?1 IS NOT NULL ORDER BY modified DESC,nanos DESC,path"
     } else {
         "SELECT path,title,body,stamp FROM documents WHERE ?1 IS NOT NULL ORDER BY modified DESC,nanos DESC,path"
     };
@@ -1361,6 +1378,119 @@ mod tests {
         let corrupt = fixture.scan("needle");
         assert!(corrupt.index_error.is_some());
         assert_eq!(corrupt.rows, normal.rows);
+    }
+
+    #[test]
+    fn empty_listing_preserves_order_witnesses_and_rejects_replacement() {
+        let fixture = Fixture::new("empty-listing");
+        let root = fixture.root();
+        let cache = fixture.cache();
+        for (name, title) in [("b.md", "B"), ("a.md", "A"), ("c.md", "C")] {
+            fs::write(
+                root.join(name),
+                format!("{title}\n{}", "long body İ 中文".repeat(2000)),
+            )
+            .unwrap();
+        }
+        let initial = fixture.scan("");
+        assert_eq!(initial.rows.len(), 3);
+        let db = Connection::open(cache_path(&root, &cache)).unwrap();
+        let compare = || {
+            let mut baseline = Snapshot::empty(initial.root_identity);
+            let mut candidate = Snapshot::empty(initial.root_identity);
+            let cancel = AtomicBool::new(false);
+            query_snapshot_impl(&db, &root, "", &cancel, None, &mut baseline, true).unwrap();
+            query_snapshot(&db, &root, "", &cancel, None, &mut candidate).unwrap();
+            assert_eq!(baseline.rows, candidate.rows);
+            assert_eq!(baseline.versions, candidate.versions);
+            candidate
+        };
+        assert_eq!(compare().rows, initial.rows);
+        let stale = root.join("a.md");
+        fs::rename(&stale, fixture.0.join("old.md")).unwrap();
+        fs::copy(fixture.0.join("old.md"), &stale).unwrap();
+        let after = compare();
+        assert_eq!(after.rows.len(), 2);
+        assert!(!after.versions.contains_key(&stale));
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            query_snapshot(
+                &db,
+                &root,
+                "",
+                &cancelled,
+                None,
+                &mut Snapshot::empty(initial.root_identity)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "paired actual indexed query-stage benchmark with long note bodies"]
+    fn benchmark_empty_list_without_body_materialization() {
+        let fixture = Fixture::new("empty-list-benchmark");
+        let root = fixture.root();
+        let cache = fixture.cache();
+        let count = 2048;
+        let body = "Long notebook paragraph, punctuation, 中文 and repeated words.\n".repeat(1024);
+        for index in 0..count {
+            fs::write(
+                root.join(format!("{index:04}.md")),
+                format!("Notebook {index}\n{body}"),
+            )
+            .unwrap();
+        }
+        let initial = fixture.scan("");
+        assert!(initial.index_error.is_none());
+        assert_eq!(initial.rows.len(), count);
+        let db = Connection::open(cache_path(&root, &cache)).unwrap();
+        db.execute_batch("PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;")
+            .unwrap();
+        let run = |legacy| {
+            let mut snapshot = Snapshot::empty(initial.root_identity);
+            let started = Instant::now();
+            query_snapshot_impl(
+                &db,
+                &root,
+                "",
+                &AtomicBool::new(false),
+                None,
+                &mut snapshot,
+                legacy,
+            )
+            .unwrap();
+            let elapsed = started.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(snapshot.rows, initial.rows);
+            assert_eq!(snapshot.versions, initial.versions);
+            elapsed
+        };
+        for ordered in [false, true] {
+            if ordered {
+                db.execute_batch(PREVIEW_ORDER_DDL).unwrap();
+            }
+            assert_eq!(preview_order_available(&db).unwrap(), ordered);
+            for legacy in [true, false, false, true] {
+                run(legacy);
+            }
+            let mut samples = Vec::new();
+            for pair in 0..12 {
+                let (old, new) = if pair % 2 == 0 {
+                    (run(true), run(false))
+                } else {
+                    let new = run(false);
+                    (run(true), new)
+                };
+                samples.push((old, new));
+            }
+            println!(
+                "EMPTY_LIST_BODY_BENCH {}",
+                serde_json::json!({
+                    "rows":count, "body_bytes":body.len(), "order_index":ordered, "samples_ms":samples,
+                    "boundary":"same database, sorted query through exact opened path/stamp verification; excludes reconciliation and GUI",
+                })
+            );
+        }
     }
 
     #[test]
