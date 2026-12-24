@@ -5,6 +5,7 @@ Start under a private D-Bus session and private Xvfb only. The fixture note
 receives a typed canonical citation; this specific lane does not test clipboard.
 """
 import argparse
+from collections import deque
 from dataclasses import asdict
 import json
 import os
@@ -829,8 +830,11 @@ def main():
                 raise ReceiptNotReady(str(error)) from error
 
         if args.video:
-            def new_files_window(prior):
+            def new_files_window(prior, *, sample=None):
                 windows = xsearch("--pid", str(files.pid))
+                if sample is not None:
+                    sample.update(prior_windows=len(prior), current_windows=len(windows),
+                                  missing_prior=len(prior - windows), new_windows=len(windows - prior))
                 return next(iter(windows - prior)) if prior <= windows and len(windows - prior) == 1 else None
 
             if args.frame_witness:
@@ -905,22 +909,60 @@ def main():
             xdotool("windowfocus", "--sync", wid)
             follow_citation(wid)
 
-            def refused_replacement():
-                if video_windows() or bus_call("NameHasOwner", mpris):
-                    raise RuntimeError("same-name byte-identical replacement launched a Video player")
-                window = new_files_window(negative_windows)
-                if not window:
-                    return None
-                candidates = [files_app.get_child_at_index(i) for i in range(files_app.get_child_count())]
-                new = [node for node in candidates if node and node not in negative_accessibles]
-                if len(new) != 1:
-                    return None
-                refusal = {"来源已被替换。", "媒体版本已变化。请重新读取后保存新摘录。"}
-                return next((n.get_name() for n in traverse(new[0]) if n.get_name() in refusal), None)
+            refusal_samples = deque(maxlen=8)
 
-            receipt["replacement_refusal"] = until(
-                "same-name replacement visibly refused", refused_replacement, transient
-            )
+            def refused_replacement():
+                sample = {}
+                started = time.monotonic()
+                try:
+                    windows = video_windows()
+                    sample["video_windows"] = len(windows)
+                    owner = False
+                    if not windows:
+                        owner = bus_call("NameHasOwner", mpris)
+                        sample["video_bus_owner"] = bool(owner)
+                    if windows or owner:
+                        raise RuntimeError("same-name byte-identical replacement launched a Video player")
+                    window = new_files_window(negative_windows, sample=sample)
+                    if not window:
+                        sample["result"] = "window_not_ready"
+                        return None
+                    candidates = [files_app.get_child_at_index(i) for i in range(files_app.get_child_count())]
+                    new = [node for node in candidates if node and node not in negative_accessibles]
+                    sample["accessible_children"] = len(candidates)
+                    sample["new_accessibles"] = len(new)
+                    if len(new) != 1:
+                        sample["result"] = "accessible_not_ready"
+                        return None
+                    refusal = {"来源已被替换。", "媒体版本已变化。请重新读取后保存新摘录。"}
+                    sample["visited_nodes"] = 0
+                    def counted_nodes():
+                        for node in traverse(new[0]):
+                            sample["visited_nodes"] += 1
+                            yield node
+
+                    result = next((n.get_name() for n in counted_nodes() if n.get_name() in refusal), None)
+                    sample["result"] = "refusal_found" if result in refusal else "refusal_not_found"
+                    return result
+                except Exception as error:
+                    sample["error_type"] = type(error).__name__
+                    raise
+                finally:
+                    sample["lookup_ms"] = round((time.monotonic() - started) * 1000, 3)
+                    refusal_samples.append(sample)
+
+            try:
+                receipt["replacement_refusal"] = until(
+                    "same-name replacement visibly refused", refused_replacement, transient
+                )
+            except Exception:
+                failure = {
+                    "schema": 1, "commit": os.environ["JWM_EDITOR_CHECKOUT"],
+                    "kind": "same-name-replacement-refusal",
+                    "samples": list(refusal_samples),
+                }
+                print("REPLACEMENT_REFUSAL_FAILURE " + json.dumps(failure, sort_keys=True), flush=True)
+                raise
         else:
             new_window, receipt = until(
                 "new Files window and exact second quote", routed, (*transient, ReceiptNotReady)
