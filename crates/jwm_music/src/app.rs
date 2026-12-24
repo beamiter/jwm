@@ -2343,6 +2343,184 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a GTK display"]
+    fn native_mapped_queue_at_capacity_keeps_scroll_selection_and_activation() {
+        gtk::init().expect("GTK display");
+        // Library::enqueue/queue limits the real product to 512 rows.
+        // This mapped widget fixture exercises the production refresh
+        // function, not a database scan or physical mouse/keyboard input.
+        const COUNT: usize = 512;
+        const SELECTED_INDEX: i32 = 470;
+        let selected_id = i64::from(SELECTED_INDEX) + 1;
+        let selected = Some(selected_id);
+        let before = queue_fixture(COUNT, 1, None);
+        let after = queue_fixture(COUNT, COUNT - 1, Some(SELECTED_INDEX as usize));
+        let list = gtk::ListBox::new();
+        list.set_activate_on_single_click(false);
+        let scroll = gtk::ScrolledWindow::builder()
+            .min_content_height(100)
+            .max_content_height(180)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Always)
+            .child(&list)
+            .build();
+        let window = gtk::Window::builder()
+            .title("Music mapped queue capacity fixture")
+            .default_width(480)
+            .default_height(180)
+            .child(&scroll)
+            .build();
+
+        let queue_ids =
+            |entries: &[QueueEntry]| entries.iter().map(|entry| entry.id).collect::<Vec<_>>();
+        let entries = Rc::new(RefCell::new(queue_ids(&before)));
+        let activated = Rc::new(RefCell::new(Vec::new()));
+        {
+            let entries = Rc::clone(&entries);
+            let activated = Rc::clone(&activated);
+            list.connect_row_activated(move |_, row| {
+                if let Some(&id) = entries.borrow().get(row.index() as usize) {
+                    activated.borrow_mut().push(id);
+                }
+            });
+        }
+        assert!(!refresh_queue_rows(&list, &before, None, selected));
+        let original: Vec<_> = (0..COUNT)
+            .map(|i| list.row_at_index(i as i32).unwrap())
+            .collect();
+        let selected_row = &original[SELECTED_INDEX as usize];
+        let context = gtk::glib::MainContext::default();
+        let wait = |stage: &str, condition: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                for _ in 0..32 {
+                    if !context.pending() {
+                        break;
+                    }
+                    context.iteration(false);
+                }
+                if condition() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "GTK stage timed out: {stage}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        window.present();
+        let adjustment = scroll.vadjustment();
+        wait("mapped and allocated", &|| {
+            window.is_mapped()
+                && selected_row.height() > 0
+                && adjustment.page_size() > 0.
+                && adjustment.upper() > adjustment.page_size()
+        });
+        let clock = window.frame_clock().expect("mapped frame clock");
+        let paints = Rc::new(Cell::new(0u64));
+        let observed = Rc::clone(&paints);
+        let paint_handler = clock.connect_after_paint(move |_| observed.set(observed.get() + 1));
+        let selected_content = selected_row.compute_bounds(&list).unwrap();
+        let target = f64::from(selected_content.y() + selected_content.height() / 2.)
+            - adjustment.page_size() / 2.;
+        adjustment.set_value(target);
+        let visible_rect = || {
+            let bounds = selected_row.compute_bounds(&scroll)?;
+            let y = bounds.y();
+            let bottom = y + bounds.height();
+            (y >= 0. && bottom <= scroll.height() as f32).then_some((y, bounds.height()))
+        };
+        let sequence = paints.get();
+        window.queue_draw();
+        wait("initial lower queue viewport", &|| {
+            paints.get() > sequence
+                && (adjustment.value() - target).abs() <= 1.
+                && visible_rect().is_some()
+        });
+        let initial_scroll = adjustment.value();
+        let (initial_y, initial_height) = visible_rect().unwrap();
+        assert!(initial_scroll > adjustment.page_size() * 10.);
+        assert_eq!(list.selected_row().as_ref(), Some(selected_row));
+
+        let mut frame_ms = Vec::new();
+        for trial in 0..8 {
+            let (old, new) = if trial % 2 == 0 {
+                (&before, &after)
+            } else {
+                (&after, &before)
+            };
+            let sequence = paints.get();
+            let start = Instant::now();
+            assert!(refresh_queue_rows(
+                &list,
+                new,
+                queue_row_updates(old, new),
+                selected
+            ));
+            *entries.borrow_mut() = queue_ids(new);
+            window.queue_draw();
+            wait("stable visible selection after paint", &|| {
+                paints.get() > sequence
+                    && (adjustment.value() - initial_scroll).abs() <= 1.
+                    && list.selected_row().as_ref() == Some(selected_row)
+                    && visible_rect().is_some_and(|(y, height)| {
+                        (y - initial_y).abs() <= 1. && (height - initial_height).abs() <= 1.
+                    })
+            });
+            frame_ms.push(start.elapsed().as_secs_f64() * 1000.);
+            for (i, entry) in new.iter().enumerate() {
+                let row = list.row_at_index(i as i32).unwrap();
+                assert_eq!(row, original[i]);
+                let label = row.child().unwrap().downcast::<gtk::Label>().unwrap();
+                assert_eq!(label.text().as_str(), queue_row_text(entry));
+                assert_eq!(label.tooltip_text().as_deref(), Some(entry.path.as_str()));
+            }
+            // The actual GTK row-activated signal reaches a fixture
+            // observer with the same index-to-current-entry lookup as app.rs.
+            list.emit_by_name::<()>("row-activated", &[selected_row]);
+            assert_eq!(activated.borrow().last().copied(), selected);
+            assert_eq!(activated.borrow().len(), trial + 1);
+        }
+
+        // Order/shape changes must take the original rebuild path rather
+        // than accidentally keeping stale widget/index identity.
+        let mut reordered = queue_fixture(COUNT, 1, None);
+        reordered.swap(0, SELECTED_INDEX as usize);
+        assert!(!refresh_queue_rows(
+            &list,
+            &reordered,
+            queue_row_updates(&before, &reordered),
+            selected
+        ));
+        *entries.borrow_mut() = queue_ids(&reordered);
+        let new_selected = list.selected_row().unwrap();
+        assert_eq!(new_selected.index(), 0);
+        assert_ne!(new_selected, *selected_row);
+        list.emit_by_name::<()>("row-activated", &[&new_selected]);
+        assert_eq!(activated.borrow().last().copied(), selected);
+
+        let mut shortened = queue_fixture(COUNT, 1, None);
+        shortened.swap(0, SELECTED_INDEX as usize);
+        shortened.remove(1);
+        assert!(!refresh_queue_rows(
+            &list,
+            &shortened,
+            queue_row_updates(&reordered, &shortened),
+            selected
+        ));
+        *entries.borrow_mut() = queue_ids(&shortened);
+        assert!(list.row_at_index((COUNT - 1) as i32).is_none());
+        assert_eq!(list.selected_row().unwrap().index(), 0);
+        assert_eq!(activated.borrow().len(), 9);
+        eprintln!(
+            "MUSIC_MAPPED_QUEUE rows={COUNT} stable_paints={} scroll={initial_scroll:.1}              selected_id={} frame_ms={frame_ms:?} fallback=reorder,remove",
+            frame_ms.len(),
+            selected_id
+        );
+        clock.disconnect(paint_handler);
+        window.close();
+    }
+
+    #[test]
     fn obsolete_queued_queries_never_enter_sql_even_for_same_text_refresh() {
         for same_text in [false, true] {
             let latest = Arc::new(AtomicU64::new(0));
