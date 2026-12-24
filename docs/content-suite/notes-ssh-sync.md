@@ -1,8 +1,9 @@
 # Notes: paired SSH sync, staged implementation
 
 The transport-independent planner, lock ordering, and Linux-local directory
-lock are implemented. A Linux lock-only helper also accepts a framed stdin
-session. No transport client or file transfer is implemented yet.
+lock are implemented. A Linux helper accepts a versioned framed stdin
+session: v1 is lock-only and v2 adds a bounded read-only inventory. No
+transport client, note-body transfer or synchronized writes are implemented yet.
 
 ## First usable version
 
@@ -72,10 +73,11 @@ limit fails the whole inventory rather than turning unverified entries into
 apparent deletions. Current limits are 16 levels, 16,384 entries, 8 MiB per
 note, and 64 MiB of note content per scan. Each entry is an observation,
 not a durable snapshot or a permission to overwrite; reopen and revalidate
-the offered note immediately before any future transfer. The inventory is
-not yet available over the SSH session.
+the offered note immediately before any future transfer. The v2 helper
+can return this inventory while it holds the lock; the result is not a
+receipt or proof that an external editor will honor the lock.
 
-## Lock-only helper (development checkpoint)
+## Versioned helper (development checkpoint)
 
 Build `jwm-notes-sync-lock` with feature `local`. Its sole argument is an
 absolute notebook directory configured by the host operator. It rejects

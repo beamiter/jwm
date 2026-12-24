@@ -1,17 +1,22 @@
-//! Versioned lock-only SSH subsystem. It is deliberately unable to transfer notes.
+//! Versioned lock and read-only manifest SSH subsystem. No note body transfer or writes.
 #[cfg(target_os = "linux")]
 mod linux {
-    use jwm_knowledge::notes_sync::{ReplicaLock, ReplicaLockError};
+    use jwm_knowledge::notes_sync::{ManifestNote, ReplicaLock, ReplicaLockError, read_manifest};
     use rustix::fs::{Mode, OFlags, open, openat};
     use std::{
-        fs::File,
+        fs::{File, OpenOptions},
         io::{self, Read, Write},
-        os::fd::{AsRawFd, RawFd},
+        os::{
+            fd::{AsRawFd, RawFd},
+            unix::fs::{FileTypeExt, OpenOptionsExt},
+        },
         path::{Component, Path},
         time::{Duration, Instant},
     };
 
-    const MAGIC: &[u8] = b"JWMNS\x01";
+    const MAGIC_PREFIX: &[u8] = b"JWMNS";
+    const MAX_MANIFEST_PAYLOAD: usize = 4 * 1024 * 1024;
+    const MAX_PATH_BYTES: usize = 4096;
     const SESSION_LIMIT: Duration = Duration::from_secs(30);
     const ROOT_FLAGS: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
@@ -88,18 +93,138 @@ mod linux {
         output.flush()
     }
 
+    fn encode_manifest(notes: &[ManifestNote]) -> io::Result<Vec<u8>> {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(
+            &u32::try_from(notes.len())
+                .map_err(|_| invalid())?
+                .to_be_bytes(),
+        );
+        for note in notes {
+            let path = note.relative_path.to_str().ok_or_else(invalid)?.as_bytes();
+            if path.is_empty() || path.len() > MAX_PATH_BYTES {
+                return Err(invalid());
+            }
+            let entry_size = 2 + path.len() + 8 + note.digest.len();
+            if entry_size > MAX_MANIFEST_PAYLOAD.saturating_sub(payload.len()) {
+                return Err(invalid());
+            }
+            payload.extend_from_slice(&(path.len() as u16).to_be_bytes());
+            payload.extend_from_slice(path);
+            payload.extend_from_slice(&note.bytes.to_be_bytes());
+            payload.extend_from_slice(&note.digest);
+        }
+        let mut frame = Vec::with_capacity(5 + payload.len());
+        frame.push(b'M');
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        Ok(frame)
+    }
+
+    fn session_checkpoint(input: RawFd, deadline: Instant) -> io::Result<()> {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut descriptor = libc::pollfd {
+            fd: input,
+            events: 0,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        if descriptor.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
+    }
+
+    /// Nonblocking writes to the new output description let an unreading
+    /// peer time out under the same absolute session deadline.
+    fn write_manifest(
+        output: &mut (impl Write + AsRawFd),
+        input: RawFd,
+        mut remaining: &[u8],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        while !remaining.is_empty() {
+            session_checkpoint(input, deadline)?;
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let mut descriptors = [
+                libc::pollfd {
+                    fd: output.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: input,
+                    events: 0,
+                    revents: 0,
+                },
+            ];
+            let result = unsafe {
+                libc::poll(
+                    descriptors.as_mut_ptr(),
+                    2,
+                    (timeout.as_millis() as i32).max(1),
+                )
+            };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            session_checkpoint(input, deadline)?;
+            if descriptors[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            if descriptors[0].revents & libc::POLLOUT == 0 {
+                continue;
+            }
+            match output.write(&remaining[..remaining.len().min(8192)]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => remaining = &remaining[written..],
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     fn serve(
         root: &File,
         mut next_byte: impl FnMut() -> io::Result<Option<u8>>,
         mut output: impl Write,
+        mut checkpoint: impl FnMut() -> io::Result<()>,
+        reauthorize: impl Fn() -> io::Result<File>,
+        mut send_manifest: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        for expected in MAGIC {
+        for expected in MAGIC_PREFIX {
             match next_byte()? {
                 None => return Ok(()),
                 Some(actual) if actual == *expected => {}
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             }
         }
+        let version = match next_byte()? {
+            None => return Ok(()),
+            Some(version @ (1 | 2)) => version,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
         respond(&mut output, b"R")?;
         match next_byte()? {
             None | Some(b'Q') => return Ok(()),
@@ -112,13 +237,29 @@ mod linux {
             Err(ReplicaLockError::Io(error)) => return Err(error),
         };
         respond(&mut output, b"L")?;
-        let result = match next_byte() {
-            Ok(None | Some(b'Q')) => Ok(()),
-            Ok(Some(_)) => Err(io::ErrorKind::InvalidData.into()),
-            Err(error) => Err(error),
-        };
-        drop(lock);
-        result
+        let mut manifest_sent = false;
+        loop {
+            match next_byte()? {
+                None | Some(b'Q') => return Ok(()),
+                Some(b'M') if version == 2 && !manifest_sent => {
+                    // The named operator-configured route must still name this
+                    // locked inode. An old retained descriptor alone is not
+                    // authority to expose inventory after route replacement.
+                    if !lock.matches_root(&reauthorize()?)? {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    let notes = read_manifest(root, &lock, &mut checkpoint)?;
+                    let frame = encode_manifest(&notes)?;
+                    checkpoint()?;
+                    if !lock.matches_root(&reauthorize()?)? {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    send_manifest(&frame)?;
+                    manifest_sent = true;
+                }
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            }
+        }
     }
 
     pub(super) fn run() {
@@ -128,15 +269,31 @@ mod linux {
             if args.next().is_some() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            let root = open_root(Path::new(&root))?;
+            let path = Path::new(&root);
+            let root = open_root(path)?;
             let deadline = Instant::now() + SESSION_LIMIT;
             // Avoid StdinLock's buffered read, which could make poll miss bytes
             // prefetched into userspace. Read the SSH pipe directly.
             let mut input = File::open("/proc/self/fd/0")?;
+            let input_fd = input.as_raw_fd();
             serve(
                 &root,
                 || read_byte(&mut input, deadline),
                 io::stdout().lock(),
+                || session_checkpoint(input_fd, deadline),
+                || open_root(path),
+                |frame| {
+                    // R/L have already been flushed. Open a separate
+                    // nonblocking pipe description for the larger v2 reply.
+                    let mut output = OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                        .open("/proc/self/fd/1")?;
+                    if !output.metadata()?.file_type().is_fifo() {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    write_manifest(&mut output, input_fd, frame, deadline)
+                },
             )
         })();
         if result.is_err() {
@@ -150,6 +307,22 @@ mod linux {
     mod tests {
         use super::*;
         use std::os::unix::net::UnixStream;
+
+        #[test]
+        fn stalled_manifest_writer_has_an_absolute_deadline() {
+            let (mut output, _unreading_peer) = UnixStream::pair().unwrap();
+            let (input, _live_peer) = UnixStream::pair().unwrap();
+            output.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let error = write_manifest(
+                &mut output,
+                input.as_raw_fd(),
+                &vec![0; MAX_MANIFEST_PAYLOAD],
+                deadline,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        }
 
         #[test]
         fn partial_frame_cannot_extend_absolute_deadline() {

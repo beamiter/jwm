@@ -93,7 +93,7 @@ fn wrong_version_and_symlink_are_rejected_without_taking_the_lock() {
     let mut symlink = Session::start(&link);
     assert!(!symlink.0.wait().unwrap().success());
     let mut wrong_version = Session::start(&notebook.0);
-    wrong_version.write(b"JWMNS\x02L");
+    wrong_version.write(b"JWMNS\x03L");
     assert!(!wrong_version.0.wait().unwrap().success());
     let mut valid = Session::start(&notebook.0);
     valid.write(b"JWMNS\x01LQ");
@@ -188,4 +188,145 @@ fn ordered_pairs_exclude_reverse_and_overlap_across_helper_processes() {
         assert_eq!(fs::read_dir(root).unwrap().count(), 0);
     }
     drop((free_a, free_b, free_c));
+}
+
+fn v2(root: &Path) -> Session {
+    let mut session = Session::start(root);
+    session.write(b"JWMNS\x02L");
+    assert_eq!(session.receive(), b'R');
+    assert_eq!(session.receive(), b'L');
+    session
+}
+
+fn manifest(session: &mut Session) -> Vec<(String, u64, [u8; 32])> {
+    let input = session.0.stdout.as_mut().unwrap();
+    let mut length = [0; 4];
+    let mut marker = [0; 1];
+    input.read_exact(&mut marker).unwrap();
+    assert_eq!(marker, [b'M']);
+    input.read_exact(&mut length).unwrap();
+    let length = u32::from_be_bytes(length) as usize;
+    assert!(length <= 4 * 1024 * 1024);
+    let mut payload = vec![0; length];
+    input.read_exact(&mut payload).unwrap();
+    let mut reader = payload.as_slice();
+    let mut count = [0; 4];
+    reader.read_exact(&mut count).unwrap();
+    let count = u32::from_be_bytes(count);
+    assert!(count <= 16_384);
+    let mut result = Vec::new();
+    for _ in 0..count {
+        let mut len = [0; 2];
+        reader.read_exact(&mut len).unwrap();
+        let mut path = vec![0; u16::from_be_bytes(len) as usize];
+        reader.read_exact(&mut path).unwrap();
+        let mut bytes = [0; 8];
+        reader.read_exact(&mut bytes).unwrap();
+        let mut digest = [0; 32];
+        reader.read_exact(&mut digest).unwrap();
+        result.push((
+            String::from_utf8(path).unwrap(),
+            u64::from_be_bytes(bytes),
+            digest,
+        ));
+    }
+    assert!(reader.is_empty());
+    result
+}
+
+#[test]
+fn v2_inventory_is_exact_read_only_and_retains_the_exclusive_lock() {
+    use sha2::{Digest, Sha256};
+    let notebook = Sandbox::new();
+    fs::create_dir(notebook.0.join("nested")).unwrap();
+    let first = b"\xef\xbb\xbfnotes\r\n";
+    let second = "正文\n".as_bytes();
+    fs::write(notebook.0.join("nested/研究.md"), first).unwrap();
+    fs::write(notebook.0.join("z.txt"), second).unwrap();
+    fs::write(notebook.0.join(".ignore.md"), b"hidden").unwrap();
+    fs::write(notebook.0.join("picture.png"), b"unrelated").unwrap();
+    let mut session = v2(&notebook.0);
+    session.write(b"M");
+    assert_eq!(
+        manifest(&mut session),
+        [
+            (
+                "nested/研究.md".into(),
+                first.len() as u64,
+                <[u8; 32]>::from(Sha256::digest(first))
+            ),
+            (
+                "z.txt".into(),
+                second.len() as u64,
+                <[u8; 32]>::from(Sha256::digest(second))
+            )
+        ]
+    );
+    assert!(matches!(acquire(&notebook.0), Err(b'B')));
+    // A repeated inventory is rejected rather than silently issuing a new witness.
+    session.write(b"M");
+    assert!(!session.0.wait().unwrap().success());
+    drop(acquire(&notebook.0).expect("failed second request releases the lock"));
+    assert_eq!(fs::read(notebook.0.join("nested/研究.md")).unwrap(), first);
+    assert_eq!(fs::read(notebook.0.join("z.txt")).unwrap(), second);
+}
+
+#[test]
+fn manifest_protocol_refuses_unlocked_legacy_and_replaced_roots() {
+    let notebook = Sandbox::new();
+    let mut unlocked = Session::start(&notebook.0);
+    unlocked.write(b"JWMNS\x02M");
+    assert_eq!(unlocked.receive(), b'R');
+    assert!(!unlocked.0.wait().unwrap().success());
+    let mut legacy = acquire(&notebook.0).unwrap();
+    legacy.write(b"M");
+    assert!(!legacy.0.wait().unwrap().success());
+    let parent = Sandbox::new();
+    let root = parent.0.join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("old.md"), b"old").unwrap();
+    let mut session = v2(&root);
+    fs::rename(&root, parent.0.join("held")).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("new.md"), b"new").unwrap();
+    session.write(b"M");
+    // No inventory marker, even though the old inode remains locked.
+    let mut bytes = Vec::new();
+    session
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert!(bytes.is_empty());
+    assert!(!session.0.wait().unwrap().success());
+    assert_eq!(fs::read(root.join("new.md")).unwrap(), b"new");
+    drop(acquire(&parent.0.join("held")).expect("old inode released"));
+}
+
+#[test]
+fn manifest_refuses_entire_inventory_on_unsafe_entry_and_releases_on_eof() {
+    let notebook = Sandbox::new();
+    fs::write(notebook.0.join("good.md"), b"good").unwrap();
+    std::os::unix::fs::symlink("good.md", notebook.0.join("bad.md")).unwrap();
+    let mut session = v2(&notebook.0);
+    session.write(b"M");
+    let mut bytes = Vec::new();
+    session
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert!(bytes.is_empty());
+    assert!(!session.0.wait().unwrap().success());
+    fs::remove_file(notebook.0.join("bad.md")).unwrap();
+    let mut session = v2(&notebook.0);
+    session.write(b"M");
+    assert_eq!(manifest(&mut session).len(), 1);
+    drop(session.0.stdin.take());
+    assert!(session.0.wait().unwrap().success());
+    drop(acquire(&notebook.0).expect("EOF released v2 lock"));
 }
