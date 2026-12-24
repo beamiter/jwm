@@ -201,12 +201,41 @@ pub(super) fn read_with_len(
     cancel: &AtomicBool,
     file_len: u64,
 ) -> Result<DecodedImage, String> {
+    read_pixels::<false>(file, plan, max_pixels, cancel, file_len)
+}
+
+pub(super) fn read_cairo_with_len(
+    file: &File,
+    plan: Plan,
+    max_pixels: u64,
+    cancel: &AtomicBool,
+    file_len: u64,
+) -> Result<PreparedImage, String> {
+    // Specialize full-resolution viewport rows; retain the existing
+    // sampled and small-edge path.
+    if plan.step == 1 && plan.width >= 256 {
+        read_pixels::<true>(file, plan, max_pixels, cancel, file_len).map(PreparedImage::from)
+    } else {
+        read_with_len(file, plan, max_pixels, cancel, file_len).map(prepare_surface_pixels)
+    }
+}
+
+// PNM and BI_RGB source pixels are always opaque. The Cairo path emits
+// native-endian ARGB32 directly; crop/export still receives straight RGBA.
+fn read_pixels<const CAIRO: bool>(
+    file: &File,
+    plan: Plan,
+    max_pixels: u64,
+    cancel: &AtomicBool,
+    file_len: u64,
+) -> Result<DecodedImage, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Region cancelled".into());
     }
     let header = Header::probe_size(file, file_len)?.ok_or("Unsupported region format")?;
     let (w, h) = plan.dimensions();
-    if plan.step == 0
+    if (CAIRO && plan.step != 1)
+        || plan.step == 0
         || !plan.step.is_power_of_two()
         || plan
             .x
@@ -241,18 +270,30 @@ pub(super) fn read_with_len(
                 + u64::from(plan.x) * u64::from(header.channels),
         )
         .map_err(|e| e.to_string())?;
-        for ox in 0..w {
-            let at = ox as usize * plan.step as usize * header.channels as usize;
-            let pixel = if header.channels == 1 {
-                [row[at]; 3]
-            } else if header.bgr {
-                [row[at + 2], row[at + 1], row[at]]
-            } else {
-                [row[at], row[at + 1], row[at + 2]]
-            };
-            let p = (oy as usize * w as usize + ox as usize) * 4;
-            output[p..p + 3].copy_from_slice(&pixel);
-            output[p + 3] = 255;
+        if CAIRO {
+            let destination =
+                &mut output[oy as usize * w as usize * 4..(oy as usize + 1) * w as usize * 4];
+            match (header.channels, header.bgr) {
+                (1, _) => write_opaque_row::<1, false>(&row, destination),
+                (3, false) => write_opaque_row::<3, false>(&row, destination),
+                (3, true) => write_opaque_row::<3, true>(&row, destination),
+                (4, true) => write_opaque_row::<4, true>(&row, destination),
+                _ => unreachable!("region header validates channels"),
+            }
+        } else {
+            for ox in 0..w {
+                let at = ox as usize * plan.step as usize * header.channels as usize;
+                let pixel = if header.channels == 1 {
+                    [row[at]; 3]
+                } else if header.bgr {
+                    [row[at + 2], row[at + 1], row[at]]
+                } else {
+                    [row[at], row[at + 1], row[at + 2]]
+                };
+                let p = (oy as usize * w as usize + ox as usize) * 4;
+                output[p..p + 3].copy_from_slice(&pixel);
+                output[p + 3] = 255;
+            }
         }
     }
     Ok(DecodedImage {
@@ -262,9 +303,109 @@ pub(super) fn read_with_len(
     })
 }
 
+fn write_opaque_row<const CHANNELS: usize, const BGR: bool>(row: &[u8], dest: &mut [u8]) {
+    debug_assert_eq!(row.len() / CHANNELS, dest.len() / 4);
+    for (s, d) in row
+        .as_chunks::<CHANNELS>()
+        .0
+        .iter()
+        .zip(dest.as_chunks_mut::<4>().0)
+    {
+        let [r, g, b] = if CHANNELS == 1 {
+            [s[0]; 3]
+        } else if BGR {
+            [s[2], s[1], s[0]]
+        } else {
+            [s[0], s[1], s[2]]
+        };
+        *d = u32::from_be_bytes([255, r, g, b]).to_ne_bytes();
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opaque_cairo_rows_match_rgba_conversion_across_formats_and_scale() {
+        let root = std::env::temp_dir().join(format!("jwm-region-cairo-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let (width, height) = (521u32, 19u32);
+        for (format, channels, bottom_up) in [
+            ("p5", 1usize, false),
+            ("p6", 3, false),
+            ("bmp", 3, true),
+            ("bmp", 3, false),
+            ("bmp", 4, true),
+            ("bmp", 4, false),
+        ] {
+            let path = root.join(format!("{format}-{channels}-{bottom_up}"));
+            let bmp = format == "bmp";
+            let active = width as usize * channels;
+            let stride = if bmp { active.div_ceil(4) * 4 } else { active };
+            let mut bytes = if bmp {
+                let mut header = vec![0u8; 54];
+                header[0..2].copy_from_slice(b"BM");
+                header[2..6].copy_from_slice(&(54 + stride as u32 * height).to_le_bytes());
+                header[10..14].copy_from_slice(&54u32.to_le_bytes());
+                header[14..18].copy_from_slice(&40u32.to_le_bytes());
+                header[18..22].copy_from_slice(&width.to_le_bytes());
+                let signed_h = if bottom_up {
+                    height as i32
+                } else {
+                    -(height as i32)
+                };
+                header[22..26].copy_from_slice(&signed_h.to_le_bytes());
+                header[26..28].copy_from_slice(&1u16.to_le_bytes());
+                header[28..30].copy_from_slice(&((channels * 8) as u16).to_le_bytes());
+                header
+            } else {
+                format!(
+                    "P{}\n{width} {height}\n255\n",
+                    if channels == 1 { 5 } else { 6 }
+                )
+                .into_bytes()
+            };
+            for y in 0..height {
+                bytes.extend(
+                    (0..stride).map(|i| ((i as u32 * 37 + y * 59) ^ (i as u32 >> 8)) as u8),
+                );
+            }
+            fs::write(&path, &bytes).unwrap();
+            let file = File::open(path).unwrap();
+            let length = bytes.len() as u64;
+            let cancel = AtomicBool::new(false);
+            for (w, step) in [(255, 1), (256, 1), (514, 1), (513, 2), (513, 4)] {
+                let plan = Plan {
+                    x: 3,
+                    y: 2,
+                    width: w,
+                    height: 13,
+                    step,
+                };
+                let raw = read_with_len(&file, plan, 1024 * 1024, &cancel, length).unwrap();
+                // The ordinary crop path preserves straight RGBA, including
+                // opaque normalization of reserved BMP32 bytes.
+                assert!(raw.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+                let expected = prepare_surface_pixels(raw);
+                let actual =
+                    read_cairo_with_len(&file, plan, 1024 * 1024, &cancel, length).unwrap();
+                assert_eq!(
+                    (expected.width, expected.height),
+                    (actual.width, actual.height)
+                );
+                assert_eq!(expected.pixels.as_ref(), actual.pixels.as_ref());
+                assert!(read_cairo_with_len(&file, plan, 1, &cancel, length).is_err());
+                assert!(
+                    read_cairo_with_len(&file, plan, 1024 * 1024, &AtomicBool::new(true), length)
+                        .is_err()
+                );
+                assert!(
+                    read_cairo_with_len(&file, plan, 1024 * 1024, &cancel, length - 1).is_err()
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn genuine_regions_are_exact_bounded_and_cancel_before_pixels() {
         use super::super::crop::export;

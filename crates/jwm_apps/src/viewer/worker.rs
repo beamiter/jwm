@@ -174,8 +174,13 @@ pub(super) fn region_credited(
     }
     #[cfg(test)]
     {
-        let mut image = super::region::read(source, plan, 1024 * 1024, cancelled)
-            .map(prepare_surface_pixels)?;
+        let mut image = super::region::read_cairo_with_len(
+            source,
+            plan,
+            1024 * 1024,
+            cancelled,
+            source.metadata().map_err(|e| e.to_string())?.len(),
+        )?;
         if let Some(mut credit) = credit {
             let retained = credit
                 .split_off(image.pixels.as_ref().len() as u64 + HEADER_BYTES)
@@ -812,14 +817,13 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
                 .map_err(|error| error.to_string());
         }
         if let Purpose::Region(plan) = purpose {
-            return super::region::read_with_len(
+            return super::region::read_cairo_with_len(
                 &source,
                 plan,
                 1024 * 1024,
                 &AtomicBool::new(false),
                 metadata.len(),
             )
-            .map(prepare_surface_pixels)
             .map(Frame::Cairo);
         }
         if let Purpose::Crop(plan) = purpose {
@@ -852,14 +856,13 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
             {
                 plan.step *= 2;
             }
-            return super::region::read_with_len(
+            return super::region::read_cairo_with_len(
                 &source,
                 plan,
                 u64::from(THUMBNAIL_EDGE).pow(2),
                 &AtomicBool::new(false),
                 metadata.len(),
             )
-            .map(prepare_surface_pixels)
             .map(Frame::Cairo);
         }
         if purpose == Purpose::Thumbnail {
