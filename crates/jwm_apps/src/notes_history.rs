@@ -60,6 +60,22 @@ pub(super) struct Store {
     history: File,
     _lock: File,
 }
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // flock belongs to the open-file description, not the fd number.
+        // A concurrent process launch may inherit it until exec; explicit
+        // owner release prevents that unrelated lifetime extending our lock.
+        // After SIGKILL the kernel still releases it when the last fd closes.
+        loop {
+            if unsafe { libc::flock(self._lock.as_raw_fd(), libc::LOCK_UN) } == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+    }
+}
 fn valid_group(name: &str) -> bool {
     name.len() == 66
         && (name.starts_with("p-") || name.starts_with("d-"))
@@ -483,6 +499,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn normal_release_does_not_depend_on_an_inherited_open_description_closing() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        // A concurrent fork before exec can hold this same open-file description.
+        let retained = store._lock.try_clone().unwrap();
+        let identity = FileVersion::from(&fixture.0.metadata().unwrap()).identity();
+        assert!(Store::open(&fixture.0, identity).is_err());
+        drop(store);
+        let next = fixture.store();
+        // Closing the old description must not release the next owner's lock.
+        drop(retained);
+        assert!(Store::open(&fixture.0, identity).is_err());
+        drop(next);
+        drop(fixture.store());
     }
 
     #[test]
