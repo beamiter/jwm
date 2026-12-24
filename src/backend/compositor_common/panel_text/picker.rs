@@ -32,6 +32,10 @@ const PAD: f32 = 6.0;
 const GAP: f32 = 14.0;
 
 pub(super) fn labels(overlay: &SystemUiOverlay, pitch: f32, width: u32) -> (String, String) {
+    if super::wallpapers::has_tabs(overlay) {
+        let count = overlay.title.rsplit_once('·').map_or("", |(_, v)| v.trim());
+        return (String::new(), count.to_owned());
+    }
     let Some((kind, total, rows)) = overlay.picker_metrics() else {
         return Default::default();
     };
@@ -113,9 +117,6 @@ impl PickerLabels {
         overlay: &SystemUiOverlay,
     ) -> Placement {
         let mut out = Placement::default();
-        let Some((kind, _, rows)) = overlay.picker_metrics() else {
-            return out;
-        };
         let [x, y, w, h] = card;
         let [tx, ty] = layout.title;
         let right = x + w - (tx - x);
@@ -126,6 +127,9 @@ impl PickerLabels {
                 (ty + (sizes.title.1 - ch) * 0.5).round(),
             ));
         }
+        let Some((kind, _, rows)) = overlay.picker_metrics() else {
+            return out;
+        };
         let right = layout.list_right.unwrap_or(right);
         let pitch = layout.row_height;
         let (kw, kh) = self.keys;
@@ -266,9 +270,9 @@ mod tests {
 
         let font = "monospace 11";
         for (screen, px, scale, count) in [
-            (1280., 18., 1., 6),
+            (1280., 18., 1., LauncherScope::ORDER.len()),
             (360., 22., 1.5, 3),
-            (1280., 28., 2., 6),
+            (1280., 28., 2., LauncherScope::ORDER.len()),
         ] {
             let tabs = SearchTabs::new(
                 SearchScope::Launcher(LauncherScope::Windows),
@@ -344,6 +348,12 @@ mod tests {
     fn appearance_search_tabs_use_the_same_hit_map_in_compact_and_wide_layouts() {
         use crate::backend::api::{AppearanceScope, SearchScope::Appearance};
         check_search_tabs(&AppearanceScope::ORDER.map(Appearance));
+    }
+
+    #[test]
+    fn wallpaper_categories_fit_and_hit_at_fractional_scale() {
+        use crate::backend::api::{SearchScope::Wallpaper, WallpaperScope};
+        check_search_tabs(&WallpaperScope::ORDER.map(Wallpaper));
     }
 
     fn check_search_tabs(order: &[crate::backend::api::SearchScope]) {

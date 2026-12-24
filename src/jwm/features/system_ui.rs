@@ -2,6 +2,7 @@
 
 mod activities;
 mod shortcuts;
+mod wallpapers;
 pub use activities::ActivityAction;
 mod appearance;
 mod hub;
@@ -404,7 +405,8 @@ pub enum SystemUiState {
         list_scroll: Option<f64>,
         kind: ListKind,
         rows: Vec<ListRow>,
-        /// Immutable wallpaper, appearance or media catalog; `rows` is its filtered view.
+        /// Wallpaper, appearance or media catalog, or the switcher’s frozen identities.
+        /// `rows` is the current filtered view.
         /// Other lists source their rows from live feature state and leave it
         /// empty. Sharing the catalog keeps render snapshots inexpensive.
         source_rows: Option<Arc<[ListRow]>>,
@@ -420,7 +422,7 @@ pub enum SystemUiState {
         message: String,
         /// What the panel is currently asking for, if anything.
         prompt: Option<PromptKind>,
-        /// Clipboard, appearance, wallpaper and media type-to-filter query. Their rows are the
+        /// Clipboard, appearance, wallpaper, switcher and media query. Their rows are the
         /// filtered view, so refreshes reapply it. Other list kinds leave this
         /// empty and render no query bar.
         query: String,
@@ -551,7 +553,10 @@ pub enum ListKind {
     Clipboard,
     Wifi,
     Bluetooth,
-    Wallpaper,
+    Wallpaper {
+        scope: crate::backend::api::WallpaperScope,
+        visible_rows: usize,
+    },
     Theme,
     /// Full settings page. Its page size is also used for scrolling and hit tests.
     Appearance {
@@ -612,7 +617,7 @@ impl ListKind {
             Self::Clipboard => "\u{f0ea}  Clipboard",
             Self::Wifi => "\u{f1eb}  WI-FI",
             Self::Bluetooth => "\u{f293}  BLUETOOTH",
-            Self::Wallpaper => "\u{f03e}  WALLPAPER",
+            Self::Wallpaper { .. } => "\u{f03e}  WALLPAPER",
             Self::Theme => "THEME",
             Self::Appearance { .. } => "APPEARANCE",
             Self::Workscene => "WORK SCENE · PREVIEW",
@@ -674,9 +679,7 @@ impl ListKind {
             Self::Bluetooth => {
                 "Enter  connect/pair    s  scan    a  accept incoming    r  refresh    d / middle-click  forget    Esc"
             }
-            Self::Wallpaper => {
-                "type  filter    Click/Enter  apply    F5  refresh    PgUp/PgDn  page    Esc  close"
-            }
+            Self::Wallpaper { .. } => "Enter apply   Ctrl+Tab category   F5 refresh   Esc close",
             Self::Appearance { .. } => {
                 "Space preview   Enter choose   Ctrl+Tab category   Ctrl+Enter session   Esc back"
             }
@@ -706,7 +709,9 @@ impl ListKind {
                 view.capacity.unwrap_or(14)
             }
             Self::Clipboard => 14,
-            Self::Appearance { visible_rows, .. } => visible_rows.max(1),
+            Self::Appearance { visible_rows, .. } | Self::Wallpaper { visible_rows, .. } => {
+                visible_rows.max(1)
+            }
             Self::Theme => {
                 let cfg = crate::config::CONFIG.load();
                 let pixels =
@@ -792,10 +797,17 @@ fn filter_library_rows(
     selected: &mut usize,
     catalog: Option<&[ListRow]>,
     words: &[&str],
+    kind: ListKind,
 ) {
     let previous = rows.get(*selected).map(|row| row.key.clone());
-    let matches =
-        |row: &ListRow| crate::jwm::features::wallpaper::matches_query(&row.key, &row.text, words);
+    let matches = |row: &ListRow| {
+        if let ListKind::Wallpaper { scope, .. } = kind
+            && !scope.includes(&row.key)
+        {
+            return false;
+        }
+        crate::jwm::features::wallpaper::matches_query(&row.key, &row.text, words)
+    };
     if let Some(source) = catalog {
         rows.clear();
         rows.extend(source.iter().filter(|row| matches(row)).cloned());
@@ -1702,7 +1714,7 @@ impl SystemUiState {
                 ListKind::Clipboard => "clipboard_picker",
                 ListKind::Wifi => "wifi_picker",
                 ListKind::Bluetooth => "bluetooth_picker",
-                ListKind::Wallpaper => "wallpaper_picker",
+                ListKind::Wallpaper { .. } => "wallpaper_picker",
                 ListKind::Theme | ListKind::Appearance { .. } => "theme_picker",
                 ListKind::Workscene => "workscene_preview",
                 ListKind::AudioOutput => "audio_output_picker",
@@ -1986,7 +1998,7 @@ impl SystemUiState {
         *indexing = false;
         if matches!(
             super::launcher::parse_query(query),
-            QueryMode::Search(_) | QueryMode::Apps(_)
+            QueryMode::Search(_) | QueryMode::Apps(_) | QueryMode::Pinned(_)
         ) {
             self.refresh_launcher_matches(RefreshSource::Catalog(&previous));
         }
@@ -3084,7 +3096,7 @@ impl SystemUiState {
         }
     }
 
-    pub(super) fn clipboard_target(&self) -> Option<(u64, usize)> {
+    pub(in crate::jwm) fn clipboard_target(&self) -> Option<(u64, usize)> {
         if self.clipboard_clear_pending() {
             return None;
         }
@@ -3264,7 +3276,7 @@ impl SystemUiState {
                     ListKind::Appearance { .. }
                     | ListKind::NotificationSearch(_)
                     | ListKind::Clipboard
-                    | ListKind::Wallpaper
+                    | ListKind::Wallpaper { .. }
                     | ListKind::Music
                     | ListKind::Video,
                 query,
@@ -3303,9 +3315,9 @@ impl SystemUiState {
                 ..
             } => "Search notifications · app:  title:  body:  is:critical",
             Self::ListPanel {
-                kind: ListKind::Wallpaper,
+                kind: ListKind::Wallpaper { scope, .. },
                 ..
-            } => "Search wallpapers",
+            } => scope.prompt(),
             Self::ListPanel {
                 kind: ListKind::Music,
                 ..
@@ -3366,7 +3378,7 @@ impl SystemUiState {
             | Self::Launcher { query, .. }
             | Self::Info { query, .. }
             | Self::ListPanel {
-                kind: ListKind::Wallpaper | ListKind::Music | ListKind::Video,
+                kind: ListKind::Wallpaper { .. } | ListKind::Music | ListKind::Video,
                 query,
                 ..
             } => {
@@ -3898,7 +3910,10 @@ impl SystemUiState {
         let source_rows = Some(rows.clone().into());
         Self::ListPanel {
             list_scroll: None,
-            kind: ListKind::Wallpaper,
+            kind: ListKind::Wallpaper {
+                scope: Default::default(),
+                visible_rows: 12,
+            },
             rows,
             row_icons: Vec::new(),
             source_rows,
@@ -3911,12 +3926,12 @@ impl SystemUiState {
     }
 
     pub fn is_wallpaper_picker(&self) -> bool {
-        self.is_list(ListKind::Wallpaper)
+        self.wallpaper_scope().is_some()
     }
 
     pub(crate) fn wallpaper_target(&self) -> crate::jwm::features::wallpaper::WallpaperTarget {
         let Self::ListPanel {
-            kind: ListKind::Wallpaper,
+            kind: ListKind::Wallpaper { .. },
             source_rows,
             rows,
             ..
@@ -3962,7 +3977,7 @@ impl SystemUiState {
         use crate::jwm::features::wallpaper;
         let viewport = self.list_viewport_anchor();
         let Self::ListPanel {
-            kind: ListKind::Wallpaper,
+            kind: ListKind::Wallpaper { .. },
             source_rows,
             rows,
             selected,
@@ -4025,6 +4040,9 @@ impl SystemUiState {
         status: String,
     ) {
         let viewport = self.list_viewport_anchor();
+        let Some((kind @ ListKind::Wallpaper { scope, .. }, _, _)) = self.list_panel() else {
+            return;
+        };
         let (controls, scene_marker) = if let Self::ListPanel {
             source_rows, rows, ..
         } = self
@@ -4048,7 +4066,7 @@ impl SystemUiState {
             (Vec::new(), String::new())
         };
         let Self::ListPanel {
-            kind: ListKind::Wallpaper,
+            kind: ListKind::Wallpaper { .. },
             query,
             rows,
             selected,
@@ -4057,9 +4075,10 @@ impl SystemUiState {
         else {
             return;
         };
-        let highlighted = (!query.is_empty() || !controls.is_empty())
-            .then(|| rows.get(*selected).map(|row| row.key.clone()))
-            .flatten();
+        let highlighted =
+            (!query.is_empty() || !controls.is_empty() || scope != Default::default())
+                .then(|| rows.get(*selected).map(|row| row.key.clone()))
+                .flatten();
         let query = std::mem::take(query);
         let mut next = Self::wallpaper_picker(paths, current, directory);
         if !controls.is_empty() {
@@ -4067,10 +4086,12 @@ impl SystemUiState {
         }
         if let Self::ListPanel {
             query: next_query,
+            kind: next_kind,
             message,
             ..
         } = &mut next
         {
+            *next_kind = kind;
             *next_query = query;
             *message = status;
         }
@@ -4089,7 +4110,7 @@ impl SystemUiState {
     /// excluding control/effect identities that are never image filenames.
     pub(crate) fn wallpaper_image_paths(&self) -> Vec<String> {
         let Self::ListPanel {
-            kind: ListKind::Wallpaper,
+            kind: ListKind::Wallpaper { .. },
             source_rows,
             rows,
             ..
@@ -4120,7 +4141,10 @@ impl SystemUiState {
 
     /// Selection identity for committing; unlike the preview this includes effects.
     pub(crate) fn selected_wallpaper_choice(&self) -> Option<&str> {
-        Some(self.selected_row(ListKind::Wallpaper)?.key.as_str())
+        let (ListKind::Wallpaper { .. }, rows, selected) = self.list_panel()? else {
+            return None;
+        };
+        Some(&rows.get(selected)?.key)
     }
 
     // --- Theme picker ---
@@ -5282,7 +5306,7 @@ impl SystemUiState {
                 }
             }
             Self::ListPanel {
-                kind: ListKind::Wallpaper | ListKind::Music | ListKind::Video,
+                kind: kind @ (ListKind::Wallpaper { .. } | ListKind::Music | ListKind::Video),
                 query,
                 prompt: None,
                 rows,
@@ -5304,7 +5328,7 @@ impl SystemUiState {
                     if !ch.is_whitespace()
                         && let Some(word) = normalized.split_whitespace().next_back()
                     {
-                        filter_library_rows(rows, selected, None, &[word]);
+                        filter_library_rows(rows, selected, None, &[word], *kind);
                     }
                     return;
                 }
@@ -5349,7 +5373,7 @@ impl SystemUiState {
             | Self::Launcher { query, .. }
             | Self::Info { query, .. }
             | Self::ListPanel {
-                kind: ListKind::Wallpaper | ListKind::Music | ListKind::Video,
+                kind: ListKind::Wallpaper { .. } | ListKind::Music | ListKind::Video,
                 query,
                 prompt: None,
                 ..
@@ -5441,9 +5465,30 @@ impl SystemUiState {
                 } else {
                     *list_scroll
                 };
+                let mut first = selected.saturating_sub(kind.window().saturating_sub(1));
+                if position.is_none()
+                    && matches!(
+                        kind,
+                        ListKind::Wallpaper {
+                            scope: crate::backend::api::WallpaperScope::All,
+                            ..
+                        }
+                    )
+                    && let Some(row) = rows.get(*selected)
+                    && !crate::jwm::features::wallpaper::is_control_choice(&row.key)
+                {
+                    // Open on the library itself. Leave settings-only pages
+                    // and the pointer's scroll anchor alone.
+                    first += rows[first..*selected]
+                        .iter()
+                        .take_while(|row| {
+                            crate::jwm::features::wallpaper::is_control_choice(&row.key)
+                        })
+                        .count();
+                }
                 Some(ListSlice::new(
                     position,
-                    selected.saturating_sub(kind.window().saturating_sub(1)),
+                    first,
                     rows.len() + strip,
                     kind.window() + strip,
                 ))
@@ -6575,6 +6620,7 @@ impl SystemUiState {
                 sessions,
                 scenes,
                 controls,
+                usage,
                 ..
             } => {
                 if let Some(response) = inline {
@@ -6585,6 +6631,13 @@ impl SystemUiState {
                     None => ("\u{f2d0}  Restore minimized window", "  No matching minimized windows"),
                     Some(QueryMode::Windows(_)) => ("\u{f2d0}  Windows", "  No matching windows"),
                     Some(QueryMode::Sessions(_)) => ("Agent sessions", "  No matching agent sessions"),
+                    Some(QueryMode::Pinned(ref words)) => ("Pinned applications", if *indexing {
+                        "  Indexing applications…"
+                    } else if words.is_empty() {
+                        "  Right-click an app in All to pin it"
+                    } else {
+                        "  No matching pinned applications"
+                    }),
                     Some(QueryMode::Settings(_)) => ("Settings", "  No matching settings"),
                     Some(QueryMode::Scenes(_)) => ("Work scenes", "  No matching work scenes"),
                     _ => ("\u{f135}  Applications", if *indexing { "  Indexing applications…" } else { "  No matching applications" }),
@@ -6645,11 +6698,15 @@ impl SystemUiState {
                                         crate::jwm::features::launcher::resolve_row_icon,
                                     ),
                                 );
-                                if entry.terminal {
+                                let mut label = if entry.terminal {
                                     format!("{}  \u{f120}", entry.label())
                                 } else {
                                     entry.label().to_owned()
+                                };
+                                if usage.pins.contains(entry.desktop_id.as_deref(), &entry.name) {
+                                    label.insert_str(0, "★  ");
                                 }
+                                label
                             }
                         })
                         .collect()
@@ -6670,6 +6727,8 @@ impl SystemUiState {
                     // two modes never compete for the same query.
                     hint: if restore_targets.is_some() {
                         "Click/Enter  restore    ↑/↓  select    Esc  cancel".into()
+                    } else if !matches.is_empty() && *selected >= matches.len() {
+                        "↑/↓ select a result   Ctrl+Tab scope   Esc close".into()
                     } else if matches!(mode, Some(QueryMode::Windows(_))) {
                         if self.launcher_shortcuts_enabled() {
                             "Enter or Ctrl+1–9 focus   Ctrl+Tab scope   title: class: instance: tag: screen: is:".into()
@@ -6678,6 +6737,16 @@ impl SystemUiState {
                         }
                     } else if self.selected_launcher_control().is_some() {
                         "Enter or Ctrl+1–9 show in Control Center   Ctrl+Tab scope   Esc close".into()
+                    } else if let Some(LauncherRow::App(index)) = matches.get(*selected)
+                        && slice.selected(*selected).is_some()
+                    {
+                        let entry = &entries[*index];
+                        let action = if usage.pins.contains(entry.desktop_id.as_deref(), &entry.name) {
+                            "unpin"
+                        } else {
+                            "pin"
+                        };
+                        format!("Ctrl+P {action}   Enter or Ctrl+1–9 open   Ctrl+Tab scope   Esc close")
                     } else if self.launcher_shortcuts_enabled() {
                         "Enter or Ctrl+1–9 open   Ctrl+Tab scope   > command   Esc close".into()
                     } else {
@@ -6814,9 +6883,11 @@ impl SystemUiState {
                 let mut items: Vec<String> = if rows.is_empty() {
                     // A filter matching nothing differs from an empty source.
                     // Wallpaper scan status remains visible below that result.
-                    let fallback: &str = if self.is_appearance_picker() {
+                    let fallback: &str = if self.switcher_search_total().is_some() {
+                        "No matching windows"
+                    } else if self.is_appearance_picker() {
                         empty
-                    } else if !query.is_empty() && *kind == ListKind::Wallpaper {
+                    } else if !query.is_empty() && matches!(kind,ListKind::Wallpaper {..}) {
                         "No matching wallpapers"
                     } else if !query.is_empty() && matches!(kind, ListKind::Music | ListKind::Video) {
                         "No matching media files"
@@ -6929,7 +7000,7 @@ impl SystemUiState {
                         icons.push(None);
                     }
                 } else if !message.is_empty()
-                    && (!rows.is_empty() || self.is_appearance_picker() || (matches!(kind, ListKind::Wallpaper | ListKind::Music | ListKind::Video) && !query.is_empty()))
+                    && (!rows.is_empty() || self.is_appearance_picker() || (matches!(kind, ListKind::Wallpaper {..} | ListKind::Music | ListKind::Video) && !query.is_empty()))
                 {
                     if !self.is_appearance_picker() {
                         items.push(String::new());
@@ -6946,9 +7017,11 @@ impl SystemUiState {
                 let forget_armed =
                     prompt.is_none() && rows.iter().any(|row| row.data.forget_armed());
                 OverlayParts {
-                    title: if matches!(kind, ListKind::LiveActivities { .. }) && !rows.is_empty() {
+                    title: if let Some(total) = self.switcher_search_total() {
+                        format!("{}  ·  {} of {total}", kind.title(), rows.len())
+                    } else if matches!(kind, ListKind::LiveActivities { .. }) && !rows.is_empty() {
                         format!("{}  ·  {}", kind.title(), rows.len())
-                    } else if matches!(kind, ListKind::NotificationSearch(_) | ListKind::Wallpaper | ListKind::Music | ListKind::Video) {
+                    } else if matches!(kind, ListKind::NotificationSearch(_) | ListKind::Wallpaper {..} | ListKind::Music | ListKind::Video) {
                         let position = if *selected < rows.len() { selected + 1 } else { 0 };
                         format!("{}  ·  {position}/{}", kind.title(), rows.len())
                     } else {
@@ -6956,13 +7029,21 @@ impl SystemUiState {
                     },
                     // Searchable pickers share the launcher's query bar and
                     // caret. Other kinds never collect a query.
-                    query: (self.is_appearance_picker() || matches!(kind, ListKind::NotificationSearch(_) | ListKind::Clipboard | ListKind::Wallpaper | ListKind::Music | ListKind::Video))
+                    query: (self.switcher_search_total().is_some() || self.is_appearance_picker() || matches!(kind, ListKind::NotificationSearch(_) | ListKind::Clipboard | ListKind::Wallpaper {..} | ListKind::Music | ListKind::Video))
                         .then(|| query.clone()),
                     selected: if prompt.is_none() { slice.selected(*selected) } else { None },
                     items,
                     icons,
-                    hint: if matches!(kind, ListKind::LiveActivities { .. }) {
+                    hint: if self.switcher_search_total().is_some() {
+                        if rows.is_empty() {
+                            "Ctrl+U  clear · Esc  cancel".into()
+                        } else {
+                            "Enter  switch · Ctrl+U  clear · Esc  cancel".into()
+                        }
+                    } else if matches!(kind, ListKind::LiveActivities { .. }) {
                         self.activity_hint().into()
+                    } else if self.is_wallpaper_picker() && rows.is_empty() {
+                        "Ctrl+Tab category   Ctrl+U clear   F5 refresh   Esc close".into()
                     } else if self.is_appearance_picker() && rows.is_empty() {
                         "Ctrl+U clear   Ctrl+Tab category   Esc back".into()
                     } else if self.is_appearance_picker() && self.selected_theme().is_some() {
@@ -7173,7 +7254,7 @@ impl SystemUiState {
                 *matches = shortcuts::search(lines, query);
             }
             Self::ListPanel {
-                kind: ListKind::Wallpaper | ListKind::Music | ListKind::Video,
+                kind: kind @ (ListKind::Wallpaper { .. } | ListKind::Music | ListKind::Video),
                 rows,
                 source_rows: Some(source),
                 selected,
@@ -7182,7 +7263,7 @@ impl SystemUiState {
             } => {
                 let normalized = query.to_lowercase();
                 let words: Vec<_> = normalized.split_whitespace().collect();
-                filter_library_rows(rows, selected, Some(source), &words);
+                filter_library_rows(rows, selected, Some(source), &words, *kind);
             }
             Self::Inactive
             | Self::Locked { .. }
@@ -13525,6 +13606,99 @@ Keywords=action-only;
             assert!(state.selected_window().is_none());
             assert_eq!(state.select_visible_row(0), None);
         }
+    }
+
+    #[test]
+    fn launcher_pins_follow_the_clicked_app_and_clear_removed_selection() {
+        use crate::backend::api::LauncherScope::Pinned;
+        let mut state = launcher_with(&[("Calendar", false), ("Editor", false)], "20 1 Calendar");
+        assert_eq!(state.selected_launch().unwrap().id, "Calendar");
+        assert!(state.toggle_launcher_pin(Some(1), |_| Ok(())).unwrap());
+        assert_eq!(state.selected_launch().unwrap().id, "Editor");
+        let parts = state.overlay_parts();
+        assert_eq!(parts.selected, Some(0));
+        assert_eq!(parts.items[0], "★  Editor");
+        assert!(parts.hint.contains("Ctrl+P unpin"));
+        assert!(state.toggle_launcher_pin(Some(1), |_| Ok(())).unwrap());
+        assert_eq!(state.selected_launch().unwrap().id, "Calendar");
+        assert!(state.set_launcher_scope(Pinned));
+        assert_eq!(state.search_query(), Some("pinned:"));
+        assert_eq!(state.overlay_parts().items.len(), 2);
+        assert!(state.toggle_launcher_pin(None, |_| Ok(())).unwrap());
+        assert_eq!(state.overlay_parts().items, ["★  Editor"]);
+        assert_eq!(state.overlay_parts().selected, None);
+        assert!(!state.overlay_parts().hint.contains("Enter"));
+        assert!(state.selected_launch().is_none());
+        assert!(!state.toggle_launcher_pin(None, |_| unreachable!()).unwrap());
+        state.move_selection(1);
+        assert_eq!(state.selected_launch().unwrap().id, "Editor");
+        assert!(state.set_launcher_entries(Arc::from([])));
+        assert!(state.selected_launch().is_none());
+        assert!(
+            !state
+                .toggle_launcher_pin(Some(0), |_| unreachable!())
+                .unwrap()
+        );
+        assert!(state.overlay_parts().items[0].contains("Right-click"));
+    }
+
+    #[test]
+    fn launcher_pin_removal_beyond_the_result_limit_requires_a_new_selection() {
+        use super::super::launcher::MAX_RESULTS;
+        use crate::backend::api::LauncherScope;
+
+        let names: Vec<_> = (0..MAX_RESULTS).map(|i| format!("App {i:03}")).collect();
+        let mut catalog: Vec<_> = names.iter().map(|s| (s.as_str(), false)).collect();
+        catalog.push(("Zebra", false));
+        for scope in [LauncherScope::All, LauncherScope::Apps] {
+            let mut state = launcher_with(&catalog, "");
+            for ch in "Zebra".chars() {
+                state.push_char(ch);
+            }
+            assert!(state.toggle_launcher_pin(None, |_| Ok(())).unwrap());
+            state.clear_search_query();
+            state.set_launcher_scope(scope);
+            assert_eq!(state.selected_launch().unwrap().id, "Zebra");
+            assert!(state.toggle_launcher_pin(None, |_| Ok(())).unwrap());
+            let parts = state.overlay_parts();
+            assert_eq!(parts.selected, None);
+            assert_eq!(parts.scroll.unwrap().total, MAX_RESULTS);
+            assert!(parts.hint.contains("select a result"));
+            assert!(!parts.hint.contains("Enter"));
+            assert!(state.selected_launch().is_none());
+            state.move_selection(1);
+            assert_eq!(state.selected_launch().unwrap().id, "App 000");
+            assert!(state.overlay_parts().hint.contains("Enter"));
+        }
+    }
+
+    #[test]
+    fn launcher_pins_ignore_inline_answers_commands_windows_and_offscreen_rows() {
+        for query in ["=1+2", "> editor", "/editor", "settings:"] {
+            let mut state =
+                launcher_with_windows(&[("editor", false)], &[test_window("Editor", "editor")], "");
+            for ch in query.chars() {
+                state.push_char(ch);
+            }
+            for row in [None, Some(0), Some(usize::MAX)] {
+                assert!(!state.toggle_launcher_pin(row, |_| unreachable!()).unwrap());
+            }
+        }
+        let names: Vec<_> = (0..30).map(|i| format!("App {i:02}")).collect();
+        let borrowed: Vec<_> = names.iter().map(|s| (s.as_str(), false)).collect();
+        let mut state = launcher_with(&borrowed, "");
+        state.scroll_list(5.0);
+        assert!(!state.toggle_launcher_pin(None, |_| unreachable!()).unwrap());
+        let old = state.overlay_parts();
+        assert!(
+            state
+                .toggle_launcher_pin(Some(1), |_| Err(std::io::Error::other("read-only")))
+                .is_err()
+        );
+        assert_eq!(state.overlay_parts().items, old.items);
+        assert!(state.toggle_launcher_pin(Some(1), |_| Ok(())).unwrap());
+        assert_eq!(state.selected_launch().unwrap().id, old.items[1]);
+        assert_eq!(state.overlay_parts().selected, Some(0));
     }
 
     #[test]

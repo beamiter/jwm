@@ -13,6 +13,7 @@ mod search;
 mod shortcuts;
 mod surface;
 mod switcher;
+mod wallpapers;
 
 pub(crate) use detail::{Detail, selected_image};
 pub(crate) use picker::PickerLabels;
@@ -218,6 +219,7 @@ pub(crate) fn invalidations(
                 || old.picker_metrics() != new.picker_metrics()
                 || old.picker_detail.is_some() != new.picker_detail.is_some()
                 || old.reserved_digits != new.reserved_digits
+                || old.wallpaper_rows != new.wallpaper_rows
                 || old.activity_rows != new.activity_rows
                 || old.row_details != new.row_details
                 || old.preview_actions != new.preview_actions
@@ -345,6 +347,12 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         content_width = board.metrics.content_width() as u32;
         query_width = query_width.min(content_width.saturating_sub(24));
     }
+    if !overlay.wallpaper_rows.is_empty() || wallpapers::has_tabs(overlay) {
+        // Keep the frame still as the highlighted image and its badges change.
+        let tabs = overlay.search_tabs.map_or(0., |t| t.size.0);
+        content_width = content_width.min((size * 25.).clamp(440., 640.).max(tabs).ceil() as u32);
+        query_width = query_width.min(content_width.saturating_sub(24));
+    }
     let clear = has_clear(overlay) && content_width >= 2 * panel::QUERY_CLEAR_SLOT as u32;
     if clear {
         query_width = query_width.saturating_sub(panel::QUERY_CLEAR_SLOT as u32);
@@ -459,6 +467,10 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             0.
         };
         grid_bitmap = Some(notices::rows(board, &description, size, scale, icon_slot));
+    }
+    if let Some(bitmap) = wallpapers::raster(overlay, items_width, pitch, &description, size, scale)
+    {
+        grid_bitmap = Some(bitmap);
     }
     if let Some(layout) = &guide {
         grid_bitmap = shortcuts::raster(&overlay.shortcuts, layout, &description, size, scale);

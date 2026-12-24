@@ -10341,16 +10341,15 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
                 title: "Red".into(),
                 body: "#FF0000".into(),
                 caption: "100% opacity".into(),
-                color: Some(Box::new(crate::backend::api::ClipboardColor {
-                    id: 3,
-                    rgba: [1., 0., 0., 1.],
-                    shortcuts: [true; 3],
-                    literals: [
+                clipboard: Some(Box::new(crate::backend::api::ClipboardPreview::color(
+                    3,
+                    [1., 0., 0., 1.],
+                    [
                         "#FF0000".into(),
                         "rgb(255, 0, 0)".into(),
                         "hsl(0, 100%, 50%)".into(),
                     ],
-                })),
+                ))),
             }),
             ..Default::default()
         };
@@ -10400,10 +10399,11 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
         }
         let detail = layout.detail_frame.expect("visible detail pane");
         let center_x = (detail[0] + detail[2] * 0.5) * SCALE;
-        let color_hits = |compositor: &super::WaylandCompositor, id| {
+        use crate::backend::api::{ClipboardAction, ClipboardPreview, ColorFormat};
+        let clipboard_hits = |compositor: &super::WaylandCompositor, id| {
             let mut hits = Vec::new();
             for y in (detail[1] * SCALE) as i32..((detail[1] + detail[3]) * SCALE) as i32 {
-                if let Hit::CopyColor(entry, format) =
+                if let Hit::CopyClipboard(entry, format) =
                     compositor.system_ui_hit_test(center_x as f64, y as f64)
                 {
                     assert_eq!(entry, id);
@@ -10411,9 +10411,10 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
                 }
             }
             hits.dedup();
-            assert_eq!(hits, crate::backend::api::ColorFormat::ALL);
+            hits
         };
-        color_hits(&compositor, 3);
+        let formats = ColorFormat::ALL.map(ClipboardAction::Color);
+        assert_eq!(clipboard_hits(&compositor, 3), formats);
         let [ix, iy] = layout.items.unwrap();
         assert!(matches!(
             compositor.system_ui_hit_test(
@@ -10423,22 +10424,45 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
             Hit::Item(0, _)
         ));
         overlay.selected = Some(1);
-        overlay.picker_detail.as_mut().unwrap().color =
-            Some(Box::new(crate::backend::api::ClipboardColor {
-                id: 4,
-                rgba: [0., 0., 1., 1.],
-                shortcuts: [true; 3],
-                literals: [
+        overlay.picker_detail.as_mut().unwrap().clipboard =
+            Some(Box::new(crate::backend::api::ClipboardPreview::color(
+                4,
+                [0., 0., 1., 1.],
+                [
                     "#0000FF".into(),
                     "rgb(0, 0, 255)".into(),
                     "hsl(240, 100%, 50%)".into(),
                 ],
-            }));
+            )));
         overlay.picker_detail.as_mut().unwrap().title = "Blue".into();
         overlay.picker_detail.as_mut().unwrap().body = "#0000FF".into();
-        compositor.set_system_ui(Some(overlay));
+        compositor.set_system_ui(Some(overlay.clone()));
         let after = render(&mut compositor);
-        color_hits(&compositor, 4);
+        assert_eq!(clipboard_hits(&compositor, 4), formats);
+        assert_eq!(compositor.sysui_textures[2], cached_list);
+
+        // A protected link replaces the swatch and the three color hits with
+        // a single host action. No stale F1 or F3 hit survives in the frame.
+        overlay.picker_detail = Some(PickerDetail {
+            category: "HTTPS link",
+            title: "example.org".into(),
+            body: "Query hidden in preview".into(),
+            caption: "43 B".into(),
+            clipboard: Some(Box::new(ClipboardPreview {
+                id: 5,
+                swatch: None,
+                cleaned_link: None,
+                actions: [
+                    None,
+                    Some((ClipboardAction::Host, "example.org".into())),
+                    None,
+                ],
+                shortcuts: [false, true, false],
+            })),
+        });
+        compositor.set_system_ui(Some(overlay));
+        render(&mut compositor);
+        assert_eq!(clipboard_hits(&compositor, 5), [ClipboardAction::Host]);
         assert_eq!(compositor.sysui_textures[2], cached_list);
         let mut changed = 0;
         for y in (detail[1] * SCALE) as usize..((detail[1] + detail[3]) * SCALE) as usize {
@@ -10521,7 +10545,7 @@ fn wayland_launcher_window_detail_updates_at_fractional_scale_without_replacing_
                 title: "Preview".into(),
                 body: "Live window content".into(),
                 caption: "Workspace 1".into(),
-                color: None,
+                ..Default::default()
             }),
             ..Default::default()
         };

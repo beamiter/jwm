@@ -3805,7 +3805,7 @@ impl<C: CompositorConnection> Compositor<C> {
             self.system_ui_hit_geometry = Some(
                 panel::HitGeometry::new([x, y, panel_w, panel_h], &layout, overlay.items.len())
                     .with_search_tabs(tabs)
-                    .with_color_buttons(detail.color_buttons)
+                    .with_clipboard_buttons(detail.clipboard_buttons)
                     .with_quiet_bar(quiet_bar)
                     .with_calendar(overlay.calendar, &layout)
                     .with_query_clear(field.clear)

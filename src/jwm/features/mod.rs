@@ -267,6 +267,9 @@ pub struct FeatureStates {
     /// An explicit F5 joins the pending scan and refreshes image contents once
     /// its rows are adopted. Ordinary picker opening only scans the library.
     pub wallpaper_refresh_pending: bool,
+    /// A completed scan replaced the row targets since the last panel sync.
+    /// HEIC clock repaints do not change which action a key or click selects.
+    pub(crate) wallpaper_listing_dirty: bool,
     /// Cancels obsolete scans when the picker closes or is replaced.
     pub wallpaper_scan_cancellation: Option<wallpaper::ScanCancellation>,
     /// Compositor-off root wallpaper decode, if one is in flight.

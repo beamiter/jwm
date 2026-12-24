@@ -57,7 +57,14 @@ fn pair_restore_hint(release: &str, width: f32, font: &str, px: f32) -> String {
     "Shift+Enter both".into()
 }
 
-fn navigation_hint(release: &str, same_app: bool, width: f32, font: &str, px: f32) -> String {
+fn navigation_hint(
+    release: &str,
+    same_app: bool,
+    clear_shortcut: Option<bool>,
+    width: f32,
+    font: &str,
+    px: f32,
+) -> String {
     let commit = if release.is_empty() || release == "Enter" {
         "Enter".to_owned()
     } else {
@@ -66,12 +73,18 @@ fn navigation_hint(release: &str, same_app: bool, width: f32, font: &str, px: f3
     let fits = |text: &str| {
         compositor_font::fit_ui_text(text, font, px, (width - 1.).max(0.) as u32) == text
     };
+    let filter = match clear_shortcut {
+        Some(true) => "Ctrl+U clear",
+        Some(false) => "Backspace edit",
+        None => "Type to filter",
+    };
     if same_app {
         for text in [
             format!(
-                "{commit} to switch · Tab next · Shift+Tab previous · Backtick same app · Esc cancel"
+                "{commit} to switch · {filter} · Tab next · Shift+Tab previous · Backtick same app · Esc cancel"
             ),
-            format!("{commit} to switch · Tab next · Backtick same app · Esc cancel"),
+            format!("{commit} to switch · {filter} · Backtick same app · Esc cancel"),
+            format!("{commit} · {filter} · Backtick same app · Esc"),
             format!("{commit} · Backtick same app · Esc cancel"),
         ] {
             if fits(&text) {
@@ -79,12 +92,16 @@ fn navigation_hint(release: &str, same_app: bool, width: f32, font: &str, px: f3
             }
         }
     }
-    let long = format!("{commit} to switch · Tab next · Shift+Tab previous · Esc cancel");
-    if fits(&long) {
-        long
-    } else {
-        format!("{commit} to switch · Esc to cancel")
+    for text in [
+        format!("{commit} to switch · {filter} · Tab next · Shift+Tab previous · Esc cancel"),
+        format!("{commit} to switch · {filter} · Esc cancel"),
+        format!("{commit} · {filter} · Esc"),
+    ] {
+        if fits(&text) {
+            return text;
+        }
     }
+    format!("{commit} · Esc cancel")
 }
 
 fn label(
@@ -164,15 +181,35 @@ pub(super) fn raster(
     } else {
         "Windows"
     };
-    label(
-        &mut surface,
-        title,
-        px * 1.10,
-        geo.header,
-        origin,
-        ui.panel_title_ink,
-        Align::Left,
-    );
+    if let Some(query) = overlay.query.as_deref()
+        && switcher.search_total.is_some()
+    {
+        let [left, top, width, height] = geo.header;
+        let text = if query.is_empty() {
+            "Find a window or app".into()
+        } else {
+            format!("{query}│")
+        };
+        let field = super::search::raster(
+            &text,
+            font,
+            px.min(height / 1.4),
+            scale,
+            width as u32,
+            ui.panel_title_ink,
+        );
+        surface.put(field, left - x, top - y + height * 0.5);
+    } else {
+        label(
+            &mut surface,
+            title,
+            px * 1.10,
+            geo.header,
+            origin,
+            ui.panel_title_ink,
+            Align::Left,
+        );
+    }
     let total = overlay
         .scroll
         .map_or(switcher.cards.len(), |scroll| scroll.total);
@@ -185,6 +222,8 @@ pub(super) fn raster(
         } else {
             format!("{first}–{} / {total}", page.first + page.visible)
         }
+    } else if let Some(original) = switcher.search_total {
+        format!("{total} of {original}")
     } else {
         format!("{total} {}", if total == 1 { "window" } else { "windows" })
     };
@@ -198,7 +237,19 @@ pub(super) fn raster(
         Align::Right,
     );
     let release = switcher.release.trim();
-    let hint = if overlay.snap_assist.is_some() {
+    let hint = if switcher.cards.is_empty() {
+        let top = geo.header[1] + geo.header[3];
+        label(
+            &mut surface,
+            overlay.items.first().map_or("", |item| item.trim()),
+            px,
+            [geo.footer[0], top, geo.footer[2], geo.footer[1] - top],
+            origin,
+            ui.item_ink,
+            Align::Left,
+        );
+        overlay.hint.clone()
+    } else if overlay.snap_assist.is_some() {
         if geo.footer[2] < 500. && total > 1 {
             "Tab next · Enter fill · Esc skip".into()
         } else if geo.footer[2] < 500. {
@@ -212,6 +263,7 @@ pub(super) fn raster(
         navigation_hint(
             release,
             switcher.cards.iter().any(|c| c.cycle_group.is_some()),
+            switcher.search_total.map(|_| switcher.clear_shortcut),
             geo.footer[2],
             font,
             secondary,
@@ -244,8 +296,19 @@ pub(super) fn raster(
         }
     }
     for (card, data) in geo.cards.iter().zip(&switcher.cards) {
+        // Editors often put the full path first. Two search results under
+        // the same long directory must still show their distinct filenames.
+        let fitted;
         let title = if data.title.trim().is_empty() {
             "Untitled window"
+        } else if data.title.starts_with('/') || data.title.starts_with("~/") {
+            fitted = compositor_font::fit_ui_text_tail(
+                &data.title,
+                font,
+                px * 1.05,
+                (card.title[2] - 1.).max(0.) as u32,
+            );
+            fitted.as_str()
         } else {
             data.title.as_str()
         };
@@ -380,6 +443,8 @@ mod tests {
                         minimized: true,
                     },
                 ],
+                search_total: None,
+                clear_shortcut: false,
                 application_only: false,
                 release: "Alt".into(),
             }),
@@ -428,7 +493,7 @@ mod tests {
     fn switcher_navigation_hints_fit_without_dropping_the_commit_key() {
         let font = "DejaVu Sans 11";
         for (width, px) in [(280., 12.), (440., 16.), (920., 14.)] {
-            let text = navigation_hint("Super", true, width, font, px);
+            let text = navigation_hint("Super", true, None, width, font, px);
             assert!(text.contains("Release Super") && text.contains("Esc"));
             assert_eq!(
                 compositor_font::fit_ui_text(&text, font, px, width as u32),
@@ -438,7 +503,57 @@ mod tests {
                 assert!(text.contains("Backtick"));
             }
         }
-        assert!(!navigation_hint("Alt", false, 1200., font, 14.).contains("Backtick"));
+        assert!(!navigation_hint("Alt", false, None, 1200., font, 14.).contains("Backtick"));
+    }
+
+    #[test]
+    fn switcher_search_distinguishes_documents_with_the_same_long_path() {
+        let mut overlay = fixture();
+        let geometry = switcher_cards::geometry([0., 0., 740., 480.], 2).unwrap();
+        let path = "/home/editor/projects/observations/shared/notebooks/drafts";
+        overlay.switcher.as_mut().unwrap().cards[0].title = format!("{path}/Atlas 1.txt");
+        let initial = raster(&overlay, &geometry, 1., None, |_| false);
+        overlay.switcher.as_mut().unwrap().cards[0].title = format!("{path}/Atlas 2.txt");
+        assert_ne!(initial, raster(&overlay, &geometry, 1., None, |_| false));
+    }
+
+    #[test]
+    fn switcher_search_empty_state_has_no_preview_or_pointer_target() {
+        let mut overlay = fixture();
+        overlay.selected = None;
+        overlay.query = Some("missing".into());
+        overlay.items = vec!["No matching windows".into()];
+        let switcher = overlay.switcher.as_mut().unwrap();
+        switcher.cards.clear();
+        switcher.search_total = Some(2);
+        let view = [0., 0., 400., 570.];
+        let geometry = overlay.switcher_geometry(view).unwrap();
+        assert!(geometry.cards.is_empty());
+        assert_eq!(geometry.indicator(0), None);
+        assert!(geometry.panel[1] > 100.);
+        let message = raster(&overlay, &geometry, 1., None, |_| false);
+        overlay.items[0].clear();
+        assert_ne!(message, raster(&overlay, &geometry, 1., None, |_| false));
+        overlay.query = None;
+        assert!(overlay.switcher_geometry(view).is_none());
+    }
+
+    #[test]
+    fn switcher_search_shows_the_query_tail_without_rasterizing_each_tab() {
+        let mut overlay = fixture();
+        overlay.switcher.as_mut().unwrap().search_total = Some(7);
+        overlay.reserved_digits = 0x1ff;
+        overlay.query = Some("工作".repeat(100));
+        let geometry = switcher_cards::geometry([0., 0., 740., 480.], 2).unwrap();
+        let initial = raster(&overlay, &geometry, 1.5, None, |_| false);
+        overlay.selected = Some(1);
+        assert_eq!(initial, raster(&overlay, &geometry, 1.5, None, |_| false));
+        overlay.query.as_mut().unwrap().push('2');
+        assert_ne!(initial, raster(&overlay, &geometry, 1.5, None, |_| false));
+        let hint = navigation_hint("Alt", true, Some(true), 920., "DejaVu Sans 11", 14.);
+        assert!(hint.contains("Ctrl+U clear") && hint.contains("Backtick"));
+        let bound = navigation_hint("Alt", true, Some(false), 920., "DejaVu Sans 11", 14.);
+        assert!(bound.contains("Backspace edit") && !bound.contains("Ctrl+U"));
     }
 
     #[test]

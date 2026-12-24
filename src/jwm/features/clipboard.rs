@@ -15,7 +15,8 @@
 //! HEIC/HEIF and JPEG XL are skipped: the bundled `image` crate has no
 //! decoder for those formats.
 
-use crate::backend::api::{ClipboardColor, ClipboardScope, ColorFormat};
+mod link;
+use crate::backend::api::{ClipboardAction, ClipboardPreview, ClipboardScope, ColorFormat};
 use crate::config::CONFIG;
 use std::collections::VecDeque;
 
@@ -230,6 +231,10 @@ impl ClipboardHistory {
         })
     }
 
+    pub(crate) fn pinned_by_id(&self, id: u64) -> bool {
+        self.entries.iter().any(|copy| copy.id == id && copy.pinned)
+    }
+
     pub(super) fn entry_by_id(&self, id: u64) -> Option<&ClipboardEntry> {
         self.entries
             .iter()
@@ -254,18 +259,26 @@ impl ClipboardHistory {
                     PickerDetail {
                         category: "Color",
                         caption: format!("{pin}{:.0}% opacity", rgba[3] * 100.),
-                        color: Some(Box::new(ClipboardColor {
+                        clipboard: Some(Box::new(ClipboardPreview::color(
                             id,
                             rgba,
-                            shortcuts: [true; 3],
-                            literals: ColorFormat::ALL.map(|format| color_literal(rgba, format)),
-                        })),
+                            ColorFormat::ALL.map(|format| color_literal(rgba, format)),
+                        ))),
                         ..Default::default()
                     }
+                } else if let Some(link) = link::Link::parse(text) {
+                    link.detail(id, text, start, caption)
                 } else {
+                    let link = web_link(text);
+                    let credentials =
+                        link && link::authority(text).is_some_and(|a| a.contains('@'));
                     PickerDetail {
-                        category: if web_link(text) { "Link" } else { "Text" },
-                        body: detail_text(text.get(start..)?, start > 0),
+                        category: if link { "Link" } else { "Text" },
+                        body: if credentials {
+                            "Credentials hidden in preview".into()
+                        } else {
+                            detail_text(text.get(start..)?, start > 0)
+                        },
                         caption,
                         ..Default::default()
                     }
@@ -336,6 +349,16 @@ impl ClipboardHistory {
     }
 }
 
+fn directional_control(ch: char) -> bool {
+    matches!(ch,
+        '\u{061c}'
+        | '\u{200e}'
+        | '\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Bounded display copy with line structure retained and directional controls removed.
 fn detail_text(text: &str, clipped: bool) -> String {
     const LIMIT: usize = 512;
@@ -343,12 +366,7 @@ fn detail_text(text: &str, clipped: bool) -> String {
     let clean = input.by_ref().take(LIMIT * 2).filter_map(|ch| match ch {
         '\n' => Some(ch),
         '\t' => Some(' '),
-        '\u{061c}'
-        | '\u{200e}'
-        | '\u{200f}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2066}'..='\u{2069}' => None,
-        ch if ch.is_control() => None,
+        ch if directional_control(ch) || ch.is_control() => None,
         ch => Some(ch),
     });
     let mut chars = clipped.then_some('…').into_iter().chain(clean);
@@ -631,6 +649,15 @@ pub(super) fn color_literal([r, g, b, a]: [f32; 4], format: ColorFormat) -> Stri
                 format!("hsla({h}, {s}%, {l}%, {})", opacity())
             }
         }
+    }
+}
+
+/// Re-evaluate the action against the original payload at activation. A
+/// truncated label or preview is never sent to the system clipboard.
+pub(super) fn variant(text: &str, action: ClipboardAction) -> Option<String> {
+    match action {
+        ClipboardAction::Color(format) => Some(color_literal(parse_color_literal(text)?, format)),
+        ClipboardAction::CleanLink | ClipboardAction::Host => link::Link::parse(text)?.copy(action),
     }
 }
 
@@ -1030,11 +1057,11 @@ impl crate::jwm::Jwm {
 
     fn refresh_open_clipboard_picker(&mut self) {
         if self.features.system_ui.is_clipboard_picker() {
-            // An external copy invalidates a held format button even if a
+            // An external copy invalidates a held clipboard button even if a
             // repaint happens to preserve the highlight and its position.
             if matches!(
                 self.features.system_ui_button_down,
-                Some(crate::backend::api::SystemUiButton::CopyColor(..))
+                Some(crate::backend::api::SystemUiButton::CopyClipboard(..))
             ) {
                 self.features.system_ui_button_down = None;
             }

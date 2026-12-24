@@ -176,9 +176,21 @@ pub(crate) fn assist_geometry(
 }
 
 fn layout(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
+    if count == 0 {
+        return None;
+    }
+    layout_page(viewport, count, m)
+}
+
+/// A failed search keeps the centered header and footer of a single
+/// result. The message in between has no pointer or preview target.
+pub(crate) fn empty_search(viewport: Rect) -> Option<Geometry> {
+    layout_page(viewport, 0, Metrics::current())
+}
+
+fn layout_page(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
     let [vx, vy, width, height] = viewport;
-    if count == 0
-        || count > m.capacity(width)
+    if count > m.capacity(width)
         || !viewport.iter().all(|v| v.is_finite())
         || width < 180.
         || height < 160.
@@ -189,10 +201,14 @@ fn layout(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
     }
     let pad = m.pad.min(width * 0.04).min(height * 0.06).max(0.);
     let gap = m.gap.min(width * 0.025);
-    let inset = m.inset.min(width / count as f32 * 0.08).min(height * 0.03);
+    let columns = count.max(1);
+    let inset = m
+        .inset
+        .min(width / columns as f32 * 0.08)
+        .min(height * 0.03);
     let max_panel = (width * 0.94).min(1_760.);
-    let usable = (max_panel - 2. * pad - gap * (count - 1) as f32).max(1.);
-    let card_width = (usable / count as f32).min(m.maximum).max(1.);
+    let usable = (max_panel - 2. * pad - gap * (columns - 1) as f32).max(1.);
+    let card_width = (usable / columns as f32).min(m.maximum).max(1.);
     let preview_width = (card_width - 2. * inset).max(0.);
     let line = (m.font * 1.25).ceil();
     let secondary = (m.font * 1.1).ceil() + 4.;
@@ -205,10 +221,14 @@ fn layout(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
     let preview_height = (preview_width * 0.625).min(
         (height * 0.86 - bands - title_height - subtitle_height - 3. * inset - text_gap).max(0.),
     );
-    let card_height = preview_height + title_height + subtitle_height + 3. * inset + text_gap;
+    let card_height = if count == 0 {
+        (line * 2.).min(height * 0.25)
+    } else {
+        preview_height + title_height + subtitle_height + 3. * inset + text_gap
+    };
     // The text sheet allocates whole pixels. Match its bounds so the GPU
     // won't resample every glyph to fit a fractional panel at native scale.
-    let panel_width = (count as f32 * card_width + gap * (count - 1) as f32 + 2. * pad).ceil();
+    let panel_width = (columns as f32 * card_width + gap * (columns - 1) as f32 + 2. * pad).ceil();
     let panel_height = (bands + card_height).ceil().min(height.floor());
     let x = vx + ((width - panel_width) * 0.5).round().max(0.);
     let y = vy + ((height - panel_height) * 0.42).round().max(0.);

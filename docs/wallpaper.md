@@ -12,6 +12,27 @@ without applying the highlighted row. Controls apply immediately and remain in
 effect when the panel closes. The wallpaper already in use is marked and starts
 selected, so reopening the panel does not lose your place.
 
+## Browse by category
+
+Click a category or press `Ctrl+Tab` to move forward and `Ctrl+Shift+Tab`
+to go back. On narrow screens the arrows beside the current category do
+the same. The query stays in place. Press `Ctrl+U` to clear just the text.
+
+| Category | What you can find |
+| --- | --- |
+| All | The full library and controls, with the current wallpaper highlighted on open |
+| Images | Image files, including 24-hour HEIC wallpapers |
+| Scenes | Twelve live scenes, including Earth, Saturn and the Milky Way |
+| Display | Screen target, layout, image sizing, refresh, import and daily rotation |
+| Motion | Lighting, camera view, orbital time and spin |
+
+To assign Saturn to a monitor, choose the target in **Display**, return to
+**Scenes** and type `saturn`. Check the target in the footer before applying.
+Live scenes require the X11 compositor. Under Wayland, use **Images**.
+Choose **All screens** for a global image. Filtering the list retains the
+display target and leaves the full image library available for daily rotation.
+If no items match, pressing `Enter` leaves the desktop unchanged.
+
 Type to search by filename, path, effect or control name. Matching ignores case,
 supports Unicode, and requires every space-separated word to match. `Space` enters search
 text; `Enter` or a click applies. `Backspace` edits the query, while `Home`/`End`,

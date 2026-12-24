@@ -8,6 +8,8 @@
 
 mod conversion;
 mod dates;
+mod pins;
+pub(crate) use pins::AppPins;
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -162,6 +164,7 @@ pub struct Usage {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageStore {
     entries: HashMap<String, Usage>,
+    pub(super) pins: AppPins,
 }
 
 impl UsageStore {
@@ -194,7 +197,10 @@ impl UsageStore {
                 entries.insert(id.to_string(), usage);
             }
         }
-        Self { entries }
+        Self {
+            entries,
+            pins: AppPins::default(),
+        }
     }
 
     /// Serialize, keeping only the [`MAX_TRACKED`] best-ranked entries.
@@ -281,9 +287,11 @@ impl UsageStore {
     }
 
     fn load_from_path(path: &Path) -> Self {
-        read_usage(path)
+        let mut store = read_usage(path)
             .map(|text| Self::parse(&text))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        store.pins = AppPins::load(path);
+        store
     }
 
     /// Write the store back. Failures are logged and dropped — losing a
@@ -548,6 +556,8 @@ pub struct AppCandidate<'a> {
     pub sort_key: &'a str,
     /// This entry's frecency, looked up by the caller.
     pub usage: u32,
+    /// Explicit pins break application ties before launch frequency.
+    pub pinned: bool,
     /// A visible desktop entry, rather than an executable discovered on PATH.
     pub desktop: bool,
 }
@@ -849,6 +859,8 @@ pub enum QueryMode {
     CalculatorHint(&'static str),
     /// Explicit application search, including names that resemble expressions.
     Apps(String),
+    /// The subset of the current application catalog pinned by the user.
+    Pinned(String),
     /// A leading slash or named window scope, optionally with field filters.
     Windows(String),
     /// The minimized-window picker treats its entire query as ordinary text.
@@ -883,6 +895,7 @@ pub(super) fn query_scope(query: &str) -> (LauncherScope, &str) {
     if let Some((prefix, rest)) = trimmed.split_once([':', '：']) {
         let scope = match prefix.to_ascii_lowercase().as_str() {
             "apps" | "app" | "应用" => LauncherScope::Apps,
+            "pinned" | "favorites" | "收藏" | "固定" => LauncherScope::Pinned,
             "windows" | "window" | "窗口" => LauncherScope::Windows,
             "scenes" | "scene" | "场景" => LauncherScope::Scenes,
             "sessions" | "session" | "agent" | "会话" => LauncherScope::Sessions,
@@ -899,6 +912,7 @@ fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<Calculati
     let needle = || rest.trim().to_lowercase();
     match scope {
         LauncherScope::Apps => return (QueryMode::Apps(needle()), None),
+        LauncherScope::Pinned => return (QueryMode::Pinned(needle()), None),
         LauncherScope::Windows => return (QueryMode::Windows(needle()), None),
         LauncherScope::Scenes => return (QueryMode::Scenes(needle()), None),
         LauncherScope::Sessions => return (QueryMode::Sessions(needle()), None),
@@ -1155,12 +1169,11 @@ fn sort_best<K: Ord>(rows: &mut Vec<(usize, MatchScore)>, tie_breaker: impl Fn(u
 ///    an IDE may not be.
 /// 3. Windows keep the order they were given, which the caller makes
 ///    most-recently-focused first.
-/// 4. Applications sort by frecency then name. In the default empty view,
+/// 4. Applications sort by pin, frecency, then name. In the default empty view,
 ///    desktop entries precede PATH tools with the same frecency.
 ///
-/// An empty query lists applications only. The launcher's promise is that the
-/// top row is one Enter from the application you use most, and a list of
-/// windows on top of it would take that away.
+/// An empty query lists applications only, keeping the user's preferred
+/// application one Enter away even when several windows are open.
 #[must_use]
 pub fn rank_rows(
     mode: &QueryMode,
@@ -1184,7 +1197,7 @@ pub(super) fn rank_rows_with_controls(
         | QueryMode::CalculatorHint(_)
         | QueryMode::Scenes(_)
         | QueryMode::Sessions(_) => return Vec::new(),
-        QueryMode::Apps(needle) => (needle.as_str(), true, false),
+        QueryMode::Apps(needle) | QueryMode::Pinned(needle) => (needle.as_str(), true, false),
         // A bare slash asks for the caller's exact MRU order.
         QueryMode::Windows(needle) | QueryMode::Restore(needle) if needle.is_empty() => {
             return (0..windows.len().min(MAX_RESULTS))
@@ -1220,6 +1233,7 @@ pub(super) fn rank_rows_with_controls(
     let mut ranked_apps: Vec<_> = if want_apps {
         apps.iter()
             .enumerate()
+            .filter(|(_, app)| !matches!(mode, QueryMode::Pinned(_)) || app.pinned)
             .filter_map(|(index, app)| query.app_score(app).map(|score| (index, score)))
             .collect()
     } else {
@@ -1227,6 +1241,7 @@ pub(super) fn rank_rows_with_controls(
     };
     sort_best(&mut ranked_apps, |index| {
         (
+            !apps[index].pinned,
             Reverse(apps[index].usage),
             needle.is_empty() && matches!(mode, QueryMode::Search(_)) && !apps[index].desktop,
             apps[index].sort_key,
@@ -2409,8 +2424,53 @@ mod tests {
             aliases: &[],
             sort_key,
             usage,
+            pinned: false,
             desktop: true,
         }
+    }
+
+    #[test]
+    fn launcher_pins_break_app_ties_after_relevance_and_before_truncation() {
+        let windows = [window(1, "editor", "")];
+        let apps = [
+            app("editor", "editor", 100),
+            AppCandidate {
+                pinned: true,
+                ..app("text editor", "text editor", 0)
+            },
+        ];
+        assert_eq!(
+            rank_rows(&parse_query(""), &apps, &windows),
+            [LauncherRow::App(1), LauncherRow::App(0)]
+        );
+        assert_eq!(
+            rank_rows(&parse_query("editor"), &apps, &windows),
+            [
+                LauncherRow::Window(0),
+                LauncherRow::App(0),
+                LauncherRow::App(1)
+            ]
+        );
+        for prefix in ["Pinned:", "favorites:", "收藏：", "固定："] {
+            let mode = parse_query(&format!("{prefix} Editor"));
+            assert_eq!(mode, QueryMode::Pinned("editor".into()));
+            assert_eq!(rank_rows(&mode, &apps, &windows), [LauncherRow::App(1)]);
+        }
+        let mut many: Vec<_> = (0..MAX_RESULTS)
+            .map(|_| app("editor", "editor", 100))
+            .collect();
+        many.push(AppCandidate {
+            pinned: true,
+            ..app("editor", "editor", 0)
+        });
+        assert_eq!(
+            rank_rows(&parse_query("apps:editor"), &many, &[])[0],
+            LauncherRow::App(MAX_RESULTS)
+        );
+        assert_eq!(
+            rank_rows(&parse_query("pinned:"), &many, &[]),
+            [LauncherRow::App(MAX_RESULTS)]
+        );
     }
 
     #[test]

@@ -118,6 +118,13 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- In **Ctrl+Alt+W**, switch among images, live scenes, display controls
+  and motion settings with **Ctrl+Tab**. Search and refresh keep the chosen
+  category and screen. The preview resizes with the space beside the list.
+- Select a web link in **Ctrl+Alt+V**. **F1** copies it without recognized
+  tracking parameters when available, **F2** copies the host and **Enter**
+  copies the original text.
+
 - In **Alt+Shift+/**, type a combination such as `ctrl+alt+v` or search
   actions by name. The guide shows keycaps, a match count and pages that
   fit the display and font size.
@@ -161,6 +168,11 @@ monorepo use independent Semantic Versions.
   arguments during configuration validation.
 
 ### Launcher and shell search
+
+- Pin an application with **Ctrl+P** or a right-click in **Alt+R**.
+  Reopen the launcher to see pinned apps first, or search with `pinned:`.
+- Hold **Alt** after **Alt+Tab** and type to find windows by title or app.
+  Release **Alt** to switch. An empty result cancels the switch on release.
 
 - In **Alt+R**, try `date: tomorrow + 2 weeks` or `日期：明天到今天`.
   **Enter** copies an ISO date or a signed day count. Invalid dates leave

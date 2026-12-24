@@ -186,6 +186,22 @@ impl ListBands {
         (height - reserved).max(0.0)
     }
 
+    pub(crate) fn wallpaper_capacity(height: f32, size: f32) -> usize {
+        let bands = Self {
+            title: true,
+            query: true,
+            preview_actions: false,
+            hint: true,
+        };
+        let ui = ui_theme::palette();
+        let room = bands.available_height(height, size, ui);
+        let pitch = ui
+            .semantic_tokens()
+            .list_row_height(size, f32::MAX, 1)
+            .max(1.);
+        (room / pitch).floor() as usize
+    }
+
     pub(crate) fn preview_capacity(height: f32, size: f32) -> usize {
         let bands = Self {
             title: true,
@@ -1095,11 +1111,11 @@ pub(crate) fn lock_card_origin(viewport: Rect, panel_w: f32, panel_h: f32) -> [f
     [vx + (vw - pw).max(0.0) * 0.5, vy + (vh - ph).max(0.0) * 0.5]
 }
 
-/// Hit targets from the last painted color preview, keyed to its copy.
+/// Hit targets from the last painted clipboard preview, keyed to its copy.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ColorButtons {
+pub(crate) struct ClipboardButtons {
     pub(crate) id: u64,
-    pub(crate) rects: [Rect; 3],
+    pub(crate) targets: [Option<(Rect, crate::backend::api::ClipboardAction)>; 3],
 }
 
 /// The input geometry paired with one painted card frame.
@@ -1126,7 +1142,7 @@ pub(crate) struct HitGeometry {
     query_field: Option<Rect>,
     query_clear: bool,
     preview_buttons: Option<PreviewButtons>,
-    color_buttons: Option<ColorButtons>,
+    clipboard_buttons: Option<ClipboardButtons>,
     search_tabs: Option<scopes::PlacedTabs>,
     quiet_bar: Option<notices::QuietBar>,
     calendar: Option<(calendar::CalendarGrid, [f32; 2])>,
@@ -1138,7 +1154,7 @@ pub(crate) struct HitGeometry {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Hit {
-    CopyColor(u64, crate::backend::api::ColorFormat),
+    CopyClipboard(u64, crate::backend::api::ClipboardAction),
     SearchScope(scopes::SearchScope),
     Calendar(calendar::CalendarAction),
     Outside,
@@ -1206,7 +1222,7 @@ impl HitGeometry {
             query_field: contents.query_field,
             query_clear: false,
             preview_buttons: None,
-            color_buttons: None,
+            clipboard_buttons: None,
             search_tabs: None,
             quiet_bar: None,
             calendar: None,
@@ -1240,8 +1256,8 @@ impl HitGeometry {
     }
 
     #[must_use]
-    pub(crate) fn with_color_buttons(mut self, buttons: Option<ColorButtons>) -> Self {
-        self.color_buttons = buttons;
+    pub(crate) fn with_clipboard_buttons(mut self, buttons: Option<ClipboardButtons>) -> Self {
+        self.clipboard_buttons = buttons;
         self
     }
 
@@ -1364,10 +1380,14 @@ impl HitGeometry {
         {
             return Hit::SearchScope(scope);
         }
-        if let Some(buttons) = self.color_buttons
-            && let Some(index) = buttons.rects.iter().position(|r| contains(*r, x, y))
+        if let Some(buttons) = self.clipboard_buttons
+            && let Some(&(.., action)) = buttons
+                .targets
+                .iter()
+                .flatten()
+                .find(|(r, _)| contains(*r, x, y))
         {
-            return Hit::CopyColor(buttons.id, crate::backend::api::ColorFormat::ALL[index]);
+            return Hit::CopyClipboard(buttons.id, action);
         }
         if let Some(buttons) = self.preview_buttons
             && let Some(action) = buttons.hit(x, y)
@@ -2254,7 +2274,9 @@ pub(crate) fn side_preview_frame(panel: Rect, viewport: [f32; 4]) -> Option<Rect
         let width = (left_space - edge - left_gap).min(PREVIEW_MAX_W);
         (panel[0] - left_gap - width, width)
     };
-    let h = (vh - 2.0 * edge).min(PREVIEW_MAX_H);
+    // Shrink both dimensions with the available strip. A narrow side
+    // preview should keep the desktop frame's stable 4:3 proportions.
+    let h = (vh - 2.0 * edge).min((w * PREVIEW_MAX_H / PREVIEW_MAX_W).max(preview_min_h(vh)));
     if w < preview_min_w(vw) || h < preview_min_h(vh) {
         return None;
     }
@@ -2889,6 +2911,7 @@ mod tests {
         // A narrow remaining gap shrinks the frame until the minimum vetoes it.
         let tight = side_preview_frame([0.0, 100.0, 1472.0, 400.0], viewport).unwrap();
         assert_eq!(tight[2], 1920.0 - PREVIEW_EDGE - 1472.0 - PREVIEW_GAP);
+        assert_eq!(tight[3], tight[2] * 0.75);
         assert!(side_preview_frame([0.0, 100.0, 1800.0, 400.0], viewport).is_none());
         // A very short viewport vetoes the frame on height instead.
         assert!(side_preview_frame([0.0, 10.0, 400.0, 100.0], [0.0, 0.0, 1920.0, 12.0]).is_none());
@@ -3239,7 +3262,7 @@ mod query_clear_tests {
             query_field: Some([10.0, 10.0, 180.0, 32.0]),
             query_clear: false,
             preview_buttons: None,
-            color_buttons: None,
+            clipboard_buttons: None,
             search_tabs: None,
             quiet_bar: None,
             calendar: None,

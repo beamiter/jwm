@@ -38,13 +38,14 @@ clear the search and keep typing. Search fields in keybinding help, clipboard
 history, wallpaper, music and video use the same editing controls. Configured
 panel shortcuts retain priority. A word ends at Unicode whitespace.
 
-With an empty search, launch history takes priority. Applications with desktop
-entries appear before PATH commands at the same history score. Typing
-searches the complete catalog, and `apps:` lists both sources.
+With an empty search, pinned applications come first. Within each group
+the launcher sorts by launch history, then puts desktop entries ahead of
+PATH commands at the same history score. Typing searches the complete
+catalog, and `apps:` lists both sources.
 
 ## Search scopes
 
-Choose **All**, **Apps**, **Windows**, **Settings**, **Scenes** or **Sessions**
+Choose **All**, **Apps**, **Windows**, **Settings**, **Scenes**, **Sessions** or **Pinned**
 above the search field. Press `Ctrl+Tab` to move forward and `Ctrl+Shift+Tab`
 to move back. Regular `Tab` still moves between results. For example, type
 `Firefox` and choose **Windows** to switch to an existing browser window.
@@ -61,6 +62,7 @@ and the separate restore picker keep their own controls.
 | Query | Results |
 | --- | --- |
 | `apps: studio visual` or `应用：studio visual` | Applications only, even if the first word names an executable |
+| `pinned: studio`, `favorites: studio`, `收藏：studio` or `固定：studio` | Pinned applications matching studio |
 | `/github firefox`, `windows: github firefox` or `窗口：github firefox` | Open windows matching both terms |
 | `/class:firefox title:项目` or `窗口：类名：Firefox 标题：项目` | Firefox windows with 项目 in the title |
 | `/screen:other tag:3 is:minimized` or `窗口：屏幕：其他 工作区：3 状态：最小化` | Minimized windows on workspace 3 that would open on another screen |
@@ -83,6 +85,23 @@ matches. Each word can come from a different field on the same result.
 For example, a translated keyword and the original application name can
 both contribute. A single word cannot span two window fields or join
 unrelated keyword aliases.
+
+### Pin an application
+
+Highlight an application and press `Ctrl+P`, or right-click its row.
+A star marks the pin. The launcher stays open and the highlight follows
+the application as it moves. Repeat the action to unpin it. Configured
+panel and screenshot shortcuts keep priority over `Ctrl+P`.
+
+From **All**, press `Ctrl+Shift+Tab` to jump to **Pinned**. Type to narrow
+the list. Unpinning here clears the highlight so an immediate `Enter`
+cannot launch a different application. Use an arrow key to choose another
+row. Windows, commands and other results have no pin action.
+
+The launcher saves up to 500 pins in `$XDG_DATA_HOME/jwm/launcher-pins`
+(usually `~/.local/share/jwm/launcher-pins`). It stores desktop IDs or
+program names separately from launch history. A pin appears only while
+its application is in the catalog. If saving fails, the list stays as it was.
 
 ### Find a control
 
@@ -179,11 +198,11 @@ cannot turn an already highlighted window into a command.
 Launches are remembered, and the ranking is *frecency*: how often, weighted by
 how recently.
 
-- **What you typed decides first.** History only breaks ties. Typing `firef`
-  must not open the file manager because you open it more often — a launcher
-  that stops obeying the query is worse than one with no ranking at all.
-- **With an empty query everything ties**, so the whole list is ordered by use.
-  This is the case that matters most: the top row is one `Enter` away.
+- **What you typed decides first.** Pins and history break ties between
+  equally good application matches. A close match still outranks a weaker
+  match even when the latter is pinned.
+- **With an empty query**, the most frequently and recently used pinned
+  application sits one `Enter` away. Without pins, history leads.
 - Recency is bucketed — this hour, today, this week, this month, older — rather
   than decayed continuously. When a row moves, the reason should be something
   you can state, and "I used it today" is easier to reason about than a
@@ -199,8 +218,8 @@ An unset, empty, or relative `XDG_DATA_HOME` uses `~/.local/share` instead.
 If neither an absolute data directory nor an absolute home directory is
 available, history stays in memory for the session; it is never saved in the
 working directory or a shared `/tmp/jwm` directory.
-Deleting the file resets the ranking; a corrupt line costs that line and nothing
-else.
+Deleting the history file clears usage scores and leaves pins intact. The
+launcher skips corrupt lines.
 Application identifiers containing control characters are not recorded, so an
 embedded newline cannot inject additional entries into the history format.
 
@@ -433,11 +452,10 @@ its windows, even when a search hides those rows.
    IDE may not be.
 3. **Windows keep most-recently-focused order**, and the monitor you are
    looking at comes before the other one.
-4. **Applications keep their frecency**, exactly as before.
+4. **Applications with matching scores** sort by pin status and then frecency.
 
-With an **empty query the list is applications only**. The promise that the
-top row is one `Enter` from the application you use most is worth more than a
-window list you did not ask for; one keystroke brings the windows in.
+With an **empty query the list is applications only**. Type `/` to bring
+up windows in one keystroke.
 
 A row says what will change when you press `Enter`: `[tag 3]` for a
 different workspace, `[minimised]` for a window that needs restoring, and

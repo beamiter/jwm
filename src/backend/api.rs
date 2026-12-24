@@ -1372,13 +1372,47 @@ impl ColorFormat {
     }
 }
 
-/// A rendered color action belongs to the history entry, never its list position.
+/// The action and entry ID together identify a button across panel repaints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardAction {
+    Color(ColorFormat),
+    CleanLink,
+    Host,
+}
+
+impl ClipboardAction {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Color(f) => f.name(),
+            Self::CleanLink => "Clean link",
+            Self::Host => "Host",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub struct ClipboardColor {
+pub struct ClipboardPreview {
     pub id: u64,
-    pub rgba: [f32; 4],
-    pub literals: [String; 3],
+    pub swatch: Option<[f32; 4]>,
+    /// Bounded preview of the result. Never used as clipboard data.
+    pub cleaned_link: Option<String>,
+    /// One slot per physical shortcut, F1 to F3. An absent slot has no hit target.
+    pub actions: [Option<(ClipboardAction, String)>; 3],
     pub shortcuts: [bool; 3],
+}
+
+impl ClipboardPreview {
+    pub(crate) fn color(id: u64, rgba: [f32; 4], literals: [String; 3]) -> Self {
+        let mut names = literals.into_iter();
+        Self {
+            id,
+            swatch: Some(rgba),
+            cleaned_link: None,
+            actions: ColorFormat::ALL
+                .map(|f| names.next().map(|text| (ClipboardAction::Color(f), text))),
+            shortcuts: [true; 3],
+        }
+    }
 }
 
 /// Bounded content for the current picker selection. Image
@@ -1389,7 +1423,7 @@ pub struct PickerDetail {
     pub title: String,
     pub body: String,
     pub caption: String,
-    pub color: Option<Box<ClipboardColor>>,
+    pub clipboard: Option<Box<ClipboardPreview>>,
 }
 
 /// One read-only presentation of an activity. The WM owns its action
@@ -1424,6 +1458,10 @@ pub struct SwitcherCard {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SwitcherCards {
     pub cards: Vec<SwitcherCard>,
+    /// Size of the opening window set when searching, before filtering.
+    pub search_total: Option<usize>,
+    /// Ctrl+U can clear the query without re-triggering a switcher binding.
+    pub clear_shortcut: bool,
     pub application_only: bool,
     pub release: String,
 }
@@ -1443,6 +1481,15 @@ pub struct SnapAssist {
 pub struct ShortcutRow {
     pub keys: String,
     pub action: String,
+}
+
+/// Visual treatment for a visible wallpaper row. Never a path to load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WallpaperRow {
+    pub category: WallpaperScope,
+    pub current: bool,
+    pub scene: Option<&'static str>,
+    pub detail: String,
 }
 
 /// Backend-neutral compositor UI drawn above every client. Input and policy
@@ -1475,6 +1522,7 @@ pub struct SystemUiOverlay {
     pub calendar: Option<CalendarGrid>,
     /// Friendly labels for exactly the visible shortcut lines and scroll guard.
     pub shortcuts: Vec<ShortcutRow>,
+    pub wallpaper_rows: Vec<WallpaperRow>,
     /// The keyboard switcher shares the list's visible indices and actions.
     pub switcher: Option<SwitcherCards>,
     pub snap_assist: Option<SnapAssist>,
@@ -1632,14 +1680,14 @@ pub use crate::backend::compositor_common::system_ui_panel::calendar::{
 };
 pub use crate::backend::compositor_common::system_ui_panel::notices::NoticeButton;
 pub use crate::backend::compositor_common::system_ui_panel::scopes::{
-    AppearanceScope, ClipboardScope, LauncherScope, SearchScope, SearchTabs,
+    AppearanceScope, ClipboardScope, LauncherScope, SearchScope, SearchTabs, WallpaperScope,
 };
 
 /// Buttons live outside the scrolling rows. Their identities are stable
 /// across scaling and independent of the keyboard selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemUiButton {
-    CopyColor(u64, ColorFormat),
+    CopyClipboard(u64, ClipboardAction),
     SearchScope(SearchScope),
     Calendar(CalendarAction),
     SnapRatio(u8),
@@ -1675,7 +1723,7 @@ impl SystemUiButtonState {
 /// without moving any policy into a renderer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SystemUiHitTarget {
-    CopyColor(u64, ColorFormat),
+    CopyClipboard(u64, ClipboardAction),
     SearchScope(SearchScope),
     Calendar(CalendarAction),
     SnapRatio(u8),
@@ -1714,7 +1762,7 @@ impl SystemUiHitTarget {
             Self::SearchScope(scope) => Some(SystemUiButton::SearchScope(scope)),
             Self::Calendar(action) => Some(SystemUiButton::Calendar(action)),
             Self::Notice(button) => Some(SystemUiButton::Notice(button)),
-            Self::CopyColor(id, format) => Some(SystemUiButton::CopyColor(id, format)),
+            Self::CopyClipboard(id, format) => Some(SystemUiButton::CopyClipboard(id, format)),
             Self::PreviewAction(action) => Some(SystemUiButton::Preview(action)),
             _ => None,
         }
@@ -1755,7 +1803,19 @@ impl SystemUiOverlay {
             || self.touchpad_swipe_id.is_some()
             || self.filmstrip.is_some()
             || self.tags_grid.is_some()
-            || strip.cards.len() != self.items.len()
+        {
+            return None;
+        }
+        if strip.search_total.is_some()
+            && strip.cards.is_empty()
+            && self.selected.is_none()
+            && self.items.len() == 1
+            && self.query.is_some()
+            && self.snap_assist.is_none()
+        {
+            return crate::backend::compositor_common::switcher_cards::empty_search(viewport);
+        }
+        if strip.cards.len() != self.items.len()
             || self.selected.is_none_or(|i| i >= strip.cards.len())
         {
             return None;

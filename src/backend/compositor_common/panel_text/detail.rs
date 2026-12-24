@@ -3,7 +3,9 @@
 //! or the window source already managed by the compositor.
 
 use super::{Bitmap, SystemUiOverlay, font, panel, row_icons, ui_theme};
-use crate::backend::api::{ColorFormat, SystemUiButton, SystemUiButtonState, SystemUiPicker};
+#[cfg(test)]
+use crate::backend::api::ColorFormat;
+use crate::backend::api::{SystemUiButton, SystemUiButtonState, SystemUiPicker};
 use panel::{Control, ControlStyle, Rect, Size};
 use ui_theme::UiPalette;
 
@@ -34,6 +36,30 @@ pub(super) fn excerpt(text: &str, font: &str, px: f32, width: u32, limit: usize)
         }
     }
     font::fit_ui_text_lines(&lines.join("\n"), font, px, width)
+}
+
+/// Prefer a query boundary to a mid-field break on long addresses. Only
+/// insert a break into the display copy if the whole address still fits.
+fn link_excerpt(text: &str, desc: &str, size: f32, width: u32, limit: usize) -> String {
+    if limit > 1 {
+        let rows = font::wrap_paragraph(text, desc, size, width, false);
+        if rows.len() > 1
+            && let Some(at) = rows[0].rfind(['?', '&', '#'])
+            && at > 0
+        {
+            let (head, tail) = text.split_at(at);
+            let rest = font::wrap_paragraph(tail, desc, size, width, false);
+            if rest.len() < limit {
+                return font::fit_ui_text_lines(
+                    &format!("{head}\n{}", rest.join("\n")),
+                    desc,
+                    size,
+                    width,
+                );
+            }
+        }
+    }
+    excerpt(text, desc, size, width, limit)
 }
 
 /// The answer fills the single selectable row. The other pane remains
@@ -85,7 +111,20 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
         let text = font::fit_ui_text(text, desc, px, budget);
         font::render_ui_rows(&text, desc, px, scale, ink, 0.)
     };
-    let heading_text = if detail.color.is_some() {
+    // Reconstruct the logical list height, excluding the fractional guard.
+    let rows = overlay
+        .list_viewport
+        .map_or(overlay.items.len(), |view| view.visible_rows);
+    let row_height =
+        super::row_pitch(overlay, viewport[3], size, ui).max(font::ui_line_height(desc, size));
+    let pane_height = panes
+        .min_height
+        .max(row_height * rows as f32 + 2. * panel::TEXT_PAD);
+    let heading_text = if detail
+        .clipboard
+        .as_ref()
+        .is_some_and(|preview| preview.swatch.is_some())
+    {
         "Copy color as"
     } else {
         detail.category
@@ -94,7 +133,7 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
     let remaining =
         inner.saturating_sub((category.1 as f32 / scale + DOT_SLOT + 12.).ceil() as u32);
     let caption = render(&detail.caption, small, remaining, ui.hint_ink);
-    if let Some(color) = &detail.color {
+    if let Some(preview) = &detail.clipboard {
         // Each label has its own slot. A hover only repaints the underlying
         // choice control, leaving the transparent text textures intact.
         let mut slots: [Bitmap; SLOTS] = Default::default();
@@ -108,12 +147,13 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
         header.put(caption, right, height * 0.5);
         slots[0] = header.image;
         let row_h = (small * 2.15).round().max(height + 6.);
-        for (i, format) in ColorFormat::ALL.into_iter().enumerate() {
+        for (i, slot) in preview.actions.iter().enumerate() {
+            let Some((action, text)) = slot else { continue };
             let Some(mut row) = super::surface::Surface::new(width, row_h, desc, scale) else {
                 return Default::default();
             };
             let mut left = 10.;
-            if color.shortcuts[i] {
+            if preview.shortcuts[i] {
                 let glyph = row.label(&format!("F{}", i + 1), small, width * 0.2, ui.item_ink);
                 let w = (glyph.1 as f32 / scale).ceil() + 10.;
                 let h = (small + 8.).min(row_h - 4.);
@@ -126,13 +166,62 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
                 row.over(glyph, left + 5., row_h * 0.5);
                 left += w + 8.;
             }
-            let label = row.label(format.name(), small, width * 0.25, ui.item_ink);
+            let label = row.label(action.name(), small, width * 0.4, ui.item_ink);
             let budget = width - left - label.1 as f32 / scale - 20.;
-            let value = row.label(&color.literals[i], small, budget, ui.panel_title_ink);
+            let value = row.label(text, small, budget, ui.panel_title_ink);
             let right = width - 10. - value.1 as f32 / scale;
             row.put(label, left, row_h * 0.5);
             row.put(value, right, row_h * 0.5);
             slots[i + 1] = row.image;
+        }
+        // Link previews use the third, unbound slot for the host and the
+        // original excerpt. The other slots remain independent button labels.
+        if preview.actions[2].is_none() {
+            let count = preview.actions.iter().flatten().count() as f32;
+            let room = (pane_height - height - 40. - count * (row_h + 6.)).floor();
+            let title = render(&detail.title, heading, inner, ui.panel_title_ink);
+            let title_h = title.2 as f32 / scale;
+            let pitch = (size * 1.3).round().max(font::ui_line_height(desc, size));
+            let limit = ((room - title_h - TEXT_GAP - 4.) / pitch)
+                .floor()
+                .clamp(0., 10.) as usize;
+            let text = link_excerpt(&detail.body, desc, size, inner, limit);
+            let body = font::render_ui_rows(&text, desc, size, scale, ui.hint_ink, pitch);
+            let body_h = body.2 as f32 / scale;
+            let original_h = (title_h + TEXT_GAP + body_h).ceil();
+            let mut content_h = original_h;
+            let result = preview.cleaned_link.as_deref().and_then(|clean| {
+                let label = render("After cleaning", small, inner, ui.hint_ink);
+                let label_h = label.2 as f32 / scale;
+                let offset = original_h + HEADER_GAP + label_h + TEXT_GAP;
+                let lines = ((room - offset - 4.) / pitch).floor().clamp(0., 4.) as usize;
+                if lines == 0 {
+                    return None;
+                }
+                let text = link_excerpt(clean, desc, size, inner, lines);
+                let value =
+                    font::render_ui_rows(&text, desc, size, scale, ui.panel_title_ink, pitch);
+                let value_h = value.2 as f32 / scale;
+                if value_h <= 0. || offset + value_h > room - 2. {
+                    return None;
+                }
+                content_h = (offset + value_h).ceil();
+                Some((
+                    label,
+                    original_h + HEADER_GAP + label_h * 0.5,
+                    value,
+                    offset + value_h * 0.5,
+                ))
+            });
+            if let Some(mut content) = super::surface::Surface::new(width, content_h, desc, scale) {
+                content.put(title, 0., title_h * 0.5);
+                content.put(body, 0., title_h + TEXT_GAP + body_h * 0.5);
+                if let Some((label, label_y, value, value_y)) = result {
+                    content.put(label, 0., label_y);
+                    content.put(value, 0., value_y);
+                }
+                slots[3] = content.image;
+            }
         }
         return slots;
     }
@@ -145,15 +234,6 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
     }
     let title = render(&detail.title, heading, inner, ui.panel_title_ink);
 
-    // Reconstruct the logical list height, excluding the fractional guard.
-    let rows = overlay
-        .list_viewport
-        .map_or(overlay.items.len(), |view| view.visible_rows);
-    let row_height =
-        super::row_pitch(overlay, viewport[3], size, ui).max(font::ui_line_height(desc, size));
-    let height = panes
-        .min_height
-        .max(row_height * rows as f32 + 2. * panel::TEXT_PAD);
     let fixed = (category.2.max(caption.2) + title.2) as f32 / scale
         + 2. * PAD
         + HEADER_GAP
@@ -161,7 +241,7 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
         + 2. * panel::TEXT_PAD
         + 2.;
     let pitch = (size * 1.32).round().max(font::ui_line_height(desc, size));
-    let limit = ((height - fixed) / pitch).floor().clamp(0., 16.) as usize;
+    let limit = ((pane_height - fixed) / pitch).floor().clamp(0., 16.) as usize;
     let body = excerpt(&detail.body, desc, size, inner, limit);
     let body = font::render_ui_rows(&body, desc, size, scale, ui.item_ink, pitch);
     [category, caption, title, body]
@@ -171,7 +251,7 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
 pub(crate) struct Detail {
     pub(crate) positions: [Option<(f32, f32)>; SLOTS],
     pub(crate) controls: [Option<Control>; 7],
-    pub(crate) color_buttons: Option<panel::ColorButtons>,
+    pub(crate) clipboard_buttons: Option<panel::ClipboardButtons>,
     pub(crate) image: Option<Rect>,
     pub(crate) window: Option<Rect>,
 }
@@ -216,16 +296,30 @@ impl Detail {
             fill: UiPalette::faded(style.ui.field, style.opacity * 0.76),
             stroke: Some(ink(0.14)),
         });
-        if let Some(color) = &detail.color {
+        if let Some(preview) = &detail.clipboard {
             // The button map comes from the submitted textures and carries
             // the selected ID. Never expose a hit for a clipped/missing row.
-            let row_h = caption.1.max(title.1).max(body.1).ceil();
+            let sizes = [caption, title, body];
+            let mut count = 0;
+            let mut row_h = 0.0_f32;
+            for (i, slot) in preview.actions.iter().enumerate() {
+                if slot.is_none() {
+                    continue;
+                }
+                let (w, h) = sizes[i];
+                if w <= 0. || w > width || h <= 0. {
+                    return out;
+                }
+                row_h = row_h.max(h.ceil());
+                count += 1;
+            }
             let stride = row_h + 6.;
-            let first = (y + h - 12. - row_h - 2. * stride).floor();
+            let first = (y + h - 12. + 6. - count as f32 * stride).floor();
             let top = (y + 12.).round();
-            if [category, caption, title, body]
-                .iter()
-                .any(|&(w, h)| w <= 0. || w > width || h <= 0.)
+            if count == 0
+                || category.0 <= 0.
+                || category.0 > width
+                || category.1 <= 0.
                 || first < top + category.1 + 6.
             {
                 return out;
@@ -237,26 +331,38 @@ impl Detail {
                 fill: UiPalette::faded(style.accent, style.opacity),
                 stroke: None,
             });
-            let swatch_y = top + category.1 + 8.;
-            if first > swatch_y + 12. {
+            let content_y = top + category.1 + 8.;
+            let room = first - content_y - 8.;
+            if let Some(rgba) = preview.swatch
+                && room > 4.
+            {
                 out.controls[3] = Some(Control {
-                    rect: [left, swatch_y, width, first - swatch_y - 8.],
+                    rect: [left, content_y, width, room],
                     radius: panel::SELECTION_RADIUS,
-                    fill: UiPalette::faded(color.rgba, style.opacity),
+                    fill: UiPalette::faded(rgba, style.opacity),
                     stroke: Some(ink(0.28)),
                 });
+            } else if preview.actions[2].is_none()
+                && body.1 > 0.
+                && body.1 <= room
+                && body.0 <= width
+            {
+                out.positions[3] = Some((left, (content_y + (room - body.1) * 0.5).round()));
             }
-            let rects = std::array::from_fn(|i| {
-                let rect = [left, first + stride * i as f32, width, row_h];
-                let key = SystemUiButton::CopyColor(color.id, ColorFormat::ALL[i]);
+            let mut next = first;
+            let targets = std::array::from_fn(|i| {
+                let (action, _) = preview.actions[i].as_ref()?;
+                let rect = [left, next, width, row_h];
+                next += stride;
+                let key = SystemUiButton::CopyClipboard(preview.id, *action);
                 out.controls[4 + i] =
                     Some(style.choice_button(rect, false, buttons.interaction(key)));
                 out.positions[1 + i] = Some((left, rect[1]));
-                rect
+                Some((rect, *action))
             });
-            out.color_buttons = Some(panel::ColorButtons {
-                id: color.id,
-                rects,
+            out.clipboard_buttons = Some(panel::ClipboardButtons {
+                id: preview.id,
+                targets,
             });
             return out;
         }
@@ -367,16 +473,15 @@ mod tests {
                 title: "#123456".into(),
                 body: "rgb(18, 52, 86)".into(),
                 caption: "100% opacity".into(),
-                color: Some(Box::new(crate::backend::api::ClipboardColor {
-                    id: 42,
-                    rgba: [0.07, 0.20, 0.34, 1.],
-                    shortcuts: [true; 3],
-                    literals: [
+                clipboard: Some(Box::new(crate::backend::api::ClipboardPreview::color(
+                    42,
+                    [0.07, 0.20, 0.34, 1.],
+                    [
                         "#123456".into(),
                         "rgb(18, 52, 86)".into(),
                         "hsl(210, 65%, 20%)".into(),
                     ],
-                })),
+                ))),
             }),
             ..Default::default()
         }
@@ -455,18 +560,74 @@ mod tests {
             assert!(detail.positions.iter().all(Option::is_some));
             let swatch = detail.controls[3].as_ref().unwrap().rect;
             assert!(swatch[1] + swatch[3] < detail.positions[1].unwrap().1);
-            let hit = hit.with_color_buttons(detail.color_buttons);
+            let hit = hit.with_clipboard_buttons(detail.clipboard_buttons);
             for (i, format) in ColorFormat::ALL.into_iter().enumerate() {
                 let [x, y, w, h] = detail.controls[4 + i].as_ref().unwrap().rect;
                 assert_eq!(
                     hit.hit_test((x + w * 0.5) as f64, (y + h * 0.5) as f64),
-                    panel::Hit::CopyColor(42, format)
+                    panel::Hit::CopyClipboard(
+                        42,
+                        crate::backend::api::ClipboardAction::Color(format)
+                    )
                 );
                 assert_eq!(
                     hit.hit_test((x + w * 0.5) as f64, (y - 2.) as f64),
                     panel::Hit::Panel
                 );
                 assert!(y + h <= frame[1] + frame[3]);
+            }
+            // A link uses slot three for text. Suppressing clean must not
+            // hide the host action, move its shortcut or leave ghost hits.
+            for clean in [false, true] {
+                use crate::backend::api::{ClipboardAction, ClipboardPreview};
+                let mut link = overlay.clone();
+                link.picker_detail = Some(PickerDetail {
+                    category: "HTTPS link",
+                    title: "example.org".into(),
+                    body: "https://example.org/?utm_source=mail".into(),
+                    caption: "36 B".into(),
+                    clipboard: Some(Box::new(ClipboardPreview {
+                        id: 7,
+                        swatch: None,
+                        cleaned_link: clean.then(|| "https://example.org/".into()),
+                        actions: [
+                            clean.then(|| (ClipboardAction::CleanLink, "Remove 1 tracker".into())),
+                            Some((ClipboardAction::Host, "example.org".into())),
+                            None,
+                        ],
+                        shortcuts: [true; 3],
+                    })),
+                });
+                let sizes = rasterize(&link, viewport, scale)
+                    .map(|(_, w, h)| (w as f32 / scale, h as f32 / scale));
+                let view = Detail::layout(
+                    &layout,
+                    &link,
+                    &style,
+                    sizes,
+                    false,
+                    false,
+                    Default::default(),
+                );
+                assert!(view.positions[3].is_some());
+                assert!(view.controls[3].is_none());
+                assert_eq!(view.controls[4].is_some(), clean);
+                assert!(view.controls[6].is_none());
+                let hit = panel::HitGeometry::new(card, &layout, 3)
+                    .with_clipboard_buttons(view.clipboard_buttons);
+                let [x, y, w, h] = view.controls[5].as_ref().unwrap().rect;
+                assert_eq!(
+                    hit.hit_test((x + w * 0.5) as f64, (y + h * 0.5) as f64),
+                    panel::Hit::CopyClipboard(7, ClipboardAction::Host)
+                );
+                assert_eq!(
+                    hit.hit_test((x + w * 0.5) as f64, (y - 6. - h * 0.5) as f64),
+                    if clean {
+                        panel::Hit::CopyClipboard(7, ClipboardAction::CleanLink)
+                    } else {
+                        panel::Hit::Panel
+                    }
+                );
             }
             let blank = Detail::layout(
                 &layout,
@@ -477,7 +638,7 @@ mod tests {
                 false,
                 Default::default(),
             );
-            assert!(blank.color_buttons.is_none());
+            assert!(blank.clipboard_buttons.is_none());
             assert!(
                 panes
                     .layout([0., 0., w * 0.7, h], &raw, &overlay, None)

@@ -12,7 +12,7 @@
 use crate::backend::common_define::{Mods, keys};
 use crate::core::models::{ClientKey, ClientState, MonitorKey};
 use crate::jwm::Jwm;
-use crate::jwm::features::system_ui::{RowData, SystemUiState};
+use crate::jwm::features::system_ui::{ListKind, RowData, SystemUiState};
 
 /// One window the gesture can land on. The list is built once when the
 /// switcher opens: a window created mid-gesture gets no row, and one that
@@ -280,10 +280,23 @@ pub(crate) fn commit_disposition<T: Copy>(
 }
 
 impl SystemUiState {
+    /// The opening identities also mark editing when the query is empty.
+    /// Backspace must never turn into window-close at the end of an edit.
+    pub(crate) fn switcher_search_total(&self) -> Option<usize> {
+        match self {
+            Self::ListPanel {
+                kind: ListKind::SwitcherCards { .. },
+                source_rows: Some(source),
+                ..
+            } => Some(source.len()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn switcher_decision(&self) -> Option<SwitcherDecision> {
         match self {
             Self::ListPanel {
-                kind: super::system_ui::ListKind::SwitcherCards { decision, .. },
+                kind: ListKind::SwitcherCards { decision, .. },
                 ..
             } => *decision,
             _ => None,
@@ -292,7 +305,7 @@ impl SystemUiState {
 
     pub(crate) fn set_switcher_decision(&mut self, next: Option<SwitcherDecision>) -> bool {
         if let Self::ListPanel {
-            kind: super::system_ui::ListKind::SwitcherCards { decision, .. },
+            kind: ListKind::SwitcherCards { decision, .. },
             ..
         } = self
         {
@@ -355,6 +368,7 @@ impl SystemUiState {
             kind,
             rows,
             row_icons,
+            source_rows,
             selected,
             ..
         } = self
@@ -368,7 +382,16 @@ impl SystemUiState {
             Some(RowData::WindowSwitcher { window, .. }) => *window,
             _ => return None,
         };
-        rows.remove(*selected);
+        let removed = rows.remove(*selected);
+        if let Some(source) = source_rows {
+            // Middle-click can close a filtered card. A subsequent query
+            // must not bring it back while the client is still exiting.
+            *source = source
+                .iter()
+                .filter(|row| row.data != removed.data)
+                .cloned()
+                .collect();
+        }
         // The icons ride beside the rows; dropping one without the other
         // would misalign every row below it.
         if *selected < row_icons.len() {
@@ -377,7 +400,12 @@ impl SystemUiState {
         if *selected >= rows.len() {
             *selected = rows.len().saturating_sub(1);
         }
-        Some((window, rows.is_empty()))
+        Some((
+            window,
+            source_rows
+                .as_ref()
+                .map_or(rows.is_empty(), |source| source.is_empty()),
+        ))
     }
 }
 
@@ -407,6 +435,24 @@ fn card_label(value: &str, limit: usize) -> String {
         }
     }
     label.trim_end().to_owned()
+}
+
+/// Preserve the path marker for pixel fitting and the document name at
+/// the other end, even if the directory alone exceeds the title limit.
+fn card_title(value: &str) -> String {
+    const LIMIT: usize = 200;
+    let value = value.trim();
+    if let Some(prefix) = ["/", "~/"]
+        .into_iter()
+        .find(|&prefix| value.starts_with(prefix))
+        && value.chars().nth(LIMIT).is_some()
+    {
+        let keep = LIMIT - prefix.len() - 1;
+        if let Some((at, _)) = value.char_indices().rev().nth(keep - 1) {
+            return format!("{prefix}…{}", card_label(&value[at..], keep));
+        }
+    }
+    card_label(value, LIMIT)
 }
 
 fn application_name(value: &str) -> Option<&str> {
@@ -467,6 +513,14 @@ impl Jwm {
                 self.features.system_ui.set_switcher_decision(None);
             }
             None => {}
+        }
+        // A failed lookup is editable. Do not defer an empty Enter to
+        // key-up on X11, where it would otherwise dismiss the gesture.
+        if matches!(keysym, keys::KEY_Return | keys::KEY_KP_Enter)
+            && self.features.system_ui.switcher_search_total().is_some()
+            && self.features.system_ui.selected_switcher_target().is_none()
+        {
+            return true;
         }
         if !repeat
             && backend.key_ops().modal_key_release_needs_grab()
@@ -604,6 +658,120 @@ impl Jwm {
         true
     }
 
+    /// Edit within the opening MRU snapshot. The gesture's modifier is
+    /// already spoken for, so only additional modifiers select edit commands.
+    pub(crate) fn edit_switcher_search(&mut self, key: u32, mods: Mods) -> bool {
+        use super::system_ui::{delete_last_query_word, push_shell_query};
+
+        if self.features.snap_assist.is_some()
+            || self.touchpad_switcher_active()
+            || (!matches!(key, keys::KEY_BackSpace | keys::KEY_Delete)
+                && crate::jwm::input_handler::switcher_binding_step(&self.key_bindings, key, mods)
+                    .is_some())
+        {
+            return false;
+        }
+        let extra = mods - self.features.window_switcher_mods;
+        let selected_before = self.features.system_ui.selected_switcher_target();
+        let SystemUiState::ListPanel {
+            kind: ListKind::SwitcherCards { decision: None, .. },
+            rows,
+            source_rows,
+            query,
+            ..
+        } = &mut self.features.system_ui
+        else {
+            return false;
+        };
+        let editing = source_rows.is_some();
+        if (key == keys::KEY_f && extra == Mods::CONTROL)
+            || (key == keys::KEY_slash && extra.is_empty() && !editing)
+        {
+            if editing {
+                return true;
+            }
+        } else if editing && matches!(key, keys::KEY_BackSpace | keys::KEY_Delete) {
+            if extra.contains(Mods::CONTROL) {
+                delete_last_query_word(query);
+            } else {
+                query.pop();
+            }
+        } else if editing && extra == Mods::CONTROL && matches!(key, keys::KEY_w | keys::KEY_u) {
+            if key == keys::KEY_w {
+                delete_last_query_word(query);
+            } else {
+                query.clear();
+            }
+        } else {
+            if !(extra - Mods::SHIFT).is_empty()
+                || matches!(key, keys::KEY_grave | keys::KEY_asciitilde)
+            {
+                return false;
+            }
+            let Some(ch) = Self::system_ui_char(key, extra) else {
+                return false;
+            };
+            // Keep the numbered shortcuts available until a search starts.
+            if !editing && !ch.is_alphabetic() {
+                return false;
+            }
+            if !push_shell_query(query, ch) {
+                return true;
+            }
+        }
+        let query = query.clone();
+        let source = source_rows
+            .get_or_insert_with(|| {
+                // Keep only identities. Rebuild metadata from live clients
+                // after each edit, including when restoring filtered-out rows.
+                let mut snapshot = std::mem::take(rows);
+                for row in &mut snapshot {
+                    row.text.clear();
+                }
+                snapshot.into()
+            })
+            .clone();
+        let mut next = Vec::new();
+        let mut selection = 0;
+        for row in source.iter() {
+            let RowData::WindowSwitcher { window, client_key } = row.data else {
+                continue;
+            };
+            let Some(live) = self.live_switcher_client(window, client_key) else {
+                continue;
+            };
+            let client = &self.state.clients[live];
+            if !query.is_empty()
+                && !super::expose_search::matches(
+                    &query,
+                    &client.name,
+                    &client.class,
+                    &client.instance,
+                )
+            {
+                continue;
+            }
+            if selected_before == Some((window, client_key)) {
+                selection = next.len();
+            }
+            next.push(row.clone());
+        }
+        if let SystemUiState::ListPanel {
+            rows,
+            selected,
+            row_icons,
+            list_scroll,
+            ..
+        } = &mut self.features.system_ui
+        {
+            *rows = next;
+            *selected = selection;
+            *list_scroll = None;
+            row_icons.clear();
+        }
+        true
+    }
+
     /// Refresh only the frozen keyboard card rows. A replaced or ineligible
     /// instance loses every metadata channel, including the ordinary-list
     /// fallback and asynchronously decoded application icon.
@@ -673,7 +841,6 @@ impl Jwm {
     /// Walk peers of the highlighted card across the frozen MRU list.
     /// Keep the full list in place so Tab immediately resumes normal browsing.
     pub(crate) fn cycle_switcher_application(&mut self, backwards: bool) -> bool {
-        use super::system_ui::ListKind;
         let SystemUiState::ListPanel {
             kind:
                 ListKind::SwitcherCards {
@@ -753,7 +920,7 @@ impl Jwm {
                 Some((key, group, ordinal)) => {
                     let client = &self.state.clients[key];
                     let application = card_application_label(&client.class, &client.instance);
-                    let title = card_label(&client.name, 200);
+                    let title = card_title(&client.name);
                     SwitcherCard {
                         window: Some(client.win),
                         title: if title.is_empty() {
@@ -785,10 +952,22 @@ impl Jwm {
             };
             cards.push(card);
         }
+        let held = self.features.window_switcher_mods;
+        let search_total = self.features.system_ui.switcher_search_total();
+        let clear_shortcut = search_total.is_some()
+            && !held.contains(Mods::CONTROL)
+            && crate::jwm::input_handler::switcher_binding_step(
+                &self.key_bindings,
+                keys::KEY_u,
+                held | Mods::CONTROL,
+            )
+            .is_none();
         Some(SwitcherCards {
             cards,
+            search_total,
+            clear_shortcut,
             application_only,
-            release: release_label(self.features.window_switcher_mods).into(),
+            release: release_label(held).into(),
         })
     }
 
@@ -1830,6 +2009,19 @@ mod tests {
         assert!(jwm.release_switcher_pointer(&mut backend, 1));
         assert!(!jwm.features.system_ui.is_active());
         assert_eq!(jwm.get_selected_client_key(), Some(keys[4]));
+    }
+
+    #[test]
+    fn switcher_search_keeps_filenames_beyond_the_title_limit() {
+        for prefix in ["/", "~/"] {
+            let path = format!("{prefix}{}/", "长目录/".repeat(90));
+            let first = card_title(&format!("{path}报告 1.txt"));
+            assert!(first.starts_with(prefix) && first.ends_with("报告 1.txt"));
+            assert_eq!(first.chars().count(), 200);
+            assert_ne!(first, card_title(&format!("{path}报告 2.txt")));
+        }
+        assert_eq!(card_title("/short/name.txt"), "/short/name.txt");
+        assert!(card_title(&format!("Notes {}", "x".repeat(300))).starts_with("Notes "));
     }
 
     #[test]

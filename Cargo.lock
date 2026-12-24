@@ -2835,6 +2835,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "udev",
+ "url",
  "wayland-client",
  "wayland-protocols",
  "wayland-scanner",

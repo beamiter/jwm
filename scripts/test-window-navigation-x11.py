@@ -26,6 +26,11 @@ def run_case(binary, backend, work, children):
                 "XDG_STATE_HOME", "XDG_DATA_HOME"):
         (work / var).mkdir(mode=0o700)
         env[var] = str(work / var)
+    apps = work / "XDG_DATA_HOME/applications"
+    apps.mkdir()
+    (apps / "org.jwm.Navigation.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=NavigationFixture\nExec=/usr/bin/true\n"
+    )
     env.update(LIBGL_ALWAYS_SOFTWARE="1", LP_NUM_THREADS="2", JWM_COMPOSITOR_API="glx",
                DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(work / "no-system-bus"))
     env["DISPLAY"] = children.display("Xvfb", env, work)
@@ -155,6 +160,15 @@ def run_case(binary, backend, work, children):
     require(panel() == "window_switcher" and selected() == a, "digit committed early")
     xdo("keyup", "Alt_L")
     wait(lambda: not panel() and selected() == b, "numbered window on Alt release")
+
+    # A blank switcher search has no release or close target.
+    xdo("keydown", "Alt_L", "key", "Tab")
+    wait(lambda: panel() == "window_switcher", "filter windows")
+    xdo("key", "--delay", 50, "slash", "BackSpace", "Delete", "z", "z", "z", "Return")
+    require(panel() == "window_switcher", "empty search dismissed the switcher")
+    xdo("keyup", "Alt_L")
+    wait(lambda: not panel() and selected() == b, "cancel empty switcher search")
+    require(len(tabs()) == 4, "search edit closed a window")
 
     # The two reports share a title and class. The newest work instance
     # also says "report" in its instance, but not in its title.
@@ -456,6 +470,45 @@ def run_case(binary, backend, work, children):
     xdo("key", "F1")
     wait(lambda: not panel() and newest() == "#FF000080", "HEX with alpha")
 
+    FIXTURE.command(ipc, "clipboard_record", {
+        "text": "https://example.org/a?x=1&utm_source=mail#part"
+    })
+    xdo("key", "ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "link actions")
+    xdo("key", "F1")
+    wait(lambda: not panel() and newest() == "https://example.org/a?x=1#part", "clean link")
+    xdo("key", "ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "link host")
+    xdo("key", "F2")
+    wait(lambda: not panel() and newest() == "example.org", "host only")
+
+    xdo("key", "ctrl+alt+w")
+    wait(lambda: panel() == "wallpaper_picker", "wallpaper library")
+    xdo("key", "ctrl+Tab", "ctrl+Tab")
+    xdo("type", "--clearmodifiers", "--delay", 40, "noimagexyz")
+    xdo("key", "Return")
+    require(panel() == "wallpaper_picker", "empty wallpaper search closed picker")
+    xdo("key", "ctrl+u", "ctrl+shift+Tab", "Escape")
+    wait(lambda: not panel(), "close wallpaper picker")
+
+    pins = work / "XDG_DATA_HOME/jwm/launcher-pins"
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "pin application")
+    xdo("type", "--clearmodifiers", "--delay", 40, "apps:navigationfixture")
+    xdo("key", "ctrl+p")
+    wait(lambda: pins.exists() and pins.read_text().strip() == "desktop org.jwm.Navigation",
+         "pin saved")
+    xdo("key", "Escape")
+    wait(lambda: not panel(), "close launcher")
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "reopen launcher")
+    xdo("key", "ctrl+shift+Tab", "ctrl+p")
+    wait(lambda: pins.read_text() == "", "unpin from Pinned")
+    xdo("key", "Return")
+    require(panel() == "launcher", "unpin left a launch target")
+    xdo("key", "Escape")
+    wait(lambda: not panel(), "close Pinned")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -468,7 +521,7 @@ def main():
                 run_case(args.jwm.resolve(), backend, Path(tmp), children)
                 print(f"PASS {backend} focus, tabs, workspace search, switcher, Expose, "
                       "launcher, controls, layouts, timed quiet, calendar, shortcuts, "
-                      "appearance, date arithmetic and clipboard colors")
+                      "appearance, date arithmetic, clipboard colors and links, app pins and wallpapers")
             except Exception:
                 log = Path(tmp) / "jwm.log"
                 if log.exists():

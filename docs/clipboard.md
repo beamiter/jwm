@@ -24,12 +24,41 @@ Click a row or press `Enter` to copy the full original.
 | `Ctrl+BackSpace` or `Ctrl+W` | delete the last word and trailing spaces |
 | `Ctrl+U` | clear the filter and show the full history |
 | `Enter` / keypad `Enter` / left click | copy the entry back |
+| `F1` / `F2` | [copy a clean link or host](#copy-a-clean-link-or-host) for a selected web address |
 | `F1` / `F2` / `F3` | copy the selected color as HEX / RGB / HSL |
 | `Ctrl+P` / right click on a row | pin or unpin a copy for this session |
 | `Delete` / middle click | forget the selected (or pointed) entry |
 | `Ctrl+Shift+Delete`, then `Enter` | clear unpinned copies across the whole history and keep pins |
 | `Ctrl+Delete`, then `Enter` | clear the whole history, including pins and filtered-out entries |
 | `Esc` or `Alt+Ctrl+V` | close — the key that opened the list also dismisses it |
+
+## Copy a clean link or host
+
+Select a single HTTP or HTTPS address. The preview shows the host, an
+excerpt of the original address and the available actions. A taller pane
+also shows the result of cleaning before you copy it. Click an action
+or press its key, even on a narrow screen. **Enter** and clicking the
+history row always copy the original. JWM parses the text locally and
+never visits the address.
+
+Try selecting `https://example.org/a?x=1&utm_source=mail#part`.
+
+- **F1** copies `https://example.org/a?x=1#part`. **Clean link** appears
+  when JWM recognizes tracking parameters such as `utm_source`,
+  `utm_campaign`, `gclid` or `fbclid`. It preserves the spelling, order and
+  encoding of the remaining fields, path and fragment.
+- **F2** copies `example.org`. **Host** omits the port and uses the
+  normalized host name, including Punycode for international names.
+
+Only the original copy is available if a link exceeds 8192 bytes or
+contains login credentials or bidirectional text controls. Common signature
+and token fields disable cleaning and hide parameters in the detail pane.
+The history row can still show sensitive text. Tracking and signature names
+vary between sites. Use **Enter** when sharing a signed link or when every
+field matters.
+
+Each successful action closes the picker and records the new copy. A
+shortcut assigned to a panel or screenshot still takes precedence.
 
 ## Copy a color in another format
 

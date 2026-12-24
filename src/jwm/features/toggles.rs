@@ -27,7 +27,7 @@ const WALLPAPER_SCAN_REFUSED: &str = "Could not start the wallpaper scan";
 /// for this list kind; the scanning state is the only writer.
 fn set_wallpaper_picker_message(state: &mut SystemUiState, text: &str) {
     if let SystemUiState::ListPanel {
-        kind: crate::jwm::features::system_ui::ListKind::Wallpaper,
+        kind: crate::jwm::features::system_ui::ListKind::Wallpaper { .. },
         message,
         ..
     } = state
@@ -1400,6 +1400,7 @@ impl Jwm {
             &listing.directory.to_string_lossy(),
             status,
         );
+        self.features.wallpaper_listing_dirty = true;
         self.mark_system_ui_dirty();
         std::mem::take(&mut self.features.wallpaper_refresh_pending)
     }
@@ -2509,14 +2510,15 @@ impl Jwm {
     }
 
     /// Resolve the selected history ID again on release. A stale frame must
-    /// never turn a click into a copy of the next color in the list.
-    pub(crate) fn copy_clipboard_color(
+    /// never turn a click into a copy of the next item in the list.
+    pub(crate) fn copy_clipboard_variant(
         &mut self,
         backend: &mut dyn Backend,
-        expected: Option<u64>,
-        format: crate::backend::api::ColorFormat,
+        expected: u64,
+        action: crate::backend::api::ClipboardAction,
     ) {
-        use super::clipboard::{ClipboardEntry, color_literal, parse_color_literal};
+        use super::clipboard::{ClipboardEntry, variant};
+        use crate::backend::api::ClipboardAction;
         if self.system_ui_dirty {
             self.sync_system_ui(backend);
             return;
@@ -2524,32 +2526,41 @@ impl Jwm {
         let Some((id, _)) = self.features.system_ui.clipboard_target() else {
             return;
         };
-        if expected.is_some_and(|target| target != id) {
+        if expected != id {
             return;
         }
         let Some(ClipboardEntry::Text { text, .. }) = self.features.clipboard.entry_by_id(id)
         else {
             return;
         };
-        let Some(color) = parse_color_literal(text) else {
+        let Some(literal) = variant(text, action) else {
             return;
         };
-        let literal = color_literal(color, format);
         if backend.set_clipboard_text(&literal) {
             self.record_clipboard(&literal);
             self.close_system_ui(backend);
             self.push_system_toast(
                 backend,
                 crate::backend::api::ToastNotification {
-                    title: format!("Color copied as {}", format.name()),
+                    title: match action {
+                        ClipboardAction::Color(format) => {
+                            format!("Color copied as {}", format.name())
+                        }
+                        ClipboardAction::CleanLink => "Clean link copied".into(),
+                        ClipboardAction::Host => "Host copied".into(),
+                    },
                     timeout_ms: 1800,
                     ..Default::default()
                 },
             );
         } else {
-            self.features
-                .system_ui
-                .set_clipboard_message("Could not copy color");
+            self.features.system_ui.set_clipboard_message(
+                if matches!(action, ClipboardAction::Color(_)) {
+                    "Could not copy color"
+                } else {
+                    "Could not copy link"
+                },
+            );
             self.sync_system_ui(backend);
         }
     }
@@ -3590,6 +3601,7 @@ impl Jwm {
         self.features.wallpaper_listing = None;
         self.features.wallpaper_scan_cancellation = None;
         self.features.wallpaper_refresh_pending = false;
+        self.features.wallpaper_listing_dirty = false;
         self.features
             .dynamic_wallpaper
             .set_preview(None, std::time::Instant::now());
@@ -3668,6 +3680,7 @@ impl Jwm {
         self.features.wallpaper_listing = None;
         self.features.wallpaper_scan_cancellation = None;
         self.features.wallpaper_refresh_pending = false;
+        self.features.wallpaper_listing_dirty = false;
         self.features
             .dynamic_wallpaper
             .set_preview(None, std::time::Instant::now());

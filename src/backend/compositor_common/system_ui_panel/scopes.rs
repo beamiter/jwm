@@ -13,16 +13,18 @@ pub enum LauncherScope {
     Settings,
     Scenes,
     Sessions,
+    Pinned,
 }
 
 impl LauncherScope {
-    pub(crate) const ORDER: [Self; 6] = [
+    pub(crate) const ORDER: [Self; 7] = [
         Self::All,
         Self::Apps,
         Self::Windows,
         Self::Settings,
         Self::Scenes,
         Self::Sessions,
+        Self::Pinned,
     ];
 
     pub(crate) fn adjacent(self, backward: bool) -> Self {
@@ -37,6 +39,7 @@ impl LauncherScope {
             Self::Settings => "Settings",
             Self::Scenes => "Scenes",
             Self::Sessions => "Sessions",
+            Self::Pinned => "Pinned",
         }
     }
 }
@@ -119,6 +122,40 @@ impl AppearanceScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WallpaperScope {
+    #[default]
+    All,
+    Images,
+    Scenes,
+    Display,
+    Motion,
+}
+
+impl WallpaperScope {
+    pub(crate) const ORDER: [Self; 5] = [
+        Self::All,
+        Self::Images,
+        Self::Scenes,
+        Self::Display,
+        Self::Motion,
+    ];
+
+    pub(crate) fn adjacent(self, backward: bool) -> Self {
+        adjacent(&Self::ORDER, self, backward)
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Images => "Images",
+            Self::Scenes => "Scenes",
+            Self::Display => "Display",
+            Self::Motion => "Motion",
+        }
+    }
+}
+
 fn adjacent<T: Copy + Eq>(order: &[T], current: T, backward: bool) -> T {
     let index = order.iter().position(|&s| s == current).unwrap();
     let step = if backward { order.len() - 1 } else { 1 };
@@ -131,6 +168,7 @@ pub enum SearchScope {
     Launcher(LauncherScope),
     Clipboard(ClipboardScope),
     Appearance(AppearanceScope),
+    Wallpaper(WallpaperScope),
 }
 
 impl SearchScope {
@@ -140,7 +178,7 @@ impl SearchScope {
         }
         larger(
             larger(LauncherScope::ORDER.len(), ClipboardScope::ORDER.len()),
-            AppearanceScope::ORDER.len(),
+            larger(AppearanceScope::ORDER.len(), WallpaperScope::ORDER.len()),
         )
     };
 
@@ -151,6 +189,10 @@ impl SearchScope {
                 .get(index)
                 .copied()
                 .map(Self::Clipboard),
+            Self::Wallpaper(_) => WallpaperScope::ORDER
+                .get(index)
+                .copied()
+                .map(Self::Wallpaper),
             Self::Appearance(_) => AppearanceScope::ORDER
                 .get(index)
                 .copied()
@@ -163,6 +205,7 @@ impl SearchScope {
             Self::Launcher(s) => Self::Launcher(s.adjacent(backward)),
             Self::Clipboard(s) => Self::Clipboard(s.adjacent(backward)),
             Self::Appearance(s) => Self::Appearance(s.adjacent(backward)),
+            Self::Wallpaper(s) => Self::Wallpaper(s.adjacent(backward)),
         }
     }
 
@@ -171,6 +214,7 @@ impl SearchScope {
             Self::Launcher(s) => s.label(),
             Self::Clipboard(s) => s.label(),
             Self::Appearance(s) => s.label(),
+            Self::Wallpaper(s) => s.label(),
         }
     }
 }

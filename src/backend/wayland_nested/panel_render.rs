@@ -679,7 +679,13 @@ impl Painter<'_> {
         for control in geo.foreground(self.overlay, &self.style) {
             top.control(control);
         }
-        top.label(2, x, y, Some(geo.panel));
+        // Empty search has no preview strip or selection marker. Paint its
+        // labels on the panel itself so the query remains visible.
+        if geo.cards.is_empty() {
+            base.label(2, x, y, Some(geo.panel));
+        } else {
+            top.label(2, x, y, Some(geo.panel));
+        }
         let mut previews = Vec::with_capacity(geo.cards.len());
         for (card, entry) in geo.cards.iter().zip(&data.cards) {
             let Some(window) = entry.window else { continue };
@@ -711,11 +717,15 @@ impl Painter<'_> {
             hit: Some(HitGeometry::for_switcher(geo)),
             preview: None,
             blink: false,
-            switcher: Some(SwitcherStrip {
-                foreground: sheet_buffer(&top.pixels),
-                previews,
-                indicator: geo.indicator(self.overlay.selected?)?,
-            }),
+            switcher: self
+                .overlay
+                .selected
+                .and_then(|index| geo.indicator(index))
+                .map(|indicator| SwitcherStrip {
+                    foreground: sheet_buffer(&top.pixels),
+                    previews,
+                    indicator,
+                }),
         })
     }
 
@@ -850,7 +860,7 @@ impl Painter<'_> {
             hit = Some(
                 HitGeometry::new(card, &layout, overlay.items.len())
                     .with_search_tabs(tabs)
-                    .with_color_buttons(detail.color_buttons)
+                    .with_clipboard_buttons(detail.clipboard_buttons)
                     .with_quiet_bar(quiet_bar)
                     .with_calendar(overlay.calendar, &layout)
                     .with_query_clear(field.clear)

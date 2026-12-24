@@ -195,6 +195,7 @@ pub(super) enum RefreshSource<'a> {
     // Existing row indices remain stable when an entry changes in place.
     Windows,
     Controls,
+    Pins,
 }
 
 // Bound untrusted catalog fields before they reach the shared text rasterizer.
@@ -364,6 +365,7 @@ impl SystemUiState {
             controls,
             matches,
             selected,
+            usage,
             inline: None,
             restore_targets: None,
             ..
@@ -392,7 +394,14 @@ impl SystemUiState {
                     lines.push("Opens in a terminal".into());
                 }
                 (
-                    "Application",
+                    if usage
+                        .pins
+                        .contains(entry.desktop_id.as_deref(), &entry.name)
+                    {
+                        "Pinned application"
+                    } else {
+                        "Application"
+                    },
                     entry.label(),
                     lines.join("\n"),
                     "Enter to open",
@@ -523,7 +532,7 @@ impl SystemUiState {
             title: detail_line(title, 120),
             body,
             caption: caption.into(),
-            color: None,
+            ..Default::default()
         })
     }
 
@@ -541,6 +550,53 @@ impl SystemUiState {
         }
     }
 
+    /// Resolve the painted row before changing the order. A keyboard pin
+    /// requires a visible highlight. Removing a row from the Pinned scope
+    /// leaves no active result until the user chooses another one.
+    pub(crate) fn toggle_launcher_pin(
+        &mut self,
+        row: Option<usize>,
+        save: impl FnOnce(&crate::jwm::features::launcher::AppPins) -> std::io::Result<()>,
+    ) -> Result<bool, &'static str> {
+        let Some(position) = (match row {
+            Some(visual) => self.visible_row_target(visual),
+            None => match self {
+                Self::Launcher { selected, .. } => {
+                    let selected = *selected;
+                    self.pointer_list_slice()
+                        .and_then(|slice| slice.selected(selected))
+                        .map(|_| selected)
+                }
+                _ => None,
+            },
+        }) else {
+            return Ok(false);
+        };
+        let Self::Launcher {
+            selected,
+            matches,
+            entries,
+            usage,
+            inline: None,
+            restore_targets: None,
+            ..
+        } = self
+        else {
+            return Ok(false);
+        };
+        let Some(LauncherRow::App(index)) = matches.get(position) else {
+            return Ok(false);
+        };
+        let entry = &entries[*index];
+        usage
+            .pins
+            .toggle(entry.desktop_id.as_deref(), &entry.name, save)?;
+        *selected = position;
+        self.resume_keyboard_viewport();
+        self.refresh_launcher_matches(RefreshSource::Pins);
+        Ok(true)
+    }
+
     pub(crate) fn launcher_scope(&self) -> Option<LauncherScope> {
         self.scoped_query().map(|(scope, _)| scope)
     }
@@ -556,6 +612,7 @@ impl SystemUiState {
             LauncherScope::Settings => "settings:",
             LauncherScope::Scenes => "scenes:",
             LauncherScope::Sessions => "sessions:",
+            LauncherScope::Pinned => "pinned:",
         };
         if current == target || prefix.len() + rest.chars().count() > super::MAX_SHELL_QUERY_CHARS {
             return false;
@@ -655,7 +712,10 @@ impl SystemUiState {
             return;
         }
         // Only app searches need catalog-wide frecency lookups.
-        let candidates = if matches!(mode, QueryMode::Apps(_) | QueryMode::Search(_)) {
+        let candidates = if matches!(
+            mode,
+            QueryMode::Apps(_) | QueryMode::Pinned(_) | QueryMode::Search(_)
+        ) {
             let now = launcher::now_seconds();
             entries
                 .iter()
@@ -664,6 +724,9 @@ impl SystemUiState {
                     aliases: &entry.aliases,
                     sort_key: &entry.sort_key,
                     usage: usage.score(&entry.name, now),
+                    pinned: usage
+                        .pins
+                        .contains(entry.desktop_id.as_deref(), &entry.name),
                     desktop: entry.desktop_id.is_some(),
                 })
                 .collect::<Vec<_>>()
@@ -671,7 +734,7 @@ impl SystemUiState {
             Vec::new()
         };
         // Every ordering rule — what was typed first, then windows
-        // before applications on a tie, then history — lives in the
+        // before applications on a tie, then pins and history — lives in the
         // ranker, where it is a unit test rather than a live session.
         *matches = if controls.is_empty() {
             launcher::rank_rows(&mode, &candidates, windows)

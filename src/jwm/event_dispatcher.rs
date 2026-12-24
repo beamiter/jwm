@@ -803,8 +803,8 @@ impl WMController for Jwm {
                 backend.compositor_set_system_ui_buttons(Default::default());
                 if end == Some(origin) {
                     match origin {
-                        SystemUiButton::CopyColor(id, format) => {
-                            self.copy_clipboard_color(backend, Some(id), format)
+                        SystemUiButton::CopyClipboard(id, format) => {
+                            self.copy_clipboard_variant(backend, id, format)
                         }
                         SystemUiButton::Calendar(action) => self.activate_calendar(backend, action),
                         SystemUiButton::SnapRatio(index) => self.choose_snap_ratio(backend, index),
@@ -820,6 +820,9 @@ impl WMController for Jwm {
                         SystemUiButton::QueryClear => {}
                         SystemUiButton::SearchScope(SearchScope::Launcher(scope)) => {
                             self.select_launcher_scope(backend, scope)
+                        }
+                        SystemUiButton::SearchScope(SearchScope::Wallpaper(scope)) => {
+                            self.select_wallpaper_scope(backend, scope)
                         }
                         SystemUiButton::SearchScope(SearchScope::Appearance(scope)) => {
                             self.select_appearance_scope(backend, scope)
@@ -2128,15 +2131,24 @@ impl Jwm {
                 let ui = &self.features.system_ui;
                 let stale_target = match (detail, hit) {
                     (1 | 2 | 4..=7, SystemUiHitTarget::Item(..)) if ui.is_control_center() => true,
+                    (1 | 2, SystemUiHitTarget::Item(..) | SystemUiHitTarget::Preview)
+                        if ui.is_wallpaper_picker() && self.features.wallpaper_listing_dirty =>
+                    {
+                        true
+                    }
                     (1 | 2, SystemUiHitTarget::Item(..)) => {
                         ui.is_launcher()
                             || ui.is_clipboard_picker()
                             || ui.is_notification_center()
                             || ui.is_live_activities()
                     }
-                    (3, SystemUiHitTarget::Item(..)) => ui.is_clipboard_picker(),
+                    (3, SystemUiHitTarget::Item(..)) => {
+                        ui.is_clipboard_picker() || ui.is_launcher()
+                    }
                     (1, SystemUiHitTarget::Preview) => ui.is_restore_preview(),
-                    (1, SystemUiHitTarget::Notice(_) | SystemUiHitTarget::CopyColor(..)) => true,
+                    (1, SystemUiHitTarget::Notice(_) | SystemUiHitTarget::CopyClipboard(..)) => {
+                        true
+                    }
                     _ => false,
                 };
                 if stale_target {
@@ -2215,7 +2227,7 @@ impl Jwm {
                         self.sync_system_ui(backend);
                     }
                     SystemUiHitTarget::SnapRatio(_)
-                    | SystemUiHitTarget::CopyColor(..)
+                    | SystemUiHitTarget::CopyClipboard(..)
                     | SystemUiHitTarget::Notice(_)
                     | SystemUiHitTarget::Calendar(_)
                     | SystemUiHitTarget::PreviewAction(_)
@@ -2239,6 +2251,11 @@ impl Jwm {
                     }
                     SystemUiHitTarget::Panel | SystemUiHitTarget::Unavailable => {}
                 },
+                3 if self.features.system_ui.is_launcher() => {
+                    if let SystemUiHitTarget::Item(row, _) = hit {
+                        self.toggle_launcher_pin(backend, Some(row));
+                    }
+                }
                 // Right-click pins or unpins a copy without offering it.
                 3 if self.features.system_ui.is_clipboard_picker()
                     && !self.features.system_ui.clipboard_clear_pending() =>
@@ -4729,6 +4746,65 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_click_waits_for_new_rows_but_not_for_preview_ticks() {
+        use crate::backend::api::WallpaperScope;
+        use crate::jwm::features::{SystemUiState, connectivity::BackgroundJob};
+        for detail in [1, 2] {
+            for hit in [SystemUiHitTarget::Item(1, 0.), SystemUiHitTarget::Preview] {
+                let mut jwm = empty_jwm();
+                jwm.s_w = 1280;
+                jwm.s_h = 800;
+                let mut backend = RenderSpyBackend::new();
+                jwm.features.system_ui = SystemUiState::wallpaper_picker(
+                    &["/walls/old.heic".into(), "/walls/gone.png".into()],
+                    "",
+                    "/walls",
+                );
+                jwm.select_wallpaper_scope(&mut backend, WallpaperScope::Images);
+                let (job, finish) = BackgroundJob::controlled_for_test();
+                jwm.features.wallpaper_listing = Some(job);
+                finish(
+                    (
+                        std::path::PathBuf::from("/walls"),
+                        vec!["/walls/new.heic".into(), "/walls/other.png".into()],
+                    )
+                        .into(),
+                );
+                jwm.poll_wallpaper_listing_job();
+                // Keep a new scan in flight so a legitimate click can select
+                // an image without applying it to the test process.
+                let (job, _finish) = BackgroundJob::controlled_for_test();
+                jwm.features.wallpaper_listing = Some(job);
+                backend.system_ui_hit = hit;
+                let click = |time| BackendEvent::ButtonPress {
+                    target: HitTarget::Background { output: None },
+                    state: 0,
+                    detail,
+                    time,
+                    root_x: 100.,
+                    root_y: 100.,
+                };
+                jwm.handle_event(&mut backend, click(1000)).unwrap();
+                assert!(!jwm.system_ui_dirty);
+                assert!(!jwm.features.wallpaper_listing_dirty);
+                assert_eq!(
+                    jwm.features.system_ui.selected_wallpaper(),
+                    Some("/walls/new.heic")
+                );
+
+                // A thumbnail repaint by itself must not swallow an input.
+                jwm.mark_system_ui_dirty();
+                backend.system_ui_hit = SystemUiHitTarget::Item(1, 0.);
+                jwm.handle_event(&mut backend, click(1200)).unwrap();
+                assert_eq!(
+                    jwm.features.system_ui.selected_wallpaper(),
+                    Some("/walls/other.png")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn dirty_restore_preview_blocks_activation_but_allows_scrim_dismissal() {
         use crate::jwm::features::SystemUiState;
 
@@ -4883,13 +4959,15 @@ mod tests {
             .system_ui
             .clipboard_detail(&jwm.features.clipboard)
             .unwrap()
-            .color
+            .clipboard
             .unwrap()
             .id;
-        let hex = SystemUiHitTarget::CopyColor(id, Hex);
+        let hex =
+            SystemUiHitTarget::CopyClipboard(id, crate::backend::api::ClipboardAction::Color(Hex));
         backend.system_ui_hit = hex;
         capture_press(&mut jwm, &mut backend, 60., 10.);
-        backend.system_ui_hit = SystemUiHitTarget::CopyColor(id, Rgb);
+        backend.system_ui_hit =
+            SystemUiHitTarget::CopyClipboard(id, crate::backend::api::ClipboardAction::Color(Rgb));
         capture_release(&mut jwm, &mut backend, 60., 50.);
 
         backend.system_ui_hit = hex;
@@ -4920,6 +4998,44 @@ mod tests {
     }
 
     #[test]
+    fn link_copy_requires_the_same_action_on_the_same_live_entry() {
+        use crate::backend::api::ClipboardAction::{CleanLink, Host};
+        use crate::jwm::features::SystemUiState;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        let url = "https://example.org/a?x=1&utm_source=mail#part";
+        jwm.features.clipboard.record(url, 1);
+        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        let id = jwm
+            .features
+            .system_ui
+            .clipboard_detail(&jwm.features.clipboard)
+            .unwrap()
+            .clipboard
+            .unwrap()
+            .id;
+        let clean = SystemUiHitTarget::CopyClipboard(id, CleanLink);
+        backend.system_ui_hit = clean;
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(id, Host);
+        capture_release(&mut jwm, &mut backend, 60., 50.);
+        backend.system_ui_hit = clean;
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        jwm.features
+            .clipboard
+            .record("https://other.example/?utm_id=8", 2);
+        jwm.on_clipboard_history_changed();
+        jwm.sync_system_ui(&mut backend);
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        assert!(backend.clipboard_offers.is_empty());
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert_eq!(backend.clipboard_offers, ["https://example.org/a?x=1#part"]);
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(jwm.features.clipboard.len(), 3);
+    }
+
+    #[test]
     fn clipboard_color_hides_reserved_shortcuts_and_preserves_the_pointer_action() {
         use crate::jwm::{features::SystemUiState, types::WMKey};
         let mut jwm = empty_jwm();
@@ -4928,6 +5044,7 @@ mod tests {
         jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
         for (mods, key) in [
             (Mods::CONTROL, keys::KEY_Tab),
+            (Mods::CONTROL, keys::KEY_p),
             (Mods::empty(), keys::KEY_F2),
         ] {
             jwm.key_bindings.push(WMKey::new(
@@ -4940,17 +5057,20 @@ mod tests {
         jwm.sync_system_ui(&mut backend);
         let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
         assert!(overlay.hint.contains("F1 HEX") && overlay.hint.contains("F3 HSL"));
+        assert!(!overlay.hint.contains("Ctrl+P") && overlay.hint.contains("Right-click to pin"));
         assert!(!overlay.hint.contains("Ctrl+Tab") && !overlay.hint.contains("F2"));
         let color = overlay
             .picker_detail
             .as_ref()
             .unwrap()
-            .color
+            .clipboard
             .as_ref()
             .unwrap();
         assert_eq!(color.shortcuts, [true, false, true]);
-        backend.system_ui_hit =
-            SystemUiHitTarget::CopyColor(color.id, crate::backend::api::ColorFormat::Rgb);
+        backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(
+            color.id,
+            crate::backend::api::ClipboardAction::Color(crate::backend::api::ColorFormat::Rgb),
+        );
         capture_press(&mut jwm, &mut backend, 60., 10.);
         capture_release(&mut jwm, &mut backend, 60., 10.);
         assert_eq!(backend.clipboard_offers, ["rgb(255, 255, 255)"]);

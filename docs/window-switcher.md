@@ -90,6 +90,33 @@ owns the backtick chord, that binding keeps its action and the panel omits
 the corresponding shortcut hint. Outside the panel, **Alt** plus backtick
 keeps its existing layout action.
 
+## Find a window while switching
+
+Hold **Alt** after pressing **Alt+Tab** and start typing a title or app
+name. Press `/` first to start with a number or punctuation. For example,
+type `editor notes` to find a document called *Notes* in *Editor*. Each
+word can match a different part of the title, class, app ID or instance.
+Matching ignores case. The same search works in **App Windows** while
+you hold **Super**.
+
+The header shows your query and the number of matches. On longer lists
+the counter shows the visible range within the matches. The switcher keeps
+your highlight if it still matches, otherwise it selects the most recent
+match. Tab, page keys, backtick and the wheel browse just those results.
+Clearing the search restores the original scope and recent order. Newly
+opened windows wait for the next gesture.
+
+While searching, **BackSpace** and **Delete** edit the query, even when
+it is already empty. Digits enter text. Hold **Ctrl** and press **U** to
+clear the query or **W** to remove the last word. **Ctrl+F** also starts
+search. These Ctrl shortcuts use an additional modifier, so a custom
+switcher opened with Ctrl held can still type the letters. Custom
+switcher bindings keep priority over text input.
+
+Release the opening modifier to switch, or press **Esc** to cancel.
+With no matches, **Enter** keeps the search open for corrections and
+releasing the modifier cancels without moving focus.
+
 ## Window cards
 
 The keyboard switcher presents a horizontal page of window cards. The page
@@ -146,9 +173,10 @@ A failed restore also cancels the switch.
 | Backtick / Shift+Backtick in Alt+Tab | next / previous window of the highlighted app |
 | `Home` / `End` | jump to the newest / oldest window |
 | `Page Up` / `Page Down` | step by one visible page without wrapping |
+| letter, `/` or `Ctrl+F` | filter by title or application |
 | displayed digit | highlight the window beside that number on the current page |
 | `Return` | commit the highlighted window |
-| `Delete` / `BackSpace` | close the highlighted window without leaving the gesture — the next-oldest window slides under the highlight; closing the last row ends the gesture |
+| `Delete` / `BackSpace` | edit an active search, otherwise close the highlighted window and continue switching |
 | `Esc` | cancel |
 | release `Alt` (or `Super`/`Ctrl`) | commit the highlighted window |
 | release `Shift` | nothing — letting Shift go first in `Alt+Shift+Tab` must not end the gesture early |
@@ -167,9 +195,9 @@ On X11, Enter and Esc finish on their physical key release so the
 application beneath the panel receives no unmatched key-up. While a pointer
 confirmation is held, releasing the modifier cannot commit another card.
 
-Delete and BackSpace close at most one window per physical press. Holding either
-key cannot close successive rows through keyboard auto-repeat; release and press
-again to close the next window. Tab and arrow keys still repeat for browsing.
+Outside search, Delete and BackSpace close at most one window per physical
+press. Press again to close the next window. Closing the last window ends
+the gesture. Tab and arrow keys still repeat for browsing.
 
 Wrapping is deliberate here, and opposite to [expose's](expose.md) clamp:
 the gesture is a loop through recent windows, not a position on a grid.
