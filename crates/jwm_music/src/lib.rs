@@ -605,15 +605,28 @@ impl Library {
         if identity(&directory.metadata()?) != identity(&root_metadata) {
             return Err("Music root changed before scanning".into());
         }
-        let mut scan = Scan {
-            connection: &self.connection,
-            extract: &mut extract,
-            device: root_metadata.dev(),
-            cancelled,
-            summary: ScanSummary::default(),
+        // The three staging statements resolve only this connection's TEMP
+        // tables. Prepare once for the walk and release them before publication.
+        let mut summary = {
+            let mut scan = Scan {
+                prior_identity: self
+                    .connection
+                    .prepare("SELECT identity FROM scan_prior WHERE path=?1")?,
+                stage_unchanged: self
+                    .connection
+                    .prepare("INSERT INTO scan_seen(path,identity) VALUES(?1,?2)")?,
+                stage_changed: self.connection.prepare(
+                    "INSERT INTO scan_seen(path,identity,title,artist,album,duration)
+                         VALUES(?1,?2,?3,?4,?5,?6)",
+                )?,
+                extract: &mut extract,
+                device: root_metadata.dev(),
+                cancelled,
+                summary: ScanSummary::default(),
+            };
+            scan.visit(directory, &root, 0)?;
+            scan.summary
         };
-        scan.visit(directory, &root, 0)?;
-        let mut summary = scan.summary;
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
@@ -712,7 +725,9 @@ fn scan_catalog_changed(connection: &Connection, root_id: i64) -> rusqlite::Resu
 type ExtractTrack<'a> = dyn FnMut(&Path, &std::fs::File, &AtomicBool) -> Result<Track> + 'a;
 
 struct Scan<'a> {
-    connection: &'a Connection,
+    prior_identity: rusqlite::Statement<'a>,
+    stage_unchanged: rusqlite::Statement<'a>,
+    stage_changed: rusqlite::Statement<'a>,
     extract: &'a mut ExtractTrack<'a>,
     device: u64,
     cancelled: &'a AtomicBool,
@@ -777,18 +792,11 @@ impl Scan<'_> {
                 return Err("Audio pathname changed during scan; retry".into());
             }
             let prior: Option<String> = self
-                .connection
-                .query_row(
-                    "SELECT identity FROM scan_prior WHERE path=?1",
-                    [path_text],
-                    |row| row.get(0),
-                )
+                .prior_identity
+                .query_row([path_text], |row| row.get(0))
                 .optional()?;
             if prior.as_deref() == Some(&observed) {
-                self.connection.execute(
-                    "INSERT INTO scan_seen(path,identity) VALUES(?1,?2)",
-                    params![path_text, observed],
-                )?;
+                self.stage_unchanged.execute(params![path_text, observed])?;
                 self.summary.unchanged += 1;
                 continue;
             }
@@ -802,18 +810,14 @@ impl Scan<'_> {
             }
             match track {
                 Ok(track) => {
-                    self.connection.execute(
-                        "INSERT INTO scan_seen(path,identity,title,artist,album,duration)
-                         VALUES(?1,?2,?3,?4,?5,?6)",
-                        params![
-                            path_text,
-                            observed,
-                            track.title,
-                            track.artist,
-                            track.album,
-                            track.duration_seconds
-                        ],
-                    )?;
+                    self.stage_changed.execute(params![
+                        path_text,
+                        observed,
+                        track.title,
+                        track.artist,
+                        track.album,
+                        track.duration_seconds
+                    ])?;
                     self.summary.indexed += 1;
                 }
                 Err(error) => {
@@ -1370,6 +1374,90 @@ mod tests {
             identity(&source.file.metadata().unwrap())
         );
         drop(other);
+        drop(scanner);
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn reused_staging_statements_keep_each_nested_track_and_retry_independent() {
+        let fixture = std::env::temp_dir().join(format!(
+            "jwm-music-staging-statements-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&fixture).unwrap();
+        let root = fixture.join("music");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        let first = root.join("a/first.wav");
+        let second = root.join("b/second.wav");
+        let third = root.join("b/third.wav");
+        std::fs::write(&first, b"123").unwrap();
+        std::fs::write(&second, b"12345").unwrap();
+        std::fs::write(&third, b"1234567").unwrap();
+        let mut scanner = Library::open(&fixture.join("test.db")).unwrap();
+        scanner.add_root(&root).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let extract = |path: &Path, file: &std::fs::File, _: &AtomicBool| -> Result<Track> {
+            let stem = path.file_stem().unwrap().to_string_lossy();
+            Ok(Track {
+                path: path.to_string_lossy().into_owned(),
+                title: format!("title-{stem}"),
+                artist: format!("artist-{stem}"),
+                album: format!("album-{stem}"),
+                duration_seconds: (stem != "second").then_some(file.metadata()?.len() as f64),
+            })
+        };
+        let summary = scanner
+            .scan_with_probe(&root, &cancelled, || Ok(()), extract)
+            .unwrap();
+        assert_eq!((summary.indexed, summary.unchanged), (3, 0));
+        let before = scanner.search("", 10).unwrap();
+        assert_eq!(before.len(), 3);
+        for (row, path) in before.iter().zip([&first, &second, &third]) {
+            assert_eq!(
+                *row,
+                extract(path, &std::fs::File::open(path).unwrap(), &cancelled).unwrap()
+            );
+        }
+
+        std::fs::write(&first, b"new longer first track").unwrap();
+        std::fs::write(&third, b"another longer track").unwrap();
+        assert!(
+            scanner
+                .scan_with_probe(
+                    &root,
+                    &cancelled,
+                    || Ok(()),
+                    |path, file, cancel| {
+                        cancel.store(true, Ordering::Relaxed);
+                        extract(path, file, cancel)
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(scanner.search("", 10).unwrap(), before);
+        cancelled.store(false, Ordering::Relaxed);
+        let summary = scanner
+            .scan_with_probe(&root, &cancelled, || Ok(()), extract)
+            .unwrap();
+        assert_eq!(
+            (summary.indexed, summary.unchanged, summary.removed),
+            (2, 1, 0)
+        );
+        let after = scanner.search("", 10).unwrap();
+        assert_eq!(after.len(), 3);
+        for (row, path) in after.iter().zip([&first, &second, &third]) {
+            let expected = extract(path, &std::fs::File::open(path).unwrap(), &cancelled).unwrap();
+            assert_eq!(*row, expected);
+            assert_eq!(scanner.search(&expected.title, 10).unwrap(), [expected]);
+        }
+        scanner
+            .connection
+            .execute(
+                "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+                [],
+            )
+            .unwrap();
         drop(scanner);
         std::fs::remove_dir_all(fixture).unwrap();
     }
