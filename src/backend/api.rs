@@ -3112,6 +3112,12 @@ pub enum BackendEvent {
         action: NetWmAction,
         state: NetWmState,
     },
+    /// An xdg or taskbar fullscreen request naming a live wl_output. Policy
+    /// rechecks the destination before moving a window between monitors.
+    FullscreenOnOutput {
+        window: WindowId,
+        output_name: String,
+    },
     /// A client, pager or taskbar asked to change maximize state. `axes` names
     /// the axes the request covers and is never `NONE`. Both X11 transports
     /// turn one `_NET_WM_STATE` message naming both MAXIMIZED atoms into ONE

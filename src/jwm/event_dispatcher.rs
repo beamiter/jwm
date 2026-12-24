@@ -2684,6 +2684,63 @@ impl Jwm {
         }
     }
 
+    /// An explicit fullscreen output is a placement hint. Only the focused
+    /// application may follow it. In particular a background request must
+    /// never reveal a parked window or move focus between workspaces.
+    fn follow_fullscreen_output(
+        &mut self,
+        backend: &mut dyn Backend,
+        window: WindowId,
+        output_name: &str,
+    ) {
+        let Some(key) = self.wintoclient(window) else {
+            return;
+        };
+        if self.features.system_ui.is_locked()
+            || !self.is_client_selected(key)
+            || !self.shares_focused_view(key)
+            || !self.is_application_focus_eligible(key)
+            || self.client_is_on_locked_monitor(key)
+        {
+            return;
+        }
+
+        // A hotplug may have reordered the monitors since the client made
+        // the request. Two DRM cards can also share a connector name.
+        let mut outputs = backend
+            .output_ops()
+            .enumerate_outputs()
+            .into_iter()
+            .filter(|output| output.name == output_name);
+        let Some(output) = outputs.next() else {
+            return;
+        };
+        if outputs.next().is_some() {
+            return;
+        }
+        let Some(target) = self
+            .state
+            .monitor_order
+            .iter()
+            .copied()
+            .find(|&monitor| self.state.output_map.get(monitor) == Some(&output.id))
+        else {
+            return;
+        };
+        if self.state.sel_mon == Some(target) || self.monitor_key_is_locked(target) {
+            return;
+        }
+
+        // Use the normal monitor transfer so tags, return geometry and the
+        // fullscreen bar on both monitors follow a repeated request too.
+        self.sendmon(backend, Some(key), Some(target));
+        if self.state.clients.get(key).and_then(|client| client.mon) == Some(target)
+            && let Err(error) = self.reveal_and_focus(backend, window)
+        {
+            error!("Could not focus {window:?} on fullscreen output {output_name}: {error}");
+        }
+    }
+
     /// Apply a pager's workspace activation: show `tag_mask` on `monitor`,
     /// a policy monitor index (position in `monitor_order`), or on the
     /// selected monitor when the request names none.
@@ -15086,6 +15143,91 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_output_moves_focus_tags_and_restore_geometry_together() {
+        use crate::core::types::Rect;
+        use crate::jwm::monitor::test_support::DisplaySpyBackend;
+
+        let (mut jwm, left, right) = jwm_with_two_monitors();
+        jwm.state.output_map.insert(left, OutputId(20));
+        jwm.state.output_map.insert(right, OutputId(10));
+        jwm.state.monitors[right].tag_set = [4, 4];
+        let mut backend = DisplaySpyBackend::new(vec![output_info(10, 1920), output_info(20, 0)]);
+        let window = WindowId::from_raw(0x4647);
+        let key =
+            add_maximize_test_client(&mut jwm, left, window, Rect::new(50, 90, 640, 480), true);
+        let request = |name: &str| BackendEvent::FullscreenOnOutput {
+            window,
+            output_name: name.into(),
+        };
+        for (name, monitor, x, tags) in [
+            ("test-10", right, 1920, 4),
+            ("test-10", right, 1920, 4),
+            ("test-20", left, 0, 1),
+            ("test-10", right, 1920, 4),
+        ] {
+            jwm.handle_event(&mut backend, request(name)).unwrap();
+            let client = &jwm.state.clients[key];
+            assert!(client.state.is_fullscreen);
+            assert_eq!(client.mon, Some(monitor));
+            assert_eq!(client.state.tags, tags);
+            assert_eq!(jwm.state.sel_mon, Some(monitor));
+            assert_eq!(jwm.get_selected_client_key(), Some(key));
+            let g = &client.geometry;
+            assert_eq!((g.x, g.y, g.w, g.h), (x, 0, 1920, 1080));
+            assert_eq!((g.old_x, g.old_y, g.old_w, g.old_h), (x + 50, 90, 640, 480));
+        }
+        jwm.handle_event(
+            &mut backend,
+            BackendEvent::ForeignToplevelSetFullscreen(window, false),
+        )
+        .unwrap();
+        let client = &jwm.state.clients[key];
+        assert!(!client.state.is_fullscreen);
+        let g = &client.geometry;
+        assert_eq!((g.x, g.y, g.w, g.h), (1970, 90, 640, 480));
+    }
+
+    #[test]
+    fn fullscreen_hint_skips_locked_missing_ambiguous_and_background_moves() {
+        use crate::core::types::Rect;
+        use crate::jwm::monitor::test_support::DisplaySpyBackend;
+
+        let (mut jwm, left, right) = jwm_with_two_monitors();
+        jwm.state.output_map.insert(left, OutputId(10));
+        jwm.state.output_map.insert(right, OutputId(20));
+        let mut backend = DisplaySpyBackend::new(vec![output_info(10, 0), output_info(20, 1920)]);
+        let window = WindowId::from_raw(0x4648);
+        let key =
+            add_maximize_test_client(&mut jwm, left, window, Rect::new(50, 90, 640, 480), true);
+        let request = |name: &str| BackendEvent::FullscreenOnOutput {
+            window,
+            output_name: name.into(),
+        };
+        jwm.handle_event(&mut backend, request("removed")).unwrap();
+        assert!(jwm.state.clients[key].state.is_fullscreen);
+        assert_eq!(jwm.state.clients[key].mon, Some(left));
+        backend.output_ops.outputs.push(output_info(20, 3840));
+        jwm.handle_event(&mut backend, request("test-20")).unwrap();
+        assert_eq!(jwm.state.clients[key].mon, Some(left));
+        backend.output_ops.outputs.pop();
+        jwm.lock_monitor(&mut backend, &WMArgEnum::Int(1)).unwrap();
+        assert!(jwm.monitor_key_is_locked(right));
+        jwm.handle_event(&mut backend, request("test-20")).unwrap();
+        assert_eq!(jwm.state.clients[key].mon, Some(left));
+        assert!(jwm.lift_monitor_lock(&mut backend, 1));
+        let other = add_maximize_test_client(
+            &mut jwm,
+            left,
+            WindowId::from_raw(0x4649),
+            Rect::new(180, 120, 320, 240),
+            true,
+        );
+        jwm.handle_event(&mut backend, request("test-20")).unwrap();
+        assert_eq!(jwm.state.clients[key].mon, Some(left));
+        assert_eq!(jwm.get_selected_client_key(), Some(other));
+    }
+
+    #[test]
     fn fullscreen_policy_events_resize_and_restore_a_floating_client_once() {
         use crate::core::models::WMClient;
 
@@ -19338,6 +19480,18 @@ impl EventHandler for Jwm {
                 action,
                 state,
             } => self.on_window_state_request(backend, window, action, state),
+            BackendEvent::FullscreenOnOutput {
+                window,
+                output_name,
+            } => {
+                self.follow_fullscreen_output(backend, window, &output_name);
+                self.on_window_state_request(
+                    backend,
+                    window,
+                    NetWmAction::Add,
+                    NetWmState::Fullscreen,
+                );
+            }
             BackendEvent::WindowMaximizeRequest {
                 window,
                 action,

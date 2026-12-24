@@ -1553,35 +1553,6 @@ impl PropertyOps for WaylandPropertyOps {
         unsafe { self.with_state_mut(|state| state.ping_client(win, timestamp)) }
     }
 
-    fn get_wm_state(&self, win: WindowId) -> Result<i64, BackendError> {
-        use crate::backend::api::{ICCCM_ICONIC_STATE, ICCCM_NORMAL_STATE};
-        unsafe {
-            self.with_state_mut(|state| {
-                if state
-                    .x11_surfaces
-                    .get(&win)
-                    .is_some_and(|surface| surface.is_hidden())
-                {
-                    Ok(i64::from(ICCCM_ICONIC_STATE))
-                } else {
-                    Ok(i64::from(ICCCM_NORMAL_STATE))
-                }
-            })
-        }
-    }
-
-    fn has_net_wm_state_flag(&self, win: WindowId, flag: NetWmState) -> Result<bool, BackendError> {
-        Ok(unsafe { self.with_state_mut(|state| state.has_window_net_state(win, flag)) })
-    }
-
-    fn set_wm_state(&self, win: WindowId, state: i64) -> Result<(), BackendError> {
-        self.set_net_wm_state_flag(
-            win,
-            NetWmState::Hidden,
-            state == i64::from(crate::backend::api::ICCCM_ICONIC_STATE),
-        )
-    }
-
     fn get_window_pid(&self, win: WindowId) -> Option<u32> {
         unsafe { self.with_state_mut(|state| state.get_window_pid(win)) }
     }
@@ -1797,6 +1768,9 @@ pub struct UdevBackend {
     input_devices: Rc<RefCell<super::input_config::InputDevices>>,
 
     kms: Option<Rc<RefCell<KmsState>>>,
+    /// A probe may see more cards and connectors than KMS can actually drive.
+    /// Keep that inventory private until the new master has working CRTCs.
+    pending_kms_inventory: Option<OutputInventory>,
 
     window_ops: Box<dyn WindowOps>,
     input_ops: Box<dyn InputOps>,
@@ -2092,6 +2066,17 @@ impl UdevBackend {
         }
     }
 
+    /// KMS can skip a connector or retain a different order after hotplug.
+    /// Resolve the current monitor by name on the selected card, never by
+    /// its position in the policy snapshot.
+    fn kms_output_index(&self, output: OutputId) -> Option<usize> {
+        let shared = self.shared.lock_safe();
+        let info = shared
+            .enabled_outputs()
+            .find(|candidate| candidate.id == output)?;
+        self.kms.as_ref()?.borrow().output_index_by_name(&info.name)
+    }
+
     fn desired_monitor_refresh_rates(&self) -> Vec<(u32, u32)> {
         use crate::backend::compositor_common::frame_clock::refresh_millihz_to_hz;
         let shared = self.shared.lock_safe();
@@ -2100,8 +2085,7 @@ impl UdevBackend {
             .iter()
             .map(|&(id, x, y, _, _, _)| {
                 let hz = shared
-                    .outputs
-                    .iter()
+                    .enabled_outputs()
                     .filter(|output| output.x == x && output.y == y)
                     .map(|output| refresh_millihz_to_hz(output.refresh_rate))
                     .max()
@@ -2294,6 +2278,7 @@ impl UdevBackend {
             self.deferred_fbo_presentation = None;
             // A retained device/reference must not retain pending capture replies.
             old.borrow_mut().cancel_routed_screenshots();
+            old.borrow_mut().withdraw_all_surfaces(&self.state);
             if let Some(token) = old.borrow_mut().registration_token.take() {
                 let _ = self.event_loop.handle().remove(token);
             }
@@ -2360,6 +2345,9 @@ impl UdevBackend {
         };
 
         self.state.outputs = kms.borrow().outputs();
+        if !self.state.soft_disabled_outputs.is_empty() {
+            kms.borrow_mut().withdraw_disabled_surfaces(&self.state);
+        }
         self.state.reconcile_layer_outputs(&previous_outputs);
         self.state.gamma_sizes = kms.borrow_mut().gamma_sizes().into_iter().collect();
         if self
@@ -2875,7 +2863,7 @@ impl UdevBackend {
         }
     }
 
-    fn reprobe_connectors(&mut self) -> Result<(), BackendError> {
+    fn reprobe_connectors(&mut self, master_removed: bool) -> Result<(), BackendError> {
         let live = self.kms.clone().filter(|kms| {
             let shared = self.shared.lock_safe();
             !shared.kms_needs_reinit && shared.device_paths.contains_key(&kms.borrow().dev_t())
@@ -2892,33 +2880,47 @@ impl UdevBackend {
             &self.shared,
             live.as_ref().map(|kms| kms.borrow()).as_deref(),
         )?;
-        let selected = {
-            let shared = self.shared.lock_safe();
-            choose_kms_device(&shared, output_device_ids(&scan.outputs, &scan.key_to_id))
-        };
-        let has_device = selected.is_some();
+        // If the last connector moved to a different card, an unsuccessful
+        // handoff cannot keep advertising a desktop on the old one.
+        let lost_heads = live.as_ref().is_some_and(|kms| {
+            !output_device_ids(&scan.outputs, &scan.key_to_id).contains(&kms.borrow().dev_t())
+        });
+        let selected = scan.select_device(&self.shared);
         let same_device = live
             .zip(selected)
             .filter(|(kms, (id, path))| kms.borrow().active_card(*id, path).is_some());
         let Some((kms, (id, _))) = same_device else {
-            if scan.publish(&self.shared, &self.pending_events, None)
-                || self.kms.is_some()
-                || has_device
-            {
-                self.notify_connector_change(false);
-                queue_kms_reinit(&self.shared);
+            // Keep a working layout during a card handoff. A departed card
+            // or a disconnected last head has nothing to fall back to. End
+            // capture sessions and retire layers even if opening the next
+            // master fails. The no-device path below also handles full loss.
+            if master_removed || lost_heads {
+                self.drop_kms();
+                self.state.soft_disabled_outputs.clear();
+                let mut retired = OutputInventory::published(&self.shared);
+                retired.outputs.clear();
+                let changed =
+                    retired.publish(&self.shared, &self.pending_events, Some(&HashSet::new()));
+                self.sync_wayland_state_from_kms(false);
+                if changed {
+                    self.notify_connector_change(false);
+                }
+                self.release_retired_kms_devices();
             }
+            self.pending_kms_inventory = Some(scan);
+            queue_kms_reinit(&self.shared);
             return Ok(());
         };
 
+        self.pending_kms_inventory = None;
         let previous = self.shared.lock_safe().outputs.clone();
         let replaced = replaced_panels(&previous, &scan.outputs);
-        let layout = output_layout(&scan.outputs, &scan.key_to_id);
+        let connector_info = scan.connector_info();
         let mut result = kms.borrow_mut().refresh_connectors(
             id,
-            &layout,
+            &connector_info,
             &replaced,
-            &self.display_handle,
+            &self.state,
             self.event_loop.handle(),
         );
         if resuming && result.is_ok() {
@@ -2935,21 +2937,13 @@ impl UdevBackend {
         // A failed replacement can still have retired a disconnected head.
         // Never announce an uninitialized output or a scan's preferred size
         // instead of the mode actually being driven by the surviving CRTC.
-        let heads: Vec<_> = current.iter().filter_map(KmsOutputGeometry::of).collect();
-        scan.outputs.retain(|info| {
-            let on_card = scan
-                .key_to_id
-                .iter()
-                .any(|(key, output)| *key >> 32 == id && *output == info.id);
-            !on_card || heads.iter().any(|head| head.name == info.name)
-        });
+        scan.reconcile(&current);
         self.state.soft_disabled_outputs.retain(|name| {
             current
                 .iter()
                 .any(|output| output.name() == *name && self.state.outputs.contains(output))
         });
         let disabled = &self.state.soft_disabled_outputs;
-        write_back_kms_output_geometry(&mut scan.outputs, &heads, disabled, disabled);
         let changed = scan.publish(&self.shared, &self.pending_events, Some(disabled));
         if topology_changed || changed || (resuming && result.is_ok()) {
             self.notify_connector_change(true);
@@ -2994,12 +2988,12 @@ impl UdevBackend {
         }
 
         let removed = std::mem::take(&mut self.shared.lock_safe().removed_drm_devices);
-        if !removed.is_empty()
+        let master_removed = !removed.is_empty()
             && self
                 .kms
                 .as_ref()
-                .is_some_and(|kms| removed.contains(&kms.borrow().dev_t()))
-        {
+                .is_some_and(|kms| removed.contains(&kms.borrow().dev_t()));
+        if master_removed {
             // A replacement GPU can have the same /dev path and dev_t.
             queue_kms_reinit(&self.shared);
         }
@@ -3008,7 +3002,7 @@ impl UdevBackend {
             if let Some(token) = self.kms_reinit_retry_timer.take() {
                 self.event_loop.handle().remove(token);
             }
-            match self.reprobe_connectors() {
+            match self.reprobe_connectors(master_removed) {
                 Ok(()) => self.kms_reinit_retry.reset(),
                 Err(error) => {
                     if let Some(delay) = self.kms_reinit_retry.on_failure() {
@@ -3042,11 +3036,19 @@ impl UdevBackend {
             self.event_loop.handle().remove(token);
         }
 
-        let selected = selected_kms_device(&self.shared);
+        let mut scan = self
+            .pending_kms_inventory
+            .take()
+            .unwrap_or_else(|| OutputInventory::published(&self.shared));
+        let selected = scan.select_device(&self.shared);
 
         let Some((dev_id, dev_path)) = selected else {
             self.kms_reinit_retry.reset();
             self.drop_kms();
+            self.state.soft_disabled_outputs.clear();
+            if scan.publish(&self.shared, &self.pending_events, Some(&HashSet::new())) {
+                self.notify_connector_change(false);
+            }
             // The last DRM device is gone (unplugged dock or eGPU). Its
             // outputs leave `state.outputs` with it: screencasts of them are
             // stopped instead of waiting for frames nothing renders, gamma
@@ -3056,40 +3058,35 @@ impl UdevBackend {
             return;
         };
 
-        let output_layout = output_layout_from_shared(&self.shared);
-
-        // Everything the user latched through IPC, taken before the rebuild
-        // replaces the outputs it lives on. A change of DRM device builds
-        // a fresh `KmsState` whose outputs start with
-        // `hdr_requested: false` and `vrr_override: None`; without this an
-        // HDR request or a VRR override was silently gone afterwards, with
-        // the connector reset to SDR by the old state's teardown and nothing
-        // in the log saying why.
-        let latched_intents = self
-            .kms
-            .as_ref()
-            .map(|kms| kms.borrow().latched_intents())
-            .unwrap_or_default();
-
         let display_handle = self.display_handle.clone();
         match KmsState::new(
             &mut self.session,
             &dev_path,
             dev_id,
-            &output_layout,
+            &mut scan,
             &display_handle,
             self.flush_tx.clone(),
             self.flush_pending.clone(),
             self.event_loop.handle(),
         ) {
             Ok(new_kms) => {
-                // Remove old notifier after new one is registered.
-                self.drop_kms();
-
-                self.kms = Some(new_kms);
-                if let Some(kms) = self.kms.as_ref() {
-                    kms.borrow_mut().restore_latched_intents(&latched_intents);
+                // Connector names are local to a DRM card. A same-named panel
+                // on another card must not inherit gamma, VRR or HDR.
+                let mut latched_intents = self
+                    .kms
+                    .as_ref()
+                    .map(|kms| kms.borrow().latched_intents())
+                    .unwrap_or_default();
+                {
+                    let shared = self.shared.lock_safe();
+                    latched_intents.retain(|intent| scan.same_panel(&shared.outputs, &intent.name));
                 }
+                self.drop_kms();
+                new_kms
+                    .borrow_mut()
+                    .restore_latched_intents(&latched_intents);
+                scan.reconcile(&new_kms.borrow().outputs());
+                self.kms = Some(new_kms);
                 // A rebuilt KmsState powers every connector: DPMS is not among
                 // the latched intents it replays. Soft-disabled bookkeeping
                 // that outlived it would hide a lit head from policy. Cleared
@@ -3097,10 +3094,17 @@ impl UdevBackend {
                 // heads with their enabled state.
                 self.state.soft_disabled_outputs.clear();
                 self.state.needs_redraw = true;
+                // Publish the restored modes and positions exactly once. A
+                // connector without a CRTC never reaches policy.
+                let changed =
+                    scan.publish(&self.shared, &self.pending_events, Some(&HashSet::new()));
                 // The rebuilt KMS state owns a fresh EGL context. Never use it
                 // to resize/delete raw names from the old compositor; the next
                 // step replaces that compositor wholesale in the new context.
                 self.sync_wayland_state_from_kms(false);
+                if changed {
+                    self.notify_connector_change(false);
+                }
 
                 // The rebuilt KMS state carries a fresh EGL context, so every GL
                 // object the compositor created in the previous context (shaders,
@@ -3113,15 +3117,6 @@ impl UdevBackend {
                     self.schedule_kms_reinit_retry(delay);
                 }
 
-                // The rebuild replays positions and scales applied through
-                // wlr-output-management, which the DRM rescan just reset in
-                // the shared list.
-                if self.publish_kms_output_layout() {
-                    self.pending_events
-                        .lock_safe()
-                        .push_back(BackendEvent::ScreenLayoutChanged);
-                }
-
                 // Usually free now that the old compositor is gone; a device
                 // something still holds is retried on later turns.
                 self.release_retired_kms_devices();
@@ -3132,6 +3127,7 @@ impl UdevBackend {
                     log::warn!(
                         "KMS re-init failed (keeping previous state, retrying in {delay:?}): {err}"
                     );
+                    self.pending_kms_inventory = Some(scan);
                     self.schedule_kms_reinit_retry(delay);
                 }
                 None => log::warn!(
@@ -3512,51 +3508,43 @@ impl UdevBackend {
             }
         }
         refresh_preferred_device_id(&shared, &seat_name);
-        if session_active_at_start {
-            rebuild_outputs(&shared, &pending_events).backend_context(
+        let mut pending_kms_inventory = None;
+        let kms = if session_active_at_start {
+            let mut scan = OutputInventory::discover(&shared, None).backend_context(
                 "wayland-udev",
                 ErrorBoundary::Device,
                 "scan DRM/KMS outputs",
             )?;
-        } else {
-            log::debug!("[udev] session inactive at startup; delaying output scan");
-        }
-
-        // Keep a copy of output geometries in the Wayland state for popup constraining.
-        sync_output_rects(&mut state, &shared);
-
-        // Minimal visible output: initialize KMS and render a solid background.
-        // If this fails (e.g. missing permissions / no DRM device), keep running headless.
-        let kms = {
-            let selected = selected_kms_device(&shared);
-
-            match (session_active_at_start, selected) {
-                (false, _) => {
-                    log::debug!("[udev] session inactive at startup; delaying KMS init");
-                    None
-                }
-                (true, Some((dev_id, p))) => {
-                    let output_layout = output_layout_from_shared(&shared);
-
-                    match KmsState::new(
-                        &mut session,
-                        &p,
-                        dev_id,
-                        &output_layout,
-                        &display_handle,
-                        flush_tx.clone(),
-                        flush_pending.clone(),
-                        event_loop.handle(),
-                    ) {
-                        Ok(kms) => Some(kms),
-                        Err(err) => {
-                            log::warn!("KMS init failed (running headless): {err}");
-                            None
-                        }
+            if let Some((dev_id, path)) = scan.select_device(&shared) {
+                match KmsState::new(
+                    &mut session,
+                    &path,
+                    dev_id,
+                    &mut scan,
+                    &display_handle,
+                    flush_tx.clone(),
+                    flush_pending.clone(),
+                    event_loop.handle(),
+                ) {
+                    Ok(kms) => {
+                        scan.reconcile(&kms.borrow().outputs());
+                        scan.publish(&shared, &pending_events, None);
+                        sync_output_rects(&mut state, &shared);
+                        Some(kms)
+                    }
+                    Err(err) => {
+                        log::warn!("KMS init failed (running headless): {err}");
+                        pending_kms_inventory = Some(scan);
+                        queue_kms_reinit(&shared);
+                        None
                     }
                 }
-                (true, None) => None,
+            } else {
+                None
             }
+        } else {
+            log::debug!("[udev] session inactive at startup; delaying output scan");
+            None
         };
 
         if let Some(kms) = &kms {
@@ -4489,6 +4477,7 @@ impl UdevBackend {
             input_devices,
 
             kms,
+            pending_kms_inventory,
             window_ops: Box::new(WaylandWindowOps {
                 state: SendWrapper(state_ptr),
                 flush_tx: flush_tx.clone(),
@@ -6203,12 +6192,7 @@ impl DisplayControl for UdevBackend {
         output: OutputId,
     ) -> Option<crate::backend::api::VrrCapabilities> {
         let kms = self.kms.as_ref()?;
-        let shared = self.shared.lock_safe();
-        let index = shared
-            .outputs
-            .iter()
-            .position(|candidate| candidate.id == output)?;
-        drop(shared);
+        let index = self.kms_output_index(output)?;
         kms.borrow_mut().query_vrr_for_output(index)
     }
     fn query_kms_color_pipeline_caps(
@@ -6216,12 +6200,7 @@ impl DisplayControl for UdevBackend {
         output: OutputId,
     ) -> Option<crate::backend::api::KmsColorPipelineCaps> {
         let kms = self.kms.as_ref()?;
-        let shared = self.shared.lock_safe();
-        let index = shared
-            .outputs
-            .iter()
-            .position(|candidate| candidate.id == output)?;
-        drop(shared);
+        let index = self.kms_output_index(output)?;
         kms.borrow_mut().query_color_pipeline_caps_for_output(index)
     }
     fn set_vrr_enabled(&mut self, output: OutputId, enabled: bool) -> Result<(), BackendError> {
@@ -6229,13 +6208,9 @@ impl DisplayControl for UdevBackend {
             .kms
             .as_ref()
             .ok_or(BackendError::Unsupported("no KMS"))?;
-        let shared = self.shared.lock_safe();
-        let index = shared
-            .outputs
-            .iter()
-            .position(|candidate| candidate.id == output)
+        let index = self
+            .kms_output_index(output)
             .ok_or(BackendError::NotFound("output not found"))?;
-        drop(shared);
         kms.borrow_mut()
             .set_vrr_for_output(index, enabled)
             .map_err(BackendError::Message)
@@ -6260,13 +6235,9 @@ impl DisplayControl for UdevBackend {
             .kms
             .clone()
             .ok_or(BackendError::Unsupported("no KMS"))?;
-        let shared = self.shared.lock_safe();
-        let index = shared
-            .outputs
-            .iter()
-            .position(|candidate| candidate.id == output)
+        let index = self
+            .kms_output_index(output)
             .ok_or(BackendError::NotFound("output not found"))?;
-        drop(shared);
 
         if enabled {
             let (linear_tail_safe, scene_linear_active) = self.hdr_gate_frame_evidence();
@@ -7450,6 +7421,7 @@ impl Backend for UdevBackend {
                     .state
                     .outputs
                     .iter()
+                    .filter(|output| self.state.output_enabled(output))
                     .filter_map(|o| {
                         let mode = o.current_mode()?;
                         let scale = o.current_scale().fractional_scale();
@@ -7481,6 +7453,7 @@ impl Backend for UdevBackend {
                     .state
                     .outputs
                     .iter()
+                    .filter(|output| self.state.output_enabled(output))
                     .filter_map(|o| {
                         let mode = o.current_mode()?;
                         let scale = o.current_scale().fractional_scale();
@@ -8373,11 +8346,6 @@ impl Backend for UdevBackend {
     }
 }
 
-fn selected_kms_device(shared: &Arc<Mutex<SharedState>>) -> Option<(u64, PathBuf)> {
-    let s = shared.lock_safe();
-    choose_kms_device(&s, current_output_device_ids(&s))
-}
-
 fn choose_kms_device(s: &SharedState, output_device_ids: HashSet<u64>) -> Option<(u64, PathBuf)> {
     let has_outputs = |device_id: u64| output_device_ids.contains(&device_id);
 
@@ -8408,10 +8376,6 @@ fn choose_kms_device(s: &SharedState, output_device_ids: HashSet<u64>) -> Option
         .iter()
         .min_by_key(|(id, _)| *id)
         .map(|(id, path)| (*id, path.clone()))
-}
-
-fn current_output_device_ids(shared: &SharedState) -> HashSet<u64> {
-    output_device_ids(&shared.outputs, &shared.output_key_to_id)
 }
 
 fn output_device_ids(outputs: &[OutputInfo], keys: &HashMap<u64, OutputId>) -> HashSet<u64> {
@@ -8471,33 +8435,32 @@ fn match_drm_node_to_device_id(path: &Path, device_paths: &HashMap<u64, PathBuf>
         .find(|device_id| device_paths.contains_key(device_id))
 }
 
-fn output_layout_from_shared(shared: &Arc<Mutex<SharedState>>) -> HashMap<u64, (i32, i32)> {
-    let s = shared.lock_safe();
-    output_layout(&s.outputs, &s.output_key_to_id)
-}
-
-fn output_layout(
-    outputs: &[OutputInfo],
-    keys: &HashMap<u64, OutputId>,
-) -> HashMap<u64, (i32, i32)> {
-    let id_to_key: HashMap<OutputId, u64> = keys.iter().map(|(key, id)| (*id, *key)).collect();
-    outputs
-        .iter()
-        .filter_map(|output| {
-            id_to_key
-                .get(&output.id)
-                .map(|key| (*key, (output.x, output.y)))
-        })
-        .collect()
-}
-
 fn sync_output_rects(state: &mut JwmWaylandState, shared: &Arc<Mutex<SharedState>>) {
-    let s = shared.lock_safe();
-    state.output_rects = s
-        .outputs
-        .iter()
-        .map(|o| smithay::utils::Rectangle::new((o.x, o.y).into(), (o.width, o.height).into()))
-        .collect();
+    let projected = {
+        let s = shared.lock_safe();
+        state.output_rects = s
+            .enabled_outputs()
+            .map(|o| Rectangle::new((o.x, o.y).into(), (o.width, o.height).into()))
+            .collect();
+        project_pointer_to_outputs(s.enabled_outputs(), s.pointer_x, s.pointer_y)
+    };
+    if !state.output_rects.is_empty() && state.pointer_location != Point::from(projected) {
+        // A stationary pointer can be stranded on a disabled or unplugged
+        // monitor. Resolve constraints from a live location and refresh both
+        // Smithay focus and the coordinates used by the very next click.
+        state.pointer_location = projected.into();
+        if let Some(event) = pointer_input::motion(
+            state,
+            shared,
+            smithay::backend::input::InputTime::now(),
+            |_| projected,
+            None,
+        ) {
+            state.push_event(event);
+        }
+        state.needs_redraw = true;
+        state.request_client_flush();
+    }
 }
 
 fn queue_kms_reinit(shared: &Arc<Mutex<SharedState>>) {
@@ -10155,6 +10118,119 @@ mod udev_backend_selection_tests {
     }
 
     #[test]
+    fn hotplug_publishes_only_scanout_heads_on_the_selected_card() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::test_output as wire_output;
+        let shared = Arc::new(Mutex::new(SharedState::default()));
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        {
+            let mut state = shared.lock_safe();
+            state
+                .device_paths
+                .insert(1, PathBuf::from("/dev/dri/card1"));
+            state
+                .device_paths
+                .insert(2, PathBuf::from("/dev/dri/card2"));
+            state.preferred_device_id = Some(2);
+        }
+        let first = (1_u64 << 32) | 17;
+        let second = (2_u64 << 32) | 17;
+        let skipped = (2_u64 << 32) | 23;
+        let panel = || test_output(OutputId(0), "DP-1");
+        let mut scan = OutputInventory::published(&shared);
+        scan.replace_probe(vec![
+            (first, panel()),
+            (second, panel()),
+            (skipped, test_output(OutputId(0), "DP-2")),
+        ]);
+        let first_id = scan.key_to_id[&first];
+        let second_id = scan.key_to_id[&second];
+        assert_ne!(first_id, second_id);
+        assert_eq!(scan.select_device(&shared).unwrap().0, 2);
+        assert!(!scan.connector_info().contains_key(&first));
+        assert_eq!(scan.connector_info().len(), 2);
+        assert!(shared.lock_safe().outputs.is_empty());
+        assert!(events.lock_safe().is_empty(), "probe stays private");
+
+        // DP-2 lacks a CRTC. Only card2's DP-1 actually came up.
+        scan.reconcile(&[wire_output("DP-1")]);
+        assert!(scan.publish(&shared, &events, None));
+        assert!(
+            matches!(events.lock_safe().pop_front(), Some(BackendEvent::OutputAdded(info))
+            if info.id == second_id && info.width == 64 && info.height == 48)
+        );
+        assert!(events.lock_safe().is_empty());
+
+        let mut scan = OutputInventory::published(&shared);
+        scan.replace_probe(vec![(second, panel())]);
+        assert!(scan.same_panel(&shared.lock_safe().outputs, "DP-1"));
+        scan.outputs[0].identity.monitor_serial = Some("replacement".into());
+        assert!(!scan.same_panel(&shared.lock_safe().outputs, "DP-1"));
+        scan.replace_probe(vec![(first, panel())]);
+        assert_eq!(scan.select_device(&shared).unwrap().0, 1);
+        assert!(!scan.same_panel(&shared.lock_safe().outputs, "DP-1"));
+        scan.reconcile(&[wire_output("DP-1")]);
+        assert!(scan.publish(&shared, &events, None));
+        assert!(
+            matches!(events.lock_safe().pop_front(), Some(BackendEvent::OutputRemoved(id)) if id == second_id)
+        );
+        assert!(
+            matches!(events.lock_safe().pop_front(), Some(BackendEvent::OutputAdded(info)) if info.id == first_id)
+        );
+        assert!(events.lock_safe().is_empty());
+    }
+
+    #[test]
+    fn output_change_reports_changed_physical_dimensions_and_preferred_mode() {
+        let old = test_output(OutputId(7), "DP-7");
+        let mut changed = old.clone();
+        changed.physical_width_mm = 440;
+        assert!(!output_info_equivalent(&old, &changed));
+        changed = old.clone();
+        changed.preferred_refresh_mhz = 59_940;
+        assert!(!output_info_equivalent(&old, &changed));
+    }
+
+    #[test]
+    fn disabling_output_reprojects_stationary_pointer_and_popup_bounds() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+        let mut server = Server::new();
+        let shared = two_head_shared();
+        {
+            let mut state = shared.lock_safe();
+            state.pointer_x = 14.5;
+            state.pointer_y = 44.25;
+            state.disabled_outputs.insert("DP-1".into());
+        }
+        server.state.pointer_location = (14.5, 44.25).into();
+        sync_output_rects(&mut server.state, &shared);
+        let location: Point<f64, Logical> = (1920.0, 44.25).into();
+        assert_eq!(server.state.pointer_location, location);
+        assert_eq!(
+            server.state.seat.get_pointer().unwrap().current_location(),
+            location
+        );
+        assert_eq!(shared.lock_safe().pointer_x, 1920.0);
+        assert_eq!(
+            server.state.output_rects,
+            [Rectangle::new((1920, 0).into(), (1920, 1080).into())]
+        );
+        assert!(matches!(
+            server.backend_events.lock_safe().pop_back(),
+            Some(BackendEvent::MotionNotify {
+                target: HitTarget::Background {
+                    output: Some(OutputId(2))
+                },
+                ..
+            })
+        ));
+        sync_output_rects(&mut server.state, &shared);
+        assert!(
+            server.backend_events.lock_safe().is_empty(),
+            "unchanged geometry is silent"
+        );
+    }
+
+    #[test]
     fn selected_kms_device_ignores_stale_output_keys() {
         let shared = Arc::new(Mutex::new(SharedState::default()));
         {
@@ -10170,7 +10246,9 @@ mod udev_backend_selection_tests {
             s.outputs.push(test_output(OutputId(20), "HDMI-A-1"));
         }
 
-        let selected = selected_kms_device(&shared).map(|(device_id, _)| device_id);
+        let selected = OutputInventory::published(&shared)
+            .select_device(&shared)
+            .map(|(device_id, _)| device_id);
         assert_eq!(selected, Some(2));
     }
 
@@ -10181,7 +10259,7 @@ mod udev_backend_selection_tests {
         s.output_key_to_id.insert(2u64 << 32, OutputId(20));
         s.outputs.push(test_output(OutputId(20), "HDMI-A-1"));
 
-        let ids = current_output_device_ids(&s);
+        let ids = output_device_ids(&s.outputs, &s.output_key_to_id);
         assert!(!ids.contains(&1));
         assert!(ids.contains(&2));
     }
@@ -10373,7 +10451,8 @@ mod udev_backend_selection_tests {
             .expect("rebuild failure arm");
         assert!(failure.contains("kms_reinit_retry.on_failure()"));
         assert!(failure.contains("schedule_kms_reinit_retry(delay)"));
-        assert!(success.contains("publish_kms_output_layout()"));
+        assert!(success.contains("scan.reconcile("));
+        assert!(success.contains("scan.publish("));
         assert!(reinit.contains("release_retired_kms_devices()"));
         assert!(body_of("fn drop_kms(&mut self)").contains("retired_kms_devices.push(device)"));
 
@@ -10883,14 +10962,6 @@ mod udev_backend_selection_tests {
     }
 }
 
-fn rebuild_outputs(
-    shared: &Arc<Mutex<SharedState>>,
-    pending_events: &Arc<Mutex<VecDeque<BackendEvent>>>,
-) -> Result<bool, BackendError> {
-    let scan = OutputInventory::discover(shared, None)?;
-    Ok(scan.publish(shared, pending_events, None))
-}
-
 /// Keep discovery separate from publication. Policy should only learn about
 /// the modes and heads that survived reconciliation with the live manager.
 struct OutputInventory {
@@ -10900,11 +10971,68 @@ struct OutputInventory {
 }
 
 impl OutputInventory {
+    fn published(shared: &Arc<Mutex<SharedState>>) -> Self {
+        let shared = shared.lock_safe();
+        Self {
+            outputs: shared.outputs.clone(),
+            key_to_id: shared.output_key_to_id.clone(),
+            next_raw: shared.next_output_raw,
+        }
+    }
+
+    /// There is one active DRM master. Keep historical keys for reconnects
+    /// but never merge same-named connectors from other cards into its layout.
+    fn select_device(&mut self, shared: &Arc<Mutex<SharedState>>) -> Option<(u64, PathBuf)> {
+        let selected = choose_kms_device(
+            &shared.lock_safe(),
+            output_device_ids(&self.outputs, &self.key_to_id),
+        );
+        self.outputs.retain(|info| {
+            selected.as_ref().is_some_and(|(device, _)| {
+                self.key_to_id
+                    .iter()
+                    .any(|(key, id)| *key >> 32 == *device && *id == info.id)
+            })
+        });
+        selected
+    }
+
+    fn connector_info(&self) -> HashMap<u64, &OutputInfo> {
+        self.key_to_id
+            .iter()
+            .filter_map(|(key, id)| {
+                self.outputs
+                    .iter()
+                    .find(|output| output.id == *id)
+                    .map(|info| (*key, info))
+            })
+            .collect()
+    }
+
+    fn same_panel(&self, previous: &[OutputInfo], name: &str) -> bool {
+        self.outputs.iter().any(|new| {
+            new.name == name
+                && previous.iter().any(|old| {
+                    old.id == new.id && output_identity_equivalent(&old.identity, &new.identity)
+                })
+        })
+    }
+
+    /// Use only modes the active card actually drives, including the mode
+    /// retained across hotplug or restored after a full rebuild.
+    fn reconcile(&mut self, current: &[smithay::output::Output]) {
+        let heads: Vec<_> = current.iter().filter_map(KmsOutputGeometry::of).collect();
+        self.outputs
+            .retain(|info| heads.iter().any(|head| head.name == info.name));
+        let disabled = HashSet::new();
+        write_back_kms_output_geometry(&mut self.outputs, &heads, &disabled, &disabled);
+    }
+
     fn discover(
         shared: &Arc<Mutex<SharedState>>,
         live: Option<&KmsState>,
     ) -> Result<Self, BackendError> {
-        let (device_paths, mut key_to_id, mut next_raw) = {
+        let (device_paths, key_to_id, next_raw) = {
             let s = shared.lock_safe();
             (
                 s.device_paths.clone(),
@@ -10914,7 +11042,6 @@ impl OutputInventory {
         };
 
         let mut new_outputs: Vec<(u64, OutputInfo)> = Vec::new();
-        let mut x_cursor = 0i32;
         let mut device_paths: Vec<(u64, PathBuf)> = device_paths.into_iter().collect();
         device_paths.sort_by_key(|(id, _)| *id);
         for (dev_id, path) in device_paths {
@@ -10931,30 +11058,28 @@ impl OutputInventory {
                     }
                 }
             };
-            for (key, mut info) in scanned {
-                info.x = x_cursor;
-                info.y = 0;
-                x_cursor = x_cursor.saturating_add(info.width.max(1));
-                new_outputs.push((key, info));
-            }
+            new_outputs.extend(scanned);
         }
 
-        let mut final_outputs: Vec<OutputInfo> = Vec::new();
-        for (key, mut info) in new_outputs {
-            let id = key_to_id.entry(key).or_insert_with(|| {
-                let raw = next_raw;
-                next_raw = next_raw.wrapping_add(1);
-                OutputId(raw)
-            });
-            info.id = *id;
-            final_outputs.push(info);
-        }
-
-        Ok(Self {
-            outputs: final_outputs,
+        let mut scan = Self {
+            outputs: Vec::new(),
             key_to_id,
             next_raw,
-        })
+        };
+        scan.replace_probe(new_outputs);
+        Ok(scan)
+    }
+
+    fn replace_probe(&mut self, scanned: Vec<(u64, OutputInfo)>) {
+        self.outputs.clear();
+        for (key, mut info) in scanned {
+            info.id = *self.key_to_id.entry(key).or_insert_with(|| {
+                let raw = self.next_raw;
+                self.next_raw = self.next_raw.wrapping_add(1);
+                OutputId(raw)
+            });
+            self.outputs.push(info);
+        }
     }
 
     fn publish(
@@ -11049,6 +11174,11 @@ fn output_info_equivalent(a: &OutputInfo, b: &OutputInfo) -> bool {
         && a.scale.to_bits() == b.scale.to_bits()
         && a.refresh_rate == b.refresh_rate
         && a.transform == b.transform
+        && a.physical_width_mm == b.physical_width_mm
+        && a.physical_height_mm == b.physical_height_mm
+        && a.preferred_width == b.preferred_width
+        && a.preferred_height == b.preferred_height
+        && a.preferred_refresh_mhz == b.preferred_refresh_mhz
         && a.hdr_capable == b.hdr_capable
         && output_identity_equivalent(&a.identity, &b.identity)
         && hdr_metadata_equivalent(a.hdr_metadata.as_ref(), b.hdr_metadata.as_ref())

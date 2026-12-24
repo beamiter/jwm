@@ -375,6 +375,7 @@ impl ForeignToplevelMgmtState {
     fn sync_outputs(
         &self,
         outputs: &[Output],
+        enabled: impl Fn(&Output) -> bool,
         window_rect: impl Fn(WindowId) -> Option<Rectangle<i32, Logical>>,
     ) -> bool {
         let mut guard = self.inner.lock_safe();
@@ -390,6 +391,9 @@ impl ForeignToplevelMgmtState {
         // An output without a mode is not laid out, so nothing is on it.
         inner.output_rects.clear();
         inner.output_rects.extend(outputs.iter().map(|output| {
+            if !enabled(output) {
+                return None;
+            }
             let mode = output.current_mode()?;
             Some(Rectangle::new(
                 output.current_location(),
@@ -466,6 +470,20 @@ impl ForeignToplevelMgmtState {
 }
 
 impl JwmWaylandState {
+    /// Publish the current metadata, including properties supplied between
+    /// the unmap and the next buffer of a surviving xdg role.
+    pub(crate) fn announce_native_taskbar_window(&self, win: WindowId) {
+        if let Some(ftm) = &self.foreign_toplevel_mgmt {
+            announce_new_toplevel(
+                &self.display_handle,
+                ftm,
+                win,
+                self.window_title.get(&win).map_or("", String::as_str),
+                self.window_app_id.get(&win).map_or("", String::as_str),
+            );
+        }
+    }
+
     /// Keep every wlr foreign-toplevel handle's output membership in step
     /// with window geometry, outputs and the handle clients' wl_output binds.
     /// Output-filtered taskbars (waybar's wlr/taskbar) show a window only
@@ -476,11 +494,15 @@ impl JwmWaylandState {
             return false;
         };
         let geometry = &self.window_geometry;
-        ftm.sync_outputs(&self.outputs, |win| {
-            geometry
-                .get(&win)
-                .map(|g| Rectangle::new((g.x, g.y).into(), (g.w as i32, g.h as i32).into()))
-        })
+        ftm.sync_outputs(
+            &self.outputs,
+            |output| self.output_enabled(output),
+            |win| {
+                geometry
+                    .get(&win)
+                    .map(|g| Rectangle::new((g.x, g.y).into(), (g.w as i32, g.h as i32).into()))
+            },
+        )
     }
 }
 
@@ -1067,6 +1089,27 @@ mod tests {
         assert_eq!(events.last(), Some(&(HANDLE_DONE, None)));
         assert!(enter_at < events.len() - 1, "done follows the output_enter");
 
+        // The connector and wl_output survive a soft-disable, while
+        // taskbars must stop treating the head as a visible destination.
+        client.state.soft_disabled_outputs.insert("TEST-L".into());
+        assert!(client.state.sync_foreign_toplevel_outputs());
+        assert_eq!(
+            handle_events(&client.roundtrip(&[]), handle),
+            [
+                (HANDLE_OUTPUT_LEAVE, Some(left_output)),
+                (HANDLE_DONE, None)
+            ]
+        );
+        client.state.soft_disabled_outputs.clear();
+        assert!(client.state.sync_foreign_toplevel_outputs());
+        assert_eq!(
+            handle_events(&client.roundtrip(&[]), handle),
+            [
+                (HANDLE_OUTPUT_ENTER, Some(left_output)),
+                (HANDLE_DONE, None)
+            ]
+        );
+
         // Onto the right output, which this client has not bound yet.
         if let Some(geometry) = client.state.window_geometry.get_mut(&window) {
             geometry.x = 2000;
@@ -1246,13 +1289,24 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ForeignToplevelHandleData> for JwmWay
     fn request(
         state: &mut Self,
         _client: &Client,
-        _resource: &ZwlrForeignToplevelHandleV1,
+        resource: &ZwlrForeignToplevelHandleV1,
         request: zwlr_foreign_toplevel_handle_v1::Request,
         data: &ForeignToplevelHandleData,
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
         let win = data.window_id;
+        // A closed handle stays inert even if the same xdg role remaps
+        // with a fresh handle and retains its WindowId.
+        if !state.foreign_toplevel_mgmt.as_ref().is_some_and(|ftm| {
+            ftm.inner
+                .lock_safe()
+                .handles
+                .get(&win)
+                .is_some_and(|handles| handles.contains(resource))
+        }) {
+            return;
+        }
         match request {
             zwlr_foreign_toplevel_handle_v1::Request::Activate { seat: _ } => {
                 debug!("[foreign-toplevel] activate request for {:?}", win);
@@ -1293,9 +1347,16 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ForeignToplevelHandleData> for JwmWay
                 debug!("[foreign-toplevel] unset_minimized for {:?}", win);
                 state.push_event(BackendEvent::ForeignToplevelSetMinimized(win, false));
             }
-            zwlr_foreign_toplevel_handle_v1::Request::SetFullscreen { output: _ } => {
+            zwlr_foreign_toplevel_handle_v1::Request::SetFullscreen { output } => {
                 debug!("[foreign-toplevel] set_fullscreen for {:?}", win);
-                state.push_event(BackendEvent::ForeignToplevelSetFullscreen(win, true));
+                if let Some(output_name) = state.fullscreen_output_hint(output) {
+                    state.push_event(BackendEvent::FullscreenOnOutput {
+                        window: win,
+                        output_name,
+                    });
+                } else {
+                    state.push_event(BackendEvent::ForeignToplevelSetFullscreen(win, true));
+                }
             }
             zwlr_foreign_toplevel_handle_v1::Request::UnsetFullscreen => {
                 debug!("[foreign-toplevel] unset_fullscreen for {:?}", win);

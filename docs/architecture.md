@@ -223,11 +223,12 @@ and [validation guidance](../CONTRIBUTING.md#ui-changes).
   [frame submission boundary](x11-frame-feedback.md). The Wayland adapter
   also checks the associated surface and the current desktop texture before
   acknowledging a composited frame.
-- Native xdg fullscreen/minimize and Wayland activation requests, together with
-  XWayland fullscreen/minimize/activation, enter the same policy events as
-  native X11. Protocol callbacks do not pre-confirm fullscreen or keyboard
-  focus: the policy owns monitor placement, saved geometry, minimized-window
-  restoration and tag visibility before the backend publishes accepted state.
+- Native Wayland, XWayland and native X11 share fullscreen, minimize and
+  activation policy. When an xdg client or wlr-foreign-toplevel taskbar names
+  a live output, `FullscreenOnOutput` lets policy evaluate the requested move
+  before applying the usual fullscreen transition. Policy handles monitor
+  placement, saved geometry, minimized-window restoration and tag visibility
+  before the backend publishes fullscreen or keyboard focus.
 - Managed-client stacking follows `Below < Normal < Above < focused fullscreen <
   PiP`; selection promotion stays inside its current layer, and hidden selected
   clients are never reintroduced into the stack. Above/Below requests are

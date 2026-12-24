@@ -334,13 +334,24 @@ impl CaptureCounters {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NativeRemap {
-    /// xdg-shell starts its next lifetime with a bufferless commit.
-    AwaitInitialCommit,
-    /// Layer roles negotiate their own configure, or xdg already received it.
-    AwaitBuffer,
+/// While a role is withdrawn there is no policy client to receive requests.
+/// Keep only the final requested modes until its next buffer is admitted.
+#[derive(Default)]
+struct NativeRemap {
+    await_initial_commit: bool,
+    maximized: bool,
+    fullscreen: bool,
+    fullscreen_output: Option<WlOutput>,
+    minimized: bool,
 }
+
+const INITIAL_TOPLEVEL_GEOMETRY: Geometry = Geometry {
+    x: 0,
+    y: 0,
+    w: 800,
+    h: 600,
+    border: 0,
+};
 
 /// The topmost input surface and the action JWM may take on its behalf.
 /// An xdg popup owns its events. Only queries about the whole window tree
@@ -657,8 +668,10 @@ pub struct JwmWaylandState {
     pub window_is_fullscreen: HashMap<WindowId, bool>,
     /// Maximize state accepted by shared policy; only non-NONE entries.
     pub(crate) window_maximized: HashMap<WindowId, MaximizeAxes>,
-    /// xdg toplevels whose set_maximized/unset_maximized still owes the configure
-    /// that xdg-shell requires.
+    /// Iconic state requested by policy. A window on a different tag may
+    /// also be unmapped by the manager, without having been minimized.
+    xdg_minimized: HashSet<WindowId>,
+    /// xdg toplevels still owed a configure for a maximize or fullscreen request.
     pub(crate) xdg_state_reply_owed: HashSet<WindowId>,
     pub window_type_overrides: HashMap<WindowId, Vec<WindowType>>,
 
@@ -882,16 +895,68 @@ impl JwmWaylandState {
         if self.withdrawn_native_windows.contains_key(&win) {
             return;
         }
-        let next = if self.toplevels.contains_key(&win) {
+        let is_xdg = self.toplevels.contains_key(&win);
+        self.withdrawn_native_windows.insert(
+            win,
+            NativeRemap {
+                await_initial_commit: is_xdg,
+                ..Default::default()
+            },
+        );
+        self.take_window_mapping(win);
+        if is_xdg {
+            // Smithay resets its role on a null-buffer commit. Discard the
+            // matching JWM properties before the next role is adopted. WM
+            // hiding/minimizing keeps the buffer and never comes through here.
+            // The seat may already belong to a popup, lock surface or another
+            // window even while policy still marks this toplevel active.
+            if self
+                .seat
+                .get_keyboard()
+                .and_then(|keyboard| keyboard.current_focus())
+                .as_ref()
+                == Some(self.toplevels[&win].wl_surface())
+            {
+                self.set_keyboard_focus(None, SCOUNTER.next_serial());
+            }
+            if self.active_toplevel == Some(win) {
+                self.set_active_toplevel(None);
+            }
             self.pending_initial_configure.remove(&win);
             self.pending_size_reconfigure.remove(&win);
             self.initial_dialog_buffer_reported.remove(&win);
-            NativeRemap::AwaitInitialCommit
-        } else {
-            NativeRemap::AwaitBuffer
-        };
-        self.withdrawn_native_windows.insert(win, next);
-        self.take_window_mapping(win);
+            self.pending_xdg_pings.remove(&win);
+            self.xdg_state_reply_owed.remove(&win);
+            self.window_maximized.remove(&win);
+            self.xdg_minimized.remove(&win);
+            self.window_is_fullscreen.insert(win, false);
+            self.window_activation_app_id.remove(&win);
+            self.window_type_overrides.remove(&win);
+            self.window_border_color.remove(&win);
+            self.window_geometry.insert(win, INITIAL_TOPLEVEL_GEOMETRY);
+            self.window_title.remove(&win);
+            self.window_app_id.remove(&win);
+            self.xdg_size_hints.remove(&win);
+            with_states(self.toplevels[&win].wl_surface(), |states| {
+                let mut cache = states.cached_state.get::<SurfaceCachedState>();
+                // The limits belong to xdg_toplevel. Window geometry
+                // belongs to the surviving xdg_surface.
+                cache.current().min_size = Default::default();
+                cache.current().max_size = Default::default();
+                cache.pending().min_size = Default::default();
+                cache.pending().max_size = Default::default();
+            });
+            // ext-foreign-toplevel-list keeps a stable per-role identifier.
+            // A taskbar controls an individual managed lifetime instead.
+            if let Some(handle) = self.foreign_toplevel_handles.get(&win) {
+                handle.send_title("");
+                handle.send_app_id("");
+                handle.send_done();
+            }
+            if let Some(ftm) = &self.foreign_toplevel_mgmt {
+                ftm.remove_window(win);
+            }
+        }
         self.forget_surface_commit_epoch(win);
         self.compositor_dead_windows.push(win.raw());
         self.push_event(BackendEvent::WindowUnmapped {
@@ -904,11 +969,23 @@ impl JwmWaylandState {
     fn map_native_buffer(&mut self, win: WindowId) {
         self.invalidate_presentation_generation();
         self.mapped_windows.insert(win);
-        if self.withdrawn_native_windows.remove(&win).is_some()
+        if let Some(remap) = self.withdrawn_native_windows.remove(&win)
             && (self.foreign_toplevel_handles.contains_key(&win)
                 || self.layer_surfaces.contains_key(&win))
         {
+            if self.toplevels.contains_key(&win) {
+                self.announce_native_taskbar_window(win);
+            }
             self.push_event(BackendEvent::WindowCreated(win));
+            if remap.maximized {
+                self.request_window_maximize(win, true);
+            }
+            if remap.fullscreen {
+                self.request_xdg_fullscreen(win, remap.fullscreen_output);
+            }
+            if remap.minimized {
+                self.request_window_state(win, NetWmState::Hidden, true);
+            }
         }
         self.push_event(BackendEvent::WindowMapped(win));
         self.needs_redraw = true;
@@ -953,6 +1030,7 @@ impl JwmWaylandState {
         self.window_activation_app_id.remove(&win);
         self.window_is_fullscreen.remove(&win);
         self.window_maximized.remove(&win);
+        self.xdg_minimized.remove(&win);
         self.xdg_state_reply_owed.remove(&win);
         self.window_type_overrides.remove(&win);
         self.window_layer_info.remove(&win);
@@ -1026,26 +1104,60 @@ impl JwmWaylandState {
         }
     }
 
-    /// xdg-shell requires a configure in reply to set_maximized and
-    /// unset_maximized, even when the compositor refuses. The reply is owed
+    /// xdg-shell requires a configure in reply to setting or unsetting
+    /// maximize and fullscreen, even when the compositor refuses. The reply is owed
     /// instead of sent: policy's own configure (carrying the accepted state
     /// and size together) pays it, and `flush_owed_xdg_state_replies` pays
     /// whatever policy dropped. Sending here would announce a size the
     /// client must not adopt before policy has decided.
-    fn xdg_maximize_request(&mut self, surface: &ToplevelSurface, on: bool) {
-        match self
-            .surface_to_window
-            .get(&surface.wl_surface().id())
-            .copied()
+    fn xdg_state_request_window(&mut self, surface: &ToplevelSurface) -> Option<WindowId> {
+        let Some(&window) = self.surface_to_window.get(&surface.wl_surface().id()) else {
+            surface.send_configure();
+            return None;
+        };
+        // A remapping client gets its reply at the next initial commit.
+        // Flushing it earlier would prematurely restart the handshake.
+        if self
+            .withdrawn_native_windows
+            .get(&window)
+            .is_none_or(|remap| !remap.await_initial_commit)
         {
-            Some(window) => {
-                self.xdg_state_reply_owed.insert(window);
+            self.xdg_state_reply_owed.insert(window);
+        }
+        Some(window)
+    }
+
+    fn xdg_maximize_request(&mut self, surface: &ToplevelSurface, on: bool) {
+        if let Some(window) = self.xdg_state_request_window(surface) {
+            if let Some(remap) = self.withdrawn_native_windows.get_mut(&window) {
+                remap.maximized = on;
+            } else {
                 self.request_window_maximize(window, on);
             }
-            None => {
-                surface.send_configure();
-            }
         }
+    }
+
+    fn request_xdg_fullscreen(&mut self, window: WindowId, output: Option<WlOutput>) {
+        if let Some(output_name) = self.fullscreen_output_hint(output) {
+            self.push_event(BackendEvent::FullscreenOnOutput {
+                window,
+                output_name,
+            });
+        } else {
+            self.request_window_state(window, NetWmState::Fullscreen, true);
+        }
+    }
+
+    /// A client may still hold a wl_output from before hotplug or a VT
+    /// switch. Match the live object before passing its name to policy.
+    pub(crate) fn fullscreen_output_hint(&self, output: Option<WlOutput>) -> Option<String> {
+        let output = Output::from_resource(&output?)?;
+        if self.session_locked || !self.outputs.contains(&output) || output.current_mode().is_none()
+        {
+            return None;
+        }
+        let name = output.name();
+        (!name.is_empty() && !self.soft_disabled_outputs.contains(&name)).then_some(name)
     }
 
     fn request_x11_minimized(&mut self, x11_id: u32, minimized: bool) {
@@ -1102,11 +1214,15 @@ impl JwmWaylandState {
             })
     }
 
-    /// Fullscreen changes are published immediately, including to taskbars.
+    /// Publish immediately to taskbars. For a native request the following
+    /// policy resize carries both the accepted state and the matching size.
     pub(crate) fn set_window_fullscreen(&mut self, win: WindowId, on: bool) {
+        if self.withdrawn_native_windows.contains_key(&win) {
+            return;
+        }
         self.window_is_fullscreen.insert(win, on);
         self.update_foreign_toplevel_fullscreen(win, on);
-        if let Some(toplevel) = self.try_lookup_toplevel(win) {
+        if let Some(toplevel) = self.toplevels.get(&win) {
             toplevel.with_pending_state(|s| {
                 if on {
                     Self::set_toplevel_tiled_state(s, false);
@@ -1116,7 +1232,9 @@ impl JwmWaylandState {
                     s.fullscreen_output = None;
                 }
             });
-            toplevel.send_configure();
+            if !self.xdg_state_reply_owed.contains(&win) {
+                toplevel.send_configure();
+            }
         } else if let Some(x11) = self.x11_surfaces.get(&win) {
             let _ = x11.set_fullscreen(on);
         }
@@ -1139,6 +1257,9 @@ impl JwmWaylandState {
         win: WindowId,
         axes: MaximizeAxes,
     ) -> Result<(), BackendError> {
+        if self.withdrawn_native_windows.contains_key(&win) {
+            return Ok(());
+        }
         let maximized = axes.both();
         if let Some(surface) = self.x11_surfaces.get(&win)
             && surface.maximized_axes() != (axes.horz, axes.vert)
@@ -1192,11 +1313,43 @@ impl JwmWaylandState {
         flag: NetWmState,
         on: bool,
     ) -> Result<(), BackendError> {
+        if self.withdrawn_native_windows.contains_key(&win) {
+            return Ok(());
+        }
+        if flag == NetWmState::Fullscreen {
+            self.set_window_fullscreen(win, on);
+            return Ok(());
+        }
         if MaximizeAxes::from_net_wm_state(flag).is_some() {
             let current = self.published_maximize_axes(win);
             return self.set_window_maximized(win, current.with_net_wm_state(flag, on));
         }
         self.set_x11_net_state(win, flag, on)?;
+        if flag == NetWmState::Hidden
+            && let Some(toplevel) = self.toplevels.get(&win)
+        {
+            // ICCCM and EWMH both publish iconification. Only the first
+            // change should cause an xdg configure.
+            let changed = if on {
+                self.xdg_minimized.insert(win)
+            } else {
+                self.xdg_minimized.remove(&win)
+            };
+            if changed && toplevel.xdg_toplevel().version() >= 6 {
+                let coalesce =
+                    toplevel.has_pending_changes() || self.xdg_state_reply_owed.contains(&win);
+                toplevel.with_pending_state(|pending| {
+                    if on {
+                        pending.states.set(xdg_toplevel::State::Suspended);
+                    } else {
+                        pending.states.unset(xdg_toplevel::State::Suspended);
+                    }
+                });
+                if !coalesce {
+                    toplevel.send_pending_configure();
+                }
+            }
+        }
         self.update_foreign_toplevel_net_state(win, flag, on);
         Ok(())
     }
@@ -1208,6 +1361,12 @@ impl JwmWaylandState {
     /// client set before it was managed.
     pub(crate) fn has_window_net_state(&self, win: WindowId, flag: NetWmState) -> bool {
         let cached = match flag {
+            NetWmState::Fullscreen if self.toplevels.contains_key(&win) => {
+                self.window_is_fullscreen.get(&win).copied()
+            }
+            NetWmState::Hidden if self.toplevels.contains_key(&win) => {
+                Some(self.xdg_minimized.contains(&win))
+            }
             NetWmState::MaximizedVert => self.window_maximized.get(&win).map(|axes| axes.vert),
             NetWmState::MaximizedHorz => self.window_maximized.get(&win).map(|axes| axes.horz),
             NetWmState::Below if self.layer_surfaces.contains_key(&win) => {
@@ -1229,7 +1388,7 @@ impl JwmWaylandState {
 
     /// Send the configure for an xdg toplevel whose pending state policy just
     /// staged. This is the only send path of `WindowOps::configure`, so it is
-    /// also where a set_maximized/unset_maximized reply owed to the client is
+    /// also where a maximize or fullscreen reply owed to the client is
     /// paid: an owed window always gets a full configure, even when the
     /// pending state equals what was last sent (a refusal or a no-op).
     /// Otherwise `always` (explicit nested configures) or a missing initial
@@ -1251,7 +1410,7 @@ impl JwmWaylandState {
         }
     }
 
-    /// Answer every set_maximized/unset_maximized that shared policy dropped
+    /// Answer the xdg state requests that shared policy dropped
     /// without configuring the window (unknown to policy, or a request that
     /// raced its destruction). Run loops call this right after draining the
     /// pending events, so policy has already had its chance to reply through
@@ -1427,6 +1586,9 @@ impl JwmWaylandState {
             geo.y = y.saturating_add(geo.border as i32);
             let geometry = *geo;
             self.configure_x11_geometry(win, geometry);
+            if self.outputs.len() > 1 {
+                self.refresh_window_scale(win);
+            }
             self.reconstrain_popups_for_toplevel(win);
             self.needs_redraw = true;
             self.request_client_flush();
@@ -1449,6 +1611,11 @@ impl JwmWaylandState {
         mut geometry: Geometry,
         force: bool,
     ) {
+        // Cleanup of the old policy client can race the new handshake.
+        // Only the client's next empty commit may initiate its configure.
+        if self.withdrawn_native_windows.contains_key(&win) && self.toplevels.contains_key(&win) {
+            return;
+        }
         let Geometry { w, h, border, .. } = geometry;
         crate::backend::wayland_udev::image_copy_capture::toplevel_capture_geometry_changing(
             self, win, w, h,
@@ -1475,6 +1642,9 @@ impl JwmWaylandState {
         // avoid asking native clients to repaint on each animation frame.
         self.send_toplevel_configure(win, force);
         self.configure_x11_geometry(win, geometry);
+        if self.outputs.len() > 1 {
+            self.refresh_window_scale(win);
+        }
         self.reconstrain_popups_for_toplevel(win);
         self.needs_redraw = true;
         self.request_client_flush();
@@ -2012,6 +2182,9 @@ impl JwmWaylandState {
     /// A MapRequest can win the race against xwayland_shell association.
     /// Clear the previous seat owner and retain only the latest policy target.
     pub(crate) fn focus_policy_window(&mut self, win: Option<WindowId>) {
+        if win.is_some_and(|win| self.withdrawn_native_windows.contains_key(&win)) {
+            return;
+        }
         self.pending_x11_keyboard_focus = None;
         if self.session_locked {
             return;
@@ -2437,10 +2610,31 @@ impl JwmWaylandState {
             }
         }
         self.settle_pending_session_lock();
+        for &win in &self.mapped_windows {
+            self.refresh_window_scale(win);
+        }
         // A rebuilt output (VT switch back, re-plugged monitor) is a new
         // `Output` of the same connector. Workspace groups must follow it, or
         // a taskbar's newly bound wl_output never gets `output_enter`.
         self.publish_workspace_monitors();
+    }
+
+    /// Soft-disabled heads keep a wl_output for management and later
+    /// re-enabling. They do not own desktop content or workspaces.
+    pub(crate) fn output_enabled(&self, output: &Output) -> bool {
+        self.soft_disabled_outputs.is_empty()
+            || !self.soft_disabled_outputs.contains(&output.name())
+    }
+
+    pub(crate) fn workspace_outputs(&self) -> std::borrow::Cow<'_, [Output]> {
+        if self.soft_disabled_outputs.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.outputs);
+        }
+        self.outputs
+            .iter()
+            .filter(|out| self.output_enabled(out))
+            .cloned()
+            .collect()
     }
 
     /// Publish JWM's monitors and their active tags to ext-workspace
@@ -2456,7 +2650,7 @@ impl JwmWaylandState {
         let tags_length = crate::config::CONFIG.load().tags_length();
         let sent = self.workspace_state.as_ref().is_some_and(|workspaces| {
             workspaces.set_tags_length(tags_length);
-            workspaces.sync_monitors(&self.display_handle, &self.outputs, monitors)
+            workspaces.sync_monitors(&self.display_handle, &self.workspace_outputs(), monitors)
         });
         if sent {
             self.request_client_flush();
@@ -2481,7 +2675,7 @@ impl JwmWaylandState {
         let tags_length = crate::config::CONFIG.load().tags_length();
         let sent = self.workspace_state.as_ref().is_some_and(|workspaces| {
             workspaces.set_tags_length(tags_length);
-            workspaces.rebind_outputs(&self.display_handle, &self.outputs)
+            workspaces.rebind_outputs(&self.display_handle, &self.workspace_outputs())
         });
         if sent {
             self.request_client_flush();
@@ -2723,15 +2917,14 @@ impl FractionalScaleHandler for JwmWaylandState {
         &mut self,
         surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     ) {
-        // Deliver an initial preferred scale so HiDPI clients render at the
-        // right resolution instead of being upscaled (blurry). We default to the
-        // primary output's scale here; the per-window map path refines it for the
-        // output the window actually lands on.
-        let scale = self
-            .outputs
-            .first()
-            .map(|o| o.current_scale().fractional_scale())
-            .unwrap_or(1.0);
+        // A client may bind fractional-scale after its surface is already
+        // mapped on a secondary output. Never reset it to the first head.
+        let window = self.committed_surface_window(&surface).or_else(|| {
+            self.popups
+                .get(&surface.id())
+                .and_then(|popup| self.popup_root_toplevel(popup, 0))
+        });
+        let scale = self.preferred_scale_for_window(window);
         with_states(&surface, |states| {
             with_fractional_scale(states, |fs| {
                 fs.set_preferred_scale(scale);
@@ -3948,7 +4141,9 @@ impl JwmWaylandState {
     }
 
     pub fn set_active_toplevel(&mut self, win: Option<WindowId>) {
-        if self.active_toplevel == win {
+        if self.active_toplevel == win
+            || win.is_some_and(|win| self.withdrawn_native_windows.contains_key(&win))
+        {
             return;
         }
 
@@ -4481,6 +4676,7 @@ impl JwmWaylandState {
                 window_activation_app_id: HashMap::new(),
                 window_is_fullscreen: HashMap::new(),
                 window_maximized: HashMap::new(),
+                xdg_minimized: HashSet::new(),
                 xdg_state_reply_owed: HashSet::new(),
                 window_type_overrides: HashMap::new(),
 
@@ -4539,6 +4735,7 @@ impl JwmWaylandState {
     }
 
     fn send_initial_toplevel_size(&mut self, win: WindowId, toplevel: &ToplevelSurface) {
+        self.xdg_state_reply_owed.remove(&win);
         let (w, h) = self
             .window_geometry
             .get(&win)
@@ -4641,27 +4838,53 @@ impl JwmWaylandState {
         );
     }
 
-    /// Preferred fractional scale for the output a window currently occupies,
-    /// falling back to the primary output (then 1.0).
-    fn preferred_scale_for_window(&self, win: WindowId) -> f64 {
-        if let Some(g) = self.window_geometry.get(&win) {
-            let center: Point<i32, Logical> = (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2).into();
-            for (idx, rect) in self.output_rects.iter().enumerate() {
-                if center.x >= rect.loc.x
-                    && center.y >= rect.loc.y
-                    && center.x < rect.loc.x + rect.size.w
-                    && center.y < rect.loc.y + rect.size.h
-                {
-                    if let Some(o) = self.outputs.get(idx) {
-                        return o.current_scale().fractional_scale();
-                    }
-                }
+    /// Policy places windows in unscaled mode coordinates. Use the live
+    /// output's own location and mode, even when the enabled rectangle list
+    /// omits a disabled head or has not yet been republished after hotplug.
+    fn preferred_scale_for_window(&self, win: Option<WindowId>) -> f64 {
+        let center = win.and_then(|win| self.window_geometry.get(&win)).map(|g| {
+            Point::<i32, Logical>::from((
+                g.x.saturating_add_unsigned(g.w / 2),
+                g.y.saturating_add_unsigned(g.h / 2),
+            ))
+        });
+        let mut first = None;
+        for output in self.outputs.iter().filter(|out| self.output_enabled(out)) {
+            let Some(mode) = output.current_mode() else {
+                continue;
+            };
+            first.get_or_insert(output);
+            let rect = Rectangle::new(output.current_location(), (mode.size.w, mode.size.h).into());
+            if center.is_some_and(|point| rect.contains(point)) {
+                return output.current_scale().fractional_scale();
             }
         }
-        self.outputs
-            .first()
-            .map(|o| o.current_scale().fractional_scale())
-            .unwrap_or(1.0)
+        first.map_or(1.0, |output| output.current_scale().fractional_scale())
+    }
+
+    fn refresh_window_scale(&self, win: WindowId) {
+        if !self.toplevels.contains_key(&win) && !self.layer_surfaces.contains_key(&win) {
+            return;
+        }
+        let Some(root) = self.surface_for_window(win) else {
+            return;
+        };
+        let scale = self.preferred_scale_for_window(Some(win));
+        let update = |surface: &WlSurface| {
+            with_surface_tree_downward(
+                surface,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |_, states, _| with_fractional_scale(states, |fs| fs.set_preferred_scale(scale)),
+                |_, _, _| true,
+            );
+        };
+        update(&root);
+        for popup in self.popups.values() {
+            if self.popup_root_toplevel(popup, 0) == Some(win) {
+                update(popup.wl_surface());
+            }
+        }
     }
 
     /// Replace the monitor-lock shades that input routing honours.
@@ -4768,7 +4991,7 @@ impl JwmWaylandState {
 
     pub(crate) fn seat_hit(&self, location: Point<f64, Logical>) -> SeatHit {
         if self.session_locked {
-            for output in &self.outputs {
+            for output in self.outputs.iter().filter(|out| self.output_enabled(out)) {
                 let Some(mode) = output.current_mode() else {
                     continue;
                 };
@@ -5738,12 +5961,7 @@ impl CompositorHandler for JwmWaylandState {
 
                         // Refine the fractional scale now that the window has a
                         // geometry and we know which output it lands on.
-                        let scale = self.preferred_scale_for_window(win);
-                        with_states(surface, |states| {
-                            with_fractional_scale(states, |fs| {
-                                fs.set_preferred_scale(scale);
-                            });
-                        });
+                        self.refresh_window_scale(win);
                     }
 
                     if self.is_dialog_like_toplevel(win) {
@@ -5802,14 +6020,14 @@ impl CompositorHandler for JwmWaylandState {
                     }
                 }
                 BufferState::None
-                    if self.withdrawn_native_windows.get(&win)
-                        == Some(&NativeRemap::AwaitInitialCommit) =>
+                    if self
+                        .withdrawn_native_windows
+                        .get_mut(&win)
+                        .is_some_and(|remap| std::mem::take(&mut remap.await_initial_commit)) =>
                 {
                     // Only the client's new bufferless commit starts the
                     // handshake. Ignore any configure still in flight from
                     // the previous lifetime and send one fresh initial size.
-                    self.withdrawn_native_windows
-                        .insert(win, NativeRemap::AwaitBuffer);
                     if let Some(toplevel) = self.toplevels.get(&win).cloned() {
                         self.send_initial_toplevel_size(win, &toplevel);
                     }
@@ -6740,16 +6958,7 @@ impl XdgShellHandler for JwmWaylandState {
         self.surface_to_window.insert(obj_id, win);
         self.toplevels.insert(win, surface);
 
-        self.window_geometry.insert(
-            win,
-            Geometry {
-                x: 0,
-                y: 0,
-                w: 800,
-                h: 600,
-                border: 0,
-            },
-        );
+        self.window_geometry.insert(win, INITIAL_TOPLEVEL_GEOMETRY);
         self.window_stack.push(win);
 
         self.window_title.insert(win, String::new());
@@ -6772,16 +6981,7 @@ impl XdgShellHandler for JwmWaylandState {
             );
         self.foreign_toplevel_handles.insert(win, handle);
 
-        // Announce to wlr-foreign-toplevel-management clients.
-        if let Some(ref ftm) = self.foreign_toplevel_mgmt {
-            crate::backend::wayland_udev::foreign_toplevel_management::announce_new_toplevel(
-                &self.display_handle,
-                ftm,
-                win,
-                "",
-                "",
-            );
-        }
+        self.announce_native_taskbar_window(win);
 
         // Track windows that still need their initial configure. Normally the WM triggers this via
         // `WindowOps::configure`, but we keep a timeout-based fallback to avoid clients stalling
@@ -6958,30 +7158,26 @@ impl XdgShellHandler for JwmWaylandState {
         surface.send_repositioned(token);
     }
 
-    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
-        if let Some(window) = self
-            .surface_to_window
-            .get(&surface.wl_surface().id())
-            .copied()
-        {
-            // JWM's fullscreen policy owns placement and therefore uses the
-            // window's current monitor. The protocol output is only a hint;
-            // honoring it would bypass monitor/tag ownership in shared policy.
-            self.request_window_state(window, NetWmState::Fullscreen, true);
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
+        let Some(window) = self.xdg_state_request_window(&surface) else {
+            return;
+        };
+        if let Some(remap) = self.withdrawn_native_windows.get_mut(&window) {
+            remap.fullscreen = true;
+            remap.fullscreen_output = output;
+        } else {
+            self.request_xdg_fullscreen(window, output);
         }
-        // Preserve Smithay's default protocol progress. In particular, a
-        // request made before JWM handles WindowCreated must still receive an
-        // initial configure rather than waiting solely on the policy queue.
-        surface.send_configure();
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        if let Some(window) = self
-            .surface_to_window
-            .get(&surface.wl_surface().id())
-            .copied()
-        {
-            self.request_window_state(window, NetWmState::Fullscreen, false);
+        if let Some(window) = self.xdg_state_request_window(&surface) {
+            if let Some(remap) = self.withdrawn_native_windows.get_mut(&window) {
+                remap.fullscreen = false;
+                remap.fullscreen_output = None;
+            } else {
+                self.request_window_state(window, NetWmState::Fullscreen, false);
+            }
         }
     }
 
@@ -6999,7 +7195,11 @@ impl XdgShellHandler for JwmWaylandState {
             .get(&surface.wl_surface().id())
             .copied()
         {
-            self.request_window_state(window, NetWmState::Hidden, true);
+            if let Some(remap) = self.withdrawn_native_windows.get_mut(&window) {
+                remap.minimized = true;
+            } else {
+                self.request_window_state(window, NetWmState::Hidden, true);
+            }
         }
     }
 
@@ -7551,7 +7751,7 @@ impl WlrLayerShellHandler for JwmWaylandState {
 
         if self.soft_disabled_outputs.contains(&output.name()) {
             self.withdrawn_native_windows
-                .insert(win, NativeRemap::AwaitBuffer);
+                .insert(win, NativeRemap::default());
         } else {
             self.push_event(BackendEvent::WindowCreated(win));
         }
@@ -8573,6 +8773,97 @@ mod protocol_hardening_tests {
     }
 
     #[test]
+    fn wire_fullscreen_uses_only_live_outputs_and_replies_after_policy() {
+        let mut server = Server::new();
+        let head = test_output("DP-3");
+        head.create_global::<JwmWaylandState>(&server.display.handle());
+        server.state.outputs.push(head);
+        let mut client = RawClient::connect(&mut server, JwmClientState::default());
+        let output = client.bind("wl_output", 4);
+        let (_, role, win) = create_toplevel(&mut server, &mut client);
+        let manager = client.bind("zwlr_foreign_toplevel_manager_v1", 3);
+        server.state.ensure_initial_configure_fallback(win);
+        server.roundtrip();
+        let handle = client
+            .events()
+            .into_iter()
+            .find(|(sender, opcode, _)| *sender == manager && *opcode == 0)
+            .expect("taskbar toplevel handle")
+            .2[0];
+
+        // Both xdg_toplevel and the taskbar may name the destination.
+        for (sender, opcode) in [(handle, 8), (role, 11)] {
+            client.request(sender, opcode, &[output]);
+            server.roundtrip();
+            assert!(matches!(
+                drain_events(&server).as_slice(),
+                [BackendEvent::FullscreenOnOutput { window, output_name }]
+                    if *window == win && output_name == "DP-3"
+            ));
+            assert!(
+                !client
+                    .events()
+                    .iter()
+                    .any(|(id, op, _)| *id == role && *op == 0)
+            );
+        }
+        server.state.set_window_fullscreen(win, true);
+        server.state.configure_policy_window(
+            win,
+            Geometry {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 48,
+                border: 0,
+            },
+            false,
+        );
+        assert!(!server.state.flush_owed_xdg_state_replies());
+        server.roundtrip();
+        let configures = |client: &mut RawClient| {
+            client
+                .events()
+                .into_iter()
+                .filter_map(|(sender, opcode, args)| {
+                    (sender == role && opcode == 0).then_some(args)
+                })
+                .collect::<Vec<_>>()
+        };
+        let replies = configures(&mut client);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(&replies[0][..2], [64, 48]);
+        assert!(replies[0][3..].contains(&2)); // xdg_toplevel.state.fullscreen
+
+        // A soft-disabled head and the old object of a replugged head
+        // are both just an ordinary fullscreen request on the current head.
+        server.state.soft_disabled_outputs.insert("DP-3".to_owned());
+        for _ in 0..2 {
+            client.request(role, 11, &[output]);
+            server.roundtrip();
+            assert!(matches!(
+                drain_events(&server).as_slice(),
+                [BackendEvent::WindowStateRequest {
+                    window, state: NetWmState::Fullscreen, action: NetWmAction::Add,
+                }] if *window == win
+            ));
+            assert!(server.state.flush_owed_xdg_state_replies());
+            server.roundtrip();
+            assert_eq!(configures(&mut client), replies);
+            server.state.soft_disabled_outputs.clear();
+            server.state.outputs = vec![test_output("DP-3")];
+        }
+
+        // A declined unset must still repeat the current state.
+        client.request(role, 12, &[]);
+        server.roundtrip();
+        assert!(server.state.flush_owed_xdg_state_replies());
+        assert!(!server.state.flush_owed_xdg_state_replies());
+        server.roundtrip();
+        assert_eq!(configures(&mut client), replies);
+    }
+
+    #[test]
     fn initial_configure_fallback_configures_without_relocking_the_surface() {
         // The old fallback re-entered the surface state mutex and hung the
         // compositor thread; the channel turns that hang into a failure.
@@ -9357,6 +9648,145 @@ mod protocol_hardening_tests {
         client.request(role, 7, &[]); // withdraw the first reservation
         server.roundtrip();
         assert_eq!(server.state.window_geometry[&second].y, 32);
+    }
+
+    #[test]
+    fn wire_native_remap_retires_old_properties_and_taskbar_controls() {
+        use crate::backend::wayland_udev::image_copy_capture::authority_tests::App;
+        let mut server = Server::new();
+        let mut app = App::new(&mut server);
+        let win = app.window;
+        let mut bar = RawClient::connect(&mut server, JwmClientState::default());
+        let manager = bar.bind("zwlr_foreign_toplevel_manager_v1", 3);
+        let handle = |bar: &mut RawClient| {
+            bar.events()
+                .into_iter()
+                .find(|(sender, opcode, _)| *sender == manager && *opcode == 0)
+                .expect("taskbar handle")
+                .2[0]
+        };
+        app.client.request(app.toplevel, 2, &string_words("first"));
+        app.client
+            .request(app.toplevel, 3, &string_words("old.app"));
+        app.client.request(app.toplevel, 8, &[300, 200]);
+        app.client.request(app.surface, 6, &[]);
+        server.roundtrip();
+        let old_handle = handle(&mut bar);
+        assert_eq!(server.state.client_title(win), "first");
+        assert_eq!(server.state.client_normal_hints(win).unwrap().min_w, 300);
+        server
+            .state
+            .set_window_maximized(win, MaximizeAxes::BOTH)
+            .unwrap();
+        server.state.set_window_fullscreen(win, true);
+        server
+            .state
+            .set_window_net_state(win, NetWmState::Hidden, true)
+            .unwrap();
+        server.state.set_active_toplevel(Some(win));
+        app.unmap(&mut server);
+        assert!(
+            bar.events()
+                .iter()
+                .any(|(id, op, _)| *id == old_handle && *op == 6)
+        );
+        assert_eq!(server.state.active_toplevel, None);
+        assert!(!server.state.window_is_fullscreen[&win]);
+        assert!(!server.state.window_maximized.contains_key(&win));
+        assert!(!server.state.has_window_net_state(win, NetWmState::Hidden));
+        assert!(server.state.should_advertise_tiled(win));
+        assert_eq!(
+            server.state.window_class(win),
+            (String::new(), String::new())
+        );
+        assert_eq!(server.state.foreign_toplevel_handles[&win].title(), "");
+        drain_events(&server);
+
+        // Unmanage can still send the old border/geometry handoff.
+        server.state.configure_policy_window(
+            win,
+            Geometry {
+                w: 1600,
+                h: 900,
+                ..Default::default()
+            },
+            true,
+        );
+        // The new lifetime's state requests must survive until policy
+        // re-adopts this window. Repeated sets and unsets collapse.
+        app.client.request(app.toplevel, 2, &string_words("second"));
+        app.client.request(app.toplevel, 9, &[]);
+        app.client.request(app.toplevel, 10, &[]);
+        app.client.request(app.toplevel, 11, &[0]);
+        app.client.request(app.toplevel, 11, &[0]);
+        server.roundtrip();
+        assert!(!server.state.flush_owed_xdg_state_replies());
+        assert!(
+            !app.client
+                .events()
+                .iter()
+                .any(|e| e.sender == app.toplevel && e.opcode == 0)
+        );
+        assert!(
+            drain_events(&server)
+                .iter()
+                .all(|e| matches!(e, BackendEvent::PropertyChanged { .. }))
+        );
+        app.remap(&mut server);
+        assert_eq!(server.state.client_title(win), "second");
+        assert!(server.state.client_normal_hints(win).is_none());
+        let new_handle = handle(&mut bar);
+        assert_ne!(old_handle, new_handle);
+        assert!(matches!(drain_events(&server).as_slice(), [
+            BackendEvent::WindowCreated(w),
+            BackendEvent::WindowStateRequest {
+                window, state: NetWmState::Fullscreen, action: NetWmAction::Add,
+            },
+            BackendEvent::WindowMapped(mapped),
+        ] if *w == win && *window == win && *mapped == win));
+        // An old taskbar cannot close the newly mapped window.
+        bar.request(old_handle, 5, &[]);
+        bar.request(new_handle, 5, &[]);
+        server.roundtrip();
+        assert!(matches!(drain_events(&server).as_slice(), [
+            BackendEvent::ForeignToplevelClose(window)
+        ] if *window == win));
+    }
+
+    #[test]
+    fn wire_native_withdrawal_releases_only_its_own_keyboard_focus() {
+        use crate::backend::wayland_udev::image_copy_capture::authority_tests::App;
+        let mut server = Server::new();
+        let mut app = App::new(&mut server);
+        let other = App::new(&mut server);
+        let keyboard = server.state.seat.get_keyboard().unwrap();
+        let win = Some(app.window);
+        server.state.focus_policy_window(win);
+        server.state.set_active_toplevel(win);
+        assert_eq!(
+            keyboard.current_focus(),
+            server.state.surface_for_window(app.window)
+        );
+        app.unmap(&mut server);
+        assert!(keyboard.current_focus().is_none());
+        assert!(server.state.active_toplevel.is_none());
+
+        // A delayed focus request for the previous lifetime must not steal
+        // focus or start a configure before the empty remap commit.
+        let other_surface = server.state.surface_for_window(other.window).unwrap();
+        server.state.focus_policy_window(Some(other.window));
+        server.state.set_active_toplevel(Some(other.window));
+        server.state.focus_policy_window(win);
+        server.state.set_active_toplevel(win);
+        assert_eq!(keyboard.current_focus(), Some(other_surface.clone()));
+        assert_eq!(server.state.active_toplevel, Some(other.window));
+        assert!(!server.state.toplevels[&app.window].is_initial_configure_sent());
+
+        app.remap(&mut server);
+        server.state.set_active_toplevel(win);
+        assert_eq!(server.state.active_toplevel, win);
+        app.unmap(&mut server);
+        assert_eq!(keyboard.current_focus(), Some(other_surface));
     }
 
     #[test]
@@ -10906,6 +11336,56 @@ mod protocol_hardening_tests {
         );
         server.state.confirm_session_lock_after_deadline(epoch);
         assert!(opcodes_for(&mut server, &mut client, lock).is_empty());
+    }
+
+    #[test]
+    fn wire_fractional_scale_tracks_window_moves_and_disabled_heads() {
+        use crate::backend::wayland_udev::image_copy_capture::authority_tests::App;
+        use smithay::output::Scale::Fractional;
+
+        let mut server = Server::new();
+        let left = test_output("SCALE-L");
+        let right = test_output("SCALE-R");
+        right.change_current_state(None, None, Some(Fractional(1.5)), Some((64, 0).into()));
+        server.state.outputs = vec![left, right.clone()];
+        let mut app = App::with_size_color(&mut server, [0, 0, 0, 255], 20, 20);
+        let window = app.window;
+        server.state.position_window(window, 70, 0);
+        let manager = app.client.bind("wp_fractional_scale_manager_v1", 1);
+        let object = app.client.new_id();
+        app.client.request(manager, 1, &[object, app.surface]);
+        let mut scales = |server: &mut Server| {
+            server.roundtrip();
+            app.client
+                .events()
+                .into_iter()
+                .filter(|event| event.sender == object && event.opcode == 0)
+                .map(|event| event.args[0])
+                .collect::<Vec<_>>()
+        };
+        // Late binding on the secondary must not deliver a stale 1.0.
+        assert_eq!(scales(&mut server), [180]);
+        server.state.position_window(window, 72, 0);
+        assert!(scales(&mut server).is_empty());
+        server.state.position_window(window, 3, 0);
+        assert_eq!(scales(&mut server), [120]);
+        let mut geometry = server.state.window_geometry[&window];
+        geometry.x = 72;
+        server
+            .state
+            .configure_policy_window(window, geometry, false);
+        assert_eq!(scales(&mut server), [180]);
+        right.change_current_state(None, None, Some(Fractional(1.25)), None);
+        server.state.refresh_output_dependent_state();
+        assert_eq!(scales(&mut server), [150]);
+        server.state.soft_disabled_outputs.insert("SCALE-R".into());
+        server.state.refresh_output_dependent_state();
+        assert_eq!(scales(&mut server), [120]);
+        server.state.soft_disabled_outputs.clear();
+        server.state.refresh_output_dependent_state();
+        assert_eq!(scales(&mut server), [150]);
+        server.state.refresh_output_dependent_state();
+        assert!(scales(&mut server).is_empty());
     }
 
     #[test]

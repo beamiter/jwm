@@ -1,8 +1,9 @@
 # Output layout and framebuffer envelope
 
 JWM's Wayland DRM backend composites into one **global framebuffer** whose size
-is the axis-aligned bounding box of every enabled output's origin plus mode
-(`proposed_output_framebuffer_size` / `KmsState::total_screen_size`).
+covers each KMS head's origin plus mode
+(`proposed_output_framebuffer_size` / `KmsState::total_screen_size`). A
+soft-disabled head keeps its space in the framebuffer until it is unplugged.
 
 ## Arrange active displays
 
@@ -28,6 +29,20 @@ modesets go through the normal output-management Apply path.
 
 ## Connecting and disconnecting displays
 
+JWM drives one DRM card per native session. Set `JWM_DRM_DEVICE` to a
+device path to prefer a particular card. JWM otherwise prefers the seat's
+primary GPU and falls back to a card with connected displays. Only outputs
+with a working scanout on the selected card enter the desktop layout.
+A connector without a free CRTC or a second GPU's same-named connector
+cannot claim a monitor or reserve framebuffer space.
+
+Where available, Wayland clients receive the panel's EDID manufacturer,
+model and serial through output management. JWM uses the monitor name and
+serial text first, then the EDID product code and nonzero numeric serial.
+VRR, HDR and gamma settings stay with the identified panel and connector
+when KMS is rebuilt. A matching connector name on another GPU does not
+inherit those settings.
+
 On a connector change, JWM probes the active DRM device with its existing
 master file descriptor. It reserves CRTCs for surviving displays before
 allocating new ones. A compatible panel keeps its Wayland output object,
@@ -45,6 +60,21 @@ The compositor resizes in its existing EGL context. A different DRM device
 still requires fresh KMS and compositor objects. See the [virtual KMS
 check](wayland/virtual-kms.md) for a reproducible connector test and the
 [hardware validation guide](hardware-validation.md) for physical coverage.
+
+## Disabling an output and moving windows
+
+Disabling a head through wlr-output-management keeps its connector available
+for re-enabling. Desktop workspaces, taskbar output membership, popup bounds
+and pointer routing follow enabled heads. Clients receive `wl_surface.leave`
+when the display stops participating and a new enter when their content is
+shown there again. If the pointer was on a disabled or unplugged monitor,
+JWM moves it to the nearest point on a remaining display, even before the
+next physical input event.
+
+Native applications using `wp_fractional_scale_v1` receive the scale of
+the enabled monitor containing their window center. JWM updates the
+preference on monitor moves, scale changes and hotplug. A window outside
+all displays falls back to the first enabled monitor's scale.
 
 ## Fixed-rate outputs and wlr-randr
 

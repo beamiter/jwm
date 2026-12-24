@@ -247,6 +247,10 @@ struct XdgWireFixture {
 
 impl XdgWireFixture {
     fn new(seat_name: &str) -> Self {
+        Self::with_xdg_version(seat_name, 6)
+    }
+
+    fn with_xdg_version(seat_name: &str, version: u32) -> Self {
         let event_loop: EventLoop<'static, JwmWaylandState> =
             EventLoop::try_new().expect("create test event loop");
         let mut display = Display::<JwmWaylandState>::new().expect("create test display");
@@ -298,7 +302,12 @@ impl XdgWireFixture {
             "wl_compositor",
             compositor_version.min(6),
         );
-        requests.extend_from_slice(&wire_bind(xdg_name, 5, "xdg_wm_base", xdg_version.min(6)));
+        requests.extend_from_slice(&wire_bind(
+            xdg_name,
+            5,
+            "xdg_wm_base",
+            xdg_version.min(version),
+        ));
         // wl_compositor.create_surface(6)
         requests.extend_from_slice(&wire_message(4, 0, &wire_u32(6)));
         // xdg_wm_base.get_xdg_surface(new_id=7, wl_surface=6)
@@ -870,6 +879,11 @@ fn wayland_fullscreen_updates_xdg_state_immediately_and_clears_tile_edges() {
     });
     fixture.state.set_window_fullscreen(win, true);
     assert!(fixture.state.window_is_fullscreen[&win]);
+    assert!(
+        fixture
+            .state
+            .has_window_net_state(win, NetWmState::Fullscreen)
+    );
     let replies = fixture.configures_since_last_sync();
     assert_eq!(replies.len(), 1);
     let states = &replies[0].2;
@@ -882,11 +896,78 @@ fn wayland_fullscreen_updates_xdg_state_immediately_and_clears_tile_edges() {
     ] {
         assert!(!states.contains(&edge));
     }
-    fixture.state.set_window_fullscreen(win, false);
+    fixture
+        .state
+        .set_window_net_state(win, NetWmState::Fullscreen, false)
+        .unwrap();
     assert!(!fixture.state.window_is_fullscreen[&win]);
     let replies = fixture.configures_since_last_sync();
     assert_eq!(replies.len(), 1);
     assert!(!replies[0].2.contains(&XDG_STATE_FULLSCREEN));
+}
+
+#[test]
+fn xdg_minimize_publishes_iconic_state_and_suspends_only_v6_clients() {
+    const SUSPENDED: u32 = 9;
+    for version in [5, 6] {
+        let mut fixture = XdgWireFixture::with_xdg_version("xdg-minimize", version);
+        let win = fixture.window;
+        let hidden = NetWmState::Hidden;
+        fixture.stage_size(800, 600);
+        fixture
+            .state
+            .set_window_net_state(win, hidden, true)
+            .unwrap();
+        assert!(fixture.state.has_window_net_state(win, hidden));
+        assert!(fixture.configures_since_last_sync().is_empty());
+        assert!(fixture.state.send_toplevel_configure(win, false));
+        let replies = fixture.configures_since_last_sync();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].2.contains(&SUSPENDED), version >= 6);
+
+        // A combined ICCCM/EWMH transaction writes Hidden twice.
+        for on in [false, true] {
+            for _ in 0..2 {
+                fixture.state.set_window_net_state(win, hidden, on).unwrap();
+            }
+            assert_eq!(fixture.state.has_window_net_state(win, hidden), on);
+            let replies = fixture.configures_since_last_sync();
+            assert_eq!(replies.len(), usize::from(version >= 6));
+            if version >= 6 {
+                assert_eq!(replies[0].2.contains(&SUSPENDED), on);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "backend-wayland-nested")]
+#[test]
+fn wayland_iconic_state_tracks_policy_minimization_independently_of_tag_visibility() {
+    use crate::backend::api::{ICCCM_ICONIC_STATE, ICCCM_NORMAL_STATE, PropertyOps};
+    use crate::backend::wayland::nested::NestedState;
+
+    let mut fixture = XdgWireFixture::new("xdg-iconic");
+    let win = fixture.window;
+    fixture.state.set_manager_window_mapped(win, false);
+    let state = NestedState::new(fixture.state);
+    let ops = state.ops();
+    assert_eq!(
+        ops.get_wm_state(win).unwrap(),
+        i64::from(ICCCM_NORMAL_STATE)
+    );
+    ops.set_wm_state(win, i64::from(ICCCM_ICONIC_STATE))
+        .unwrap();
+    assert!(ops.has_net_wm_state_flag(win, NetWmState::Hidden).unwrap());
+    assert_eq!(
+        ops.get_wm_state(win).unwrap(),
+        i64::from(ICCCM_ICONIC_STATE)
+    );
+    ops.set_net_wm_state_flag(win, NetWmState::Hidden, false)
+        .unwrap();
+    assert_eq!(
+        ops.get_wm_state(win).unwrap(),
+        i64::from(ICCCM_NORMAL_STATE)
+    );
 }
 
 #[test]

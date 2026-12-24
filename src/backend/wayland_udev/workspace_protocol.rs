@@ -339,6 +339,9 @@ impl WorkspaceState {
     /// committed now. Before the first sync, the output's position among
     /// the backend's outputs.
     fn monitor_for_output(&self, output: &Output, outputs: &[Output]) -> Option<usize> {
+        if !outputs.contains(output) {
+            return None;
+        }
         let inner = self.inner.lock_safe();
         match &inner.monitors {
             Some(monitors) => monitors
@@ -523,7 +526,7 @@ impl GlobalDispatch<ExtWorkspaceManagerV1, WorkspaceGlobalData> for JwmWaylandSt
             ws_state.add_manager(&manager);
             // One workspace group per monitor, with one workspace per JWM
             // tag, carrying the last published active tags.
-            let monitors = ws_state.bind_monitors(&state.outputs);
+            let monitors = ws_state.bind_monitors(&state.workspace_outputs());
             sync_manager(handle, &manager, &monitors, ws_state.tags_length());
         }
 
@@ -567,10 +570,9 @@ impl Dispatch<ExtWorkspaceManagerV1, WorkspaceManagerData> for JwmWaylandState {
                         );
                         continue;
                     };
-                    let monitor = state
-                        .workspace_state
-                        .as_ref()
-                        .and_then(|ws_state| ws_state.monitor_for_output(&output, &state.outputs));
+                    let monitor = state.workspace_state.as_ref().and_then(|ws_state| {
+                        ws_state.monitor_for_output(&output, &state.workspace_outputs())
+                    });
                     let Some(monitor) = monitor else {
                         debug!(
                             "[udev/wayland] workspace activate dropped: output {} is no longer \
@@ -920,6 +922,45 @@ mod tests {
             replugged_ids.iter().all(|id| !second_ids.contains(id)),
             "live workspace ids must stay unique: {replugged_ids:?} vs {second_ids:?}"
         );
+    }
+
+    #[test]
+    fn disabled_head_cannot_claim_a_workspace_or_commit_a_pending_activation() {
+        let (mut client, _) = workspace_client(&[("WIRE-OFF", (0, 0)), ("WIRE-ON", (0, 0))]);
+        client.state.soft_disabled_outputs.insert("WIRE-OFF".into());
+        let manager = client.bind("ext_workspace_manager_v1", 1);
+        let initial = client.roundtrip();
+        let workspaces = announced(&initial, manager, MANAGER_WORKSPACE);
+        assert_eq!(
+            ids(&initial, &workspaces),
+            ["WIRE-ON-0", "WIRE-ON-1", "WIRE-ON-2"]
+        );
+        client.request(workspaces[1], WORKSPACE_ACTIVATE, &[]);
+        client.request(manager, MANAGER_COMMIT, &[]);
+        client.roundtrip();
+        assert_eq!(activations(&client), [(0, 0b010)]);
+
+        // With both heads sharing an origin the disabled one must not steal
+        // the live group's policy identity on its first sync.
+        client
+            .state
+            .sync_workspace_monitors(&[(7, 0, 0, 64, 48, 1)]);
+        client.roundtrip();
+        let late = client.bind("ext_workspace_manager_v1", 1);
+        let current = client.roundtrip();
+        let tags = announced(&current, late, MANAGER_WORKSPACE);
+        assert!(
+            ids(&current, &tags)
+                .iter()
+                .all(|id| id.starts_with("WIRE-ON-"))
+        );
+        client.request(tags[0], WORKSPACE_ACTIVATE, &[]);
+        client.roundtrip();
+        client.state.soft_disabled_outputs.clear();
+        client.state.soft_disabled_outputs.insert("WIRE-ON".into());
+        client.request(late, MANAGER_COMMIT, &[]);
+        client.roundtrip();
+        assert!(activations(&client).is_empty());
     }
 
     #[test]

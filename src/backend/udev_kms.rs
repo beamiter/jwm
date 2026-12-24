@@ -9307,7 +9307,7 @@ impl KmsState {
         session: &mut LibSeatSession,
         dev_path: &Path,
         dev_id: u64,
-        output_layout: &std::collections::HashMap<u64, (i32, i32)>,
+        scan: &mut super::OutputInventory,
         display_handle: &smithay::reexports::wayland_server::DisplayHandle,
         flush_tx: Sender<()>,
         flush_pending: Arc<AtomicBool>,
@@ -9324,7 +9324,7 @@ impl KmsState {
             DrmDeviceFd::new(device.clone()),
             dev_path,
             dev_id,
-            output_layout,
+            scan,
             display_handle,
             flush_tx,
             flush_pending,
@@ -9345,7 +9345,7 @@ impl KmsState {
         fd: DrmDeviceFd,
         dev_path: &Path,
         dev_id: u64,
-        output_layout: &std::collections::HashMap<u64, (i32, i32)>,
+        scan: &mut super::OutputInventory,
         display_handle: &smithay::reexports::wayland_server::DisplayHandle,
         flush_tx: Sender<()>,
         flush_pending: Arc<AtomicBool>,
@@ -9422,12 +9422,17 @@ impl KmsState {
             }
         );
 
+        // The unprivileged inventory only selects a card. Reprobe on its
+        // master fd so a seat ACL or a racing plug cannot leave gaps in the
+        // metadata used to build wl_output and the policy inventory.
+        let connected = super::scan_card_outputs(dev_id, drm_output_manager.device())
+            .map_err(|error| KmsInitError::InitializeOutput(error.to_string()))?;
+        scan.replace_probe(connected);
         let pending = Self::scan_output_candidates(
             drm_output_manager.device(),
             dev_id,
-            output_layout,
+            &scan.connector_info(),
             &[],
-            true,
         )?;
         let outputs = Self::initialize_outputs(
             pending,
@@ -9577,9 +9582,8 @@ impl KmsState {
     fn scan_output_candidates(
         drm_device: &DrmDevice,
         dev_id: u64,
-        output_layout: &std::collections::HashMap<u64, (i32, i32)>,
+        connector_info: &std::collections::HashMap<u64, &crate::backend::api::OutputInfo>,
         existing: &[KmsOutputState],
-        force_probe: bool,
     ) -> Result<Vec<PendingOutputInit>, KmsInitError> {
         let res = drm_device.resource_handles().map_err(|e| {
             KmsInitError::InitializeOutput(format!("resource_handles failed: {e:?}"))
@@ -9587,7 +9591,7 @@ impl KmsState {
 
         let mut connected = Vec::new();
         for &handle in res.connectors() {
-            let conn = drm_device.get_connector(handle, force_probe).map_err(|e| {
+            let conn = drm_device.get_connector(handle, false).map_err(|e| {
                 KmsInitError::InitializeOutput(format!("get_connector failed: {e:?}"))
             })?;
             if conn.state() == connector::State::Connected && !conn.modes().is_empty() {
@@ -9608,6 +9612,7 @@ impl KmsState {
             .filter_map(|conn| live_crtc(conn.handle()))
             .collect();
         let mut pending = Vec::new();
+        let mut origin_x = 0i32;
         for conn in connected {
             let Some(crtc) = live_crtc(conn.handle())
                 .or_else(|| pick_crtc(drm_device, &res, &conn, &used_crtcs))
@@ -9634,27 +9639,28 @@ impl KmsState {
             let wl_mode = WlMode::from(mode);
             let (frame_callback_throttle, refresh_interval) = refresh_timing_for_mode(wl_mode);
 
-            let (phys_w, phys_h) = conn.size().unwrap_or((0, 0));
+            let key = (dev_id << 32) | u64::from(u32::from(conn.handle()));
             let output_name = format!("{:?}-{}", conn.interface(), conn.interface_id());
-            let output = Output::new(
-                output_name,
-                PhysicalProperties {
-                    size: (phys_w as i32, phys_h as i32).into(),
-                    subpixel: Subpixel::Unknown,
-                    make: "Unknown".into(),
-                    model: "Unknown".into(),
-                    serial_number: "Unknown".into(),
-                },
-            );
+            let info = connector_info
+                .get(&key)
+                .filter(|info| info.name == output_name)
+                .ok_or_else(|| {
+                    KmsInitError::InitializeOutput(format!(
+                        "connector {output_name} changed during probe"
+                    ))
+                })?;
+            let output = Output::new(output_name, panel_properties(info));
 
             for m in conn.modes() {
                 output.add_mode(WlMode::from(*m));
             }
             output.set_preferred(wl_mode);
 
-            let key = (dev_id << 32) | (u32::from(conn.handle()) as u64);
-            let (ox, oy) = output_layout.get(&key).copied().unwrap_or((0, 0));
-            output.change_current_state(Some(wl_mode), None, None, Some((ox, oy).into()));
+            // No framebuffer space for connectors skipped by CRTC allocation.
+            // A rebuild replays the user's layout after this initial packing.
+            let origin = (origin_x, 0);
+            origin_x = origin_x.saturating_add(wl_mode.size.w.max(1));
+            output.change_current_state(Some(wl_mode), None, None, Some(origin.into()));
 
             pending.push(PendingOutputInit {
                 crtc,
@@ -9662,7 +9668,7 @@ impl KmsState {
                 connector: conn.handle(),
                 output,
                 mode_size: (mode.size().0 as i32, mode.size().1 as i32),
-                origin: (ox, oy),
+                origin,
                 frame_callback_throttle,
                 refresh_interval,
             });
@@ -10024,18 +10030,17 @@ impl KmsState {
     pub(super) fn refresh_connectors(
         &mut self,
         dev_id: u64,
-        output_layout: &std::collections::HashMap<u64, (i32, i32)>,
+        connector_info: &std::collections::HashMap<u64, &crate::backend::api::OutputInfo>,
         replaced: &HashSet<String>,
-        display_handle: &smithay::reexports::wayland_server::DisplayHandle,
+        state: &crate::backend::wayland::state::JwmWaylandState,
         event_loop_handle: LoopHandle<'static, crate::backend::wayland::state::JwmWaylandState>,
     ) -> Result<bool, KmsInitError> {
         // The policy scan has just force-probed these connectors on this fd.
         let pending = Self::scan_output_candidates(
             self.drm_output_manager.device(),
             dev_id,
-            output_layout,
+            connector_info,
             &self.outputs,
-            false,
         )?;
         let order: Vec<_> = pending.iter().map(|p| p.connector).collect();
         let keep: HashSet<_> = self
@@ -10060,6 +10065,7 @@ impl KmsState {
         // Pending submissions on surviving CRTCs keep their own userdata and
         // must still be retired by the matching DRM event.
         self.invalidate_output_set();
+        self.withdraw_surface_membership(state, |output| !keep.contains(&output.connector));
         let retired: Vec<_> = self
             .outputs
             .extract_if(.., |out| !keep.contains(&out.connector))
@@ -10084,7 +10090,7 @@ impl KmsState {
                 .collect(),
             &mut self.drm_output_manager,
             &mut self.renderer,
-            display_handle,
+            &state.display_handle,
             &event_loop_handle,
         )?;
         if !fresh.is_empty() && !self.session_suspended {
@@ -10122,6 +10128,32 @@ impl KmsState {
             origin.0 = origin.0.saturating_add(out.mode_size.0.max(1));
         }
         Ok(true)
+    }
+
+    fn withdraw_surface_membership(
+        &mut self,
+        state: &crate::backend::wayland::state::JwmWaylandState,
+        withdraw: impl Fn(&KmsOutputState) -> bool,
+    ) {
+        for output in self.outputs.iter_mut().filter(|output| withdraw(output)) {
+            leave_output_surfaces(state, &output.output, output.surfaces_on_output.drain());
+        }
+    }
+
+    pub(super) fn withdraw_disabled_surfaces(
+        &mut self,
+        state: &crate::backend::wayland::state::JwmWaylandState,
+    ) {
+        self.withdraw_surface_membership(state, |output| {
+            state.soft_disabled_outputs.contains(&output.output_name)
+        });
+    }
+
+    pub(super) fn withdraw_all_surfaces(
+        &mut self,
+        state: &crate::backend::wayland::state::JwmWaylandState,
+    ) {
+        self.withdraw_surface_membership(state, |_| true);
     }
 
     pub(super) fn native_presentation_supported(&self) -> bool {
@@ -12156,6 +12188,47 @@ fn smithay_transform_to_wl(transform: Transform) -> i32 {
     }
 }
 
+/// A disabled or withdrawn CRTC will never run the render-loop leave diff.
+/// Clear both Smithay's entered set and our per-frame membership so the next
+/// enable issues a fresh enter, even for an otherwise unchanged scene.
+fn leave_output_surfaces(
+    state: &crate::backend::wayland::state::JwmWaylandState,
+    output: &Output,
+    surfaces: impl Iterator<Item = wayland_server::Weak<WlSurface>>,
+) {
+    if let Some(cm) = &state.color_manager {
+        for surface in surfaces.filter_map(|weak| weak.upgrade().ok()) {
+            cm.on_surface_leaves_output(&surface.id(), output);
+        }
+    }
+    output.leave_all();
+}
+
+/// Feed wl_output and wlr-output-management the same EDID information that
+/// JWM reports through IPC. The optional text descriptors take precedence.
+fn panel_properties(info: &crate::backend::api::OutputInfo) -> PhysicalProperties {
+    let id = &info.identity;
+    PhysicalProperties {
+        size: (info.physical_width_mm, info.physical_height_mm).into(),
+        subpixel: Subpixel::Unknown,
+        make: id.vendor.clone().unwrap_or_else(|| "Unknown".into()),
+        model: id
+            .monitor_name
+            .clone()
+            .or_else(|| id.product_code.map(|code| format!("{code:04X}")))
+            .unwrap_or_else(|| "Unknown".into()),
+        serial_number: id
+            .monitor_serial
+            .clone()
+            .or_else(|| {
+                id.serial_number
+                    .filter(|serial| *serial != 0)
+                    .map(|serial| serial.to_string())
+            })
+            .unwrap_or_else(|| "Unknown".into()),
+    }
+}
+
 fn output_can_survive_hotplug(current: &Output, probed: &Output) -> bool {
     let modes = probed.modes();
     current.name() == probed.name()
@@ -13705,6 +13778,86 @@ mod compositor_texture_ownership_tests {
         assert_eq!(constructor.matches(".create_global::<").count(), 1);
         assert!(constructor.contains("let wl_output_global = OutputGlobal {"));
         assert!(constructor.contains("_wl_output_global: wl_output_global,"));
+    }
+
+    #[test]
+    fn disabled_scanout_leaves_live_surfaces_once_and_can_enter_again() {
+        use crate::backend::wayland::state::JwmWaylandState;
+        use crate::backend::wayland_udev::image_copy_capture::{
+            authority_tests::App,
+            wire_test_client::{Server, test_output},
+        };
+        use smithay::reexports::wayland_server::Resource;
+        let mut server = Server::new();
+        let output = test_output("DP-1");
+        output.create_global::<JwmWaylandState>(&server.display.handle());
+        server.state.outputs = vec![output.clone()];
+        let mut app = App::new(&mut server);
+        let surface = server.state.surface_for_window(app.window).unwrap();
+        let wl_output = app.client.bind("wl_output", 4);
+        server.roundtrip();
+        app.client.events();
+        let mut membership = vec![surface.downgrade()];
+        let mut events = |server: &mut Server| {
+            server.roundtrip();
+            app.client
+                .events()
+                .into_iter()
+                .filter(|event| event.sender == app.surface && event.args == [wl_output])
+                .map(|event| event.opcode)
+                .collect::<Vec<_>>()
+        };
+        output.enter(&surface);
+        assert_eq!(events(&mut server), [0]);
+        super::leave_output_surfaces(&server.state, &output, membership.drain(..));
+        assert!(membership.is_empty());
+        assert_eq!(events(&mut server), [1]);
+        super::leave_output_surfaces(&server.state, &output, membership.drain(..));
+        assert!(events(&mut server).is_empty());
+        output.enter(&surface);
+        assert_eq!(events(&mut server), [0]);
+    }
+
+    #[test]
+    fn output_properties_use_edid_descriptors_and_numeric_fallbacks() {
+        use crate::backend::api::{OutputIdentity, OutputInfo};
+        let mut info = OutputInfo {
+            id: crate::backend::common_define::OutputId(1),
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            refresh_rate: 60_000,
+            transform: 0,
+            hdr_capable: false,
+            hdr_metadata: None,
+            identity: OutputIdentity::connector_only("DP-1"),
+            physical_width_mm: 600,
+            physical_height_mm: 330,
+            preferred_width: 1920,
+            preferred_height: 1080,
+            preferred_refresh_mhz: 60_000,
+        };
+        info.identity.serial_number = Some(0);
+        let unknown = super::panel_properties(&info);
+        assert_eq!(unknown.make, "Unknown");
+        assert_eq!(unknown.model, "Unknown");
+        assert_eq!(unknown.serial_number, "Unknown");
+        info.identity.vendor = Some("JWM".into());
+        info.identity.product_code = Some(0xAB);
+        info.identity.serial_number = Some(42);
+        let numeric = super::panel_properties(&info);
+        assert_eq!(numeric.make, "JWM");
+        assert_eq!(numeric.model, "00AB");
+        assert_eq!(numeric.serial_number, "42");
+        info.identity.monitor_name = Some("Panel 1".into());
+        info.identity.monitor_serial = Some("SN-01".into());
+        let text = super::panel_properties(&info);
+        assert_eq!(text.model, "Panel 1");
+        assert_eq!(text.serial_number, "SN-01");
+        assert_eq!((text.size.w, text.size.h), (600, 330));
     }
 
     #[test]

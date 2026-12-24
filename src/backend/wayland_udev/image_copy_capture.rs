@@ -1617,6 +1617,15 @@ pub(crate) mod wire_test_client {
         next_id: u32,
     }
 
+    impl Drop for Client {
+        fn drop(&mut self) {
+            // Parallel tests can fork between socket creation and close.
+            // Shut down the endpoint so an inherited fd awaiting exec cannot
+            // postpone the disconnect past the next Wayland dispatch.
+            let _ = self.peer.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     impl Client {
         /// Count only the actual initial registry advertisements in this test client.
         #[cfg(feature = "remote-wayland")]

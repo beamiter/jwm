@@ -260,33 +260,6 @@ impl PropertyOps for PolicyOps {
         self.state.borrow_mut().ping_client(win, timestamp)
     }
 
-    fn get_wm_state(&self, win: WindowId) -> Result<i64, BackendError> {
-        use crate::backend::api::{ICCCM_ICONIC_STATE, ICCCM_NORMAL_STATE};
-        Ok(i64::from(
-            if self
-                .state
-                .borrow()
-                .has_x11_net_state(win, NetWmState::Hidden)
-            {
-                ICCCM_ICONIC_STATE
-            } else {
-                ICCCM_NORMAL_STATE
-            },
-        ))
-    }
-
-    fn set_wm_state(&self, win: WindowId, state: i64) -> Result<(), BackendError> {
-        self.set_net_wm_state_flag(
-            win,
-            NetWmState::Hidden,
-            state == i64::from(crate::backend::api::ICCCM_ICONIC_STATE),
-        )
-    }
-
-    fn has_net_wm_state_flag(&self, win: WindowId, flag: NetWmState) -> Result<bool, BackendError> {
-        Ok(self.state.borrow().has_window_net_state(win, flag))
-    }
-
     fn get_window_pid(&self, win: WindowId) -> Option<u32> {
         self.state.borrow().get_window_pid(win)
     }

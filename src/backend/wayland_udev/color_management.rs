@@ -533,14 +533,32 @@ impl ColorManagerState {
         if !removed {
             return;
         }
-        // If the surface still sits on other outputs, re-pick from the
-        // remaining set so the preferred matches a live output.
-        if let Some(_other) = bucket.outputs.iter().next().cloned() {
-            // We don't have a back-reference from name → Output here; the
-            // render loop will hit on_surface_enters_output for the surviving
-            // output again on the next frame and re-emit if needed. Just drop
-            // the cache so the next enter doesn't short-circuit.
-            bucket.last_preferred = None;
+        // The render loop processes membership differences. A surviving
+        // output does not enter again, so select its current description now.
+        let next = {
+            let advertised = self.output_advertised.lock_safe();
+            let remaining = bucket
+                .outputs
+                .iter()
+                .filter_map(|name| advertised.get(name).map(|params| (name, params)));
+            if let Some((_, last)) = &bucket.last_preferred
+                && remaining
+                    .clone()
+                    .any(|(_, params)| params_match(last, params))
+            {
+                return;
+            }
+            remaining
+                .min_by_key(|(name, _)| *name)
+                .map(|(_, params)| params.clone())
+        };
+        if let Some(params) = next {
+            let id = self.next_id();
+            bucket.last_preferred = Some((id, params));
+            bucket.resources.retain(Resource::is_alive);
+            for resource in &bucket.resources {
+                resource.preferred_changed(id as u32);
+            }
         }
     }
 }
@@ -1726,6 +1744,35 @@ mod tests {
             Some(color_policy::PRIMARIES_NAMED_BT2020)
         );
     }
+    #[test]
+    fn losing_an_hdr_output_restores_the_remaining_sdr_preference_immediately() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::test_output;
+        let cm = ColorManagerState::new();
+        let left = test_output("SDR");
+        let right = test_output("HDR");
+        let surface = ObjectId::null();
+        cm.on_output_description_changed(&left);
+        cm.on_output_description_changed(&right);
+        let mut hdr = srgb_params();
+        hdr.tf_named = Some(color_policy::TF_ST2084_PQ);
+        let previous = cm.next_id();
+        cm.feedback.lock_safe().insert(
+            surface.clone(),
+            FeedbackBucket {
+                outputs: HashSet::from([left.name(), right.name()]),
+                last_preferred: Some((previous, hdr)),
+                ..Default::default()
+            },
+        );
+        cm.on_surface_leaves_output(&surface, &right);
+        let (identity, restored) = cm.current_preferred(&surface).unwrap();
+        assert_ne!(identity, previous);
+        assert!(params_match(&restored, &srgb_params()));
+        cm.on_surface_leaves_output(&surface, &right);
+        cm.on_surface_leaves_output(&surface, &left);
+        assert_eq!(cm.current_preferred(&surface).unwrap().0, identity);
+    }
+
     #[test]
     fn additional_feedback_preserves_current_preferred_description() {
         use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;

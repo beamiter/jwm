@@ -640,6 +640,30 @@ impl XwmProperties<'_> {
 // their adapters and all ICCCM/EWMH translations on the same path.
 macro_rules! delegate_surface_properties {
     () => {
+        fn get_wm_state(&self, win: WindowId) -> Result<i64, BackendError> {
+            use crate::backend::api::{ICCCM_ICONIC_STATE, ICCCM_NORMAL_STATE};
+            Ok(i64::from(
+                if self.has_net_wm_state_flag(win, NetWmState::Hidden)? {
+                    ICCCM_ICONIC_STATE
+                } else {
+                    ICCCM_NORMAL_STATE
+                },
+            ))
+        }
+        fn set_wm_state(&self, win: WindowId, state: i64) -> Result<(), BackendError> {
+            self.set_net_wm_state_flag(
+                win,
+                NetWmState::Hidden,
+                state == i64::from(crate::backend::api::ICCCM_ICONIC_STATE),
+            )
+        }
+        fn has_net_wm_state_flag(
+            &self,
+            win: WindowId,
+            flag: NetWmState,
+        ) -> Result<bool, BackendError> {
+            Ok(self.with_property_state(|state| state.has_window_net_state(win, flag)))
+        }
         fn get_window_types(&self, win: WindowId) -> Vec<WindowType> {
             self.with_property_state(|state| state.policy_window_types(win))
         }

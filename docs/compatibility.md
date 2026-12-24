@@ -19,6 +19,10 @@ workspace previews using the desktop's shared panel layout and hit targets.
 They also run the same window-policy smoke scenario as the X11 hosts. For
 physical monitor changes with wlr-output-management, use DRM/KMS.
 
+The native Wayland session drives one DRM card at a time. See
+[output layout](output-layout.md#connecting-and-disconnecting-displays)
+for card selection, hotplug and scaling behavior.
+
 The experimental `wayland-x11` backend refuses new `ext-session-lock-v1`
 requests with `finished`. Its pinned Smithay host backend exposes only the
 window ID for `PresentCompleted`, discarding the presentation serial and mode;
@@ -28,9 +32,15 @@ existing lock. Native host presentation validation remains required before
 re-enabling this capability.
 
 Native xdg fullscreen and minimize requests use the shared window policy, as do
-XWayland fullscreen, minimize and activation requests. Fullscreen uses the
-window's current monitor; the optional xdg output hint is not applied. Activation
-can reveal another tag or restore a minimized window, and xdg activation keeps
+XWayland fullscreen, minimize and activation requests. An xdg client or
+wlr-foreign-toplevel taskbar can request fullscreen on a specific output.
+For a focused, visible application, JWM moves the window to the destination's
+active tags and keeps focus there. Leaving fullscreen restores the window
+on that monitor. Background windows, locked monitors, and missing, disabled
+or ambiguous outputs fall back to fullscreen on the window's own monitor.
+Native set/unset requests receive a configure even when the state stays the same.
+
+Activation can reveal another tag or restore a minimized window, and xdg activation keeps
 the existing ten-second token freshness check. A token a client mints must
 carry an input serial on JWM's seat that is no older than the latest keyboard
 focus change (a key press or click in the focused app, or a click on a
@@ -46,7 +56,7 @@ that area and no gaps. What each protocol can express differs:
 | Protocol | Maximize support |
 | --- | --- |
 | Native X11 and XWayland | `_NET_WM_STATE_MAXIMIZED_VERT` and `_HORZ` are independent. One message naming both is a single request. Pager requests (`data[3] == 2`) may promote a tiled window. Application and unspecified requests (0/1) cannot. A client may change geometry along a free axis |
-| xdg-shell | Both axes only; `Maximized` is reported only while both are set, and every set/unset request gets exactly one configure, a refused one included |
+| xdg-shell | Clients request both axes together. JWM reports `Maximized` only while both are set. Even refused requests receive a configure. One configure can answer multiple pending requests |
 | wlr-foreign-toplevel | Both axes; taskbar set/unset requests go through the same policy and are treated as pager/user origin (may promote a tiled window), and managed XWayland windows are listed and accept them too |
 
 A maximize that an application requests, or that a window
@@ -65,14 +75,18 @@ pipeline and unmaximize in place. See
 
 Native xdg-shell clients publish minimum and maximum sizes on commit. JWM
 advertises fullscreen, minimize and, where allowed, maximize through xdg-shell
-capabilities. XWayland clients keep their ICCCM size increments, aspect ratios,
+capabilities. Clients using xdg-shell version 6 or later receive the suspended
+state when minimized and leave it when restored.
+XWayland clients keep their ICCCM size increments, aspect ratios,
 focus and urgency hints. Both X11 paths also import the initial sticky,
 skip-taskbar, skip-pager and demands-attention states.
 
 An xdg toplevel can withdraw its buffer and map again with the same role.
 JWM answers the next bufferless commit with a fresh configure and returns
-the window to policy once its new buffer arrives. A late configure from the
-previous mapping cannot satisfy that handshake.
+the window to policy once its new buffer arrives. The previous title, app ID,
+size constraints and window modes are discarded. The taskbar gets a new
+handle. Requests for maximize, fullscreen or minimize made before the new
+buffer arrives take effect through the usual policy after remapping.
 
 Wayland pointer and touch input follows committed surface regions. An empty
 region lets the next surface receive the event. A click on a subsurface can
