@@ -1394,6 +1394,65 @@ fn quote_schema() -> Value {
     json!({"type": "string", "minLength": 1, "maxLength": MAX_QUOTE_BYTES})
 }
 
+#[derive(Deserialize)]
+struct StreamChunk {
+    model: String,
+    #[serde(default)]
+    response: String,
+    #[serde(default)]
+    done: bool,
+}
+
+fn parse_stream_chunk(line: &str) -> Result<StreamChunk, GenerationError> {
+    serde_json::from_str(line).map_err(|_| GenerationError::InvalidOutput)
+}
+
+pub(crate) fn parse_citation_markers(text: &str, max_source_id: u32) -> (Vec<u32>, Vec<u32>) {
+    let mut verified = BTreeSet::new();
+    let mut unverified = BTreeSet::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b']' && j - start <= 24 {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b']' {
+                let inner = &text[start..j];
+                let mut valid_group = !inner.is_empty();
+                let mut numbers = Vec::new();
+                for part in inner.split([',', '，']) {
+                    let trimmed = part.trim();
+                    if let Ok(num) = trimmed.parse::<u32>() {
+                        numbers.push(num);
+                    } else {
+                        valid_group = false;
+                        break;
+                    }
+                }
+                if valid_group {
+                    for num in numbers {
+                        if num >= 1 && num <= max_source_id {
+                            verified.insert(num);
+                        } else {
+                            unverified.insert(num);
+                        }
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (
+        verified.into_iter().collect(),
+        unverified.into_iter().collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1604,63 +1663,4 @@ mod tests {
             parse_stream_chunk(r#"{"model":"qwen3:8b","response":"","done":true}"#).unwrap();
         assert!(final_chunk.done);
     }
-}
-
-#[derive(Deserialize)]
-struct StreamChunk {
-    model: String,
-    #[serde(default)]
-    response: String,
-    #[serde(default)]
-    done: bool,
-}
-
-fn parse_stream_chunk(line: &str) -> Result<StreamChunk, GenerationError> {
-    serde_json::from_str(line).map_err(|_| GenerationError::InvalidOutput)
-}
-
-pub(crate) fn parse_citation_markers(text: &str, max_source_id: u32) -> (Vec<u32>, Vec<u32>) {
-    let mut verified = BTreeSet::new();
-    let mut unverified = BTreeSet::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            let start = i + 1;
-            let mut j = start;
-            while j < bytes.len() && bytes[j] != b']' && j - start <= 24 {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b']' {
-                let inner = &text[start..j];
-                let mut valid_group = !inner.is_empty();
-                let mut numbers = Vec::new();
-                for part in inner.split([',', '，']) {
-                    let trimmed = part.trim();
-                    if let Ok(num) = trimmed.parse::<u32>() {
-                        numbers.push(num);
-                    } else {
-                        valid_group = false;
-                        break;
-                    }
-                }
-                if valid_group {
-                    for num in numbers {
-                        if num >= 1 && num <= max_source_id {
-                            verified.insert(num);
-                        } else {
-                            unverified.insert(num);
-                        }
-                    }
-                }
-                i = j + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    (
-        verified.into_iter().collect(),
-        unverified.into_iter().collect(),
-    )
 }

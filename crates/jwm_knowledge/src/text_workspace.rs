@@ -535,7 +535,7 @@ pub(crate) fn saved_source(
     let unavailable = || TextWorkspaceError::Unavailable(SourceUnavailable::Unverified);
     let (path, identity) = store
         .document_binding(space, document_id)?
-        .ok_or_else(&unavailable)?;
+        .ok_or_else(unavailable)?;
     let root = store
         .roots(space)?
         .into_iter()
