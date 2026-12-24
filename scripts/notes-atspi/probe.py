@@ -175,7 +175,7 @@ def xdo(*args, env, timeout=3):
                           timeout=timeout, env=env)
 
 
-def keyboard_results(atspi, current, window, send):
+def keyboard_results(atspi, current, window, send, transport_error):
     """Drive real keys. Use AT-SPI only as an observation channel."""
     roles = atspi.Role
     fields = {roles.ENTRY, roles.TEXT, roles.DOCUMENT_TEXT}
@@ -188,16 +188,54 @@ def keyboard_results(atspi, current, window, send):
         if not wait(predicate, 5):
             raise ProbeError(failure)
 
+    def tree(check):
+        return conflict_tree_snapshot(current, check, transport_error)
+
     def focus(label, accepted):
-        node = named(current(), label, accepted)
-        return node is not None and node.get_state_set().contains(atspi.StateType.FOCUSED)
+        def sample(root):
+            node = named(root, label, accepted, fresh=True)
+            return node is not None and node.get_state_set().contains(atspi.StateType.FOCUSED)
+        return tree(sample)
+
+    def actionable(node):
+        if node is None:
+            return False
+        api = node.get_action_iface()
+        if api is None:
+            return False
+        count = api.get_n_actions()
+        if not 0 <= count <= 16:
+            raise ProbeError("invalid-action-count")
+        return sum(api.get_action_name(i).casefold() in ACTION_NAMES
+                   for i in range(count)) == 1
 
     require(lambda: focus(EDITOR, fields), "initial-editor-not-focused")
     if named(current(), result(23), buttons) is not None:
         raise ProbeError("last-result-initially-visible")
     send("key", "ctrl+f")
     require(lambda: focus(SEARCH, fields), "keyboard-search-not-focused")
+    # Before typing, require the nonmatching result to exist as a Button.
+    # The editor title alone and target 00 alone are not evidence that
+    # the asynchronous filtered generation has finished publishing.
+    require(lambda: tree(lambda root: actionable(named(root, INITIAL, buttons, fresh=True))),
+            "keyboard-initial-result-not-actionable")
     send("type", "--", "JWM Keys")
+    phase = "预览 · 正在核对…"
+    requested = {INITIAL: buttons, result(0): buttons,
+                 SEARCH: fields, phase: {roles.LABEL, roles.STATIC}}
+
+    def settled(root):
+        hits = named_many(root, requested, fresh=True)
+        search = hits.get(SEARCH)
+        return (INITIAL not in hits and phase not in hits
+                and actionable(hits.get(result(0)))
+                and search is not None
+                and search.get_state_set().contains(atspi.StateType.FOCUSED))
+
+    require(lambda: tree(settled), "keyboard-filtered-results-not-ready")
+    print(json.dumps({"phase": "keyboard-filtered-results-ready",
+                      "initial_button_absent": True, "target_00_actionable": True,
+                      "search_focused": True, "preview_absent": True}))
     for key, index in (("Down", 0), ("Down", 1), ("Up", 0)):
         send("key", key)
         require(lambda: focus(result(index), buttons), f"keyboard-result-{index:02}-not-focused")
@@ -556,7 +594,8 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
 
             check = None
             if keyboard:
-                check = lambda *a: keyboard_results(*a, send)
+                from gi.repository import GLib
+                check = lambda *a: keyboard_results(*a, send, GLib.Error)
             elif gap_error is not None:
                 check = lambda *a: clipped_gap(*a, send, gap_error)
             elif conflict:

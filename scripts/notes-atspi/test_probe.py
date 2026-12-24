@@ -301,5 +301,104 @@ class TestClippedGap(unittest.TestCase):
             self.run_fixture(scale=2)
 
 
+class TestKeyboardReadiness(unittest.TestCase):
+    def fixture(self, stall=False, missing_initial=False, no_action=False, wrong_focus=False):
+        from unittest.mock import patch
+        clock = 0.0
+        title = probe.INITIAL
+        actions = []
+        editor = Node(probe.EDITOR, Role.DOCUMENT_TEXT, focused=True)
+        search = Node(probe.SEARCH, Role.ENTRY)
+        initial = Node(probe.INITIAL, Role.PUSH_BUTTON, action=lambda: True)
+        targets = [Node(f"JWM Keys target {i:02}", Role.PUSH_BUTTON, action=lambda: True)
+                   for i in (0, 1, 23)]
+        phase = Node("预览 · 正在核对…", Role.LABEL)
+        typed = False
+        saw_filtered = False
+        exposed_last = False
+        atspi = SimpleNamespace(Role=Role, StateType=SimpleNamespace(FOCUSED=1))
+        if no_action:
+            targets[0].action = None
+
+        def current():
+            nonlocal saw_filtered
+            rows = targets[:2]
+            if typed and not stall and clock >= .3:
+                saw_filtered = True
+                if wrong_focus:
+                    search.focused = False
+            elif typed and clock >= .1 and not stall:
+                rows = [phase]
+            else:
+                rows = ([] if missing_initial else [initial]) + rows
+            if exposed_last:
+                rows = [targets[2]]
+            return Node(children=[editor, search, *rows])
+
+        def focus(node):
+            for n in [editor, search, initial, *targets]:
+                n.focused = n is node
+
+        def send(*argv):
+            nonlocal typed, exposed_last, title
+            actions.append(argv)
+            if argv == ("type", "--", "JWM Keys"):
+                typed = True
+            elif argv == ("key", "ctrl+f"):
+                focus(search)
+            elif argv == ("key", "Down"):
+                if saw_filtered:
+                    focus(targets[1] if targets[0].focused else targets[0])
+            elif argv == ("key", "Up"):
+                if search.focused:
+                    exposed_last = True
+                    focus(targets[2])
+                else:
+                    focus(targets[0])
+            elif argv == ("key", "Escape"):
+                focus(editor)
+            elif argv == ("key", "Return"):
+                title = targets[2].name
+                focus(editor)
+            else:
+                self.fail(f"unexpected key {argv!r}")
+
+        def sleep(seconds):
+            nonlocal clock
+            clock += seconds
+
+        with patch.object(probe.time, "monotonic", lambda: clock), patch.object(probe.time, "sleep", sleep):
+            try:
+                outcome = probe.keyboard_results(atspi, current, lambda expected: title == expected, send, OSError)
+            except probe.ProbeError as error:
+                outcome = str(error)
+        return outcome, actions
+
+    def test_filtered_generation_precedes_original_key_sequence(self):
+        result, actions = self.fixture()
+        self.assertEqual(result, "notes-keyboard-down-up-escape-reveal-and-enter-observed")
+        self.assertEqual(actions, [("key", "ctrl+f"), ("type", "--", "JWM Keys"),
+                                  ("key", "Down"), ("key", "Down"), ("key", "Up"),
+                                  ("key", "Escape"), ("key", "ctrl+f"),
+                                  ("key", "Up"), ("key", "Return")])
+
+    def test_unchanged_unfiltered_tree_does_not_admit_key(self):
+        result, actions = self.fixture(stall=True)
+        self.assertEqual(result, "keyboard-filtered-results-not-ready")
+        self.assertEqual(actions, [("key", "ctrl+f"), ("type", "--", "JWM Keys")])
+
+    def test_missing_initial_button_rejected(self):
+        result, actions = self.fixture(missing_initial=True)
+        self.assertEqual(result, "keyboard-initial-result-not-actionable")
+        self.assertEqual(actions, [("key", "ctrl+f")])
+
+    def test_nonactionable_or_unfocused_filtered_tree_rejected(self):
+        for kwargs in ({"no_action": True}, {"wrong_focus": True}):
+            with self.subTest(**kwargs):
+                result, actions = self.fixture(**kwargs)
+                self.assertEqual(result, "keyboard-filtered-results-not-ready")
+                self.assertEqual(actions, [("key", "ctrl+f"), ("type", "--", "JWM Keys")])
+
+
 if __name__ == "__main__":
     unittest.main()
