@@ -365,6 +365,7 @@ pub(crate) struct Viewer {
     pub(crate) gallery: gallery::Gallery,
     shown_version: Option<FileVersion>,
     crop: Option<crop::Selection>,
+    picture_reply: Option<crate::picture_capture::CaptureReply>,
     crop_export: Option<CropExport>,
     crop_notice: Option<String>,
     generation: u64,
@@ -404,6 +405,7 @@ impl Viewer {
             gallery: gallery::Gallery::new(),
             shown_version: None,
             crop: None,
+            picture_reply: None,
             crop_export: None,
             crop_notice: None,
             generation: 0,
@@ -422,6 +424,44 @@ impl Viewer {
         this.open(paths);
         this
     }
+    pub(crate) fn new_capture(
+        path: PathBuf,
+        reply: crate::picture_capture::CaptureReply,
+    ) -> Result<Self, String> {
+        let (_, version) = open_image_file(&path)?;
+        if version.cache_key_bytes() != reply.version() {
+            return Err(CHANGED_IMAGE.into());
+        }
+        let mut viewer = Self::new(Vec::new());
+        viewer.paths = vec![path].into();
+        viewer.picture_reply = Some(reply);
+        viewer.load_checked(false, Some(version));
+        Ok(viewer)
+    }
+
+    pub(crate) fn picture_capture(&self) -> bool {
+        self.picture_reply.is_some()
+    }
+
+    pub(crate) fn send_picture_region(&mut self) -> Result<(), String> {
+        use jwm_knowledge::image_anchors::{ImageFrame, ImageRegion, ImageSelection};
+        let (w, h) = self.image_extent().ok_or("图片尚未载入。")?;
+        let pixels = self.crop.as_ref().ok_or("请选择图片区域。")?.pixels;
+        let frame = ImageFrame::new(w, h).ok_or("图片尺寸无效。")?;
+        let right = pixels.x.checked_add(pixels.width).ok_or("区域无效。")?;
+        let bottom = pixels.y.checked_add(pixels.height).ok_or("区域无效。")?;
+        let region = ImageRegion::new(pixels.x, pixels.y, right, bottom).ok_or("区域无效。")?;
+        let reply = self
+            .picture_reply
+            .as_mut()
+            .ok_or("没有 Picture 引用请求。")?;
+        let path = self.paths.get(self.index).ok_or("图片路径无效。")?;
+        let (_, version) = open_image_file(path)?;
+        if self.shown_version != Some(version) || version.cache_key_bytes() != reply.version() {
+            return Err(CHANGED_IMAGE.into());
+        }
+        reply.send(frame, ImageSelection::Region(region))
+    }
     pub(crate) fn set_region_wake(&mut self, wake: RegionWake) {
         self.region_wake = Some(wake.clone());
         if let Some(regions) = &mut self.regions {
@@ -429,7 +469,7 @@ impl Viewer {
         }
     }
     pub fn open(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
+        if paths.is_empty() || self.picture_capture() {
             return;
         }
         self.cache.clear();
@@ -547,6 +587,11 @@ impl Viewer {
         self.load_checked(scan, None);
     }
     fn load_checked(&mut self, scan: bool, expected: Option<FileVersion>) {
+        if let Some(reply) = &self.picture_reply
+            && (scan || expected.is_none_or(|version| version.cache_key_bytes() != reply.version()))
+        {
+            return;
+        }
         let Some(path) = self.paths.get(self.index).cloned() else {
             return;
         };
@@ -794,7 +839,9 @@ impl Viewer {
                     tiles
                 });
                 self.shown_version = version;
-                if let (Some(path), Some(version)) = (self.paths.get(self.index), version) {
+                if !self.picture_capture()
+                    && let (Some(path), Some(version)) = (self.paths.get(self.index), version)
+                {
                     jwm_content_recent::publish(
                         path.clone(),
                         jwm_content_recent::Kind::Image,
@@ -806,6 +853,9 @@ impl Viewer {
                 self.flip_y = false;
                 self.fit = true;
                 self.pan = (0., 0.);
+                if self.picture_capture() {
+                    self.toggle_crop();
+                }
             }
             Err(error) => {
                 self.message = format!("无法打开图片\n{error}\n← → 切换或 Ctrl+O 打开其他图片");
@@ -1029,7 +1079,8 @@ impl Viewer {
         }
         self.crop.as_ref().map(|selection| {
             let (width, height) = self.crop_plan(selection.pixels).dimensions();
-            format!("裁剪 {width} × {height} · 拖动选区 · 方向键移动 · Shift+方向键调整 · Enter 另存 · Esc 取消")
+            let action = if self.picture_capture() { "发送引用" } else { "另存" };
+            format!("裁剪 {width} × {height} · 拖动选区 · 方向键移动 · Shift+方向键调整 · Enter {action} · Esc 取消")
         })
     }
 
@@ -1439,6 +1490,100 @@ mod tests {
             .is_err()
         );
         assert!(validate_pixel_working_set(1, 1, u64::MAX, Rgb8, Orientation::Rotate90).is_err());
+    }
+
+    #[test]
+    fn picture_capture_selects_oriented_region_and_refuses_replacement() {
+        use crate::picture_capture::{CaptureReply, MAX_REPLY, parse_reply, version_text};
+        use jwm_knowledge::image_anchors::{ImageFrame, ImageRegion, ImageSelection};
+        use std::{
+            os::{fd::IntoRawFd, unix::net::UnixDatagram},
+            time::{Duration, Instant},
+        };
+        let dir = std::env::temp_dir().join(format!("jwm-picture-capture-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("oriented.jpg");
+        let other = dir.join("other.jpg");
+        let jpeg =
+            include_bytes!("../../jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg");
+        fs::write(&path, jpeg).unwrap();
+        fs::write(&other, jpeg).unwrap();
+        let version = FileVersion::from(&fs::metadata(&path).unwrap()).cache_key_bytes();
+        let (receive, send) = UnixDatagram::pair().unwrap();
+        receive
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let args = [
+            "--knowledge-capture".into(),
+            send.into_raw_fd().to_string().into(),
+            version_text(version).into(),
+            "--".into(),
+            path.clone().into_os_string(),
+        ];
+        let (reply, _) = CaptureReply::parse(&args).unwrap();
+        let mut viewer = Viewer::new_capture(path.clone(), reply).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while viewer.loading() && Instant::now() < deadline {
+            viewer.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!viewer.loading());
+        assert_eq!(viewer.image_extent(), Some((32, 64)));
+        assert!(viewer.cropping());
+        assert_eq!(viewer.paths.as_ref(), std::slice::from_ref(&path));
+        viewer.open(vec![other]);
+        assert_eq!(viewer.paths.as_ref(), std::slice::from_ref(&path));
+        viewer.crop_nudge((1, 0), false);
+        viewer.crop_nudge((0, 1), false);
+        viewer.crop_nudge((1, 0), true);
+        viewer.send_picture_region().unwrap();
+        let mut bytes = [0; MAX_REPLY + 1];
+        let count = receive.recv(&mut bytes).unwrap();
+        assert_eq!(
+            parse_reply(&bytes[..count], version).unwrap(),
+            (
+                ImageFrame::new(32, 64).unwrap(),
+                ImageSelection::Region(ImageRegion::new(9, 17, 26, 49).unwrap())
+            )
+        );
+        assert!(viewer.send_picture_region().is_err());
+        // Replacement after display is rejected even with identical pixels,
+        // before a fresh private endpoint has ever sent a reply.
+        let (receive2, send2) = UnixDatagram::pair().unwrap();
+        receive2.set_nonblocking(true).unwrap();
+        let args = [
+            "--knowledge-capture".into(),
+            send2.into_raw_fd().to_string().into(),
+            version_text(version).into(),
+            "--".into(),
+            path.clone().into_os_string(),
+        ];
+        let (reply2, _) = CaptureReply::parse(&args).unwrap();
+        let mut untouched = Viewer::new_capture(path.clone(), reply2).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while untouched.loading() && Instant::now() < deadline {
+            untouched.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(untouched.cropping());
+        fs::rename(&path, dir.join("old.jpg")).unwrap();
+        fs::write(&path, jpeg).unwrap();
+        assert_eq!(untouched.send_picture_region(), Err(CHANGED_IMAGE.into()));
+        assert_eq!(
+            receive2.recv(&mut bytes).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let (_receive3, send3) = UnixDatagram::pair().unwrap();
+        let args = [
+            "--knowledge-capture".into(),
+            send3.into_raw_fd().to_string().into(),
+            version_text(version).into(),
+            "--".into(),
+            path.clone().into_os_string(),
+        ];
+        let (reply3, _) = CaptureReply::parse(&args).unwrap();
+        assert!(Viewer::new_capture(path, reply3).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

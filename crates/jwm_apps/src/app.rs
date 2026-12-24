@@ -101,6 +101,7 @@ enum Action {
     History,
     Attach,
     CaptureVideo,
+    CapturePicture,
     HistoryPick(usize),
     HistoryRestore(usize),
     KeepConflictCopy,
@@ -180,6 +181,7 @@ enum PickerMode {
     Images,
     Attachment,
     VideoCitation,
+    PictureCitation,
     Template,
     Save(bool),
     CropExport,
@@ -292,6 +294,15 @@ impl App {
         Ok(Self::with_document(document))
     }
 
+    pub(crate) fn new_picture_capture(
+        path: PathBuf,
+        reply: crate::picture_capture::CaptureReply,
+    ) -> Result<Self, String> {
+        Ok(Self::with_document(Document::Image(Box::new(
+            Viewer::new_capture(path, reply)?,
+        ))))
+    }
+
     pub(crate) fn new_scoped(
         scope: crate::notes_scope::NotebookScope,
         path: Option<PathBuf>,
@@ -326,6 +337,9 @@ impl App {
     pub fn title(&self) -> String {
         match &self.document {
             Document::Notes(n) => format!("{} — JWM 备忘录", n.title()),
+            Document::Image(v) if v.picture_capture() => {
+                format!("{} — JWM Picture 引用", v.title())
+            }
             Document::Image(v) => format!("{} — JWM 图片查看器", v.title()),
         }
     }
@@ -694,7 +708,11 @@ impl App {
                     tools.push((
                         Icon::Export,
                         Action::ExportCrop,
-                        "另存裁剪 PNG (Enter)",
+                        if v.picture_capture() {
+                            "发送图片引用 (Enter)"
+                        } else {
+                            "另存裁剪 PNG (Enter)"
+                        },
                         v.can_export_crop(),
                     ));
                 }
@@ -705,6 +723,20 @@ impl App {
                     v.can_inspect_image(),
                 ));
             }
+        }
+        if matches!(&self.document, Document::Image(viewer) if viewer.picture_capture()) {
+            tools.retain(|(_, action, _, _)| {
+                matches!(
+                    action,
+                    Action::ZoomIn
+                        | Action::ZoomOut
+                        | Action::Fit
+                        | Action::Actual
+                        | Action::Crop
+                        | Action::ExportCrop
+                        | Action::Fullscreen
+                )
+            });
         }
         for (i, (icon, action, label, enabled)) in tools.into_iter().enumerate() {
             self.button(
@@ -1191,6 +1223,7 @@ impl App {
                     PickerMode::Images => "打开图片",
                     PickerMode::Attachment => "插入笔记本附件",
                     PickerMode::VideoCitation => "选择已收录的 Video 文件",
+                    PickerMode::PictureCitation => "选择已收录的 Picture 文件",
                     PickerMode::Template => "从只读模板新建笔记",
                     PickerMode::CropExport => "另存裁剪 PNG",
                     PickerMode::Save(_) => "导出 / 另存为文本文件",
@@ -1687,6 +1720,14 @@ impl App {
                     }
                 }
             }
+            PickerMode::PictureCitation => {
+                if let Document::Notes(notes) = &mut self.document {
+                    match notes.capture_picture_citation(path) {
+                        Ok(()) => self.focus = Focus::Editor,
+                        Err(error) => self.show_save_error(error),
+                    }
+                }
+            }
             PickerMode::Notes => {
                 self.effects.push(Effect::OpenNote(path));
             }
@@ -1771,6 +1812,36 @@ impl App {
     }
 
     fn action(&mut self, action: Action) {
+        if matches!(&self.document, Document::Image(viewer) if viewer.picture_capture()) {
+            if !matches!(
+                action,
+                Action::Minimize
+                    | Action::Maximize
+                    | Action::Fullscreen
+                    | Action::Close
+                    | Action::ZoomIn
+                    | Action::ZoomOut
+                    | Action::Fit
+                    | Action::Actual
+                    | Action::Crop
+                    | Action::ExportCrop
+                    | Action::Cancel
+                    | Action::Accept
+                    | Action::Discard
+            ) {
+                return;
+            }
+            if action == Action::ExportCrop {
+                let Document::Image(viewer) = &mut self.document else {
+                    unreachable!()
+                };
+                match viewer.send_picture_region() {
+                    Ok(()) => self.effects.push(Effect::Close),
+                    Err(error) => self.error(error),
+                }
+                return;
+            }
+        }
         if let Action::Note(path, generation) = &action
             && !matches!(&self.document, Document::Notes(n)
                 if n.current_rows() == Some(*generation) && n.rows.iter().any(|(p, _)| p == path))
@@ -2003,6 +2074,7 @@ impl App {
             Action::CaptureField => (),
             Action::Attach => self.picker(PickerMode::Attachment),
             Action::CaptureVideo => self.picker(PickerMode::VideoCitation),
+            Action::CapturePicture => self.picker(PickerMode::PictureCitation),
             Action::History => {
                 if let Document::Notes(notes) = &mut self.document {
                     match notes.history_view() {
@@ -2718,6 +2790,12 @@ impl App {
     ) {
         self.caret = true;
         self.next_blink = Instant::now() + Duration::from_millis(500);
+        if matches!(&self.document, Document::Image(v) if v.picture_capture())
+            && event.logical_key == Key::Named(NamedKey::Escape)
+        {
+            self.action(Action::Close);
+            return;
+        }
         if mods.control_key()
             && !mods.alt_key()
             && !mods.super_key()
@@ -3376,7 +3454,11 @@ impl Picker {
                     Ok(kind) if !kind.is_symlink() => kind.is_dir(),
                     _ => path.is_dir(),
                 };
-                if !is_dir && matches!(self.mode, PickerMode::Images) && !crate::image_path(&path) {
+                if !is_dir
+                    && (matches!(self.mode, PickerMode::Images) && !crate::image_path(&path)
+                        || matches!(self.mode, PickerMode::PictureCitation)
+                            && !jwm_knowledge::image_workspace::supports_image(&path))
+                {
                     return None;
                 }
                 let name = entry.file_name();

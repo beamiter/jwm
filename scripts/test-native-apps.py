@@ -1594,9 +1594,82 @@ def main():
                 key("1")
                 wait(lambda: color_bounds(oriented_window) == (160, 260),
                      "EXIF orientation did not set the actual-size JPEG bounds")
+                # A private citation window must not be forwarded to the
+                # existing ordinary Picture instance. Exercise real rendered
+                # pixels and actual key input before reading the bounded reply.
+                import json
+                import socket
+                import struct
+
+                stat = jpeg.stat()
+                version = struct.pack("<7Q", stat.st_dev, stat.st_ino, stat.st_size,
+                                      *divmod(stat.st_mtime_ns, 10**9),
+                                      *divmod(stat.st_ctime_ns, 10**9)).hex()
+
+                def private_picture():
+                    receive, send = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+                    receive.settimeout(2)
+                    try:
+                        child = subprocess.Popen(
+                            [str(binary_dir / "jwm-image-viewer"), "--knowledge-capture",
+                             str(send.fileno()), version, "--", str(jpeg)],
+                            pass_fds=(send.fileno(),), env=env, stdout=log, stderr=log)
+                        processes.append(child)
+                        return child, receive
+                    except BaseException:
+                        receive.close()
+                        raise
+                    finally:
+                        send.close()
+
+                citation, receipt = private_picture()
+                with receipt:
+                    citation_window = window("oriented.jpg.*JWM Picture 引用")
+                    assert citation_window != oriented_window and oriented.poll() is None
+                    focus(citation_window)
+                    wait(lambda: max(abs(a - b) for a, b in
+                                     zip(center_color(citation_window), (241, 18, 30))) <= 4,
+                         "Picture citation did not draw the selected oriented JPEG")
+                    key("Right", "Down", "shift+Right")
+                    key("Return")
+                    reply = json.loads(receipt.recv(2049))
+                    assert reply == {
+                        "protocol": 1, "source_version": version,
+                        "frame": {"width": 160, "height": 260},
+                        "selection": {"region": {"left": 41, "top": 66, "right": 122, "bottom": 196}},
+                    }, reply
+                    wait(lambda: citation.poll() is not None, "Private Picture did not close after send")
+                    assert citation.returncode == 0 and oriented.poll() is None
+                cancelled, receipt = private_picture()
+                with receipt:
+                    focus(window("oriented.jpg.*JWM Picture 引用"))
+                    key("Escape")
+                    wait(lambda: cancelled.poll() is not None, "Private Picture cancellation did not close")
+                    receipt.setblocking(False)
+                    try:
+                        packet = receipt.recv(2049)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        raise AssertionError(f"Cancelled Picture sent a packet: {packet!r}")
+                assert oriented.poll() is None
                 close_button(oriented_window)
                 wait(lambda: oriented.poll() is not None, "JPEG viewer did not close")
-                print("Viewer opaque JPEG color and EXIF orientation at actual size: PASS", flush=True)
+                original = jpeg.read_bytes()
+                jpeg.rename(images / "held-oriented.jpg")
+                jpeg.write_bytes(original)
+                stale, receipt = private_picture()
+                with receipt:
+                    wait(lambda: stale.poll() is not None, "Replaced Picture capture did not fail")
+                    assert stale.returncode != 0
+                    receipt.setblocking(False)
+                    try:
+                        packet = receipt.recv(2049)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        raise AssertionError(f"Stale Picture sent a packet: {packet!r}")
+                print("Viewer opaque JPEG color, EXIF orientation and isolated Picture citation: PASS", flush=True)
 
                 log.flush()
                 contents = (work / "apps.log").read_text()

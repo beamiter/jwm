@@ -12,13 +12,32 @@ mod find;
 mod host;
 pub mod notes;
 mod notes_scope;
+mod picture_capture;
 mod preview;
 mod theme;
 mod ui;
 pub mod viewer;
 
 pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
-    let launch = match parse_launch(notes, std::env::args_os().skip(1)) {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if !notes
+        && arguments
+            .first()
+            .is_some_and(|arg| arg == "--knowledge-capture")
+    {
+        let result = picture_capture::CaptureReply::parse(&arguments)
+            .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+            .and_then(|(reply, path)| host::run(id, false, vec![path], None, None, Some(reply)));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{name}: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let launch = match parse_launch(notes, arguments) {
         Ok(launch) => launch,
         Err(error) => {
             eprintln!("{name}: {error}");
@@ -46,7 +65,7 @@ pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
             .as_deref()
             .map(notes_scope::NotebookScope::open)
             .transpose()?;
-        host::run(id, notes, paths, scope, verification)
+        host::run(id, notes, paths, scope, verification, None)
     })();
     match result {
         Ok(()) => ExitCode::SUCCESS,

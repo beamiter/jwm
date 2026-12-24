@@ -738,6 +738,12 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                         None,
                     ),
                     command(
+                        Action::CapturePicture,
+                        "插入 Picture 区域引用",
+                        &["picture", "image", "citation", "图片", "区域"],
+                        None,
+                    ),
+                    command(
                         Action::Search,
                         "搜索笔记本",
                         &["search", "find", "搜索"],

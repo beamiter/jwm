@@ -8,6 +8,8 @@ mod knowledge_index;
 #[path = "notes_productivity.rs"]
 mod productivity;
 pub(crate) use productivity::EvidenceTemplate;
+#[path = "notes_picture.rs"]
+mod picture;
 #[path = "notes_search.rs"]
 mod search;
 #[path = "notes_storage.rs"]
@@ -489,10 +491,11 @@ enum AttachmentResult {
     Imported(String, String),
     Opened(AttachmentPreview),
     VideoCitation(String),
+    PictureCitation(String),
 }
 struct AttachmentWorker {
     target: AttachmentTarget,
-    video_capture: bool,
+    citation_capture: bool,
     result: Receiver<Result<AttachmentResult, String>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -941,8 +944,8 @@ impl Notes {
         }
         // A normal save of this exact immutable draft is not a draft switch.
         // Advance only our own capture's stamp, never one supplied externally.
-        let advance_video_stamp = self.attachment_active.as_ref().is_some_and(|active| {
-            active.video_capture
+        let advance_citation_stamp = self.attachment_active.as_ref().is_some_and(|active| {
+            active.citation_capture
                 && !active.cancelled.load(Ordering::Relaxed)
                 && active.target.stamp == version
                 && active.target.revision == self.editor.revision
@@ -980,7 +983,7 @@ impl Notes {
                 .expect("document")
                 .save(&self.editor.text)?;
         }
-        if advance_video_stamp
+        if advance_citation_stamp
             && let Some(active) = &mut self.attachment_active
             && let Some(document) = &self.document
         {
@@ -1175,9 +1178,35 @@ impl Notes {
             video::capture(&path, &draft, cursor, cancelled).map(AttachmentResult::VideoCitation)
         })?;
         if let Some(active) = &mut self.attachment_active {
-            active.video_capture = true;
+            active.citation_capture = true;
         }
         self.status = "请在 Video 中标记 A–B 并发送 · Esc 取消".into();
+        Ok(())
+    }
+
+    pub(crate) fn capture_picture_citation(&mut self, path: PathBuf) -> Result<(), SaveError> {
+        if !self.managed || self.search_wake.is_none() {
+            return Err(SaveError::Other(
+                "请在已打开的笔记本草稿中插入 Picture 区域。".into(),
+            ));
+        }
+        if self.attachment_active.is_some() {
+            return Err(SaveError::Other("另一个附件或片段任务仍在处理。".into()));
+        }
+        if self.editor.cursor != self.editor.anchor {
+            return Err(SaveError::Other("请定位插入点；不会覆盖所选正文。".into()));
+        }
+        let target = self.attachment_target()?;
+        let draft = self.editor.text.clone();
+        let cursor = target.cursor;
+        self.start_attachment(target, move |cancelled| {
+            picture::capture(&path, &draft, cursor, cancelled)
+                .map(AttachmentResult::PictureCitation)
+        })?;
+        if let Some(active) = &mut self.attachment_active {
+            active.citation_capture = true;
+        }
+        self.status = "请在 Picture 中选择区域并发送 · Esc 取消".into();
         Ok(())
     }
 
@@ -1287,7 +1316,7 @@ impl Notes {
             .map_err(|error| SaveError::Other(error.to_string()))?;
         self.attachment_active = Some(AttachmentWorker {
             target,
-            video_capture: false,
+            citation_capture: false,
             result,
             cancelled: flag,
         });
@@ -1330,6 +1359,11 @@ impl Notes {
                 self.editor.insert(&insertion);
                 self.edited();
                 self.status = "已插入 Video 片段 · Ctrl+Enter 打开".into();
+            }
+            Ok(AttachmentResult::PictureCitation(insertion)) => {
+                self.editor.insert(&insertion);
+                self.edited();
+                self.status = "已插入 Picture 区域 · Ctrl+Enter 打开".into();
             }
             Err(error) => self.attachment_error = Some(SaveError::Other(error)),
         }
@@ -3088,7 +3122,58 @@ mod tests {
                     Ok(AttachmentResult::VideoCitation(insertion))
                 })
                 .unwrap();
-            notes.attachment_active.as_mut().unwrap().video_capture = true;
+            notes.attachment_active.as_mut().unwrap().citation_capture = true;
+            ready
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
+        };
+        queue(&mut notes);
+        notes.editor.cursor = "笔".len();
+        notes.editor.anchor = notes.editor.cursor;
+        assert!(notes.poll_attachment());
+        assert_eq!(notes.editor.text, "笔记");
+        notes.editor.insert("草");
+        notes.edited();
+        queue(&mut notes);
+        assert!(notes.persist().unwrap());
+        assert!(notes.poll_attachment());
+        assert_eq!(notes.editor.text, format!("笔草{insertion}记"));
+        assert!(notes.dirty);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "笔草记");
+        assert!(!notes.poll_attachment());
+        notes.save().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&note).unwrap(),
+            format!("笔草{insertion}记")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn picture_citation_reply_uses_only_the_original_draft_and_caret() {
+        let dir = std::env::temp_dir().join(format!("jwm-picture-draft-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let note = dir.join("note.md");
+        std::fs::write(&note, "笔记").unwrap();
+        let mut notes = Notes::new(Some(note.clone())).unwrap();
+        notes.managed = true;
+        notes.directory = dir.clone();
+        let insertion =
+            jwm_markdown::references::excerpt_reference("abcdabcdabcdabcdabcdabcdabcdabcd")
+                .unwrap();
+        let (wake, ready) = mpsc::channel();
+        notes.set_search_wake(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        let queue = |notes: &mut Notes| {
+            let target = notes.attachment_target().unwrap();
+            let insertion = insertion.clone();
+            notes
+                .start_attachment(target, move |_| {
+                    Ok(AttachmentResult::PictureCitation(insertion))
+                })
+                .unwrap();
+            notes.attachment_active.as_mut().unwrap().citation_capture = true;
             ready
                 .recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap();

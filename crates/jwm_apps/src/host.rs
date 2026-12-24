@@ -72,6 +72,8 @@ struct Host {
     failure: Option<String>,
     requests: std::sync::mpsc::Receiver<OpenRequest>,
     files_display: Option<FilesDisplay>,
+    picture_reply: Option<crate::picture_capture::CaptureReply>,
+    picture_only: bool,
 }
 
 #[derive(Default)]
@@ -167,6 +169,7 @@ pub(crate) fn run(
     mut paths: Vec<PathBuf>,
     notebook: Option<NotebookScope>,
     verification: Option<NotesMemberVersion>,
+    picture_reply: Option<crate::picture_capture::CaptureReply>,
 ) -> Result<(), Error> {
     let expected = if let (Some(scope), Some(path)) = (&notebook, paths.first_mut()) {
         *path = scope.member_path(path)?;
@@ -187,7 +190,7 @@ pub(crate) fn run(
     let scoped_id = notebook.as_ref().map(|scope| scope.application_id(id));
     let mut flags = gio::ApplicationFlags::HANDLES_OPEN;
     let inherited_wayland = std::env::var_os("WAYLAND_SOCKET").is_some();
-    if notebook.is_some() && inherited_wayland {
+    if picture_reply.is_some() || notebook.is_some() && inherited_wayland {
         // The inherited socket number describes this process, not its compositor.
         flags |= gio::ApplicationFlags::NON_UNIQUE;
     }
@@ -264,6 +267,8 @@ pub(crate) fn run(
         failure: None,
         requests,
         files_display,
+        picture_only: picture_reply.is_some(),
+        picture_reply,
     };
     event_loop.run_app(&mut host)?;
     if let Some(error) = host.failure {
@@ -421,13 +426,23 @@ impl Host {
             }
             return Ok(());
         }
-        let mut app = match &self.notebook {
-            Some(scope) => App::new_scoped(
-                scope.clone(),
-                paths.into_iter().next(),
-                scoped_version.map(|version| version.cache_key_bytes()),
-            )?,
-            None => App::new(notes, paths)?,
+        let mut app = if self.picture_only {
+            let Some(reply) = self.picture_reply.take() else {
+                return Ok(());
+            };
+            let [path]: [PathBuf; 1] = paths
+                .try_into()
+                .map_err(|_| "Picture capture requires one source")?;
+            App::new_picture_capture(path, reply)?
+        } else {
+            match &self.notebook {
+                Some(scope) => App::new_scoped(
+                    scope.clone(),
+                    paths.into_iter().next(),
+                    scoped_version.map(|version| version.cache_key_bytes()),
+                )?,
+                None => App::new(notes, paths)?,
+            }
         };
         let identity = if notes {
             "org.jwm.Notes"
