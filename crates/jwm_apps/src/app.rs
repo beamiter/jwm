@@ -14,6 +14,7 @@ use crate::{
 };
 use gio::prelude::*;
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -223,6 +224,44 @@ struct Hit {
     action: Action,
     label: String,
 }
+/// Cache only a first-match lookup that was actually resolved against a
+/// finalized result generation. The reveal ordinal is not such a proof:
+/// keyboard navigation can assign it before resolving a new path.
+#[derive(Default)]
+struct ResultLookup {
+    resolved: RefCell<Option<(u64, PathBuf, usize)>>,
+}
+
+impl ResultLookup {
+    fn index(
+        &self,
+        rows: &[(PathBuf, String)],
+        generation: Option<u64>,
+        path: Option<&PathBuf>,
+    ) -> Option<usize> {
+        let (Some(generation), Some(path)) = (generation, path) else {
+            *self.resolved.borrow_mut() = None;
+            return None;
+        };
+        {
+            let cached = self.resolved.borrow();
+            if let Some((cached_generation, cached_path, index)) = cached.as_ref()
+                && *cached_generation == generation
+                && cached_path == path
+                && rows.get(*index).is_some_and(|(row, _)| row == path)
+            {
+                return Some(*index);
+            }
+        }
+        // Notes::publish_rows invalidates the generation on every publication,
+        // even if the query text hasn't changed. Resolve the first occurrence
+        // again on a new snapshot, path, or invalidated ordinal.
+        let index = rows.iter().position(|(row, _)| row == path);
+        *self.resolved.borrow_mut() = index.map(|index| (generation, path.clone(), index));
+        index
+    }
+}
+
 pub(crate) struct App {
     pub document: Document,
     pub effects: Vec<Effect>,
@@ -233,6 +272,7 @@ pub(crate) struct App {
     focus: Focus,
     result_path: Option<PathBuf>,
     result_index: Option<usize>,
+    result_lookup: ResultLookup,
     result_enter: bool,
     hits: Vec<Hit>,
     pub pointer: (f64, f64),
@@ -272,6 +312,7 @@ impl App {
             focus: Focus::Editor,
             result_path: None,
             result_index: None,
+            result_lookup: ResultLookup::default(),
             result_enter: false,
             hits: vec![],
             pointer: (0., 0.),
@@ -2422,9 +2463,8 @@ impl App {
         let Document::Notes(notes) = &self.document else {
             return None;
         };
-        notes.current_rows()?;
-        let path = self.result_path.as_ref()?;
-        notes.rows.iter().position(|(row, _)| row == path)
+        self.result_lookup
+            .index(&notes.rows, notes.current_rows(), self.result_path.as_ref())
     }
 
     fn reveal_result(&mut self, index: Option<usize>) {
@@ -3357,6 +3397,37 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_result_lookup_retains_first_match_and_invalidates_on_publication() {
+        let row = |name: &str| (PathBuf::from(name), name.to_string());
+        let lookup = ResultLookup::default();
+        let mut rows = vec![row("a"), row("b"), row("c"), row("b")];
+        let b = PathBuf::from("b");
+        let a = PathBuf::from("a");
+        let c = PathBuf::from("c");
+        assert_eq!(lookup.index(&rows, Some(1), Some(&b)), Some(1));
+        assert_eq!(lookup.index(&rows, Some(1), Some(&b)), Some(1));
+        // A newly published earlier duplicate requires the first match even
+        // when the previous cached index still names the selected path.
+        rows[0] = row("b");
+        assert_eq!(lookup.index(&rows, Some(2), Some(&b)), Some(0));
+        assert_eq!(lookup.index(&rows, None, Some(&b)), None);
+        assert_eq!(lookup.index(&rows, Some(2), Some(&b)), Some(0));
+        // Same-generation defensive path validation remains useful for a moved
+        // or deleted row (tests also directly mutate result rows).
+        rows[0] = row("a");
+        assert_eq!(lookup.index(&rows, Some(2), Some(&b)), Some(1));
+        assert_eq!(lookup.index(&rows, Some(2), Some(&c)), Some(2));
+        rows.swap(0, 2);
+        assert_eq!(lookup.index(&rows, Some(2), Some(&c)), Some(0));
+        rows.retain(|(p, _)| p != &c);
+        assert_eq!(lookup.index(&rows, Some(2), Some(&c)), None);
+        assert_eq!(lookup.index(&rows, Some(2), None), None);
+        assert_eq!(lookup.index(&rows, Some(2), Some(&a)), Some(1));
+        rows.clear();
+        assert_eq!(lookup.index(&rows, Some(3), Some(&a)), None);
+    }
 
     #[test]
     fn notes_clipped_row_hits_match_painted_intersection() {
@@ -4831,6 +4902,10 @@ mod tests {
         assert_eq!(n.editor.text, "original");
         assert_eq!(n.search.text, "same result");
         assert!(!n.dirty);
+        assert_eq!(app.result_index(), app.result_index);
+        let Document::Notes(n) = &mut app.document else {
+            panic!("expected note");
+        };
         n.rows.reverse();
 
         let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 960, 680).unwrap();
@@ -4893,6 +4968,7 @@ mod tests {
         assert!(key(&mut app, NamedKey::ArrowDown, true));
         let target = app.result_path.clone().unwrap();
         assert_ne!(target, last);
+        assert_eq!(app.result_index(), app.result_index);
         let Document::Notes(n) = &mut app.document else {
             panic!("expected note")
         };
