@@ -592,17 +592,17 @@ const fn final_brightness_stage(output_route: FrameOutputRoute) -> FinalBrightne
 }
 
 /// The shadow flag and corner radius the scene pass actually draws for a
-/// window. Shaped and fullscreen windows get no drop shadow (section 7) and
+/// window. Shaped, fullscreen and shell-layer windows get no shadow (section 7) and
 /// no rounded corners (section 9), whatever the configured defaults are. The
 /// direct-scanout diagnostics must report what is drawn. Otherwise every
 /// fullscreen client is rejected for a shadow it never had, even while KMS is
 /// scanning it out.
 fn drawn_window_decorations(
-    shaped_or_fullscreen: bool,
+    skip_frame_effects: bool,
     shadow_enabled: bool,
     corner_radius: f32,
 ) -> (bool, f32) {
-    if shaped_or_fullscreen {
+    if skip_frame_effects {
         (false, 0.0)
     } else {
         (shadow_enabled, corner_radius)
@@ -1999,7 +1999,7 @@ impl WaylandCompositor {
                 let draw_h = h * scale;
                 let draw_x = x + (w - draw_w) * 0.5;
                 let draw_y = y + (h - draw_h) * 0.5 + anim.dy;
-                let radius = if win.is_shaped || win.is_fullscreen {
+                let radius = if win.skips_frame_effects() {
                     0.0
                 } else {
                     win.corner_radius_override
@@ -3078,7 +3078,7 @@ impl WaylandCompositor {
                 // sections 7 and 9. The opacity is the window pass's rule,
                 // focus and fade product.
                 let (has_shadow, corner_radius) = drawn_window_decorations(
-                    ws.is_shaped || ws.is_fullscreen,
+                    ws.skips_frame_effects(),
                     self.shadow_enabled && self.shadow_radius > 0.0,
                     self.window_draw_radius(ws),
                 );
@@ -3916,10 +3916,9 @@ impl WaylandCompositor {
                     is_auxiliary_window_id(win_id)
                         || override_redirect.contains(&win_id)
                         || windows.get(&win_id).is_none_or(|wt| {
-                            wt.is_fullscreen
+                            wt.skips_frame_effects()
                                 || wt.is_moving
                                 || wt.wobbly.is_some()
-                                || wt.is_shaped
                                 || wt.is_genie_minimizing
                                 || wt.is_genie_restoring
                                 || wt.scale != 1.0
@@ -3971,8 +3970,9 @@ impl WaylandCompositor {
                         None => continue,
                     };
 
-                    // Skip shaped / fullscreen windows
-                    if wt.is_shaped || wt.is_fullscreen {
+                    // A hidden panel still has a full-size transparent surface.
+                    // A rectangular shadow here would darken the entire edge.
+                    if wt.skips_frame_effects() {
                         continue;
                     }
 
@@ -6736,7 +6736,7 @@ impl WaylandCompositor {
                 return None;
             }
 
-            let radius = if wt.is_shaped || wt.is_fullscreen {
+            let radius = if wt.skips_frame_effects() {
                 0.0
             } else {
                 wt.corner_radius_override.unwrap_or(self.corner_radius)

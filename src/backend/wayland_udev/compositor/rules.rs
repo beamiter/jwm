@@ -145,8 +145,7 @@ impl WaylandCompositor {
     }
 
     pub(super) fn window_draw_radius(&self, wt: &WindowState) -> f32 {
-        if wt.is_shaped
-            || wt.is_fullscreen
+        if wt.skips_frame_effects()
             || (!wt.class_name.is_empty()
                 && Self::class_matches_exclude(&wt.class_name, &self.rounded_corners_exclude))
         {

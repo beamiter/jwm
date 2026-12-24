@@ -2469,6 +2469,7 @@ impl WaylandCompositor {
                 corner_radius_override: None,
                 frame_extents: [0; 4],
                 is_shaped: false,
+                is_shell_layer: false,
                 is_fullscreen: false,
                 is_urgent: initial_urgency,
                 is_pip: false,
@@ -2794,6 +2795,7 @@ impl WaylandCompositor {
                 corner_radius_override: None,
                 frame_extents: [0; 4],
                 is_shaped: false,
+                is_shell_layer: false,
                 is_fullscreen: false,
                 is_urgent: initial_urgency,
                 is_pip: false,
@@ -2898,13 +2900,12 @@ impl WaylandCompositor {
     /// class-unchanged fast path must do zero work: the (allocating) rule
     /// lookups only run when the class actually changes, which is essentially
     /// only at window map time.
-    pub(crate) fn set_window_class(&mut self, window_id: u64, class_name: &str) {
+    pub(crate) fn set_window_class(&mut self, window_id: u64, class_name: &str, shell_layer: bool) {
         // Fast path: bail before any rule lookups if neither the live entry nor
         // its detached minimized metadata needs an update.
-        let live_changed = self
-            .windows
-            .get(&window_id)
-            .is_some_and(|window| window.class_name != class_name);
+        let live_changed = self.windows.get(&window_id).is_some_and(|window| {
+            window.class_name != class_name || window.is_shell_layer != shell_layer
+        });
         let metadata_changed = self
             .minimized_window_metadata
             .get(&window_id)
@@ -2919,6 +2920,11 @@ impl WaylandCompositor {
         let scale = self.lookup_scale_rule(class_name);
 
         if let Some(win) = self.windows.get_mut(&window_id) {
+            if win.is_shell_layer != shell_layer {
+                win.is_shell_layer = shell_layer;
+                // Decorations extend outside the surface's damage.
+                self.force_full_damage_next = true;
+            }
             win.class_name = class_name.to_string();
             win.is_frosted = frosted.0;
             win.frosted_strength = frosted.1;

@@ -699,6 +699,8 @@ pub(crate) struct WindowState {
     pub corner_radius_override: Option<f32>,
     pub frame_extents: [u32; 4],
     pub is_shaped: bool,
+    /// Edge panels and their transparent sensors own their entire appearance.
+    pub is_shell_layer: bool,
     pub is_fullscreen: bool,
     pub is_urgent: bool,
     pub is_pip: bool,
@@ -734,6 +736,12 @@ pub(crate) struct WindowState {
     /// together with the retained texture because the unmapped surface can no
     /// longer receive a per-frame refresh.
     pub color_transform: Option<crate::backend::wayland_udev::color_pipeline::ColorTransform>,
+}
+
+impl WindowState {
+    fn skips_frame_effects(&self) -> bool {
+        self.is_shaped || self.is_fullscreen || self.is_shell_layer
+    }
 }
 
 /// Resource-free compositor metadata retained while a minimized surface has
@@ -4723,10 +4731,15 @@ impl WaylandCompositor {
         }
     }
 
-    /// Popups, IME candidate lists and override-redirect windows: overlays
-    /// the WM never manages, which take no part in client border counting.
+    /// Popups, IME candidates, override-redirect windows and shell layers
+    /// take no part in client border counting or glow.
     pub(crate) fn is_unmanaged_overlay(&self, window_id: u64) -> bool {
-        is_auxiliary_window_id(window_id) || self.override_redirect_windows.contains(&window_id)
+        is_auxiliary_window_id(window_id)
+            || self.override_redirect_windows.contains(&window_id)
+            || self
+                .windows
+                .get(&window_id)
+                .is_some_and(|win| win.is_shell_layer)
     }
 
     pub(crate) fn recording_failed(&self) -> bool {

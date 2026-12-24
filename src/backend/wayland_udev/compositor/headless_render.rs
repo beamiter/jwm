@@ -4434,6 +4434,7 @@ fn wayland_scene_linear_route_preserves_window_scene_position() {
                 corner_radius_override: Some(0.0),
                 frame_extents: [0; 4],
                 is_shaped: false,
+                is_shell_layer: false,
                 is_fullscreen: false,
                 is_urgent: false,
                 is_pip: false,
@@ -4954,6 +4955,7 @@ fn insert_opaque_test_window(
             corner_radius_override: Some(0.0),
             frame_extents: [0; 4],
             is_shaped: false,
+            is_shell_layer: false,
             is_fullscreen: false,
             is_urgent: false,
             is_pip: false,
@@ -9679,6 +9681,80 @@ fn wayland_osd_rides_the_deferred_linear_route() {
     }
 }
 
+/// A transparent edge panel and its sensor must leave the wallpaper unchanged.
+/// On reveal only the panel artwork should appear, without a full-height frame.
+#[test]
+fn wayland_shell_layers_leave_transparent_pixels_undecorated() {
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        eprintln!("headless GL unavailable - skipping shell layer test");
+        return;
+    };
+    let gl = smithay::backend::renderer::gles::ffi::Gles2::load_with(|symbol| {
+        egl::get_proc_address(symbol) as *const c_void
+    });
+    const W: i32 = 160;
+    const H: i32 = 120;
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, W as u32, H as u32, false)
+            .expect("headless Wayland compositor must initialize");
+        compositor.border_enabled = true;
+        compositor.border_width = 2.0;
+        compositor.shadow_enabled = true;
+        compositor.shadow_radius = 12.0;
+        compositor.shadow_color = [0.0, 0.0, 0.0, 0.8];
+        compositor.wallpaper_texture =
+            Some(create_element_texture(&gl, 1, 1, &[180, 200, 220, 255]));
+        compositor.wallpaper_img_w = 1;
+        compositor.wallpaper_img_h = 1;
+        let render = |comp: &mut super::WaylandCompositor, scene: &[(u64, i32, i32, u32, u32)]| {
+            comp.force_full_redraw();
+            assert!(comp.render_frame(&gl, scene, None, false, false, false, None, false));
+            read_fbo_frame(&gl, comp.output_fbo, W, H)
+        };
+        let reference = render(&mut compositor, &[]);
+        let transparent = create_element_texture(&gl, 1, 1, &[0; 4]);
+        let scene = [
+            (1, 0, 0, 30, H as u32),
+            (2, 0, 0, 2, H as u32),
+            (3, W - 30, 0, 30, H as u32),
+            (4, 0, H - 24, W as u32, 24),
+        ];
+        for ((id, _, _, w, h), edge) in
+            scene
+                .into_iter()
+                .zip(["left", "left-sensor", "right", "bottom"])
+        {
+            insert_opaque_test_window(&mut compositor, id, transparent, w, h);
+            compositor.windows.get_mut(&id).unwrap().has_alpha = true;
+            compositor.set_window_class(id, &format!("jwm-shell-{edge}"), true);
+        }
+        let hidden = render(&mut compositor, &scene);
+        assert!(
+            hidden == reference,
+            "a hidden edge layer decorated the wallpaper"
+        );
+        let artwork = create_element_texture(&gl, 1, 1, &[0, 255, 0, 255]);
+        compositor.windows.get_mut(&1).unwrap().gl_texture = Some(artwork);
+        let shown = render(&mut compositor, &scene);
+        assert!(frame_pixel(&shown, W as usize, H as usize, 15, 60)[1] > 220);
+        for x in 30..W as usize {
+            assert_eq!(
+                frame_pixel(&shown, W as usize, H as usize, x, 60),
+                frame_pixel(&reference, W as usize, H as usize, x, 60),
+                "panel frame at x={x}"
+            );
+        }
+        // A matching app ID on an ordinary toplevel still gets decorations.
+        compositor.set_window_class(1, "jwm-shell-left", false);
+        assert!(render(&mut compositor, &scene) != shown);
+        gl.DeleteTextures(2, [transparent, artwork].as_ptr());
+        assert!(compositor.release_gpu_resources(
+            &gl,
+            super::CompositorOutputTextureOwnership::RawCompositor,
+        ));
+    }
+}
+
 /// Wayland borders follow the shared table: a lone counted client still
 /// gets all four sides; with two, the focused and the unfocused window
 /// each get their configured colour. Unmanaged overlays never take a ring.
@@ -12049,7 +12125,7 @@ fn wayland_retired_windows_leave_the_subpixel_manager() {
             .expect("headless Wayland compositor must initialize");
         let tex = create_element_texture(&gl, 4, 4, &[40u8, 40, 200, 255].repeat(16));
         insert_opaque_test_window(&mut compositor, 7, tex, 4, 4);
-        compositor.set_window_class(7, "kitty");
+        compositor.set_window_class(7, "kitty", false);
         assert_eq!(
             compositor.subpixel_mgr.get_subpixel_mode(7),
             SubpixelMode::RGB

@@ -1511,6 +1511,10 @@ impl WaylandPropertyOps {
     }
 }
 
+fn is_shell_layer(has_layer_role: bool, names: &[&str]) -> bool {
+    has_layer_role && names.iter().any(|name| name.starts_with("jwm-shell-"))
+}
+
 impl PropertyOps for WaylandPropertyOps {
     fn is_explicit_native_modeless_dialog(&self, win: WindowId) -> bool {
         unsafe { self.with_state_mut(|state| state.is_explicit_native_modeless_dialog(win)) }
@@ -1548,9 +1552,7 @@ impl PropertyOps for WaylandPropertyOps {
         // Auto-hidden shell panels and their edge sensors deliberately own
         // no exclusive zone. They remain layer-shell docks, never ordinary
         // application windows in tiling or the task inventory.
-        if layer_info.is_some()
-            && (title.starts_with("jwm-shell-") || app_id.starts_with("jwm-shell-"))
-        {
+        if is_shell_layer(layer_info.is_some(), &[&title, &app_id]) {
             return vec![crate::backend::api::WindowType::Dock];
         }
 
@@ -7624,7 +7626,13 @@ impl Backend for UdevBackend {
                     let wid = WindowId::from_raw(win_id);
                     if let Some(app_id) = self.state.window_app_id.get(&wid) {
                         if !app_id.is_empty() {
-                            compositor.set_window_class(win_id, app_id);
+                            // Layer-shell stores its namespace as the app ID. A
+                            // regular app can have the same name, so require the role.
+                            let shell_layer = is_shell_layer(
+                                self.state.window_layer_info.contains_key(&wid),
+                                &[app_id],
+                            );
+                            compositor.set_window_class(win_id, app_id, shell_layer);
                         }
                     }
                     if let Some(&fullscreen) = self.state.window_is_fullscreen.get(&wid) {
@@ -9236,6 +9244,15 @@ mod udev_backend_selection_tests {
 
     use super::*;
     use crate::config::{ArgumentConfig, GestureSwipeConfig};
+
+    #[test]
+    fn shell_layer_requires_both_the_surface_role_and_namespace() {
+        for name in ["jwm-shell-1-0-left-2-1", "jwm-shell-1-0-bottom-2-1-sensor"] {
+            assert!(is_shell_layer(true, &[name]));
+            assert!(!is_shell_layer(false, &[name]));
+        }
+        assert!(!is_shell_layer(true, &["relm_bar"]));
+    }
 
     fn process_can_run(pid: u32) -> bool {
         let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
