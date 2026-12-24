@@ -114,18 +114,33 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
    samples.append(sample)
  def click(name):assert wait(lambda:button(name),stage='find control for click',watched=(name,)).queryAction().doAction(0)
  local_controls = ('Enqueue videos…', 'Restore queue', 'Load subtitles…')
- def local_controls_disabled():
-  # A transport notification can precede GTK's next controls update.
-  # Sample a single accessible tree and require all three controls together.
-  required = set(local_controls)
-  controls = {n.name: n for n in nodes() if n.getRoleName() == 'push button' and n.name in required}
-  if controls.keys() != required:
-   return False
-  for node in controls.values():
-   node.clear_cache()
-   if node.getState().contains(pyatspi.STATE_SENSITIVE):
+ def local_controls_disabled(*, samples=None):
+  # Keep the existing single-tree, exact-name and fresh-state gate.
+  # Retain only bounded predicate results, not a second tree during polling.
+  started=time.monotonic()
+  sample={'present': [], 'sensitive': {}}
+  try:
+   required = set(local_controls)
+   controls = {n.name: n for n in nodes() if n.getRoleName() == 'push button' and n.name in required}
+   sample['present'] = sorted(controls)
+   if controls.keys() != required:
+    sample['result'] = 'missing'
     return False
-  return True
+   for name, node in controls.items():
+    node.clear_cache()
+    sensitive = node.getState().contains(pyatspi.STATE_SENSITIVE)
+    sample['sensitive'][name] = sensitive
+    if sensitive:
+     sample['result'] = 'sensitive'
+     return False
+   sample['result'] = 'disabled'
+   return True
+  except Exception as error:
+   sample['lookup_error'] = type(error).__name__
+   raise
+  finally:
+   sample['lookup_ms'] = round((time.monotonic()-started)*1000, 3)
+   if samples is not None:samples.append(sample)
  def open_dialog(url):
   click('Open URL…');dialog=wait(lambda:windows('^Open network video$'))[0];subprocess.run(['xdotool','windowfocus','--sync',dialog],check=True);subprocess.run(['xdotool','type','--clearmodifiers',url],check=True);return dialog
  def open_url(url):open_dialog(url);subprocess.run(['xdotool','key','Return'],check=True);wait(lambda:not windows('^Open network video$'))
@@ -141,7 +156,8 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
   open_dialog(base+'/video.mp4');time.sleep(.2);assert not (root/'requests.jsonl').exists(),'typing caused a fetch';subprocess.run(['xdotool','key','Escape'],check=True);wait(lambda:not windows('^Open network video$'));assert not (root/'requests.jsonl').exists()
   open_dialog('file:///etc/passwd');subprocess.run(['xdotool','key','Return'],check=True);wait(lambda:any('Use HTTP(S)' in n.name for n in nodes()));assert not (root/'requests.jsonl').exists();subprocess.run(['xdotool','key','Escape'],check=True)
   open_url(base+'/video.mp4');wait(lambda:value('PlaybackStatus')=='Playing' and value('CanSeek'));assert value('Metadata')['xesam:url']==base+'/video.mp4';call(interface,'Pause');wait(lambda:value('PlaybackStatus')=='Paused');wait(lambda:pixels('red')>20_000)
-  wait(local_controls_disabled,stage='local controls disabled during HTTP playback',watched=local_controls)
+  disabled_samples=deque(maxlen=8)
+  wait(lambda:local_controls_disabled(samples=disabled_samples),stage='local controls disabled during HTTP playback',watched=local_controls,samples=disabled_samples)
   track=value('Metadata')['mpris:trackid'];call(interface,'SetPosition',GLib.Variant('(ox)',(track,8_000_000)));wait(lambda:abs(value('Position')-8_000_000)<100_000);wait(lambda:pixels('blue')>20_000)
   open_url(base+'/live.ts');wait(lambda:value('PlaybackStatus')=='Playing' and any('Length unavailable' in n.name and 'Not seekable' in n.name for n in nodes()));assert not value('CanSeek') and 'mpris:length' not in value('Metadata')
   click('Cancel network video');wait(lambda:value('PlaybackStatus')=='Stopped')
