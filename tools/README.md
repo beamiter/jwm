@@ -209,21 +209,26 @@ Wayland 行按 `get_capture_status` 的真实能力决定执行或跳过(嵌套
 大日志或无换行长行也不会造成无界读取。
 
 **x11rb vs xcb 差分**:两个 X11 传输在各自的 Xephyr 里执行同一段
-固定 18 阶段 IPC 场景,截取 19 份归一化可观测状态快照(窗口
+固定 20 阶段 IPC 场景,截取 23 份归一化可观测状态快照(窗口
 class/tags/浮动/minimized/maximized/几何/焦点 + 工作区布局/占用;传输相关 id
 与异步标题按定义排除)。新增的动态阶段从 `get_windows` 选择连续两次
 稳定的当前焦点窗口,发送 `minimize`,等待 `is_minimized=true`、失焦和
 窗口完全停靠到桌面左侧同时收敛;随后用该传输自己的 window id 发送
 `focus_window`,走与任务栏相同的 `reveal_and_focus` 路径,直到明确恢复、
 重新聚焦并回到原几何。minimize 与 restore 各自产生一份快照。所有阶段
-都要求连续两份语义/几何/焦点快照一致,超时不会拿瞬时末样本参与差分。
+都要求连续三份语义/几何/焦点快照一致,超时不会拿瞬时末样本参与差分。
 报告仍为 schema v1:版本 1 冻结顶层 envelope,而 `scenario` 按仓库既有
 策略做向后兼容的 additive evolution;消费者应容忍新增快照字段与阶段,
 不要把旧阶段数写死。
 场景还覆盖易分歧的平铺策略面:两窗主区/栈区分割、
 `setlayout`(tile/monocle)、`setmfact`、`incnmaster` 增减、`zoom`、
 `focusstack`、`movestack`、`togglebar`(工作区变化)、tag 往返、
-`togglemaximize` 往返、`togglefloating`。两个映射阶段都启动
+`togglemaximize` 往返、`togglepip` 往返、`togglefloating` 和 `togglesticky` 往返。
+画中画从平铺窗口开始，进入时要求窗口浮动并跨标签显示，退出时要求
+恢复平铺并取消跨标签显示。随后切换为浮动窗口，开启和关闭跨标签显示时
+都应保持浮动。每次切换都检查同一窗口仍有焦点、未最小化、属于当前视图，
+且窗口区域与至少一台显示器相交。
+两个映射阶段都启动
 *同一个*已解析客户端(xterm):单一可靠客户端映射两次可保证被管理
 窗口集确定;异构 libXt 客户端(xclock/xeyes)启动时创建瞬时窗口会
 把客户端启动时序泄漏进对比。任一快照不一致即整个矩阵失败,并指明
@@ -235,7 +240,7 @@ class/tags/浮动/minimized/maximized/几何/焦点 + 工作区布局/占用;传
 `jwm-tool nested-smoke --backend all --json --save`。如果至少一个 X11
 传输完成了场景，每个完成场景的 Wayland 后端会多出
 `cross_backend_policy` 步骤。它逐份比较焦点、标签、浮动、全屏、最大化、
-最小化、窗口相对位置，以及工作区的布局和占用。不同终端的字符格会使
+最小化、分轴最大化、粘性、画中画、置顶和置底、当前视图归属、窗口相对位置，以及工作区的布局和占用。不同终端的字符格会使
 宽高略有差异，因此这里比较窗口的左右和上下顺序，并单独检查窗口是否
 已停靠到屏幕左侧。原始坐标和尺寸仍保存在 `scenario`。任意一项策略
 差异都会让矩阵失败，报告会指出发生差异的快照和后端。

@@ -1186,6 +1186,14 @@ impl Jwm {
         match self.set_client_pip_inner(backend, client_key, pip) {
             Ok(changed) => {
                 if changed {
+                    // Moving a tile into or out of the corner can queue an
+                    // EnterNotify for the sibling under a stationary pointer.
+                    // Only a committed transition owns this focus guard.
+                    if self.is_client_selected(client_key)
+                        && self.is_client_visible_by_key(client_key)
+                    {
+                        self.guard_explicit_focus();
+                    }
                     self.broadcast_window_state_ipc(backend, client_key);
                     if let Some(mk) = self.state.clients.get(client_key).and_then(|c| c.mon) {
                         self.broadcast_monitor_bar_ipc(backend, mk);
@@ -3662,6 +3670,45 @@ mod tests {
             backend.window_ops.get_geometry(window).unwrap(),
             jwm.desktop_left_edge()
         ));
+    }
+
+    #[test]
+    fn pip_round_trip_keeps_focus_across_queued_sibling_enters() {
+        let mut backend = MinimizeSpyBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let peer = WindowId::from_raw(0x5150);
+        let (_, sibling) = add_mode_client(&mut jwm, peer, Rect::new(0, 0, 600, 480), false, false);
+        let (_, selected) = add_mode_client(
+            &mut jwm,
+            WindowId::from_raw(0x5151),
+            Rect::new(600, 0, 600, 480),
+            false,
+            false,
+        );
+        assert!(jwm.is_client_selected(selected));
+        jwm.suppress_mouse_focus_until = None;
+        let fail = &backend.property_ops.fail_sticky_on;
+        fail.store(true, Ordering::Relaxed);
+        assert!(jwm.set_client_pip(&mut backend, selected, true).is_err());
+        assert!(jwm.suppress_mouse_focus_until.is_none());
+        backend
+            .property_ops
+            .fail_sticky_on
+            .store(false, Ordering::Relaxed);
+        for pip in [true, false] {
+            jwm.suppress_mouse_focus_until = None;
+            assert!(jwm.set_client_pip(&mut backend, selected, pip).unwrap());
+            jwm.enter_notify(&mut backend, peer).unwrap();
+            assert!(jwm.is_client_selected(selected));
+        }
+
+        // A no-op must not extend suppression into later pointer movement.
+        jwm.suppress_mouse_focus_until = None;
+        assert!(!jwm.set_client_pip(&mut backend, selected, false).unwrap());
+        jwm.enter_notify(&mut backend, peer).unwrap();
+        assert!(jwm.is_client_selected(sibling));
+        assert!(jwm.set_client_pip(&mut backend, selected, true).unwrap());
+        assert!(jwm.suppress_mouse_focus_until.is_none());
     }
 
     #[test]

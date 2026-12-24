@@ -248,9 +248,9 @@ mock implementing the complete backend surface. (First met by
 - Add differential tests that feed identical policy events to both X11
   transports and compare observable state. Started: the nested smoke
   matrix now boots `x11rb` and `xcb` inside private Xephyr servers and
-  drives both through the same fixed 18-stage IPC scenario, capturing a
-  normalized observable-state snapshot after each stage (19 in all; the
-  minimize → restore → focus stage records two) — window
+  drives both through the same 20-stage IPC scenario. A complete run captures
+  23 normalized snapshots. The minimize/restore, picture-in-picture and
+  sticky stages each record both transitions. The snapshots include window
   class/tags/floating/fullscreen/minimized/maximized/geometry and per-workspace layout/occupancy, with
   transport-relative ids and asynchronous titles excluded by
   construction. The scenario exercises the divergence-prone tiling
@@ -259,9 +259,9 @@ mock implementing the complete backend surface. (First met by
   `focusstack`, `movestack`, `togglebar` (workarea change), a tag
   round-trip, a `togglemaximize` round trip (promote a tile to the
   work area with `_NET_WM_STATE` written through each transport, then
-  back into its slot), and `togglefloating` — 18 of 19 snapshots differ
-  from the one before them. Both `MapClient` stages spawn the *same* resolved
-  client (xterm): a single reliable client used twice keeps the managed
+  back into its slot), `togglepip` on a tile, `togglefloating` and
+  `togglesticky` on a floating window. Both `MapClient` stages spawn the
+  same resolved client (xterm). Using one client twice keeps the managed
   set deterministic, whereas heterogeneous libXt clients (xclock/xeyes)
   race on transient startup windows and leak client-startup timing into
   the comparison. `jwm-tool nested-smoke` compares the two transports'
@@ -269,9 +269,8 @@ mock implementing the complete backend surface. (First met by
   naming the snapshot index and section; the normalization and
   comparison rules are pure and unit-tested, and every scenario command
   is checked against the live `jwm::ipc` registry so the matrix cannot
-  drift from the compositor. Live runs are stable with x11rb and xcb
-  producing byte-identical state across all 19 snapshots. Both nested
-  Wayland hosts also run these stages with their native client and report
+  drift from the compositor. Both nested Wayland hosts also run these
+  stages with their native client and report
   the same snapshot fields. In mixed runs, `cross_backend_policy` checks
   focus, flags, tags, relative window positions and workspace state against
   the first complete X11 run. Only the two X11 transports use byte-for-byte

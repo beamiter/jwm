@@ -377,6 +377,24 @@ pub enum ScenarioStage {
     /// restore that exact window through `focus_window(id)`. Both halves are
     /// independently converged and snapshotted.
     MinimizeRestoreFocus,
+    /// Toggle a window mode on and off, checking both transitions on the
+    /// same focused window before comparing snapshots across transports.
+    WindowMode(WindowMode),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowMode {
+    PipFromTile,
+    StickyWhileFloating,
+}
+
+impl WindowMode {
+    const fn command(self) -> &'static str {
+        match self {
+            Self::PipFromTile => "togglepip",
+            Self::StickyWhileFloating => "togglesticky",
+        }
+    }
 }
 
 /// The fixed stage sequence driven by `policy_scenario`. It walks the
@@ -412,14 +430,18 @@ pub const SCENARIO_STAGES: &[ScenarioStage] = &[
     // the slot it left.
     ScenarioStage::Command("togglemaximize", "null"),
     ScenarioStage::Command("togglemaximize", "null"),
+    // Check that PiP promotes a tile and gives it back before switching
+    // to floating for the sticky round trip.
+    ScenarioStage::WindowMode(WindowMode::PipFromTile),
     ScenarioStage::Command("togglefloating", "null"),
+    ScenarioStage::WindowMode(WindowMode::StickyWhileFloating),
 ];
 
 impl ScenarioStage {
     #[must_use]
     pub const fn snapshot_count(self) -> usize {
         match self {
-            Self::MinimizeRestoreFocus => 2,
+            Self::MinimizeRestoreFocus | Self::WindowMode(_) => 2,
             Self::MapClient | Self::Command(_, _) => 1,
         }
     }
@@ -459,6 +481,13 @@ pub fn normalize_observable_state(
                         "fullscreen": window["is_fullscreen"],
                         "minimized": window["is_minimized"],
                         "maximized": window["is_maximized"],
+                        "maximized_vert": window["is_maximized_vert"],
+                        "maximized_horz": window["is_maximized_horz"],
+                        "sticky": window["is_sticky"],
+                        "pip": window["is_pip"],
+                        "above": window["is_above"],
+                        "below": window["is_below"],
+                        "on_view": window["is_on_view"],
                         "focused": window["is_focused"],
                         "monitor": window["monitor"],
                         "x": window["x"],
@@ -666,7 +695,7 @@ fn parse_xwininfo_observation(output: &str) -> Result<(WindowGeometry, bool), St
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MinimizeTarget {
+struct FocusedTarget {
     id: u64,
     geometry: WindowGeometry,
 }
@@ -735,10 +764,10 @@ fn window_by_id(windows: &serde_json::Value, id: u64) -> Option<&serde_json::Val
 /// Select the one semantically visible focused window. The transport-local id
 /// is retained only for the subsequent command; it is still excluded from the
 /// differential snapshots.
-fn select_minimize_target(
+fn select_focused_target(
     windows: &serde_json::Value,
     monitors: &serde_json::Value,
-) -> Result<MinimizeTarget, String> {
+) -> Result<FocusedTarget, String> {
     let entries = windows
         .as_array()
         .ok_or("get_windows returned a non-array payload")?;
@@ -758,16 +787,39 @@ fn select_minimize_target(
     let geometry = window_geometry(window).ok_or("focused window has invalid geometry")?;
     if !geometry_intersects_monitor(geometry, monitors) {
         return Err(format!(
-            "focused window {id} does not intersect a live monitor before minimize"
+            "focused window {id} does not intersect a live monitor"
         ));
     }
-    Ok(MinimizeTarget { id, geometry })
+    Ok(FocusedTarget { id, geometry })
+}
+
+fn window_mode_converged(
+    windows: &serde_json::Value,
+    monitors: &serde_json::Value,
+    id: u64,
+    mode: WindowMode,
+    enabled: bool,
+) -> bool {
+    window_by_id(windows, id).is_some_and(|window| {
+        let (pip, floating) = match mode {
+            WindowMode::PipFromTile => (enabled, enabled),
+            WindowMode::StickyWhileFloating => (false, true),
+        };
+        // Sticky itself makes is_on_view true, even for parked windows.
+        window["is_focused"] == true
+            && window["is_on_view"] == true
+            && window["is_minimized"] == false
+            && window["is_sticky"] == enabled
+            && window["is_pip"] == pip
+            && window["is_floating"] == floating
+            && window_geometry(window).is_some_and(|g| geometry_intersects_monitor(g, monitors))
+    })
 }
 
 fn minimized_target_converged(
     windows: &serde_json::Value,
     monitors: &serde_json::Value,
-    target: MinimizeTarget,
+    target: FocusedTarget,
 ) -> bool {
     let Some(window) = window_by_id(windows, target.id) else {
         return false;
@@ -786,7 +838,7 @@ fn minimized_target_converged(
 fn restored_target_converged(
     windows: &serde_json::Value,
     monitors: &serde_json::Value,
-    target: MinimizeTarget,
+    target: FocusedTarget,
 ) -> bool {
     let Some(window) = window_by_id(windows, target.id) else {
         return false;
@@ -824,7 +876,7 @@ fn layout_siblings(windows: &serde_json::Value, target_id: u64) -> Vec<(u64, Win
 fn restored_layout_converged(
     windows: &serde_json::Value,
     monitors: &serde_json::Value,
-    target: MinimizeTarget,
+    target: FocusedTarget,
     siblings_before: &[(u64, WindowGeometry)],
 ) -> bool {
     restored_target_converged(windows, monitors, target)
@@ -3145,6 +3197,37 @@ fn drive_scenario(
                     &format!("stage {stage_index} command {command}"),
                 )?);
             }
+            ScenarioStage::WindowMode(mode) => {
+                let before = read_scenario_observation(socket)?;
+                let target = select_focused_target(&before.windows, &before.monitors)?;
+                if !window_mode_converged(&before.windows, &before.monitors, target.id, mode, false)
+                {
+                    return Err(format!(
+                        "window {} has an unexpected initial state for {mode:?}",
+                        target.id
+                    ));
+                }
+                for enabled in [true, false] {
+                    ipc_command(socket, mode.command())?;
+                    snapshots.push(settled_snapshot_where(
+                        socket,
+                        convergence_deadline(deadline),
+                        &format!(
+                            "stage {stage_index} window {} {mode:?}={enabled}",
+                            target.id
+                        ),
+                        |state| {
+                            window_mode_converged(
+                                &state.windows,
+                                &state.monitors,
+                                target.id,
+                                mode,
+                                enabled,
+                            )
+                        },
+                    )?);
+                }
+            }
             ScenarioStage::MinimizeRestoreFocus => {
                 let (target, siblings_before) =
                     wait_for_stable_minimize_target(socket, convergence_deadline(deadline))?;
@@ -3206,11 +3289,11 @@ fn convergence_deadline(overall_deadline: Instant) -> Instant {
 fn wait_for_stable_minimize_target(
     socket: &Path,
     deadline: Instant,
-) -> Result<(MinimizeTarget, Vec<(u64, WindowGeometry)>), String> {
+) -> Result<(FocusedTarget, Vec<(u64, WindowGeometry)>), String> {
     let mut previous = None;
     loop {
         let state = read_scenario_observation(socket)?;
-        let rejection = match select_minimize_target(&state.windows, &state.monitors) {
+        let rejection = match select_focused_target(&state.windows, &state.monitors) {
             Ok(target) => {
                 let observed = (target, layout_siblings(&state.windows, target.id));
                 if previous.as_ref() == Some(&observed) {
@@ -4388,6 +4471,7 @@ xwininfo: Window id: 0x200020 "xmessage"
     fn scenario_stages_parse_and_target_registered_ipc_commands() {
         let mut map_clients = 0usize;
         let mut minimize_restore_loops = 0usize;
+        let mut mode_loops = 0usize;
         for stage in SCENARIO_STAGES {
             match stage {
                 ScenarioStage::MapClient => map_clients += 1,
@@ -4402,6 +4486,10 @@ xwininfo: Window id: 0x200020 "xmessage"
                         "{command} is not a registered IPC command"
                     );
                 }
+                ScenarioStage::WindowMode(mode) => {
+                    mode_loops += 1;
+                    assert!(jwm::ipc::is_known_command(mode.command()));
+                }
                 ScenarioStage::MinimizeRestoreFocus => {
                     minimize_restore_loops += 1;
                     assert!(jwm::ipc::is_known_command("minimize"));
@@ -4414,7 +4502,57 @@ xwininfo: Window id: 0x200020 "xmessage"
         assert!(matches!(SCENARIO_STAGES[0], ScenarioStage::MapClient));
         assert!(map_clients >= 2);
         assert_eq!(minimize_restore_loops, 1);
-        assert_eq!(scenario_snapshot_count(), SCENARIO_STAGES.len() + 1);
+        assert_eq!(mode_loops, 2);
+        assert_eq!(
+            scenario_snapshot_count(),
+            SCENARIO_STAGES.len() + minimize_restore_loops + mode_loops
+        );
+    }
+
+    #[test]
+    fn window_mode_checks_the_same_window_and_rejects_incomplete_pip_transitions() {
+        use WindowMode::{PipFromTile, StickyWhileFloating};
+        let monitors = serde_json::json!([{"x": 0, "y": 0, "w": 1280, "h": 720}]);
+        let mut windows = serde_json::json!([{
+            "id": 7, "is_focused": true, "is_on_view": true, "is_pip": true,
+            "is_sticky": true, "is_floating": true, "is_minimized": false,
+            "x": 100, "y": 100, "w": 400, "h": 220,
+        }]);
+        let converged = |windows: &serde_json::Value, id, mode, enabled| {
+            window_mode_converged(windows, &monitors, id, mode, enabled)
+        };
+        assert!(converged(&windows, 7, PipFromTile, true));
+        assert!(!converged(&windows, 8, PipFromTile, true));
+        let normalized = normalize_observable_state(&windows, &serde_json::json!([]));
+        let policy = shared_policy(&normalized);
+        for field in ["pip", "sticky", "floating", "on_view"] {
+            assert_eq!(policy["windows"][0][field], true);
+        }
+        for field in [
+            "is_focused",
+            "is_on_view",
+            "is_sticky",
+            "is_floating",
+            "is_pip",
+        ] {
+            windows[0][field] = false.into();
+            assert!(!converged(&windows, 7, PipFromTile, true));
+            windows[0][field] = true.into();
+        }
+        windows[0]["is_minimized"] = true.into();
+        assert!(!converged(&windows, 7, PipFromTile, true));
+        windows[0]["is_minimized"] = false.into();
+        windows[0]["x"] = (-400).into();
+        assert!(!converged(&windows, 7, PipFromTile, true));
+        windows[0]["x"] = 100.into();
+        windows[0]["is_pip"] = false.into();
+        assert!(converged(&windows, 7, StickyWhileFloating, true));
+        windows[0]["is_sticky"] = false.into();
+        assert!(!converged(&windows, 7, PipFromTile, false));
+        assert!(converged(&windows, 7, StickyWhileFloating, false));
+        windows[0]["is_floating"] = false.into();
+        assert!(converged(&windows, 7, PipFromTile, false));
+        assert!(!converged(&windows, 7, StickyWhileFloating, false));
     }
 
     #[test]
@@ -4431,8 +4569,8 @@ xwininfo: Window id: 0x200020 "xmessage"
         ]);
 
         assert_eq!(
-            select_minimize_target(&windows, &monitors).unwrap(),
-            MinimizeTarget {
+            select_focused_target(&windows, &monitors).unwrap(),
+            FocusedTarget {
                 id: 20,
                 geometry: WindowGeometry {
                     x: -1800,
@@ -4446,7 +4584,7 @@ xwininfo: Window id: 0x200020 "xmessage"
         let missing_semantics = serde_json::json!([
             {"id": 20, "is_focused": true, "x": 0, "y": 0, "w": 900, "h": 900},
         ]);
-        assert!(select_minimize_target(&missing_semantics, &monitors).is_err());
+        assert!(select_focused_target(&missing_semantics, &monitors).is_err());
     }
 
     #[test]
@@ -4455,7 +4593,7 @@ xwininfo: Window id: 0x200020 "xmessage"
             {"x": -1920, "y": 0, "w": 1920, "h": 1080},
             {"x": 0, "y": 0, "w": 1920, "h": 1080},
         ]);
-        let target = MinimizeTarget {
+        let target = FocusedTarget {
             id: 20,
             geometry: WindowGeometry {
                 x: -1800,
