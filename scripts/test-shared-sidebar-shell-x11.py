@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import time
 from fixtures import frame_feedback_probe, dock_configure_check
+from fixtures.status_bar_selection import generated_status_bar
 from fixtures.media_command_probe import invocations, new_invocation, successful_result
 from fixtures.mpv_syscall_probe import launcher_prefix
 
@@ -162,6 +163,7 @@ def main():
     parser.add_argument("--agent-summary", action="store_true", help="verify registered Agent summary and real compositor session-picker routes")
     parser.add_argument("--bar", default="relm_bar")
     parser.add_argument("--bar-bin", type=Path)
+    parser.add_argument("--generated-status-bar", action="store_true", help="require and preserve the freshly generated status_bar table")
     parser.add_argument("--backend", choices=("xcb", "x11rb"), default="x11rb")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
     parser.add_argument("--shell-bin", type=Path, default=ROOT / "crates/jwm_shell/target/debug/jwm-shell")
@@ -193,6 +195,7 @@ def main():
     width, height = map(int, args.size.split("x"))
     assert not args.trace_mpv or args.deep or args.media_only, "--trace-mpv requires --deep or --media-only"
     assert not (args.legacy_four_edge and args.legacy_edge_shell), "choose one legacy source"
+    assert not args.generated_status_bar or not (args.legacy_four_edge or args.legacy_edge_shell), "generated default requires the standard source"
     suffix = "-legacy-four-edge" if args.legacy_four_edge else ("-legacy-edge-shell" if args.legacy_edge_shell else "")
     evidence = (args.evidence_dir / f"{args.bar}-{args.backend}-{args.size}-{args.theme}{suffix}").resolve()
     evidence.mkdir(parents=True, exist_ok=True)
@@ -798,8 +801,11 @@ def main():
             config = work / "config/jwm/config_x11.toml"
             text = config.read_text()
             layout = "four-edge" if args.legacy_four_edge else "single"
-            text = re.sub(r'(?ms)^\[status_bar\]\n.*?(?=^\[|\Z)',
-                          f'[status_bar]\nname="{args.bar}"\nshow_bar=true\nposition="top"\nlayout="{layout}"\n\n', text)
+            if args.generated_status_bar:
+                original_status_bar = generated_status_bar(text, args.bar)
+            else:
+                text = re.sub(r'(?ms)^\[status_bar\]\n.*?(?=^\[|\Z)',
+                              f'[status_bar]\nname="{args.bar}"\nshow_bar=true\nposition="top"\nlayout="{layout}"\n\n', text)
             text = re.sub(r'(?ms)^\[desktop_shell\]\n.*?(?=^\[|\Z)', '', text)
             if not (args.legacy_four_edge or args.legacy_edge_shell):
                 text += '\n[desktop_shell]\nenabled=true\nleft="always"\nright="always"\nbottom="always"\n'
@@ -813,6 +819,9 @@ def main():
             ui_theme = "glass-dark" if args.theme == "dark" else "glass"
             text = re.sub(r'(?m)^ui_theme = .*$', 'ui_theme = "' + ui_theme + '"', text)
             config.write_text(text)
+            if args.generated_status_bar:
+                assert generated_status_bar(config.read_text(), args.bar) == original_status_bar
+                result["generated_status_bar"] = original_status_bar
             run(args.bin_dir / "jwm", "--backend", args.backend, "--check-config")
             wm = spawn("dbus-run-session", "--", args.bin_dir / "jwm", "--backend", args.backend)
             initial = wait_for(panels_ready, "three registered/mapped panels", timeout=60)
@@ -827,6 +836,11 @@ def main():
             result.update(host_pid=host_pid, top_pid=primary_pid, initial_state=initial)
             wm_pid = int(next(line.split(":", 1)[1] for line in Path(f"/proc/{host_pid}/status").read_text().splitlines() if line.startswith("PPid:")))
             result["binary_sha256"] = {"frontend": executable_hash(primary_pid), "host": executable_hash(host_pid), "jwm": executable_hash(wm_pid)}
+            if args.generated_status_bar:
+                with bar_bin.open("rb") as executable:
+                    assert result["binary_sha256"]["frontend"] == hashlib.file_digest(executable, "sha256").hexdigest()
+                assert generated_status_bar(config.read_text(), args.bar) == original_status_bar
+                record("generated status_bar retained and actual selected executable bytes verified")
             wm_identity = legacy.process_identity(wm_pid)
             if args.bar.startswith("tauri_"):
                 try:

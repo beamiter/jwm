@@ -133,12 +133,28 @@ for format in 2 3 4 5; do
     ' "$MANIFEST" > "$previous_manifest"
     previous_bundle=$(make_fake_bundle "1.$format.0" "legacy-$previous" "$previous_manifest")
     compat_root="$TMP_ROOT/$previous-compat-root"
-    bash "$previous_bundle/install-release.sh" install --destdir "$compat_root"
-    bash "$BUNDLE_V2/install-release.sh" install --destdir "$compat_root"
+    compat_home="$TMP_ROOT/$previous-compat-home"
+    compat_config="$compat_home/.config/jwm/config_x11.toml"
+    mkdir -p -- "$(dirname -- "$compat_config")"
+    printf '[status_bar]\nname = "%s"\n' "$previous" > "$compat_config"
+    cp -- "$compat_config" "$compat_home/expected.toml"
+    HOME="$compat_home" XDG_CONFIG_HOME="$compat_home/.config" \
+        bash "$previous_bundle/install-release.sh" install --destdir "$compat_root"
+    HOME="$compat_home" XDG_CONFIG_HOME="$compat_home/.config" \
+        bash "$BUNDLE_V2/install-release.sh" install --destdir "$compat_root"
+    cmp -- "$compat_home/expected.toml" "$compat_config" || fail "upgrade rewrote explicit $previous configuration"
     [[ -x $compat_root/usr/local/bin/winit_softbuffer_bar ]] || fail 'upgrade omitted Winit Softbuffer default'
     [[ -x $compat_root/usr/local/bin/relm_bar ]] || fail 'upgrade omitted previous Relm default'
     [[ -x $compat_root/usr/local/bin/$previous ]] || fail "upgrade broke saved $previous configurations"
-    bash "$BUNDLE_V2/install-release.sh" rollback --destdir "$compat_root"
+    if [[ $format == 5 ]]; then
+        # Model a fresh config written under format 6. The synthetic bundle
+        # cannot generate a real config, but rollback must preserve these bytes.
+        printf '[status_bar]\nname = "winit_softbuffer_bar"\n' > "$compat_config"
+        cp -- "$compat_config" "$compat_home/expected.toml"
+    fi
+    HOME="$compat_home" XDG_CONFIG_HOME="$compat_home/.config" \
+        bash "$BUNDLE_V2/install-release.sh" rollback --destdir "$compat_root"
+    cmp -- "$compat_home/expected.toml" "$compat_config" || fail "rollback rewrote user configuration"
     [[ -x $compat_root/usr/local/bin/$previous ]] || fail "rollback lost legacy default $previous"
     assert_relative_link "$compat_root/usr/local/bin/winit_softbuffer_bar"
     [[ ! -e $compat_root/usr/local/bin/winit_softbuffer_bar ]] || fail "rollback activated a bar absent from the old release"

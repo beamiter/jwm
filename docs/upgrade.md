@@ -64,6 +64,14 @@ Rollback activates the previous install-history entry without deleting either
 version. Restore the matching config/state backup if the older binary cannot
 read newer user data.
 
+The installer deliberately does not rewrite an existing user config. If a
+fresh config selected `winit_softbuffer_bar` under a format-6 bundle and you
+roll back to a format-5 bundle, that executable is not present in the older
+bundle. Before restarting the older session, restore its saved configuration
+or explicitly select `relm_bar` in the `[status_bar]` table of the relevant
+`config_x11.toml` or `config_wayland.toml`. Earlier formats similarly require
+a frontend installed by that version. Do not reset unrelated preferences.
+
 ## Uninstall
 
 Remove one version with `sudo bash install-release.sh uninstall --version

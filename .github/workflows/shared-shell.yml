@@ -18,6 +18,9 @@ on:
       - 'bars/tao_glow_bar/**'
       - 'bridge/src/player/**'
       - 'scripts/test-shared-sidebar-shell-x11.py'
+      - 'scripts/test-shared-sidebar-shell-wayland.py'
+      - 'scripts/fixtures/status_bar_selection.py'
+      - 'scripts/test-status-bar-selection.py'
       - 'scripts/test-shared-xvfb-startup.py'
       - 'scripts/test-shared-sidebar-shell-daemon.py'
       - 'scripts/test-daemon-stderr-evidence.py'
@@ -51,6 +54,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/*shared*shell*'
+      - 'scripts/fixtures/status_bar_selection.py'
+      - 'scripts/test-status-bar-selection.py'
       - 'scripts/test-shared-xvfb-startup.py'
       - 'scripts/test-daemon-stderr-evidence.py'
       - 'scripts/test-daemon-native-log-evidence.py'
@@ -89,6 +94,8 @@ jobs:
           python3 scripts/test-daemon-restart-cycles.py
       - name: Test bounded passive frontend failure evidence
         run: python3 scripts/test_frontend_failure_evidence.py
+      - name: Test the generated status-bar selection contract
+        run: python3 scripts/test-status-bar-selection.py
       - name: Verify private Xvfb startup diagnostics
         run: python3 scripts/test-shared-xvfb-startup.py
       - id: inventory
@@ -191,13 +198,28 @@ jobs:
           done
           sha256sum --check artifacts/shared-shell/react-repeat-binaries.sha256
           exit "$failed"
+      # The default-selection witness must still run if an unrelated debug
+      # interaction failed. The prior failure remains a failure of this job.
+      - name: Build the Winit Softbuffer default release
+        id: winit_default_release
+        if: ${{ !cancelled() && matrix.bar == 'winit_softbuffer_bar' && steps.native_build.outcome == 'success' }}
+        run: cargo build --locked --release --manifest-path bars/winit_softbuffer_bar/Cargo.toml --target-dir "$PWD/target/default-release"
       - name: Verify the current and previous native default release builds
-        if: matrix.bar == 'winit_softbuffer_bar' || matrix.bar == 'relm_bar' || matrix.bar == 'gpui_kit_bar' || matrix.bar == 'xilem_bar'
+        if: ${{ !cancelled() && ((matrix.bar == 'winit_softbuffer_bar' && steps.winit_default_release.outcome == 'success') || (success() && (matrix.bar == 'relm_bar' || matrix.bar == 'gpui_kit_bar' || matrix.bar == 'xilem_bar'))) }}
         run: |
-          cargo build --locked --release --manifest-path "bars/${{ matrix.bar }}/Cargo.toml" --target-dir "$PWD/target/default-release"
+          selection=()
+          if [[ '${{ matrix.bar }}' == winit_softbuffer_bar ]]; then
+            selection+=(--generated-status-bar)
+          else
+            cargo build --locked --release --manifest-path "bars/${{ matrix.bar }}/Cargo.toml" --target-dir "$PWD/target/default-release"
+          fi
+          failed=0
           for backend in xcb x11rb; do
-            python3 scripts/test-shared-sidebar-shell-x11.py --bar '${{ matrix.bar }}' --bar-bin "$PWD/target/default-release/release/${{ matrix.bar }}" --backend "$backend" --bin-dir target/release --evidence-dir artifacts/shared-shell/production
+            if ! python3 scripts/test-shared-sidebar-shell-x11.py --bar '${{ matrix.bar }}' --bar-bin "$PWD/target/default-release/release/${{ matrix.bar }}" --backend "$backend" --bin-dir target/release --evidence-dir artifacts/shared-shell/production "${selection[@]}"; then
+              failed=1
+            fi
           done
+          exit "$failed"
       # Runtime failures remain job failures, but must not hide the independent
       # daemon restart evidence when its actual binaries built successfully.
       - name: Build the Leptos production WebView
@@ -247,7 +269,7 @@ jobs:
             python3 scripts/test-shared-sidebar-mode.py --backend "$backend" --bin-dir target/release --shell-bin crates/jwm_shell/target/debug/jwm-shell --evidence-dir artifacts/shared-shell/sidebar-mode
           done
       - name: Verify native Wayland panels separately from physical output acceptance
-        if: matrix.bar == 'winit_softbuffer_bar' || matrix.bar == 'tauri_leptos_bar' || matrix.bar == 'relm_bar' || matrix.bar == 'gpui_kit_bar' || matrix.bar == 'xilem_bar'
+        if: ${{ !cancelled() && ((matrix.bar == 'winit_softbuffer_bar' && steps.winit_default_release.outcome == 'success') || (success() && (matrix.bar == 'tauri_leptos_bar' || matrix.bar == 'relm_bar' || matrix.bar == 'gpui_kit_bar' || matrix.bar == 'xilem_bar'))) }}
         run: |
           cargo build --locked --release --no-default-features --features backend-x11rb,backend-xcb,backend-wayland-nested --bin jwm --bin jwm-tool
           cargo build --locked --manifest-path crates/jwm_shell/Cargo.toml --example native_shell_client
@@ -256,7 +278,11 @@ jobs:
           if [[ "${{ matrix.bar }}" == gpui_kit_bar ]]; then
             unset WGPU_BACKEND VK_ICD_FILENAMES
           fi
-          python3 scripts/test-shared-sidebar-shell-wayland.py --bar '${{ matrix.bar }}' --bar-bin "$PWD/target/default-release/release/${{ matrix.bar }}" --evidence-dir artifacts/shared-shell/wayland-nested
+          selection=()
+          if [[ '${{ matrix.bar }}' == winit_softbuffer_bar ]]; then
+            selection+=(--generated-status-bar)
+          fi
+          python3 scripts/test-shared-sidebar-shell-wayland.py --bar '${{ matrix.bar }}' --bar-bin "$PWD/target/default-release/release/${{ matrix.bar }}" --evidence-dir artifacts/shared-shell/wayland-nested "${selection[@]}"
       - name: Archive actual process results, compositor captures and logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

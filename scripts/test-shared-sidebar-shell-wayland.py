@@ -21,6 +21,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from fixtures.status_bar_selection import generated_status_bar
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,6 +38,7 @@ def main():
     parser.add_argument("--client-bin", type=Path, default=ROOT / "crates/jwm_shell/target/debug/examples/native_shell_client")
     parser.add_argument("--bar", default="relm_bar")
     parser.add_argument("--bar-bin", type=Path)
+    parser.add_argument("--generated-status-bar", action="store_true", help="require and preserve the freshly generated status_bar table")
     parser.add_argument("--second-bar", default="tao_pixels_bar")
     parser.add_argument("--second-bar-bin", type=Path)
     parser.add_argument("--size", default="1280x800")
@@ -268,7 +270,10 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
             run(args.bin_dir / "jwm", "--backend", args.backend, "--gen-config")
             config = work / "config/jwm/config_wayland.toml"
             text = config.read_text()
-            text = re.sub(r'(?ms)^\[status_bar\]\n.*?(?=^\[|\Z)', f'[status_bar]\nname="{args.bar}"\nshow_bar=true\nposition="top"\nlayout="single"\n\n', text)
+            if args.generated_status_bar:
+                original_status_bar = generated_status_bar(text, args.bar)
+            else:
+                text = re.sub(r'(?ms)^\[status_bar\]\n.*?(?=^\[|\Z)', f'[status_bar]\nname="{args.bar}"\nshow_bar=true\nposition="top"\nlayout="single"\n\n', text)
             text = re.sub(r'(?ms)^\[desktop_shell\]\n.*?(?=^\[|\Z)', '', text)
             text += '\n[desktop_shell]\nenabled=true\nleft="always"\nright="always"\nbottom="always"\n'
             for key, value in {"wallpaper": json.dumps(str(ROOT / "assets/wallpapers/cloud-sea.png")),
@@ -276,6 +281,9 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                                "status_bar_height": "42", "status_bar_padding": "5"}.items():
                 text = re.sub(r'(?m)^' + key + r' = .*$', f'{key} = {value}', text)
             config.write_text(text)
+            if args.generated_status_bar:
+                assert generated_status_bar(config.read_text(), args.bar) == original_status_bar
+                result["generated_status_bar"] = original_status_bar
             run(args.bin_dir / "jwm", "--backend", args.backend, "--check-config")
             spawn("dbus-run-session", "--", args.bin_dir / "jwm", "--backend", args.backend)
             outer = wait_for(lambda: run("xdotool", "search", "--name", "JWM ").splitlines()[0], "nested output window")
@@ -285,8 +293,16 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
             run("xdotool", "windowsize", outer, width, height)
             wait_for(lambda: any(row["w"] == width and row["h"] == height for row in msg("get_monitors")), "nested physical output dimensions")
             initial = wait_for(ready, "three registered native Wayland panels", timeout=60)
-            wait_for(lambda: any(row.get("window") and row.get("pid") and Path(f'/proc/{row["pid"]}/exe').resolve() == bar
-                                 for row in state()["host"]["top_bars"]), "actual selected top frontend mapped", timeout=45)
+            selected = wait_for(lambda: next((row for row in state()["host"]["top_bars"]
+                if row.get("window") and row.get("pid") and Path(f'/proc/{row["pid"]}/exe').resolve() == bar), None),
+                "actual selected top frontend mapped", timeout=45)
+            if args.generated_status_bar:
+                with Path(f'/proc/{selected["pid"]}/exe').open("rb") as executable:
+                    actual_sha256 = hashlib.file_digest(executable, "sha256").hexdigest()
+                assert actual_sha256 == versions["primary_bar"]["sha256"], selected
+                assert generated_status_bar(config.read_text(), args.bar) == original_status_bar
+                result["generated_top_bar"] = {"pid": selected["pid"], "window": selected["window"], "sha256": actual_sha256}
+                record("generated status_bar retained and actual selected executable bytes verified")
             initial = ready()
             host_pid = initial["host"]["pid"]
             assert initial["outputs"][0]["scale"] == 1.0, "Inner output scale must match native wl_output, independently of host DPI"
