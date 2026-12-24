@@ -3,6 +3,7 @@
 import argparse
 from collections import deque
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -96,18 +97,37 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
     if node.name:tail.append((node.getRoleName(),node.name))
    except Exception:pass
   log.flush();log.seek(0);raise AssertionError('Network UI timeout '+str(tail[-25:])+'\n'+log.read())
+ def lookup_failure(sample, error):
+  sample['lookup_error']=type(error).__name__
+  # Record only bounded error metadata; never log the error message,
+  # object path, environment, or accessible name from an unrelated node.
+  domain=getattr(error,'domain',None);code=getattr(error,'code',None)
+  if domain in ('atspi_error','g-io-error-quark','g-dbus-error-quark'):
+   sample['error_domain']=domain
+  if isinstance(code,int):sample['error_code']=code
+  message=getattr(error,'message','')
+  if isinstance(message,str):
+   path=r"/org/a11y/atspi/accessible/[0-9]+/[0-9]+"
+   sample['retired_object_shape']=bool(re.fullmatch(path,message) or re.fullmatch(rf"Unknown object '{path}'",message))
  def button(name, *, samples=None):
   if samples is None:return next((n for n in nodes() if n.getRoleName()=='push button' and n.name==name),None)
   # Observe the exact owned tree and first-match predicate without another
   # accessibility query on the successful or unsuccessful polling path.
   started=time.monotonic();sample={}
   try:
+   sample['phase']='tree'
    observed=nodes();sample['owned_nodes']=len(observed)
-   result=next((n for n in observed if n.getRoleName()=='push button' and n.name==name),None)
-   sample['matched']=result is not None
-   return result
+   for index,node in enumerate(observed):
+    sample['node_index']=index;sample['phase']='role'
+    if node.getRoleName()!='push button':continue
+    sample['phase']='name'
+    if node.name==name:
+     sample['matched']=True;sample['phase']='matched'
+     return node
+   sample['matched']=False;sample['phase']='exhausted'
+   return None
   except Exception as error:
-   sample['lookup_error']=type(error).__name__
+   lookup_failure(sample,error)
    raise
   finally:
    sample['lookup_ms']=round((time.monotonic()-started)*1000,3)
@@ -121,13 +141,26 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
   sample={'present': [], 'sensitive': {}}
   try:
    required = set(local_controls)
-   controls = {n.name: n for n in nodes() if n.getRoleName() == 'push button' and n.name in required}
+   sample['phase']='tree'
+   observed=nodes();sample['owned_nodes']=len(observed)
+   controls={}
+   for index,node in enumerate(observed):
+    sample['node_index']=index;sample['phase']='role'
+    if node.getRoleName()!='push button':continue
+    sample['phase']='name_filter'
+    if node.name not in required:continue
+    sample['phase']='name_key'
+    controls[node.name]=node
    sample['present'] = sorted(controls)
    if controls.keys() != required:
     sample['result'] = 'missing'
     return False
+   sample.pop('node_index',None)
    for name, node in controls.items():
+    sample['control']=name
+    sample['phase']='clear_cache'
     node.clear_cache()
+    sample['phase']='state'
     sensitive = node.getState().contains(pyatspi.STATE_SENSITIVE)
     sample['sensitive'][name] = sensitive
     if sensitive:
@@ -136,7 +169,7 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
    sample['result'] = 'disabled'
    return True
   except Exception as error:
-   sample['lookup_error'] = type(error).__name__
+   lookup_failure(sample,error)
    raise
   finally:
    sample['lookup_ms'] = round((time.monotonic()-started)*1000, 3)
