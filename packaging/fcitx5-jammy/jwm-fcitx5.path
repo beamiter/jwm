@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for a JWM session to start Fcitx 5
+
+[Path]
+PathChanged=%t/jwm-ipc.sock
+
+[Install]
+WantedBy=default.target

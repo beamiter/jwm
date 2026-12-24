@@ -5,6 +5,9 @@ bundle from `scripts/package-release.sh`. Distro recipes below are starting
 points so external packagers can pick the project up after the first
 `jwm-v*` tag.
 
+For missing Pinyin candidates on Ubuntu 22.04 amd64, see the optional
+[Fcitx 5.0.14 Wayland popup fix](fcitx5-jammy/README.md).
+
 ## Official artifacts
 
 | Artifact | Source |

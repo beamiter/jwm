@@ -1,0 +1,11 @@
+#!/bin/sh
+# Ubuntu Jammy 5.0.14-1 Classic UI fails to recreate its Wayland input popup.
+# Leave explicit overrides alone and retire the fix on a system module update.
+module_dir=/usr/lib/x86_64-linux-gnu/fcitx5
+fixed=$(dirname "$0")
+stock=1aa025a42346a538f341f0b936de1332cf73a9fd190ab2af5d4333820fe728e3
+if [ -z "${FCITX_ADDON_DIRS+x}" ] && [ -r "$fixed/libclassicui.so" ] &&
+   printf '%s  %s\n' "$stock" "$module_dir/libclassicui.so" | /usr/bin/sha256sum --check --status -; then
+    export FCITX_ADDON_DIRS="$fixed:$module_dir"
+fi
+exec /usr/bin/fcitx5 "$@"

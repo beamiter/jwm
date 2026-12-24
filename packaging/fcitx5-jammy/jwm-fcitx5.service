@@ -1,0 +1,13 @@
+[Unit]
+Description=Fcitx 5 for the JWM Wayland session
+ConditionEnvironment=XDG_CURRENT_DESKTOP=jwm
+ConditionEnvironment=XDG_SESSION_TYPE=wayland
+ConditionPathExists=%t/jwm-ipc.sock
+ConditionFileIsExecutable=/usr/bin/fcitx5
+
+[Service]
+Type=exec
+ExecCondition=/usr/bin/test -S %t/${WAYLAND_DISPLAY}
+# JWM publishes WAYLAND_DISPLAY first. Allow XWayland to publish DISPLAY for XIM clients.
+ExecStartPre=-/usr/bin/timeout 8s /bin/sh -c 'until /usr/local/bin/jwm-tool msg get_xwayland_status --raw 2>/dev/null | /usr/bin/grep -q "wm_ready.*true"; do /usr/bin/sleep 0.2; done'
+ExecStart=/usr/bin/fcitx5
