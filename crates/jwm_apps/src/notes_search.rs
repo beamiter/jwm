@@ -54,6 +54,18 @@ fn matches_query(text: &str, query: &str) -> bool {
 }
 
 const APPLICATION_ID: i64 = 0x4a574e53;
+const PREVIEW_ORDER_DDL: &str =
+    "CREATE INDEX notes_preview_order ON documents(modified DESC,nanos DESC,path)";
+const PREVIEW_ORDER_QUERY: &str = "SELECT sql FROM sqlite_master WHERE type='index' AND name='notes_preview_order' AND tbl_name='documents'";
+static PREVIEW_ORDER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn preview_order_available(connection: &Connection) -> Result<bool, String> {
+    let definition: Option<String> = connection
+        .query_row(PREVIEW_ORDER_QUERY, [], |row| row.get(0))
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(definition.as_deref() == Some(PREVIEW_ORDER_DDL))
+}
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS scope(root BLOB NOT NULL, device TEXT NOT NULL, inode TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS documents(id INTEGER PRIMARY KEY,path BLOB UNIQUE NOT NULL,stamp TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,normalized TEXT NOT NULL,modified INTEGER NOT NULL,nanos INTEGER NOT NULL);
@@ -558,14 +570,42 @@ fn query_snapshot(
 ) -> Result<(), String> {
     let text = query_text(query).unwrap_or("");
     snapshot.metrics.fts_used = text.chars().count() >= 3 && text.len() <= 1024;
-    let sql = if snapshot.metrics.fts_used {
+    let expression = format!("\"{}\"", text.replace('"', "\"\""));
+    let sql_limit = bound
+        .filter(|_| snapshot.metrics.fts_used)
+        .map(|(maximum, _)| i64::try_from(maximum))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let ordered = if sql_limit.is_some() && preview_order_available(connection)? {
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM document_search WHERE document_search MATCH ?1 LIMIT 1025)",
+                [&expression],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        count > 1024
+    } else {
+        false
+    };
+    let sql = if ordered {
+        "SELECT path,title,body,stamp FROM documents INDEXED BY notes_preview_order WHERE id IN(SELECT rowid FROM document_search WHERE document_search MATCH ?1) ORDER BY modified DESC,nanos DESC,path LIMIT ?2"
+    } else if sql_limit.is_some() {
+        "WITH picked AS MATERIALIZED (
+            SELECT id FROM documents WHERE id IN(SELECT rowid FROM document_search WHERE document_search MATCH ?1)
+            ORDER BY modified DESC,nanos DESC,path LIMIT ?2
+        ) SELECT d.path,d.title,d.body,d.stamp FROM picked JOIN documents AS d ON d.id=picked.id ORDER BY d.modified DESC,d.nanos DESC,d.path"
+    } else if snapshot.metrics.fts_used {
         "SELECT path,title,body,stamp FROM documents WHERE id IN(SELECT rowid FROM document_search WHERE document_search MATCH ?1) ORDER BY modified DESC,nanos DESC,path"
     } else {
         "SELECT path,title,body,stamp FROM documents WHERE ?1 IS NOT NULL ORDER BY modified DESC,nanos DESC,path"
     };
-    let expression = format!("\"{}\"", text.replace('"', "\"\""));
     let mut statement = connection.prepare(sql).map_err(|e| e.to_string())?;
-    let mut rows = statement.query([expression]).map_err(|e| e.to_string())?;
+    let mut rows = match sql_limit {
+        Some(maximum) => statement.query(params![expression, maximum]),
+        None => statement.query([expression]),
+    }
+    .map_err(|e| e.to_string())?;
     let mut inspected = 0;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         if bound
@@ -600,6 +640,126 @@ fn query_snapshot(
             .push((path, row.get(1).map_err(|e| e.to_string())?));
     }
     Ok(())
+}
+
+// Opportunistic maintenance only after the complete snapshot is committed
+// and queued. Cancel promptly when the next query or window close arrives.
+pub(super) fn maintain_preview_order(
+    root: &Path,
+    explicit_scope: Option<&NotebookScope>,
+    cache: &Path,
+    identity: (u64, u64),
+    cancelled: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let Ok(_lease) = PREVIEW_ORDER_LOCK.try_lock() else {
+        return Ok(());
+    };
+    maintain_preview_order_until(
+        root,
+        explicit_scope,
+        cache,
+        identity,
+        cancelled,
+        Instant::now() + Duration::from_millis(100),
+    )
+}
+
+fn maintain_preview_order_until(
+    root: &Path,
+    explicit_scope: Option<&NotebookScope>,
+    cache: &Path,
+    identity: (u64, u64),
+    cancelled: &Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<(), String> {
+    let stop = || cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline;
+    if stop() {
+        return Ok(());
+    }
+    let Some(private) = private_index_metadata(cache)? else {
+        return Ok(());
+    };
+    let path = cache_path(root, cache);
+    let Some(cached) = cached_file_metadata(&path)? else {
+        return Ok(());
+    };
+    let same_scope = || -> Result<bool, String> {
+        check_root(root, identity)?;
+        if let Some(scope) = explicit_scope {
+            scope.verify()?;
+        }
+        Ok(private_index_metadata(cache)?.map(|m| (m.dev(), m.ino()))
+            == Some((private.dev(), private.ino()))
+            && cached_file_metadata(&path)?.map(|m| (m.dev(), m.ino()))
+                == Some((cached.dev(), cached.ino())))
+    };
+    let mut connection = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| error.to_string())?;
+    connection
+        .busy_timeout(Duration::ZERO)
+        .map_err(|error| error.to_string())?;
+    let interrupt = cancelled.clone();
+    connection
+        .progress_handler(
+            1000,
+            Some(move || interrupt.load(Ordering::Relaxed) || Instant::now() >= deadline),
+        )
+        .map_err(|error| error.to_string())?;
+    if stop() || !same_scope()? || preview_order_available(&connection)? {
+        return Ok(());
+    }
+    let transaction = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    let marker: i64 = transaction
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    let version: i64 = transaction
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if marker != APPLICATION_ID || version != 1 || stop() || !same_scope()? {
+        return Ok(());
+    }
+    let matches = transaction
+        .query_row(
+            "SELECT COUNT(*)=1 FROM scope HAVING SUM(root=?1 AND device=?2 AND inode=?3)=1",
+            params![
+                root.as_os_str().as_bytes(),
+                identity.0.to_string(),
+                identity.1.to_string()
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .unwrap_or(false);
+    let worth_building: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM documents LIMIT 1 OFFSET 1024)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let occupied: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='notes_preview_order')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !matches || !worth_building || occupied || stop() || !same_scope()? {
+        return Ok(());
+    }
+    transaction
+        .execute_batch(PREVIEW_ORDER_DDL)
+        .map_err(|error| error.to_string())?;
+    if stop() || !same_scope()? {
+        return Ok(());
+    }
+    transaction.commit().map_err(|error| error.to_string())
 }
 
 // Never expose this as current or actionable results. It can omit new or
@@ -957,6 +1117,70 @@ mod tests {
             preview(&fixture, "needle").unwrap().rows,
             scanned.rows[..64]
         );
+    }
+
+    #[test]
+    fn ordered_preview_requires_exact_index_and_keeps_prefix_bound() {
+        let fixture = Fixture::new("preview-ordered-prefix");
+        for n in 0..1100 {
+            fs::write(fixture.root().join(format!("{n:04}.md")), "needle").unwrap();
+        }
+        let scanned = fixture.scan("needle");
+        assert_eq!(scanned.rows.len(), 1100);
+        let db = Connection::open(cache_path(&fixture.root(), &fixture.cache())).unwrap();
+        assert!(!preview_order_available(&db).unwrap());
+        // An index with the right name but a different definition is left
+        // alone. The legacy cache remains usable without rebuilding it.
+        db.execute_batch("CREATE INDEX notes_preview_order ON documents(path)")
+            .unwrap();
+        assert!(!preview_order_available(&db).unwrap());
+        assert_eq!(
+            preview(&fixture, "needle").unwrap().rows,
+            scanned.rows[..64]
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        // The optional production DDL refuses an unrelated object with the
+        // same name. Test the actual transaction with a generous deadline.
+        let maintain = || {
+            maintain_preview_order_until(
+                &fixture.root(),
+                None,
+                &fixture.cache(),
+                scanned.root_identity,
+                &cancel,
+                Instant::now() + Duration::from_secs(5),
+            )
+        };
+        maintain().unwrap();
+        assert!(!preview_order_available(&db).unwrap());
+        assert_eq!(
+            db.query_row(PREVIEW_ORDER_QUERY, [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "CREATE INDEX notes_preview_order ON documents(path)"
+        );
+        db.execute_batch("DROP INDEX notes_preview_order").unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        maintain().unwrap();
+        assert!(!preview_order_available(&db).unwrap());
+        cancel.store(false, Ordering::Relaxed);
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(
+            maintain().is_err(),
+            "maintenance must not wait for another writer"
+        );
+        db.execute_batch("ROLLBACK").unwrap();
+        assert!(!preview_order_available(&db).unwrap());
+        maintain().unwrap();
+        assert!(preview_order_available(&db).unwrap());
+        assert_eq!(
+            preview(&fixture, "needle").unwrap().rows,
+            scanned.rows[..64]
+        );
+        for (path, _) in &scanned.rows[..64] {
+            fs::write(path, "not the cached body").unwrap();
+        }
+        assert!(preview(&fixture, "needle").unwrap().rows.is_empty());
+        assert_eq!(fixture.scan("needle").rows, scanned.rows[64..]);
     }
 
     #[test]

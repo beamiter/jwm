@@ -626,6 +626,7 @@ pub(crate) struct Notes {
     provisional_titles: Vec<String>,
     search_wake: Option<SearchWake>,
     search_active: Option<ActiveSearch>,
+    search_maintenance: Option<Arc<AtomicBool>>,
     #[cfg(test)]
     search_test_cache: Arc<SearchTestCache>,
     pending_search: Option<(String, bool)>,
@@ -686,6 +687,7 @@ impl Notes {
             provisional_titles: Vec::new(),
             search_wake: None,
             search_active: None,
+            search_maintenance: None,
             #[cfg(test)]
             search_test_cache: Arc::new(SearchTestCache::new()),
             pending_search: None,
@@ -1638,6 +1640,9 @@ impl Notes {
     }
 
     fn cancel_scan(&self) {
+        if let Some(cancelled) = &self.search_maintenance {
+            cancelled.store(true, Ordering::Relaxed);
+        }
         if let Some(active) = &self.search_active {
             active.cancelled.store(true, Ordering::Relaxed);
         }
@@ -1750,15 +1755,31 @@ impl Notes {
                     return;
                 }
                 let rows = if let Some(scope) = &notebook {
-                    search::scan_in(&directory, Some(scope), &cache, &query, worker_flag)
+                    search::scan_in(&directory, Some(scope), &cache, &query, worker_flag.clone())
                 } else {
-                    search::scan(&directory, &cache, &query, worker_flag)
+                    search::scan(&directory, &cache, &query, worker_flag.clone())
                 };
                 // Publish before waking the event loop. A closed window owns no receiver.
-                let _ = tx.send(SearchUpdate::Final(rows));
+                // Only an unfiltered, successfully indexed refresh may start
+                // maintenance. Final results do not wait for the optional DDL.
+                let maintenance = rows.as_ref().ok().and_then(|snapshot| {
+                    (query.is_empty() && snapshot.index_error.is_none())
+                        .then_some(snapshot.root_identity)
+                });
+                let published = tx.send(SearchUpdate::Final(rows)).is_ok();
                 wake();
+                if published && let Some(identity) = maintenance {
+                    let _ = search::maintain_preview_order(
+                        &directory,
+                        notebook.as_ref(),
+                        &cache,
+                        identity,
+                        &worker_flag,
+                    );
+                }
             }) {
             Ok(_) => {
+                self.search_maintenance = Some(flag.clone());
                 self.search_active = Some(ActiveSearch {
                     result: rx,
                     cancelled: flag,
