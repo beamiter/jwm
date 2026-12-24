@@ -308,6 +308,10 @@ fn run_child(executable: &Path, request: &Request, shared: &Shared) -> Result<Ve
     } else {
         HEADER + BYTES
     };
+    // A frame may exceed a kernel pipe reduced by the per-user soft limit.
+    // Preserve the original wait cadence for validation and larger pipes.
+    let pipe_capacity = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    let drain_ready = pipe_capacity > 0 && (pipe_capacity as usize) < max;
     let mut bytes = Vec::with_capacity(max);
     let mut chunk = [0; 8192];
     let began = Instant::now();
@@ -327,6 +331,7 @@ fn run_child(executable: &Path, request: &Request, shared: &Shared) -> Result<Ve
                 publish(shared, request, Err(aborted.clone().unwrap()));
             }
         }
+        let mut made_progress = false;
         match output.read(&mut chunk) {
             Ok(0) => (),
             Ok(count) => {
@@ -336,6 +341,7 @@ fn run_child(executable: &Path, request: &Request, shared: &Shared) -> Result<Ve
                         aborted = Some("Preview worker exceeded its frame limit".into());
                     } else {
                         bytes.extend_from_slice(&chunk[..count]);
+                        made_progress = true;
                     }
                 }
             }
@@ -353,7 +359,9 @@ fn run_child(executable: &Path, request: &Request, shared: &Shared) -> Result<Ve
                 return Err(error.to_string());
             }
         }
-        thread::sleep(Duration::from_millis(5));
+        if !drain_ready || !made_progress || aborted.is_some() {
+            thread::sleep(Duration::from_millis(5));
+        }
     };
     if let Some(error) = aborted {
         return Err(error);
