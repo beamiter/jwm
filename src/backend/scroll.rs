@@ -200,6 +200,18 @@ impl<T: Clone + PartialEq> ScrollRoutes<T> {
         focus: Option<T>,
         implicit_end: bool,
     ) -> bool {
+        self.route_with_owner(packet, focus, implicit_end, self.mode.belongs_to_wm())
+    }
+
+    /// A desktop gesture has no client focus, yet is WM-owned. Keep it in
+    /// Client mode so crossing onto a client still fences its physical tail.
+    pub(crate) fn route_with_owner(
+        &mut self,
+        packet: &mut PointerScroll,
+        focus: Option<T>,
+        implicit_end: bool,
+        wm_owned: bool,
+    ) -> bool {
         packet.owner_epoch = self.epoch;
         if !packet.is_valid() {
             return false;
@@ -236,9 +248,12 @@ impl<T: Clone + PartialEq> ScrollRoutes<T> {
                 axes: (false, false),
                 suppressed: false,
                 time: packet.time,
-                wm_owned: self.mode.belongs_to_wm(),
+                wm_owned,
             });
-        if sequence.focus != focus || sequence.source != packet.source {
+        if sequence.focus != focus
+            || sequence.source != packet.source
+            || sequence.wm_owned != wm_owned
+        {
             if !sequence.suppressed {
                 self.pending_terminations.push(ScrollTermination {
                     device: packet.device.clone(),
@@ -290,6 +305,26 @@ mod tests {
             time,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn desktop_scroll_stops_at_client_boundary_and_cannot_leak_a_tail() {
+        let mut routes = ScrollRoutes::<u32>::default();
+        let mut packet = finger("pad", 0., 8., 1);
+        assert!(routes.route_with_owner(&mut packet, None, false, true));
+        let ended = routes.change_focus(Some(&42));
+        assert_eq!(ended.len(), 1);
+        assert!(ended[0].wm_owned);
+        assert!(!routes.route(&mut packet, Some(42), false));
+        packet.stop.1 = true;
+        assert!(!routes.route(&mut packet, Some(42), false));
+        let mut next = finger("pad", 0., -9., 20);
+        assert!(routes.route(&mut next, Some(42), false));
+        assert!(!routes.route_with_owner(&mut next, None, false, true));
+        let ended = routes.take_terminations();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].focus, Some(42));
+        assert!(!ended[0].wm_owned);
     }
 
     #[test]

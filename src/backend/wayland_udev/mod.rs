@@ -11,6 +11,9 @@ pub(crate) mod input_config;
 #[cfg(feature = "backend-wayland-udev")]
 pub mod compositor;
 
+#[cfg(feature = "backend-wayland-udev")]
+pub(crate) mod xwayland_feedback;
+
 pub mod output_management;
 
 #[cfg(any(feature = "backend-wayland-udev", test))]

@@ -270,7 +270,12 @@ mock implementing the complete backend surface. (First met by
   comparison rules are pure and unit-tested, and every scenario command
   is checked against the live `jwm::ipc` registry so the matrix cannot
   drift from the compositor. Live runs are stable with x11rb and xcb
-  producing byte-identical state across all 19 snapshots.
+  producing byte-identical state across all 19 snapshots. Both nested
+  Wayland hosts also run these stages with their native client and report
+  the same snapshot fields. In mixed runs, `cross_backend_policy` checks
+  focus, flags, tags, relative window positions and workspace state against
+  the first complete X11 run. Only the two X11 transports use byte-for-byte
+  comparison, since their clients have identical size increments.
 
 Exit criteria: new X11 policy features are implemented once, while protocol and
 renderer differences remain isolated and independently testable.

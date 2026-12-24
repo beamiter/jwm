@@ -203,19 +203,25 @@ vec3 atmosphere(vec2 p, float radius2) {
 void main() {
     vec2 pixel = gl_FragCoord.xy - canvas_origin;
     int body = celestial_body == 0 ? (moon_material ? 9 : 3) : celestial_body - 1;
-    if (body == 10) {
-        frag_color = vec4(galaxy_background(pixel),1.0);
-        return;
-    }
     vec2 p = (pixel - resolution * 0.5) / max(sphere_radius, 1.0);
     float radius2 = dot(p, p);
     // One framebuffer pixel of analytic silhouette coverage, stable over motion.
     float edge = max(fwidth(radius2), 0.000001);
     float coverage = 1.0 - smoothstep(1.0-edge*0.5, 1.0+edge*0.5, radius2);
+    // One sky evaluation site keeps the inlined nebula integrator out of
+    // each material branch. Fully covered planet pixels still skip it.
+    vec3 background = vec3(0.0);
+    if (body == 10 || coverage < 1.0) {
+        background = galaxy_background(pixel);
+    }
+    if (body == 10) {
+        frag_color = vec4(background,1.0);
+        return;
+    }
     if (coverage <= 0.0) {
         vec3 halo = body == 3 ? atmosphere(p,radius2)
             : planet_halo(body,view_to_body*vec3(normalize(p),0.0),sun_direction,radius2);
-        vec3 color = galaxy_background(pixel)+halo;
+        vec3 color = background+halo;
         if (body == 6) {
             vec4 ring = planet_saturn_ring(p,-1000.0,view_to_body,sun_direction,
                 1.0/max(sphere_radius,1.0),cosmic_scientific!=0);
@@ -243,7 +249,7 @@ void main() {
             : planet_display_albedo(body,earth_n,max(length(normal_dx),length(normal_dy)),cosmic_scientific!=0);
         float surface_z = sqrt(max(0.0,1.0-radius2));
         vec3 color = planet_shade(body,earth_n,sun_direction,surface_z,albedo);
-        if (coverage < 1.0) color = mix(galaxy_background(pixel),color,coverage);
+        if (coverage < 1.0) color = mix(background,color,coverage);
         if (body == 6) {
             vec4 ring = planet_saturn_ring(p,surface_z,view_to_body,sun_direction,
                 inverse_radius,cosmic_scientific!=0);
@@ -268,7 +274,7 @@ void main() {
         float diffuse = 0.48 * mu + 0.52 * lommel;
         vec3 color = pow(albedo * (0.014 + 1.20*diffuse), vec3(1.0/2.2));
         // Opaque lunar pixels must not evaluate a panorama or procedural stars.
-        if (coverage < 1.0) color = mix(galaxy_background(pixel),color,coverage);
+        if (coverage < 1.0) color = mix(background,color,coverage);
         frag_color = vec4(color, 1.0);
         return;
     }
@@ -314,7 +320,7 @@ void main() {
     color_linear += scatter * rim * 0.48;
     vec3 color = pow(max(color_linear, vec3(0.0)), vec3(1.0/2.2));
     if (coverage < 1.0) {
-        vec3 sky = galaxy_background(pixel) + atmosphere(p, radius2);
+        vec3 sky = background + atmosphere(p, radius2);
         color = mix(sky, color, coverage);
     }
     frag_color = vec4(color, 1.0);

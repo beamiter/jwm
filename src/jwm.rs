@@ -1706,6 +1706,7 @@ impl Jwm {
         let win = client.win;
         let key = self.state.clients.insert(client);
         self.state.client_order.push(key);
+        self.state.client_stack_order.push(key);
         self.state.win_to_client.insert(win, key);
         key
     }
@@ -2868,16 +2869,7 @@ impl Jwm {
             }
         }
 
-        let mut stacking: Vec<WindowId> = Vec::new();
-        for &mon_key in &self.state.monitor_order {
-            if let Some(stack) = self.state.monitor_stack.get(mon_key) {
-                for &ck in stack.iter().rev() {
-                    if let Some(c) = self.state.clients.get(ck) {
-                        stacking.push(c.win);
-                    }
-                }
-            }
-        }
+        let stacking = self.client_stack_windows(&self.state.client_stack_order);
 
         backend.on_client_list_changed(&ordered, &stacking)?;
         Ok(())

@@ -1,5 +1,9 @@
 //! Windowed Wayland Dock previews use retained real client surface trees and
 //! the same inward placement as the hardware compositor.
+use crate::backend::wayland::shape::{
+    Mask,
+    nested::{WindowElement, WindowTree},
+};
 use crate::backend::{
     api::CompositorRect, common_define::WindowId, wayland::state::JwmWaylandState,
 };
@@ -8,17 +12,14 @@ use smithay::{
     backend::renderer::{
         element::{
             AsRenderElements,
-            surface::WaylandSurfaceRenderElement,
             utils::{Relocate, RelocateRenderElement, RescaleRenderElement},
         },
         gles::GlesRenderer,
     },
-    desktop::space::SurfaceTree,
     utils::{Logical, Physical, Point},
 };
 
-pub(crate) type PreviewElement<R> =
-    RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>;
+pub(crate) type PreviewElement = RelocateRenderElement<RescaleRenderElement<WindowElement>>;
 #[derive(Clone, Copy)]
 pub(crate) struct Preview {
     pub window: WindowId,
@@ -33,7 +34,7 @@ pub(crate) fn render(
     width: i32,
     height: i32,
     edge: xbar_core::BarEdge,
-) -> Option<(Vec<PreviewElement<GlesRenderer>>, WlSurface)> {
+) -> Option<(Vec<PreviewElement>, WlSurface)> {
     let surface = state.surface_for_window(preview.window)?;
     let bounds = smithay::desktop::utils::bbox_from_surface_tree(
         &surface,
@@ -52,7 +53,13 @@ pub(crate) fn render(
         1.0,
         edge,
     )?;
-    render_surface(renderer, surface, bounds, target)
+    render_surface(
+        renderer,
+        surface,
+        bounds,
+        target,
+        state.bounding_shape(preview.window),
+    )
 }
 
 /// Reuse retained surface elements for each read-only group cell.
@@ -61,13 +68,19 @@ pub(crate) fn render_at(
     state: &JwmWaylandState,
     window: WindowId,
     target: CompositorRect,
-) -> Option<(Vec<PreviewElement<GlesRenderer>>, WlSurface)> {
+) -> Option<(Vec<PreviewElement>, WlSurface)> {
     let surface = state.surface_for_window(window)?;
     let bounds = smithay::desktop::utils::bbox_from_surface_tree(
         &surface,
         Point::<i32, Logical>::from((0, 0)),
     );
-    render_surface(renderer, surface, bounds, target)
+    render_surface(
+        renderer,
+        surface,
+        bounds,
+        target,
+        state.bounding_shape(window),
+    )
 }
 
 fn render_surface(
@@ -75,7 +88,8 @@ fn render_surface(
     surface: WlSurface,
     bounds: smithay::utils::Rectangle<i32, Logical>,
     target: CompositorRect,
-) -> Option<(Vec<PreviewElement<GlesRenderer>>, WlSurface)> {
+    mask: Option<&Mask>,
+) -> Option<(Vec<PreviewElement>, WlSurface)> {
     if bounds.size.w <= 0 || bounds.size.h <= 0 {
         return None;
     }
@@ -90,15 +104,17 @@ fn render_surface(
         (f64::from(target.x) - f64::from(bounds.loc.x) * fit).round() as i32,
         (f64::from(target.y) - f64::from(bounds.loc.y) * fit).round() as i32,
     ));
-    let tree = SurfaceTree::from_surface(&surface);
-    let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-        AsRenderElements::<GlesRenderer>::render_elements(
-            &tree,
-            renderer,
-            (0, 0).into(),
-            1.0.into(),
-            1.0,
-        );
+    let tree = WindowTree {
+        root: &surface,
+        mask,
+    };
+    let elements: Vec<WindowElement> = AsRenderElements::<GlesRenderer>::render_elements(
+        &tree,
+        renderer,
+        (0, 0).into(),
+        1.0.into(),
+        1.0,
+    );
     Some((
         elements
             .into_iter()

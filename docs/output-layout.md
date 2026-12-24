@@ -4,6 +4,22 @@ JWM's Wayland DRM backend composites into one **global framebuffer** whose size
 is the axis-aligned bounding box of every enabled output's origin plus mode
 (`proposed_output_framebuffer_size` / `KmsState::total_screen_size`).
 
+## Arrange active displays
+
+With two or more active displays, press `Alt+Ctrl+O` (`monitor_layout`) on
+X11 or Wayland DRM/KMS. Use `Tab` to select a display and `[` or `]` to
+choose its reference. Arrow keys attach it to one side of the reference.
+`Shift+Arrow` moves 10 pixels and `Ctrl+Arrow` moves one. Align the start,
+center or end with `S`, `C` or `E`. Press `Enter` or middle-click to apply,
+or press `Esc` to cancel. An error leaves the panel open.
+
+The panel changes positions only. It preserves modes and scales and leaves
+disabled heads alone. Wayland checks for a locked output, another pending
+layout or a change in the active heads before applying. It uses the same
+KMS validation, rollback and output notifications as wlr-output-management.
+The [framebuffer opt-in](#transactional-candidate-explicit-opt-in) also
+applies to changes made here.
+
 ## What still works without growing the envelope
 
 Rearranging or disabling outputs is fine when the new layout's bounding box is

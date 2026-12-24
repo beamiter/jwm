@@ -242,9 +242,10 @@ Requests come from three origins. The user asks through `togglemaximize`,
 `snap_window maximize` (`Alt+Shift+Up`), dropping a dragged window at the top
 edge, `restore_session`, an EWMH `_NET_WM_STATE` maximize whose source
 indication is pager (`data[3] == 2`), and a wlr-foreign-toplevel taskbar
-`set_maximized` (mapped to the same pager origin). A client asks through EWMH
-with application or unspecified source (`data[3]` 0/1), xdg-shell or
-XWayland. Adoption is a window that already carries maximized state when JWM
+`set_maximized` (mapped to the same pager origin). A client asks through
+xdg-shell or EWMH with application or unspecified source (`data[3]` 0/1).
+EWMH sources apply to both native X11 and XWayland.
+Adoption is a window that already carries maximized state when JWM
 starts managing it, including every window after a seamless restart. The first
 matching row decides:
 
@@ -256,7 +257,7 @@ matching row decides:
 | adds an axis | tiled underneath fullscreen or PiP | refused |
 | adds an axis | tiled, float layout, any origin | promoted |
 | adds an axis | tiled, tiling layout, user, EWMH pager, or wlr taskbar | promoted |
-| adds an axis | tiled, tiling layout, client, adoption, xdg, or XWayland | refused |
+| adds an axis | tiled, tiling layout, client or adoption | refused |
 
 A promoted window leaves the layout while it is maximized and goes back into
 the slot it left when its last axis is cleared: in front of the window that
@@ -356,20 +357,20 @@ size hints) do not advertise Resize or Maximize in `_NET_WM_ALLOWED_ACTIONS`.
 
 ### Axes
 
-Native X11 can maximize one axis at a time. Horizontal takes the work area's
+Native X11 and XWayland can maximize one axis at a time. Horizontal takes the work area's
 x and width, vertical its y and height, and the other components keep their
 values. A `_NET_WM_STATE` message naming both atoms is one request, not two.
-xdg-shell, XWayland and wlr-foreign-toplevel can only express both axes and
+xdg-shell and wlr-foreign-toplevel can only express both axes and
 report the window as maximized only while both are set. Dropping one of two
 axes restores only that axis's position and size; the window stays maximized
 on the other. On xdg-shell, dual-axis maximize also clears the four `Tiled*`
 edge states (and configure / focus paths keep them off while maximized or
 fullscreen) so clients do not keep tile-edge CSD under a work-area fill.
 
-On X11 the target goes through the window's size hints: a terminal with
-character-cell increments can leave a partial-cell gap, and a window with a
-maximum size stays at the work area's top-left corner at that size. Wayland
-has no size hints, so xdg-shell windows fill the area exactly.
+The target respects size hints. A terminal with character-cell increments
+on X11 or XWayland can leave a partial-cell gap. Native xdg-shell windows
+use the last committed minimum and maximum sizes. A window with a maximum
+size stays at the work area's top-left corner at that size.
 
 ### The restore rectangle
 
@@ -392,12 +393,11 @@ translates its restore rectangle into the target work area and maximizes it
 there. A minimized or parked maximized window changes only its restore record
 and is never configured on screen before it is shown again.
 
-A maximized native X11 window's `ConfigureRequest` loses the components on its
+On X11 and XWayland a maximized window's `ConfigureRequest` loses the components on its
 maximized axes: x and width horizontally, y and height vertically. A request
 with no geometry component left, including one that only changes the border
 width, is refused with the current geometry. The free components of an
-accepted request move the restore rectangle along with the window. A maximized
-XWayland window cannot move or resize itself at all.
+accepted request move the restore rectangle along with the window.
 
 ### Drag and snap
 

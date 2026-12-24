@@ -346,6 +346,9 @@ impl X11rbBackend {
         if let Some(value) = self.property_ops.get_bypass_compositor(win) {
             compositor.set_window_bypass_compositor(x11w, value);
         }
+        if let Some([l, r, t, b]) = self.property_ops.get_gtk_frame_extents(win) {
+            compositor.set_frame_extents(x11w, l, r, t, b);
+        }
         if self.property_ops.is_fullscreen(win) {
             compositor.set_window_fullscreen(x11w, true);
         }
@@ -1172,6 +1175,18 @@ crate::backend::x11::wm::compositor_delegation::delegate_compositor_capabilities
 );
 
 impl DisplayControl for X11rbBackend {
+    fn supports_output_layout(&self) -> bool {
+        true
+    }
+
+    fn apply_output_layout(
+        &mut self,
+        layout: &[crate::backend::api::OutputPlacement],
+    ) -> Result<crate::backend::api::OutputLayoutRefresh, BackendError> {
+        crate::backend::x11::wm::output_layout::apply(self.output_ops(), layout)?;
+        Ok(crate::backend::api::OutputLayoutRefresh::ReadNow)
+    }
+
     fn query_vrr_capabilities(
         &self,
         output: crate::backend::common_define::OutputId,
@@ -1707,6 +1722,13 @@ impl Backend for X11rbBackend {
     ) -> Result<(), BackendError> {
         if let Some(facade) = self.ewmh_facade.as_ref() {
             facade.set_client_list(clients)?;
+            facade.set_client_list_stacking(stack)?;
+        }
+        Ok(())
+    }
+
+    fn on_client_stacking_changed(&mut self, stack: &[WindowId]) -> Result<(), BackendError> {
+        if let Some(facade) = self.ewmh_facade.as_ref() {
             facade.set_client_list_stacking(stack)?;
         }
         Ok(())
@@ -4104,10 +4126,12 @@ mod event_source {
                     serial: e.serial,
                     pixmap: e.pixmap,
                 }),
-                XEvent::ShapeNotify(e) => Some(BackendEvent::ShapeChanged {
-                    window: self.ids.intern(e.affected_window),
-                    shaped: e.shaped,
-                }),
+                XEvent::ShapeNotify(e) if e.shape_kind == x11rb::protocol::shape::SK::BOUNDING => {
+                    Some(BackendEvent::ShapeChanged {
+                        window: self.ids.intern(e.affected_window),
+                        shaped: e.shaped,
+                    })
+                }
                 // Unchecked requests report failure only here. Log it rather
                 // than drop it, so a bad request leaves a trace to debug.
                 XEvent::Error(error) => {
@@ -5090,6 +5114,7 @@ mod ewmh_facade {
                 wm_state_skip_taskbar: self.atoms._NET_WM_STATE_SKIP_TASKBAR,
                 wm_state_skip_pager: self.atoms._NET_WM_STATE_SKIP_PAGER,
                 client_list: self.atoms._NET_CLIENT_LIST,
+                client_list_stacking: self.atoms._NET_CLIENT_LIST_STACKING,
                 client_info: self.atoms._NET_CLIENT_INFO,
                 wm_window_type: self.atoms._NET_WM_WINDOW_TYPE,
                 wm_window_type_dialog: self.atoms._NET_WM_WINDOW_TYPE_DIALOG,
@@ -5216,10 +5241,14 @@ mod ewmh_facade {
         }
 
         fn clear_active_window(&self) -> Result<(), BackendError> {
-            use x11rb::protocol::xproto::ConnectionExt as RawExt;
             let r = self.ids.x11(self.root)?;
-            self.conn
-                .delete_property(r, self.atoms._NET_ACTIVE_WINDOW)?;
+            self.conn.change_property32(
+                PropMode::REPLACE,
+                r,
+                self.atoms._NET_ACTIVE_WINDOW,
+                AtomEnum::WINDOW,
+                &[x11rb::NONE],
+            )?;
             Ok(())
         }
 
@@ -5276,11 +5305,7 @@ mod ewmh_facade {
             )?;
 
             // _NET_DESKTOP_NAMES (null-separated UTF8 strings)
-            let mut name_bytes: Vec<u8> = Vec::new();
-            for name in names {
-                name_bytes.extend_from_slice(name.as_bytes());
-                name_bytes.push(0);
-            }
+            let name_bytes = crate::backend::ewmh_properties::desktop_names(names);
             x11rb::wrapper::ConnectionExt::change_property8(
                 &*self.conn,
                 PropMode::REPLACE,
@@ -5291,7 +5316,7 @@ mod ewmh_facade {
             )?;
 
             // _NET_DESKTOP_VIEWPORT (all zeros for single-screen virtual desktops)
-            let viewports: Vec<u32> = vec![0; total as usize * 2];
+            let viewports = crate::backend::ewmh_properties::desktop_viewports(total);
             self.conn.change_property32(
                 PropMode::REPLACE,
                 r,
@@ -5305,10 +5330,7 @@ mod ewmh_facade {
 
         fn set_workarea(&self, areas: &[(i32, i32, u32, u32)]) -> Result<(), BackendError> {
             let r = self.ids.x11(self.root)?;
-            let data: Vec<u32> = areas
-                .iter()
-                .flat_map(|&(x, y, w, h)| [x as u32, y as u32, w, h])
-                .collect();
+            let data = crate::backend::ewmh_properties::workarea_values(areas);
             self.conn.change_property32(
                 PropMode::REPLACE,
                 r,
@@ -6619,8 +6641,8 @@ mod property_ops {
     //     conventionally well under 4 KB.
     //   - Atom list (e.g. _NET_WM_STATE): 4 K atoms = 16 KB. There aren't that
     //     many distinct states per window in practice.
-    pub(super) const MAX_ICON_ITEMS_U32: u32 = 4 * 1024 * 1024;
-    pub(super) const MAX_OPAQUE_REGION_ITEMS_U32: u32 = 1024 * 1024;
+    pub(super) use crate::backend::ewmh_properties::MAX_ICON_ITEMS_U32;
+    pub(super) use crate::backend::ewmh_properties::MAX_OPAQUE_REGION_ITEMS_U32;
     pub(super) const MAX_TEXT_PROPERTY_BYTES: u32 = 256 * 1024;
     pub(super) const MAX_ATOM_LIST_ITEMS: u32 = 4096;
 
@@ -7466,6 +7488,16 @@ mod property_ops {
             } else {
                 self.remove_net_wm_state_atom(win, atom)
             }
+        }
+
+        fn initial_net_wm_state(
+            &self,
+            win: WindowId,
+        ) -> Result<crate::backend::api::InitialNetWmState, BackendError> {
+            let states = self.read_net_wm_state_list(win)?.unwrap_or_default();
+            crate::backend::api::InitialNetWmState::read(|flag| {
+                Ok(states.contains(&self.net_wm_state_to_atom(flag)))
+            })
         }
 
         fn has_net_wm_state_flag(

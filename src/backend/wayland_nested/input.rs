@@ -11,7 +11,7 @@ use crate::backend::wayland_dummy_ops::{
     SharedInputOps, SharedInputSnapshot, mirrors_key_release_to_wm,
 };
 use crate::backend::wayland_key_ops::{
-    BindingAwareKeyOps, UdevKeyOps, mods_from_smithay, pointer_button_detail,
+    BindingAwareKeyOps, UdevKeyOps, mods_from_smithay, pointer_button_detail, pointer_button_mask,
 };
 use crate::backend::wayland_scroll;
 use crate::sync_ext::MutexExt;
@@ -19,132 +19,17 @@ use smithay::backend::input::{
     AbsolutePositionEvent, ButtonState, Event, InputBackend, InputEvent, InputTime, KeyState,
     KeyboardKeyEvent, Keycode, PointerButtonEvent, PointerMotionEvent,
 };
-use smithay::desktop::WindowSurfaceType;
-use smithay::desktop::utils::under_from_surface_tree;
 use smithay::input::keyboard::{FilterResult, ModifiersState};
 use smithay::input::pointer::{self, ButtonEvent, MotionEvent};
-use smithay::reexports::wayland_server::{self, Resource, protocol::wl_surface::WlSurface};
-use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
-use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
-use std::collections::HashSet;
+use smithay::reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface};
+use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
 use std::sync::{Arc, Mutex};
-
-/// Motion has no button. During an implicit grab a release can still belong to
-/// the IME even when the pointer has left its popup.
-struct ImeTarget {
-    focus: Option<(WlSurface, Point<f64, Logical>)>,
-    captured: bool,
-    locked_release: bool,
-}
-
-/// The managed toplevel and surface origin used by the last successful submit.
-pub(super) struct ImePointerRegion {
-    pub(super) parent: WindowId,
-    pub(super) surface: wayland_server::Weak<WlSurface>,
-    pub(super) origin: Point<i32, Logical>,
-    pub(super) output: Rectangle<i32, Logical>,
-}
-
-fn nested_ime_pointer_focus(
-    state: &JwmWaylandState,
-    shared: &Mutex<SharedState>,
-    location: Point<f64, Logical>,
-    ordinary_hit: Option<WindowId>,
-) -> Option<(WlSurface, Point<f64, Logical>)> {
-    let parent = ordinary_hit?;
-    let pointer = state.seat.get_pointer()?;
-    // Only promote the popup over its own focused managed client. Higher
-    // surfaces, an XDG grab, a WM overlay and ordinary drags take precedence.
-    if state.session_locked
-        || state.point_in_monitor_shade(location)
-        || state.active_toplevel != Some(parent)
-        || state.popup_grab_toplevel.is_some()
-        || state.terminal_exit_visual.is_some()
-        || state.popup_surface_under(location).is_some()
-        || pointer.is_grabbed()
-    {
-        return None;
-    }
-    let shared = shared.lock_safe();
-    if shared.system_ui_grab_active {
-        return None;
-    }
-    shared.ime_pointer_regions.iter().find_map(|region| {
-        if region.parent != parent || !region.output.to_f64().contains(location) {
-            return None;
-        }
-        let root = region.surface.upgrade().ok()?;
-        let (surface, origin) =
-            under_from_surface_tree(&root, location, region.origin, WindowSurfaceType::ALL)?;
-        Some((surface, origin.to_f64()))
-    })
-}
-
-fn update_ime_button_capture(
-    buttons: &mut HashSet<u32>,
-    button: u32,
-    pressed: bool,
-    start: bool,
-    retain_grab: bool,
-) -> bool {
-    if !pressed {
-        return buttons.remove(&button);
-    }
-    if start || (retain_grab && !buttons.is_empty()) {
-        buttons.insert(button);
-        true
-    } else {
-        false
-    }
-}
-
-fn ime_target(
-    state: &JwmWaylandState,
-    shared: &Mutex<SharedState>,
-    location: Point<f64, Logical>,
-    hit: Option<WindowId>,
-    button: Option<(u32, ButtonState)>,
-) -> ImeTarget {
-    let focus = match button {
-        Some((_, ButtonState::Released)) => None,
-        _ => nested_ime_pointer_focus(state, shared, location, hit),
-    };
-    let Some((code, button_state)) = button else {
-        let captured = focus.is_some()
-            || (!state.session_locked
-                && !state.point_in_monitor_shade(location)
-                && state.seat.get_pointer().is_some_and(|p| p.is_grabbed())
-                && !shared.lock_safe().ime_pressed_buttons.is_empty());
-        return ImeTarget {
-            focus,
-            captured,
-            locked_release: false,
-        };
-    };
-    let pressed = button_state == ButtonState::Pressed;
-    let retain_grab = state.seat.get_pointer().is_some_and(|p| p.is_grabbed())
-        && !state.session_locked
-        && !state.point_in_monitor_shade(location);
-    let captured = update_ime_button_capture(
-        &mut shared.lock_safe().ime_pressed_buttons,
-        code,
-        pressed,
-        focus.is_some(),
-        retain_grab,
-    );
-    let locked_release =
-        captured && !pressed && (state.session_locked || state.point_in_monitor_shade(location));
-    ImeTarget {
-        focus,
-        captured,
-        locked_release,
-    }
-}
 
 pub(crate) fn input_ops(
     shared: &Arc<Mutex<SharedState>>,
 ) -> Result<(SharedInputOps, BindingAwareKeyOps), BackendError> {
-    // Alt+Tab must see the real held modifier even before the next host event.
+    // Alt+Tab and the drag watchdog query physical holds between host events.
     let input = SharedInputOps::new({
         let shared = shared.clone();
         move || {
@@ -152,7 +37,7 @@ pub(crate) fn input_ops(
             SharedInputSnapshot {
                 pointer_x: s.pointer_x,
                 pointer_y: s.pointer_y,
-                mods: s.mods_state,
+                mods: s.mods_state | s.pointer_buttons,
             }
         }
     });
@@ -224,7 +109,7 @@ impl Host {
             let mut s = shared.lock_safe();
             let mut buttons = std::mem::take(&mut s.client_pressed_buttons);
             buttons.extend(s.modal_pressed_buttons.iter().copied());
-            buttons.extend(s.ime_pressed_buttons.drain());
+            buttons.extend(state.ime_pressed_buttons.drain());
             let wm_drag = !s.wm_pointer_buttons.is_empty();
             buttons.extend(s.wm_pointer_buttons.drain());
             s.wm_pointer_target = None;
@@ -247,6 +132,7 @@ impl Host {
             }
             s.modal_pressed_buttons.extend(buttons.iter().copied());
             s.mods_state = 0;
+            s.pointer_buttons = 0;
             s.suppressed_keycodes.clear();
             (buttons, s.system_ui_grab_active && !state.session_locked)
         };
@@ -509,7 +395,7 @@ fn reconcile_pointer_owner(state: &mut JwmWaylandState, shared: &Mutex<SharedSta
         }
         let releases: Vec<_> = s.client_pressed_buttons.drain().collect();
         s.modal_pressed_buttons.extend(releases.iter().copied());
-        s.ime_pressed_buttons.clear();
+        state.ime_pressed_buttons.clear();
         let wm_buttons: Vec<_> = s.wm_pointer_buttons.drain().collect();
         s.modal_pressed_buttons.extend(wm_buttons);
         s.wm_pointer_target = None;
@@ -596,6 +482,12 @@ fn pointer_event(
     reconcile_pointer_owner(state, shared);
     let (modal, swallowed_release) = {
         let mut s = shared.lock_safe();
+        if let Some((code, button_state)) = button {
+            match button_state {
+                ButtonState::Pressed => s.pointer_buttons |= pointer_button_mask(code),
+                ButtonState::Released => s.pointer_buttons &= !pointer_button_mask(code),
+            }
+        }
         let modal = s.system_ui_grab_active && !state.session_locked;
         let swallowed = match button {
             Some((code, ButtonState::Pressed)) if modal => {
@@ -620,25 +512,11 @@ fn pointer_event(
     if swallowed_release {
         return None;
     }
-    if let Some(win) = state.popup_grab_toplevel {
-        let outside = match button {
-            None => state.popup_grab_area(win).is_some_and(|area| {
-                !area.contains((location.x.round() as i32, location.y.round() as i32))
-            }),
-            Some((_, ButtonState::Pressed)) => !state
-                .popup_rects_for_toplevel(win)
-                .iter()
-                .any(|(_, rect)| rect.to_f64().contains(location)),
-            Some((_, ButtonState::Released)) => false,
-        };
-        if outside {
-            state.dismiss_popups_for_toplevel(win);
-            state.needs_redraw = true;
-        }
-    }
+    state.update_popup_grab_for_pointer(location, button.map(|(_, state)| state));
 
-    let under = state.surface_under(location);
-    let hit = under.as_ref().and_then(|(win, _, _)| *win);
+    let under = state.seat_hit(location);
+    let hit = under.window;
+    let popup_hit = under.popup_parent.is_some();
     let starts_wm_action = matches!(button,Some((code,ButtonState::Pressed))
         if !state.session_locked
             && !state.point_in_monitor_shade(location)
@@ -654,6 +532,7 @@ fn pointer_event(
         && !state.session_locked
         && !state.point_in_monitor_shade(location)
         && state.popup_grab_toplevel.is_none()
+        && !popup_hit
         && state.seat.get_pointer().is_none_or(|p| !p.is_grabbed())
         && matches!(binding_mods(Mods::from_bits_truncate(mods)), m if m.is_empty() || m==Mods::ALT)
         && shared.lock_safe().pair_divider.as_ref().and_then(crate::backend::compositor_common::pair_divider::geometry)
@@ -696,25 +575,16 @@ fn pointer_event(
             location, output, time, button, mods, window,
         ));
     }
-    let ime = ime_target(state, shared, location, hit, button);
-    let focus = ime
-        .focus
-        .or_else(|| under.map(|(_, surface, origin)| (surface, origin)));
-
+    let ime = state.ime_pointer_target(location, hit, button);
+    let captured = ime.captured;
     if let Some(pointer) = state.seat.get_pointer() {
-        // Retire captured releases even after a lock or cancelled grab.
-        // Never send such a release to another client.
-        if ime.locked_release && pointer.is_grabbed() {
-            pointer.unset_grab(state, SERIAL_COUNTER.next_serial(), time);
-        }
-        let focus = if ime.captured
-            && matches!(button, Some((_, ButtonState::Released)))
-            && (ime.locked_release || !pointer.is_grabbed())
-        {
-            None
-        } else {
-            focus
-        };
+        let focus = ime.resolve_focus(
+            state,
+            &pointer,
+            under.focus,
+            matches!(button, Some((_, ButtonState::Released))),
+            time,
+        );
         wayland_scroll::motion(
             &pointer,
             state,
@@ -745,55 +615,17 @@ fn pointer_event(
         }
         pointer.frame(state);
     }
-    if ime.captured {
+    if captured || (popup_hit && button.is_some()) {
         return None;
     }
 
     if matches!(button, Some((_, ButtonState::Pressed))) {
         // The button may have changed the surface tree. Re-test before focus.
-        if let Some(kbd) = state.seat.get_keyboard()
-            && let Some((_, surface, _)) = state.surface_under(location)
-        {
-            let interactivity = state
-                .layer_shell_state
-                .layer_surfaces()
-                .find(|l| l.wl_surface().id() == surface.id())
-                .map(|l| l.with_cached_state(|d| d.keyboard_interactivity));
-            if interactivity != Some(KeyboardInteractivity::None) {
-                let win = state.surface_to_window.get(&surface.id()).copied();
-                kbd.set_focus(state, Some(surface), SERIAL_COUNTER.next_serial());
-                state.set_active_toplevel(win);
-            }
-        }
+        state.focus_pointer_target(location, SERIAL_COUNTER.next_serial(), true);
     }
     Some(policy_pointer_event(
         location, output, time, button, mods, hit,
     ))
-}
-
-fn exclusive_keyboard_layer(state: &JwmWaylandState) -> Option<WlSurface> {
-    let cfg = crate::config::CONFIG.load();
-    let bar_name = cfg.status_bar_name();
-    state
-        .layer_shell_state
-        .layer_surfaces()
-        .rev()
-        .find_map(|layer| {
-            if !bar_name.is_empty()
-                && let Some(win) = state.surface_to_window.get(&layer.wl_surface().id())
-                && (state.window_title.get(win).is_some_and(|s| s == bar_name)
-                    || state.window_app_id.get(win).is_some_and(|s| s == bar_name))
-            {
-                return None;
-            }
-            let exclusive = layer.with_cached_state(|data| {
-                let zone: i32 = data.exclusive_zone.into();
-                data.keyboard_interactivity == KeyboardInteractivity::Exclusive
-                    && matches!(data.layer, Layer::Top | Layer::Overlay)
-                    && zone != 0
-            });
-            exclusive.then(|| layer.wl_surface().clone())
-        })
 }
 
 fn keyboard_input(
@@ -815,14 +647,16 @@ fn keyboard_input(
     let Some(kbd) = state.seat.get_keyboard() else {
         return;
     };
+    let mut client_owns_keyboard = false;
     if !shared.lock_safe().system_ui_grab_active {
-        if kbd.current_focus().is_none()
-            && let Some((_, surface, _)) = state.surface_under(state.pointer_location)
-        {
-            kbd.set_focus(state, Some(surface), serial);
-        }
-        if let Some(surface) = exclusive_keyboard_layer(state) {
+        if let Some(surface) = state.exclusive_keyboard_layer() {
             state.focus_keyboard_layer(surface, serial);
+            client_owns_keyboard = true;
+        } else {
+            if kbd.current_focus().is_none() {
+                state.focus_pointer_target(state.pointer_location, serial, false);
+            }
+            client_owns_keyboard = state.seat.keyboard_shortcuts_inhibited();
         }
     }
 
@@ -834,12 +668,16 @@ fn keyboard_input(
         serial,
         time,
         |_, modifiers, _| match shared.lock() {
+            Ok(_) if client_owns_keyboard && pressed => FilterResult::Forward,
             Ok(mut s) => s.filter_key(code, pressed, modifiers),
             Err(_) => FilterResult::Forward,
         },
     );
 
     shared.lock_safe().mods_state = mods_from_smithay(&kbd.modifier_state()).bits();
+    if client_owns_keyboard {
+        return;
+    }
     let (system_ui_grab_active, mods) = {
         let s = shared.lock_safe();
         (
@@ -1005,6 +843,41 @@ mod nested_input_tests {
                 .map(|event| (event.sender, event.opcode, event.args))
                 .collect()
         }
+    }
+
+    #[test]
+    fn nested_drag_watchdog_tracks_holds_across_modal_and_host_focus_changes() {
+        use crate::backend::api::InputOps;
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+
+        let mut server = Server::new();
+        let shared = Arc::new(Mutex::new(SharedState::new()));
+        let (input, _) = input_ops(&shared).unwrap();
+        let mask = || input.query_pointer_root().unwrap().2;
+        let button = |state: &mut JwmWaylandState, code, pressed| {
+            pointer_event(
+                state,
+                &shared,
+                (10., 10.).into(),
+                None,
+                InputTime::from_millis(17),
+                Some((code, pressed)),
+                Mods::ALT.bits(),
+            );
+        };
+        let state = &mut server.state;
+        shared.lock_safe().mods_state = Mods::ALT.bits();
+        button(state, 272, ButtonState::Pressed);
+        set_system_ui(state, &shared, Some(&SystemUiOverlay::default()));
+        button(state, 273, ButtonState::Pressed);
+        assert_eq!(mask(), Mods::ALT.bits() | 1 << 8 | 1 << 10);
+        set_system_ui(state, &shared, None);
+        button(state, 272, ButtonState::Released);
+        assert_eq!(mask(), Mods::ALT.bits() | 1 << 10);
+        Host::Winit.focus(state, &shared, false);
+        assert_eq!(mask(), 0);
+        button(state, 273, ButtonState::Released);
+        assert_eq!(mask(), 0);
     }
 
     #[test]
@@ -1205,6 +1078,57 @@ mod nested_input_tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn nested_keyboard_inhibitor_forwards_both_edges_and_silences_wm_bindings() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
+        let mut server = Server::new();
+        let shared = Mutex::new(SharedState::new());
+        {
+            let mut state = shared.lock_safe();
+            state.focused = true;
+            state.keysym_table[38] = b'a' as u32;
+            state.replace_key_bindings(&[(Mods::empty(), b'a' as u32)]);
+        }
+        let mut app = ModalApp::new(&mut server);
+        let seat = app.app.client.bind("wl_seat", 7);
+        let manager = app
+            .app
+            .client
+            .bind("zwp_keyboard_shortcuts_inhibit_manager_v1", 1);
+        let inhibitor = app.app.client.new_id();
+        app.app
+            .client
+            .request(manager, 1, &[inhibitor, app.app.surface, seat]);
+        server.roundtrip();
+        assert!(server.state.seat.keyboard_shortcuts_inhibited());
+        let press_release = |server: &mut Server| {
+            server.state.pending_events.lock_safe().clear();
+            for edge in [KeyState::Pressed, KeyState::Released] {
+                keyboard_input(
+                    &mut server.state,
+                    &shared,
+                    Keycode::new(38),
+                    edge,
+                    InputTime::from_millis(32),
+                );
+            }
+            assert!(shared.lock_safe().suppressed_keycodes.is_empty());
+            server
+                .state
+                .pending_events
+                .lock_safe()
+                .iter()
+                .any(|ev| matches!(ev, BackendEvent::KeyPress { .. }))
+        };
+        assert!(!press_release(&mut server));
+        assert_eq!(app.input_events(&mut server).len(), 2);
+        app.app.client.request(inhibitor, 0, &[]);
+        server.roundtrip();
+        assert!(!server.state.seat.keyboard_shortcuts_inhibited());
+        assert!(press_release(&mut server));
+        assert!(app.input_events(&mut server).is_empty());
     }
 
     #[test]
@@ -1685,91 +1609,5 @@ mod nested_input_tests {
             server.backend_events.lock_safe().make_contiguous(),
             [BackendEvent::ScreenLayoutChanged]
         ));
-    }
-
-    #[test]
-    fn locked_ime_release_retires_the_capture_without_retargeting_it() {
-        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Server;
-
-        let mut server = Server::new();
-        server.state.session_locked = true;
-        let shared = Mutex::new(SharedState::new());
-        shared.lock_safe().ime_pressed_buttons.insert(272);
-        let release = || {
-            ime_target(
-                &server.state,
-                &shared,
-                (10.0, 10.0).into(),
-                None,
-                Some((272, ButtonState::Released)),
-            )
-        };
-        let captured = release();
-        assert!(captured.captured && captured.locked_release);
-        assert!(captured.focus.is_none());
-        assert!(!release().captured);
-        assert!(shared.lock_safe().ime_pressed_buttons.is_empty());
-    }
-
-    #[test]
-    fn nested_ime_consumes_only_buttons_covered_by_its_own_grab() {
-        let mut buttons = HashSet::new();
-        assert!(!update_ime_button_capture(
-            &mut buttons,
-            272,
-            true,
-            false,
-            true
-        ));
-        assert!(update_ime_button_capture(
-            &mut buttons,
-            272,
-            true,
-            true,
-            false
-        ));
-        assert!(!update_ime_button_capture(
-            &mut buttons,
-            273,
-            true,
-            false,
-            false
-        ));
-        assert!(update_ime_button_capture(
-            &mut buttons,
-            273,
-            true,
-            false,
-            true
-        ));
-        assert!(!update_ime_button_capture(
-            &mut buttons,
-            274,
-            false,
-            false,
-            true
-        ));
-        assert!(update_ime_button_capture(
-            &mut buttons,
-            272,
-            false,
-            false,
-            true
-        ));
-        assert!(update_ime_button_capture(
-            &mut buttons,
-            273,
-            false,
-            false,
-            false
-        ));
-        assert!(!update_ime_button_capture(
-            &mut buttons,
-            273,
-            false,
-            false,
-            false
-        ));
-        assert!(buttons.is_empty());
     }
 }

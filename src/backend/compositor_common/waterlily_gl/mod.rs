@@ -1,4 +1,18 @@
-use super::{Compositor, CompositorConnection, DirtyRect};
+//! Shared input-transparent WaterLily worker and GL presentation.
+//! Both backends provide the bound canvas, their quad's vertex shader,
+//! a program compiler and a pointer sample. No display connection is used.
+mod controls;
+mod jelly_renderer;
+mod jelly_shader;
+mod waterlily_shader;
+pub(crate) use controls::delegate_waterlily_controls;
+#[cfg(all(test, feature = "backend-wayland-udev"))]
+pub(crate) use jelly_renderer::check_pipeline_for_test as check_jelly_pipeline_for_test;
+/// GPU materials shared with the X11 compositor's public shader module.
+pub mod shaders {
+    pub use super::{jelly_shader::*, waterlily_shader::*};
+}
+use super::{gl_material::allocate_capture_target, gl_pbo::PBOUploader};
 use crate::backend::compositor_common::jelly_geometry::build_jelly_mesh;
 use crate::backend::compositor_common::waterlily::JellyPose;
 use crate::backend::compositor_common::waterlily::{MAX_WATERLILY_VOLUME_BYTES, WaterlilyFrame};
@@ -595,27 +609,308 @@ fn volume_camera(
     }
 }
 
-impl<C: CompositorConnection> Compositor<C> {
-    pub(crate) fn start_frame_feedback(&mut self) {
-        if self.frame_sync.is_none() {
-            self.frame_sync = super::frame_sync::FrameSync::start(
-                self.root,
-                self.cm_selection_owner,
-                self.windows.keys().copied().collect(),
-            );
+// The simulation and the prefiltered frosted backdrop are both authored in
+// sRGB. Only decode the final premultiplied result, before blending into a
+// linear output. This covers each early-return path and the fine anatomy
+// composite without changing intermediate material, MSAA or bloom values.
+fn color_output(source: &str) -> String {
+    let mut fragment = source.replacen("void main()", "void waterlily_main()", 1);
+    fragment.push_str(r#"
+uniform int u_scene_linear;
+void main() {
+    waterlily_main();
+    if (u_scene_linear == 1 && frag_color.a > 0.0) {
+        vec3 c = frag_color.rgb / frag_color.a;
+        vec3 linear = mix(c / 12.92, pow(max((c + 0.055) / 1.055, 0.0), vec3(2.4)), step(0.04045, c));
+        frag_color.rgb = linear * frag_color.a;
+    }
+}
+"#);
+    fragment
+}
+
+struct WaterlilyUniforms {
+    scene_linear: Option<glow::UniformLocation>,
+    projection: Option<glow::UniformLocation>,
+    rect: Option<glow::UniformLocation>,
+    texture: Option<glow::UniformLocation>,
+    scene_texture: Option<glow::UniformLocation>,
+    scene_available: Option<glow::UniformLocation>,
+    screen_size: Option<glow::UniformLocation>,
+    opacity: Option<glow::UniformLocation>,
+}
+
+/// Uniforms of the volumetric WaterLily ray-marcher (version-2/3 frames).
+struct WaterlilyVolumeUniforms {
+    scene_linear: Option<glow::UniformLocation>,
+    projection: Option<glow::UniformLocation>,
+    rect: Option<glow::UniformLocation>,
+    volume: Option<glow::UniformLocation>,
+    occupancy: Option<glow::UniformLocation>,
+    material: Option<glow::UniformLocation>,
+    material_available: Option<glow::UniformLocation>,
+    jelly_geometry: Option<glow::UniformLocation>,
+    scene_texture: Option<glow::UniformLocation>,
+    scene_available: Option<glow::UniformLocation>,
+    screen_size: Option<glow::UniformLocation>,
+    opacity: Option<glow::UniformLocation>,
+    camera_position: Option<glow::UniformLocation>,
+    camera_right: Option<glow::UniformLocation>,
+    camera_up: Option<glow::UniformLocation>,
+    camera_forward: Option<glow::UniformLocation>,
+    tan_half_fov: Option<glow::UniformLocation>,
+    box_half_extents: Option<glow::UniformLocation>,
+    time: Option<glow::UniformLocation>,
+}
+
+struct Programs {
+    waterlily_program: glow::Program,
+    waterlily_uniforms: WaterlilyUniforms,
+    /// Ray-marching program for volumetric (version-2) frames.
+    waterlily_volume_program: glow::Program,
+    waterlily_volume_uniforms: WaterlilyVolumeUniforms,
+}
+
+pub(crate) struct WaterlilyLayer {
+    screen_w: u32,
+    screen_h: u32,
+    programs: Option<Programs>,
+    pbo_uploader: PBOUploader,
+    /// Negotiated independent fine anatomy, with isolated MSAA and bloom.
+    jelly_renderer: Option<jelly_renderer::JellyRenderer>,
+    /// Private scene snapshot used only by the WaterLily frosted backdrop.
+    waterlily_scene_fbo: Option<(glow::Framebuffer, glow::Texture)>,
+    waterlily_ipc: Option<WaterlilyIpc>,
+    /// Kept for wake-socket rebinds after a failed startup bind (for example
+    /// when a restart overlapped the previous instance's listener).
+    waterlily_loop_signal: Option<calloop::LoopSignal>,
+    waterlily_frame_reader: crate::backend::compositor_common::waterlily::WaterlilyFrameReader,
+    waterlily_texture: Option<WaterlilyTexture>,
+    waterlily_effect_enabled: bool,
+    waterlily_active: bool,
+    /// Last delivered `case …` / `palette …` worker requests (verbatim,
+    /// including `next` / `auto`). Reported by `get_waterlily_status`.
+    waterlily_requested_case: Option<String>,
+    waterlily_requested_palette: Option<String>,
+    /// A WaterLily publication/visibility change that must reach the front
+    /// buffer before fullscreen bypass paths may resume.
+    waterlily_layer_dirty: bool,
+    waterlily_opacity: f32,
+    /// Last pointer sample forwarded to the worker and when, for throttling
+    /// the `pointer X Y` stream to roughly the worker's frame rate.
+    waterlily_pointer_sent: Option<(std::time::Instant, f32, f32)>,
+}
+
+impl WaterlilyLayer {
+    /// No socket or GL side effects until a live compositor attaches.
+    pub(crate) fn new(screen_w: u32, screen_h: u32) -> Self {
+        Self {
+            screen_w,
+            screen_h,
+            programs: None,
+            pbo_uploader: PBOUploader::new(4 * 1024 * 1024, 4),
+            jelly_renderer: None,
+            waterlily_scene_fbo: None,
+            waterlily_ipc: None,
+            waterlily_loop_signal: None,
+            waterlily_frame_reader: super::waterlily::WaterlilyFrameReader::new(
+                default_frame_path(),
+            ),
+            waterlily_texture: None,
+            waterlily_effect_enabled: std::env::var("JWM_WATERLILY_ENABLED")
+                .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+                .unwrap_or(false),
+            waterlily_active: false,
+            waterlily_requested_case: None,
+            waterlily_requested_palette: None,
+            waterlily_layer_dirty: false,
+            waterlily_opacity: std::env::var("JWM_WATERLILY_OPACITY")
+                .ok()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0),
+            waterlily_pointer_sent: None,
         }
     }
 
+    pub(crate) fn initialize_gpu(
+        &mut self,
+        gl: &glow::Context,
+        vertex: &str,
+        mut compile: impl FnMut(&str, &str, &str) -> Result<glow::Program, String>,
+    ) -> Result<(), String> {
+        if self.programs.is_some() {
+            return Ok(());
+        }
+        // WaterLily is a separate, input-transparent compositor layer. Keeping
+        // it out of the post-process shader prevents its dimensions and updates
+        // from changing how client windows are sampled or color processed.
+        let waterlily_program = compile(
+            "waterlily_layer",
+            vertex,
+            &color_output(shaders::WATERLILY_FRAGMENT_SHADER),
+        )?;
+        let waterlily_uniforms = unsafe {
+            WaterlilyUniforms {
+                scene_linear: gl.get_uniform_location(waterlily_program, "u_scene_linear"),
+                projection: gl.get_uniform_location(waterlily_program, "u_projection"),
+                rect: gl.get_uniform_location(waterlily_program, "u_rect"),
+                texture: gl.get_uniform_location(waterlily_program, "u_texture"),
+                scene_texture: gl.get_uniform_location(waterlily_program, "u_scene_texture"),
+                scene_available: gl.get_uniform_location(waterlily_program, "u_scene_available"),
+                screen_size: gl.get_uniform_location(waterlily_program, "u_screen_size"),
+                opacity: gl.get_uniform_location(waterlily_program, "u_opacity"),
+            }
+        };
+
+        // Volumetric WaterLily frames (true 3D solves such as jellyfish and
+        // turbulence) ray-march through a perspective camera instead of
+        // stretching a pre-projected quad.
+        let waterlily_volume_program = match compile(
+            "waterlily_volume",
+            vertex,
+            &color_output(shaders::WATERLILY_VOLUME_FRAGMENT_SHADER),
+        ) {
+            Ok(program) => program,
+            Err(error) => {
+                unsafe {
+                    gl.delete_program(waterlily_program);
+                }
+                return Err(error);
+            }
+        };
+        let waterlily_volume_uniforms = unsafe {
+            WaterlilyVolumeUniforms {
+                scene_linear: gl.get_uniform_location(waterlily_volume_program, "u_scene_linear"),
+                projection: gl.get_uniform_location(waterlily_volume_program, "u_projection"),
+                rect: gl.get_uniform_location(waterlily_volume_program, "u_rect"),
+                volume: gl.get_uniform_location(waterlily_volume_program, "u_volume"),
+                occupancy: gl.get_uniform_location(waterlily_volume_program, "u_occupancy"),
+                material: gl.get_uniform_location(waterlily_volume_program, "u_material"),
+                material_available: gl
+                    .get_uniform_location(waterlily_volume_program, "u_material_available"),
+                jelly_geometry: gl
+                    .get_uniform_location(waterlily_volume_program, "u_jelly_geometry"),
+                scene_texture: gl.get_uniform_location(waterlily_volume_program, "u_scene_texture"),
+                scene_available: gl
+                    .get_uniform_location(waterlily_volume_program, "u_scene_available"),
+                screen_size: gl.get_uniform_location(waterlily_volume_program, "u_screen_size"),
+                opacity: gl.get_uniform_location(waterlily_volume_program, "u_opacity"),
+                camera_position: gl
+                    .get_uniform_location(waterlily_volume_program, "u_camera_position"),
+                camera_right: gl.get_uniform_location(waterlily_volume_program, "u_camera_right"),
+                camera_up: gl.get_uniform_location(waterlily_volume_program, "u_camera_up"),
+                camera_forward: gl
+                    .get_uniform_location(waterlily_volume_program, "u_camera_forward"),
+                tan_half_fov: gl.get_uniform_location(waterlily_volume_program, "u_tan_half_fov"),
+                box_half_extents: gl
+                    .get_uniform_location(waterlily_volume_program, "u_box_half_extents"),
+                time: gl.get_uniform_location(waterlily_volume_program, "u_time"),
+            }
+        };
+
+        self.programs = Some(Programs {
+            waterlily_program,
+            waterlily_uniforms,
+            waterlily_volume_program,
+            waterlily_volume_uniforms,
+        });
+        // Negotiate independent geometry only after the MSAA and bloom
+        // targets exist. A producer that connected earlier starts with v3.
+        match jelly_renderer::JellyRenderer::new(gl, &mut compile, self.screen_w, self.screen_h) {
+            Ok(renderer) => {
+                self.jelly_renderer = Some(renderer);
+                if let Some(ipc) = &self.waterlily_ipc {
+                    ipc.pose_capability.store(true, Ordering::Release);
+                    ipc.send_command("capabilities jelly-pose-v1");
+                }
+            }
+            Err(error) => log::warn!("compositor: fine jelly anatomy unavailable: {error}"),
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "backend-wayland-udev"))]
+    pub(crate) fn bind_test_worker(&mut self, socket: PathBuf, frame: PathBuf) {
+        self.waterlily_ipc = Some(WaterlilyIpc::bind(socket, false).unwrap());
+        self.waterlily_frame_reader = super::waterlily::WaterlilyFrameReader::new(frame);
+        self.waterlily_effect_enabled = true;
+        self.waterlily_opacity = 1.0;
+    }
+
+    pub(crate) fn bind(&mut self) {
+        self.ensure_waterlily_ipc();
+    }
+
     pub(crate) fn set_event_loop_signal(&mut self, signal: calloop::LoopSignal) {
-        if let Some(feedback) = &self.frame_sync {
-            feedback.set_loop_signal(signal.clone());
-        }
-        if let Some(layer) = &self.desktop_visual {
-            layer.set_loop_signal(signal.clone());
-        }
         self.waterlily_loop_signal = Some(signal.clone());
         if let Some(ipc) = &self.waterlily_ipc {
             ipc.set_loop_signal(signal);
+        }
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.dirty()
+            || self.waterlily_effect_enabled
+                && self.waterlily_ipc.as_ref().is_some_and(|ipc| {
+                    (self.waterlily_active || ipc.connected()) && ipc.has_pending()
+                })
+    }
+
+    pub(crate) fn dirty(&self) -> bool {
+        self.waterlily_layer_dirty
+    }
+
+    pub(crate) fn presented(&mut self) {
+        self.waterlily_layer_dirty = false;
+    }
+
+    pub(crate) fn resize(&mut self, gl: Option<&glow::Context>, w: u32, h: u32) {
+        self.screen_w = w;
+        self.screen_h = h;
+        self.waterlily_pointer_sent = None;
+        if let Some(gl) = gl {
+            self.release_backdrop(gl);
+        }
+        debug_assert!(self.waterlily_scene_fbo.is_none());
+    }
+
+    fn release_backdrop(&mut self, gl: &glow::Context) {
+        unsafe {
+            if let Some((fbo, tex)) = self.waterlily_scene_fbo.take() {
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(tex);
+            }
+        }
+    }
+
+    pub(crate) fn release(&mut self, gl: &glow::Context) {
+        self.waterlily_active = false;
+        self.waterlily_frame_reader.reset();
+        self.pbo_uploader.clear(gl);
+        self.release_backdrop(gl);
+        if let Some(renderer) = self.jelly_renderer.take() {
+            if let Some(ipc) = &self.waterlily_ipc {
+                ipc.disable_pose_capability();
+            }
+            renderer.destroy(gl);
+        }
+
+        unsafe {
+            if let Some(programs) = self.programs.take() {
+                gl.delete_program(programs.waterlily_program);
+                gl.delete_program(programs.waterlily_volume_program);
+            }
+            if let Some(frame) = self.waterlily_texture.take() {
+                gl.delete_texture(frame.texture);
+                if let Some(texture) = frame.occupancy_texture {
+                    gl.delete_texture(texture);
+                }
+                if let Some(texture) = frame.material_texture {
+                    gl.delete_texture(texture);
+                }
+            }
         }
     }
 
@@ -633,12 +928,12 @@ impl<C: CompositorConnection> Compositor<C> {
                 if let Some(signal) = self.waterlily_loop_signal.clone() {
                     ipc.set_loop_signal(signal);
                 }
-                log::info!("compositor: WaterLily frame IPC recovered");
+                log::info!("compositor: WaterLily frame IPC bound");
                 self.waterlily_ipc = Some(ipc);
                 true
             }
             Err(error) => {
-                log::warn!("compositor: WaterLily frame IPC still unavailable: {error}");
+                log::warn!("compositor: WaterLily frame IPC unavailable: {error}");
                 false
             }
         }
@@ -646,18 +941,14 @@ impl<C: CompositorConnection> Compositor<C> {
 
     pub(crate) fn toggle_waterlily_effect(&mut self) -> bool {
         self.ensure_waterlily_ipc();
-        let previous_damage = self.waterlily_damage_rect();
         self.waterlily_effect_enabled = !self.waterlily_effect_enabled;
         self.waterlily_active = false;
         self.waterlily_frame_reader.reset();
         if let Some(ipc) = &self.waterlily_ipc {
             ipc.request_poll();
         }
-        self.needs_render = true;
-        if let Some(rect) = previous_damage {
-            self.mark_waterlily_damage(rect);
-            self.waterlily_layer_dirty = true;
-        }
+        self.waterlily_layer_dirty = true;
+        self.waterlily_pointer_sent = None;
         log::info!(
             "compositor: WaterLily effect {}",
             if self.waterlily_effect_enabled {
@@ -752,7 +1043,7 @@ impl<C: CompositorConnection> Compositor<C> {
             });
         crate::backend::api::WaterlilyStatus {
             enabled: self.waterlily_effect_enabled,
-            active: self.waterlily_visible(),
+            active: self.visible(),
             worker_connected: connected,
             frame_width,
             frame_height,
@@ -770,7 +1061,7 @@ impl<C: CompositorConnection> Compositor<C> {
     pub(crate) fn forward_waterlily_pointer(&mut self, x: f32, y: f32) {
         const MIN_INTERVAL: Duration = Duration::from_millis(33);
         const MIN_TRAVEL: f32 = 2.0;
-        if !self.waterlily_visible() {
+        if !self.visible() {
             return;
         }
         let Some(ipc) = self.waterlily_ipc.as_ref() else {
@@ -795,7 +1086,31 @@ impl<C: CompositorConnection> Compositor<C> {
         }
     }
 
-    pub(super) fn poll_waterlily_frame(&mut self) -> bool {
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn gpu_ready(&self) -> bool {
+        self.programs.is_some()
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn enabled(&self) -> bool {
+        self.waterlily_effect_enabled
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn needs_gpu(&self) -> bool {
+        self.programs.is_none()
+            && self.waterlily_effect_enabled
+            && self
+                .waterlily_ipc
+                .as_ref()
+                .is_some_and(|ipc| ipc.connected() && ipc.has_pending())
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        gl: &glow::Context,
+        pointer: impl FnOnce() -> Option<(f32, f32)>,
+    ) -> bool {
         let Some(ipc) = self.waterlily_ipc.as_ref() else {
             return false;
         };
@@ -805,7 +1120,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
         let connected = ipc.connected();
         let new_connection = ipc.take_new_connection();
-        if !self.waterlily_effect_enabled {
+        if !self.waterlily_effect_enabled || self.programs.is_none() {
             self.waterlily_active = false;
             return false;
         }
@@ -817,12 +1132,11 @@ impl<C: CompositorConnection> Compositor<C> {
             self.waterlily_frame_reader.reset();
         }
 
-        let previous_damage = self.waterlily_damage_rect();
         let previously_active = self.waterlily_active;
         let mut changed = false;
         match self.waterlily_frame_reader.read_latest() {
             Ok(Some(frame)) => {
-                changed = self.upload_waterlily_frame(frame);
+                changed = self.upload_waterlily_frame(gl, frame);
                 self.waterlily_active = connected && self.waterlily_texture.is_some();
             }
             Ok(None) => {
@@ -851,30 +1165,18 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         changed |= self.waterlily_active != previously_active;
 
-        if changed {
-            self.waterlily_layer_dirty = true;
-            if let Some(rect) = previous_damage {
-                self.mark_waterlily_damage(rect);
-            }
-            if let Some(rect) = self.waterlily_damage_rect() {
-                self.mark_waterlily_damage(rect);
-            }
-        }
-
-        // The WM only sees motion events during grabs or over the bare root
-        // window, so motion over client windows never reaches
-        // set_mouse_position. Poll the pointer on each worker wake (~worker
-        // fps) instead; forward_waterlily_pointer applies its own visibility,
-        // throttle, and minimum-travel gates.
-        if self.waterlily_visible() {
-            if let Some((x, y)) = self.conn.query_pointer_root(self.root) {
-                self.forward_waterlily_pointer(f32::from(x), f32::from(y));
-            }
+        self.waterlily_layer_dirty |= changed;
+        // X11 motion over clients does not reach the WM. Sample once per
+        // worker wake and let the host suppress pointer access while locked.
+        if self.visible()
+            && let Some((x, y)) = pointer()
+        {
+            self.forward_waterlily_pointer(x, y);
         }
         changed
     }
 
-    pub(super) fn waterlily_visible(&self) -> bool {
+    pub(crate) fn visible(&self) -> bool {
         self.waterlily_effect_enabled && self.waterlily_active && self.waterlily_texture.is_some()
     }
 
@@ -882,13 +1184,27 @@ impl<C: CompositorConnection> Compositor<C> {
     /// shader samples this snapshot for its frosted backdrop, avoiding
     /// read/write feedback and leaving the regular client blur cache
     /// untouched.
-    pub(super) fn prepare_waterlily_backdrop(
+    fn prepare_waterlily_backdrop(
         &mut self,
-        scissor_active: bool,
+        gl: &glow::Context,
+        source: Option<glow::Framebuffer>,
     ) -> Option<glow::Texture> {
-        let damage = self.waterlily_damage_rect()?;
+        // X11 presents into the default framebuffer. Wayland's current
+        // draw target is always an FBO and can differ from the sRGB copy.
+        let destination = unsafe { gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING) };
         if self.waterlily_scene_fbo.is_none() {
-            match unsafe { Self::create_scene_fbo(&self.gl, self.screen_w, self.screen_h) } {
+            let snapshot = unsafe {
+                let result = allocate_capture_target(
+                    gl,
+                    self.screen_w,
+                    self.screen_h,
+                    "WaterLily backdrop",
+                    true,
+                );
+                gl.bind_framebuffer(glow::FRAMEBUFFER, destination);
+                result
+            };
+            match snapshot {
                 Ok(snapshot) => self.waterlily_scene_fbo = Some(snapshot),
                 Err(error) => {
                     log::warn!("compositor: WaterLily backdrop allocation failed: {error}");
@@ -897,19 +1213,16 @@ impl<C: CompositorConnection> Compositor<C> {
             }
         }
         let (framebuffer, texture) = *self.waterlily_scene_fbo.as_ref()?;
-        let x0 = damage.x;
-        let x1 = damage.x + damage.width as i32;
-        let y0 = self.screen_h as i32 - damage.y - damage.height as i32;
-        let y1 = y0 + damage.height as i32;
-
+        let (x0, y0) = (0, 0);
+        let (x1, y1) = (self.screen_w as i32, self.screen_h as i32);
         unsafe {
+            let scissor_active = gl.is_enabled(glow::SCISSOR_TEST);
             if scissor_active {
-                self.gl.disable(glow::SCISSOR_TEST);
+                gl.disable(glow::SCISSOR_TEST);
             }
-            self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-            self.gl
-                .bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(framebuffer));
-            self.gl.blit_framebuffer(
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, source);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(framebuffer));
+            gl.blit_framebuffer(
                 x0,
                 y0,
                 x1,
@@ -921,25 +1234,24 @@ impl<C: CompositorConnection> Compositor<C> {
                 glow::COLOR_BUFFER_BIT,
                 glow::NEAREST,
             );
-            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, destination);
             // Prefilter the snapshot: the frosted-backdrop shaders take
             // sparse taps (about 2.75 px apart), which undersampled
             // high-frequency desktop content — photographic wallpaper
             // grain, text — into per-pixel speckle wherever water
             // transmitted the scene.  Sampling a mip level at or below the
             // tap spacing makes the broad transmission lobe alias-free.
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            self.gl.tex_parameter_i32(
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MIN_FILTER,
                 glow::LINEAR_MIPMAP_LINEAR as i32,
             );
-            self.gl.generate_mipmap(glow::TEXTURE_2D);
-            self.gl.bind_texture(glow::TEXTURE_2D, None);
-            self.gl
-                .viewport(0, 0, self.screen_w as i32, self.screen_h as i32);
+            gl.generate_mipmap(glow::TEXTURE_2D);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.viewport(0, 0, self.screen_w as i32, self.screen_h as i32);
             if scissor_active {
-                self.gl.enable(glow::SCISSOR_TEST);
+                gl.enable(glow::SCISSOR_TEST);
             }
         }
         Some(texture)
@@ -952,70 +1264,77 @@ impl<C: CompositorConnection> Compositor<C> {
     /// 3D field through an orbiting perspective camera, showing the solve with
     /// real parallax and occlusion. The Composite Overlay Window remains
     /// input transparent; only this visual quad is added above clients.
-    pub(super) fn render_waterlily_layer(
+    pub(crate) fn draw(
         &mut self,
+        gl: &glow::Context,
+        quad_vao: glow::VertexArray,
         projection: &[f32; 16],
-        backdrop_texture: Option<glow::Texture>,
-    ) {
-        if !self.waterlily_visible() {
-            return;
+        encoded_source: Option<glow::Framebuffer>,
+        scene_linear: bool,
+    ) -> bool {
+        if !self.visible() || self.screen_w == 0 || self.screen_h == 0 {
+            return false;
         }
-        let Some(frame) = self.waterlily_texture.as_ref() else {
-            return;
+        let backdrop_texture = self.prepare_waterlily_backdrop(gl, encoded_source);
+        let (Some(frame), Some(programs)) =
+            (self.waterlily_texture.as_ref(), self.programs.as_ref())
+        else {
+            return false;
         };
         if frame.is_volume() {
-            self.render_waterlily_volume(projection, backdrop_texture);
-            return;
+            self.render_waterlily_volume(gl, quad_vao, projection, backdrop_texture, scene_linear);
+            return true;
         }
         let texture = frame.texture;
         let (x, y) = (0.0_f32, 0.0_f32);
         let (width, height) = (self.screen_w, self.screen_h);
 
         unsafe {
-            self.gl_state_tracker
-                .use_program(&self.gl, Some(self.waterlily_program));
-            self.gl.uniform_matrix_4_f32_slice(
-                self.waterlily_uniforms.projection.as_ref(),
+            gl.use_program(Some(programs.waterlily_program));
+            gl.uniform_1_i32(
+                programs.waterlily_uniforms.scene_linear.as_ref(),
+                i32::from(scene_linear),
+            );
+            gl.uniform_matrix_4_f32_slice(
+                programs.waterlily_uniforms.projection.as_ref(),
                 false,
                 projection,
             );
-            self.gl.uniform_4_f32(
-                self.waterlily_uniforms.rect.as_ref(),
+            gl.uniform_4_f32(
+                programs.waterlily_uniforms.rect.as_ref(),
                 x,
                 y,
                 width as f32,
                 height as f32,
             );
-            self.gl
-                .uniform_1_i32(self.waterlily_uniforms.texture.as_ref(), 0);
-            self.gl
-                .uniform_1_i32(self.waterlily_uniforms.scene_texture.as_ref(), 1);
-            self.gl.uniform_1_i32(
-                self.waterlily_uniforms.scene_available.as_ref(),
+            gl.uniform_1_i32(programs.waterlily_uniforms.texture.as_ref(), 0);
+            gl.uniform_1_i32(programs.waterlily_uniforms.scene_texture.as_ref(), 1);
+            gl.uniform_1_i32(
+                programs.waterlily_uniforms.scene_available.as_ref(),
                 i32::from(backdrop_texture.is_some()),
             );
-            self.gl.uniform_2_f32(
-                self.waterlily_uniforms.screen_size.as_ref(),
+            gl.uniform_2_f32(
+                programs.waterlily_uniforms.screen_size.as_ref(),
                 self.screen_w as f32,
                 self.screen_h as f32,
             );
-            self.gl.uniform_1_f32(
-                self.waterlily_uniforms.opacity.as_ref(),
+            gl.uniform_1_f32(
+                programs.waterlily_uniforms.opacity.as_ref(),
                 self.waterlily_opacity,
             );
-            self.gl.active_texture(glow::TEXTURE1);
-            self.gl.bind_texture(glow::TEXTURE_2D, backdrop_texture);
-            self.gl.active_texture(glow::TEXTURE0);
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            self.gl_state_tracker
-                .bind_vertex_array(&self.gl, Some(self.quad_vao));
-            self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            self.gl_state_tracker.bind_vertex_array(&self.gl, None);
-            self.gl_state_tracker.use_program(&self.gl, None);
-            self.gl.active_texture(glow::TEXTURE1);
-            self.gl.bind_texture(glow::TEXTURE_2D, None);
-            self.gl.active_texture(glow::TEXTURE0);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, backdrop_texture);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.bind_vertex_array(Some(quad_vao));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0);
         }
+        true
     }
 
     /// Ray-march a volumetric frame: a perspective camera orbits the tank,
@@ -1023,10 +1342,15 @@ impl<C: CompositorConnection> Compositor<C> {
     /// frosted-desktop backdrop the planar path uses for quiescent water.
     fn render_waterlily_volume(
         &mut self,
+        gl: &glow::Context,
+        quad_vao: glow::VertexArray,
         projection: &[f32; 16],
         backdrop_texture: Option<glow::Texture>,
+        scene_linear: bool,
     ) {
-        let Some(frame) = self.waterlily_texture.as_ref() else {
+        let (Some(frame), Some(programs)) =
+            (self.waterlily_texture.as_ref(), self.programs.as_ref())
+        else {
             return;
         };
         debug_assert!(frame.is_volume());
@@ -1039,70 +1363,67 @@ impl<C: CompositorConnection> Compositor<C> {
             self.screen_h,
             frame.timestamp_ns,
         );
-        let uniforms = &self.waterlily_volume_uniforms;
+        let uniforms = &programs.waterlily_volume_uniforms;
 
         unsafe {
-            self.gl_state_tracker
-                .use_program(&self.gl, Some(self.waterlily_volume_program));
-            self.gl
-                .uniform_matrix_4_f32_slice(uniforms.projection.as_ref(), false, projection);
-            self.gl.uniform_4_f32(
+            gl.use_program(Some(programs.waterlily_volume_program));
+            gl.uniform_1_i32(uniforms.scene_linear.as_ref(), i32::from(scene_linear));
+            gl.uniform_matrix_4_f32_slice(uniforms.projection.as_ref(), false, projection);
+            gl.uniform_4_f32(
                 uniforms.rect.as_ref(),
                 0.0,
                 0.0,
                 self.screen_w as f32,
                 self.screen_h as f32,
             );
-            self.gl.uniform_1_i32(uniforms.volume.as_ref(), 0);
-            self.gl.uniform_1_i32(uniforms.occupancy.as_ref(), 2);
-            self.gl.uniform_1_i32(uniforms.material.as_ref(), 3);
-            self.gl.uniform_1_i32(
+            gl.uniform_1_i32(uniforms.volume.as_ref(), 0);
+            gl.uniform_1_i32(uniforms.occupancy.as_ref(), 2);
+            gl.uniform_1_i32(uniforms.material.as_ref(), 3);
+            gl.uniform_1_i32(
                 uniforms.material_available.as_ref(),
                 i32::from(frame.material_texture.is_some()),
             );
-            self.gl.uniform_1_i32(
+            gl.uniform_1_i32(
                 uniforms.jelly_geometry.as_ref(),
                 i32::from(!frame.jellies.is_empty()),
             );
-            self.gl.uniform_1_i32(uniforms.scene_texture.as_ref(), 1);
-            self.gl.uniform_1_i32(
+            gl.uniform_1_i32(uniforms.scene_texture.as_ref(), 1);
+            gl.uniform_1_i32(
                 uniforms.scene_available.as_ref(),
                 i32::from(backdrop_texture.is_some()),
             );
-            self.gl.uniform_2_f32(
+            gl.uniform_2_f32(
                 uniforms.screen_size.as_ref(),
                 self.screen_w as f32,
                 self.screen_h as f32,
             );
-            self.gl
-                .uniform_1_f32(uniforms.opacity.as_ref(), self.waterlily_opacity);
-            self.gl.uniform_3_f32(
+            gl.uniform_1_f32(uniforms.opacity.as_ref(), self.waterlily_opacity);
+            gl.uniform_3_f32(
                 uniforms.camera_position.as_ref(),
                 camera.position[0],
                 camera.position[1],
                 camera.position[2],
             );
-            self.gl.uniform_3_f32(
+            gl.uniform_3_f32(
                 uniforms.camera_right.as_ref(),
                 camera.right[0],
                 camera.right[1],
                 camera.right[2],
             );
-            self.gl.uniform_3_f32(
+            gl.uniform_3_f32(
                 uniforms.camera_up.as_ref(),
                 camera.up[0],
                 camera.up[1],
                 camera.up[2],
             );
-            self.gl.uniform_3_f32(
+            gl.uniform_3_f32(
                 uniforms.camera_forward.as_ref(),
                 camera.forward[0],
                 camera.forward[1],
                 camera.forward[2],
             );
-            self.gl
-                .uniform_1_f32(uniforms.tan_half_fov.as_ref(), camera.tan_half_fov);
-            self.gl.uniform_3_f32(
+            gl.uniform_1_f32(uniforms.tan_half_fov.as_ref(), camera.tan_half_fov);
+            gl.uniform_3_f32(
                 uniforms.box_half_extents.as_ref(),
                 camera.box_half_extents[0],
                 camera.box_half_extents[1],
@@ -1111,53 +1432,55 @@ impl<C: CompositorConnection> Compositor<C> {
             // Same clock as the camera pose: the open-water swell animates
             // with the simulation stream and re-rendering an unchanged frame
             // reproduces the identical image for damage tracking.
-            self.gl.uniform_1_f32(
+            gl.uniform_1_f32(
                 uniforms.time.as_ref(),
                 timestamp_phase(frame.timestamp_ns, WATER_WAVE_PERIOD_S) as f32,
             );
-            self.gl.active_texture(glow::TEXTURE1);
-            self.gl.bind_texture(glow::TEXTURE_2D, backdrop_texture);
-            self.gl.active_texture(glow::TEXTURE2);
-            self.gl
-                .bind_texture(glow::TEXTURE_3D, frame.occupancy_texture);
-            self.gl.active_texture(glow::TEXTURE3);
-            self.gl
-                .bind_texture(glow::TEXTURE_3D, frame.material_texture);
-            self.gl.active_texture(glow::TEXTURE0);
-            self.gl.bind_texture(glow::TEXTURE_3D, Some(texture));
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, backdrop_texture);
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_3D, frame.occupancy_texture);
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_3D, frame.material_texture);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_3D, Some(texture));
             // The shader emits premultiplied RGBA.  Reassert the matching
             // blend function here because optional overlay passes can switch
             // to straight-alpha blending earlier in the frame.
-            self.gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             // Hardware GL ignores dithering on 8-bit targets, but software
             // rasterizers (llvmpipe in the nested Xephyr smoke sessions)
             // stipple every smooth volume gradient with it, which polluted
             // screenshot-based debugging of real shader noise.
-            let dither_was_enabled = self.gl.is_enabled(glow::DITHER);
+            let dither_was_enabled = gl.is_enabled(glow::DITHER);
             if dither_was_enabled {
-                self.gl.disable(glow::DITHER);
+                gl.disable(glow::DITHER);
             }
-            self.gl_state_tracker
-                .bind_vertex_array(&self.gl, Some(self.quad_vao));
-            self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.bind_vertex_array(Some(quad_vao));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             if dither_was_enabled {
-                self.gl.enable(glow::DITHER);
+                gl.enable(glow::DITHER);
             }
-            self.gl_state_tracker.bind_vertex_array(&self.gl, None);
-            self.gl_state_tracker.use_program(&self.gl, None);
-            self.gl.active_texture(glow::TEXTURE1);
-            self.gl.bind_texture(glow::TEXTURE_2D, None);
-            self.gl.active_texture(glow::TEXTURE2);
-            self.gl.bind_texture(glow::TEXTURE_3D, None);
-            self.gl.active_texture(glow::TEXTURE3);
-            self.gl.bind_texture(glow::TEXTURE_3D, None);
-            self.gl.active_texture(glow::TEXTURE0);
-            self.gl.bind_texture(glow::TEXTURE_3D, None);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_3D, None);
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_3D, None);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_3D, None);
         }
-        self.render_jelly_anatomy(&camera);
+        self.render_jelly_anatomy(gl, &camera, scene_linear);
     }
 
-    fn render_jelly_anatomy(&mut self, camera: &VolumeCamera) {
+    fn render_jelly_anatomy(
+        &mut self,
+        gl: &glow::Context,
+        camera: &VolumeCamera,
+        scene_linear: bool,
+    ) {
         let Some(frame) = self.waterlily_texture.as_ref() else {
             return;
         };
@@ -1177,14 +1500,15 @@ impl<C: CompositorConnection> Compositor<C> {
             if renderer.frame_key != Some(key) {
                 let vertices =
                     build_jelly_mesh(&frame.jellies, frame.jelly_detail, camera.position);
-                renderer.upload(&self.gl, &vertices)?;
+                renderer.upload(gl, &vertices)?;
                 renderer.frame_key = Some(key);
             }
             renderer.render(
-                &self.gl,
+                gl,
                 camera,
                 [self.screen_w, self.screen_h],
                 self.waterlily_opacity,
+                scene_linear,
             )
         })();
         if let Err(error) = result {
@@ -1192,7 +1516,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 "compositor: fine jelly rendering failed; requesting volume fallback: {error}"
             );
             if let Some(renderer) = self.jelly_renderer.take() {
-                renderer.destroy(&self.gl);
+                renderer.destroy(gl);
             }
             if let Some(ipc) = &self.waterlily_ipc {
                 ipc.disable_pose_capability();
@@ -1200,22 +1524,7 @@ impl<C: CompositorConnection> Compositor<C> {
         }
     }
 
-    /// The stretched canvas covers the whole output, so any frame update
-    /// damages the full screen.
-    fn waterlily_damage_rect(&self) -> Option<DirtyRect> {
-        if !self.waterlily_visible() || self.screen_w == 0 || self.screen_h == 0 {
-            return None;
-        }
-        Some(DirtyRect::new(0, 0, self.screen_w, self.screen_h))
-    }
-
-    fn mark_waterlily_damage(&mut self, rect: DirtyRect) {
-        self.damage_tracker
-            .mark_region_dirty(rect.x, rect.y, rect.width, rect.height);
-        self.dirty_region_tracker.mark_dirty(rect);
-    }
-
-    fn upload_waterlily_frame(&mut self, frame: WaterlilyFrame) -> bool {
+    fn upload_waterlily_frame(&mut self, gl: &glow::Context, frame: WaterlilyFrame) -> bool {
         let target = if frame.depth > 1 {
             glow::TEXTURE_3D
         } else {
@@ -1239,7 +1548,7 @@ impl<C: CompositorConnection> Compositor<C> {
         } else {
             glow::MAX_TEXTURE_SIZE
         };
-        let max_texture_size = unsafe { self.gl.get_parameter_i32(limit_parameter) }.max(0) as u32;
+        let max_texture_size = unsafe { gl.get_parameter_i32(limit_parameter) }.max(0) as u32;
         if max_texture_size == 0
             || frame.width > max_texture_size
             || frame.height > max_texture_size
@@ -1276,7 +1585,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 );
             }
             unsafe {
-                let texture = match self.gl.create_texture() {
+                let texture = match gl.create_texture() {
                     Ok(texture) => texture,
                     Err(error) => {
                         log::warn!("compositor: WaterLily texture creation failed: {error}");
@@ -1284,10 +1593,10 @@ impl<C: CompositorConnection> Compositor<C> {
                     }
                 };
                 let occupancy_texture = if target == glow::TEXTURE_3D {
-                    match self.gl.create_texture() {
+                    match gl.create_texture() {
                         Ok(texture) => Some(texture),
                         Err(error) => {
-                            self.gl.delete_texture(texture);
+                            gl.delete_texture(texture);
                             log::warn!(
                                 "compositor: WaterLily occupancy texture creation failed: {error}"
                             );
@@ -1299,21 +1608,21 @@ impl<C: CompositorConnection> Compositor<C> {
                 };
                 let material_texture = if let Some(ref material) = frame.material {
                     if material.len() != frame.rgba.len() {
-                        self.gl.delete_texture(texture);
+                        gl.delete_texture(texture);
                         if let Some(mask) = occupancy_texture {
-                            self.gl.delete_texture(mask);
+                            gl.delete_texture(mask);
                         }
                         log::warn!(
                             "compositor: WaterLily material plane size does not match color volume"
                         );
                         return false;
                     }
-                    match self.gl.create_texture() {
+                    match gl.create_texture() {
                         Ok(texture) => Some(texture),
                         Err(error) => {
-                            self.gl.delete_texture(texture);
+                            gl.delete_texture(texture);
                             if let Some(mask) = occupancy_texture {
-                                self.gl.delete_texture(mask);
+                                gl.delete_texture(mask);
                             }
                             log::warn!(
                                 "compositor: WaterLily material texture creation failed: {error}"
@@ -1325,18 +1634,18 @@ impl<C: CompositorConnection> Compositor<C> {
                     None
                 };
 
-                let unpack_state = PixelUnpackStateGuard::begin(&self.gl);
+                let unpack_state = PixelUnpackStateGuard::begin(gl);
 
                 // Discard stale errors so allocation validation below pertains
                 // to this replacement texture.
                 for _ in 0..8 {
-                    if self.gl.get_error() == glow::NO_ERROR {
+                    if gl.get_error() == glow::NO_ERROR {
                         break;
                     }
                 }
-                self.gl.bind_texture(target, Some(texture));
+                gl.bind_texture(target, Some(texture));
                 if target == glow::TEXTURE_3D {
-                    self.gl.tex_image_3d(
+                    gl.tex_image_3d(
                         glow::TEXTURE_3D,
                         0,
                         glow::RGBA8 as i32,
@@ -1349,7 +1658,7 @@ impl<C: CompositorConnection> Compositor<C> {
                         glow::PixelUnpackData::Slice(Some(&frame.rgba)),
                     );
                 } else {
-                    self.gl.tex_image_2d(
+                    gl.tex_image_2d(
                         glow::TEXTURE_2D,
                         0,
                         glow::RGBA8 as i32,
@@ -1362,8 +1671,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     );
                 }
                 for filter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                    self.gl
-                        .tex_parameter_i32(target, filter, glow::LINEAR as i32);
+                    gl.tex_parameter_i32(target, filter, glow::LINEAR as i32);
                 }
                 // The ray-marcher clamps its sample coordinates, and edge
                 // clamping keeps boundary voxels from wrapping around the
@@ -1373,13 +1681,12 @@ impl<C: CompositorConnection> Compositor<C> {
                     wraps.push(glow::TEXTURE_WRAP_R);
                 }
                 for wrap in wraps {
-                    self.gl
-                        .tex_parameter_i32(target, wrap, glow::CLAMP_TO_EDGE as i32);
+                    gl.tex_parameter_i32(target, wrap, glow::CLAMP_TO_EDGE as i32);
                 }
-                self.gl.bind_texture(target, None);
+                gl.bind_texture(target, None);
                 if let Some(mask) = occupancy_texture {
-                    self.gl.bind_texture(glow::TEXTURE_3D, Some(mask));
-                    self.gl.tex_image_3d(
+                    gl.bind_texture(glow::TEXTURE_3D, Some(mask));
+                    gl.tex_image_3d(
                         glow::TEXTURE_3D,
                         0,
                         glow::R8 as i32,
@@ -1391,33 +1698,28 @@ impl<C: CompositorConnection> Compositor<C> {
                         glow::UNSIGNED_BYTE,
                         glow::PixelUnpackData::Slice(Some(&occupancy)),
                     );
-                    self.gl.tex_parameter_i32(
+                    gl.tex_parameter_i32(
                         glow::TEXTURE_3D,
                         glow::TEXTURE_SWIZZLE_A,
                         glow::RED as i32,
                     );
                     for filter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                        self.gl
-                            .tex_parameter_i32(glow::TEXTURE_3D, filter, glow::LINEAR as i32);
+                        gl.tex_parameter_i32(glow::TEXTURE_3D, filter, glow::LINEAR as i32);
                     }
                     for wrap in [
                         glow::TEXTURE_WRAP_S,
                         glow::TEXTURE_WRAP_T,
                         glow::TEXTURE_WRAP_R,
                     ] {
-                        self.gl.tex_parameter_i32(
-                            glow::TEXTURE_3D,
-                            wrap,
-                            glow::CLAMP_TO_EDGE as i32,
-                        );
+                        gl.tex_parameter_i32(glow::TEXTURE_3D, wrap, glow::CLAMP_TO_EDGE as i32);
                     }
-                    self.gl.bind_texture(glow::TEXTURE_3D, None);
+                    gl.bind_texture(glow::TEXTURE_3D, None);
                 }
                 if let (Some(material_tex), Some(material)) =
                     (material_texture, frame.material.as_ref())
                 {
-                    self.gl.bind_texture(glow::TEXTURE_3D, Some(material_tex));
-                    self.gl.tex_image_3d(
+                    gl.bind_texture(glow::TEXTURE_3D, Some(material_tex));
+                    gl.tex_image_3d(
                         glow::TEXTURE_3D,
                         0,
                         glow::RGBA8 as i32,
@@ -1430,30 +1732,25 @@ impl<C: CompositorConnection> Compositor<C> {
                         glow::PixelUnpackData::Slice(Some(material)),
                     );
                     for filter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                        self.gl
-                            .tex_parameter_i32(glow::TEXTURE_3D, filter, glow::LINEAR as i32);
+                        gl.tex_parameter_i32(glow::TEXTURE_3D, filter, glow::LINEAR as i32);
                     }
                     for wrap in [
                         glow::TEXTURE_WRAP_S,
                         glow::TEXTURE_WRAP_T,
                         glow::TEXTURE_WRAP_R,
                     ] {
-                        self.gl.tex_parameter_i32(
-                            glow::TEXTURE_3D,
-                            wrap,
-                            glow::CLAMP_TO_EDGE as i32,
-                        );
+                        gl.tex_parameter_i32(glow::TEXTURE_3D, wrap, glow::CLAMP_TO_EDGE as i32);
                     }
-                    self.gl.bind_texture(glow::TEXTURE_3D, None);
+                    gl.bind_texture(glow::TEXTURE_3D, None);
                 }
-                let allocation_error = self.gl.get_error();
+                let allocation_error = gl.get_error();
                 if allocation_error != glow::NO_ERROR {
-                    self.gl.delete_texture(texture);
+                    gl.delete_texture(texture);
                     if let Some(mask) = occupancy_texture {
-                        self.gl.delete_texture(mask);
+                        gl.delete_texture(mask);
                     }
                     if let Some(material) = material_texture {
-                        self.gl.delete_texture(material);
+                        gl.delete_texture(material);
                     }
                     log::warn!(
                         "compositor: WaterLily texture allocation failed with GL error 0x{allocation_error:x}"
@@ -1482,36 +1779,34 @@ impl<C: CompositorConnection> Compositor<C> {
                     jelly_detail: frame.jelly_detail,
                 };
                 if let Some(previous) = self.waterlily_texture.replace(replacement) {
-                    self.gl.delete_texture(previous.texture);
+                    gl.delete_texture(previous.texture);
                     if let Some(mask) = previous.occupancy_texture {
-                        self.gl.delete_texture(mask);
+                        gl.delete_texture(mask);
                     }
                     if let Some(material) = previous.material_texture {
-                        self.gl.delete_texture(material);
+                        gl.delete_texture(material);
                     }
                 }
             }
         } else {
-            let unpack_state = PixelUnpackStateGuard::begin(&self.gl);
+            let unpack_state = PixelUnpackStateGuard::begin(gl);
             // Attribute any transfer failure below to this frame instead of
             // inheriting a stale flag from an earlier render pass.
             unsafe {
                 for _ in 0..8 {
-                    if self.gl.get_error() == glow::NO_ERROR {
+                    if gl.get_error() == glow::NO_ERROR {
                         break;
                     }
                 }
             }
             let texture = self.waterlily_texture.as_ref().unwrap().texture;
-            let _ = self.pbo_uploader.ensure_capacity(
-                &self.gl,
-                frame.rgba.len(),
-                MAX_WATERLILY_VOLUME_BYTES,
-            );
+            let _ =
+                self.pbo_uploader
+                    .ensure_capacity(gl, frame.rgba.len(), MAX_WATERLILY_VOLUME_BYTES);
             let uploaded = unsafe {
                 if target == glow::TEXTURE_3D {
                     self.pbo_uploader.upload_texture_3d(
-                        &self.gl,
+                        gl,
                         texture,
                         frame.width,
                         frame.height,
@@ -1521,7 +1816,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     )
                 } else {
                     self.pbo_uploader.upload_texture(
-                        &self.gl,
+                        gl,
                         texture,
                         frame.width,
                         frame.height,
@@ -1538,12 +1833,12 @@ impl<C: CompositorConnection> Compositor<C> {
                     drop(unpack_state);
                     if let Some(failed) = self.waterlily_texture.take() {
                         unsafe {
-                            self.gl.delete_texture(failed.texture);
+                            gl.delete_texture(failed.texture);
                             if let Some(mask) = failed.occupancy_texture {
-                                self.gl.delete_texture(mask);
+                                gl.delete_texture(mask);
                             }
                             if let Some(material) = failed.material_texture {
-                                self.gl.delete_texture(material);
+                                gl.delete_texture(material);
                             }
                         }
                     }
@@ -1565,8 +1860,8 @@ impl<C: CompositorConnection> Compositor<C> {
                         &mut current.occupancy_scratch,
                     );
                     unsafe {
-                        self.gl.bind_texture(glow::TEXTURE_3D, Some(mask));
-                        self.gl.tex_sub_image_3d(
+                        gl.bind_texture(glow::TEXTURE_3D, Some(mask));
+                        gl.tex_sub_image_3d(
                             glow::TEXTURE_3D,
                             0,
                             0,
@@ -1579,15 +1874,15 @@ impl<C: CompositorConnection> Compositor<C> {
                             glow::UNSIGNED_BYTE,
                             glow::PixelUnpackData::Slice(Some(&current.occupancy)),
                         );
-                        self.gl.bind_texture(glow::TEXTURE_3D, None);
+                        gl.bind_texture(glow::TEXTURE_3D, None);
                     }
                 }
                 if let (Some(material_tex), Some(material)) =
                     (current.material_texture, frame.material.as_ref())
                 {
                     unsafe {
-                        self.gl.bind_texture(glow::TEXTURE_3D, Some(material_tex));
-                        self.gl.tex_sub_image_3d(
+                        gl.bind_texture(glow::TEXTURE_3D, Some(material_tex));
+                        gl.tex_sub_image_3d(
                             glow::TEXTURE_3D,
                             0,
                             0,
@@ -1600,12 +1895,12 @@ impl<C: CompositorConnection> Compositor<C> {
                             glow::UNSIGNED_BYTE,
                             glow::PixelUnpackData::Slice(Some(material)),
                         );
-                        self.gl.bind_texture(glow::TEXTURE_3D, None);
+                        gl.bind_texture(glow::TEXTURE_3D, None);
                     }
                 }
             }
 
-            let transfer_error = unsafe { self.gl.get_error() };
+            let transfer_error = unsafe { gl.get_error() };
             drop(unpack_state);
             if transfer_error != glow::NO_ERROR {
                 log::warn!(
@@ -1617,12 +1912,12 @@ impl<C: CompositorConnection> Compositor<C> {
                 // on the next producer publication.
                 if let Some(failed) = self.waterlily_texture.take() {
                     unsafe {
-                        self.gl.delete_texture(failed.texture);
+                        gl.delete_texture(failed.texture);
                         if let Some(mask) = failed.occupancy_texture {
-                            self.gl.delete_texture(mask);
+                            gl.delete_texture(mask);
                         }
                         if let Some(material) = failed.material_texture {
-                            self.gl.delete_texture(material);
+                            gl.delete_texture(material);
                         }
                     }
                 }
@@ -1788,7 +2083,7 @@ mod tests {
 
     #[test]
     fn waterlily_drop_never_connects_to_a_replaced_socket_path() {
-        let source = include_str!("waterlily.rs");
+        let source = include_str!("mod.rs");
         let drop_body = source
             .split_once("impl Drop for WaterlilyIpc")
             .unwrap()

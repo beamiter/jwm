@@ -1,12 +1,11 @@
-# Celestial 3D wallpapers and multi-display scenes (X11)
+# Celestial 3D wallpapers and multi-display scenes
 
 Astronomy is an optional material in JWM's existing wallpaper feature. It draws
 inside the compositor background pass, below all windows, with no new window,
-focus target or input region. Both xcb and x11rb use the same implementation.
-Native Wayland does not implement this material yet; the picker explains that
-limitation and leaves the existing static wallpaper selected. Configuring a
-celestial effect in TOML does not add a native Wayland renderer: the static
-wallpaper remains the fallback on that backend.
+focus target or input region. Both X11 transports (xcb and x11rb) and native
+Wayland (DRM/KMS) share the scenes, shaders, per-display assignments and
+controls. The static image remains available as a fallback. Nested Wayland
+backends do not provide this desktop compositor.
 
 Earth and Moon support full-axis dragging and independent wheel zoom. Dragging
 the empty background turns a perspective camera through the entire celestial
@@ -464,7 +463,7 @@ reuse loaded textures and request a frame using the current system instant.
 ## Drag Earth, Moon or the sky with the mouse
 
 Direct manipulation is enabled automatically for a rendered Astronomy globe
-on either X11 transport; no extra configuration or modifier key is needed.
+on X11 and native Wayland. No extra configuration or modifier key is needed.
 
 1. Place the pointer on the visible surface of Earth or Moon, on uncovered desktop.
 2. Hold the left mouse button and drag horizontally, vertically or diagonally.
@@ -755,9 +754,10 @@ ownership, cross-output capture and pointer-grab ownership separately. Native
 XCB/x11rb tests retain out-and-back motion through bounded event batches so a
 Solar System drag cannot be mistaken for a planet click.
 
-Config/picker regressions and X11 integration run through the Cargo workspace
-with its locked dependencies. Software rendering exercises shader and framebuffer
-behavior; physical DPMS transitions, live blur/damage, different GPU drivers and
+Config/picker regressions and backend integration run through the Cargo workspace
+with its locked dependencies. Headless Wayland GLES tests exercise rendering,
+partial damage repair, occlusion and resource cleanup. Physical DPMS
+transitions, live blur/damage, different GPU drivers and
 multi-output deployment also need verification in a running desktop session.
 
 ### Reproduce validation

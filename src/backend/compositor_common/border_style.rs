@@ -50,6 +50,30 @@ fn blend_color(base: [f32; 4], highlight: [f32; 4], weight: f32) -> [f32; 4] {
 pub(crate) const CLOCK_CLEAR: &str = "jwm-desktop-clock-transparent";
 pub(crate) const CLOCK_GLASS: &str = "jwm-desktop-clock-glass";
 
+pub(crate) fn is_desktop_clock(class_name: &str) -> bool {
+    matches!(class_name, CLOCK_CLEAR | CLOCK_GLASS)
+}
+
+pub(crate) fn is_status_bar_class(class_name: &str, status_bar_name: &str) -> bool {
+    !status_bar_name.is_empty() && class_name.contains(status_bar_name)
+}
+
+/// The four-panel frontend paints its own frosted sheet and rounded ARGB
+/// silhouette. A second compositor-owned status-bar sheet is rectangular for
+/// override-redirect panels and would fill their transparent corners.
+pub(crate) fn shell_owns_backdrop(
+    four_edge: bool,
+    has_rgba: bool,
+    class_name: &str,
+    status_bar_name: &str,
+) -> bool {
+    // A rectangular blur behind clear clock pixels would leave a visible
+    // patch of wallpaper even though the client draws no panel there.
+    has_rgba
+        && (class_name == CLOCK_CLEAR
+            || (four_edge && is_status_bar_class(class_name, status_bar_name)))
+}
+
 /// Whether a window takes part in ordinary compositor borders — both in the
 /// count that decides whether any client ring is drawn and as a candidate
 /// for a border. A lone counted client still gets all four sides.
@@ -64,13 +88,7 @@ pub(crate) fn counts_for_smart_borders(
     status_bar_name: &str,
     is_or: bool,
 ) -> bool {
-    if is_or || matches!(class_name, CLOCK_CLEAR | CLOCK_GLASS) {
-        return false;
-    }
-    // No configured bar means no window is the bar; an empty needle would
-    // otherwise match every class and take every border away.
-    status_bar_name.is_empty()
-        || !(class_name == status_bar_name || class_name.contains(status_bar_name))
+    !is_or && !is_desktop_clock(class_name) && !is_status_bar_class(class_name, status_bar_name)
 }
 
 /// Blend the transient focus indication into the ordinary focused border.

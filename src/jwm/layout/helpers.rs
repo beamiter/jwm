@@ -23,6 +23,37 @@ fn workarea_debug_enabled() -> bool {
     })
 }
 
+fn shared_shell_layer(client: &crate::core::models::WMClient) -> bool {
+    client.state.dock_layer_info.is_some()
+        && (client.name.starts_with("jwm-shell-") || client.class.starts_with("jwm-shell-"))
+}
+
+/// The layer map has already positioned each panel after the preceding
+/// exclusive panels and applied its margins. Measure from the current work
+/// area, which may already exclude an X11 strut. An overlay never falls
+/// through to the geometry heuristic for ordinary X11 docks.
+fn layer_reservation(
+    layer: crate::backend::api::LayerSurfaceInfo,
+    dock: Rect,
+    work: Rect,
+    pad: i32,
+) -> Option<(BarEdge, i32)> {
+    if layer.exclusive_zone <= 0 || dock.w <= 0 || dock.h <= 0 {
+        return None;
+    }
+    let edge = layer.exclusive_edge?;
+    let dx = i64::from(dock.x) - i64::from(work.x);
+    let dy = i64::from(dock.y) - i64::from(work.y);
+    let (inset, extent) = match edge {
+        BarEdge::Top => (dy, work.h),
+        BarEdge::Bottom => (i64::from(work.h) - dy - i64::from(dock.h), work.h),
+        BarEdge::Left => (dx, work.w),
+        BarEdge::Right => (i64::from(work.w) - dx - i64::from(dock.w), work.w),
+    };
+    let depth = inset + i64::from(layer.exclusive_zone);
+    Some((edge, bounded_dock_reservation(depth, pad, extent)))
+}
+
 /// Pixels one dock takes off its edge of the work area. The depth is a
 /// client-owned number — a layer-shell exclusive zone, or a geometry the
 /// client chose — so, like an X11 strut, it is bounded by the output before
@@ -34,11 +65,6 @@ fn workarea_debug_enabled() -> bool {
 /// historical status-bar offset below stand in. Flooring the depth first
 /// would turn such a dock into a `pad`-pixel reservation and suppress that
 /// fallback, hiding the bar's own offset behind a five-pixel gap.
-fn shared_shell_layer(client: &crate::core::models::WMClient) -> bool {
-    client.state.dock_layer_info.is_some()
-        && (client.name.starts_with("jwm-shell-") || client.class.starts_with("jwm-shell-"))
-}
-
 fn bounded_dock_reservation(depth: i64, pad: i32, extent: i32) -> i32 {
     let limit = i64::from(extent.max(1));
     depth.saturating_add(i64::from(pad.max(0))).clamp(0, limit) as i32
@@ -405,14 +431,29 @@ impl Jwm {
                 let dw = client.geometry.w.max(0);
                 let dh = client.geometry.h.max(0);
 
+                if let Some(layer) = client.state.dock_layer_info {
+                    if let Some((edge, depth)) = layer_reservation(
+                        layer,
+                        Rect::new(dx, dy, dw, dh),
+                        Rect::new(wx, wy, ww, wh),
+                        pad,
+                    ) {
+                        match edge {
+                            BarEdge::Top => top = top.max(depth),
+                            BarEdge::Bottom => bottom = bottom.max(depth),
+                            BarEdge::Left => left = left.max(depth),
+                            BarEdge::Right => right = right.max(depth),
+                        }
+                    }
+                    continue;
+                }
+
                 // Skip degenerate geometry.
                 if dw == 0 || dh == 0 {
                     continue;
                 }
 
-                // Ignore wallpaper / background-like surfaces that cover (almost) the entire
-                // monitor. Some layer-shell backgrounds may appear as "dock" due to
-                // exclusive_zone semantics, but they must not shrink the tiling area.
+                // Ignore wallpaper-like docks covering almost the entire monitor.
                 if dw >= (ww * 9 / 10) && dh >= (wh * 9 / 10) {
                     if debug_workarea {
                         info!(
@@ -466,56 +507,15 @@ impl Jwm {
                     continue;
                 }
 
-                let exclusive_zone = client
-                    .state
-                    .dock_layer_info
-                    .as_ref()
-                    .map(|i| i.exclusive_zone)
-                    .unwrap_or(0);
-
-                let anchor_ok = client
-                    .state
-                    .dock_layer_info
-                    .as_ref()
-                    .map(|i| {
-                        let any =
-                            i.anchor_top || i.anchor_bottom || i.anchor_left || i.anchor_right;
-                        if !any {
-                            return true;
-                        }
-                        match edge {
-                            "top" => i.anchor_top,
-                            "bottom" => i.anchor_bottom,
-                            "left" => i.anchor_left,
-                            "right" => i.anchor_right,
-                            _ => true,
-                        }
-                    })
-                    .unwrap_or(true);
-
-                let zone_px: i64 = if exclusive_zone == -1 {
-                    match edge {
-                        "top" | "bottom" => i64::from(dh),
-                        "left" | "right" => i64::from(dw),
-                        _ => 0,
-                    }
-                } else if exclusive_zone > 0 {
-                    i64::from(exclusive_zone)
-                } else {
-                    0
-                };
-
                 if debug_workarea {
                     info!(
-                        "[workarea] dock win={:?} edge={} geom=({},{} {}x{}) exclusive_zone={} zone_px={} dist(top/bot/left/right)=({}/{}/{}/{})",
+                        "[workarea] dock win={:?} edge={} geom=({},{} {}x{}) dist(top/bot/left/right)=({}/{}/{}/{})",
                         client.win,
                         edge,
                         dx,
                         dy,
                         dw,
                         dh,
-                        exclusive_zone,
-                        zone_px,
                         dist_top,
                         dist_bottom,
                         dist_left,
@@ -523,47 +523,29 @@ impl Jwm {
                     );
                 }
 
-                // The zone wins only where the client anchored the surface;
-                // otherwise the visible geometry says how deep the dock is.
                 let (dx, dy, dw, dh) = (i64::from(dx), i64::from(dy), i64::from(dw), i64::from(dh));
                 match edge {
                     "top" => {
                         if dist_top <= threshold {
-                            let depth = if zone_px > 0 && anchor_ok {
-                                zone_px
-                            } else {
-                                dy + dh - i64::from(wy)
-                            };
+                            let depth = dy + dh - i64::from(wy);
                             top = top.max(bounded_dock_reservation(depth, pad, wh));
                         }
                     }
                     "bottom" => {
                         if dist_bottom <= threshold {
-                            let depth = if zone_px > 0 && anchor_ok {
-                                zone_px
-                            } else {
-                                i64::from(wy) + i64::from(wh) - dy
-                            };
+                            let depth = i64::from(wy) + i64::from(wh) - dy;
                             bottom = bottom.max(bounded_dock_reservation(depth, pad, wh));
                         }
                     }
                     "left" => {
                         if dist_left <= threshold {
-                            let depth = if zone_px > 0 && anchor_ok {
-                                zone_px
-                            } else {
-                                dx + dw - i64::from(wx)
-                            };
+                            let depth = dx + dw - i64::from(wx);
                             left = left.max(bounded_dock_reservation(depth, pad, ww));
                         }
                     }
                     "right" => {
                         if dist_right <= threshold {
-                            let depth = if zone_px > 0 && anchor_ok {
-                                zone_px
-                            } else {
-                                i64::from(wx) + i64::from(ww) - dx
-                            };
+                            let depth = i64::from(wx) + i64::from(ww) - dx;
                             right = right.max(bounded_dock_reservation(depth, pad, ww));
                         }
                     }
@@ -710,6 +692,39 @@ mod tests {
     };
     use crate::core::types::Rect;
     use crate::jwm::strut_manager::clamp_opposing_edges;
+
+    #[test]
+    fn layer_reservations_include_existing_panels_and_margin_but_skip_overlays() {
+        use crate::backend::api::LayerSurfaceInfo;
+        use xbar_core::placement::BarEdge;
+        let work = Rect::new(-1280, 30, 1280, 738);
+        for (edge, dock) in [
+            (BarEdge::Top, Rect::new(-1280, 50, 1280, 32)),
+            (BarEdge::Bottom, Rect::new(-1280, 716, 1280, 32)),
+            (BarEdge::Left, Rect::new(-1260, 30, 32, 738)),
+            (BarEdge::Right, Rect::new(-52, 30, 32, 738)),
+        ] {
+            let mut info = LayerSurfaceInfo {
+                exclusive_edge: Some(edge),
+                ..Default::default()
+            };
+            for zone in [-1, 0, 24, i32::MAX] {
+                info.exclusive_zone = zone;
+                let expected = match zone {
+                    24 => Some((edge, 20 + 24 + 5)),
+                    i32::MAX => Some((edge, if edge.is_vertical() { 1280 } else { 738 })),
+                    _ => None,
+                };
+                assert_eq!(super::layer_reservation(info, dock, work, 5), expected);
+            }
+            assert_eq!(
+                super::layer_reservation(info, Rect::new(0, 0, 0, 0), work, 5),
+                None
+            );
+            info.exclusive_edge = None;
+            assert_eq!(super::layer_reservation(info, dock, work, 5), None);
+        }
+    }
 
     #[test]
     fn shared_shell_layer_reservations_have_one_owner_in_every_reveal_mode() {

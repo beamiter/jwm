@@ -12,9 +12,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[derive(Debug, Default)]
+struct SessionValues {
+    entries: BTreeMap<OsString, Option<OsString>>,
+    display_waiters: Vec<std::sync::mpsc::Sender<Option<OsString>>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ChildEnvironment {
-    values: Arc<Mutex<BTreeMap<OsString, Option<OsString>>>>,
+    values: Arc<Mutex<SessionValues>>,
     preserve_host_display_on_restart: bool,
 }
 
@@ -27,15 +33,36 @@ impl ChildEnvironment {
     }
 
     pub fn set(&self, name: impl Into<OsString>, value: impl Into<OsString>) {
-        lock(&self.values).insert(name.into(), Some(value.into()));
+        let (name, value) = (name.into(), value.into());
+        let mut values = lock(&self.values);
+        if name == "DISPLAY" && !value.is_empty() {
+            for waiter in values.display_waiters.drain(..) {
+                let _ = waiter.send(Some(value.clone()));
+            }
+        }
+        values.entries.insert(name, Some(value));
     }
 
     pub fn remove(&self, name: impl Into<OsString>) {
-        lock(&self.values).insert(name.into(), None);
+        lock(&self.values).entries.insert(name.into(), None);
+    }
+
+    /// Subscribe to the first DISPLAY published by this session. The host
+    /// process may still have a different display, especially when nested.
+    /// Checking and subscribing under one lock also covers an early XWM.
+    pub(crate) fn when_display_ready(&self, waiter: std::sync::mpsc::Sender<Option<OsString>>) {
+        let mut values = lock(&self.values);
+        if let Some(Some(display)) = values.entries.get(OsStr::new("DISPLAY"))
+            && !display.is_empty()
+        {
+            let _ = waiter.send(Some(display.clone()));
+        } else {
+            values.display_waiters.push(waiter);
+        }
     }
 
     pub fn var_os(&self, name: &str) -> Option<OsString> {
-        match lock(&self.values).get(OsStr::new(name)).cloned() {
+        match lock(&self.values).entries.get(OsStr::new(name)).cloned() {
             Some(value) => value,
             None => std::env::var_os(name),
         }
@@ -61,7 +88,7 @@ impl ChildEnvironment {
     fn apply_inner(&self, command: &mut Command, restarting: bool) {
         let explicit: BTreeSet<OsString> =
             command.get_envs().map(|(key, _)| key.to_owned()).collect();
-        let values = lock(&self.values).clone();
+        let values = lock(&self.values).entries.clone();
         for (key, value) in values {
             if explicit.contains(&key)
                 || (restarting
@@ -214,6 +241,26 @@ mod tests {
             .get_envs()
             .map(|(key, value)| (key.to_owned(), value.map(OsStr::to_owned)))
             .collect()
+    }
+
+    #[test]
+    fn xwayland_waiters_only_observe_a_published_session_display() {
+        let env = ChildEnvironment::for_nested_host();
+        let (tx, rx) = std::sync::mpsc::channel();
+        env.when_display_ready(tx);
+        env.remove("DISPLAY");
+        env.set("WAYLAND_DISPLAY", "wayland-7");
+        env.set("DISPLAY", "");
+        assert!(rx.try_recv().is_err());
+        env.clone().set("DISPLAY", ":42");
+        assert_eq!(rx.try_recv().unwrap(), Some(OsString::from(":42")));
+        let (tx, rx) = std::sync::mpsc::channel();
+        env.when_display_ready(tx);
+        assert_eq!(rx.try_recv().unwrap(), Some(OsString::from(":42")));
+        env.remove("DISPLAY");
+        let (tx, rx) = std::sync::mpsc::channel();
+        env.when_display_ready(tx);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

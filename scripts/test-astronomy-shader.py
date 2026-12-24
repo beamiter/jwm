@@ -10,7 +10,7 @@ os.environ.setdefault('MESA_SHADER_CACHE_DISABLE','true')
 REPO=Path(__file__).resolve().parents[1]
 ROOT=Path(os.environ.get('ASTRONOMY_TEST_OUTPUT', tempfile.mkdtemp(prefix='jwm-astronomy-')))
 ROOT.mkdir(parents=True, exist_ok=True)
-SOURCE=REPO/'src/backend/x11/compositor/shaders/animated_wallpaper.frag'
+SOURCE=REPO/'src/backend/compositor_common/celestial/shaders/animated_wallpaper.frag'
 W,H=int(os.environ.get("PREVIEW_WIDTH",960)),int(os.environ.get("PREVIEW_HEIGHT",540))
 DEFAULT_LATITUDE,DEFAULT_LONGITUDE=23.13,113.28  # Guangzhou, explicit city-level choice.
 helper=ROOT/'astronomy_values.rs'
@@ -131,7 +131,7 @@ surface=egl('eglCreatePbufferSurface',P,[P,P,C.POINTER(I)])
 current=egl('eglMakeCurrent',U,[P,P,P,P])
 results={}
 PREVIEW_INSTANT=datetime.datetime.now(datetime.timezone.utc).timestamp()
-source=SOURCE.read_text().replace('// JWM_COSMIC_SKY_INCLUDE',(REPO/'src/backend/x11/compositor/shaders/cosmic_sky.glsl').read_text()).replace('// JWM_DEEP_SKY_CATALOG_INCLUDE',(REPO/'src/backend/x11/compositor/shaders/deep_sky_catalog.glsl').read_text()).replace('// JWM_PLANET_SURFACE_INCLUDE',(REPO/'src/backend/x11/compositor/shaders/planet_surface.glsl').read_text()).replace('// JWM_SOLAR_OPTICS_INCLUDE',(REPO/'src/backend/x11/compositor/shaders/solar_optics.glsl').read_text())
+source=SOURCE.read_text().replace('// JWM_COSMIC_SKY_INCLUDE',(REPO/'src/backend/compositor_common/celestial/shaders/cosmic_sky.glsl').read_text()).replace('// JWM_DEEP_SKY_CATALOG_INCLUDE',(REPO/'src/backend/compositor_common/celestial/shaders/deep_sky_catalog.glsl').read_text()).replace('// JWM_PLANET_SURFACE_INCLUDE',(REPO/'src/backend/compositor_common/celestial/shaders/planet_surface.glsl').read_text()).replace('// JWM_SOLAR_OPTICS_INCLUDE',(REPO/'src/backend/compositor_common/celestial/shaders/solar_optics.glsl').read_text())
 vert='#version 330 core\nvoid main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }'
 def prepare(s,es):
  return '#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\n'+s.lstrip().split('\n',1)[1] if es else s
@@ -447,7 +447,9 @@ for es in (False,True):
   gl('glGenerateMipmap',None,[U])(0x0DE1)
   assert gl('glGetError',U,[])()==0
   return tex.value
- checker=Image.frombytes('RGBA',(1024,512),b''.join((bytes((0,0,0,255,255,255,255,255))*512 if y%2==0 else bytes((255,255,255,255,0,0,0,255))*512) for y in range(512)))
+ # Use an exact RGBA8 mean of 128. Drivers may round a black/white
+ # pair's half-integer mean in either direction during mipmap generation.
+ checker=Image.frombytes('RGBA',(1024,512),b''.join((bytes((1,1,1,255,255,255,255,255))*512 if y%2==0 else bytes((255,255,255,255,1,1,1,255))*512) for y in range(512)))
  checker_texture=upload_filter_fixture(checker)
  average_texture=upload_filter_fixture(Image.new('RGBA',(1,1),(128,128,128,255)))
  earth_texture=textures['earth'];filter_metrics=[]
@@ -1164,7 +1166,7 @@ if os.environ.get('ASTRONOMY_TEST_SURFACES_ONLY')=='1':
 results['source_sha256']=hashlib.sha256(source.encode()).hexdigest()
 results['production_astronomy_source_sha256']=hashlib.sha256((REPO/'src/backend/compositor_common/animated_wallpaper.rs').read_bytes()).hexdigest()
 results['production_panorama_source_sha256']=hashlib.sha256((REPO/'src/backend/compositor_common/panorama.rs').read_bytes()).hexdigest()
-results['shared_sky_sha256']=hashlib.sha256((REPO/'src/backend/x11/compositor/shaders/cosmic_sky.glsl').read_bytes()).hexdigest()
+results['shared_sky_sha256']=hashlib.sha256((REPO/'src/backend/compositor_common/celestial/shaders/cosmic_sky.glsl').read_bytes()).hexdigest()
 
 # Both real APIs must agree within one byte of raster/float rounding.
 api_max_error=0

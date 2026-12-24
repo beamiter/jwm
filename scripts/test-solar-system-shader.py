@@ -23,7 +23,7 @@ assert args.width>0 and args.height>0,'preview dimensions must be positive'
 PROFILE=args.profile; QUICK=PROFILE!='full'
 ASSET_DIR=args.asset_dir
 ROOT=args.output; ROOT.mkdir(parents=True,exist_ok=True)
-SOURCE=Path(os.environ.get('SOLAR_SHADER',str(REPO/'src/backend/x11/compositor/shaders/solar_system.frag')))
+SOURCE=Path(os.environ.get('SOLAR_SHADER',str(REPO/'src/backend/compositor_common/celestial/shaders/solar_system.frag')))
 BENCH_ONLY=bool(os.environ.get('SOLAR_BENCH_ONLY'))
 if QUICK and any(os.environ.get(key) for key in ('SOLAR_BENCH_ONLY','SOLAR_VIDEO','SOLAR_SPIN_VIDEO')):
  parser.error('smoke/preview profiles cannot be combined with benchmark or video modes')
@@ -107,7 +107,7 @@ shader_snapshots={SOURCE:SOURCE.read_bytes()}
 source=shader_snapshots[SOURCE].decode()
 for marker,filename in [('COSMIC_SKY','cosmic_sky.glsl'),('DEEP_SKY_CATALOG','deep_sky_catalog.glsl'),('PLANET_SURFACE','planet_surface.glsl'),('SOLAR_OPTICS','solar_optics.glsl')]:
  if '// JWM_'+marker+'_INCLUDE' in source:
-  include=REPO/'src/backend/x11/compositor/shaders'/filename
+  include=REPO/'src/backend/compositor_common/celestial/shaders'/filename
   shader_snapshots[include]=include.read_bytes()
   source=source.replace('// JWM_'+marker+'_INCLUDE',shader_snapshots[include].decode())
 assert '// JWM_' not in source,'unexpanded production shader include'

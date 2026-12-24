@@ -28,7 +28,7 @@ the same. The query stays in place. Press `Ctrl+U` to clear just the text.
 
 To assign Saturn to a monitor, choose the target in **Display**, return to
 **Scenes** and type `saturn`. Check the target in the footer before applying.
-Live scenes require the X11 compositor. Under Wayland, use **Images**.
+Live scenes work on composited X11 and native Wayland (DRM/KMS).
 Choose **All screens** for a global image. Filtering the list retains the
 display target and leaves the full image library available for daily rotation.
 If no items match, pressing `Enter` leaves the desktop unchanged.

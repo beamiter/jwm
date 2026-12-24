@@ -18,19 +18,19 @@ pub(crate) fn cosmic_shader_source(source: &str) -> String {
     source
         .replace(
             "// JWM_COSMIC_SKY_INCLUDE",
-            include_str!("../x11/compositor/shaders/cosmic_sky.glsl"),
+            include_str!("celestial/shaders/cosmic_sky.glsl"),
         )
         .replace(
             "// JWM_DEEP_SKY_CATALOG_INCLUDE",
-            include_str!("../x11/compositor/shaders/deep_sky_catalog.glsl"),
+            include_str!("celestial/shaders/deep_sky_catalog.glsl"),
         )
         .replace(
             "// JWM_PLANET_SURFACE_INCLUDE",
-            include_str!("../x11/compositor/shaders/planet_surface.glsl"),
+            include_str!("celestial/shaders/planet_surface.glsl"),
         )
         .replace(
             "// JWM_SOLAR_OPTICS_INCLUDE",
-            include_str!("../x11/compositor/shaders/solar_optics.glsl"),
+            include_str!("celestial/shaders/solar_optics.glsl"),
         )
 }
 

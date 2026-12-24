@@ -206,6 +206,20 @@ impl WaylandCompositor {
             return Some(reason);
         }
 
+        // A fullscreen buffer bypasses the retained selector image and the
+        // terminal's per-output scissor, even when the quad covers the CRTC.
+        if self.screenshot_freeze.active() {
+            return Some("screenshot selection freeze requires composition");
+        }
+        if self
+            .terminal_slide_clip
+            .is_some_and(|(win, _)| Some(win) == candidate)
+        {
+            return Some("terminal slide clipping requires composition");
+        }
+        if self.waterlily.visible() || self.waterlily.pending() {
+            return Some("WaterLily layer requires composition");
+        }
         if self
             .desktop_visual
             .as_ref()
@@ -244,7 +258,7 @@ impl WaylandCompositor {
             if !win.is_fullscreen
                 || win.gl_texture.is_none()
                 || win.has_alpha
-                || win.is_shaped
+                || win.bounding_shape.is_some()
                 || win.is_moving
                 || win.is_pip
                 || win.scale != 1.0
@@ -433,6 +447,18 @@ impl WaylandCompositor {
             return Some("zoom-to-fit requires composition");
         }
         None
+    }
+
+    pub(crate) fn drew_xwayland_texture(&self, id: u64, texture: u32) -> bool {
+        !self.screenshot_freeze.active()
+            && self.composited_window_bounds.contains_key(&id)
+            && !self.minimized_windows.contains(&id)
+            && self.windows.get(&id).is_some_and(|win| {
+                win.gl_texture == Some(texture)
+                    && !win.fading_out
+                    && !win.is_genie_minimizing
+                    && !win.is_genie_restoring
+            })
     }
 
     pub(crate) fn composited_window_overlaps_output(

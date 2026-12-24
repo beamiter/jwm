@@ -4433,7 +4433,7 @@ fn wayland_scene_linear_route_preserves_window_scene_position() {
                 opacity_override: None,
                 corner_radius_override: Some(0.0),
                 frame_extents: [0; 4],
-                is_shaped: false,
+                bounding_shape: None,
                 is_shell_layer: false,
                 is_fullscreen: false,
                 is_urgent: false,
@@ -4954,7 +4954,7 @@ fn insert_opaque_test_window(
             opacity_override: None,
             corner_radius_override: Some(0.0),
             frame_extents: [0; 4],
-            is_shaped: false,
+            bounding_shape: None,
             is_shell_layer: false,
             is_fullscreen: false,
             is_urgent: false,
@@ -6613,20 +6613,14 @@ fn x11_presented_scene_preserves_drawable_precision_and_partial_repairs() {
 
 /// The production renderer, not a reimplementation, must resolve MSAA, blur
 /// only tissue, restore inherited GL state, and resize without leaking errors.
-#[cfg(feature = "x11-backends")]
 #[test]
 fn jelly_geometry_pipeline_preserves_state_and_premultiplication() {
-    for (index, api) in [GlApi::GlCore33, GlApi::Gles3].into_iter().enumerate() {
+    for api in [GlApi::GlCore33, GlApi::Gles3] {
         let Some(h) = HeadlessGl::new(api) else {
             eprintln!("headless GL unavailable - skipping jelly geometry pipeline {api:?}");
             continue;
         };
-        let path = std::env::temp_dir().join(format!(
-            "jwm-jelly-shader-test-{}-{index}",
-            std::process::id()
-        ));
-        crate::backend::x11::compositor::check_jelly_pipeline_for_test(&h.gl, path.clone());
-        let _ = std::fs::remove_dir_all(path);
+        crate::backend::compositor_common::waterlily_gl::check_jelly_pipeline_for_test(&h.gl);
     }
 }
 
@@ -8573,22 +8567,30 @@ fn x11_glass_small_text_is_readable_over_bright_and_dark_backdrops() {
     );
 }
 
-/// Read back the real X11 glass program at both flat interior edges. The
-/// backdrop is already frosted (constant blue), so reduced alpha proves that
-/// unblurred scene pixels would leak through when this layer is composited.
 #[cfg(feature = "x11-backends")]
 #[test]
 fn x11_status_bar_frost_covers_interior_edge_pixels() {
     use crate::backend::x11::compositor::shaders as s;
+    assert_status_bar_frost(GlApi::GlCore33, s::VERTEX_SHADER, s::GLASS_FRAGMENT_SHADER);
+}
+
+#[test]
+fn wayland_status_bar_frost_covers_interior_edge_pixels() {
+    use super::shaders as s;
+    assert_status_bar_frost(GlApi::Gles3, s::VERTEX_SHADER, s::GLASS_FRAGMENT_SHADER);
+}
+
+/// Read back both glass programs at the flat interior edges. Reduced alpha
+/// would leak unblurred scene pixels through the already frosted backdrop.
+fn assert_status_bar_frost(api: GlApi, vs: &'static str, fs: &'static str) {
     const W: i32 = 64;
     const H: i32 = 64;
-    let Some(h) = HeadlessGl::new(GlApi::GlCore33) else {
+    let Some(h) = HeadlessGl::new(api) else {
         eprintln!("headless GL unavailable - skipping status bar edge coverage");
         return;
     };
     let gl = &h.gl;
-    let prog = link(gl, s::VERTEX_SHADER, s::GLASS_FRAGMENT_SHADER)
-        .unwrap_or_else(|log| panic!("X11 glass must link: {log}"));
+    let prog = link(gl, vs, fs).unwrap_or_else(|log| panic!("glass must link: {log}"));
     assert!(unsafe { gl.get_uniform_location(prog, "u_bar_frost") }.is_some());
     let backdrop = [40u8, 120, 200, 255];
     for bar_height in [16, 32] {
@@ -9819,7 +9821,7 @@ fn wayland_smart_borders_ring_focused_and_unfocused_windows() {
         // overlay: it neither drops the client's ring nor takes one of its own.
         insert_opaque_test_window(&mut compositor, 3, tex, 40, 30);
         compositor.windows.get_mut(&3).unwrap().class_name = "menu".into();
-        compositor.set_window_override_redirect(3, true);
+        compositor.set_window_unmanaged(3, true);
         let with_menu = render(
             &mut compositor,
             &[(1, 20, 20, 40, 30), (3, 120, 20, 40, 30)],
@@ -9875,13 +9877,21 @@ fn wayland_benchmark_samples_rendered_frames_to_completion() {
             !compositor.benchmark_start(0, 0),
             "an empty request is refused"
         );
+        compositor.pointer_latency.pending = Some(std::time::Instant::now());
         assert!(compositor.benchmark_start(3, 2));
+        assert!(compositor.pointer_latency.pending.is_none());
         assert!(compositor.benchmark_report().is_none(), "not complete yet");
 
-        for _ in 0..5 {
+        for frame in 0..5 {
             assert!(!compositor.benchmark_is_complete());
+            // The last warm-up event goes only to the rolling history.
+            // The intervening frame without an event must not reuse one.
+            if matches!(frame, 1 | 2 | 4) {
+                compositor.pointer_latency.pending = Some(std::time::Instant::now());
+            }
             compositor.force_full_redraw();
             assert!(compositor.render_frame(&gl, &[], None, false, false, false, None, false));
+            assert!(compositor.pointer_latency.pending.is_none());
         }
         assert!(compositor.benchmark_is_complete());
 
@@ -9889,6 +9899,13 @@ fn wayland_benchmark_samples_rendered_frames_to_completion() {
             serde_json::from_str(&compositor.benchmark_report().expect("complete report"))
                 .expect("the report is JSON");
         assert_eq!(report["frame_time"]["count"], 3);
+        let kind = crate::backend::compositor_common::benchmark::WAYLAND_POINTER_TO_RENDER_END;
+        assert_eq!(report["input_latency"]["measurement_kind"], kind);
+        assert_eq!(report["input_latency"]["count"], 2);
+        let metrics = compositor.get_metrics();
+        assert_eq!(metrics.input_latency_measurement.as_deref(), Some(kind));
+        assert_eq!(metrics.input_latency_samples, 3);
+        assert!(metrics.input_latency_avg_ms > 0.0);
         assert!(report["frame_time"]["avg_ms"].as_f64().unwrap() > 0.0);
         assert_eq!(report["system"]["resolution"], "64x48");
         assert!(
@@ -12107,6 +12124,90 @@ fn wayland_wallpaper_keeps_its_value_on_the_second_scene_linear_frame() {
     }
 }
 
+#[test]
+fn wayland_class_exclusions_cover_late_identity_and_live_or_minimized_rule_reload() {
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = smithay::backend::renderer::gles::ffi::Gles2::load_with(|symbol| {
+        egl::get_proc_address(symbol) as *const c_void
+    });
+    unsafe {
+        let mut c = super::WaylandCompositor::new(&gl, 64, 48, false).unwrap();
+        c.fading_enabled = true;
+        c.window_animation_enabled = true;
+        c.window_animation_scale = 0.75;
+        c.ripple_on_open_enabled = true;
+        c.particle_effects_enabled = true;
+        c.fade_exclude = crate::config::Config::default()
+            .behavior()
+            .fade_exclude
+            .clone();
+
+        let im = super::IME_POPUP_WINDOW_ID_PREFIX | 1;
+        c.add_window(im);
+        assert!(c.windows[&im].ripple_active);
+        assert_eq!(c.windows[&im].fade_opacity, 0.0);
+        c.set_window_class(im, "Fcitx5", false);
+        let popup = &c.windows[&im];
+        assert_eq!((popup.fade_opacity, popup.anim_scale), (1.0, 1.0));
+        assert!(!popup.ripple_active);
+        c.prev_scene.push((im, 0, 0, 20, 15));
+        c.remove_window(im);
+        assert!(c.particle_systems.is_empty());
+        assert_eq!(c.windows[&im].anim_scale_target, 1.0);
+        c.tick_fades(0.01);
+        assert!(!c.windows.contains_key(&im));
+
+        // An explicit empty list opts the same class back into effects.
+        c.fade_exclude.clear();
+        c.add_window(im);
+        c.set_window_class(im, "Fcitx5", false);
+        assert!(c.windows[&im].ripple_active);
+        assert_eq!(c.windows[&im].anim_scale, 0.75);
+        c.remove_window(im);
+        assert_eq!(c.particle_systems.len(), 1);
+        c.tick_fades(0.01);
+
+        c.add_window(2);
+        c.set_window_class(2, "jwm-shell-left", true);
+        assert!(!c.windows[&2].ripple_active);
+        for id in [3, 4] {
+            c.add_window(id);
+            c.set_window_class(id, "Editor", false);
+        }
+        assert!(c.take_live_window_preserving_metadata(4).is_some());
+        c.fade_exclude = vec!["editor".into()];
+        c.scale_rules = super::WaylandCompositor::parse_scale_rules(&["75:Editor".into()]);
+        c.opacity_rules = super::WaylandCompositor::parse_opacity_rules(&["50:Editor".into()]);
+        c.corner_radius_rules =
+            super::WaylandCompositor::parse_corner_radius_rules(&["7:Editor".into()]);
+        c.reapply_window_rules();
+        c.add_window(4);
+        for id in [3, 4] {
+            let window = &c.windows[&id];
+            assert_eq!((window.fade_opacity, window.anim_scale), (1.0, 1.0));
+            assert!(!window.ripple_active);
+            assert_eq!(window.scale, 0.75);
+            assert_eq!(window.opacity_override, Some(0.5));
+            assert_eq!(window.corner_radius_override, Some(7.0));
+        }
+        c.set_window_class(3, "", false);
+        assert_eq!(c.windows[&3].scale, 1.0);
+        assert_eq!(c.windows[&3].opacity_override, None);
+        c.scale_rules.clear();
+        c.opacity_rules.clear();
+        c.corner_radius_rules.clear();
+        c.reapply_window_rules();
+        assert_eq!(c.windows[&4].scale, 1.0);
+        assert_eq!(c.windows[&4].opacity_override, None);
+        assert_eq!(c.windows[&4].corner_radius_override, None);
+        assert!(
+            c.release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
+        );
+    }
+}
+
 /// Closed windows must leave the subpixel manager when they are retired, on
 /// the live path and on the path for an entry that is already gone. The
 /// manager's size cap is only a backstop.
@@ -12362,7 +12463,7 @@ fn wayland_blur_uploads_uniforms_owned_by_the_current_program() {
         let mut compositor = super::WaylandCompositor::new(&gl, 64, 48, false)
             .expect("synthetic compositor must initialize");
         assert!(compositor.blur_fbos.len() >= 2);
-        compositor.run_blur_passes_levels(&gl, compositor.scene_texture, &[0.0; 16], 2);
+        compositor.run_blur_passes_levels(&gl, compositor.scene_texture, None, 2);
         assert!(
             compositor
                 .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
@@ -12405,7 +12506,7 @@ fn wayland_temporal_mix_preserves_kawase_rows_and_history() {
         }
         let source = create_element_texture(&gl, W as i32, H as i32, &pixels);
         gl.Disable(ffi::SCISSOR_TEST);
-        compositor.run_blur_passes_levels(&gl, source, &[0.0; 16], 2);
+        compositor.run_blur_passes_levels(&gl, source, None, 2);
         let level = &compositor.blur_fbos[0];
         let (fresh_fbo, fresh_tex, bw, bh) = (
             level.fbo,
@@ -12854,6 +12955,819 @@ fn wayland_wallpaper_output_fade_is_independent_and_respects_damage_scissors() {
             compositor
                 .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
         );
+    }
+}
+
+/// A cropped live-window filter must match the full chain at the client
+/// and leave distant texels untouched. Poison every intermediate level
+/// between runs so no tap can silently borrow the previous full-frame result.
+#[test]
+fn wayland_blur_region_matches_full_passes_on_both_y_orientations() {
+    use super::dirty_region::DirtyRect;
+    use crate::backend::compositor_common::rules::blur_sampling_margin;
+    use smithay::backend::renderer::gles::ffi;
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    const W: u32 = 777;
+    const H: u32 = 575;
+    let image: Vec<u8> = (0..H)
+        .flat_map(|y| {
+            (0..W).flat_map(move |x| {
+                [
+                    (x % 127) as u8,
+                    (y % 191) as u8,
+                    ((x * 7 + y * 11) % 255) as u8,
+                    255,
+                ]
+            })
+        })
+        .collect();
+    unsafe {
+        let mut c = super::WaylandCompositor::new(&gl, W, H, false).unwrap();
+        let source = create_element_texture(&gl, W as i32, H as i32, &image);
+        gl.Disable(ffi::SCISSOR_TEST);
+        let first = &c.blur_fbos[0];
+        let read = || read_fbo_frame(&gl, first.fbo, first.width as i32, first.height as i32);
+        for depth in 1..=c.blur_fbos.len() {
+            c.run_blur_passes_levels(&gl, source, None, depth);
+            let full = read();
+            for (x, y) in [(-15.5, 3.25), (388.1, 189.5), (711., 527.25)] {
+                let rect = DirtyRect::new(x, y, 87.5, 56.75);
+                gl.ClearColor(1., 0., 1., 0.);
+                for level in &c.blur_fbos {
+                    gl.BindFramebuffer(ffi::FRAMEBUFFER, level.fbo);
+                    gl.Clear(ffi::COLOR_BUFFER_BIT);
+                }
+                let footprint = rect.expand(blur_sampling_margin(depth) as f32);
+                c.run_blur_passes_levels(&gl, source, Some(footprint), depth);
+                assert_eq!(gl.IsEnabled(ffi::SCISSOR_TEST), ffi::FALSE as u8);
+                let cropped = read();
+                let mut checked = 0;
+                let mut untouched = 0;
+                // The odd pass count leaves the top row at texture v=0.
+                let required = rect.expand(2.);
+                for (index, (a, b)) in cropped
+                    .chunks_exact(4)
+                    .zip(full.chunks_exact(4))
+                    .enumerate()
+                {
+                    let u = (index as u32 % first.width) as f32 + 0.5;
+                    let v = (index as u32 / first.width) as f32 + 0.5;
+                    if required.contains_point(
+                        u * W as f32 / first.width as f32,
+                        v * H as f32 / first.height as f32,
+                    ) {
+                        assert_eq!(a, b, "at {u},{v} for {rect:?}, depth {depth}");
+                        checked += 1;
+                    }
+                    untouched += usize::from(a[3] == 0);
+                }
+                assert!(checked > 500);
+                assert!(
+                    untouched > cropped.len() / 4 / 8,
+                    "unbounded pass at depth {depth}"
+                );
+            }
+        }
+        gl.DeleteTextures(1, &source);
+        c.release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor);
+        assert_eq!(gl.GetError(), ffi::NO_ERROR);
+    }
+}
+
+/// Run X11's actual filter shaders over the same targets. Keeping the source
+/// size independent of the destination catches a wrong half-texel offset that
+/// a flat-color shader check cannot see.
+#[cfg(feature = "x11-backends")]
+#[test]
+fn wayland_blur_samples_match_x11_at_every_depth() {
+    use crate::backend::x11::compositor::{ShaderCache, shaders as x11};
+    use smithay::backend::renderer::gles::ffi;
+    let Some(headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    let context = &headless.gl;
+    let program = |fragment: &str| {
+        link(
+            context,
+            &ShaderCache::prepare_source(x11::BLUR_DOWN_VERTEX, true),
+            &ShaderCache::prepare_source(fragment, true),
+        )
+        .unwrap()
+    };
+    let down = program(x11::BLUR_DOWN_FRAGMENT);
+    let up = program(x11::BLUR_UP_FRAGMENT);
+    const W: i32 = 263;
+    const H: i32 = 197;
+    let image: Vec<u8> = (0..H)
+        .flat_map(|y| {
+            (0..W).flat_map(move |x| {
+                [
+                    ((x / 7 % 2) * 255) as u8,
+                    ((y / 11 % 2) * 255) as u8,
+                    ((x + y) / 5 % 2 * 255) as u8,
+                    255,
+                ]
+            })
+        })
+        .collect();
+    unsafe {
+        let mut c = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+        let source = create_element_texture(&gl, W, H, &image);
+        gl.ActiveTexture(ffi::TEXTURE0);
+        gl.BindTexture(ffi::TEXTURE_2D, source);
+        for filter in [ffi::TEXTURE_MIN_FILTER, ffi::TEXTURE_MAG_FILTER] {
+            gl.TexParameteri(ffi::TEXTURE_2D, filter, ffi::LINEAR as i32);
+        }
+        gl.Disable(ffi::SCISSOR_TEST);
+        let read = || {
+            let first = &c.blur_fbos[0];
+            read_fbo_frame(&gl, first.fbo, first.width as i32, first.height as i32)
+        };
+        for depth in 1..=c.blur_fbos.len() {
+            gl.Disable(ffi::BLEND);
+            gl.BindVertexArray(c.quad_vao);
+            let mut input = (source, W as f32, H as f32);
+            for (index, pass) in (0..depth)
+                .map(|i| (i, down))
+                .chain((0..depth - 1).rev().map(|i| (i, up)))
+            {
+                let dst = &c.blur_fbos[index];
+                let (w, h) = (dst.width as f32, dst.height as f32);
+                gl.BindFramebuffer(ffi::FRAMEBUFFER, dst.fbo);
+                gl.Viewport(0, 0, w as i32, h as i32);
+                gl.BindTexture(ffi::TEXTURE_2D, input.0);
+                context.use_program(Some(pass));
+                let u = |name| context.get_uniform_location(pass, name);
+                context.uniform_1_i32(u("u_texture").as_ref(), 0);
+                context.uniform_4_f32(u("u_rect").as_ref(), 0., 0., w, h);
+                context.uniform_matrix_4_f32_slice(
+                    u("u_projection").as_ref(),
+                    false,
+                    &super::ortho(0., w, h, 0.),
+                );
+                context.uniform_2_f32(u("u_halfpixel").as_ref(), 0.5 / input.1, 0.5 / input.2);
+                gl.DrawArrays(ffi::TRIANGLE_STRIP, 0, 4);
+                input = (dst.texture, w, h);
+            }
+            let expected = read();
+            assert!(expected.iter().copied().max().unwrap() > 200);
+            assert!(expected.chunks_exact(4).any(|p| p[0] > 32 && p[2] > 32));
+            c.run_blur_passes_levels(&gl, source, None, depth);
+            let actual = read();
+            let worst = actual
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| a.abs_diff(b))
+                .max()
+                .unwrap();
+            assert!(
+                worst <= 3,
+                "filter depth {depth}, largest channel difference {worst}"
+            );
+        }
+        context.delete_program(up);
+        context.delete_program(down);
+        gl.DeleteTextures(1, &source);
+        c.release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor);
+        assert_eq!(gl.GetError(), ffi::NO_ERROR);
+    }
+}
+
+#[test]
+fn wayland_window_blur_follows_refresh_rate_overlap_and_quality() {
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    use super::{BlurQuality, WaylandCompositor};
+    use smithay::backend::renderer::gles::ffi;
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    unsafe {
+        let mut c = WaylandCompositor::new(&gl, 256, 96, false).unwrap();
+        let texture = create_element_texture(&gl, 1, 1, &[20, 20, 20, 255]);
+        insert_opaque_test_window(&mut c, 1, texture, 72, 48);
+        c.monitors = vec![(0, 0, 0, 128, 96, 1), (1, 128, 0, 128, 96, 1)];
+        c.blur_strength_by_hz = WaylandCompositor::parse_blur_strength_by_hz("60:2,120:3.5,144:4");
+        c.apply_per_monitor_refresh_rates(&[(0, 120), (1, 180)]);
+        c.blur_quality_auto = false;
+        c.blur_quality = BlurQuality::Full;
+        let levels = |c: &WaylandCompositor, x| {
+            c.window_blur_levels(&c.windows[&1], (x, 0, 72, 48), true, false)
+        };
+        assert_eq!(levels(&c, 88), 3, "mostly on the 120Hz output");
+        assert_eq!(levels(&c, 98), 4, "mostly on the 180Hz output");
+        c.blur_quality_auto = true;
+        c.blur_quality_by_monitor =
+            WaylandCompositor::parse_blur_quality_by_monitor("secondary:Reduced");
+        assert_eq!(levels(&c, 98), 2);
+        c.apply_per_monitor_refresh_rates(&[(0, 60), (1, 120)]);
+        assert_eq!(levels(&c, 88), 2, "new primary mode");
+        assert_eq!(levels(&c, 98), 1, "new secondary mode and cap");
+        c.windows.get_mut(&1).unwrap().is_frosted = true;
+        c.frosted_glass_strength = 5;
+        assert_eq!(levels(&c, 98), 5, "explicit frost stays stable");
+        c.windows.clear();
+        gl.DeleteTextures(1, &texture);
+        c.release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor);
+        assert_eq!(gl.GetError(), ffi::NO_ERROR);
+    }
+}
+
+/// Exercise the whole scene rather than just the fragment shader. The
+/// striped client behind the glass makes a missing, inverted, stale or
+/// over-wide backdrop distinguishable from the plain desktop.
+#[test]
+fn wayland_blur_shape_and_alpha_follow_the_live_window_stack() {
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    use crate::backend::wayland::shape::Mask;
+    use smithay::backend::renderer::gles::ffi;
+    use smithay::utils::Rectangle;
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    unsafe {
+        let mut c = super::WaylandCompositor::new(&gl, 128, 96, false).unwrap();
+        c.active_opacity = 1.;
+        c.inactive_opacity = 1.;
+        c.inactive_dim = 1.;
+        c.inactive_desaturate = 0.;
+        c.window_animation_enabled = false;
+        c.border_enabled = false;
+        c.shadow_enabled = false;
+        c.edge_glow_enabled = false;
+        c.temporal_blur_enabled = false;
+        c.blur_enabled = false;
+        c.blur_strength = 2;
+        c.blur_quality_auto = false;
+        c.blur_use_frame_extents = true;
+        let stripes: Vec<u8> = (0..96)
+            .flat_map(|y| {
+                (0..128).flat_map(move |x| {
+                    let intensity = if x % 2 == 0 { 224 } else { 0 };
+                    if y < 48 {
+                        [0, 0, intensity, 255]
+                    } else {
+                        [intensity, 0, 0, 255]
+                    }
+                })
+            })
+            .collect();
+        let lower = create_element_texture(&gl, 128, 96, &stripes);
+        let glass = create_element_texture(&gl, 1, 1, &[0, 0, 0, 0]);
+        let marker = create_element_texture(&gl, 1, 1, &[0, 255, 0, 255]);
+        let scene = [(1, 0, 0, 128, 96), (2, 8, 8, 112, 80), (3, 112, 72, 8, 8)];
+        for ((id, _, _, w, h), tex) in scene.into_iter().zip([lower, glass, marker]) {
+            insert_opaque_test_window(&mut c, id, tex, w, h);
+        }
+        let render_scene = |c: &mut super::WaylandCompositor,
+                            scene: &[(u64, i32, i32, u32, u32)]| {
+            c.force_full_redraw();
+            assert!(c.render_frame(&gl, scene, Some(2), false, false, false, None, false));
+            let frame = read_fbo_frame(&gl, c.output_fbo, 128, 96);
+            move |x, y| frame_pixel(&frame, 128, 96, x, y)
+        };
+        let render = |c: &mut super::WaylandCompositor| render_scene(c, &scene);
+        let blue = [0, 0, 224, 255];
+        c.windows.get_mut(&2).unwrap().has_alpha = true;
+        c.detect_client_opacity = true;
+        assert_pixel(render(&mut c)(24, 24), blue, 2, "transparent client");
+        c.detect_client_opacity = false;
+        assert_pixel(render(&mut c)(24, 24), [0, 0, 0, 255], 2, "forced opaque");
+        c.set_window_unmanaged(2, true);
+        assert_pixel(render(&mut c)(24, 24), blue, 2, "transparent popup");
+        c.set_window_unmanaged(2, false);
+
+        c.blur_enabled = true;
+        let win = c.windows.get_mut(&2).unwrap();
+        win.is_frosted = true;
+        win.frosted_strength = 1.;
+        win.is_moving = true;
+        let left = Mask::new(vec![Rectangle::new((0, 0).into(), (56, 80).into())]);
+        c.set_bounding_shape(2, Some(&left));
+        let at = render(&mut c);
+        assert_pixel(at(24, 24), [0, 0, 112, 255], 4, "blur the lower client");
+        assert_pixel(
+            at(24, 72),
+            [112, 0, 0, 255],
+            4,
+            "preserve backdrop orientation",
+        );
+        assert_pixel(at(88, 24), blue, 2, "hole remains sharp on drag");
+        assert_pixel(at(116, 76), [0, 255, 0, 255], 2, "restore the scissor");
+
+        let right = Mask::new(vec![Rectangle::new((56, 0).into(), (56, 80).into())]);
+        c.clear_needs_render();
+        c.set_bounding_shape(2, Some(&left));
+        assert!(!c.needs_render);
+        c.set_bounding_shape(2, Some(&right));
+        assert!(c.needs_render && c.force_full_damage_next);
+        c.set_terminal_slide_clip(Some((2, crate::core::types::Rect::new(0, 0, 96, 96))));
+        let at = render(&mut c);
+        assert_pixel(at(24, 24), blue, 2, "old mask removed");
+        assert_pixel(at(88, 24), [0, 0, 112, 255], 4, "new mask");
+        assert_pixel(at(104, 24), blue, 2, "slide intersects the mask");
+        c.set_terminal_slide_clip(None);
+
+        c.set_bounding_shape(2, None);
+        let win = c.windows.get_mut(&2).unwrap();
+        win.has_alpha = false;
+        win.is_moving = false;
+        win.is_frosted = false;
+        win.opacity_override = Some(0.25);
+        c.set_frame_extents(2, 32, 0, 0, 0);
+        let at = render(&mut c);
+        assert_pixel(at(24, 24), [0, 0, 168, 255], 3, "frame stays sharp");
+        assert_pixel(at(88, 24), [0, 0, 84, 255], 4, "rule opacity over blur");
+        c.clear_needs_render();
+        c.set_frame_extents(2, 0, 0, 0, 0);
+        assert!(c.needs_render && c.force_full_damage_next);
+        assert_pixel(
+            render(&mut c)(24, 24),
+            [0, 0, 84, 255],
+            4,
+            "cleared frame hint",
+        );
+        // A scale rule still applies when opening effects are disabled.
+        c.scale_rules = super::WaylandCompositor::parse_scale_rules(&["50:Glass".into()]);
+        c.opacity_rules = super::WaylandCompositor::parse_opacity_rules(&["25:Glass".into()]);
+        c.set_window_class(2, "Glass", false);
+        let at = render(&mut c);
+        assert_pixel(
+            at(24, 24),
+            blue,
+            2,
+            "reduced window leaves the desktop exposed",
+        );
+        assert_pixel(
+            at(64, 32),
+            [0, 0, 84, 255],
+            4,
+            "scaled client and blur share the same center",
+        );
+        let bounds = c.composited_window_bounds[&2];
+        assert_eq!(
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (36., 28., 56., 40.)
+        );
+        c.scale_rules.clear();
+        c.reapply_window_rules();
+        assert_pixel(
+            render(&mut c)(24, 24),
+            [0, 0, 84, 255],
+            4,
+            "scale reset on reload",
+        );
+
+        // The resident clock keeps its own alpha even when detection is
+        // off. It frosts only in glass mode, including on a flat UI theme.
+        use crate::backend::compositor_common::border_style::{CLOCK_CLEAR, CLOCK_GLASS};
+        c.windows.get_mut(&2).unwrap().has_alpha = true;
+        let saved_opacity = std::mem::take(&mut c.opacity_rules);
+        c.set_window_class(2, CLOCK_CLEAR, false);
+        assert_pixel(render(&mut c)(24, 24), blue, 2, "clear clock");
+        assert!(c.is_unmanaged_overlay(2));
+        c.set_window_class(2, CLOCK_GLASS, false);
+        // Use a 1:1 corner. At quarter scale the first pixel already
+        // straddles the antialiasing ramp of the continuous curve.
+        let at = render_scene(&mut c, &[scene[0], (2, 8, 8, 460, 261), scene[2]]);
+        let center = at(60, 32);
+        assert!((50..190).contains(&center[2]), "clock frost: {center:?}");
+        assert_pixel(at(61, 32), center, 8, "clock softens the stripes");
+        assert_pixel(at(8, 8), blue, 3, "transparent clock corner");
+        // With no lower client the glass can reuse the desktop blur.
+        // The half-size cache must release the draw target before either
+        // the glass or an ordinary window above it is drawn.
+        for temporal in [false, true] {
+            c.temporal_blur_enabled = temporal;
+            let at = render_scene(&mut c, &scene[1..]);
+            assert_pixel(
+                at(116, 76),
+                [0, 255, 0, 255],
+                2,
+                "client above cached desktop blur",
+            );
+            assert_ne!(
+                at(60, 32),
+                at(4, 4),
+                "clock glass reaches the display target"
+            );
+        }
+        c.temporal_blur_enabled = false;
+        c.blur_exclude.push(CLOCK_GLASS.to_string());
+        assert_pixel(render(&mut c)(24, 24), blue, 2, "explicit clock exclusion");
+        c.blur_exclude.pop();
+        c.opacity_rules = saved_opacity;
+        c.set_window_class(2, "Glass", false);
+        c.monitors = vec![(0, 0, 0, 128, 96, 60)];
+        let strength = |c: &super::WaylandCompositor| {
+            c.window_backdrop_blur_strength(2, &c.windows[&2], 112, 80)
+        };
+        assert!(!c.is_unmanaged_overlay(2));
+        assert_eq!(strength(&c), Some(1.));
+        c.set_window_unmanaged(2, true);
+        assert_eq!(strength(&c), None);
+        c.set_window_unmanaged(2, false);
+        c.windows.get_mut(&2).unwrap().has_alpha = false;
+
+        // In the linear target the blue channel is averaged and attenuated
+        // before the one output encode. A second input decode darkens this.
+        c.scene_linear_requested = true;
+        c.sync_scene_linear_target(&gl);
+        assert_ne!(c.linear_fbo, 0);
+        assert_pixel(
+            render(&mut c)(24, 24),
+            [0, 0, 144, 255],
+            5,
+            "linear stack encoded once",
+        );
+        c.windows.clear();
+        gl.DeleteTextures(3, [lower, glass, marker].as_ptr());
+        c.release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor);
+        assert_eq!(gl.GetError(), ffi::NO_ERROR);
+    }
+}
+
+#[test]
+fn wayland_terminal_slide_clips_only_its_own_window_and_restores_full_scene() {
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    use smithay::backend::renderer::gles::ffi;
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    const W: i32 = 128;
+    const H: i32 = 96;
+    unsafe {
+        let mut c = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+        c.active_opacity = 1.0;
+        c.inactive_opacity = 1.0;
+        c.inactive_dim = 1.0;
+        c.inactive_desaturate = 0.0;
+        c.border_enabled = false;
+        c.shadow_enabled = false;
+        c.window_animation_enabled = false;
+        let colors = [[0, 0, 255, 255], [255, 0, 0, 255], [0, 255, 0, 255]];
+        let textures = colors.map(|color| create_element_texture(&gl, 1, 1, &color));
+        let scene = [(1, 0, 0, 128, 96), (2, 0, 0, 128, 96), (3, 72, 8, 24, 24)];
+        for ((id, _, _, w, h), tex) in scene.into_iter().zip(textures) {
+            insert_opaque_test_window(&mut c, id, tex, w, h);
+        }
+        c.set_terminal_slide_clip(Some((2, crate::core::types::Rect::new(0, 0, 64, 96))));
+        let output = crate::backend::api::CompositorRect::new(0.0, 0.0, 128.0, 96.0);
+        assert_eq!(
+            c.output_scanout_block_reason(output, Some(2)),
+            Some("terminal slide clipping requires composition")
+        );
+        assert!(c.render_frame(&gl, &scene, Some(2), false, false, false, None, false));
+        let frame = read_fbo_frame(&gl, c.output_fbo, W, H);
+        let at = |x, y| frame_pixel(&frame, W as usize, H as usize, x, y);
+        assert_pixel(at(32, 48), colors[1], 2, "terminal inside its output");
+        assert_pixel(
+            at(96, 48),
+            colors[0],
+            2,
+            "lower client survives a clipped full-size quad",
+        );
+        assert_pixel(
+            at(84, 20),
+            colors[2],
+            2,
+            "next window inherits no slide scissor",
+        );
+        c.set_terminal_slide_clip(None);
+        assert_ne!(
+            c.output_scanout_block_reason(output, Some(2)),
+            Some("terminal slide clipping requires composition")
+        );
+        assert!(c.render_frame(&gl, &scene, Some(2), false, false, false, None, false));
+        let frame = read_fbo_frame(&gl, c.output_fbo, W, H);
+        assert_pixel(
+            frame_pixel(&frame, 128, 96, 96, 48),
+            colors[1],
+            2,
+            "removing clip repairs the far output",
+        );
+        c.windows.clear();
+        gl.DeleteTextures(3, textures.as_ptr());
+        c.release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor);
+        assert_eq!(gl.GetError(), ffi::NO_ERROR);
+    }
+}
+
+/// Exercise the real wake socket, reader, uploads and both frame-tail paths.
+/// No global worker socket, environment override or desktop is used.
+#[test]
+fn wayland_waterlily_worker_delivers_frames_controls_and_disconnects() {
+    use crate::backend::compositor_common::waterlily::tests::{header, volume_header};
+    use smithay::backend::renderer::gles::ffi;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    const W: i32 = 96;
+    const H: i32 = 64;
+    let dir = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join("worker.sock");
+    let frame_file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    let publish = |depth: u32, sequence: u64, color: [u8; 4]| {
+        let mut frame = if depth == 1 {
+            header(4, 4, 16, 0, sequence).to_vec()
+        } else {
+            volume_header(4, 4, depth, 16, 0, sequence).to_vec()
+        };
+        frame.extend(color.repeat(2 * 16 * depth as usize));
+        std::fs::write(frame_file.path(), frame).unwrap();
+    };
+    let wait_for = |condition: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "WaterLily worker did not wake");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    unsafe {
+        let mut c = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+        c.waterlily
+            .bind_test_worker(socket.clone(), frame_file.path().to_owned());
+        c.border_enabled = false;
+        c.shadow_enabled = false;
+        c.window_animation_enabled = false;
+        c.active_opacity = 1.0;
+        c.pointer_seen = true;
+        c.mouse_x = 24.0;
+        c.mouse_y = 32.0;
+        let bg = [32, 210, 60, 255];
+        let fg = [190, 46, 72, 255];
+        let client = create_element_texture(&gl, 1, 1, &bg);
+        insert_opaque_test_window(&mut c, 1, client, W as u32, H as u32);
+        let scene = [(1, 0, 0, W as u32, H as u32)];
+        let draw = |c: &mut super::WaylandCompositor, linear| {
+            c.scene_linear_requested = linear;
+            c.sync_scene_linear_target(&gl);
+            c.force_full_redraw();
+            assert!(c.render_frame(&gl, &scene, Some(1), linear, linear, false, None, true));
+            let view = c.capture_readback_fbo().unwrap();
+            let frame = read_fbo_frame(&gl, view, W, H);
+            assert_eq!(gl.GetError(), ffi::NO_ERROR);
+            frame_pixel(&frame, W as usize, H as usize, 48, 32)
+        };
+        assert_pixel(draw(&mut c, false), bg, 2, "before producer");
+        assert!(!c.waterlily.gpu_ready());
+        publish(1, 1, fg);
+        let mut producer = UnixStream::connect(&socket).unwrap();
+        producer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        wait_for(&|| c.waterlily.pending());
+        assert!(c.needs_render());
+        assert_pixel(draw(&mut c, false), fg, 2, "planar sRGB");
+        assert_pixel(draw(&mut c, true), fg, 2, "planar linear");
+        let status = c.waterlily.waterlily_status();
+        assert!(status.active && status.worker_connected && status.enabled);
+        assert_eq!(
+            (
+                status.frame_width,
+                status.frame_height,
+                status.frame_depth,
+                status.frame_sequence
+            ),
+            (4, 4, 1, 1)
+        );
+        assert!(c.tail_overlay_visibility().waterlily);
+        assert!(!c.waterlily.pending());
+        assert!(c.waterlily.set_waterlily_case("dance"));
+        assert!(c.waterlily.set_waterlily_palette("auto"));
+        let mut lines = BufReader::new(&producer).lines().map(Result::unwrap);
+        assert_eq!(lines.next().unwrap(), "capabilities jelly-pose-v0");
+        let command = lines.next().unwrap();
+        // Limited GPUs can decline the optional MSAA pose path.
+        let pointer = if command == "capabilities jelly-pose-v1" {
+            lines.next().unwrap()
+        } else {
+            command
+        };
+        assert_eq!(pointer, "pointer 0.2500 0.5000");
+        assert_eq!(lines.next().unwrap(), "case dance");
+        assert_eq!(lines.next().unwrap(), "palette auto");
+        // A flat half-alpha field uses the private, encoded scene copy.
+        publish(1, 2, [190, 46, 72, 128]);
+        producer.write_all(b"f").unwrap();
+        wait_for(&|| c.waterlily.pending());
+        for linear in [true, false] {
+            assert_pixel(
+                draw(&mut c, linear),
+                [111, 128, 66, 255],
+                3,
+                "frosted scene",
+            );
+        }
+        c.external_session_locked = true;
+        publish(4, 3, fg);
+        producer.write_all(b"f").unwrap();
+        wait_for(&|| c.waterlily.pending());
+        assert_pixel(draw(&mut c, false), bg, 2, "locked");
+        assert_eq!(c.waterlily.waterlily_status().frame_sequence, 2);
+        c.external_session_locked = false;
+        let volume = draw(&mut c, true);
+        assert_ne!(volume, bg);
+        assert_eq!(c.waterlily.waterlily_status().frame_depth, 4);
+        drop(producer);
+        wait_for(&|| !c.waterlily.waterlily_status().worker_connected && c.waterlily.pending());
+        assert_pixel(draw(&mut c, true), bg, 2, "disconnected");
+        assert!(!c.waterlily.visible());
+        // Producers restart the sequence at one.
+        publish(1, 1, fg);
+        let _replacement = UnixStream::connect(&socket).unwrap();
+        wait_for(&|| c.waterlily.pending());
+        assert_pixel(draw(&mut c, false), fg, 2, "restarted");
+        assert!(!c.waterlily.toggle_waterlily_effect());
+        assert_pixel(draw(&mut c, false), bg, 2, "disabled");
+        assert!(!c.waterlily.gpu_ready());
+        assert!(!c.waterlily.pending());
+        c.windows.clear();
+        gl.DeleteTextures(1, &client);
+        assert!(
+            c.release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
+        );
+        assert_eq!(gl.GetError(), ffi::NO_ERROR);
+        drop(c);
+        assert!(!socket.exists());
+    }
+}
+
+#[test]
+fn wayland_screenshot_freeze_preserves_first_scene_until_cancel_in_both_color_domains() {
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    use smithay::backend::renderer::gles::ffi;
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    const W: i32 = 96;
+    const H: i32 = 64;
+    unsafe {
+        for linear in [false, true] {
+            let mut c = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+            c.scene_linear_requested = linear;
+            c.sync_scene_linear_target(&gl);
+            c.active_opacity = 1.0;
+            c.border_enabled = false;
+            c.shadow_enabled = false;
+            c.window_animation_enabled = false;
+            let colors = [[32, 210, 60, 255], [200, 40, 20, 255]];
+            let textures = colors.map(|color| create_element_texture(&gl, 1, 1, &color));
+            let scene = [(1, 0, 0, W as u32, H as u32)];
+            let render = |c: &mut super::WaylandCompositor| {
+                c.force_full_redraw();
+                assert!(c.render_frame(&gl, &scene, Some(1), linear, linear, false, None, true));
+                let fbo = c.capture_readback_fbo().unwrap();
+                let frame = read_fbo_frame(&gl, fbo, W, H);
+                frame_pixel(&frame, W as usize, H as usize, 48, 32)
+            };
+            insert_opaque_test_window(&mut c, 1, textures[0], W as u32, H as u32);
+            c.set_screenshot_freeze(true);
+            let output = crate::backend::api::CompositorRect::new(0.0, 0.0, W as f32, H as f32);
+            assert_eq!(
+                c.output_scanout_block_reason(output, Some(1)),
+                Some("screenshot selection freeze requires composition")
+            );
+            assert_pixel(render(&mut c), colors[0], 2, "initial selector");
+            c.windows.get_mut(&1).unwrap().gl_texture = Some(textures[1]);
+            c.set_screenshot_freeze(true);
+            assert_pixel(
+                render(&mut c),
+                colors[0],
+                2,
+                "config reload cannot renew the frozen scene",
+            );
+            c.set_screenshot_freeze(false);
+            assert_ne!(
+                c.output_scanout_block_reason(output, Some(1)),
+                Some("screenshot selection freeze requires composition")
+            );
+            assert_pixel(render(&mut c), colors[1], 2, "cancel restores live scene");
+            c.set_screenshot_freeze(true);
+            assert_pixel(render(&mut c), colors[1], 2, "new selector");
+            c.windows.get_mut(&1).unwrap().gl_texture = Some(textures[0]);
+            c.set_screenshot_freeze(false);
+            c.set_screenshot_freeze(true);
+            assert_pixel(
+                render(&mut c),
+                colors[0],
+                2,
+                "close and reopen between frames",
+            );
+            c.set_system_ui(Some(crate::backend::api::SystemUiOverlay {
+                title: "Locked".into(),
+                locked: true,
+                ..Default::default()
+            }));
+            assert!(!c.screenshot_freeze.active());
+            c.windows.clear();
+            gl.DeleteTextures(2, textures.as_ptr());
+            c.release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor);
+            assert_eq!(gl.GetError(), ffi::NO_ERROR);
+        }
+    }
+}
+
+#[test]
+fn wayland_live_wallpapers_render_repair_occlude_and_release() {
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    use smithay::backend::renderer::gles::ffi;
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    const W: i32 = 128;
+    const H: i32 = 96;
+    const MARKER: [u8; 4] = [255, 0, 255, 255];
+    let mut behavior = crate::config::Config::default().behavior().clone();
+    behavior.wallpaper_astronomy_scene = "galaxy".into();
+    behavior.wallpaper_astronomy_layout = "span".into();
+    unsafe {
+        let mut compositor = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+        compositor.window_animation_enabled = false;
+        compositor.active_opacity = 1.0;
+        let window = create_element_texture(&gl, 1, 1, &[255; 4]);
+        insert_opaque_test_window(&mut compositor, 55, window, W as u32, H as u32);
+        let covering = [(55, 0, 0, W as u32, H as u32)];
+        let mut frames = Vec::new();
+        for effect in ["astronomy", "solar-system"] {
+            behavior.wallpaper_effect = effect.into();
+            assert!(compositor.prepare_celestial_wallpaper(&behavior, &[], None));
+            assert!(compositor.celestial_input_ready());
+            gl.BindFramebuffer(ffi::FRAMEBUFFER, compositor.output_fbo);
+            gl.Viewport(0, 0, W, H);
+            gl.Disable(ffi::SCISSOR_TEST);
+            gl.ClearColor(1.0, 0.0, 1.0, 1.0);
+            gl.Clear(ffi::COLOR_BUFFER_BIT);
+            compositor.draw_celestial_wallpaper(None);
+            assert_eq!(gl.GetError(), ffi::NO_ERROR, "{effect} draw");
+            let frame = read_fbo_frame(&gl, compositor.output_fbo, W, H);
+            assert!(
+                frame.chunks_exact(4).all(|px| px != MARKER),
+                "{effect} must fill the canvas"
+            );
+            assert!(
+                frame.chunks_exact(4).any(|px| px != &frame[..4]),
+                "{effect} produced a solid fill"
+            );
+            frames.push(frame);
+
+            // Replay against a cleared scene with a scissor, just as a cursor
+            // or small client damage would repair a retained frame.
+            gl.BindFramebuffer(ffi::FRAMEBUFFER, compositor.output_fbo);
+            gl.Clear(ffi::COLOR_BUFFER_BIT);
+            gl.Enable(ffi::SCISSOR_TEST);
+            gl.Scissor(0, 0, W / 2, H);
+            compositor.draw_celestial_wallpaper(Some([0, 0, W / 2, H]));
+            gl.Disable(ffi::SCISSOR_TEST);
+            let partial = read_fbo_frame(&gl, compositor.output_fbo, W, H);
+            assert_eq!(gl.GetError(), ffi::NO_ERROR, "{effect} repair");
+            for row in partial.chunks_exact(W as usize * 4) {
+                let (left, right) = row.split_at(W as usize * 2);
+                assert!(left.chunks_exact(4).all(|px| px != MARKER));
+                assert!(right.chunks_exact(4).all(|px| px == MARKER));
+            }
+
+            compositor.prepare_celestial_wallpaper(&behavior, &covering, Some(55));
+            assert!(
+                !compositor.celestial.can_sample_wallpaper(),
+                "covered {effect} must not enter bar sampling"
+            );
+            compositor.windows.get_mut(&55).unwrap().fading_out = true;
+            assert!(compositor.prepare_celestial_wallpaper(&behavior, &covering, Some(55)));
+            assert!(
+                compositor.celestial.can_sample_wallpaper(),
+                "a fade must resume {effect} before its first step"
+            );
+            compositor.windows.get_mut(&55).unwrap().fading_out = false;
+        }
+        assert_ne!(frames[0], frames[1]);
+        behavior.wallpaper_effect = "off".into();
+        assert!(compositor.prepare_celestial_wallpaper(&behavior, &[], None));
+        compositor.draw_celestial_wallpaper(None);
+        assert!(compositor.material_gl.is_none());
+        assert!(!compositor.celestial_input_ready());
+        assert_eq!(
+            compositor.celestial.deadline(std::time::Instant::now()),
+            None
+        );
+        assert!(!compositor.prepare_celestial_wallpaper(&behavior, &[], None));
+        compositor.windows.remove(&55);
+        gl.DeleteTextures(1, &window);
+        assert!(
+            compositor
+                .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
+        );
+        assert_eq!(gl.GetError(), ffi::NO_ERROR, "live wallpaper teardown");
     }
 }
 

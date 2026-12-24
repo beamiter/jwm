@@ -8,13 +8,8 @@ on:
       - src/backend/compositor_common/celestial_catalog.rs
       - src/backend/compositor_common/panorama.rs
       - src/backend/compositor_common/deep_sky*.rs
-      - src/backend/x11/compositor/astronomy_wallpaper.rs
-      - src/backend/x11/compositor/shaders/animated_wallpaper.frag
-      - src/backend/x11/compositor/shaders/planet_surface.glsl
-      - src/backend/x11/compositor/shaders/solar_optics.glsl
-      - src/backend/x11/compositor/shaders/cosmic_sky.glsl
-      - src/backend/x11/compositor/shaders/deep_sky_catalog.glsl
-      - src/backend/x11/compositor/procedural_wallpaper_cache.rs
+      - src/backend/compositor_common/celestial/**
+      - src/backend/compositor_common/gl_material.rs
       - src/config.rs
       - src/config/**
       - assets/astronomy/**
@@ -34,13 +29,8 @@ on:
       - src/backend/compositor_common/celestial_catalog.rs
       - src/backend/compositor_common/panorama.rs
       - src/backend/compositor_common/deep_sky*.rs
-      - src/backend/x11/compositor/astronomy_wallpaper.rs
-      - src/backend/x11/compositor/shaders/animated_wallpaper.frag
-      - src/backend/x11/compositor/shaders/planet_surface.glsl
-      - src/backend/x11/compositor/shaders/solar_optics.glsl
-      - src/backend/x11/compositor/shaders/cosmic_sky.glsl
-      - src/backend/x11/compositor/shaders/deep_sky_catalog.glsl
-      - src/backend/x11/compositor/procedural_wallpaper_cache.rs
+      - src/backend/compositor_common/celestial/**
+      - src/backend/compositor_common/gl_material.rs
       - src/config.rs
       - src/config/**
       - assets/astronomy/**

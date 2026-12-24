@@ -1305,6 +1305,7 @@ impl Jwm {
         .into_iter()
         .collect();
         let mut state = SystemUiState::wallpaper_picker(&paths, &current, "");
+        state.set_live_wallpaper_available(backend.has_compositor());
         state.set_wallpaper_astronomy_controls(
             CONFIG.load().behavior(),
             &wallpaper_connectors(backend),
@@ -2074,20 +2075,10 @@ impl Jwm {
         if !effect && !control && self.features.wallpaper_listing.is_some() {
             return;
         }
-        if (effect || control)
-            && crate::config::get_backend_family() == crate::config::BackendFamily::Wayland
-        {
-            set_wallpaper_picker_message(
-                &mut self.features.system_ui,
-                "Live wallpapers require the X11 compositor; choose an image on Wayland.",
-            );
-            self.mark_system_ui_dirty();
-            return;
-        }
         if (effect || control) && !backend.has_compositor() {
             set_wallpaper_picker_message(
                 &mut self.features.system_ui,
-                "Enable the X11 compositor to use live wallpapers.",
+                "Live wallpapers need the desktop compositor on X11 or native Wayland.",
             );
             self.mark_system_ui_dirty();
             return;
@@ -2100,12 +2091,15 @@ impl Jwm {
                     behavior.wallpaper_effect == "astronomy",
                     &behavior.wallpaper_earth_texture,
                     |path| {
-                        #[cfg(feature = "x11-backends")]
+                        #[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
                         {
                             use crate::backend::compositor_common::animated_wallpaper::resolve_earth_texture;
                             resolve_earth_texture(path).is_some()
                         }
-                        #[cfg(not(feature = "x11-backends"))]
+                        #[cfg(not(any(
+                            feature = "x11-backends",
+                            feature = "backend-wayland-udev"
+                        )))]
                         {
                             let _ = path;
                             false
@@ -3815,39 +3809,10 @@ impl Jwm {
         if self.toggle_off_system_ui(backend, SystemUiState::is_monitor_layout) {
             return Ok(());
         }
-        #[allow(unused_mut)]
-        let mut is_x11 = false;
-        #[cfg(feature = "backend-x11rb")]
-        {
-            is_x11 = is_x11
-                || backend
-                    .as_any()
-                    .is::<crate::backend::x11rb::backend::X11rbBackend>();
+        if !backend.supports_output_layout() {
+            return Err("display layout is unavailable on this backend".into());
         }
-        #[cfg(feature = "backend-xcb")]
-        {
-            is_x11 = is_x11
-                || backend
-                    .as_any()
-                    .is::<crate::backend::xcb::backend::XcbBackend>();
-        }
-        if !is_x11 {
-            return Err("display layout via xrandr is only available on an X11 backend".into());
-        }
-
-        let entries: Vec<_> = backend
-            .output_ops()
-            .enumerate_outputs()
-            .into_iter()
-            .filter(|output| !output.name.is_empty() && output.width > 0 && output.height > 0)
-            .map(|output| crate::jwm::features::MonitorLayoutEntry {
-                name: output.name,
-                x: output.x,
-                y: output.y,
-                width: output.width,
-                height: output.height,
-            })
-            .collect();
+        let entries = crate::backend::api::OutputPlacement::active(backend.output_ops());
         if entries.len() < 2 {
             return Err("display layout requires at least two active outputs".into());
         }
@@ -3860,49 +3825,24 @@ impl Jwm {
 
     /// Apply the open display-layout plan through `xrandr` (Enter / middle).
     pub(crate) fn apply_monitor_layout(&mut self, backend: &mut dyn Backend) {
-        if !self.features.system_ui.is_monitor_layout() {
+        let Some(entries) = self.features.system_ui.monitor_layout_entries() else {
             return;
-        }
-        let args = self
-            .features
-            .system_ui
-            .monitor_layout_xrandr_args()
-            .unwrap_or_default();
-        let arg_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
-        match crate::jwm::features::external_command::output_with_limits(
-            "xrandr",
-            &arg_refs,
-            std::time::Duration::from_secs(5),
-            64 * 1024,
-        ) {
-            Ok(output) if output.status.success() => {
-                info!("Applied display layout with xrandr {args:?}");
+        };
+        match backend.apply_output_layout(entries) {
+            Ok(refresh) => {
+                info!("Applied display layout {entries:?}");
                 self.close_system_ui(backend);
-                backend.output_ops().invalidate_output_cache();
-                self.updategeom(backend);
+                if refresh == crate::backend::api::OutputLayoutRefresh::ReadNow {
+                    backend.output_ops().invalidate_output_cache();
+                    crate::core::controller::WMController::on_screen_layout_changed(self, backend);
+                }
                 backend.compositor_force_full_redraw();
             }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let detail = stderr.trim();
-                let message = if detail.is_empty() {
-                    format!("xrandr exited with {}", output.status)
-                } else {
-                    let first_line = detail.lines().next().unwrap_or(detail);
-                    format!(
-                        "xrandr: {}",
-                        first_line.chars().take(120).collect::<String>()
-                    )
-                };
-                error!("Could not apply display layout: {message}");
-                self.features.system_ui.monitor_layout_error(message);
-                self.sync_system_ui(backend);
-            }
-            Err(err) => {
-                error!("Could not run xrandr: {err}");
+            Err(error) => {
+                error!("Could not apply display layout: {error}");
                 self.features
                     .system_ui
-                    .monitor_layout_error(format!("could not run xrandr: {err}"));
+                    .monitor_layout_error(error.to_string());
                 self.sync_system_ui(backend);
             }
         }

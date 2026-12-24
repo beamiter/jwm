@@ -2,6 +2,7 @@ use super::Compositor;
 use super::{
     MinimizedWindowIntent, PixmapBinding, RippleState, WindowTexture, xcomposite_backing_changed,
 };
+use crate::backend::compositor_common::rules::skips_open_close_effects;
 use crate::backend::compositor_common::window_glow::WindowGlowSettings;
 use glow::HasContext;
 
@@ -24,18 +25,6 @@ fn retirement_uses_genie(reason: WindowRetirement, genie_enabled: bool) -> bool 
 /// still presented directly and the render loop still owes it a restore.
 fn take_direct_presentation_marker(marker: &mut Option<u32>, retiring: u32) -> Option<u32> {
     marker.take_if(|window| *window == retiring)
-}
-
-/// Whether windows of `class_name` skip every open/close effect: fade,
-/// scale animation, open ripple, close particles. `behavior.fade_exclude`
-/// holds the classes; the default is the input-method popups, which fcitx
-/// and ibus unmap and remap on every keystroke.
-fn skips_open_close_effects(class_name: &str, fade_exclude: &[String]) -> bool {
-    // The shell animates its own content inside a fixed surface. An outer
-    // scale would move targets away from the pointer and retain a ghost on
-    // hide, even when the shell has been asked to disappear immediately.
-    class_name.eq_ignore_ascii_case("JwmEdgeShell")
-        || crate::backend::compositor_common::rules::class_matches_exclude(class_name, fade_exclude)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,23 +157,51 @@ impl<C: CompositorConnection> Compositor<C> {
         top: u32,
         bottom: u32,
     ) {
-        if let Some(wt) = self.windows.get_mut(&x11_win) {
-            wt.frame_extents = [left, right, top, bottom];
+        let extents = [left, right, top, bottom];
+        if let Some(wt) = self.windows.get_mut(&x11_win)
+            && wt.frame_extents != extents
+        {
+            wt.frame_extents = extents;
+            if self.blur_use_frame_extents {
+                self.force_full_redraw();
+            }
         }
         if let Some(metadata) = self.minimized_window_metadata.get_mut(&x11_win) {
-            metadata.frame_extents = [left, right, top, bottom];
+            metadata.frame_extents = extents;
         }
     }
 
     // =====================================================================
     // Feature 14: Set shaped window
     // =====================================================================
+    pub(crate) fn window_covers_point(&self, window: u32, x: i32, y: i32) -> bool {
+        self.windows
+            .get(&window)
+            .and_then(|wt| wt.bounding_shape.as_deref())
+            .is_none_or(|region| region.iter().any(|rect| rect.contains_point(x, y)))
+    }
+
     pub(crate) fn set_window_shaped(&mut self, x11_win: u32, shaped: bool) {
-        if let Some(wt) = self.windows.get_mut(&x11_win) {
-            wt.is_shaped = shaped;
+        if !self.windows.contains_key(&x11_win)
+            && !self.minimized_window_metadata.contains_key(&x11_win)
+        {
+            return;
         }
+        let shape = if shaped {
+            self.conn
+                .watch_bounding_shape(x11_win)
+                .map(std::sync::Arc::from)
+        } else {
+            None
+        };
         if let Some(metadata) = self.minimized_window_metadata.get_mut(&x11_win) {
-            metadata.is_shaped = shaped;
+            metadata.bounding_shape.clone_from(&shape);
+        }
+        if let Some(wt) = self.windows.get_mut(&x11_win)
+            && wt.bounding_shape != shape
+        {
+            wt.bounding_shape = shape;
+            self.force_full_redraw();
         }
     }
 
@@ -400,7 +417,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 corner_radius_override: None,
                 scale: 1.0,
                 frame_extents: [0; 4],
-                is_shaped: false,
+                bounding_shape: None,
                 anim_scale: if ordinary_add
                     && self.window_animation
                     && self.window_animation_style.uses_scale()
@@ -424,6 +441,14 @@ impl<C: CompositorConnection> Compositor<C> {
             self.windows.get_mut(&x11_win),
         ) {
             metadata.apply_to(window);
+        }
+        // Registration can precede the first named pixmap, and the compositor
+        // may be enabled while a shaped window is already mapped.
+        if let Some(window) = self.windows.get_mut(&x11_win) {
+            window.bounding_shape = self
+                .conn
+                .watch_bounding_shape(x11_win)
+                .map(std::sync::Arc::from);
         }
 
         if ordinary_add && self.ripple_on_open {
@@ -533,7 +558,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     self.gl.delete_framebuffer(level.fbo);
                     self.gl.delete_texture(level.texture);
                 }
-                self.blur_fbos = Self::create_blur_fbos(&self.gl, new_w, new_h, self.blur_strength);
+                self.blur_fbos = Self::create_blur_fbos(&self.gl, new_w, new_h);
                 if let Some((fbo, tex)) = self.scene_fbo.take() {
                     self.gl.delete_framebuffer(fbo);
                     self.gl.delete_texture(tex);
@@ -557,17 +582,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.postprocess_fbo = Self::create_scene_fbo(&self.gl, new_w, new_h).ok();
             }
         }
-        // Recreate the private WaterLily backdrop snapshot at the new output
-        // size. It stays independent from the regular client blur cache.
-        if self.waterlily_scene_fbo.is_some() {
-            unsafe {
-                if let Some((fbo, tex)) = self.waterlily_scene_fbo.take() {
-                    self.gl.delete_framebuffer(fbo);
-                    self.gl.delete_texture(tex);
-                }
-                self.waterlily_scene_fbo = Self::create_scene_fbo(&self.gl, new_w, new_h).ok();
-            }
-        }
+        self.waterlily.resize(Some(&self.gl), new_w, new_h);
         // Cancel in-progress transition on resize (screen geometry changed).
         // Some transition modes keep both the old- and new-scene targets alive;
         // retire the pair together so the second target cannot retain stale
@@ -1269,7 +1284,7 @@ impl<C: CompositorConnection> Compositor<C> {
         // Look up per-window rules before borrowing windows mutably
         let opacity_override = self.lookup_opacity_rule(class_name);
         let corner_radius_override = self.lookup_corner_radius_rule(class_name);
-        let scale = self.lookup_scale_rule(class_name);
+        let scale = self.lookup_scale_rule(class_name).unwrap_or(1.0);
         let is_frosted = self.lookup_frosted_glass_rule(class_name);
 
         let skips_effects = skips_open_close_effects(class_name, &self.fade_exclude);
@@ -1297,15 +1312,17 @@ impl<C: CompositorConnection> Compositor<C> {
 
         let mut changed = false;
         if let Some(wt) = self.windows.get_mut(&x11_win)
-            && wt.class_name != class_name
+            && (wt.class_name != class_name
+                || wt.opacity_override != opacity_override
+                || wt.corner_radius_override != corner_radius_override
+                || wt.is_frosted != is_frosted
+                || wt.scale != scale)
         {
-            wt.class_name = class_name.to_string();
+            class_name.clone_into(&mut wt.class_name);
             wt.opacity_override = opacity_override;
             wt.corner_radius_override = corner_radius_override;
             wt.is_frosted = is_frosted;
-            if let Some(s) = scale {
-                wt.scale = s;
-            }
+            wt.scale = scale;
             if is_video_player && wt.audio_sync_target.is_none() {
                 // Default audio sync at 60fps; an app notification can
                 // override it later.
@@ -1314,15 +1331,17 @@ impl<C: CompositorConnection> Compositor<C> {
             changed = true;
         }
         if let Some(metadata) = self.minimized_window_metadata.get_mut(&x11_win)
-            && metadata.class_name != class_name
+            && (metadata.class_name != class_name
+                || metadata.opacity_override != opacity_override
+                || metadata.corner_radius_override != corner_radius_override
+                || metadata.is_frosted != is_frosted
+                || metadata.scale != scale)
         {
-            metadata.class_name = class_name.to_string();
+            class_name.clone_into(&mut metadata.class_name);
             metadata.opacity_override = opacity_override;
             metadata.corner_radius_override = corner_radius_override;
             metadata.is_frosted = is_frosted;
-            if let Some(s) = scale {
-                metadata.scale = s;
-            }
+            metadata.scale = scale;
             if is_video_player && metadata.audio_sync_target.is_none() {
                 metadata.audio_sync_target = Some(60.0);
             }

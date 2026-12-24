@@ -2,8 +2,8 @@
 //!
 //! Boots the nested Wayland development backends (`wayland-winit`,
 //! `wayland-x11`) inside a private `XDG_RUNTIME_DIR`, drives them through
-//! startup, IPC health, config reload, basic window lifecycle, screenshot
-//! capture, and clean shutdown, and emits one versioned, machine-readable
+//! startup, IPC health, config reload, window lifecycle, screenshot
+//! capture, a two-client policy scenario and clean shutdown, and emits one versioned, machine-readable
 //! report. Every wait is bounded by an explicit per-step timeout; a failed
 //! step preserves the run's log directory and points at it in the report.
 //!
@@ -882,40 +882,13 @@ pub fn differential_outcome(runs: &[RunReport]) -> Option<DifferentialReport> {
     let reference_snapshots = reference.scenario.as_ref().expect("filtered above");
     for candidate in &complete[1..] {
         let candidate_snapshots = candidate.scenario.as_ref().expect("filtered above");
-        if reference_snapshots.len() != candidate_snapshots.len() {
-            return Some(divergence_report(
-                reference,
-                candidate,
-                format!(
-                    "snapshot counts differ: {} has {}, {} has {}",
-                    reference.backend.label(),
-                    reference_snapshots.len(),
-                    candidate.backend.label(),
-                    candidate_snapshots.len()
-                ),
-            ));
-        }
-        for (index, (left, right)) in reference_snapshots
-            .iter()
-            .zip(candidate_snapshots)
-            .enumerate()
-        {
-            if left != right {
-                let section = if left["windows"] != right["windows"] {
-                    "windows"
-                } else {
-                    "workspaces"
-                };
-                return Some(divergence_report(
-                    reference,
-                    candidate,
-                    format!(
-                        "snapshot {index} diverges in `{section}` between {} and {}",
-                        reference.backend.label(),
-                        candidate.backend.label()
-                    ),
-                ));
-            }
+        if let Some(detail) = first_divergence(
+            reference.backend,
+            reference_snapshots,
+            candidate.backend,
+            candidate_snapshots,
+        ) {
+            return Some(divergence_report(reference, candidate, detail));
         }
     }
     Some(DifferentialReport {
@@ -931,6 +904,135 @@ pub fn differential_outcome(runs: &[RunReport]) -> Option<DifferentialReport> {
         ),
         action: None,
     })
+}
+
+fn first_divergence(
+    reference: NestedBackendKind,
+    left: &[serde_json::Value],
+    candidate: NestedBackendKind,
+    right: &[serde_json::Value],
+) -> Option<String> {
+    let (a, b) = (reference.label(), candidate.label());
+    if left.len() != right.len() {
+        return Some(format!(
+            "snapshot counts differ: {a} has {}, {b} has {}",
+            left.len(),
+            right.len()
+        ));
+    }
+    left.iter()
+        .zip(right)
+        .enumerate()
+        .find_map(|(index, (l, r))| {
+            (l != r).then(|| {
+                let section = if l["windows"] != r["windows"] {
+                    "windows"
+                } else {
+                    "workspaces"
+                };
+                format!("snapshot {index} diverges in `{section}` between {a} and {b}")
+            })
+        })
+}
+
+/// Native Wayland and X11 smoke clients can have different size increments,
+/// identities and host output sizes. Compare their layout slots, including
+/// which slot has focus and which clients are parked offscreen. Preserve all
+/// flags and workspace fields. The original snapshots and strict X11 check
+/// still include exact pixel geometry.
+fn shared_policy(snapshot: &serde_json::Value) -> serde_json::Value {
+    let mut policy = snapshot.clone();
+    if let (Some(source), Some(windows)) = (
+        snapshot["windows"].as_array(),
+        policy["windows"].as_array_mut(),
+    ) {
+        for window in windows.iter_mut() {
+            let Some(fields) = window.as_object_mut() else {
+                continue;
+            };
+            for key in ["class", "instance", "w", "h"] {
+                fields.remove(key);
+            }
+            if fields
+                .get("x")
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|x| x < 0)
+            {
+                fields.insert("x".into(), (-1).into());
+                fields.remove("y");
+                continue;
+            }
+            for axis in ["x", "y"] {
+                if let Some(value) = fields.get_mut(axis)
+                    && let Some(position) = value.as_i64()
+                {
+                    let rank = source
+                        .iter()
+                        .filter(|w| {
+                            w["x"].as_i64().is_some_and(|x| x >= 0)
+                                && w[axis].as_i64().is_some_and(|p| p < position)
+                        })
+                        .count();
+                    *value = rank.into();
+                }
+            }
+        }
+        // Monocle clients share a slot. Native resource order is immaterial.
+        windows.sort_by_cached_key(serde_json::Value::to_string);
+    }
+    policy
+}
+
+/// Record a step on each Wayland run in a mixed matrix. This keeps the v1
+/// report envelope and the independent x11rb-versus-xcb comparison intact.
+fn compare_wayland_policy(runs: &mut [RunReport]) {
+    let Some(reference) = runs
+        .iter()
+        .find(|run| run.backend.family() == NestedFamily::X11 && run.scenario.is_some())
+    else {
+        return;
+    };
+    let backend = reference.backend;
+    let baseline: Vec<_> = reference
+        .scenario
+        .iter()
+        .flatten()
+        .map(shared_policy)
+        .collect();
+    for run in runs
+        .iter_mut()
+        .filter(|run| run.backend.family() == NestedFamily::Wayland)
+    {
+        let Some(scenario) = &run.scenario else {
+            continue;
+        };
+        let started = Instant::now();
+        let actual: Vec<_> = scenario.iter().map(shared_policy).collect();
+        let divergence = first_divergence(backend, &baseline, run.backend, &actual);
+        let failed = divergence.is_some();
+        run.steps.push(StepReport {
+            name: "cross_backend_policy",
+            required: true,
+            status: if failed {
+                StepStatus::Fail
+            } else {
+                StepStatus::Pass
+            },
+            detail: divergence.unwrap_or_else(|| {
+                format!(
+                    "{} policy snapshots match {} including focus, layout slots and workspaces",
+                    actual.len(),
+                    backend.label()
+                )
+            }),
+            action: failed
+                .then(|| "compare the named scenario snapshots with `--json --save`".into()),
+            duration_ms: elapsed_ms(started),
+        });
+        if failed {
+            run.result = RunResult::Fail;
+        }
+    }
 }
 
 fn divergence_report(
@@ -1080,11 +1182,12 @@ pub fn run_nested_smoke(options: &NestedSmokeOptions) -> MatrixReport {
         wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
         jwm_binary: options.jwm_binary.display().to_string(),
     };
-    let runs: Vec<RunReport> = options
+    let mut runs: Vec<RunReport> = options
         .backends
         .iter()
         .map(|kind| run_backend(*kind, options))
         .collect();
+    compare_wayland_policy(&mut runs);
     let differential = differential_outcome(&runs);
     MatrixReport {
         schema_version: NESTED_SMOKE_SCHEMA_VERSION,
@@ -2921,12 +3024,12 @@ fn run_x11_screenshot_step(spec: &StepSpec, context: &RunContext) -> StepReport 
 }
 
 /// Drive the fixed `SCENARIO_STAGES` sequence and capture a normalized
-/// observable-state snapshot after each executed stage. Snapshots feed the
-/// x11rb-versus-xcb differential comparison; the wayland rows skip (their
-/// clients and protocol surface differ, so equality is not defined).
+/// observable-state snapshot after each executed stage. All four backends
+/// exercise the same convergence checks. Only the two Xephyr runs share the
+/// client class and output size required for exact snapshot comparison.
 ///
-/// Every `MapClient` stage spawns the *same* resolved client (xterm by
-/// default). A single reliable client used N times keeps the managed set
+/// Every `MapClient` stage spawns the *same* resolved client. A single
+/// reliable client used N times keeps the managed set
 /// deterministic: heterogeneous toolkit clients (xclock/xeyes via libXt)
 /// race on transient startup windows, which leaks client-startup timing —
 /// not a jwm policy difference — into the comparison.
@@ -2936,19 +3039,6 @@ fn run_policy_scenario_step(
     options: &NestedSmokeOptions,
 ) -> (StepReport, Option<Vec<serde_json::Value>>) {
     let started = Instant::now();
-    if context.kind.family() != NestedFamily::X11 {
-        return (
-            StepReport {
-                name: spec.name,
-                status: StepStatus::Skip,
-                required: spec.required,
-                duration_ms: elapsed_ms(started),
-                detail: "differential scenario applies to the X11 transports".to_string(),
-                action: None,
-            },
-            None,
-        );
-    }
     let Some(argv) = resolve_client_argv(context.kind, options) else {
         return (
             StepReport {
@@ -4037,6 +4127,70 @@ mod tests {
         assert!(outcome.detail.contains("snapshot 0"));
         assert!(outcome.detail.contains("windows"));
         assert!(outcome.action.is_some());
+    }
+
+    #[test]
+    fn mixed_policy_checks_slots_focus_and_workspaces_without_changing_the_x11_diff() {
+        use serde_json::json;
+        let native = json!({
+            "windows": [
+                {"class":"xterm", "x":5, "y":85, "w":688, "h":693, "focused":true, "tags":1},
+                {"class":"xterm", "x":705, "y":85, "w":562, "h":693, "focused":false, "tags":1}
+            ],
+            "workspaces":[{"tag_index":0, "layout":"tile"}]
+        });
+        let nested = json!({
+            "windows":[
+                {"class":"foot", "x":5, "y":85, "w":689, "h":704, "focused":true, "tags":1},
+                {"class":"foot", "x":705, "y":85, "w":564, "h":704, "focused":false, "tags":1}
+            ],
+            "workspaces":native["workspaces"]
+        });
+        let compare = |snapshot| {
+            let mut runs = [
+                run_with_scenario(NestedBackendKind::Winit, Some(vec![snapshot])),
+                run_with_scenario(NestedBackendKind::X11rb, None),
+                run_with_scenario(NestedBackendKind::Xcb, Some(vec![native.clone()])),
+            ];
+            compare_wayland_policy(&mut runs);
+            assert_eq!(runs[0].steps[0].name, "cross_backend_policy");
+            assert_eq!(runs[0].result, run_result(&runs[0].steps));
+            assert_eq!(
+                differential_outcome(&runs).unwrap().status,
+                DifferentialStatus::Skip
+            );
+            runs.into_iter().next().unwrap()
+        };
+        let accepted = compare(nested.clone());
+        assert_eq!(accepted.result, RunResult::Pass);
+        assert_eq!(accepted.scenario.unwrap()[0], nested);
+        for (key, value) in [
+            ("tags", json!(2)),
+            ("x", json!(705)),
+            ("y", json!(12)),
+            ("x", json!(-10)),
+        ] {
+            let mut changed = nested.clone();
+            changed["windows"][0][key] = value;
+            assert_eq!(compare(changed).result, RunResult::Fail);
+        }
+        let mut focus = nested.clone();
+        focus["windows"][0]["focused"] = false.into();
+        focus["windows"][1]["focused"] = true.into();
+        assert_eq!(compare(focus).result, RunResult::Fail);
+        let mut workspace = nested.clone();
+        workspace["workspaces"][0]["layout"] = "monocle".into();
+        let failed = compare(workspace);
+        assert!(failed.steps[0].detail.contains("workspaces"));
+        assert_eq!(failed.result, RunResult::Fail);
+        let strict = [
+            run_with_scenario(NestedBackendKind::X11rb, Some(vec![native])),
+            run_with_scenario(NestedBackendKind::Xcb, Some(vec![nested])),
+        ];
+        assert_eq!(
+            differential_outcome(&strict).unwrap().status,
+            DifferentialStatus::Fail
+        );
     }
 
     #[test]

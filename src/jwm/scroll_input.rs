@@ -197,7 +197,7 @@ impl Jwm {
         backend.compositor_cancel_scroll();
     }
 
-    fn pointer_scroll_owner(&self, epoch: u64) -> Option<Owner> {
+    fn pointer_scroll_owner(&self, epoch: u64, desktop: bool) -> Option<Owner> {
         if self.features.system_ui.is_locked() {
             return None;
         }
@@ -211,6 +211,8 @@ impl Jwm {
             "expose"
         } else if self.features.annotation_active {
             "annotation"
+        } else if desktop && !self.features.system_ui.is_active() {
+            "desktop"
         } else {
             return None;
         };
@@ -286,7 +288,8 @@ impl Jwm {
             }
             return;
         }
-        let Some(owner) = self.pointer_scroll_owner(packet.owner_epoch) else {
+        let desktop = matches!(target, HitTarget::Background { .. });
+        let Some(owner) = self.pointer_scroll_owner(packet.owner_epoch, desktop) else {
             return;
         };
         let mut control = self.pointer_scroll_control(backend, x, y);
@@ -456,7 +459,7 @@ impl Jwm {
             }
         }
         if packet.phase != ScrollPhase::Ended
-            && self.pointer_scroll_owner(backend.compositor_scroll_epoch()) == Some(owner)
+            && self.pointer_scroll_owner(backend.compositor_scroll_epoch(), desktop) == Some(owner)
         {
             self.features
                 .pointer_scroll
@@ -479,7 +482,8 @@ impl Jwm {
                         self.last_mouse_root.1,
                     ) == SystemUiHitTarget::Unavailable);
         if !crate::config::CONFIG.load().motion_enabled()
-            || self.pointer_scroll_owner(backend.compositor_scroll_epoch()) != Some(kinetic.owner)
+            || self.pointer_scroll_owner(backend.compositor_scroll_epoch(), false)
+                != Some(kinetic.owner)
             || !still_on_list
         {
             return;

@@ -371,6 +371,7 @@ impl XcbAtoms {
             wm_state_skip_taskbar: self.net_wm_state_skip_taskbar,
             wm_state_skip_pager: self.net_wm_state_skip_pager,
             client_list: self.net_client_list,
+            client_list_stacking: self.net_client_list_stacking,
             client_info: self.net_client_info,
             wm_window_type: self.net_wm_window_type,
             wm_window_type_dialog: self.net_wm_window_type_dialog,
@@ -1975,6 +1976,9 @@ impl XcbBackend {
         if let Some(value) = self.property_ops.get_bypass_compositor(wid) {
             compositor.set_window_bypass_compositor(x11w, value);
         }
+        if let Some([l, r, t, b]) = self.property_ops.get_gtk_frame_extents(wid) {
+            compositor.set_frame_extents(x11w, l, r, t, b);
+        }
         if self.property_ops.is_fullscreen(wid) {
             compositor.set_window_fullscreen(x11w, true);
         }
@@ -2207,10 +2211,14 @@ impl XcbBackend {
                     pixmap: ev.pixmap().resource_id(),
                 })
             }
-            xcb::Event::Shape(xcb::shape::Event::Notify(ev)) => Some(BackendEvent::ShapeChanged {
-                window: self.ids.intern(ev.affected_window()),
-                shaped: ev.shaped(),
-            }),
+            xcb::Event::Shape(xcb::shape::Event::Notify(ev))
+                if ev.shape_kind() == xcb::shape::Sk::Bounding =>
+            {
+                Some(BackendEvent::ShapeChanged {
+                    window: self.ids.intern(ev.affected_window()),
+                    shaped: ev.shaped(),
+                })
+            }
             xcb::Event::X(x::Event::MappingNotify(_)) => Some(BackendEvent::MappingNotify),
             xcb::Event::X(x::Event::ClientMessage(ev)) => self.map_client_message(ev),
             _ => None,
@@ -2437,6 +2445,18 @@ crate::backend::x11::wm::compositor_delegation::delegate_compositor_capabilities
 );
 
 impl DisplayControl for XcbBackend {
+    fn supports_output_layout(&self) -> bool {
+        true
+    }
+
+    fn apply_output_layout(
+        &mut self,
+        layout: &[crate::backend::api::OutputPlacement],
+    ) -> Result<crate::backend::api::OutputLayoutRefresh, BackendError> {
+        crate::backend::x11::wm::output_layout::apply(self.output_ops(), layout)?;
+        Ok(crate::backend::api::OutputLayoutRefresh::ReadNow)
+    }
+
     fn query_vrr_capabilities(&self, output: OutputId) -> Option<VrrCapabilities> {
         let config = crate::config::CONFIG.load();
         if !config.behavior().vrr_enabled
@@ -2859,6 +2879,13 @@ impl Backend for XcbBackend {
     ) -> XcbResult<()> {
         if let Some(ewmh) = self.ewmh.as_ref() {
             ewmh.set_client_list(clients)?;
+            ewmh.set_client_list_stacking(stack)?;
+        }
+        Ok(())
+    }
+
+    fn on_client_stacking_changed(&mut self, stack: &[WindowId]) -> XcbResult<()> {
+        if let Some(ewmh) = self.ewmh.as_ref() {
             ewmh.set_client_list_stacking(stack)?;
         }
         Ok(())
@@ -4230,11 +4257,12 @@ impl XcbPropertyOps {
         self.get_text_property(win, property).unwrap_or_default()
     }
 
-    /// Read `_NET_WM_STATE` for a read-modify-write. Unlike an unchecked
-    /// read, a failed reply or a malformed/truncated list is an error:
-    /// writing back what an unchecked read returned would REPLACE the
-    /// client's real state list with the one atom being added.
-    fn read_net_wm_state_atoms_checked(&self, window: x::Window) -> XcbResult<Vec<x::Atom>> {
+    /// A failed reply is an error. An incomplete list is returned as None:
+    /// queries can treat it as absent, but a writer must never replace it.
+    fn read_net_wm_state_atoms_checked(
+        &self,
+        window: x::Window,
+    ) -> XcbResult<Option<Vec<x::Atom>>> {
         let cookie = self.conn.send_request(&x::GetProperty {
             delete: false,
             window,
@@ -4249,7 +4277,7 @@ impl XcbPropertyOps {
         } else {
             &[]
         };
-        decode_net_wm_state_list(
+        Ok(decode_net_wm_state_list(
             reply.r#type(),
             self.atoms.atom,
             reply.format(),
@@ -4257,8 +4285,7 @@ impl XcbPropertyOps {
             reply.bytes_after(),
             values,
         )
-        .map(|atoms| atoms.into_iter().map(x::Atom::new).collect())
-        .ok_or_else(|| BackendError::Message("malformed _NET_WM_STATE".into()))
+        .map(|atoms| atoms.into_iter().map(x::Atom::new).collect()))
     }
 }
 
@@ -4819,7 +4846,9 @@ impl PropertyOps for XcbPropertyOps {
     fn set_net_wm_state_flag(&self, win: WindowId, state: NetWmState, on: bool) -> XcbResult<()> {
         let w = self.win(win)?;
         let atom = self.atoms.atom_for_state(state);
-        let mut states = self.read_net_wm_state_atoms_checked(w)?;
+        let mut states = self
+            .read_net_wm_state_atoms_checked(w)?
+            .ok_or_else(|| BackendError::Message("malformed _NET_WM_STATE".into()))?;
         let has = states.contains(&atom);
         if on && !has {
             states.push(atom);
@@ -4846,7 +4875,9 @@ impl PropertyOps for XcbPropertyOps {
         let w = self.win(win)?;
         let vert = self.atoms.atom_for_state(NetWmState::MaximizedVert);
         let horz = self.atoms.atom_for_state(NetWmState::MaximizedHorz);
-        let current = self.read_net_wm_state_atoms_checked(w)?;
+        let current = self
+            .read_net_wm_state_atoms_checked(w)?
+            .ok_or_else(|| BackendError::Message("malformed _NET_WM_STATE".into()))?;
         let next = with_maximize_atoms(&current, vert, horz, axes);
         if next == current {
             return Ok(());
@@ -4859,6 +4890,18 @@ impl PropertyOps for XcbPropertyOps {
             self.atoms.atom,
             &raw,
         )
+    }
+
+    fn initial_net_wm_state(
+        &self,
+        win: WindowId,
+    ) -> XcbResult<crate::backend::api::InitialNetWmState> {
+        let states = self
+            .read_net_wm_state_atoms_checked(self.win(win)?)?
+            .unwrap_or_default();
+        crate::backend::api::InitialNetWmState::read(|flag| {
+            Ok(states.contains(&self.atoms.atom_for_state(flag)))
+        })
     }
 
     fn has_net_wm_state_flag(&self, win: WindowId, state: NetWmState) -> XcbResult<bool> {
@@ -5792,12 +5835,13 @@ impl EwmhFacade for XcbEwmh {
     }
 
     fn clear_active_window(&self) -> XcbResult<()> {
-        self.conn
-            .send_and_check_request(&x::DeleteProperty {
-                window: self.root,
-                property: self.atoms.net_active_window,
-            })
-            .map_err(xcb_err)
+        change_u32s(
+            &self.conn,
+            self.root,
+            self.atoms.net_active_window,
+            self.atoms.window,
+            &[x::Window::none().resource_id()],
+        )
     }
 
     fn set_client_list(&self, list: &[WindowId]) -> XcbResult<()> {
@@ -5931,11 +5975,7 @@ impl EwmhFacade for XcbEwmh {
             self.atoms.cardinal,
             &[total],
         )?;
-        let mut name_bytes = Vec::new();
-        for name in names {
-            name_bytes.extend_from_slice(name.as_bytes());
-            name_bytes.push(0);
-        }
+        let name_bytes = crate::backend::ewmh_properties::desktop_names(names);
         change_bytes(
             &self.conn,
             self.root,
@@ -5943,7 +5983,7 @@ impl EwmhFacade for XcbEwmh {
             self.atoms.utf8_string,
             &name_bytes,
         )?;
-        let viewports = vec![0; total as usize * 2];
+        let viewports = crate::backend::ewmh_properties::desktop_viewports(total);
         change_u32s(
             &self.conn,
             self.root,
@@ -5954,10 +5994,7 @@ impl EwmhFacade for XcbEwmh {
     }
 
     fn set_workarea(&self, areas: &[(i32, i32, u32, u32)]) -> XcbResult<()> {
-        let raw = areas
-            .iter()
-            .flat_map(|(x, y, w, h)| [*x as u32, *y as u32, *w, *h])
-            .collect::<Vec<_>>();
+        let raw = crate::backend::ewmh_properties::workarea_values(areas);
         change_u32s(
             &self.conn,
             self.root,
@@ -6524,8 +6561,8 @@ fn get_windows(
 }
 
 const MAX_U32_PROPERTY_ITEMS: u32 = 4096;
-const MAX_ICON_ITEMS_U32: u32 = 4 * 1024 * 1024;
-const MAX_OPAQUE_REGION_ITEMS_U32: u32 = 1024 * 1024;
+use crate::backend::ewmh_properties::MAX_ICON_ITEMS_U32;
+use crate::backend::ewmh_properties::MAX_OPAQUE_REGION_ITEMS_U32;
 const MAX_TEXT_PROPERTY_BYTES: u32 = 256 * 1024;
 const MAX_ATOM_LIST_ITEMS: u32 = 4096;
 const MAX_PROTOCOL_ATOMS: u32 = 1024;

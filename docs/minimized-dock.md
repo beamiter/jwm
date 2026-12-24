@@ -144,6 +144,13 @@ queue.
   atomically promote the current generation to `IconicPinned`; only that exact
   bounded CPU owner authorizes a checked ICCCM unmap, and a pinned generation
   cannot be replaced or evicted until the physical Iconic lifecycle releases it.
+- On Wayland DRM/KMS a managed XWayland client also needs a pinned CPU
+  snapshot before JWM hides its reparenting frame. The child remains mapped
+  but unviewable. It keeps its XID, Iconic state and place in both client
+  lists. On restore the XWM checks child visibility before releasing the
+  reservation. A backing Wayland surface may disappear and return during
+  that cycle. A change of color plan or EGL context remaps the parked
+  frame for recapture. Native xdg clients keep the hidden-surface path.
 - A Wayland hidden-surface import is keyed to commits from the root surface or
   any subsurface. A known commit with no usable buffer is attempted once; a
   new commit retries immediately, while transient renderer/fence failures use

@@ -1,6 +1,7 @@
 use super::{JwmClientState, JwmWaylandState};
 use crate::backend::api::{
-    BackendEvent, Geometry, MaximizeAxes, NetWmAction, NetWmState, WindowType,
+    BackendEvent, EwmhSourceIndication, Geometry, MaximizeAxes, NetWmAction, NetWmState,
+    PropertyKind, WindowType,
 };
 use crate::backend::common_define::WindowId;
 use smithay::reexports::calloop::{EventLoop, channel};
@@ -351,6 +352,10 @@ impl XdgWireFixture {
     /// Every `xdg_toplevel.configure` the client received since the last
     /// call, delimited by a fresh `wl_display.sync` round trip.
     fn configures_since_last_sync(&mut self) -> Vec<(i32, i32, Vec<u32>)> {
+        toplevel_configures(&self.frames_since_last_sync(), WIRE_TOPLEVEL)
+    }
+
+    fn frames_since_last_sync(&mut self) -> Vec<(u32, u16, Vec<u8>)> {
         let callback = self.next_callback;
         self.next_callback += 1;
         self.peer
@@ -360,8 +365,7 @@ impl XdgWireFixture {
             .dispatch_clients(&mut self.state)
             .expect("dispatch wl_display.sync");
         self.display.flush_clients().expect("flush Wayland events");
-        let frames = read_frames_until_callback(&mut self.peer, callback);
-        toplevel_configures(&frames, WIRE_TOPLEVEL)
+        read_frames_until_callback(&mut self.peer, callback)
     }
 
     fn stage_size(&self, width: i32, height: i32) {
@@ -371,6 +375,247 @@ impl XdgWireFixture {
             .expect("wire toplevel stays live")
             .with_pending_state(|pending| pending.size = Some((width, height).into()));
     }
+}
+
+#[cfg(feature = "backend-wayland-udev")]
+#[test]
+fn native_popup_rule_identity_comes_from_the_surface_peer() {
+    let f = XdgWireFixture::new("popup-class");
+    let surface = f.state.surface_for_window(f.window).unwrap();
+    let executable = std::env::current_exe().unwrap();
+    assert_eq!(
+        f.state.input_method_class(&surface).as_deref(),
+        executable.file_name().unwrap().to_str()
+    );
+}
+
+#[test]
+fn xdg_close_requests_one_graceful_event_and_only_disconnects_on_force() {
+    use crate::backend::api::CloseResult;
+    let mut fixture = XdgWireFixture::new("xdg-close");
+    let win = fixture.window;
+    assert_eq!(
+        fixture.state.close_policy_window(win, false).unwrap(),
+        CloseResult::Graceful
+    );
+    let frames = fixture.frames_since_last_sync();
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|(id, op, data)| (*id, *op) == (WIRE_TOPLEVEL, 1) && data.is_empty())
+            .count(),
+        1
+    );
+    assert!(fixture.state.toplevels[&win].alive());
+    assert_eq!(
+        fixture.state.close_policy_window(win, true).unwrap(),
+        CloseResult::Forced
+    );
+    fixture
+        .display
+        .dispatch_clients(&mut fixture.state)
+        .unwrap();
+    assert!(fixture.state.close_policy_window(win, false).is_err());
+}
+
+#[test]
+fn xdg_window_capabilities_follow_policy_and_coalesce_with_size() {
+    use crate::backend::api::AllowedAction;
+
+    fn assert_capabilities(fixture: &mut XdgWireFixture, expected: &[u32]) {
+        let frames = fixture.frames_since_last_sync();
+        let mut messages = frames
+            .iter()
+            .filter(|(id, op, _)| (*id, *op) == (WIRE_TOPLEVEL, 3));
+        let (_, _, payload) = messages.next().expect("xdg_toplevel.wm_capabilities");
+        assert!(messages.next().is_none());
+        let len = read_u32(payload, 0) as usize;
+        let mut actual: Vec<_> = payload[4..4 + len]
+            .chunks_exact(4)
+            .map(|word| read_u32(word, 0))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        assert_eq!(toplevel_configures(&frames, WIRE_TOPLEVEL).len(), 1);
+    }
+
+    let mut f = XdgWireFixture::new("xdg-capabilities");
+    let window = f.window;
+    let fixed = [AllowedAction::Minimize, AllowedAction::Fullscreen];
+    let resizable = [
+        AllowedAction::Minimize,
+        AllowedAction::Fullscreen,
+        AllowedAction::MaximizeHorz,
+        AllowedAction::MaximizeVert,
+    ];
+    f.state.set_client_allowed_actions(window, &fixed).unwrap();
+    assert!(f.configures_since_last_sync().is_empty());
+    f.stage_size(430, 260);
+    assert!(f.state.send_toplevel_configure(window, false));
+    // Maximize=2, fullscreen=3 and minimize=4. WindowMenu is unsupported.
+    assert_capabilities(&mut f, &[3, 4]);
+    f.state
+        .set_client_allowed_actions(window, &resizable)
+        .unwrap();
+    assert_capabilities(&mut f, &[2, 3, 4]);
+    f.state
+        .set_client_allowed_actions(window, &resizable)
+        .unwrap();
+    assert!(f.configures_since_last_sync().is_empty());
+    f.send_toplevel_requests(&[9]); // set_maximized
+    f.state.set_client_allowed_actions(window, &fixed).unwrap();
+    assert!(f.configures_since_last_sync().is_empty());
+    assert!(f.state.flush_owed_xdg_state_replies());
+    assert_capabilities(&mut f, &[3, 4]);
+}
+
+#[test]
+fn xdg_ping_matches_the_original_window_and_only_the_correct_serial() {
+    let mut fixture = XdgWireFixture::new("xdg-ping");
+    let win = fixture.window;
+    assert!(fixture.state.ping_client(win, 100).unwrap());
+    assert!(!fixture.state.ping_client(win, 101).unwrap());
+    let callback = fixture.next_callback;
+    fixture
+        .peer
+        .write_all(&wire_message(1, 0, &wire_u32(callback)))
+        .unwrap();
+    fixture
+        .display
+        .dispatch_clients(&mut fixture.state)
+        .unwrap();
+    fixture.display.flush_clients().unwrap();
+    let serials = read_frames_until_callback(&mut fixture.peer, callback)
+        .into_iter()
+        .filter(|(sender, opcode, _)| (*sender, *opcode) == (5, 0))
+        .map(|(_, _, payload)| read_u32(&payload, 0))
+        .collect::<Vec<_>>();
+    let [serial] = serials.as_slice() else {
+        panic!("expected one xdg_wm_base.ping: {serials:?}")
+    };
+    for (reply, expected) in [(serial.wrapping_add(1), 0), (*serial, 1)] {
+        fixture
+            .peer
+            .write_all(&wire_message(5, 3, &wire_u32(reply)))
+            .unwrap();
+        fixture
+            .display
+            .dispatch_clients(&mut fixture.state)
+            .unwrap();
+        assert_eq!(
+            fixture
+                .pending_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(
+                    |event| matches!(event, BackendEvent::PingResponse { window } if *window == win)
+                )
+                .count(),
+            expected
+        );
+    }
+    assert!(fixture.state.pending_xdg_pings.is_empty());
+    assert!(fixture.state.ping_client(win, 102).unwrap());
+}
+
+#[test]
+fn policy_stacking_is_relative_mapped_and_does_not_resize_clients() {
+    use crate::backend::api::{StackMode, WindowChanges};
+    let mut fixture = XdgWireFixture::new("stack");
+    let win = fixture.window;
+    let below = WindowId::from_raw(900);
+    let neighbor = WindowId::from_raw(901);
+    let distant = WindowId::from_raw(902);
+    let retired = WindowId::from_raw(903);
+    let state = &mut fixture.state;
+    state.window_stack = vec![below, neighbor, win, distant];
+    for id in [below, neighbor, win, distant] {
+        state.mapped_windows.insert(id);
+        state.window_geometry.insert(
+            id,
+            Geometry {
+                x: if id == distant { 400 } else { 4 },
+                y: 4,
+                w: 100,
+                h: 70,
+                border: 2,
+            },
+        );
+    }
+    let apply = |state: &mut JwmWaylandState, sibling, mode| {
+        state
+            .apply_policy_changes(
+                win,
+                WindowChanges {
+                    stack_mode: Some(mode),
+                    sibling,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+    };
+    apply(state, Some(below), StackMode::Above);
+    assert_eq!(state.window_stack, [below, win, neighbor, distant]);
+    apply(state, Some(retired), StackMode::Below);
+    apply(state, Some(distant), StackMode::TopIf);
+    assert_eq!(state.window_stack, [below, win, neighbor, distant]);
+    state.mapped_windows.remove(&neighbor);
+    apply(state, None, StackMode::TopIf);
+    assert_eq!(state.window_stack, [below, win, neighbor, distant]);
+    state.mapped_windows.insert(neighbor);
+    apply(state, None, StackMode::TopIf);
+    assert_eq!(state.window_stack, [below, neighbor, distant, win]);
+    apply(state, Some(neighbor), StackMode::BottomIf);
+    assert_eq!(state.window_stack, [win, below, neighbor, distant]);
+    apply(state, None, StackMode::Opposite);
+    assert_eq!(state.window_stack, [below, neighbor, distant, win]);
+    apply(state, Some(neighbor), StackMode::Below);
+    assert_eq!(state.window_stack, [below, win, neighbor, distant]);
+    state
+        .restack_policy_windows(&[neighbor, retired, win, neighbor])
+        .unwrap();
+    assert_eq!(state.window_stack, [below, distant, win, neighbor]);
+    assert!(fixture.configures_since_last_sync().is_empty());
+}
+
+#[test]
+fn xdg_size_constraints_change_only_on_commit_and_can_be_cleared() {
+    let mut fixture = XdgWireFixture::new("size-hints");
+    let win = fixture.window;
+    let limits = |width: u32, height: u32| {
+        let size = [wire_u32(width), wire_u32(height)].concat();
+        // xdg_toplevel.set_max_size, set_min_size
+        [
+            wire_message(WIRE_TOPLEVEL, 7, &size),
+            wire_message(WIRE_TOPLEVEL, 8, &size),
+        ]
+        .concat()
+    };
+    let commit = wire_message(6, 6, &[]);
+    let mut dispatch = |bytes: &[u8], expected_notifications: usize| {
+        fixture.peer.write_all(bytes).unwrap();
+        fixture
+            .display
+            .dispatch_clients(&mut fixture.state)
+            .unwrap();
+        let changed = fixture.pending_events.lock().unwrap().drain(..).filter(|event|
+            matches!(event, BackendEvent::PropertyChanged { window, kind: PropertyKind::SizeHints } if *window == win)
+        ).count();
+        assert_eq!(changed, expected_notifications);
+        fixture.state.client_normal_hints(win)
+    };
+    assert!(dispatch(&limits(430, 260), 0).is_none());
+    let fixed = dispatch(&commit, 1).unwrap();
+    assert_eq!(
+        (fixed.min_w, fixed.min_h, fixed.max_w, fixed.max_h),
+        (430, 260, 430, 260)
+    );
+    assert_eq!(dispatch(&commit, 0).unwrap().min_w, 430);
+    assert_eq!(dispatch(&limits(0, 0), 0).unwrap().max_h, 260);
+    assert!(dispatch(&commit, 1).is_none());
+    assert!(dispatch(&commit, 0).is_none());
 }
 
 #[test]
@@ -746,6 +991,42 @@ fn nested_animation_translations_do_not_force_client_repaints() {
 
 #[cfg(feature = "backend-wayland-nested")]
 #[test]
+fn nested_frames_follow_theme_replacement_without_resizing_the_client() {
+    use crate::backend::api::{ColorAllocator, WindowOps};
+    use crate::backend::common_define::{ArgbColor, ColorScheme, SchemeType};
+    use crate::backend::wayland::nested::NestedState;
+
+    let mut fixture = XdgWireFixture::new("nested-border");
+    let win = fixture.window;
+    let mut state = NestedState::new(fixture.state);
+    state.ops().configure(win, -80, 9, 640, 480, 3).unwrap();
+    for (width, ink, expected) in [
+        (3, ArgbColor::from_rgb(204, 51, 153), [0.8, 0.2, 0.6, 1.0]),
+        (1, ArgbColor::from_rgb(51, 204, 102), [0.2, 0.8, 0.4, 1.0]),
+    ] {
+        let colors = &mut state.get_mut().native_colors;
+        colors.free_all_theme_pixels().unwrap();
+        assert!(colors.get_border_pixel_of(SchemeType::Sel).is_err());
+        colors.set_scheme(SchemeType::Sel, ColorScheme::new(ink, ink, ink));
+        colors.allocate_schemes_pixels().unwrap();
+        let pixel = colors.get_border_pixel_of(SchemeType::Sel).unwrap();
+        for changed in [true, false] {
+            state.get_mut().needs_redraw = false;
+            state.ops().set_decoration_style(win, width, pixel).unwrap();
+            assert_eq!(state.borrow().needs_redraw, changed);
+            assert_eq!(state.borrow().window_border_color[&win], expected);
+            let geo = state.ops().get_geometry(win).unwrap();
+            assert_eq!((geo.x, geo.y, geo.border), (-80, 9, width));
+        }
+    }
+    fixture.state = state.into_inner();
+    let replies = fixture.configures_since_last_sync();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!((replies[0].0, replies[0].1), (640, 480));
+}
+
+#[cfg(feature = "backend-wayland-nested")]
+#[test]
 fn nested_window_ops_round_trip_borders_and_partial_changes() {
     use crate::backend::api::{WindowChanges, WindowOps};
     use crate::backend::wayland::nested::NestedState;
@@ -913,13 +1194,957 @@ fn xdg_maximized_state_rides_the_policy_configure_and_refusals_still_reply() {
     assert!(fixture.configures_since_last_sync().is_empty());
 }
 
-#[test]
-fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
-    let xvfb = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+fn connect_xwm(
+    xvfb: &crate::backend::clipboard_offer::IsolatedXvfb,
+    display: &Display<JwmWaylandState>,
+    event_loop: &EventLoop<'static, JwmWaylandState>,
+    state: &mut JwmWaylandState,
+) -> (XWayland, RustConnection, usize) {
     let display_number = xvfb.name().trim_start_matches(':');
     let xwm_socket = UnixStream::connect(format!("/tmp/.X11-unix/X{display_number}"))
         .expect("connect XWM to isolated Xvfb");
 
+    let display_handle = display.handle();
+    // `X11Wm::start_wm` requires the Wayland client created by
+    // `XWayland::spawn`: Smithay reads its private `XWaylandClientData` to
+    // obtain compositor state and attach the XWM id.  A generic test client
+    // reaches an unconditional unwrap inside Smithay before any X11 event is
+    // handled.  Keep this helper instance alive for the lifetime of the XWM;
+    // the X11 side under test remains the isolated Xvfb connection above.
+    let (_xwayland_client_owner, xwayland_client) = XWayland::spawn(
+        &display_handle,
+        None,
+        std::iter::empty::<(String, String)>(),
+        std::iter::empty::<String>(),
+        false,
+        Stdio::null(),
+        Stdio::null(),
+        |_| {},
+    )
+    .expect("create Smithay XWayland client data for XWM fixture");
+    state.publish_xwayland(
+        X11Wm::start_wm(
+            event_loop.handle(),
+            &display_handle,
+            xwm_socket,
+            xwayland_client,
+        )
+        .expect("start XWM on isolated Xvfb"),
+        &crate::child_environment::ChildEnvironment::default(),
+        xvfb.name().to_owned(),
+    );
+
+    let (conn, screen_num) =
+        smithay::reexports::x11rb::connect(Some(xvfb.name())).expect("connect X11 test client");
+    (_xwayland_client_owner, conn, screen_num)
+}
+
+#[test]
+fn delayed_xwayland_association_follows_only_the_current_keyboard_target() {
+    use smithay::reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface};
+
+    let xvfb = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+    let mut fixture = XdgWireFixture::new("xwm-focus");
+    let display = &mut fixture.display;
+    let event_loop = &mut fixture._event_loop;
+    let state = &mut fixture.state;
+    let (_owner, conn, screen_num) = connect_xwm(&xvfb, display, event_loop, state);
+    let screen = &conn.setup().roots[screen_num];
+    let xid = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        xid,
+        screen.root,
+        10,
+        10,
+        120,
+        60,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .unwrap();
+    use smithay::reexports::x11rb::{protocol::xproto::PropMode, wrapper::ConnectionExt as _};
+    let protocols = intern(&conn, b"WM_PROTOCOLS");
+    let ping = intern(&conn, b"_NET_WM_PING");
+    let take_focus = intern(&conn, b"WM_TAKE_FOCUS");
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        protocols,
+        AtomEnum::ATOM,
+        &[take_focus, ping],
+    )
+    .unwrap();
+    conn.map_window(xid).unwrap();
+    conn.flush().unwrap();
+    pump_xwm(event_loop, state, |s| {
+        s.x11_surface_to_window.contains_key(&xid)
+    });
+    let win = state.x11_surface_to_window[&xid];
+    assert!(state.x11_supports_take_focus(win));
+    let status = state.xwayland_status();
+    assert!(status.wm_ready);
+    assert_eq!(status.display.as_deref(), Some(xvfb.name()));
+    assert_eq!(status.mapped_window_count, 1);
+    assert_eq!(status.associated_surface_count, 0);
+    assert_eq!(status.pending_association_count, 1);
+    assert!(!state.x11_supports_take_focus(fixture.window));
+    let keyboard = state.seat.get_keyboard().unwrap();
+    let native = state.surface_for_window(fixture.window).unwrap();
+    // A spare, unroled surface on this display stands in for XWayland's
+    // surface. The XWM connection is real, so observe SetInputFocus on Xvfb.
+    fixture
+        .peer
+        .write_all(&wire_message(4, 0, &wire_u32(9)))
+        .unwrap();
+    display.dispatch_clients(state).unwrap();
+    let surface: WlSurface = native
+        .client()
+        .unwrap()
+        .object_from_protocol_id(&display.handle(), 9)
+        .unwrap();
+
+    state.focus_policy_window(Some(fixture.window));
+    assert_eq!(keyboard.current_focus(), Some(native.clone()));
+    state.focus_policy_window(Some(win));
+    state.set_active_toplevel(Some(win));
+    assert!(keyboard.current_focus().is_none());
+    assert_eq!(state.pending_x11_keyboard_focus, Some(win));
+    state.focus_policy_window(Some(fixture.window));
+    state.set_active_toplevel(Some(fixture.window));
+    state.finish_x11_keyboard_association(win, &surface);
+    assert_eq!(keyboard.current_focus(), Some(native));
+    assert_eq!(state.pending_x11_keyboard_focus, None);
+
+    state.focus_policy_window(Some(win));
+    state.set_active_toplevel(Some(win));
+    state.set_manager_window_mapped(win, false);
+    state.finish_x11_keyboard_association(win, &surface);
+    assert!(keyboard.current_focus().is_none());
+    state.set_manager_window_mapped(win, true);
+    state.focus_policy_window(Some(win));
+    state.surface_to_window.insert(surface.id(), win);
+    state.x11_wl_surfaces.insert(win, surface.clone());
+    state.finish_x11_keyboard_association(win, &surface);
+    assert_eq!(state.xwayland_status().associated_surface_count, 1);
+    assert_eq!(state.xwayland_status().pending_association_count, 0);
+    assert_eq!(keyboard.current_focus(), Some(surface.clone()));
+    assert_eq!(state.pending_x11_keyboard_focus, None);
+    assert!(state.x11_surfaces[&win].is_activated());
+    let focused = || conn.get_input_focus().unwrap().reply().unwrap().focus;
+    pump_xwm(event_loop, state, |_| focused() == xid);
+    let took_focus = std::cell::Cell::new(false);
+    pump_xwm(event_loop, state, |_| {
+        while let Some(event) = conn.poll_for_event().unwrap() {
+            if let smithay::reexports::x11rb::protocol::Event::ClientMessage(msg) = event
+                && msg.window == xid
+                && msg.type_ == protocols
+                && msg.data.as_data32()[0] == take_focus
+            {
+                took_focus.set(true);
+            }
+        }
+        took_focus.get()
+    });
+    state.focus_policy_window(None);
+    assert!(!state.x11_surfaces[&win].is_activated());
+    assert!(keyboard.current_focus().is_none());
+    pump_xwm(event_loop, state, |_| focused() != xid);
+
+    assert!(state.ping_client(win, 123).unwrap());
+    assert!(!state.ping_client(win, 124).unwrap());
+    let pinged = std::cell::Cell::new(false);
+    pump_xwm(event_loop, state, |_| {
+        while let Some(event) = conn.poll_for_event().unwrap() {
+            if let smithay::reexports::x11rb::protocol::Event::ClientMessage(msg) = event
+                && msg.window == xid
+                && msg.type_ == protocols
+                && msg.data.as_data32() == [ping, 123, xid, 0, 0]
+            {
+                pinged.set(true);
+            }
+        }
+        pinged.get()
+    });
+    conn.send_event(
+        false,
+        screen.root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        ClientMessageEvent::new(32, screen.root, protocols, [ping, 123, xid, 0, 0]),
+    )
+    .unwrap();
+    conn.flush().unwrap();
+    pump_xwm(event_loop, state, |_| {
+        fixture
+            .pending_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, BackendEvent::PingResponse { window } if *window == win))
+    });
+
+    // With an existing association a move should change the frame's X root
+    // coordinates immediately, without resizing the client.
+    state.window_geometry.get_mut(&win).unwrap().border = 3;
+    state.position_window(win, 120, 90);
+    pump_xwm(event_loop, state, |_| {
+        let pos = conn
+            .translate_coordinates(xid, screen.root, 0, 0)
+            .unwrap()
+            .reply()
+            .unwrap();
+        (pos.dst_x, pos.dst_y) == (123, 93)
+    });
+    state.focus_policy_window(Some(win));
+    assert_eq!(keyboard.current_focus(), Some(surface));
+    pump_xwm(event_loop, state, |_| focused() == xid);
+    state.set_manager_window_mapped(win, false);
+    assert!(keyboard.current_focus().is_none());
+    pump_xwm(event_loop, state, |_| focused() != xid);
+
+    conn.delete_property(xid, protocols).unwrap();
+    conn.flush().unwrap();
+    pump_xwm(event_loop, state, |s| !s.x11_supports_take_focus(win));
+    assert!(!state.ping_client(win, 125).unwrap());
+
+    let id = state.x11_wm.as_ref().unwrap().id();
+    let env = state.x11_environment.clone().unwrap();
+    for _ in 0..2 {
+        smithay::xwayland::xwm::XwmHandler::disconnected(state, id);
+    }
+    let status = state.xwayland_status();
+    assert!(!status.wm_ready);
+    assert_eq!(status.display, None);
+    assert_eq!(env.var_os("DISPLAY"), None);
+    assert_eq!(status.mapped_window_count, 0);
+    assert!(state.surface_for_window(fixture.window).is_some());
+    assert_eq!(
+        state
+            .pending_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(
+                |event| matches!(event, BackendEvent::WindowDestroyed(window) if *window == win)
+            )
+            .count(),
+        1,
+    );
+}
+
+#[test]
+fn xwm_pager_sees_the_latest_desktop_and_requests_only_valid_tags() {
+    let xvfb = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+    let mut fixture = XdgWireFixture::new("xwm-pager");
+    let state = &mut fixture.state;
+    let event_loop = &mut fixture._event_loop;
+    state.set_xwm_desktop(0, 1, &["old"]).unwrap();
+    state.set_xwm_desktop(2, 3, &["一", "two", ""]).unwrap();
+    state.set_xwm_workarea(&[(-8, 28, 1200, 800); 3]).unwrap();
+    let (_owner, conn, screen_num) = connect_xwm(&xvfb, &fixture.display, event_loop, state);
+    let root = conn.setup().roots[screen_num].root;
+    let atom = |name: &str| intern(&conn, name.as_bytes());
+    let read = |name: &str, kind: AtomEnum| {
+        conn.get_property(false, root, atom(name), kind, 0, 128)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+    let cardinals = |name: &str| read(name, AtomEnum::CARDINAL);
+    let names = || {
+        conn.get_property(
+            false,
+            root,
+            atom("_NET_DESKTOP_NAMES"),
+            atom("UTF8_STRING"),
+            0,
+            128,
+        )
+        .unwrap()
+        .reply()
+        .unwrap()
+        .value
+    };
+    pump_xwm(event_loop, state, |_| {
+        cardinals("_NET_WORKAREA").len() == 12
+    });
+    let supported = read("_NET_SUPPORTED", AtomEnum::ATOM);
+    for name in [
+        "_NET_CURRENT_DESKTOP",
+        "_NET_NUMBER_OF_DESKTOPS",
+        "_NET_DESKTOP_NAMES",
+        "_NET_DESKTOP_VIEWPORT",
+        "_NET_WORKAREA",
+    ] {
+        assert!(supported.contains(&atom(name)), "missing {name}");
+    }
+    assert_eq!(cardinals("_NET_NUMBER_OF_DESKTOPS"), [3]);
+    assert_eq!(cardinals("_NET_CURRENT_DESKTOP"), [2]);
+    assert_eq!(cardinals("_NET_DESKTOP_VIEWPORT"), [0; 6]);
+    assert_eq!(
+        cardinals("_NET_WORKAREA"),
+        [(-8i32) as u32, 28, 1200, 800].repeat(3)
+    );
+    assert_eq!(names(), "一\0two\0\0".as_bytes());
+
+    state.set_xwm_desktop(0, 2, &["A", "B"]).unwrap();
+    state.set_xwm_workarea(&[(0, 0, 800, 600); 2]).unwrap();
+    pump_xwm(event_loop, state, |_| cardinals("_NET_WORKAREA").len() == 8);
+    assert_eq!(cardinals("_NET_WORKAREA"), [0, 0, 800, 600].repeat(2));
+    assert_eq!(cardinals("_NET_NUMBER_OF_DESKTOPS"), [2]);
+    assert_eq!(cardinals("_NET_CURRENT_DESKTOP"), [0]);
+    assert_eq!(cardinals("_NET_DESKTOP_VIEWPORT"), [0; 4]);
+    assert_eq!(names(), b"A\0B\0");
+
+    // Send the valid request last as a barrier on this connection.
+    let request = atom("_NET_CURRENT_DESKTOP");
+    for (format, target, index) in [
+        (32, root, 2),
+        (32, root, u32::MAX),
+        (8, root, 0),
+        (32, conn.generate_id().unwrap(), 0),
+        (32, root, 1),
+    ] {
+        conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ClientMessageEvent::new(format, target, request, [index, 0, 0, 0, 0]),
+        )
+        .unwrap();
+    }
+    conn.flush().unwrap();
+    let activations = || {
+        fixture
+            .pending_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| {
+                if let BackendEvent::WorkspaceActivate { monitor, tag_mask } = event {
+                    Some((*monitor, *tag_mask))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    pump_xwm(event_loop, state, |_| activations().contains(&(None, 2)));
+    assert_eq!(activations(), [(None, 2)]);
+    // Only WM policy commits the actual desktop change.
+    assert_eq!(cardinals("_NET_CURRENT_DESKTOP"), [0]);
+}
+
+fn create_test_x11_window(conn: &RustConnection, screen_num: usize) -> u32 {
+    let screen = &conn.setup().roots[screen_num];
+    let xid = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        xid,
+        screen.root,
+        0,
+        0,
+        120,
+        48,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .unwrap();
+    xid
+}
+
+fn map_test_x11_window(
+    conn: &RustConnection,
+    screen_num: usize,
+    event_loop: &mut EventLoop<'static, JwmWaylandState>,
+    state: &mut JwmWaylandState,
+) -> (u32, WindowId) {
+    let xid = create_test_x11_window(conn, screen_num);
+    conn.map_window(xid).unwrap();
+    conn.flush().unwrap();
+    pump_xwm(event_loop, state, |s| {
+        s.x11_surface_to_window.contains_key(&xid)
+    });
+    (xid, state.x11_surface_to_window[&xid])
+}
+
+#[test]
+fn xwm_keeps_root_positions_and_separates_bounding_and_input_shapes() {
+    use smithay::reexports::x11rb::{
+        NONE,
+        protocol::{
+            shape::{ConnectionExt as _, SK, SO},
+            xproto::{ClipOrdering, PropMode, Rectangle},
+        },
+        wrapper::ConnectionExt as _,
+    };
+
+    let xvfb = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+    let mut fixture = XdgWireFixture::new("xwm-shape");
+    let state = &mut fixture.state;
+    let event_loop = &mut fixture._event_loop;
+    let (_owner, conn, screen_num) = connect_xwm(&xvfb, &fixture.display, event_loop, state);
+    let screen = &conn.setup().roots[screen_num];
+    let left = Rectangle {
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 80,
+    };
+    let right = Rectangle { x: 80, ..left };
+    for override_redirect in [false, true] {
+        let xid = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            xid,
+            screen.root,
+            240,
+            100,
+            120,
+            80,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().override_redirect(u32::from(override_redirect)),
+        )
+        .unwrap();
+        conn.change_property32(
+            PropMode::REPLACE,
+            xid,
+            intern(&conn, b"_GTK_FRAME_EXTENTS"),
+            AtomEnum::CARDINAL,
+            &[3, 3, 5, 4],
+        )
+        .unwrap();
+        let set = |kind, region: &[Rectangle]| {
+            conn.shape_rectangles(SO::SET, kind, ClipOrdering::UNSORTED, xid, 0, 0, region)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        let reset = |kind| {
+            conn.shape_mask(SO::SET, kind, xid, 0, 0, NONE)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        set(SK::BOUNDING, &[left, right]);
+        set(SK::INPUT, &[left]);
+        conn.map_window(xid).unwrap();
+        conn.flush().unwrap();
+        pump_xwm(event_loop, state, |s| {
+            s.x11_surface_to_window.contains_key(&xid)
+        });
+        let win = state.x11_surface_to_window[&xid];
+        let geo = state.window_geometry[&win];
+        assert_eq!((geo.x, geo.y, geo.w, geo.h), (240, 100, 120, 80));
+        assert!(state.bounding_shape(win).is_some());
+        let frame = state.x11_surfaces[&win].mapped_window_id();
+        assert_eq!(frame.is_none(), override_redirect);
+        // XWayland repeats hit-testing in X11. A rectangular parent would
+        // steal clicks even if the compositor picked the correct surface.
+        let frame_input_is = |expected: &[Rectangle]| {
+            let coords = |r: &Rectangle| (r.x, r.y, r.width, r.height);
+            frame.is_none_or(|frame| {
+                conn.shape_get_rectangles(frame, SK::INPUT)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .rectangles
+                    .iter()
+                    .map(coords)
+                    .eq(expected.iter().map(coords))
+            })
+        };
+        pump_xwm(event_loop, state, |_| frame_input_is(&[left]));
+        let accepts = |s: &JwmWaylandState, x| s.shape_accepts_input(win, (x, 30.0).into());
+        assert!(accepts(state, 39.99));
+        assert!(!accepts(state, 40.0));
+        assert!(!accepts(state, 80.0));
+        assert!(state.window_covers_point(win, 80, 30), "input-only hole");
+        assert!(!state.window_covers_point(win, 60, 30), "bounding hole");
+        reset(SK::INPUT);
+        pump_xwm(event_loop, state, |s| {
+            accepts(s, 80.0) && frame_input_is(&[left, right])
+        });
+        assert!(!accepts(state, 60.0), "bounding hole survives input reset");
+        set(SK::BOUNDING, &[]);
+        pump_xwm(event_loop, state, |s| {
+            s.bounding_shape(win).is_some_and(|m| m.is_empty())
+        });
+        assert!(!accepts(state, 15.0));
+        assert!(!state.window_covers_point(win, 15, 30));
+        reset(SK::BOUNDING);
+        pump_xwm(event_loop, state, |s| s.bounding_shape(win).is_none());
+        assert!(accepts(state, 60.0));
+        assert!(state.window_covers_point(win, 60, 30));
+        set(SK::INPUT, &[right]);
+        pump_xwm(event_loop, state, |s| {
+            !accepts(s, 15.0) && frame_input_is(&[right])
+        });
+        assert!(
+            state.bounding_shape(win).is_none(),
+            "input changes never crop pixels"
+        );
+        conn.destroy_window(xid).unwrap();
+        conn.flush().unwrap();
+        pump_xwm(event_loop, state, |s| {
+            !s.x11_surface_to_window.contains_key(&xid)
+        });
+        assert!(!state.x11_shapes.contains_key(&win));
+    }
+}
+
+#[cfg(feature = "backend-wayland-udev")]
+#[test]
+fn xwm_frame_feedback_uses_the_owned_display_and_visible_surface() {
+    use crate::backend::wayland_udev::xwayland_feedback::XWaylandFeedback;
+    use crate::backend::x11_frame_sync::monotonic_micros;
+    use smithay::reexports::{
+        wayland_server::{Resource, protocol::wl_surface::WlSurface},
+        x11rb::{
+            protocol::{
+                Event,
+                sync::{self, ConnectionExt as _},
+                xproto::PropMode,
+            },
+            wrapper::ConnectionExt as _,
+        },
+    };
+    use std::time::Duration;
+
+    let xvfb = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+    let mut fixture = XdgWireFixture::new("xwm-frame-feedback");
+    let state = &mut fixture.state;
+    let event_loop = &mut fixture._event_loop;
+    let (_owner, conn, screen) = connect_xwm(&xvfb, &fixture.display, event_loop, state);
+    let root = conn.setup().roots[screen].root;
+    let drawn = intern(&conn, b"_NET_WM_FRAME_DRAWN");
+    let timings = intern(&conn, b"_NET_WM_FRAME_TIMINGS");
+    let advertised = || {
+        conn.get_property(
+            false,
+            root,
+            intern(&conn, b"_NET_SUPPORTED"),
+            AtomEnum::ATOM,
+            0,
+            4096,
+        )
+        .unwrap()
+        .reply()
+        .unwrap()
+        .value32()
+        .unwrap()
+        .collect::<Vec<_>>()
+    };
+    let original = advertised();
+    assert!(!original.contains(&drawn) && !original.contains(&timings));
+    state.x11_feedback = XWaylandFeedback::start(
+        state.published_xwm().unwrap(),
+        xvfb.name().trim_start_matches(':').parse().unwrap(),
+        event_loop.get_signal(),
+    );
+    let supported = advertised();
+    assert!(supported.contains(&drawn) && supported.contains(&timings));
+    conn.sync_initialize(3, 1).unwrap().reply().unwrap();
+    let xid = create_test_x11_window(&conn, screen);
+    let counters = [conn.generate_id().unwrap(), conn.generate_id().unwrap()];
+    for counter in counters {
+        conn.sync_create_counter(counter, sync::Int64 { hi: 1, lo: 2 })
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        intern(&conn, b"WM_PROTOCOLS"),
+        AtomEnum::ATOM,
+        &[intern(&conn, b"_NET_WM_SYNC_REQUEST")],
+    )
+    .unwrap();
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        intern(&conn, b"_NET_WM_SYNC_REQUEST_COUNTER"),
+        AtomEnum::CARDINAL,
+        &counters,
+    )
+    .unwrap();
+    // Advertise the resources before mapping. A property change after
+    // mapping deliberately retires a watch, even for identical XIDs.
+    conn.map_window(xid).unwrap();
+    conn.flush().unwrap();
+    let observed = |s: &JwmWaylandState| {
+        let snapshot = s.x11_feedback.as_ref()?.sample()?;
+        Some(snapshot.frames.get(&xid)?.counter)
+    };
+    pump_xwm(event_loop, state, |s| {
+        observed(s) == Some((1_u64 << 32) + 2)
+    });
+    let win = state.x11_surface_to_window[&xid];
+    assert_eq!(state.xwm_properties(win).sync_counter(), Some(counters[0]));
+    for (lo, expected) in [(3, None), (4, Some((1_u64 << 32) + 4))] {
+        conn.sync_set_counter(counters[1], sync::Int64 { hi: 1, lo })
+            .unwrap()
+            .check()
+            .unwrap();
+        pump_xwm(event_loop, state, |s| observed(s) == expected);
+    }
+    let ready = state.x11_feedback.as_ref().unwrap().sample().unwrap();
+    let visible =
+        |state: &JwmWaylandState| XWaylandFeedback::direct_frames(state, &ready, |_| true);
+    assert!(visible(state).is_empty(), "unassociated X11 window");
+
+    // Give the client a real Wayland resource for the same association
+    // used by the legacy XWayland path.
+    fixture
+        .peer
+        .write_all(&wire_message(4, 0, &wire_u32(9)))
+        .unwrap();
+    fixture.display.dispatch_clients(state).unwrap();
+    let surface: WlSurface = state
+        .surface_for_window(fixture.window)
+        .unwrap()
+        .client()
+        .unwrap()
+        .object_from_protocol_id(&fixture.display.handle(), 9)
+        .unwrap();
+    state.surface_to_window.insert(surface.id(), win);
+    state.x11_wl_surfaces.insert(win, surface.clone());
+    assert!(XWaylandFeedback::direct_frames(state, &ready, |_| false).is_empty());
+    state.session_locked = true;
+    assert!(visible(state).is_empty(), "session lock");
+    state.session_locked = false;
+    state.x11_surfaces[&win].set_hidden(true).unwrap();
+    assert!(visible(state).is_empty(), "minimized");
+    state.x11_surfaces[&win].set_hidden(false).unwrap();
+    let frames = XWaylandFeedback::direct_frames(state, &ready, |root| root == &surface);
+    assert_eq!(frames, [ready.frames[&xid]]);
+    let before = monotonic_micros();
+    state
+        .x11_feedback
+        .as_ref()
+        .unwrap()
+        .queued(frames, Duration::from_micros(before));
+    let mut messages = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while messages.len() < 2 && Instant::now() < deadline {
+        while let Some(event) = conn.poll_for_event().unwrap() {
+            if let Event::ClientMessage(msg) = event
+                && msg.window == xid
+                && [drawn, timings].contains(&msg.type_)
+            {
+                messages.push((msg.type_, msg.data.as_data32()));
+            }
+        }
+        event_loop
+            .dispatch(Duration::from_millis(5), state)
+            .unwrap();
+    }
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        messages[0],
+        (drawn, [4, 1, before as u32, (before >> 32) as u32, 0])
+    );
+    assert_eq!(messages[1].0, timings);
+    assert_eq!(&messages[1].1[..2], &[4, 1]);
+    pump_xwm(event_loop, state, |s| {
+        s.x11_feedback.as_ref().unwrap().sample().is_none()
+    });
+    assert!(!state.x11_feedback.as_ref().unwrap().needs_redraw(state));
+    state.x11_feedback.take();
+    pump_xwm(event_loop, state, |_| advertised() == original);
+}
+
+#[test]
+fn xwm_iconic_frame_keeps_one_managed_client_across_restore_and_withdrawal() {
+    use smithay::reexports::x11rb::protocol::xproto::{MapState, PropMode};
+    use smithay::reexports::x11rb::wrapper::ConnectionExt as _;
+
+    let xvfb = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+    let mut fixture = XdgWireFixture::new("xwm-iconic");
+    let state = &mut fixture.state;
+    let event_loop = &mut fixture._event_loop;
+    let (_owner, conn, screen) = connect_xwm(&xvfb, &fixture.display, event_loop, state);
+    let root = conn.setup().roots[screen].root;
+    let (xid, win) = map_test_x11_window(&conn, screen, event_loop, state);
+    let surface = state.x11_surfaces[&win].clone();
+    let property = |window, name: &[u8]| {
+        let reply = conn
+            .get_property(false, window, intern(&conn, name), AtomEnum::ANY, 0, 32)
+            .unwrap()
+            .reply()
+            .unwrap();
+        reply.value32().into_iter().flatten().collect::<Vec<_>>()
+    };
+    let map_state = || {
+        conn.get_window_attributes(xid)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .map_state
+    };
+    pump_xwm(event_loop, state, |_| {
+        property(root, b"_NET_CLIENT_LIST") == [xid]
+    });
+    assert!(!surface.set_frame_iconified(true).unwrap(), "normal client");
+    for title in ["restore-one", "restore-two"] {
+        surface.set_hidden(true).unwrap();
+        assert!(surface.set_frame_iconified(true).unwrap());
+        assert_eq!(map_state(), MapState::UNVIEWABLE);
+        assert_eq!(property(xid, b"WM_STATE"), [3, 0]);
+        assert!(property(xid, b"_NET_WM_STATE").contains(&intern(&conn, b"_NET_WM_STATE_HIDDEN")));
+        assert_eq!(state.xwayland_status().pending_association_count, 0);
+        surface.set_hidden(false).unwrap();
+        assert!(surface.set_frame_iconified(false).unwrap());
+        assert_eq!(map_state(), MapState::VIEWABLE);
+        assert_eq!(property(xid, b"WM_STATE"), [1, 0]);
+        // Fence the frame's MapNotify with a later client property.
+        conn.change_property8(
+            PropMode::REPLACE,
+            xid,
+            intern(&conn, b"_NET_WM_NAME"),
+            intern(&conn, b"UTF8_STRING"),
+            title.as_bytes(),
+        )
+        .unwrap();
+        conn.flush().unwrap();
+        pump_xwm(event_loop, state, |s| {
+            s.window_title.get(&win).is_some_and(|v| v == title)
+        });
+        assert_eq!(state.x11_surface_to_window[&xid], win);
+        assert_eq!(property(root, b"_NET_CLIENT_LIST"), [xid]);
+        assert_eq!(property(root, b"_NET_CLIENT_LIST_STACKING"), [xid]);
+    }
+    surface.set_hidden(true).unwrap();
+    assert!(surface.set_frame_iconified(true).unwrap());
+    conn.unmap_window(xid).unwrap().check().unwrap();
+    // The client's connection can observe withdrawal before the X server
+    // has processed the root-property writes from the WM connection.
+    pump_xwm(event_loop, state, |s| {
+        !s.x11_surfaces.contains_key(&win)
+            && property(root, b"_NET_CLIENT_LIST").is_empty()
+            && property(root, b"_NET_CLIENT_LIST_STACKING").is_empty()
+    });
+    assert!(!surface.is_frame_iconified());
+}
+
+#[test]
+fn xwm_close_checks_the_live_protocols_and_targets_only_the_owning_x_client() {
+    use crate::backend::api::CloseResult;
+    use smithay::reexports::x11rb::{
+        protocol::{Event, xproto::PropMode},
+        wrapper::ConnectionExt as _,
+    };
+
+    let xvfb = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+    let mut fixture = XdgWireFixture::new("xwm-close");
+    let state = &mut fixture.state;
+    let event_loop = &mut fixture._event_loop;
+    let (_owner, other, screen) = connect_xwm(&xvfb, &fixture.display, event_loop, state);
+    let (other_xid, other_win) = map_test_x11_window(&other, screen, event_loop, state);
+    let protocols = intern(&other, b"WM_PROTOCOLS");
+    let delete = intern(&other, b"WM_DELETE_WINDOW");
+    for force in [false, true] {
+        let (client, screen) = smithay::reexports::x11rb::connect(Some(xvfb.name())).unwrap();
+        let (xid, win) = map_test_x11_window(&client, screen, event_loop, state);
+        let set_protocols = |values: &[u32]| {
+            client
+                .change_property32(PropMode::REPLACE, xid, protocols, AtomEnum::ATOM, values)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        // No dispatch in between. The cached protocol set is stale.
+        set_protocols(&[delete]);
+        assert_eq!(
+            state.close_policy_window(win, false).unwrap(),
+            CloseResult::Graceful
+        );
+        client.get_input_focus().unwrap().reply().unwrap();
+        let mut requests = 0;
+        while let Some(event) = client.poll_for_event().unwrap() {
+            if let Event::ClientMessage(message) = event
+                && message.window == xid
+                && message.type_ == protocols
+            {
+                assert_eq!(message.data.as_data32(), [delete, 0, 0, 0, 0]);
+                requests += 1;
+            }
+        }
+        assert_eq!(requests, 1);
+        if !force {
+            let mut truncated = vec![protocols; 1024];
+            truncated.push(delete);
+            set_protocols(&truncated);
+            assert!(state.close_policy_window(win, false).is_err());
+            set_protocols(&[]);
+        }
+        assert_eq!(
+            state.close_policy_window(win, force).unwrap(),
+            CloseResult::Forced
+        );
+        pump_xwm(event_loop, state, |s| {
+            !s.x11_surface_to_window.contains_key(&xid)
+        });
+        assert!(state.close_policy_window(win, false).is_err());
+        assert_eq!(
+            state.x11_surface_to_window.get(&other_xid),
+            Some(&other_win)
+        );
+        other.get_geometry(other_xid).unwrap().reply().unwrap();
+        assert!(state.toplevels[&fixture.window].alive());
+    }
+}
+
+#[test]
+fn xwm_panel_metadata_and_taskbar_close_round_trip_on_the_x_wire() {
+    use crate::backend::api::AllowedAction;
+    use smithay::reexports::x11rb::protocol::xproto::PropMode;
+    use smithay::reexports::x11rb::wrapper::ConnectionExt as _;
+
+    let xvfb = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
+    let mut fixture = XdgWireFixture::new("xwm-metadata");
+    let state = &mut fixture.state;
+    let event_loop = &mut fixture._event_loop;
+    let (_owner, conn, screen_num) = connect_xwm(&xvfb, &fixture.display, event_loop, state);
+    let screen = &conn.setup().roots[screen_num];
+    let (xid, win) = map_test_x11_window(&conn, screen_num, event_loop, state);
+    let atom = |name: &str| intern(&conn, name.as_bytes());
+    let read = |window: u32, property: &str, kind: AtomEnum| {
+        let reply = conn
+            .get_property(false, window, atom(property), kind, 0, 1024)
+            .unwrap()
+            .reply()
+            .unwrap();
+        reply.value32().into_iter().flatten().collect::<Vec<_>>()
+    };
+    let support = read(screen.root, "_NET_SUPPORTED", AtomEnum::ATOM);
+    assert!(support.contains(&atom("_NET_CLOSE_WINDOW")));
+    assert!(support.contains(&atom("_NET_WM_STRUT_PARTIAL")));
+    // Native clients have no X11 properties or XIDs, even with similar
+    // internal window numbers.
+    assert!(state.xwm_properties(fixture.window).strut().is_none());
+
+    let partial = [0, 0, 48, 0, 0, 0, 0, 0, 101, 220, 0, 0];
+    fixture.pending_events.lock().unwrap().clear();
+    let props = state.xwm_properties(win);
+    props.frame_extents([1, 2, 3, 4]).unwrap();
+    props
+        .allowed_actions(&[
+            AllowedAction::Move,
+            AllowedAction::MaximizeVert,
+            AllowedAction::Close,
+        ])
+        .unwrap();
+    props.client_info(4, 1).unwrap();
+    props.set_dock().unwrap();
+    props.set_strut(Some(&partial)).unwrap();
+    pump_xwm(event_loop, state, |s| {
+        s.client_window_types(win) == [WindowType::Dock]
+            && fixture.pending_events.lock().unwrap().iter().any(|event|
+                matches!(event, BackendEvent::PropertyChanged { window, kind: PropertyKind::Strut } if *window == win))
+    });
+    assert_eq!(
+        read(xid, "_NET_FRAME_EXTENTS", AtomEnum::CARDINAL),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(read(xid, "_NET_CLIENT_INFO", AtomEnum::CARDINAL), [4, 1]);
+    assert_eq!(
+        read(xid, "_NET_WM_ALLOWED_ACTIONS", AtomEnum::ATOM),
+        [
+            atom("_NET_WM_ACTION_MOVE"),
+            atom("_NET_WM_ACTION_MAXIMIZE_VERT"),
+            atom("_NET_WM_ACTION_CLOSE")
+        ]
+    );
+    assert_eq!(read(xid, "_NET_WM_STRUT", AtomEnum::CARDINAL), partial[..4]);
+    let edges = state.xwm_properties(win).strut().unwrap();
+    assert_eq!(
+        (edges.top, edges.top_start_x, edges.top_end_x),
+        (48, 101, 220)
+    );
+    // Removing the partial property falls back to the original four edges.
+    conn.delete_property(xid, atom("_NET_WM_STRUT_PARTIAL"))
+        .unwrap();
+    conn.get_input_focus().unwrap().reply().unwrap();
+    let legacy = state.xwm_properties(win).strut().unwrap();
+    assert_eq!(
+        (legacy.top, legacy.top_start_x, legacy.top_end_x),
+        (48, 0, 0)
+    );
+    state.xwm_properties(win).set_strut(None).unwrap();
+    assert!(state.xwm_properties(win).strut().is_none());
+
+    fixture.pending_events.lock().unwrap().clear();
+    for (name, values) in [
+        ("_NET_WM_ICON", &[1, 1, 0xff123456][..]),
+        ("_NET_WM_USER_TIME", &[777]),
+        ("_NET_WM_BYPASS_COMPOSITOR", &[2]),
+        ("_NET_WM_OPAQUE_REGION", &[(-2i32) as u32, 1, 40, 25]),
+    ] {
+        conn.change_property32(
+            PropMode::REPLACE,
+            xid,
+            atom(name),
+            AtomEnum::CARDINAL,
+            values,
+        )
+        .unwrap();
+    }
+    conn.send_event(
+        false,
+        screen.root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        ClientMessageEvent::new(32, xid, atom("_NET_CLOSE_WINDOW"), [123, 2, 0, 0, 0]),
+    )
+    .unwrap();
+    conn.flush().unwrap();
+    pump_xwm(event_loop, state, |_| {
+        let events = fixture.pending_events.lock().unwrap();
+        [PropertyKind::NetWmIcon, PropertyKind::UserTime, PropertyKind::BypassCompositor, PropertyKind::OpaqueRegion]
+            .iter().all(|expected| events.iter().any(|e| matches!(e, BackendEvent::PropertyChanged {window, kind} if *window == win && kind == expected)))
+            && events.iter().any(|e| matches!(e, BackendEvent::CloseWindowRequest {window} if *window == win))
+    });
+    let props = state.xwm_properties(win);
+    assert_eq!(props.icons().unwrap()[0].data, [0x12, 0x34, 0x56, 0xff]);
+    assert_eq!(props.user_time(), Some(777));
+    assert_eq!(props.bypass_compositor(), Some(2));
+    assert_eq!(props.opaque_region(), Some(vec![(-2, 1, 40, 25)]));
+    // CARDINAL type and bounded complete replies are mandatory.
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        atom("_NET_WM_USER_TIME"),
+        AtomEnum::CARDINAL,
+        &[1, 2],
+    )
+    .unwrap();
+    conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        atom("_NET_WM_ICON"),
+        AtomEnum::ATOM,
+        &[1, 1, 0xff123456],
+    )
+    .unwrap();
+    conn.get_input_focus().unwrap().reply().unwrap();
+    assert_eq!(props.user_time(), None);
+    assert!(props.icons().is_none());
+}
+
+#[test]
+fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
+    let xvfb = crate::backend::clipboard_offer::IsolatedXvfb::acquire();
     let mut event_loop: EventLoop<'static, JwmWaylandState> =
         EventLoop::try_new().expect("create XWM test event loop");
     let display = Display::<JwmWaylandState>::new().expect("create XWM test Wayland display");
@@ -939,40 +2164,16 @@ fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
     .expect("initialize XWM test state");
     assert!(socket_name.is_none());
 
-    // `X11Wm::start_wm` requires the Wayland client created by
-    // `XWayland::spawn`: Smithay reads its private `XWaylandClientData` to
-    // obtain compositor state and attach the XWM id.  A generic test client
-    // reaches an unconditional unwrap inside Smithay before any X11 event is
-    // handled.  Keep this helper instance alive for the lifetime of the XWM;
-    // the X11 side under test remains the isolated Xvfb connection above.
-    let (_xwayland_client_owner, xwayland_client) = XWayland::spawn(
-        &display_handle,
-        None,
-        std::iter::empty::<(String, String)>(),
-        std::iter::empty::<String>(),
-        false,
-        Stdio::null(),
-        Stdio::null(),
-        |_| {},
-    )
-    .expect("create Smithay XWayland client data for XWM fixture");
-    state.x11_wm = Some(
-        X11Wm::start_wm(
-            event_loop.handle(),
-            &display_handle,
-            xwm_socket,
-            xwayland_client,
-        )
-        .expect("start XWM on isolated Xvfb"),
-    );
-
-    let (conn, screen_num) =
-        smithay::reexports::x11rb::connect(Some(xvfb.name())).expect("connect X11 test client");
+    let (_owner, conn, screen_num) = connect_xwm(&xvfb, &display, &event_loop, &mut state);
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
     let net_wm_state = intern(&conn, b"_NET_WM_STATE");
     let above = intern(&conn, b"_NET_WM_STATE_ABOVE");
     let below = intern(&conn, b"_NET_WM_STATE_BELOW");
+    let sticky = intern(&conn, b"_NET_WM_STATE_STICKY");
+    let attention = intern(&conn, b"_NET_WM_STATE_DEMANDS_ATTENTION");
+    let taskbar = intern(&conn, b"_NET_WM_STATE_SKIP_TASKBAR");
+    let pager = intern(&conn, b"_NET_WM_STATE_SKIP_PAGER");
 
     let first = conn.generate_id().expect("allocate first window");
     let second = conn.generate_id().expect("allocate second window");
@@ -991,6 +2192,55 @@ fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
             &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
         )
         .expect("create X11 test window");
+        if window == second {
+            use smithay::reexports::x11rb::properties::{AspectRatio, WmSizeHints};
+            use smithay::reexports::x11rb::protocol::xproto::PropMode;
+            use smithay::reexports::x11rb::wrapper::ConnectionExt as _;
+            conn.change_property8(
+                PropMode::REPLACE,
+                second,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"inspector\0Example\0",
+            )
+            .unwrap();
+            conn.change_property32(
+                PropMode::REPLACE,
+                second,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[first],
+            )
+            .unwrap();
+            conn.change_property32(
+                PropMode::REPLACE,
+                second,
+                intern(&conn, b"_NET_WM_WINDOW_TYPE"),
+                AtomEnum::ATOM,
+                &[
+                    intern(&conn, b"_NET_WM_WINDOW_TYPE_DIALOG"),
+                    intern(&conn, b"_NET_WM_WINDOW_TYPE_NORMAL"),
+                ],
+            )
+            .unwrap();
+            let motif = intern(&conn, b"_MOTIF_WM_HINTS");
+            conn.change_property32(PropMode::REPLACE, second, motif, motif, &[2, 0, 0, 0, 0])
+                .unwrap();
+            conn.change_property32(
+                PropMode::REPLACE,
+                second,
+                intern(&conn, b"_GTK_FRAME_EXTENTS"),
+                AtomEnum::CARDINAL,
+                &[0, 0, 0, 0],
+            )
+            .unwrap();
+            let mut size = WmSizeHints::new();
+            size.min_size = Some((34, 29));
+            size.size_increment = Some((7, 9));
+            size.max_size = Some((900, 600));
+            size.aspect = Some((AspectRatio::new(4, 3), AspectRatio::new(16, 9)));
+            size.set_normal_hints(&conn, second).unwrap();
+        }
         conn.map_window(window).expect("map X11 test window");
     }
     conn.flush().expect("flush X11 window creation");
@@ -1000,13 +2250,128 @@ fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
     });
     let first_win = state.x11_surface_to_window[&first];
     let second_win = state.x11_surface_to_window[&second];
+    assert_eq!(
+        state.window_class(second_win),
+        ("inspector".into(), "Example".into())
+    );
+    assert_eq!(state.transient_parent(second_win), Some(first_win));
+    assert_eq!(
+        state.client_window_types(second_win),
+        [WindowType::Dialog, WindowType::Normal]
+    );
+    let motif = state.client_motif_hints(second_win).unwrap();
+    assert_eq!((motif.flags, motif.decorations), (2, 0));
+    assert_eq!(state.client_gtk_frame_extents(second_win), Some([0; 4]));
+    assert_eq!(state.client_gtk_frame_extents(first_win), None);
+    let hints = state.client_normal_hints(second_win).unwrap();
+    assert_eq!(
+        (hints.min_w, hints.min_h, hints.base_w, hints.base_h),
+        (34, 29, 34, 29)
+    );
+    assert_eq!(
+        (hints.inc_w, hints.inc_h, hints.max_w, hints.max_h),
+        (7, 9, 900, 600)
+    );
+    assert_eq!(
+        (hints.min_aspect, hints.max_aspect),
+        (4.0 / 3.0, 16.0 / 9.0)
+    );
+    pending_events.lock().unwrap().clear();
+    {
+        use smithay::reexports::x11rb::protocol::xproto::PropMode;
+        use smithay::reexports::x11rb::wrapper::ConnectionExt as _;
+        // Retain unrecognized and inactive WM_HINTS words when clearing urgency.
+        let mut hints = [257u32, 0, 1, 2, 3, 4, 5, 6, 7, 42];
+        conn.change_property32(
+            PropMode::REPLACE,
+            second,
+            AtomEnum::WM_HINTS,
+            AtomEnum::WM_HINTS,
+            &hints,
+        )
+        .unwrap();
+        conn.delete_property(second, AtomEnum::WM_NORMAL_HINTS.into())
+            .unwrap();
+        conn.delete_property(second, AtomEnum::WM_TRANSIENT_FOR.into())
+            .unwrap();
+        conn.delete_property(second, intern(&conn, b"_MOTIF_WM_HINTS"))
+            .unwrap();
+        conn.delete_property(second, intern(&conn, b"_GTK_FRAME_EXTENTS"))
+            .unwrap();
+        conn.delete_property(second, intern(&conn, b"_NET_WM_WINDOW_TYPE"))
+            .unwrap();
+        conn.flush().unwrap();
+        pump_xwm(&mut event_loop, &mut state, |_| {
+            let events = pending_events.lock().unwrap();
+            [PropertyKind::Urgency, PropertyKind::WindowType, PropertyKind::SizeHints, PropertyKind::TransientFor, PropertyKind::GtkFrameExtents]
+                .into_iter().all(|wanted| events.iter().any(|event| matches!(event, BackendEvent::PropertyChanged{window,kind} if *window == second_win && *kind == wanted)))
+        });
+        assert!(state.client_normal_hints(second_win).is_none());
+        assert!(state.transient_parent(second_win).is_none());
+        assert!(state.client_gtk_frame_extents(second_win).is_none());
+        assert!(state.client_window_types(second_win).is_empty());
+        assert!(state.client_motif_hints(second_win).is_none());
+        let wm = state.client_wm_hints(second_win).unwrap();
+        assert!(wm.urgent);
+        assert_eq!(wm.input, Some(false));
+        state.set_client_urgent(second_win, false).unwrap();
+        // Focus clears ICCCM and EWMH attention synchronously. Its second
+        // read must not see a stale ICCCM flag while PropertyNotify is queued.
+        assert!(!state.client_wm_hints(second_win).unwrap().urgent);
+        hints[0] = 1;
+        pump_xwm(&mut event_loop, &mut state, |_| {
+            let reply = conn
+                .get_property(false, second, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, 0, 20)
+                .unwrap()
+                .reply()
+                .unwrap();
+            reply.value32().unwrap().collect::<Vec<_>>() == hints
+        });
+        conn.delete_property(second, AtomEnum::WM_HINTS.into())
+            .unwrap();
+        conn.flush().unwrap();
+        pump_xwm(&mut event_loop, &mut state, |state| {
+            state.client_wm_hints(second_win).is_none()
+        });
+    }
     pending_events.lock().expect("pending event lock").clear();
+
+    // The property changes above arrive through a different X connection.
+    // A late PropertyNotify can wake the loop before the ClientMessage.
+    // Wait for a policy request, then check its order, contents and count.
+    let take_requests = |event_loop: &mut EventLoop<'static, JwmWaylandState>,
+                         state: &mut JwmWaylandState| {
+        pump_xwm(event_loop, state, |_| {
+            pending_events.lock().unwrap().iter().any(|event| {
+                matches!(
+                    event,
+                    BackendEvent::WindowStateRequest { .. }
+                        | BackendEvent::WindowMaximizeRequest { .. }
+                )
+            })
+        });
+        pending_events
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter(|event| !matches!(event, BackendEvent::PropertyChanged { .. }))
+            .collect::<Vec<_>>()
+    };
 
     for (action, atom, expected_action, expected_state) in [
         (1, above, NetWmAction::Add, NetWmState::Above),
         (0, above, NetWmAction::Remove, NetWmState::Above),
         (1, below, NetWmAction::Add, NetWmState::Below),
         (0, below, NetWmAction::Remove, NetWmState::Below),
+        (1, sticky, NetWmAction::Add, NetWmState::Sticky),
+        (
+            2,
+            attention,
+            NetWmAction::Toggle,
+            NetWmState::DemandsAttention,
+        ),
+        (0, taskbar, NetWmAction::Remove, NetWmState::SkipTaskbar),
+        (1, pager, NetWmAction::Add, NetWmState::SkipPager),
     ] {
         let event = ClientMessageEvent::new(
             32,
@@ -1022,22 +2387,15 @@ fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
         )
         .expect("send _NET_WM_STATE request");
         conn.flush().expect("flush _NET_WM_STATE request");
-        pump_xwm(&mut event_loop, &mut state, |_| {
-            !pending_events
-                .lock()
-                .expect("pending event lock")
-                .is_empty()
-        });
-        let actual = pending_events
-            .lock()
-            .expect("pending event lock")
-            .pop_front()
-            .expect("state request event");
-        assert!(matches!(
-            actual,
-            BackendEvent::WindowStateRequest { window, action, state: flag }
-                if window == first_win && action == expected_action && flag == expected_state
-        ));
+        let actual = take_requests(&mut event_loop, &mut state);
+        assert!(
+            matches!(
+                actual.as_slice(),
+                [BackendEvent::WindowStateRequest { window, action, state: flag }]
+                    if *window == first_win && *action == expected_action && *flag == expected_state
+            ),
+            "unexpected state events: {actual:?}"
+        );
     }
 
     let read_state_atoms = || {
@@ -1059,7 +2417,14 @@ fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
                 .collect::<Vec<_>>(),
         )
     };
-    for (flag, atom) in [(NetWmState::Above, above), (NetWmState::Below, below)] {
+    for (flag, atom) in [
+        (NetWmState::Above, above),
+        (NetWmState::Below, below),
+        (NetWmState::Sticky, sticky),
+        (NetWmState::DemandsAttention, attention),
+        (NetWmState::SkipTaskbar, taskbar),
+        (NetWmState::SkipPager, pager),
+    ] {
         state
             .set_x11_net_state(first_win, flag, true)
             .expect("write X11 state property");
@@ -1122,11 +2487,110 @@ fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
     );
     assert_eq!(state.window_stack.last(), Some(&first_win));
 
+    // Put the second window just above the first. Verify the real X frame
+    // stack, _NET_CLIENT_LIST_STACKING and the Wayland hit-test order.
+    {
+        use crate::backend::api::{StackMode, WindowChanges};
+        use crate::backend::common_define::ConfigWindowBits;
+        use smithay::xwayland::xwm::Reorder;
+        for xid in [first, first_frame] {
+            let mut changes = WindowChanges::default();
+            let mask = state.set_xwayland_reorder(second_win, Reorder::Above(xid), &mut changes);
+            assert_eq!(
+                mask,
+                (ConfigWindowBits::SIBLING | ConfigWindowBits::STACK_MODE).bits()
+            );
+            assert_eq!(changes.sibling, Some(first_win));
+            assert_eq!(changes.stack_mode, Some(StackMode::Above));
+            state
+                .apply_policy_changes(second_win, changes, false)
+                .unwrap();
+        }
+        for xid in [second, second_frame, u32::MAX] {
+            let mut changes = WindowChanges::default();
+            assert_eq!(
+                state.set_xwayland_reorder(second_win, Reorder::Below(xid), &mut changes),
+                0
+            );
+            assert!(changes.stack_mode.is_none() && changes.sibling.is_none());
+        }
+    }
+    let stacking_atom = intern(&conn, b"_NET_CLIENT_LIST_STACKING");
+    let order_matches = |lo, hi, lo_frame, hi_frame| {
+        let tree = conn.query_tree(root).unwrap().reply().unwrap().children;
+        let list = conn
+            .get_property(false, root, stacking_atom, AtomEnum::WINDOW, 0, 8)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let list = list.value32().unwrap().collect::<Vec<_>>();
+        tree.iter().position(|&id| id == lo_frame).unwrap()
+            < tree.iter().position(|&id| id == hi_frame).unwrap()
+            && list == [lo, hi]
+    };
+    pump_xwm(&mut event_loop, &mut state, |s| {
+        s.window_stack.last() == Some(&second_win)
+            && order_matches(first, second, first_frame, second_frame)
+    });
+    state
+        .restack_policy_windows(&[second_win, first_win])
+        .unwrap();
+    pump_xwm(&mut event_loop, &mut state, |s| {
+        s.window_stack.last() == Some(&first_win)
+            && order_matches(second, first, second_frame, first_frame)
+    });
+
     // Maximize round trip: the paired atoms become one shared request, the
     // accepted state is written back as real atoms, and a maximized window's
     // own resize request is answered with JWM's geometry.
     let maximized_horz = intern(&conn, b"_NET_WM_STATE_MAXIMIZED_HORZ");
     let maximized_vert = intern(&conn, b"_NET_WM_STATE_MAXIMIZED_VERT");
+    pending_events.lock().unwrap().clear();
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        ClientMessageEvent::new(
+            32,
+            first,
+            net_wm_state,
+            ClientMessageData::from([2, sticky, maximized_vert, 2, 0]),
+        ),
+    )
+    .unwrap();
+    conn.flush().unwrap();
+    pump_xwm(&mut event_loop, &mut state, |_| {
+        pending_events.lock().unwrap().len() >= 2
+    });
+    let mixed = pending_events.lock().unwrap().drain(..).collect::<Vec<_>>();
+    assert!(
+        matches!(mixed.as_slice(), [
+        BackendEvent::WindowStateRequest { window, action: NetWmAction::Toggle, state: NetWmState::Sticky },
+        BackendEvent::WindowMaximizeRequest { window: target, action: NetWmAction::Toggle, axes: MaximizeAxes::VERT, source: EwmhSourceIndication::Pager }
+    ] if *window == first_win && *target == first_win),
+        "{mixed:?}"
+    );
+    for (axes, expected, absent) in [
+        (MaximizeAxes::VERT, maximized_vert, maximized_horz),
+        (MaximizeAxes::HORZ, maximized_horz, maximized_vert),
+    ] {
+        state.set_window_maximized(first_win, axes).unwrap();
+        pump_xwm(&mut event_loop, &mut state, |_| {
+            read_state_atoms()
+                .is_some_and(|atoms| atoms.contains(&expected) && !atoms.contains(&absent))
+        });
+        assert_eq!(
+            state.has_x11_net_state(first_win, NetWmState::MaximizedVert),
+            axes.vert
+        );
+        assert_eq!(
+            state.has_x11_net_state(first_win, NetWmState::MaximizedHorz),
+            axes.horz
+        );
+    }
+    state
+        .set_window_maximized(first_win, MaximizeAxes::NONE)
+        .unwrap();
     let send_maximize_message = |action: u32| {
         let event = ClientMessageEvent::new(
             32,
@@ -1145,22 +2609,15 @@ fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
     };
     pending_events.lock().expect("pending event lock").clear();
     send_maximize_message(1);
-    pump_xwm(&mut event_loop, &mut state, |_| {
-        !pending_events
-            .lock()
-            .expect("pending event lock")
-            .is_empty()
-    });
-    let actual = pending_events
-        .lock()
-        .expect("pending event lock")
-        .pop_front()
-        .expect("maximize request event");
-    assert!(matches!(
-        actual,
-        BackendEvent::WindowMaximizeRequest { window, action: NetWmAction::Add, axes, source: _ }
-            if window == first_win && axes == MaximizeAxes::BOTH
-    ));
+    let actual = take_requests(&mut event_loop, &mut state);
+    assert!(
+        matches!(
+            actual.as_slice(),
+            [BackendEvent::WindowMaximizeRequest { window, action: NetWmAction::Add, axes, source: _ }]
+                if *window == first_win && *axes == MaximizeAxes::BOTH
+        ),
+        "unexpected maximize events: {actual:?}"
+    );
 
     state
         .set_window_maximized(first_win, MaximizeAxes::BOTH)
@@ -1184,17 +2641,7 @@ fn xwm_above_below_requests_write_real_properties_and_raise_real_windows() {
     // The unmaximize message doubles as an ordering marker: the XWM sees the
     // ConfigureRequest before it.
     send_maximize_message(0);
-    pump_xwm(&mut event_loop, &mut state, |_| {
-        !pending_events
-            .lock()
-            .expect("pending event lock")
-            .is_empty()
-    });
-    let events = pending_events
-        .lock()
-        .expect("pending event lock")
-        .drain(..)
-        .collect::<Vec<_>>();
+    let events = take_requests(&mut event_loop, &mut state);
     assert!(
         !events
             .iter()
@@ -1475,21 +2922,36 @@ fn every_wayland_run_loop_flushes_owed_xdg_state_replies() {
         );
     }
 
-    // The nested implementation is exercised directly by the xdg wire
-    // test, including identical resends with an owed state transition.
-    let configure = include_str!("backend.rs")
-        .split_once("impl WindowOps for WaylandWindowOps")
+    // Both hosts must go through the shared size/state transaction.
+    for (name, source) in [
+        ("udev", include_str!("backend.rs")),
+        ("nested", include_str!("../wayland_nested/window.rs")),
+    ] {
+        let configure = source
+            .split_once("impl WindowOps for ")
+            .unwrap()
+            .1
+            .split_once("fn configure(")
+            .unwrap()
+            .1
+            .split_once("\n    fn ")
+            .unwrap()
+            .0;
+        assert!(
+            configure.contains("configure_policy_window("),
+            "{name}: WindowOps::configure must use the shared transaction"
+        );
+    }
+    let transaction = include_str!("state.rs")
+        .split_once("fn configure_policy_window(")
         .unwrap()
         .1
-        .split_once("fn configure(")
-        .unwrap()
-        .1
-        .split_once("\n    fn ")
+        .split_once("\n    }")
         .unwrap()
         .0;
     assert!(
-        configure.contains(&configure_send),
-        "wayland_udev: WindowOps::configure must send through send_toplevel_configure"
+        transaction.contains(&configure_send),
+        "the transaction must send pending xdg state"
     );
 }
 
@@ -1802,7 +3264,7 @@ fn status_bar_layer_receives_pointer_on_offset_outputs() {
             "Wayland protocol error"
         );
 
-        let (&window, bar_surface) = server
+        let (&window, (bar_surface, _)) = server
             .state
             .layer_surfaces
             .iter()
@@ -1879,6 +3341,7 @@ fn monitor_lock_shades_hide_clients_from_input_routing() {
         .values()
         .next()
         .expect("mapped bar")
+        .0
         .clone();
     let point = (5.0, 4.0).into();
     let hit = |server: &Server| server.state.surface_under(point).map(|(_, hit, _)| hit);

@@ -1,8 +1,8 @@
 # Wayland virtual-keyboard migration
 
-This is an isolated compatibility migration of Smithay's virtual-keyboard
-input-device API. It does not claim that existing Chinese input was broken,
-nor that protocol tests validate a real fcitx5 desktop.
+JWM uses Smithay's virtual-keyboard input-device API and keeps virtual and
+physical keyboard state independent. Input methods can send text directly
+to the focused text field and display a separate candidate window.
 
 ## Event paths
 
@@ -64,9 +64,29 @@ cargo fmt --all -- --check
 
 The socket tests use the production `JwmWaylandState`, real registry binds,
 SCM_RIGHTS keymaps, virtual-keyboard requests, keyboard events, input-method
-keyboard grabs and text-input-v3 requests. UTF-8 preedit/commit assertions test
-transport of an IME-selected candidate; they do not exercise candidate search,
-rendering, click selection or fcitx's dictionary.
+keyboard grabs and text-input-v3 requests. They cover UTF-8 composition,
+candidate routing, touch coordinates and popup destruction during a press.
+Testing a dictionary and its selection keys requires a running input method.
+
+## Candidate windows
+
+For input-method-v2, JWM positions the candidate surface tree at the text
+cursor, flips it above the line when there is too little space below and
+keeps it inside the parent where possible. A scaled buffer or a child with
+a negative offset can change the bounds. The candidate becomes interactive
+on each output after frame submission. A wheel event or click can reach a
+candidate that just appeared under a stationary pointer. The text field
+keeps keyboard focus. If the input method destroys the window on press,
+the matching release stays out of the text field.
+
+In a virtual DRM/KMS session with Fcitx 5.1.7 and Pinyin, the same
+text-input-v3 field received `你好` three times, selected by Space, a click
+and a number key. In the same fixture the classic UI in Fcitx 5.0.14 could
+stop requesting a new input popup after dismissing the first one on that
+input context. When diagnosing a missing second popup, check for a new
+`get_input_popup_surface` request as well as the committed buffer. See the
+[Ubuntu 22.04 Fcitx workaround](../packaging/fcitx5-jammy/README.md) for
+the affected Classic UI release.
 
 ## Real desktop gate (not completed in the build environment)
 

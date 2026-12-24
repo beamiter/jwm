@@ -222,7 +222,7 @@ fn fbo_provenance_accepts_sampled_inactive_quad_until_a_later_draw_obscures_it()
         assert!(comp.render_frame(&gl, &overlap, Some(8), false, false, false, None, false));
         assert_eq!(comp.take_presentation_receipt().unwrap().window, 8);
 
-        comp.windows.get_mut(&8).unwrap().is_shaped = true;
+        comp.set_bounding_shape(8, Some(&crate::backend::wayland::shape::Mask::new(vec![])));
         comp.set_presentation_candidate(Some(source));
         assert!(comp.render_frame(&gl, &disjoint, Some(8), false, false, false, None, false));
         assert!(

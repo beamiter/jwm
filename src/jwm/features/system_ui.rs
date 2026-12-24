@@ -190,14 +190,7 @@ fn notification_row_icon(app: &str) -> Option<String> {
     crate::jwm::features::launcher::resolve_window_icon(app, "")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MonitorLayoutEntry {
-    pub name: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
+pub use crate::backend::api::OutputPlacement as MonitorLayoutEntry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MonitorDirection {
@@ -555,6 +548,7 @@ pub enum ListKind {
     Wifi,
     Bluetooth,
     Wallpaper {
+        live_available: bool,
         scope: crate::backend::api::WallpaperScope,
         visible_rows: usize,
     },
@@ -3975,6 +3969,7 @@ impl SystemUiState {
         Self::ListPanel {
             list_scroll: None,
             kind: ListKind::Wallpaper {
+                live_available: false,
                 scope: Default::default(),
                 visible_rows: 12,
             },
@@ -5328,18 +5323,11 @@ impl SystemUiState {
     }
 
     #[must_use]
-    pub fn monitor_layout_xrandr_args(&self) -> Option<Vec<String>> {
+    pub fn monitor_layout_entries(&self) -> Option<&[MonitorLayoutEntry]> {
         let Self::MonitorLayout { entries, .. } = self else {
             return None;
         };
-        let mut args = Vec::with_capacity(entries.len() * 4);
-        for entry in entries {
-            args.push("--output".into());
-            args.push(entry.name.clone());
-            args.push("--pos".into());
-            args.push(format!("{}x{}", entry.x, entry.y));
-        }
-        Some(args)
+        Some(entries)
     }
 
     pub fn monitor_layout_error(&mut self, error: impl Into<String>) {
@@ -7464,7 +7452,7 @@ fn monitor_layout_overlay(
         writeln!(out, "\n! {message}").expect("writing to a String cannot fail");
     }
     out.push_str(
-        "\nTab  target    [ / ]  reference    Arrow  attach side\nHome/End / PgUp/PgDn  jump target    Shift+Arrow  10px    Ctrl+Arrow  1px\nS / C / E  align start / center / end\nEnter / middle-click  apply with xrandr    Esc  cancel",
+        "\nTab  target    [ / ]  reference    Arrow  attach side\nHome/End / PgUp/PgDn  jump target    Shift+Arrow  10px    Ctrl+Arrow  1px\nS / C / E  align start / center / end\nEnter / middle-click  apply layout    Esc  cancel",
     );
     out
 }
@@ -14751,16 +14739,10 @@ Keywords=action-only;
             monitor("right", i32::MAX, i32::MAX, 100, 100),
         ]);
         assert_eq!(
-            state.monitor_layout_xrandr_args().unwrap(),
+            state.monitor_layout_entries().unwrap(),
             [
-                "--output",
-                "left",
-                "--pos",
-                "0x0",
-                "--output",
-                "right",
-                "--pos",
-                "2147483647x2147483647"
+                monitor("left", 0, 0, 100, 100),
+                monitor("right", i32::MAX, i32::MAX, 100, 100),
             ]
         );
         assert!(!state.overlay_text().is_empty());
@@ -14782,9 +14764,10 @@ Keywords=action-only;
             state.fine_tune_monitor(MonitorDirection::Below, i32::MAX);
             assert!(
                 state
-                    .monitor_layout_xrandr_args()
+                    .monitor_layout_entries()
                     .unwrap()
-                    .contains(&"0x0".into())
+                    .iter()
+                    .any(|output| (output.x, output.y) == (0, 0))
             );
             assert!(!state.overlay_text().is_empty());
         }
@@ -14808,9 +14791,10 @@ Keywords=action-only;
         state.place_monitor(MonitorDirection::Left);
 
         assert_eq!(
-            state.monitor_layout_xrandr_args().unwrap(),
+            state.monitor_layout_entries().unwrap(),
             [
-                "--output", "eDP-1", "--pos", "0x0", "--output", "HDMI-1", "--pos", "1920x0",
+                monitor("eDP-1", 0, 0, 1920, 1080),
+                monitor("HDMI-1", 1920, 0, 2560, 1440),
             ]
         );
     }
@@ -14869,9 +14853,10 @@ Keywords=action-only;
         state.fine_tune_monitor(MonitorDirection::Below, 1);
 
         assert_eq!(
-            state.monitor_layout_xrandr_args().unwrap(),
+            state.monitor_layout_entries().unwrap(),
             [
-                "--output", "eDP-1", "--pos", "2560x11", "--output", "HDMI-1", "--pos", "0x0",
+                monitor("eDP-1", 2560, 11, 1920, 1080),
+                monitor("HDMI-1", 0, 0, 2560, 1440),
             ]
         );
         assert!(state.overlay_text().contains("vertical offset +11 px"));
@@ -14888,9 +14873,10 @@ Keywords=action-only;
         state.align_monitor_center();
 
         assert_eq!(
-            state.monitor_layout_xrandr_args().unwrap(),
+            state.monitor_layout_entries().unwrap(),
             [
-                "--output", "eDP-1", "--pos", "2560x180", "--output", "HDMI-1", "--pos", "0x0",
+                monitor("eDP-1", 2560, 180, 1920, 1080),
+                monitor("HDMI-1", 0, 0, 2560, 1440),
             ]
         );
     }
@@ -14903,10 +14889,10 @@ Keywords=action-only;
         ]);
 
         state.place_monitor(MonitorDirection::Left);
-        let before = state.monitor_layout_xrandr_args();
+        let before = state.monitor_layout_entries().unwrap().to_vec();
         state.fine_tune_monitor(MonitorDirection::Left, 10);
 
-        assert_eq!(state.monitor_layout_xrandr_args(), before);
+        assert_eq!(state.monitor_layout_entries().unwrap(), before);
         assert!(state.overlay_text().contains("fine-tune with Up/Down"));
     }
 
@@ -14921,7 +14907,7 @@ Keywords=action-only;
         assert!(text.contains("DISPLAY LAYOUT"));
         assert!(text.contains(">  eDP-1"));
         assert!(text.contains(" * HDMI-1"));
-        assert!(text.contains("apply with xrandr"));
+        assert!(text.contains("apply layout"));
     }
 
     fn audio_device(id: &str, description: &str, is_default: bool) -> AudioDevice {

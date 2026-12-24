@@ -788,7 +788,7 @@ impl SolarSystemWallpaper {
         self.suspend_interaction();
     }
 }
-impl<C: CompositorConnection> Compositor<C> {
+impl CelestialWallpapers {
     pub(crate) fn solar_system_interactive(&self) -> bool {
         let a = &self.solar_system_wallpaper;
         let cfg = crate::config::CONFIG.load();
@@ -804,12 +804,6 @@ impl<C: CompositorConnection> Compositor<C> {
             && a.rendered
             && !a.presentations.is_empty()
             && a.layout_screen == (self.screen_w, self.screen_h)
-            && !self.overview_active
-            && !self.overview_closing
-            && !self.expose_active
-            && self.expose_entries.is_empty()
-            && self.genie_active.is_empty()
-            && !self.transition_active()
     }
     pub(crate) fn solar_system_begin_drag(&mut self, x: f64, y: f64) -> bool {
         self.solar_system_interactive() && self.solar_system_wallpaper.begin_drag([x, y])
@@ -897,11 +891,11 @@ impl<C: CompositorConnection> Compositor<C> {
 
     pub(super) fn prepare_solar_system_wallpaper(
         &mut self,
+        behavior: &crate::config::BehaviorConfig,
+        power: &mut impl FnMut() -> Option<bool>,
         occluders: &[(i32, i32, u32, u32)],
     ) -> bool {
         let now = Instant::now();
-        let cfg = crate::config::CONFIG.load();
-        let behavior = cfg.behavior();
         let a = &mut self.solar_system_wallpaper;
         let screen = (self.screen_w, self.screen_h);
         let canvases =
@@ -952,7 +946,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 if let Some(path) =
                     crate::backend::compositor_common::animated_wallpaper::resolve_earth_texture("")
                 {
-                    a.earth_pending = Some(Self::load_wallpaper_async(
+                    a.earth_pending = Some(wallpaper::load_wallpaper(
                         &path,
                         2048,
                         1024,
@@ -965,7 +959,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 if let Some(path) =
                     crate::backend::compositor_common::animated_wallpaper::resolve_cloud_texture()
                 {
-                    a.cloud_pending = Some(Self::load_wallpaper_async(
+                    a.cloud_pending = Some(wallpaper::load_wallpaper(
                         &path,
                         2048,
                         1024,
@@ -994,17 +988,14 @@ impl<C: CompositorConnection> Compositor<C> {
         if a.last_power_query
             .is_none_or(|last| now.saturating_duration_since(last) >= POWER_QUERY_INTERVAL)
         {
-            let powered = self.graphics.wallpaper_power_allows_animation() == Some(true);
+            let powered = power() == Some(true);
             changed |= a.powered != powered;
             a.powered = powered;
             a.last_power_query = Some(now);
         }
         let epoch = *a.epoch.get_or_insert(now);
         let spin_rate = if a.powered && !occluded {
-            crate::config::CONFIG
-                .load()
-                .behavior()
-                .wallpaper_solar_spin_speed
+            behavior.wallpaper_solar_spin_speed
         } else {
             0.0
         };
@@ -1043,16 +1034,17 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         a.frame_changed
     }
-    pub(super) fn draw_solar_system_wallpaper(&mut self, repair: Option<(i32, i32, i32, i32)>) {
-        let cache_ten_bit = procedural_wallpaper_cache::uses_ten_bit(
-            self.hdr_enabled,
-            self.hdr_output_10bit,
-            self.needs_postprocess() && self.postprocess_fbo.is_some(),
-        );
+    pub(super) fn draw_solar_system_wallpaper(
+        &mut self,
+        gl: &glow::Context,
+        quad_vao: glow::VertexArray,
+        cache_ten_bit: bool,
+        repair: Option<(i32, i32, i32, i32)>,
+    ) {
         let a = &mut self.solar_system_wallpaper;
         if !a.enabled || a.failed {
             unsafe {
-                a.cache.cleanup(&self.gl);
+                a.cache.cleanup(gl);
             }
             return;
         }
@@ -1060,9 +1052,8 @@ impl<C: CompositorConnection> Compositor<C> {
             return;
         }
         if a.texture_max_edge == 0 {
-            a.texture_max_edge = unsafe { self.gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }
-                .clamp(2, 16384) as u32
-                & !1;
+            a.texture_max_edge =
+                unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }.clamp(2, 16384) as u32 & !1;
         }
         // Adopt only on a full material frame, never on unrelated partial client damage.
         if a.frame_changed {
@@ -1089,17 +1080,17 @@ impl<C: CompositorConnection> Compositor<C> {
                             continue;
                         }
                         unsafe {
-                            self.gl.active_texture(glow::TEXTURE0);
+                            gl.active_texture(glow::TEXTURE0);
                         }
                         if let Some((texture, _, _)) =
-                            Self::upload_wallpaper_texture(&self.gl, &data)
+                            gl_material::upload_wallpaper_texture(gl, &data)
                         {
                             unsafe {
                                 procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                    &self.gl, texture,
+                                    gl, texture,
                                 );
                                 if let Some(previous) = a.planet_textures[index].replace(texture) {
-                                    self.gl.delete_texture(previous);
+                                    gl.delete_texture(previous);
                                 }
                             }
                             a.cache.invalidate();
@@ -1118,14 +1109,14 @@ impl<C: CompositorConnection> Compositor<C> {
                         a.earth_pending = None;
                         if data.width == data.height.saturating_mul(2) {
                             unsafe {
-                                self.gl.active_texture(glow::TEXTURE0);
+                                gl.active_texture(glow::TEXTURE0);
                             }
                             let uploaded =
-                                Self::upload_wallpaper_texture(&self.gl, &data).map(|v| v.0);
+                                gl_material::upload_wallpaper_texture(gl, &data).map(|v| v.0);
                             if let Some(texture) = uploaded
                                 && !unsafe {
                                     procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                        &self.gl, texture,
+                                        gl, texture,
                                     )
                                 }
                             {
@@ -1136,7 +1127,7 @@ impl<C: CompositorConnection> Compositor<C> {
                             if let Some(texture) = uploaded {
                                 if let Some(previous) = a.earth_texture.replace(texture) {
                                     unsafe {
-                                        self.gl.delete_texture(previous);
+                                        gl.delete_texture(previous);
                                     }
                                 }
                             }
@@ -1157,7 +1148,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     crate::backend::compositor_common::animated_wallpaper::resolve_earth_texture("")
                 {
                     let width = 5400.min(a.texture_max_edge);
-                    a.earth_pending = Some(Self::load_wallpaper_async(
+                    a.earth_pending = Some(wallpaper::load_wallpaper(
                         &path,
                         width,
                         width / 2,
@@ -1172,14 +1163,14 @@ impl<C: CompositorConnection> Compositor<C> {
                         a.cloud_pending = None;
                         if data.width == data.height.saturating_mul(2) {
                             unsafe {
-                                self.gl.active_texture(glow::TEXTURE0);
+                                gl.active_texture(glow::TEXTURE0);
                             }
                             a.cloud_texture =
-                                Self::upload_wallpaper_texture(&self.gl, &data).map(|v| v.0);
+                                gl_material::upload_wallpaper_texture(gl, &data).map(|v| v.0);
                             if let Some(texture) = a.cloud_texture
                                 && !unsafe {
                                     procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                        &self.gl, texture,
+                                        gl, texture,
                                     )
                                 }
                             {
@@ -1207,14 +1198,14 @@ impl<C: CompositorConnection> Compositor<C> {
                             }
                         } else if data.width == data.height.saturating_mul(2) {
                             unsafe {
-                                self.gl.active_texture(glow::TEXTURE0);
+                                gl.active_texture(glow::TEXTURE0);
                             }
                             a.sky_texture =
-                                Self::upload_wallpaper_texture(&self.gl, &data).map(|v| v.0);
+                                gl_material::upload_wallpaper_texture(gl, &data).map(|v| v.0);
                             if let Some(texture) = a.sky_texture
                                 && !unsafe {
                                     procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                        &self.gl, texture,
+                                        gl, texture,
                                     )
                                 }
                             {
@@ -1231,8 +1222,8 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         if a.program.is_none() {
             match unsafe {
-                Self::create_program(
-                    &self.gl,
+                gl_material::create_program(
+                    gl,
                     VERTEX,
                     &crate::backend::compositor_common::panorama::cosmic_shader_source(
                         include_str!("shaders/solar_system.frag"),
@@ -1243,47 +1234,40 @@ impl<C: CompositorConnection> Compositor<C> {
                     a.program = Some(unsafe {
                         SolarProgram {
                             program,
-                            resolution: self.gl.get_uniform_location(program, "resolution"),
-                            canvas_origin: self.gl.get_uniform_location(program, "canvas_origin"),
-                            ephemeris_enabled: self
-                                .gl
+                            resolution: gl.get_uniform_location(program, "resolution"),
+                            canvas_origin: gl.get_uniform_location(program, "canvas_origin"),
+                            ephemeris_enabled: gl
                                 .get_uniform_location(program, "ephemeris_enabled"),
-                            body_centers: self.gl.get_uniform_location(program, "body_centers[0]"),
-                            body_axes: self.gl.get_uniform_location(program, "body_axes[0]"),
-                            ellipse_centers: self
-                                .gl
-                                .get_uniform_location(program, "ellipse_centers[0]"),
-                            ellipse_u: self.gl.get_uniform_location(program, "ellipse_u[0]"),
-                            ellipse_v: self.gl.get_uniform_location(program, "ellipse_v[0]"),
-                            scientific: self.gl.get_uniform_location(program, "scientific_mode"),
-                            sky_scientific: self
-                                .gl
-                                .get_uniform_location(program, "cosmic_scientific"),
-                            focus_enabled: self.gl.get_uniform_location(program, "focus_enabled"),
-                            focused_body: self.gl.get_uniform_location(program, "focused_body"),
-                            eye: self.gl.get_uniform_location(program, "camera_eye"),
-                            basis: self.gl.get_uniform_location(program, "camera_basis"),
-                            basis_enabled: self
-                                .gl
-                                .get_uniform_location(program, "camera_basis_enabled"),
-                            focal: self.gl.get_uniform_location(program, "camera_focal"),
-                            phases: self.gl.get_uniform_location(program, "orbit_phase[0]"),
-                            surface: self.gl.get_uniform_location(program, "surface_phase"),
-                            spins: self.gl.get_uniform_location(program, "spin_phase[0]"),
-                            earth_map: self.gl.get_uniform_location(program, "earth_map"),
-                            earth_enabled: self.gl.get_uniform_location(program, "earth_enabled"),
-                            cloud_map: self.gl.get_uniform_location(program, "cloud_map"),
-                            cloud_enabled: self.gl.get_uniform_location(program, "cloud_enabled"),
-                            sky_map: self.gl.get_uniform_location(program, "sky_map"),
-                            sky_enabled: self.gl.get_uniform_location(program, "sky_enabled"),
+                            body_centers: gl.get_uniform_location(program, "body_centers[0]"),
+                            body_axes: gl.get_uniform_location(program, "body_axes[0]"),
+                            ellipse_centers: gl.get_uniform_location(program, "ellipse_centers[0]"),
+                            ellipse_u: gl.get_uniform_location(program, "ellipse_u[0]"),
+                            ellipse_v: gl.get_uniform_location(program, "ellipse_v[0]"),
+                            scientific: gl.get_uniform_location(program, "scientific_mode"),
+                            sky_scientific: gl.get_uniform_location(program, "cosmic_scientific"),
+                            focus_enabled: gl.get_uniform_location(program, "focus_enabled"),
+                            focused_body: gl.get_uniform_location(program, "focused_body"),
+                            eye: gl.get_uniform_location(program, "camera_eye"),
+                            basis: gl.get_uniform_location(program, "camera_basis"),
+                            basis_enabled: gl.get_uniform_location(program, "camera_basis_enabled"),
+                            focal: gl.get_uniform_location(program, "camera_focal"),
+                            phases: gl.get_uniform_location(program, "orbit_phase[0]"),
+                            surface: gl.get_uniform_location(program, "surface_phase"),
+                            spins: gl.get_uniform_location(program, "spin_phase[0]"),
+                            earth_map: gl.get_uniform_location(program, "earth_map"),
+                            earth_enabled: gl.get_uniform_location(program, "earth_enabled"),
+                            cloud_map: gl.get_uniform_location(program, "cloud_map"),
+                            cloud_enabled: gl.get_uniform_location(program, "cloud_enabled"),
+                            sky_map: gl.get_uniform_location(program, "sky_map"),
+                            sky_enabled: gl.get_uniform_location(program, "sky_enabled"),
                             planet_maps: std::array::from_fn(|i| {
-                                self.gl.get_uniform_location(
+                                gl.get_uniform_location(
                                     program,
                                     &format!("{}_map", PLANET_MAPS[i].0),
                                 )
                             }),
                             planet_enabled: std::array::from_fn(|i| {
-                                self.gl.get_uniform_location(
+                                gl.get_uniform_location(
                                     program,
                                     &format!("{}_enabled", PLANET_MAPS[i].0),
                                 )
@@ -1294,7 +1278,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 Err(error) => {
                     for texture in a.take_materials() {
                         unsafe {
-                            self.gl.delete_texture(texture);
+                            gl.delete_texture(texture);
                         }
                     }
                     a.failed = true;
@@ -1308,12 +1292,12 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         let cached = unsafe {
             a.cache
-                .ensure(&self.gl, self.screen_w, self.screen_h, cache_ten_bit)
+                .ensure(gl, self.screen_w, self.screen_h, cache_ten_bit)
         };
         if cached && a.cache.valid() {
             unsafe {
                 a.cache.present(
-                    &self.gl,
+                    gl,
                     a.canvases
                         .iter()
                         .enumerate()
@@ -1324,14 +1308,13 @@ impl<C: CompositorConnection> Compositor<C> {
             a.rendered = true;
             return;
         }
-        let cache_state = cached.then(|| unsafe { a.cache.begin(&self.gl) });
+        let cache_state = cached.then(|| unsafe { a.cache.begin(gl) });
         let active_repair = if cached { None } else { repair };
         let p = a.program.as_ref().unwrap();
         let (phases, surface) = scene_phases(a.sample_seconds);
         let geometry = a.ephemeris.as_ref();
         let mut presentations = Vec::with_capacity(a.canvases.len());
         unsafe {
-            let gl = &self.gl;
             gl.use_program(Some(p.program));
             gl.uniform_1_i32(p.basis_enabled.as_ref(), 1);
             gl.uniform_1_f32_slice(p.phases.as_ref(), &phases);
@@ -1383,7 +1366,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     i32::from(texture.is_some()),
                 );
             }
-            gl.bind_vertex_array(Some(self.quad_vao));
+            gl.bind_vertex_array(Some(quad_vao));
             gl.enable(glow::SCISSOR_TEST);
             for (index, entry) in a.canvases.iter().enumerate() {
                 if !a.visible_clips.get(index).copied().unwrap_or(true) {
@@ -1450,7 +1433,7 @@ impl<C: CompositorConnection> Compositor<C> {
             a.cache.finish();
             unsafe {
                 a.cache.present(
-                    &self.gl,
+                    gl,
                     a.canvases
                         .iter()
                         .enumerate()
@@ -1523,9 +1506,12 @@ mod tests {
         assert!(!a.has_hidden_clips());
         a.update_visibility(&[(100, 0, 100, 100)]);
         assert!(a.has_hidden_clips() && !a.fully_occluded());
-        let render = include_str!("render.rs");
-        assert!(render.contains("!self.astronomy_wallpaper.has_hidden_clips()"));
-        assert!(render.contains("!self.solar_system_wallpaper.has_hidden_clips()"));
+        let mut effects = CelestialWallpapers {
+            solar_system_wallpaper: a,
+            ..Default::default()
+        };
+        assert!(!effects.can_sample_wallpaper());
+        let a = &mut effects.solar_system_wallpaper;
         a.update_visibility(&[]);
         assert!(!a.has_hidden_clips());
         a.enabled = false;

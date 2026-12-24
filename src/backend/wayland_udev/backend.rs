@@ -1,6 +1,8 @@
 use crate::backend::wayland::state::JwmWaylandState;
 use crate::backend::wayland_dummy_ops::*;
-use crate::backend::wayland_key_ops::{UdevKeyOps, mods_from_smithay, pointer_button_detail};
+use crate::backend::wayland_key_ops::{
+    UdevKeyOps, mods_from_smithay, pointer_button_detail, pointer_button_mask,
+};
 use crate::backend::wayland_udev::color_management::ParametricParams;
 use crate::backend::wayland_udev::color_pipeline::ColorTransform;
 use crate::sync_ext::MutexExt;
@@ -9,20 +11,24 @@ use crate::sync_ext::MutexExt;
 pub(crate) mod fbo_presentation;
 #[path = "../udev_kms.rs"]
 mod kms;
+#[path = "surface_texture.rs"]
+mod surface_texture;
 use self::kms::KmsState;
 
 use super::compositor::{CompositorOutputTextureOwnership, WaylandCompositor};
-use super::output_management::proposed_output_framebuffer_size;
+use super::output_management::{position_changes, proposed_output_framebuffer_size};
 use crate::backend::api::{
     Backend, BackendDiagnostics, BackendEvent, Capabilities, ColorAllocator, CompositorAnnotation,
     CompositorBenchmark, CompositorControl, CompositorMedia, CompositorRect,
     CompositorWindowEffects, CompositorWorkspaceEffects, CursorProvider, DisplayControl,
     EventHandler, ExposeNavDirection, HitTarget, InputOps, KeyOps, MaximizeAxes, NetWmState,
-    OutputInfo, OutputOps, PropertyOps, RenderScheduler, ResizeEdge, ScreenInfo, SystemUiOverlay,
-    WindowOps, WindowType,
+    OutputConfigChange, OutputInfo, OutputOps, OutputPlacement, PropertyOps, RenderScheduler,
+    ResizeEdge, ScreenInfo, SystemUiOverlay, WindowOps, WindowType,
 };
 use crate::backend::common_define::{KeySym, Mods, OutputId, StdCursorKind, WindowId};
+use crate::backend::compositor_common::minimized_thumbnail::MinimizedSnapshot;
 use crate::backend::error::{BackendContextExt, BackendError, ErrorBoundary};
+use crate::backend::wayland::properties::is_shell_layer;
 use crate::config::{CONFIG, Config};
 
 use std::any::Any;
@@ -38,16 +44,10 @@ use std::time::{Duration, Instant};
 use smithay::reexports::drm;
 use smithay::reexports::drm::control::{ModeTypeFlags, connector};
 
-use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
 use smithay::backend::renderer::gles::GlesTexture;
 use smithay::backend::renderer::utils::{RendererSurfaceStateUserData, import_surface_tree};
-use smithay::backend::renderer::{
-    Bind, BufferType, Color32F, Offscreen, Renderer, Texture, buffer_has_alpha, buffer_type,
-};
-use smithay::utils::{Physical, Rectangle, Scale, Size, Transform};
+use smithay::backend::renderer::{BufferType, Renderer, Texture, buffer_has_alpha, buffer_type};
+use smithay::utils::Rectangle;
 use smithay::wayland::compositor::{
     RectangleKind, RegionAttributes, SurfaceAttributes, TraversalAction, get_children, with_states,
     with_surface_tree_downward,
@@ -55,6 +55,7 @@ use smithay::wayland::compositor::{
 use smithay::wayland::shell::xdg::SurfaceCachedState;
 use smithay::wayland::viewporter::ViewportCachedState;
 
+use super::xwayland_feedback::XWaylandFeedback;
 use smithay::backend::drm::{DrmNode, NodeType};
 use smithay::backend::input::{
     AbsolutePositionEvent, Event as InputEventExt, GestureBeginEvent as GestureBeginEventTrait,
@@ -69,7 +70,6 @@ use smithay::backend::session::Session;
 use smithay::backend::session::libseat::{LibSeatSession, LibSeatSessionNotifier};
 use smithay::backend::udev::{UdevBackend as SmithayUdevBackend, UdevEvent, primary_gpu};
 use smithay::desktop::layer_map_for_output;
-use smithay::desktop::utils::bbox_from_surface_tree;
 use smithay::input::keyboard::FilterResult;
 use smithay::input::pointer::{ButtonEvent, MotionEvent, RelativeMotionEvent};
 use smithay::reexports::calloop::channel::{self, Sender};
@@ -715,6 +715,14 @@ struct ButtonRoutes {
 }
 
 impl ButtonRoutes {
+    /// The WM's drag watchdog uses QueryPointer button bits. A modal
+    /// takeover changes delivery, but only the physical up ends the hold.
+    fn pressed_mask(&self) -> u16 {
+        self.buttons
+            .keys()
+            .fold(0, |mask, &code| mask | pointer_button_mask(code))
+    }
+
     fn cancel_delivered(&mut self) {
         for (&button, delivered) in &mut self.buttons {
             if std::mem::replace(delivered, false) {
@@ -776,6 +784,9 @@ fn reconcile_button_routes(state: &mut JwmWaylandState, shared: &Arc<Mutex<Share
     };
     if releases.is_empty() {
         return;
+    }
+    for code in &releases {
+        state.ime_pressed_buttons.remove(code);
     }
     if let Some(pointer) = state.seat.get_pointer() {
         let serial = SCOUNTER.next_serial();
@@ -1237,7 +1248,7 @@ impl InputOps for UdevInputOps {
         Ok((
             shared.pointer_x.floor() as i32,
             shared.pointer_y.floor() as i32,
-            shared.mods_state,
+            shared.mods_state | shared.button_routes.pressed_mask(),
             0,
         ))
     }
@@ -1266,18 +1277,8 @@ impl WaylandWindowOps {
 }
 
 impl WindowOps for WaylandWindowOps {
-    fn set_position(&self, _win: WindowId, _x: i32, _y: i32) -> Result<(), BackendError> {
-        unsafe {
-            self.with_state_mut(|state| {
-                if let Some(geo) = state.window_geometry.get_mut(&_win) {
-                    let bw = geo.border as i32;
-                    geo.x = _x + bw;
-                    geo.y = _y + bw;
-                }
-                state.needs_redraw = true;
-            });
-        }
-        self.request_flush();
+    fn set_position(&self, win: WindowId, x: i32, y: i32) -> Result<(), BackendError> {
+        unsafe { self.with_state_mut(|state| state.position_window(win, x, y)) };
         Ok(())
     }
 
@@ -1290,70 +1291,20 @@ impl WindowOps for WaylandWindowOps {
         h: u32,
         border: u32,
     ) -> Result<(), BackendError> {
-        unsafe {
-            self.with_state_mut(|state| {
-                crate::backend::wayland_udev::image_copy_capture::toplevel_capture_geometry_changing(state,win,w,h);
-                state.pending_initial_configure.remove(&win);
-                let bw = border as i32;
-                state.window_geometry.insert(
-                    win,
-                    crate::backend::api::Geometry {
-                        x: x + bw,
-                        y: y + bw,
-                        w,
-                        h,
-                        border,
-                    },
-                );
-                let choose_natural_size =
-                    state.is_dialog_like_toplevel(win) && w == 800 && h == 600;
-                let tiled = state.should_advertise_tiled(win);
-                if let Some(toplevel) = state.try_lookup_toplevel(win) {
-                    toplevel.with_pending_state(|s| {
-                        if choose_natural_size {
-                            s.size = None;
-                            JwmWaylandState::set_toplevel_tiled_state(s, false);
-                        } else {
-                            s.size = Some((w as i32, h as i32).into());
-                            JwmWaylandState::set_toplevel_tiled_state(s, tiled);
-                        }
-                    });
-                }
-                // Sends only real changes once the initial configure is out,
-                // but always pays a set/unset_maximized reply owed to the
-                // client, together with any state policy staged for it.
-                state.send_toplevel_configure(win, false);
-                if let Some(x11) = state.x11_surfaces.get(&win) {
-                    let bw = border as i32;
-                    let _ = x11.configure(Some(smithay::utils::Rectangle::new(
-                        (x + bw, y + bw).into(),
-                        (w as i32, h as i32).into(),
-                    )));
-                }
-                state.reconstrain_popups_for_toplevel(win);
-                state.needs_redraw = true;
-            });
-        }
-        self.request_flush();
+        let geometry = crate::backend::api::Geometry { x, y, w, h, border };
+        unsafe { self.with_state_mut(|state| state.configure_policy_window(win, geometry, false)) };
         Ok(())
     }
 
     fn set_decoration_style(
         &self,
         win: WindowId,
-        _border_width: u32,
+        border_width: u32,
         border_color: crate::backend::common_define::Pixel,
     ) -> Result<(), BackendError> {
         unsafe {
             self.with_state_mut(|state| {
-                // Convert Pixel (packed ARGB u32) to [f32; 4] RGBA for the renderer.
-                let raw = border_color.0;
-                let a = ((raw >> 24) & 0xFF) as f32 / 255.0;
-                let r = ((raw >> 16) & 0xFF) as f32 / 255.0;
-                let g = ((raw >> 8) & 0xFF) as f32 / 255.0;
-                let b = (raw & 0xFF) as f32 / 255.0;
-                state.window_border_color.insert(win, [r, g, b, a]);
-                state.needs_redraw = true;
+                state.set_policy_decoration(win, border_width, border_color);
             });
         }
         self.request_flush();
@@ -1381,48 +1332,25 @@ impl WindowOps for WaylandWindowOps {
     }
     fn close_window(
         &self,
-        _win: WindowId,
+        win: WindowId,
     ) -> Result<crate::backend::api::CloseResult, BackendError> {
-        unsafe {
-            self.with_state_mut(|state| {
-                if let Some(toplevel) = state.try_lookup_toplevel(_win) {
-                    toplevel.send_close();
-                } else if let Some(x11) = state.x11_surfaces.get(&_win) {
-                    let _ = x11.close();
-                }
-            });
-        }
-        self.request_flush();
-        Ok(crate::backend::api::CloseResult::Graceful)
+        unsafe { self.with_state_mut(|state| state.close_policy_window(win, false)) }
     }
-    fn set_input_focus(&self, _win: WindowId) -> Result<(), BackendError> {
-        unsafe {
-            self.with_state_mut(|state| {
-                let serial = SCOUNTER.next_serial();
-                if let Some(surface) = state.surface_for_window(_win) {
-                    // Don't focus surfaces belonging to the IME client — doing so
-                    // triggers deactivate_input_method and kills the candidate popup.
-                    if let Some(ref im_id) = state.im_client_id {
-                        if surface.id().same_client_as(im_id) {
-                            return;
-                        }
-                    }
-                    state.set_keyboard_focus(Some(surface), serial);
-                }
-            });
-        }
+    fn get_window_shaped(&self, win: WindowId) -> bool {
+        unsafe { self.with_state_mut(|state| state.bounding_shape(win).is_some()) }
+    }
+
+    fn supports_take_focus(&self, win: WindowId) -> Result<bool, BackendError> {
+        Ok(unsafe { self.with_state_mut(|state| state.x11_supports_take_focus(win)) })
+    }
+
+    fn set_input_focus(&self, win: WindowId) -> Result<(), BackendError> {
+        unsafe { self.with_state_mut(|state| state.focus_policy_window(Some(win))) };
         self.request_flush();
         Ok(())
     }
     fn set_input_focus_root(&self) -> Result<(), BackendError> {
-        unsafe {
-            self.with_state_mut(|state| {
-                let serial = SCOUNTER.next_serial();
-                if let Some(kbd) = state.seat.get_keyboard() {
-                    kbd.set_focus(state, None, serial);
-                }
-            });
-        }
+        unsafe { self.with_state_mut(|state| state.focus_policy_window(None)) };
         self.request_flush();
         Ok(())
     }
@@ -1464,29 +1392,20 @@ impl WindowOps for WaylandWindowOps {
     }
     fn kill_client(&self, win: WindowId) -> Result<(), BackendError> {
         unsafe {
-            self.with_state_mut(|state| {
-                if let Some(toplevel) = state.try_lookup_toplevel(win) {
-                    toplevel.send_close();
-                } else if let Some(x11) = state.x11_surfaces.get(&win) {
-                    let _ = x11.close();
-                }
-            });
+            self.with_state_mut(|state| state.close_policy_window(win, true))
+                .map(|_| ())
         }
-        self.request_flush();
-        Ok(())
     }
+    fn restack_windows(&self, windows: &[WindowId]) -> Result<(), BackendError> {
+        unsafe { self.with_state_mut(|state| state.restack_policy_windows(windows)) }
+    }
+
     fn apply_window_changes(
         &self,
-        _win: WindowId,
-        _changes: crate::backend::api::WindowChanges,
+        win: WindowId,
+        changes: crate::backend::api::WindowChanges,
     ) -> Result<(), BackendError> {
-        let current = self.get_geometry(_win)?;
-        let x = _changes.x.unwrap_or(current.x);
-        let y = _changes.y.unwrap_or(current.y);
-        let w = _changes.width.unwrap_or(current.w);
-        let h = _changes.height.unwrap_or(current.h);
-        let border = _changes.border_width.unwrap_or(current.border);
-        self.configure(_win, x, y, w, h, border)
+        unsafe { self.with_state_mut(|state| state.apply_policy_changes(win, changes, false)) }
     }
 }
 
@@ -1500,6 +1419,12 @@ struct WaylandPropertyOps {
 unsafe impl Send for WaylandPropertyOps {}
 
 impl WaylandPropertyOps {
+    fn with_property_state<R>(&self, f: impl FnOnce(&JwmWaylandState) -> R) -> R {
+        // Same event-thread-only state as window_ops. Property reads and
+        // XWM publications need no mutable borrow of the Wayland state.
+        unsafe { f(&*self.state.0) }
+    }
+
     unsafe fn with_state_mut<R>(&self, f: impl FnOnce(&mut JwmWaylandState) -> R) -> R {
         unsafe { f(&mut *self.state.0) }
     }
@@ -1511,81 +1436,12 @@ impl WaylandPropertyOps {
     }
 }
 
-fn is_shell_layer(has_layer_role: bool, names: &[&str]) -> bool {
-    has_layer_role && names.iter().any(|name| name.starts_with("jwm-shell-"))
-}
-
 impl PropertyOps for WaylandPropertyOps {
     fn is_explicit_native_modeless_dialog(&self, win: WindowId) -> bool {
         unsafe { self.with_state_mut(|state| state.is_explicit_native_modeless_dialog(win)) }
     }
 
-    fn get_title(&self, win: WindowId) -> String {
-        unsafe { self.with_state_mut(|state| state.window_title.get(&win).cloned()) }
-            .unwrap_or_else(|| "Wayland Window".to_string())
-    }
-
-    fn get_class(&self, win: WindowId) -> (String, String) {
-        let app_id = unsafe { self.with_state_mut(|state| state.window_app_id.get(&win).cloned()) }
-            .unwrap_or_default();
-        (app_id.clone(), app_id)
-    }
-
-    fn get_window_types(&self, win: WindowId) -> Vec<WindowType> {
-        // Best-effort classification so JWM can treat status bars/docks correctly.
-        // For layer-shell surfaces, exclusive_zone is the canonical hint.
-        let (title, app_id, layer_info, is_dialog_like) = unsafe {
-            self.with_state_mut(|state| {
-                (
-                    state.window_title.get(&win).cloned().unwrap_or_default(),
-                    state.window_app_id.get(&win).cloned().unwrap_or_default(),
-                    state.window_layer_info.get(&win).copied(),
-                    state.is_dialog_like_toplevel(win),
-                )
-            })
-        };
-
-        if is_dialog_like {
-            return vec![WindowType::Dialog];
-        }
-
-        // Auto-hidden shell panels and their edge sensors deliberately own
-        // no exclusive zone. They remain layer-shell docks, never ordinary
-        // application windows in tiling or the task inventory.
-        if is_shell_layer(layer_info.is_some(), &[&title, &app_id]) {
-            return vec![crate::backend::api::WindowType::Dock];
-        }
-
-        if let Some(info) = layer_info {
-            if info.exclusive_zone != 0 {
-                return vec![WindowType::Dock];
-            }
-            let anchored =
-                info.anchor_top || info.anchor_bottom || info.anchor_left || info.anchor_right;
-            if info.anchor_top && info.anchor_bottom && info.anchor_left && info.anchor_right {
-                return vec![WindowType::Desktop];
-            }
-            if anchored {
-                return vec![WindowType::Notification];
-            }
-            return vec![WindowType::Dialog];
-        }
-
-        let cfg = crate::config::CONFIG.load();
-        let bar_name = cfg.status_bar_name();
-        if !bar_name.is_empty() && (app_id == bar_name || title == bar_name) {
-            return vec![WindowType::Dock];
-        }
-
-        vec![WindowType::Normal]
-    }
-
-    fn get_layer_surface_info(
-        &self,
-        win: WindowId,
-    ) -> Option<crate::backend::api::LayerSurfaceInfo> {
-        unsafe { self.with_state_mut(|state| state.window_layer_info.get(&win).copied()) }
-    }
+    crate::backend::wayland::properties::delegate_surface_properties!();
 
     fn set_net_wm_state_flag(
         &self,
@@ -1621,53 +1477,8 @@ impl PropertyOps for WaylandPropertyOps {
         Ok(())
     }
 
-    fn transient_for(&self, _win: WindowId) -> Option<WindowId> {
-        unsafe {
-            self.with_state_mut(|state| {
-                // Wayland xdg toplevel parent
-                if let Some(toplevel) = state.toplevels.get(&_win) {
-                    if let Some(parent_surface) = toplevel.parent() {
-                        return state.surface_to_window.get(&parent_surface.id()).copied();
-                    }
-                }
-                // X11 transient_for – not directly exposed via Smithay X11Surface API,
-                // but X11 windows rarely need this in JWM's tiling model.
-                None
-            })
-        }
-    }
-
-    fn get_wm_hints(&self, _win: WindowId) -> Option<crate::backend::api::WmHints> {
-        None
-    }
-
-    fn set_urgent_hint(&self, _win: WindowId, _urgent: bool) -> Result<(), BackendError> {
-        Ok(())
-    }
-
-    fn fetch_normal_hints(
-        &self,
-        _win: WindowId,
-    ) -> Result<Option<crate::backend::api::NormalHints>, BackendError> {
-        Ok(None)
-    }
-
-    fn set_window_strut_top(
-        &self,
-        _win: WindowId,
-        _top: u32,
-        _start_x: u32,
-        _end_x: u32,
-    ) -> Result<(), BackendError> {
-        Ok(())
-    }
-
-    fn set_window_type_dock(&self, _win: WindowId) -> Result<(), BackendError> {
-        Ok(())
-    }
-
-    fn clear_window_strut(&self, _win: WindowId) -> Result<(), BackendError> {
-        Ok(())
+    fn send_ping(&self, win: WindowId, timestamp: u32) -> Result<bool, BackendError> {
+        unsafe { self.with_state_mut(|state| state.ping_client(win, timestamp)) }
     }
 
     fn get_wm_state(&self, win: WindowId) -> Result<i64, BackendError> {
@@ -1692,51 +1503,15 @@ impl PropertyOps for WaylandPropertyOps {
     }
 
     fn set_wm_state(&self, win: WindowId, state: i64) -> Result<(), BackendError> {
-        use crate::backend::api::ICCCM_ICONIC_STATE;
-        // Map ICCCM Iconic ↔ Normal onto smithay's `_NET_WM_STATE_HIDDEN` so
-        // XWayland clients see the same lifecycle as native X11 minimize.
-        let iconic = state == i64::from(ICCCM_ICONIC_STATE);
-        unsafe {
-            self.with_state_mut(|wayland_state| {
-                if let Some(x11) = wayland_state.x11_surfaces.get(&win) {
-                    let _ = x11.set_hidden(iconic);
-                }
-                wayland_state.update_foreign_toplevel_net_state(win, NetWmState::Hidden, iconic);
-            });
-        }
-        self.request_flush();
-        Ok(())
-    }
-
-    fn set_client_info_props(
-        &self,
-        _win: WindowId,
-        _tags: u32,
-        _monitor_num: u32,
-    ) -> Result<(), BackendError> {
-        Ok(())
+        self.set_net_wm_state_flag(
+            win,
+            NetWmState::Hidden,
+            state == i64::from(crate::backend::api::ICCCM_ICONIC_STATE),
+        )
     }
 
     fn get_window_pid(&self, win: WindowId) -> Option<u32> {
         unsafe { self.with_state_mut(|state| state.get_window_pid(win)) }
-    }
-
-    fn get_motif_hints(&self, win: WindowId) -> Option<crate::backend::api::MotifWmHints> {
-        unsafe {
-            self.with_state_mut(|state| {
-                state
-                    .x11_surfaces
-                    .get(&win)
-                    .map(|surface| {
-                        JwmWaylandState::motif_wm_hints_from_smithay(&surface.motif_hints())
-                    })
-                    // Only report Motif hints when the decorations flag is set
-                    // (or any flag is set). An all-default `MwmHints` means the
-                    // property was never written — matching X11 backends that
-                    // return `None` when the atom is absent.
-                    .filter(|hints| hints.flags != 0)
-            })
-        }
     }
 }
 
@@ -1745,6 +1520,12 @@ struct CompositorDesiredState {
     monitors: Vec<(u32, i32, i32, u32, u32, u32)>,
     monitor_identities: Vec<u64>,
     minimized_windows: HashSet<u64>,
+    // Only the physical X11 frame depends on the currently installed
+    // compositor. A hidden window can stay managed across an EGL rebuild.
+    pending_iconify: HashSet<WindowId>,
+    // Arc-backed CPU owners keep pixels alive across GPU resets until a
+    // checked frame remap succeeds. The cache shares the same allocation.
+    iconic_frames: HashMap<WindowId, MinimizedSnapshot>,
     dock_targets: HashMap<u64, CompositorRect>,
     // Policy snapshots outlive GPU owners, including failed reconstruction.
     system_ui: Option<SystemUiOverlay>,
@@ -1809,6 +1590,9 @@ impl CompositorDesiredState {
     fn retire_window(&mut self, window_id: u64) {
         self.minimized_windows.remove(&window_id);
         self.dock_targets.remove(&window_id);
+        let win = WindowId::from_raw(window_id);
+        self.pending_iconify.remove(&win);
+        self.iconic_frames.remove(&win);
     }
 }
 
@@ -1948,7 +1732,6 @@ pub struct UdevBackend {
     output_ops: Box<dyn OutputOps>,
     key_ops: Box<dyn KeyOps>,
     cursor_provider: Box<dyn CursorProvider>,
-    color_allocator: Box<dyn ColorAllocator>,
 
     compositor: Option<WaylandCompositor>,
     deferred_fbo_presentation: Option<fbo_presentation::Prepared>,
@@ -1975,7 +1758,7 @@ pub struct UdevBackend {
 
     // Reusable per-frame scratch buffers (cleared+refilled each frame) to avoid
     // heap allocations in compositor_render_frame.
-    scratch_tex_updates: Vec<(u64, GlesTexture, u32, u32, bool, bool, [f32; 4])>,
+    scratch_tex_updates: Vec<surface_texture::TextureUpdate>,
     scratch_texture_scene: Vec<(u64, i32, i32, u32, u32)>,
     scratch_full_scene: Vec<(u64, i32, i32, u32, u32)>,
 
@@ -1983,7 +1766,7 @@ pub struct UdevBackend {
     // (e.g. Electron/CEF apps like feishu) into a single texture. Persisted
     // across frames and reused while the window size is unchanged. Tuple is
     // (texture, width, height).
-    offscreen_window_textures: HashMap<u64, (GlesTexture, u32, u32)>,
+    offscreen_window_textures: surface_texture::OffscreenCache,
 
     /// Retry state for one-shot imports of minimized clients that are absent
     /// from the drawable scene. Normal visible-window imports never consult
@@ -2273,6 +2056,7 @@ impl UdevBackend {
             .copied()
             .collect::<Vec<_>>();
         minimized_windows.sort_unstable();
+        let outputs = self.output_ops.enumerate_outputs();
 
         let Some(compositor) = self.compositor.as_mut() else {
             return;
@@ -2281,6 +2065,9 @@ impl UdevBackend {
         compositor.set_system_ui(self.compositor_desired.system_ui.clone());
         compositor.set_monitor_identities(&self.compositor_desired.monitor_identities);
         compositor.set_monitors(&monitors);
+        compositor
+            .celestial
+            .set_astronomy_output_identities(&outputs);
         compositor.apply_per_monitor_refresh_rates(&refresh_rates);
         // Recreated compositors have no trustworthy live source geometry.
         // Publish addressable targets first, then adopt minimized markers
@@ -2292,6 +2079,84 @@ impl UdevBackend {
         for window_id in minimized_windows {
             compositor.ensure_minimized_window_visual(window_id);
         }
+    }
+
+    /// A real compositor pass either admitted the current generation or
+    /// left the client parked. A discarded color plan needs a live source
+    /// for recapture, even when the frame was previously iconified.
+    fn service_xwayland_iconify(&mut self) {
+        let Some(compositor) = self.compositor.as_mut() else {
+            return;
+        };
+        for (id, generation) in compositor.take_invalidated_iconic() {
+            let win = WindowId::from_raw(id);
+            if self
+                .compositor_desired
+                .iconic_frames
+                .get(&win)
+                .is_some_and(|snapshot| snapshot.generation() == generation)
+            {
+                match self.compositor_cancel_window_iconify(win) {
+                    Ok(()) => {
+                        self.compositor_desired.pending_iconify.insert(win);
+                        if let Some(compositor) = self.compositor.as_mut() {
+                            compositor.request_iconic_snapshot(id);
+                        }
+                    }
+                    Err(error) => log::warn!("[xwayland] remapping {win:?} for recapture: {error}"),
+                }
+            }
+        }
+        let desired = &mut self.compositor_desired;
+        let Some(compositor) = self
+            .compositor
+            .as_mut()
+            .filter(|_| !desired.pending_iconify.is_empty())
+        else {
+            return;
+        };
+        desired.pending_iconify.retain(|&win| {
+            let Some(surface) = self.state.x11_surfaces.get(&win) else {
+                return false;
+            };
+            if !desired.minimized_windows.contains(&win.raw()) || !surface.is_hidden() {
+                return false;
+            }
+            let Some(snapshot) = compositor.reserve_iconic_snapshot(win.raw()) else {
+                return true;
+            };
+            match surface.set_frame_iconified(true) {
+                Ok(true) => {
+                    desired.iconic_frames.insert(win, snapshot);
+                }
+                result => {
+                    compositor.release_iconic_snapshot(win.raw(), snapshot.generation());
+                    log::warn!("[xwayland] could not hide frame for {win:?}: {result:?}");
+                }
+            }
+            false
+        });
+    }
+
+    // A runtime disable or KMS rebuild will destroy the snapshot cache.
+    // Restore the parked frames first, then rearm capture on the next GPU.
+    fn remap_iconic_frames(&mut self) -> Result<(), BackendError> {
+        let frames = self
+            .compositor_desired
+            .iconic_frames
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let mut failure = None;
+        for win in frames {
+            match self.compositor_cancel_window_iconify(win) {
+                Ok(()) => {
+                    self.compositor_desired.pending_iconify.insert(win);
+                }
+                Err(error) => failure = Some(error),
+            }
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     fn retire_queued_compositor_dead_windows(&mut self) {
@@ -2322,6 +2187,8 @@ impl UdevBackend {
         );
         if let Some(kms) = self.kms.as_ref() {
             let signal = self.event_loop.get_signal();
+            compositor.waterlily.set_event_loop_signal(signal.clone());
+            compositor.waterlily.bind();
             let result = kms
                 .borrow_mut()
                 .with_renderer(|gl| unsafe { compositor.initialize_desktop_visual(gl, signal) });
@@ -2412,6 +2279,7 @@ impl UdevBackend {
             if self.state.output_power.sync(std::iter::empty()) {
                 self.request_flush();
             }
+            self.state.reconcile_layer_outputs(&previous_outputs);
             self.state.refresh_output_dependent_state();
             if stop_capture_sessions_of_departed_outputs(&previous_outputs, &self.state.outputs) {
                 self.request_flush();
@@ -2420,6 +2288,7 @@ impl UdevBackend {
         };
 
         self.state.outputs = kms.borrow().outputs();
+        self.state.reconcile_layer_outputs(&previous_outputs);
         self.state.gamma_sizes = kms.borrow_mut().gamma_sizes().into_iter().collect();
         if self
             .state
@@ -2508,6 +2377,299 @@ impl UdevBackend {
             .set_capture_counters(self.state.capture_counters.clone());
     }
 
+    /// One transaction for the local layout editor and wlr-output-management.
+    /// Protocol acknowledgements remain in the event arm so a local edit can
+    /// never consume another client's pending reply.
+    fn apply_output_configuration(
+        &mut self,
+        changes: Vec<OutputConfigChange>,
+    ) -> Result<(), BackendError> {
+        let mut all_ok = true;
+        self.output_management_tx_seq = self.output_management_tx_seq.saturating_add(1);
+        let tx_id = self.output_management_tx_seq;
+        let requested_at_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let soft_disabled_before = self.state.soft_disabled_outputs.clone();
+        let outputs_before =
+            output_management_snapshot(&self.shared.lock_safe().outputs, &soft_disabled_before);
+        let mut failed_outputs = Vec::new();
+        let mut output_mutation_attempted = false;
+        let mut touched_outputs = Vec::new();
+        let mut configuration_before = None;
+        // Prepare the complete GL chain before the first DRM or
+        // advertised-state mutation. The existing explicit
+        // modeset opt-in gates physical envelope changes too.
+        let mut planned_framebuffer_size = None;
+        if let (Some(compositor), Some(kms)) = (self.compositor.as_mut(), self.kms.as_ref()) {
+            let preflight = {
+                let kms = kms.borrow();
+                let current_size = kms.total_screen_size();
+                let current_layout = kms
+                    .outputs()
+                    .into_iter()
+                    .map(|output| {
+                        let mode = output.current_mode().ok_or_else(|| format!(
+                        "cannot validate framebuffer envelope: output '{}' has no current mode",
+                        output.name()
+                    ))?;
+                        let location = output.current_location();
+                        Ok((
+                            output.name(),
+                            (location.x, location.y),
+                            (mode.size.w, mode.size.h),
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>();
+                current_layout.and_then(|layout| {
+                    let proposed = proposed_output_framebuffer_size(&layout, &changes)?;
+                    if proposed != current_size && !crate::config::CONFIG.load().behavior().wlr_output_mgmt_allow_modeset {
+                        return Err("framebuffer envelope resize requires behavior.wlr_output_mgmt_allow_modeset=true".into());
+                    }
+                    Ok(proposed)
+                })
+            };
+            let prepared = preflight.and_then(|(width, height)| {
+                kms.borrow_mut()
+                    .with_renderer(|gl| unsafe { compositor.prepare_resize(gl, width, height) })
+                    .map_err(|error| format!("cannot prepare output GL context: {error:?}"))??;
+                planned_framebuffer_size = Some((width, height));
+                Ok(())
+            });
+            if let Err(error) = prepared {
+                let mut failure = output_management_failure("*", error);
+                failure.field = Some("layout_extent".into());
+                failed_outputs.push(failure);
+                all_ok = false;
+            }
+        }
+
+        // Capture all requested outputs after the allocation/
+        // extent preflight but before the first DPMS, modeset,
+        // or advertised-state mutation. A snapshot failure is
+        // therefore a side-effect-free transaction rejection.
+        if all_ok {
+            if let Some(ref kms) = self.kms {
+                let output_names: Vec<_> =
+                    changes.iter().map(|change| change.name.clone()).collect();
+                match kms.borrow().snapshot_output_configuration(&output_names) {
+                    Ok(snapshot) => configuration_before = Some(snapshot),
+                    Err(error) => {
+                        log::warn!("[output-mgmt] transaction {tx_id} snapshot failed: {error}");
+                        failed_outputs.push(output_management_failure("*", error));
+                        all_ok = false;
+                    }
+                }
+            } else {
+                failed_outputs.push(output_management_failure(
+                    "*",
+                    "no KMS backend available".into(),
+                ));
+                all_ok = false;
+            }
+        }
+
+        if all_ok && let Some(ref kms) = self.kms {
+            let mut kms = kms.borrow_mut();
+            for change in &changes {
+                output_mutation_attempted = true;
+                touched_outputs.push(change.name.clone());
+                if !change.enabled {
+                    // Keep the DrmOutput object for a later
+                    // re-enable, but physically blank the CRTC.
+                    // Merely skipping submission would leave a
+                    // frozen common-linear buffer visible after
+                    // its LUT/CTM had been removed.
+                    log::info!("[output-mgmt] soft-disabling output '{}'", change.name);
+                    let result = kms
+                        .output_index_by_name(&change.name)
+                        .ok_or_else(|| format!("unknown output '{}'", change.name))
+                        .and_then(|index| {
+                            kms.set_dpms_for_output(index, false, self.state.color_manager.as_ref())
+                        });
+                    if let Err(error) = result {
+                        log::warn!("[output-mgmt] '{}': {error}", change.name);
+                        failed_outputs.push(output_management_failure(change.name.clone(), error));
+                        all_ok = false;
+                        break;
+                    } else {
+                        self.state.soft_disabled_outputs.insert(change.name.clone());
+                    }
+                    continue;
+                }
+                // Re-enabling powers the retained DrmOutput on
+                // before applying its requested geometry.
+                let was_soft_disabled = self.state.soft_disabled_outputs.remove(&change.name);
+                if was_soft_disabled {
+                    let result = kms
+                        .output_index_by_name(&change.name)
+                        .ok_or_else(|| format!("unknown output '{}'", change.name))
+                        .and_then(|index| {
+                            kms.set_dpms_for_output(index, true, self.state.color_manager.as_ref())
+                        });
+                    if let Err(error) = result {
+                        log::warn!("[output-mgmt] '{}': {error}", change.name);
+                        failed_outputs.push(output_management_failure(change.name.clone(), error));
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if let Err(e) = kms
+                    .configure_output(
+                        &change.name,
+                        change.mode,
+                        change.position,
+                        change.transform,
+                        change.scale,
+                    )
+                    .backend_context("wayland-udev", ErrorBoundary::Device, "configure output")
+                {
+                    log::warn!("[output-mgmt] '{}': {e}", change.name);
+                    let mut failure = output_management_failure(change.name.clone(), e.to_string());
+                    if let Some((w, h, refresh)) = change.mode {
+                        failure.requested_value = Some(format!("{w}x{h}@{refresh}"));
+                    } else if let Some(scale) = change.scale {
+                        failure.requested_value = Some(scale.to_string());
+                    } else if let Some(transform) = change.transform {
+                        failure.requested_value = Some(transform.to_string());
+                    }
+                    failed_outputs.push(failure);
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        // A successfully applied topology must match the plan
+        // before storage publication. Context acquisition or a
+        // stale candidate is a transaction failure, and uses
+        // the same reverse KMS rollback as modeset failure.
+        if all_ok
+            && let (Some(compositor), Some(kms), Some(expected)) = (
+                self.compositor.as_mut(),
+                self.kms.as_ref(),
+                planned_framebuffer_size,
+            )
+        {
+            let actual = kms.borrow().total_screen_size();
+            let installed = if actual != expected {
+                Err(format!(
+                    "output topology changed during transaction: expected {expected:?}, observed {actual:?}"
+                ))
+            } else {
+                kms.borrow_mut()
+                    .with_renderer(|gl| unsafe { compositor.commit_prepared_resize(gl) })
+                    .map_err(|error| format!("cannot publish prepared output targets: {error:?}"))
+                    .and_then(|result| result)
+            };
+            if let Err(error) = installed {
+                failed_outputs.push(output_management_failure("*", error));
+                all_ok = false;
+            }
+        }
+        if !all_ok
+            && let (Some(compositor), Some(kms)) = (self.compositor.as_mut(), self.kms.as_ref())
+        {
+            // If context acquisition itself fails the candidate
+            // remains owned by the compositor for later cleanup.
+            if let Err(error) = kms
+                .borrow_mut()
+                .with_renderer(|gl| unsafe { compositor.discard_prepared_resize(gl) })
+            {
+                log::warn!("[output-mgmt] candidate cleanup deferred: {error:?}");
+            }
+        }
+        let mut rollback_attempted = false;
+        let mut rollback_succeeded = true;
+        let mut rollback_reason = None;
+        if !all_ok && output_mutation_attempted {
+            rollback_attempted = true;
+            self.state.soft_disabled_outputs = soft_disabled_before;
+            match (self.kms.as_ref(), configuration_before.as_ref()) {
+                (Some(kms), Some(snapshot)) => {
+                    match kms.borrow_mut().rollback_output_configuration(
+                        snapshot,
+                        &touched_outputs,
+                        self.state.color_manager.as_ref(),
+                    ) {
+                        Ok(restored) => {
+                            rollback_reason = Some(format!(
+                                "restored soft-disabled membership and mode/refresh/position/scale/transform/DPMS for {restored} touched output(s) in reverse order"
+                            ));
+                        }
+                        Err(error) => {
+                            rollback_succeeded = false;
+                            rollback_reason = Some(format!(
+                                "restored soft-disabled membership; KMS rollback incomplete: {error}"
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    rollback_succeeded = false;
+                    rollback_reason = Some(
+                        "restored soft-disabled membership; pre-mutation KMS snapshot unavailable"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if rollback_attempted && !rollback_succeeded {
+            log::warn!(
+                "[output-mgmt] transaction {tx_id} rollback failed: {:?}",
+                rollback_reason
+            );
+        }
+        // Refresh advertised outputs, publish the resulting
+        // layout to policy and trigger a relayout.
+        self.sync_wayland_state_from_kms(true);
+        let layout_changed = self.publish_kms_output_layout();
+        if rollback_attempted || layout_changed {
+            // A rollback may restore the same advertised
+            // geometry after briefly retiring a scanout.
+            self.state.invalidate_presentation_generation();
+        }
+        let outputs_after = output_management_snapshot(
+            &self.shared.lock_safe().outputs,
+            &self.state.soft_disabled_outputs,
+        );
+        let result = if all_ok {
+            Ok(())
+        } else {
+            let reason = failed_outputs
+                .first()
+                .map_or("Display configuration failed", |failure| {
+                    failure.reason.as_str()
+                });
+            let message = if rollback_attempted && !rollback_succeeded {
+                format!("Display rollback incomplete. {reason}")
+            } else {
+                reason.to_owned()
+            };
+            Err(BackendError::Message(message))
+        };
+        self.last_output_management_tx =
+            Some(crate::backend::api::OutputManagementTransactionStatus {
+                id: tx_id,
+                requested_at_unix_ms,
+                success: all_ok,
+                changes,
+                outputs_before,
+                outputs_after,
+                failed_outputs,
+                rollback_attempted,
+                rollback_succeeded,
+                rollback_reason,
+            });
+        self.state.needs_redraw = true;
+        self.state
+            .pending_events
+            .lock_safe()
+            .push_back(BackendEvent::ScreenLayoutChanged);
+        result
+    }
+
     /// Publish the layout KMS now scans out to the WM-facing output list and
     /// queue the per-output events policy needs for it. Returns whether
     /// anything policy sees changed; the caller then owes a
@@ -2537,6 +2699,7 @@ impl UdevBackend {
         }
         self.pending_events.lock_safe().extend(events);
         sync_output_rects(&mut self.state, &self.shared);
+        self.state.sync_layer_visibility();
         if let Some(grab_win) = self.state.popup_grab_toplevel {
             self.state.reconstrain_popups_for_toplevel(grab_win);
         }
@@ -2604,6 +2767,9 @@ impl UdevBackend {
             .begin_rebuild(self.compositor.is_some())
         {
             return true;
+        }
+        if let Err(error) = self.remap_iconic_frames() {
+            log::warn!("[xwayland] remapping before KMS rebuild failed: {error}");
         }
         let benchmark = self.compositor.take().map(|mut old| old.take_benchmark());
         self.publish_toast_hit_rects();
@@ -2733,6 +2899,7 @@ impl UdevBackend {
             self.request_flush();
         }
         sync_output_rects(&mut self.state, &self.shared);
+        self.state.sync_layer_visibility();
         if let Some(grab_win) = self.state.popup_grab_toplevel {
             self.state.reconstrain_popups_for_toplevel(grab_win);
         }
@@ -3172,9 +3339,11 @@ impl UdevBackend {
             .map_err(|e| BackendError::Message(format!("XWayland spawn failed: {e}")))?;
 
             let xwayland_environment = child_environment.clone();
+            xwayland_environment.remove("DISPLAY");
             let xw_client = xwayland_client.clone();
             let loop_handle = event_loop.handle();
             let xw_loop_handle = loop_handle.clone();
+            let xw_signal = event_loop.get_signal();
             loop_handle
                 .insert_source(xwayland, move |event, _, wl_state| {
                     match event {
@@ -3183,9 +3352,6 @@ impl UdevBackend {
                             display_number,
                         } => {
                             log::info!("[xwayland] ready on DISPLAY=:{display_number}");
-                            // SAFETY: single-threaded backend, set once.
-                            xwayland_environment.set("DISPLAY", format!(":{display_number}"));
-                            sync_env_import(&["DISPLAY"], &xwayland_environment);
                             // `start_wm` requires `D: XwmHandler + XWaylandShellHandler + SeatHandler`.
                             // Our `JwmWaylandState` implements all three.
                             let dh = wl_state.display_handle.clone();
@@ -3197,7 +3363,19 @@ impl UdevBackend {
                             ) {
                                 Ok(wm) => {
                                     log::info!("[xwayland] X11Wm started");
-                                    wl_state.x11_wm = Some(wm);
+                                    if crate::backend::x11_frame_sync::FrameSync::enabled() {
+                                        wl_state.x11_feedback = XWaylandFeedback::start(
+                                            &wm,
+                                            display_number,
+                                            xw_signal.clone(),
+                                        );
+                                    }
+                                    wl_state.publish_xwayland(
+                                        wm,
+                                        &xwayland_environment,
+                                        format!(":{display_number}"),
+                                    );
+                                    sync_env_import(&["DISPLAY"], &xwayland_environment);
                                 }
                                 Err(e) => {
                                     log::error!("[xwayland] X11Wm::start_wm failed: {e:?}");
@@ -3404,10 +3582,11 @@ impl UdevBackend {
                 .insert_source(libinput_backend, move |event, _, state| {
                     crate::backend::wayland_udev::remote_keyboard::revoke(state, crate::backend::wayland_udev::remote_keyboard::LOCAL);
                     reconcile_touch_routes(state, &shared);
-                    let (gesture_modal, wm_swipe_allowed) = {
+                    let (gesture_modal, wm_swipe_allowed, session_active) = {
                         let s = shared.lock_safe();
                         (!s.session_active || (!state.session_locked && (s.screenshot_grab_active || s.system_ui_grab_active)),
-                        !state.session_locked && s.allows_wm_swipe(state.gesture_swipe_id, state.gesture_swipe.fingers))
+                        !state.session_locked && s.allows_wm_swipe(state.gesture_swipe_id, state.gesture_swipe.fingers),
+                        s.session_active)
                     };
                     if gesture_modal && !wm_swipe_allowed { cancel_native_swipe(state); }
                     // Notify idle tracker on any input activity
@@ -3417,6 +3596,8 @@ impl UdevBackend {
                         | InputEvent::PointerMotionAbsolute { .. }
                         | InputEvent::PointerButton { .. }
                         | InputEvent::PointerAxis { .. }) {
+                        state.pending_pointer_dispatch =
+                            (session_active && !state.session_locked).then_some(state.last_input);
                         // Validate the old position before motion: an ordinary
                         // leave stays resumable; a scene change revokes first.
                         refresh_viewer_handoff_pointer_input(state);
@@ -3467,30 +3648,15 @@ impl UdevBackend {
                             }
                             state.pointer_location = location;
 
-                            // If a popup grab is active, leaving the grab area dismisses the popups.
-                            if let Some(grab_win) = state.popup_grab_toplevel {
-                                if let Some(area) = state.popup_grab_area(grab_win) {
-                                    let px = location.x.round() as i32;
-                                    let py = location.y.round() as i32;
-                                    let inside = px >= area.loc.x
-                                        && py >= area.loc.y
-                                        && px < area.loc.x + area.size.w
-                                        && py < area.loc.y + area.size.h;
-                                    if !inside {
-                                        state.dismiss_popups_for_toplevel(grab_win);
-                                        state.needs_redraw = true;
-                                    }
-                                }
-                            }
-
-                            let popup_hit = state.popup_surface_under(location).is_some();
-                            let under = state.surface_under(location);
-                            let hit = if popup_hit {
-                                None
+                            state.update_popup_grab_for_pointer(location, None);
+                            let under = state.seat_hit(location);
+                            let hit = under.window.map(HitTarget::Surface);
+                            let ime = if in_screenshot {
+                                Default::default()
                             } else {
-                                under.as_ref().and_then(|(win, _, _)| win.map(HitTarget::Surface))
+                                state.ime_pointer_target(location, under.window, None)
                             };
-                            let focus = under.map(|(_win, surface, origin)| (surface, origin));
+                            let focus = ime.focus.or(under.focus);
 
                             if let Some(pointer) = state.seat.get_pointer() {
                                 pointer.relative_motion(
@@ -3514,6 +3680,9 @@ impl UdevBackend {
                                 pointer.frame(state);
                             }
 
+                            if ime.captured {
+                                return;
+                            }
                             pending_events.lock_safe().push_back(BackendEvent::MotionNotify {
                                 target: hit.unwrap_or(HitTarget::Background { output }),
                                 root_x: x,
@@ -3554,32 +3723,15 @@ impl UdevBackend {
                             }
                             state.pointer_location = location;
 
-                            // If a popup grab is active, leaving the grab area dismisses the popups.
-                            if let Some(grab_win) = state.popup_grab_toplevel {
-                                if let Some(area) = state.popup_grab_area(grab_win) {
-                                    let px = location.x.round() as i32;
-                                    let py = location.y.round() as i32;
-                                    let inside = px >= area.loc.x
-                                        && py >= area.loc.y
-                                        && px < area.loc.x + area.size.w
-                                        && py < area.loc.y + area.size.h;
-                                    if !inside {
-                                        state.dismiss_popups_for_toplevel(grab_win);
-                                        state.needs_redraw = true;
-                                    }
-                                }
-                            }
-
-                            let popup_hit = state.popup_surface_under(location).is_some();
-                            let under = state.surface_under(location);
-                            let hit = if popup_hit {
-                                None
+                            state.update_popup_grab_for_pointer(location, None);
+                            let under = state.seat_hit(location);
+                            let hit = under.window.map(HitTarget::Surface);
+                            let ime = if in_screenshot {
+                                Default::default()
                             } else {
-                                under
-                                    .as_ref()
-                                    .and_then(|(win, _, _)| win.map(HitTarget::Surface))
+                                state.ime_pointer_target(location, under.window, None)
                             };
-                            let focus = under.map(|(_win, surface, origin)| (surface, origin));
+                            let focus = ime.focus.or(under.focus);
 
                             if let Some(pointer) = state.seat.get_pointer() {
                                 crate::backend::wayland_scroll::motion(&pointer,
@@ -3594,6 +3746,9 @@ impl UdevBackend {
                                 pointer.frame(state);
                             }
 
+                            if ime.captured {
+                                return;
+                            }
                             pending_events.lock_safe().push_back(BackendEvent::MotionNotify {
                                 target: hit.unwrap_or(HitTarget::Background { output }),
                                 root_x: x,
@@ -3635,41 +3790,11 @@ impl UdevBackend {
 
                             let location: Point<f64, Logical> = (x, y).into();
 
-                            // Minimal xdg_popup grab behavior: if a popup grab is active for a
-                            // toplevel, a click outside all of its popups dismisses them.
-                            if pressed {
-                                if let Some(grab_win) = state.popup_grab_toplevel {
-                                    let in_any_popup = state
-                                        .popup_rects_for_toplevel(grab_win)
-                                        .iter()
-                                        .any(|(_surf, rect)| {
-                                            let x0 = rect.loc.x as f64;
-                                            let y0 = rect.loc.y as f64;
-                                            let x1 = x0 + rect.size.w as f64;
-                                            let y1 = y0 + rect.size.h as f64;
-                                            location.x >= x0
-                                                && location.y >= y0
-                                                && location.x < x1
-                                                && location.y < y1
-                                        });
-
-                                    if !in_any_popup {
-                                        state.dismiss_popups_for_toplevel(grab_win);
-                                        state.needs_redraw = true;
-                                    }
-                                }
-                            }
-
-                            let popup_hit = state.popup_surface_under(location).is_some();
-                            let under = state.surface_under(location);
-                            let hit = if popup_hit {
-                                None
-                            } else {
-                                under
-                                    .as_ref()
-                                    .and_then(|(win, _, _)| win.map(HitTarget::Surface))
-                            };
-                            let focus = under.map(|(_win, surface, origin)| (surface, origin));
+                            state.update_popup_grab_for_pointer(location, Some(event.state()));
+                            let under = state.seat_hit(location);
+                            let hit = under.window.map(HitTarget::Surface);
+                            let popup_hit = under.popup_parent.is_some();
+                            let focus = under.focus;
 
                             let on_divider = {
                                 let pointer_busy=state.seat.get_pointer().is_some_and(|p|p.is_grabbed());
@@ -3687,8 +3812,15 @@ impl UdevBackend {
                                 button_code, pressed, !in_screenshot && !on_toast && !on_divider,
                             );
                             reconcile_button_routes(state, &shared);
+                            let ime = if deliver_button {
+                                state.ime_pointer_target(location, under.window, Some((button_code, event.state())))
+                            } else {
+                                Default::default()
+                            };
+                            let captured = ime.captured;
                             if deliver_button {
                                 if let Some(pointer) = state.seat.get_pointer() {
+                                    let focus = ime.resolve_focus(state, &pointer, focus, !pressed, time);
                                     // Ensure focus is up-to-date before sending the button.
                                     crate::backend::wayland_scroll::motion(&pointer,
                                         state,
@@ -3716,42 +3848,12 @@ impl UdevBackend {
                                     pointer.frame(state);
                                 }
 
-                                // Focus follows click: if the user clicks a normal surface, it should
-                                // receive keyboard focus. For layer-shell surfaces, only focus if it
-                                // requested keyboard interactivity (OnDemand/Exclusive), otherwise keep
-                                // the current focus (e.g. clicking a non-interactive panel shouldn't
-                                // steal focus from the active app).
-                                if pressed && !popup_hit {
-                                    if let Some(kbd) = state.seat.get_keyboard() {
-                                        if let Some((_win, surface, _origin)) = state.surface_under(location) {
-                                            let layer_interactivity = state
-                                                .layer_shell_state
-                                                .layer_surfaces()
-                                                .find(|l| l.wl_surface().id() == surface.id())
-                                                .map(|l| l.with_cached_state(|d| d.keyboard_interactivity));
-
-                                            let should_focus = match layer_interactivity {
-                                                Some(KeyboardInteractivity::None) => false,
-                                                Some(KeyboardInteractivity::OnDemand) => true,
-                                                Some(KeyboardInteractivity::Exclusive) => true,
-                                                None => true,
-                                            };
-
-                                            if should_focus {
-                                                let win = state.surface_to_window.get(&surface.id()).copied();
-                                                kbd.set_focus(
-                                                    state,
-                                                    Some(surface.clone()),
-                                                    SCOUNTER.next_serial(),
-                                                );
-                                                state.set_active_toplevel(win);
-                                            }
-                                        }
-                                    }
+                                if pressed && !popup_hit && !captured {
+                                    state.focus_pointer_target(location, SCOUNTER.next_serial(), true);
                                 }
                             }
 
-                            if wm_button_hidden_by_popup(popup_hit, on_toast || on_divider) {
+                            if captured || wm_button_hidden_by_popup(popup_hit, on_toast || on_divider) {
                                 if std::env::var("JWM_DEBUG_BUTTONS")
                                     .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                                     .unwrap_or(false)
@@ -3894,142 +3996,38 @@ impl UdevBackend {
                                     );
                                 }
 
-                                // Check exclusive layer-shell first.
-                                let cfg = crate::config::CONFIG.load();
-                                let bar_name = cfg.status_bar_name();
-
                                 let modal_grab_active = {
                                     let s = shared.lock_safe();
                                     s.screenshot_grab_active || s.scroll_capture_active || s.system_ui_grab_active || s.pair_divider_held
                                 };
-
-                                let exclusive_surface = if session_locked || modal_grab_active
-                                {
-                                    None
-                                } else {
-                                    state.layer_shell_state.layer_surfaces().rev().find_map(
-                                        |layer| {
-                                        // Do not let the status bar block WM shortcuts.
-                                        // Some bars mistakenly request `Exclusive` keyboard interactivity.
-                                        if !bar_name.is_empty() {
-                                            if let Some(win) = state
-                                                .surface_to_window
-                                                .get(&layer.wl_surface().id())
-                                                .copied()
-                                            {
-                                                let title = state
-                                                    .window_title
-                                                    .get(&win)
-                                                    .map(|s| s.as_str())
-                                                    .unwrap_or("");
-                                                let app_id = state
-                                                    .window_app_id
-                                                    .get(&win)
-                                                    .map(|s| s.as_str())
-                                                    .unwrap_or("");
-                                                if title == bar_name || app_id == bar_name {
-                                                    return None;
-                                                }
-                                            }
-                                        }
-
-                                        let exclusive = layer.with_cached_state(|data| {
-                                            let exclusive_zone: i32 = data.exclusive_zone.into();
-                                            data.keyboard_interactivity == KeyboardInteractivity::Exclusive
-                                                && (data.layer == WlrLayer::Top
-                                                    || data.layer == WlrLayer::Overlay)
-                                                // Bars/docks often set a non-zero exclusive zone to reserve space.
-                                                // Treat those as non-blocking for WM shortcuts.
-                                                && (exclusive_zone == 0 || state.surface_to_window.get(&layer.wl_surface().id())
-                                                    .and_then(|window| state.window_title.get(window))
-                                                    .is_some_and(|namespace| namespace.starts_with("jwm-shell-") && !namespace.ends_with("-sensor")))
-                                        });
-                                        if !exclusive {
-                                            return None;
-                                        }
-
-                                        // Only focus if the layer surface is actually mapped.
-                                        let mapped = state.outputs.iter().any(|o| {
-                                            let map = layer_map_for_output(o);
-                                            map.layers().any(|l| l.layer_surface() == &layer)
-                                        });
-                                        if mapped {
-                                            Some(layer.wl_surface().clone())
-                                        } else {
-                                            None
-                                        }
-                                        },
-                                    )
-                                };
-
-                                if let Some(surface) = exclusive_surface {
-                                    let is_ime = state.im_client_id.as_ref().map_or(false, |im_id| {
-                                        surface.id().same_client_as(im_id)
-                                    });
-
-                                    if !is_ime {
-                                        handled_by_exclusive_layer = true;
-
-                                        if debug_keys && pressed {
-                                            log::info!(
-                                                "[udev:key] handled_by_exclusive_layer=true"
-                                            );
-                                        }
-                                        state.focus_keyboard_layer(surface, serial);
-
-                                        state.keyboard_input_for_popup(
-                                            keycode,
-                                            state_key,
-                                            serial,
-                                            time,
-                                            |_, modifiers, _handle| {
-                                                let mods_bits = mods_from_smithay(modifiers).bits();
-                                                if let Some(mut s) = shared.lock().ok() {
-                                                    s.mods_state = mods_bits;
-                                                }
-                                                // Do not intercept any keys while an exclusive layer is active.
+                                if !modal_grab_active && let Some(surface) = state.exclusive_keyboard_layer() {
+                                    handled_by_exclusive_layer = true;
+                                    state.focus_keyboard_layer(surface, serial);
+                                    state.keyboard_input_for_popup(
+                                        keycode, state_key, serial, time,
+                                        |_, _, _| {
+                                            // Do not forward the release of an intercepted
+                                            // shortcut if a layer appeared mid-chord.
+                                            let code = u8::try_from(u32::from(keycode)).unwrap_or(0);
+                                            if !pressed && shared.lock_safe().suppressed_keycodes.remove(&code) {
+                                                FilterResult::Intercept(())
+                                            } else {
                                                 FilterResult::Forward
-                                            },
-                                        );
-
-                                        // Keep modifier state correct even if Smithay decides not to call
-                                        // the filter closure (e.g. when no focus exists).
-                                        let mods_bits =
-                                            mods_from_smithay(&kbd.modifier_state()).bits();
-                                        if let Some(mut s) = shared.lock().ok() {
-                                            s.mods_state = mods_bits;
-                                        }
-                                    }
+                                            }
+                                        },
+                                    );
+                                    shared.lock_safe().mods_state = mods_from_smithay(&kbd.modifier_state()).bits();
                                 }
 
-                                if handled_by_exclusive_layer {
-                                    // Skip best-effort focus selection and WM shortcut emission.
-                                } else {
+                                if !handled_by_exclusive_layer {
+                                    if session_locked || kbd.current_focus().is_none() {
+                                        let location = {
+                                            let s = shared.lock_safe();
+                                            (s.pointer_x, s.pointer_y).into()
+                                        };
+                                        state.focus_pointer_target(location, serial, false);
+                                    }
                                     shortcuts_inhibited = state.seat.keyboard_shortcuts_inhibited();
-                                    if session_locked {
-                                        let (px, py) = {
-                                            let s = shared.lock_safe();
-                                            (s.pointer_x, s.pointer_y)
-                                        };
-                                        let location: Point<f64, Logical> = (px, py).into();
-                                        if let Some((_win, surface, _origin)) =
-                                            state.surface_under(location)
-                                        {
-                                            kbd.set_focus(state, Some(surface), serial);
-                                        }
-                                    }
-                                    if kbd.current_focus().is_none() {
-                                        let (px, py) = {
-                                            let s = shared.lock_safe();
-                                            (s.pointer_x, s.pointer_y)
-                                        };
-                                        let location: Point<f64, Logical> = (px, py).into();
-                                        if let Some((_win, surface, _origin)) =
-                                            state.surface_under(location)
-                                        {
-                                            kbd.set_focus(state, Some(surface), serial);
-                                        }
-                                    }
 
                                     state.keyboard_input_for_popup(
                                         keycode,
@@ -4287,7 +4285,7 @@ impl UdevBackend {
                             let pos = event.position_transformed(smithay::utils::Size::from((w, h)));
                             let pos: Point<f64, Logical> =
                                 (origin_x as f64 + pos.x, origin_y as f64 + pos.y).into();
-                            let focus = state.surface_under(pos).map(|(_win, surface, origin)| (surface, origin));
+                            let focus = state.contact_focus(pos);
                             if let Some(touch) = state.seat.get_touch() {
                                 touch.down(
                                     state,
@@ -4312,7 +4310,7 @@ impl UdevBackend {
                             let pos = event.position_transformed(smithay::utils::Size::from((w, h)));
                             let pos: Point<f64, Logical> =
                                 (origin_x as f64 + pos.x, origin_y as f64 + pos.y).into();
-                            let focus = state.surface_under(pos).map(|(_win, surface, origin)| (surface, origin));
+                            let focus = state.contact_focus(pos);
                             if let Some(touch) = state.seat.get_touch() {
                                 touch.motion(
                                     state,
@@ -4533,6 +4531,7 @@ impl UdevBackend {
                 .handle()
                 .insert_source(notifier, move |event, &mut (), state| match event {
                     SessionEvent::PauseSession => {
+                        state.pending_pointer_dispatch = None;
                         // Queue-bound presentation proof cannot survive VT ABA.
                         state.invalidate_presentation_generation();
                         crate::backend::wayland_udev::image_copy_capture::set_toplevel_capture_block(state,crate::backend::wayland_udev::image_copy_capture::CAPTURE_BLOCK_INACTIVE,true);
@@ -4683,7 +4682,6 @@ impl UdevBackend {
             output_ops,
             key_ops: Box::new(key_ops),
             cursor_provider: Box::new(DummyCursorProvider),
-            color_allocator: Box::new(DummyColorAllocator),
 
             compositor: None,
             deferred_fbo_presentation: None,
@@ -4934,9 +4932,14 @@ fn output_at<'a>(
 
 impl CompositorBenchmark for UdevBackend {
     fn compositor_benchmark_start(&mut self, frames: u32, warmup: u32) -> bool {
-        self.compositor
+        let started = self
+            .compositor
             .as_mut()
-            .is_some_and(|compositor| compositor.benchmark_start(frames, warmup))
+            .is_some_and(|compositor| compositor.benchmark_start(frames, warmup));
+        if started {
+            self.state.pending_pointer_dispatch = None;
+        }
+        started
     }
 
     fn compositor_benchmark_stop(&mut self) -> Option<String> {
@@ -5112,18 +5115,7 @@ impl BackendDiagnostics for UdevBackend {
     }
 
     fn compositor_xwayland_status(&self) -> Option<crate::backend::api::XWaylandStatus> {
-        Some(crate::backend::api::XWaylandStatus {
-            available: true,
-            wm_ready: self.state.x11_wm.is_some(),
-            display: self.child_environment.var("DISPLAY").ok(),
-            mapped_window_count: self.state.x11_surfaces.len(),
-            associated_surface_count: self.state.x11_surfaces.len(),
-            pending_association_count: self
-                .state
-                .x11_surface_to_window
-                .len()
-                .saturating_sub(self.state.x11_surfaces.len()),
-        })
+        Some(self.state.xwayland_status())
     }
 
     fn compositor_protocol_bind_counts(&self) -> Vec<crate::backend::api::ProtocolBindStatus> {
@@ -5235,6 +5227,9 @@ impl BackendDiagnostics for UdevBackend {
 }
 
 impl CompositorControl for UdevBackend {
+    crate::backend::compositor_common::celestial::delegate_celestial_controls!();
+    crate::backend::compositor_common::waterlily_gl::delegate_waterlily_controls!();
+
     fn compositor_set_scroll_capture_active(&mut self, active: bool) {
         self.shared.lock_safe().scroll_capture_active = active;
     }
@@ -5410,6 +5405,19 @@ impl CompositorMedia for UdevBackend {
             compositor.start_recording_region(path, region);
         }
         self.request_render();
+    }
+
+    fn compositor_request_recording_region(
+        &mut self,
+        path: &str,
+        region: (i32, i32, u32, u32),
+    ) -> Result<(), BackendError> {
+        let compositor = self.compositor.as_mut().ok_or_else(|| {
+            BackendError::Message("screen recording requires an active compositor".into())
+        })?;
+        compositor.start_recording_region(path, region);
+        self.request_render();
+        Ok(())
     }
 
     fn compositor_request_recording_region_tracked(
@@ -5594,6 +5602,12 @@ fn control_center_scale_for_viewport<'a>(
 }
 
 impl CompositorWorkspaceEffects for UdevBackend {
+    fn compositor_set_screenshot_freeze(&mut self, active: bool) {
+        if let Some(compositor) = &mut self.compositor {
+            compositor.set_screenshot_freeze(active && !self.state.session_locked);
+        }
+    }
+
     fn compositor_control_center_scale(
         &self,
         viewport: crate::backend::api::SystemUiViewport,
@@ -5942,8 +5956,12 @@ impl CompositorWorkspaceEffects for UdevBackend {
         self.compositor_desired.monitors.clear();
         self.compositor_desired.monitors.extend_from_slice(monitors);
         let refresh_rates = self.desired_monitor_refresh_rates();
+        let outputs = self.output_ops.enumerate_outputs();
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.set_monitors(monitors);
+            compositor
+                .celestial
+                .set_astronomy_output_identities(&outputs);
             compositor.apply_per_monitor_refresh_rates(&refresh_rates);
         }
     }
@@ -6030,6 +6048,10 @@ impl CompositorWorkspaceEffects for UdevBackend {
 }
 
 impl CompositorWindowEffects for UdevBackend {
+    fn compositor_window_covers_point(&self, window: WindowId, x: i32, y: i32) -> bool {
+        self.state.window_covers_point(window, x, y)
+    }
+
     fn compositor_set_frame_extents(
         &mut self,
         window: WindowId,
@@ -6043,9 +6065,9 @@ impl CompositorWindowEffects for UdevBackend {
         }
     }
 
-    fn compositor_set_window_shaped(&mut self, window: WindowId, shaped: bool) {
+    fn compositor_set_window_shaped(&mut self, window: WindowId, _shaped: bool) {
         if let Some(compositor) = self.compositor.as_mut() {
-            compositor.set_window_shaped(window.raw(), shaped);
+            compositor.set_bounding_shape(window.raw(), self.state.bounding_shape(window));
         }
     }
 
@@ -6059,6 +6081,56 @@ impl CompositorWindowEffects for UdevBackend {
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.set_window_pip(window.raw(), pip);
         }
+    }
+
+    fn compositor_request_window_iconify(&mut self, win: WindowId) -> Result<(), BackendError> {
+        let desired = &mut self.compositor_desired;
+        if !desired.minimized_windows.contains(&win.raw())
+            || desired.iconic_frames.contains_key(&win)
+            || !self
+                .state
+                .x11_surfaces
+                .get(&win)
+                .is_some_and(|x11| !x11.is_override_redirect() && x11.is_hidden())
+        {
+            return Ok(());
+        }
+        desired.pending_iconify.insert(win);
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.request_iconic_snapshot(win.raw());
+            self.request_render();
+        }
+        Ok(())
+    }
+
+    fn compositor_cancel_window_iconify(&mut self, win: WindowId) -> Result<(), BackendError> {
+        let desired = &mut self.compositor_desired;
+        desired.pending_iconify.remove(&win);
+        let Some(generation) = desired
+            .iconic_frames
+            .get(&win)
+            .map(MinimizedSnapshot::generation)
+        else {
+            return Ok(());
+        };
+        if let Some(surface) = self.state.x11_surfaces.get(&win)
+            && !surface
+                .set_frame_iconified(false)
+                .map_err(|e| BackendError::Other(Box::new(e)))?
+        {
+            return Err(BackendError::Message(format!(
+                "XWayland window {win:?} is not viewable"
+            )));
+        }
+        desired.iconic_frames.remove(&win);
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.release_iconic_snapshot(win.raw(), generation);
+            // Newly available capacity permits another capture attempt.
+            for waiting in &desired.pending_iconify {
+                compositor.request_iconic_snapshot(waiting.raw());
+            }
+        }
+        Ok(())
     }
 
     fn compositor_set_window_minimized(&mut self, window: WindowId, minimized: bool) {
@@ -6273,6 +6345,35 @@ impl CompositorAnnotation for UdevBackend {
 }
 
 impl DisplayControl for UdevBackend {
+    fn supports_output_layout(&self) -> bool {
+        self.kms.is_some() && self.compositor.is_some()
+    }
+
+    fn apply_output_layout(
+        &mut self,
+        layout: &[OutputPlacement],
+    ) -> Result<crate::backend::api::OutputLayoutRefresh, BackendError> {
+        if !self.supports_output_layout()
+            || self.state.any_output_locked()
+            || !self.shared.lock_safe().session_active
+        {
+            return Err(BackendError::Unsupported(
+                "display layout requires an active unlocked KMS session",
+            ));
+        }
+        if !self.state.pending_output_acks.is_empty() {
+            return Err(BackendError::Message(
+                "A display change is pending. Retry after it finishes.".into(),
+            ));
+        }
+        let changes = position_changes(layout, &OutputPlacement::active(self.output_ops()))?;
+        if !changes.is_empty() {
+            self.apply_output_configuration(changes)?;
+        }
+        // Each OutputChanged needs the original work area for migration.
+        Ok(crate::backend::api::OutputLayoutRefresh::ViaOutputEvents)
+    }
+
     fn query_vrr_capabilities(
         &self,
         output: OutputId,
@@ -6475,6 +6576,8 @@ impl Backend for UdevBackend {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    crate::backend::wayland::properties::delegate_desktop_properties!(as_mut);
 
     fn on_focused_client_changed(&mut self, win: Option<WindowId>) -> Result<(), BackendError> {
         match win {
@@ -6691,7 +6794,7 @@ impl Backend for UdevBackend {
         &mut *self.cursor_provider
     }
     fn color_allocator(&mut self) -> &mut dyn ColorAllocator {
-        &mut *self.color_allocator
+        &mut self.state.native_colors
     }
 
     fn has_partial_damage(&self) -> bool {
@@ -6770,6 +6873,7 @@ impl Backend for UdevBackend {
                     "failed to acquire the KMS GL context for compositor teardown preflight: {error}"
                 ))
             })?;
+            self.remap_iconic_frames()?;
             if let Err(error) = kms_ref.disable_color_pipeline(self.state.color_manager.as_ref()) {
                 if let Some(compositor) = self.compositor.as_mut() {
                     compositor.force_full_redraw();
@@ -6838,6 +6942,15 @@ impl Backend for UdevBackend {
         }
     }
 
+    fn compositor_set_terminal_slide_clip(
+        &mut self,
+        clip: Option<(WindowId, crate::core::types::Rect)>,
+    ) {
+        if let Some(compositor) = &mut self.compositor {
+            compositor.set_terminal_slide_clip(clip.map(|(window, rect)| (window.raw(), rect)));
+        }
+    }
+
     fn compositor_render_frame(
         &mut self,
         scene: &[(u64, i32, i32, u32, u32)],
@@ -6853,6 +6966,11 @@ impl Backend for UdevBackend {
         }
         self.minimized_capture_frame = self.minimized_capture_frame.saturating_add(1);
         let minimized_capture_frame = self.minimized_capture_frame;
+        let x11_snapshot = self
+            .state
+            .x11_feedback
+            .as_mut()
+            .and_then(XWaylandFeedback::begin_desktop);
 
         // Capture callbacks only from a real current import. The owned candidate
         // discards on every failed/unproven path; this function never dispatches
@@ -7041,7 +7159,11 @@ impl Backend for UdevBackend {
                     // this path: the raw texture fast path bypasses Smithay's
                     // viewport/fractional-scale handling and can leave the
                     // visible content stale even though buffers keep committing.
-                    if !get_children(&surface).is_empty() || has_viewport_state {
+                    // XWayland frame pixmaps include undefined or old pixels
+                    // outside the client contour. Preserve transparent holes
+                    // in the same offscreen pass used for surface trees.
+                    let shape = self.state.bounding_shape(win).cloned();
+                    if !get_children(&surface).is_empty() || has_viewport_state || shape.is_some() {
                         let (gx, gy, cw, ch) = with_states(&surface, |states| {
                             let mut cached = states.cached_state.get::<SurfaceCachedState>();
                             match cached.current().geometry {
@@ -7086,71 +7208,16 @@ impl Backend for UdevBackend {
                             // throughout rapid focus/layout changes.
                         }
                         let (target_w, target_h) = (cw.max(1), ch.max(1));
+                        let crop = Rectangle::new((gx, gy).into(), (target_w, target_h).into());
                         let composited = kms_ref.with_gles_renderer(|renderer| {
-                            let _ = import_surface_tree(renderer, &surface);
-                            let elements: Vec<kms::KmsRenderElement> =
-                                render_elements_from_surface_tree(
-                                    renderer,
-                                    &surface,
-                                    Point::<i32, Physical>::from((-gx, -gy)),
-                                    Scale::from(1.0f64),
-                                    1.0f32,
-                                    Kind::Unspecified,
-                                );
-                            let need_new = match offscreen.get(&win_id) {
-                                Some((_, ow, oh)) => {
-                                    *ow != target_w as u32 || *oh != target_h as u32
-                                }
-                                None => true,
-                            };
-                            if need_new {
-                                match Offscreen::<GlesTexture>::create_buffer(
-                                    renderer,
-                                    Fourcc::Abgr8888,
-                                    Size::<i32, _>::from((target_w, target_h)),
-                                ) {
-                                    Ok(t) => {
-                                        offscreen.insert(
-                                            win_id,
-                                            (t, target_w as u32, target_h as u32),
-                                        );
-                                    }
-                                    Err(e) => {
-                                        log::error!(
-                                            "[crf] win={win_id:#x} offscreen create {target_w}x{target_h} failed: {e:?}"
-                                        );
-                                        return None;
-                                    }
-                                }
-                            }
-                            let (tex, _, _) = offscreen.get_mut(&win_id)?;
-                            let mut target = match renderer.bind(tex) {
-                                Ok(t) => t,
-                                Err(e) => {
-                                    log::error!("[crf] win={win_id:#x} offscreen bind failed: {e:?}");
-                                    return None;
-                                }
-                            };
-                            let phys: Size<i32, Physical> = (target_w, target_h).into();
-                            let mut dt = OutputDamageTracker::new(
-                                phys,
-                                Scale::from(1.0f64),
-                                Transform::Normal,
-                            );
-                            // age=0 forces a full redraw; transparent clear so
-                            // uncovered areas stay see-through.
-                            if let Err(e) = dt.render_output(
+                            surface_texture::render_tree(
                                 renderer,
-                                &mut target,
-                                0,
-                                &elements,
-                                Color32F::new(0.0, 0.0, 0.0, 0.0),
-                            ) {
-                                log::error!("[crf] win={win_id:#x} offscreen render failed: {e:?}");
-                                return None;
-                            }
-                            drop(target);
-                            Some(tex.clone())
+                                &mut offscreen,
+                                win_id,
+                                &surface,
+                                shape.as_ref(),
+                                crop,
+                            )
                         });
                         if let Some(texture) = composited {
                             if crf_log_this {
@@ -7159,11 +7226,8 @@ impl Backend for UdevBackend {
                                     texture.tex_id()
                                 );
                             }
-                            let opaque_target = Rectangle::<i32, Logical>::new(
-                                (gx, gy).into(),
-                                (cw.max(1), ch.max(1)).into(),
-                            );
-                            let has_alpha = !surface_declares_opaque_rect(&surface, opaque_target);
+                            let has_alpha =
+                                shape.is_some() || !surface_declares_opaque_rect(&surface, crop);
                             // render_output flips Y in its projection, so the
                             // offscreen is stored top-to-bottom => y_inverted=false.
                             // Content is already cropped to geometry => full UV.
@@ -7290,6 +7354,11 @@ impl Backend for UdevBackend {
                                 content_uv
                             );
                         }
+                        // A restored rectangular shape (or removed viewport /
+                        // subsurface) can switch back to the direct import.
+                        // The compositor owns the previous texture until the
+                        // new import is installed below.
+                        offscreen.remove(&win_id);
                         tex_updates.push((
                             win_id,
                             texture,
@@ -7337,261 +7406,69 @@ impl Backend for UdevBackend {
             );
         }
 
-        // Phase 1b: Import xdg_popup surface textures and append to scene.
-        let xdg_popups = self.state.xdg_popup_positions();
+        // Phase 1b: xdg menus and input method candidates use the same
+        // surface tree import and logical crop as their hit-test geometry.
         let mut full_scene = std::mem::take(&mut self.scratch_full_scene);
         full_scene.clear();
         full_scene.extend_from_slice(scene);
-        if let Some(kms) = &self.kms {
+        if let (Some(kms), Some(compositor)) = (&self.kms, &self.compositor) {
             let mut kms_ref = kms.borrow_mut();
-            for (popup_surface, abs_x, abs_y, pw, ph) in &xdg_popups {
-                let popup_win_id =
-                    crate::backend::wayland_udev::compositor::XDG_POPUP_WINDOW_ID_PREFIX
-                        | (popup_surface.id().protocol_id() as u64);
-                let tid = kms_ref.with_gles_renderer(|renderer| {
-                    let _ = import_surface_tree(renderer, popup_surface);
-                    let ctx_id = renderer.context_id();
-                    with_states(popup_surface, |states| {
-                        let rsd = states.data_map.get::<RendererSurfaceStateUserData>();
-                        rsd.and_then(|d| {
-                            let locked = d.lock_safe();
-                            locked.texture::<GlesTexture>(ctx_id).map(|t| {
-                                let has_alpha = locked
-                                    .buffer()
-                                    .and_then(|b| buffer_has_alpha(&**b))
-                                    .unwrap_or(true);
-                                let tex_size = t.size();
-                                (t.clone(), t.is_y_inverted(), has_alpha, tex_size)
-                            })
-                        })
-                    })
-                });
-                if let Some((texture, y_inverted, has_alpha, tex_size)) = tid {
-                    let w = tex_size.w as u32;
-                    let h = tex_size.h as u32;
-                    if w > 0 && h > 0 {
-                        let geo_offset = with_states(popup_surface, |states| {
-                            let mut cached = states.cached_state.get::<SurfaceCachedState>();
-                            cached
-                                .current()
-                                .geometry
-                                .map(|r| (r.loc.x, r.loc.y))
-                                .unwrap_or((0, 0))
-                        });
-                        let tex_w = tex_size.w as f32;
-                        let tex_h = tex_size.h as f32;
-                        let content_uv = if tex_w > 0.0 && tex_h > 0.0 {
-                            let u = geo_offset.0 as f32 / tex_w;
-                            let v = geo_offset.1 as f32 / tex_h;
-                            let uw = *pw as f32 / tex_w;
-                            let uh = *ph as f32 / tex_h;
-                            [u, v, uw.min(1.0 - u), uh.min(1.0 - v)]
-                        } else {
-                            [0.0, 0.0, 1.0, 1.0]
-                        };
-                        if crf_log_this {
-                            log::info!(
-                                "[crf] popup win={popup_win_id:#x} tex_size={}x{} scene={}x{} uv={:?}",
-                                tex_size.w,
-                                tex_size.h,
-                                pw,
-                                ph,
-                                content_uv
-                            );
-                        }
-                        tex_updates.push((
-                            popup_win_id,
-                            texture,
-                            w,
-                            h,
-                            has_alpha,
-                            y_inverted,
-                            content_uv,
-                        ));
-                        full_scene.push((popup_win_id, *abs_x, *abs_y, *pw, *ph));
-                    }
+            let (width, height) = compositor.screen_size();
+            let desktop = Rectangle::from_size((width as i32, height as i32).into());
+            let mut import = |id, surface: &_, rect, origin| {
+                let tree = smithay::desktop::utils::bbox_from_surface_tree(surface, origin);
+                let crop = surface_texture::popup_crop(desktop, rect, tree, origin)?;
+                let update = kms_ref.with_gles_renderer(|renderer| {
+                    surface_texture::import_popup(renderer, &mut offscreen, id, surface, crop)
+                })?;
+                let pos = origin + crop.loc;
+                let placement = (id, pos.x, pos.y, crop.size.w as u32, crop.size.h as u32);
+                Some((update, placement))
+            };
+            // Insert newest first at the same parent slot. Older menus
+            // then end up below their children, with the entire tree below
+            // the next application, just like the non-FBO render path.
+            for (owner, surface, rect) in self.state.mapped_popups().rev() {
+                let Some(parent) = full_scene.iter().position(|entry| entry.0 == owner.raw())
+                else {
+                    continue;
+                };
+                let id = super::compositor::XDG_POPUP_WINDOW_ID_PREFIX
+                    | super::compositor::popup_surface_id(surface);
+                let origin = self.state.popup_buffer_origin(surface, rect);
+                if let Some((update, placement)) = import(id, surface, rect, origin) {
+                    tex_updates.push(update);
+                    full_scene.insert(parent + 1, placement);
                 }
             }
-        }
-
-        // Phase 1c: Import IME popup surface textures and append to scene.
-        let im_popups = self.state.im_popup_positions();
-        // Anchor the candidate box below the text cursor; if it would overflow the
-        // parent window's bottom edge, flip it above the cursor instead, and clamp
-        // horizontally so it stays on-screen. `off_x`/`off_y` carry the composited
-        // tree's bbox origin for the subsurface path (0,0 for the plain path).
-        let place_popup = |a: &crate::backend::wayland::state::ImPopupAnchor,
-                           w: i32,
-                           h: i32,
-                           off_x: i32,
-                           off_y: i32|
-         -> (i32, i32) {
-            let tx = (a.x + off_x).min(a.area_right - w).max(a.area_left);
-            let below = a.cursor_bottom + off_y;
-            let ty = if below + h <= a.area_bottom {
-                below
-            } else {
-                (a.cursor_top - h).max(a.area_top)
-            };
-            (tx, ty)
-        };
-        if let Some(kms) = &self.kms {
-            let mut kms_ref = kms.borrow_mut();
+            let im_popups = self.state.im_popup_positions();
             for anchor in &im_popups {
-                let im_surface = &anchor.surface;
-                let im_win_id = crate::backend::wayland_udev::compositor::IME_POPUP_WINDOW_ID_PREFIX
-                    | (im_surface.id().protocol_id() as u64);
-
-                // fcitx5 (and other IMEs) draw the candidate list into wl_subsurfaces
-                // of the input-popup surface; the root surface only carries a tiny
-                // pre-edit box. Reading just the root texture therefore renders a
-                // near-invisible window. When subsurfaces are present, composite the
-                // whole tree into one offscreen texture, mirroring the toplevel path.
-                if !get_children(im_surface).is_empty() {
-                    let bbox =
-                        bbox_from_surface_tree(im_surface, Point::<i32, Logical>::from((0, 0)));
-                    let (cw, ch) = (bbox.size.w.max(1), bbox.size.h.max(1));
-                    let composited = kms_ref.with_gles_renderer(|renderer| {
-                        let _ = import_surface_tree(renderer, im_surface);
-                        let elements: Vec<kms::KmsRenderElement> =
-                            render_elements_from_surface_tree(
-                                renderer,
-                                im_surface,
-                                Point::<i32, Physical>::from((-bbox.loc.x, -bbox.loc.y)),
-                                Scale::from(1.0f64),
-                                1.0f32,
-                                Kind::Unspecified,
-                            );
-                        let need_new = match offscreen.get(&im_win_id) {
-                            Some((_, ow, oh)) => *ow != cw as u32 || *oh != ch as u32,
-                            None => true,
-                        };
-                        if need_new {
-                            match Offscreen::<GlesTexture>::create_buffer(
-                                renderer,
-                                Fourcc::Abgr8888,
-                                Size::<i32, _>::from((cw, ch)),
-                            ) {
-                                Ok(t) => {
-                                    offscreen.insert(im_win_id, (t, cw as u32, ch as u32));
-                                }
-                                Err(e) => {
-                                    log::error!(
-                                        "[ime] popup offscreen create {cw}x{ch} failed: {e:?}"
-                                    );
-                                    return None;
-                                }
-                            }
-                        }
-                        let (tex, _, _) = offscreen.get_mut(&im_win_id)?;
-                        let mut target = match renderer.bind(tex) {
-                            Ok(t) => t,
-                            Err(e) => {
-                                log::error!("[ime] popup offscreen bind failed: {e:?}");
-                                return None;
-                            }
-                        };
-                        let phys: Size<i32, Physical> = (cw, ch).into();
-                        let mut dt =
-                            OutputDamageTracker::new(phys, Scale::from(1.0f64), Transform::Normal);
-                        if let Err(e) = dt.render_output(
-                            renderer,
-                            &mut target,
-                            0,
-                            &elements,
-                            Color32F::new(0.0, 0.0, 0.0, 0.0),
-                        ) {
-                            log::error!("[ime] popup offscreen render failed: {e:?}");
-                            return None;
-                        }
-                        drop(target);
-                        Some(tex.clone())
-                    });
-                    if let Some(texture) = composited {
-                        // bbox.loc shifts the tree origin relative to the root surface;
-                        // fold it into the anchor so subsurfaces land correctly, then
-                        // clamp so the candidate box stays on the parent's monitor.
-                        let (sx, sy) = place_popup(anchor, cw, ch, bbox.loc.x, bbox.loc.y);
-                        // Once per second at debug, like every other
-                        // diagnostic in this function. Unthrottled at info it
-                        // formatted and wrote a line per popup per frame for
-                        // as long as a candidate window was open — 60 Hz
-                        // while anything else on screen animated, on the
-                        // frame thread, under the default `info` filter.
-                        if crf_log_this {
-                            log::debug!(
-                                "[ime] popup composited tex={} {cw}x{ch} children={} abs=({sx},{sy})",
-                                texture.tex_id(),
-                                get_children(im_surface).len()
-                            );
-                        }
-                        tex_updates.push((
-                            im_win_id,
-                            texture,
-                            cw as u32,
-                            ch as u32,
-                            true,
-                            false,
-                            [0.0, 0.0, 1.0, 1.0],
-                        ));
-                        full_scene.push((im_win_id, sx, sy, cw as u32, ch as u32));
-                    }
+                // Keep the candidate above its own text field and below
+                // higher windows and menus, including on the nested hosts.
+                let Some(parent) = full_scene
+                    .iter()
+                    .position(|entry| entry.0 == anchor.parent_window.raw())
+                else {
                     continue;
-                }
-
-                let tid = kms_ref.with_gles_renderer(|renderer| {
-                    let _ = import_surface_tree(renderer, im_surface);
-                    let ctx_id = renderer.context_id();
-                    with_states(im_surface, |states| {
-                        let rsd = states.data_map.get::<RendererSurfaceStateUserData>();
-                        rsd.and_then(|d| {
-                            let locked = d.lock_safe();
-                            locked.texture::<GlesTexture>(ctx_id).map(|t| {
-                                let has_alpha = locked
-                                    .buffer()
-                                    .and_then(|b| buffer_has_alpha(&**b))
-                                    .unwrap_or(true);
-                                let tex_size = t.size();
-                                (t.clone(), t.is_y_inverted(), has_alpha, tex_size)
-                            })
-                        })
-                    })
-                });
-                match tid {
-                    Some((texture, y_inverted, has_alpha, tex_size)) => {
-                        let w = tex_size.w as u32;
-                        let h = tex_size.h as u32;
-                        let (px, py) = place_popup(anchor, w as i32, h as i32, 0, 0);
-                        if crf_log_this {
-                            log::debug!(
-                                "[ime] popup texture tex={} size={w}x{h} abs=({px},{py})",
-                                texture.tex_id()
-                            );
-                        }
-                        if w > 0 && h > 0 {
-                            tex_updates.push((
-                                im_win_id,
-                                texture,
-                                w,
-                                h,
-                                has_alpha,
-                                y_inverted,
-                                [0.0, 0.0, 1.0, 1.0],
-                            ));
-                            full_scene.push((im_win_id, px, py, w, h));
-                        }
+                };
+                let id = super::compositor::IME_POPUP_WINDOW_ID_PREFIX
+                    | super::compositor::popup_surface_id(&anchor.surface);
+                let rect = anchor.rect;
+                if let Some((update, placement)) = import(id, &anchor.surface, rect, anchor.origin)
+                {
+                    if crf_log_this {
+                        log::debug!(
+                            "[ime] popup id={id:#x} tex={} buffer={}x{} rect={rect:?} children={}",
+                            update.1.tex_id(),
+                            update.2,
+                            update.3,
+                            get_children(&anchor.surface).len()
+                        );
                     }
-                    None => {
-                        // Normal for the frame between map and first commit,
-                        // and it repeated every frame while an input method
-                        // held a popup open with nothing in it.
-                        if crf_log_this {
-                            log::warn!(
-                                "[ime] popup {:?} has no texture (no buffer committed yet)",
-                                im_surface.id()
-                            );
-                        }
-                    }
+                    tex_updates.push(update);
+                    full_scene.insert(parent + 1, placement);
+                } else if crf_log_this {
+                    log::debug!("[ime] popup id={id:#x} has no current texture at {rect:?}");
                 }
             }
         }
@@ -7625,25 +7502,35 @@ impl Backend for UdevBackend {
                 for &(win_id, _, _, _, _) in &full_scene {
                     let wid = WindowId::from_raw(win_id);
                     if let Some(app_id) = self.state.window_app_id.get(&wid) {
-                        if !app_id.is_empty() {
-                            // Layer-shell stores its namespace as the app ID. A
-                            // regular app can have the same name, so require the role.
-                            let shell_layer = is_shell_layer(
-                                self.state.window_layer_info.contains_key(&wid),
-                                &[app_id],
-                            );
-                            compositor.set_window_class(win_id, app_id, shell_layer);
-                        }
+                        // An empty app ID also matters when a client withdraws
+                        // its old identity. Remove any previous match.
+                        let shell_layer = is_shell_layer(
+                            self.state.window_layer_info.contains_key(&wid),
+                            &[app_id],
+                        );
+                        compositor.set_window_class(win_id, app_id, shell_layer);
+                    } else if super::compositor::is_ime_popup_window_id(win_id) {
+                        compositor.set_window_class(win_id, &self.state.im_popup_class, false);
+                    }
+                    if self.state.x11_surfaces.contains_key(&wid) {
+                        compositor.set_bounding_shape(win_id, self.state.bounding_shape(wid));
+                        // The XWM caches toolkit hints before the first
+                        // texture is adopted, including after a restart.
+                        let [l, r, t, b] =
+                            self.state.client_gtk_frame_extents(wid).unwrap_or_default();
+                        compositor.set_frame_extents(win_id, l, r, t, b);
                     }
                     if let Some(&fullscreen) = self.state.window_is_fullscreen.get(&wid) {
                         compositor.set_window_fullscreen(win_id, fullscreen);
                     }
-                    compositor.set_window_override_redirect(
+                    compositor.set_window_unmanaged(
                         win_id,
-                        self.state
-                            .x11_surfaces
-                            .get(&wid)
-                            .is_some_and(|surface| surface.is_override_redirect()),
+                        self.state.window_layer_info.contains_key(&wid)
+                            || self
+                                .state
+                                .x11_surfaces
+                                .get(&wid)
+                                .is_some_and(|surface| surface.is_override_redirect()),
                     );
                 }
                 // Resolve a hot scene-linear toggle before building this frame's
@@ -7932,11 +7819,18 @@ impl Backend for UdevBackend {
                     staged_external_draws,
                     internalized_classes[kms::ExternalElementClass::Cursor.index()],
                 );
+                compositor.external_session_locked = self.state.session_locked;
+                if self.state.session_locked {
+                    compositor.set_screenshot_freeze(false);
+                }
                 compositor.set_presentation_candidate(
                     fbo_candidate
                         .as_ref()
                         .and_then(|(prepared, output)| output.map(|_| prepared.candidate())),
                 );
+                // The input and render callbacks share the event-loop thread.
+                // A skipped or failed pass leaves the event for the next one.
+                compositor.pointer_latency.pending = self.state.pending_pointer_dispatch.take();
                 let rendered = kms
                     .borrow_mut()
                     .with_renderer(|gl| {
@@ -7952,6 +7846,7 @@ impl Backend for UdevBackend {
                         )
                     })
                     .unwrap_or(false);
+                self.state.pending_pointer_dispatch = compositor.pointer_latency.pending.take();
                 if crf_log_this {
                     log::debug!("[crf] render_frame returned {rendered}");
                 }
@@ -8009,8 +7904,19 @@ impl Backend for UdevBackend {
         };
 
         if result {
+            if let (Some(snapshot), Some(compositor)) = (x11_snapshot, self.compositor.as_ref()) {
+                XWaylandFeedback::finish_desktop(
+                    &mut self.state,
+                    &snapshot,
+                    compositor,
+                    tex_updates
+                        .iter()
+                        .map(|(window, texture, ..)| (*window, texture.tex_id())),
+                );
+            }
             // Only a completed compositor pass may replace the fallback shield.
             self.compositor_desired.frame_completed();
+            self.service_xwayland_iconify();
         }
 
         // The cards this frame drew are the ones a click must be resolved
@@ -8055,9 +7961,10 @@ impl Backend for UdevBackend {
         // roughly one-second maintenance deadline, long enough for bar
         // buttons and portal queries with sub-second timeouts to give up.
         let update_readiness = Arc::new(AtomicBool::new(false));
-        let readiness_source = handler.duplicate_update_readiness_fd().and_then(|fd| {
+        let loop_handle = self.event_loop.handle();
+        let watch_readiness = |fd| {
             let requested = Arc::clone(&update_readiness);
-            match self.event_loop.handle().insert_source(
+            match loop_handle.insert_source(
                 Generic::new(fd, Interest::READ, Mode::Level),
                 move |_, _, _| {
                     requested.store(true, Ordering::Release);
@@ -8066,14 +7973,17 @@ impl Backend for UdevBackend {
             ) {
                 Ok(token) => Some(token),
                 Err(error) => {
-                    log::warn!(
-                        "[run] update readiness source unavailable ({error}); IPC falls back to maintenance polling"
-                    );
+                    log::warn!("[run] update readiness source unavailable ({error})");
                     None
                 }
             }
-        });
+        };
+        let readiness_source = handler
+            .duplicate_update_readiness_fd()
+            .and_then(&watch_readiness);
         let mut readiness_parked = false;
+        let mut inactive_ipc_source = None;
+        let mut was_active = true;
 
         // Initialize compositor from config if KMS is ready and compositor not yet created.
         if self.kms.is_some() && self.compositor.is_none() {
@@ -8192,310 +8102,7 @@ impl Backend for UdevBackend {
                     }
                     Some(BackendEvent::OutputConfigure { changes }) => {
                         handled_any = true;
-                        let mut all_ok = true;
-                        self.output_management_tx_seq =
-                            self.output_management_tx_seq.saturating_add(1);
-                        let tx_id = self.output_management_tx_seq;
-                        let requested_at_unix_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis()
-                            .min(u128::from(u64::MAX))
-                            as u64;
-                        let soft_disabled_before = self.state.soft_disabled_outputs.clone();
-                        let outputs_before = output_management_snapshot(
-                            &self.shared.lock_safe().outputs,
-                            &soft_disabled_before,
-                        );
-                        let mut failed_outputs = Vec::new();
-                        let mut output_mutation_attempted = false;
-                        let mut touched_outputs = Vec::new();
-                        let mut configuration_before = None;
-                        // Prepare the complete GL chain before the first DRM or
-                        // advertised-state mutation. The existing explicit
-                        // modeset opt-in gates physical envelope changes too.
-                        let mut planned_framebuffer_size = None;
-                        if let (Some(compositor), Some(kms)) =
-                            (self.compositor.as_mut(), self.kms.as_ref())
-                        {
-                            let preflight = {
-                                let kms = kms.borrow();
-                                let current_size = kms.total_screen_size();
-                                let current_layout = kms.outputs().into_iter().map(|output| {
-                                    let mode = output.current_mode().ok_or_else(|| format!(
-                                        "cannot validate framebuffer envelope: output '{}' has no current mode",
-                                        output.name()
-                                    ))?;
-                                    let location = output.current_location();
-                                    Ok((output.name(), (location.x, location.y), (mode.size.w, mode.size.h)))
-                                }).collect::<Result<Vec<_>, String>>();
-                                current_layout.and_then(|layout| {
-                                    let proposed = proposed_output_framebuffer_size(&layout, &changes)?;
-                                    if proposed != current_size && !crate::config::CONFIG.load().behavior().wlr_output_mgmt_allow_modeset {
-                                        return Err("framebuffer envelope resize requires behavior.wlr_output_mgmt_allow_modeset=true".into());
-                                    }
-                                    Ok(proposed)
-                                })
-                            };
-                            let prepared = preflight.and_then(|(width, height)| {
-                                kms.borrow_mut()
-                                    .with_renderer(|gl| unsafe {
-                                        compositor.prepare_resize(gl, width, height)
-                                    })
-                                    .map_err(|error| {
-                                        format!("cannot prepare output GL context: {error:?}")
-                                    })??;
-                                planned_framebuffer_size = Some((width, height));
-                                Ok(())
-                            });
-                            if let Err(error) = prepared {
-                                let mut failure = output_management_failure("*", error);
-                                failure.field = Some("layout_extent".into());
-                                failed_outputs.push(failure);
-                                all_ok = false;
-                            }
-                        }
-
-                        // Capture all requested outputs after the allocation/
-                        // extent preflight but before the first DPMS, modeset,
-                        // or advertised-state mutation. A snapshot failure is
-                        // therefore a side-effect-free transaction rejection.
-                        if all_ok {
-                            if let Some(ref kms) = self.kms {
-                                let output_names: Vec<_> =
-                                    changes.iter().map(|change| change.name.clone()).collect();
-                                match kms.borrow().snapshot_output_configuration(&output_names) {
-                                    Ok(snapshot) => configuration_before = Some(snapshot),
-                                    Err(error) => {
-                                        log::warn!(
-                                            "[output-mgmt] transaction {tx_id} snapshot failed: {error}"
-                                        );
-                                        failed_outputs.push(output_management_failure("*", error));
-                                        all_ok = false;
-                                    }
-                                }
-                            } else {
-                                failed_outputs.push(output_management_failure(
-                                    "*",
-                                    "no KMS backend available".into(),
-                                ));
-                                all_ok = false;
-                            }
-                        }
-
-                        if all_ok && let Some(ref kms) = self.kms {
-                            let mut kms = kms.borrow_mut();
-                            for change in &changes {
-                                output_mutation_attempted = true;
-                                touched_outputs.push(change.name.clone());
-                                if !change.enabled {
-                                    // Keep the DrmOutput object for a later
-                                    // re-enable, but physically blank the CRTC.
-                                    // Merely skipping submission would leave a
-                                    // frozen common-linear buffer visible after
-                                    // its LUT/CTM had been removed.
-                                    log::info!(
-                                        "[output-mgmt] soft-disabling output '{}'",
-                                        change.name
-                                    );
-                                    let result = kms
-                                        .output_index_by_name(&change.name)
-                                        .ok_or_else(|| format!("unknown output '{}'", change.name))
-                                        .and_then(|index| {
-                                            kms.set_dpms_for_output(
-                                                index,
-                                                false,
-                                                self.state.color_manager.as_ref(),
-                                            )
-                                        });
-                                    if let Err(error) = result {
-                                        log::warn!("[output-mgmt] '{}': {error}", change.name);
-                                        failed_outputs.push(output_management_failure(
-                                            change.name.clone(),
-                                            error,
-                                        ));
-                                        all_ok = false;
-                                        break;
-                                    } else {
-                                        self.state
-                                            .soft_disabled_outputs
-                                            .insert(change.name.clone());
-                                    }
-                                    continue;
-                                }
-                                // Re-enabling powers the retained DrmOutput on
-                                // before applying its requested geometry.
-                                let was_soft_disabled =
-                                    self.state.soft_disabled_outputs.remove(&change.name);
-                                if was_soft_disabled {
-                                    let result = kms
-                                        .output_index_by_name(&change.name)
-                                        .ok_or_else(|| format!("unknown output '{}'", change.name))
-                                        .and_then(|index| {
-                                            kms.set_dpms_for_output(
-                                                index,
-                                                true,
-                                                self.state.color_manager.as_ref(),
-                                            )
-                                        });
-                                    if let Err(error) = result {
-                                        log::warn!("[output-mgmt] '{}': {error}", change.name);
-                                        failed_outputs.push(output_management_failure(
-                                            change.name.clone(),
-                                            error,
-                                        ));
-                                        all_ok = false;
-                                        break;
-                                    }
-                                }
-                                if let Err(e) = kms
-                                    .configure_output(
-                                        &change.name,
-                                        change.mode,
-                                        change.position,
-                                        change.transform,
-                                        change.scale,
-                                    )
-                                    .backend_context(
-                                        "wayland-udev",
-                                        ErrorBoundary::Device,
-                                        "configure output",
-                                    )
-                                {
-                                    log::warn!("[output-mgmt] '{}': {e}", change.name);
-                                    let mut failure = output_management_failure(
-                                        change.name.clone(),
-                                        e.to_string(),
-                                    );
-                                    if let Some((w, h, refresh)) = change.mode {
-                                        failure.requested_value =
-                                            Some(format!("{w}x{h}@{refresh}"));
-                                    } else if let Some(scale) = change.scale {
-                                        failure.requested_value = Some(scale.to_string());
-                                    } else if let Some(transform) = change.transform {
-                                        failure.requested_value = Some(transform.to_string());
-                                    }
-                                    failed_outputs.push(failure);
-                                    all_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        // A successfully applied topology must match the plan
-                        // before storage publication. Context acquisition or a
-                        // stale candidate is a transaction failure, and uses
-                        // the same reverse KMS rollback as modeset failure.
-                        if all_ok
-                            && let (Some(compositor), Some(kms), Some(expected)) = (
-                                self.compositor.as_mut(),
-                                self.kms.as_ref(),
-                                planned_framebuffer_size,
-                            )
-                        {
-                            let actual = kms.borrow().total_screen_size();
-                            let installed = if actual != expected {
-                                Err(format!(
-                                    "output topology changed during transaction: expected {expected:?}, observed {actual:?}"
-                                ))
-                            } else {
-                                kms.borrow_mut()
-                                    .with_renderer(|gl| unsafe {
-                                        compositor.commit_prepared_resize(gl)
-                                    })
-                                    .map_err(|error| {
-                                        format!("cannot publish prepared output targets: {error:?}")
-                                    })
-                                    .and_then(|result| result)
-                            };
-                            if let Err(error) = installed {
-                                failed_outputs.push(output_management_failure("*", error));
-                                all_ok = false;
-                            }
-                        }
-                        if !all_ok
-                            && let (Some(compositor), Some(kms)) =
-                                (self.compositor.as_mut(), self.kms.as_ref())
-                        {
-                            // If context acquisition itself fails the candidate
-                            // remains owned by the compositor for later cleanup.
-                            if let Err(error) = kms.borrow_mut().with_renderer(|gl| unsafe {
-                                compositor.discard_prepared_resize(gl)
-                            }) {
-                                log::warn!("[output-mgmt] candidate cleanup deferred: {error:?}");
-                            }
-                        }
-                        let mut rollback_attempted = false;
-                        let mut rollback_succeeded = true;
-                        let mut rollback_reason = None;
-                        if !all_ok && output_mutation_attempted {
-                            rollback_attempted = true;
-                            self.state.soft_disabled_outputs = soft_disabled_before;
-                            match (self.kms.as_ref(), configuration_before.as_ref()) {
-                                (Some(kms), Some(snapshot)) => {
-                                    match kms.borrow_mut().rollback_output_configuration(
-                                        snapshot,
-                                        &touched_outputs,
-                                        self.state.color_manager.as_ref(),
-                                    ) {
-                                        Ok(restored) => {
-                                            rollback_reason = Some(format!(
-                                                "restored soft-disabled membership and mode/refresh/position/scale/transform/DPMS for {restored} touched output(s) in reverse order"
-                                            ));
-                                        }
-                                        Err(error) => {
-                                            rollback_succeeded = false;
-                                            rollback_reason = Some(format!(
-                                                "restored soft-disabled membership; KMS rollback incomplete: {error}"
-                                            ));
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    rollback_succeeded = false;
-                                    rollback_reason = Some(
-                                        "restored soft-disabled membership; pre-mutation KMS snapshot unavailable"
-                                            .to_string(),
-                                    );
-                                }
-                            }
-                        }
-                        if rollback_attempted && !rollback_succeeded {
-                            log::warn!(
-                                "[output-mgmt] transaction {tx_id} rollback failed: {:?}",
-                                rollback_reason
-                            );
-                        }
-                        // Refresh advertised outputs, publish the resulting
-                        // layout to policy and trigger a relayout.
-                        self.sync_wayland_state_from_kms(true);
-                        let layout_changed = self.publish_kms_output_layout();
-                        if rollback_attempted || layout_changed {
-                            // A rollback may restore the same advertised
-                            // geometry after briefly retiring a scanout.
-                            self.state.invalidate_presentation_generation();
-                        }
-                        let outputs_after = output_management_snapshot(
-                            &self.shared.lock_safe().outputs,
-                            &self.state.soft_disabled_outputs,
-                        );
-                        self.last_output_management_tx =
-                            Some(crate::backend::api::OutputManagementTransactionStatus {
-                                id: tx_id,
-                                requested_at_unix_ms,
-                                success: all_ok,
-                                changes: changes.clone(),
-                                outputs_before,
-                                outputs_after,
-                                failed_outputs,
-                                rollback_attempted,
-                                rollback_succeeded,
-                                rollback_reason,
-                            });
-                        self.state.needs_redraw = true;
-                        self.state
-                            .pending_events
-                            .lock_safe()
-                            .push_back(BackendEvent::ScreenLayoutChanged);
+                        let all_ok = self.apply_output_configuration(changes).is_ok();
                         // Resolve the FIFO-matched ack now that the modeset has
                         // been attempted. The dispatch handler that pushed this
                         // event also pushed a matching ack callback in the same
@@ -8631,6 +8238,15 @@ impl Backend for UdevBackend {
                 } else {
                     None
                 };
+            if can_present
+                && self
+                    .state
+                    .x11_feedback
+                    .as_ref()
+                    .is_some_and(|feedback| feedback.needs_redraw(&self.state))
+            {
+                self.state.needs_redraw = true;
+            }
             let needs_redraw = self.state.needs_redraw;
             if needs_redraw && can_present {
                 if let Some(c) = self.compositor.as_mut() {
@@ -8644,6 +8260,24 @@ impl Backend for UdevBackend {
                 .as_ref()
                 .is_some_and(|compositor| compositor.needs_render());
             let update_requested = update_readiness.swap(false, Ordering::AcqRel);
+            // During a VT switch the aggregate fd must stay parked as long
+            // as a worker completion is waiting. Watch just the IPC sockets
+            // until the session resumes, without a polling timer or GL work.
+            if was_active != session_active {
+                was_active = session_active;
+                if session_active {
+                    if let Some(token) = inactive_ipc_source.take() {
+                        loop_handle.remove(token);
+                    }
+                } else {
+                    inactive_ipc_source = handler
+                        .duplicate_ipc_readiness_fd()
+                        .and_then(&watch_readiness);
+                }
+            }
+            if !session_active && update_requested {
+                handler.poll_inactive_ipc();
+            }
             if should_run_handler_update(
                 can_present,
                 handled_any || update_requested,
@@ -10041,7 +9675,10 @@ mod udev_backend_selection_tests {
             .expect("Backend::run")
             .1;
         let run = run.split_once("\n    fn ").map_or(run, |(body, _)| body);
-        assert!(run.contains("handler.duplicate_update_readiness_fd()"));
+        let compact = run.split_whitespace().collect::<String>();
+        assert!(compact.contains("handler.duplicate_update_readiness_fd()"));
+        assert!(compact.contains("handler.duplicate_ipc_readiness_fd()"));
+        assert!(compact.contains("handler.poll_inactive_ipc()"));
         assert!(run.contains("handled_any || update_requested"));
     }
 
@@ -10355,6 +9992,40 @@ mod udev_backend_selection_tests {
         shared.outputs.push(test_output(OutputId(1), "DP-disabled"));
         shared.disabled_outputs.insert("DP-disabled".to_string());
         assert_eq!(output_bounds(shared.enabled_outputs()), (1920, 1080, 0, 0));
+    }
+
+    #[test]
+    fn drag_watchdog_observes_physical_button_mask_even_after_delivery_changes() {
+        use crate::backend::api::InputOps;
+        let input = super::UdevInputOps {
+            shared: Default::default(),
+        };
+        input.shared.lock().unwrap().mods_state = 4;
+        let mask = || input.query_pointer_root().unwrap().2;
+        assert_eq!(mask(), 4);
+        {
+            let mut state = input.shared.lock().unwrap();
+            state.button_routes.button(272, true, true);
+            state.button_routes.button(273, true, false);
+            state.button_routes.button(275, true, true);
+        }
+        assert_eq!(mask(), 4 | 1 << 8 | 1 << 10);
+        input.shared.lock().unwrap().button_routes.set_modal(true);
+        assert_eq!(mask(), 4 | 1 << 8 | 1 << 10);
+        input
+            .shared
+            .lock()
+            .unwrap()
+            .button_routes
+            .button(272, false, true);
+        assert_eq!(mask(), 4 | 1 << 10);
+        input
+            .shared
+            .lock()
+            .unwrap()
+            .button_routes
+            .button(273, false, true);
+        assert_eq!(mask(), 4);
     }
 
     #[test]
@@ -10780,10 +10451,21 @@ mod udev_backend_selection_tests {
         assert!(reinit.contains("release_retired_kms_devices()"));
         assert!(body_of("fn drop_kms(&mut self)").contains("retired_kms_devices.push(device)"));
 
-        let configure = source
+        let protocol = source
             .split_once("Some(BackendEvent::OutputConfigure { changes }) =>")
             .expect("OutputConfigure arm")
-            .1;
+            .1
+            .split_once("Some(ev) =>")
+            .unwrap()
+            .0;
+        assert!(protocol.contains("self.apply_output_configuration(changes)"));
+        assert!(protocol.contains("pending_output_acks.pop_front()"));
+        let local = body_of("fn apply_output_layout(");
+        assert!(local.contains("position_changes("));
+        assert!(local.contains("self.apply_output_configuration(changes)"));
+        let configure = body_of("fn apply_output_configuration(");
+        assert!(!configure.contains("pending_output_acks"));
+        assert!(!local.contains("pop_front()"));
         let publish_at = configure
             .find("self.publish_kms_output_layout();")
             .expect("OutputConfigure publishes the KMS layout");

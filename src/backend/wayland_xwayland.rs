@@ -38,8 +38,11 @@ pub(crate) fn start_nested(
                 let display = state.display_handle.clone();
                 match X11Wm::start_wm(wm_loop.clone(), &display, x11_socket, client.clone()) {
                     Ok(wm) => {
-                        state.x11_wm = Some(wm);
-                        child_environment.set("DISPLAY", format!(":{display_number}"));
+                        state.publish_xwayland(
+                            wm,
+                            &child_environment,
+                            format!(":{display_number}"),
+                        );
                     }
                     Err(error) => {
                         log::error!("nested XWayland WM initialization failed: {error:?}")

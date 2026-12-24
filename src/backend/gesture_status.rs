@@ -3,6 +3,7 @@
 //! Input providers publish lifecycle and device capability changes here. Policy
 //! reads only these data, without depending on a concrete input implementation.
 
+#[cfg(feature = "x11-backends")]
 use std::sync::{LazyLock, Mutex};
 
 #[derive(Default)]
@@ -19,6 +20,7 @@ pub(crate) struct RuntimeStatus {
     pub(crate) reason: Option<String>,
 }
 
+#[cfg(feature = "x11-backends")]
 static RUNTIME_STATUS: LazyLock<Mutex<RuntimeStatus>> = LazyLock::new(|| {
     Mutex::new(RuntimeStatus {
         state: "not_initialized".into(),
@@ -26,28 +28,36 @@ static RUNTIME_STATUS: LazyLock<Mutex<RuntimeStatus>> = LazyLock::new(|| {
     })
 });
 
-/// Runtime capability, distinct from configuration intent. Even operational
-/// gestures can be suppressed by another client's active pointer grab.
-pub(crate) fn runtime_status() -> serde_json::Value {
-    let status = RUNTIME_STATUS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    serde_json::json!({
-        "available": status.available,
-        "server_version": status.server_version.map(|(major, minor)| format!("{major}.{minor}")),
-        "gesture_devices": status.gesture_devices,
-        "native_gesture_devices": status.native_gesture_devices,
-        "fallback_gesture_devices": status.fallback_gesture_devices,
-        "provider": status.provider,
-        "session_active": status.session_active,
-        "device_supported": status.gesture_devices > 0,
-        "active": status.active,
-        "operational": status.available && status.active && status.gesture_devices > 0,
-        "state": status.state,
-        "reason": status.reason,
-    })
+impl RuntimeStatus {
+    /// All providers use the same capability definition. Bindings and
+    /// temporary application grabs still determine actual delivery.
+    pub(crate) fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "available": self.available,
+            "server_version": self.server_version.map(|(major, minor)| format!("{major}.{minor}")),
+            "gesture_devices": self.gesture_devices,
+            "native_gesture_devices": self.native_gesture_devices,
+            "fallback_gesture_devices": self.fallback_gesture_devices,
+            "provider": self.provider,
+            "session_active": self.session_active,
+            "device_supported": self.gesture_devices > 0,
+            "active": self.active,
+            "operational": self.available && self.active && self.gesture_devices > 0,
+            "state": self.state,
+            "reason": self.reason,
+        })
+    }
 }
 
+#[cfg(feature = "x11-backends")]
+pub(crate) fn runtime_status() -> serde_json::Value {
+    RUNTIME_STATUS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .snapshot()
+}
+
+#[cfg(feature = "x11-backends")]
 pub(crate) fn change_status(update: impl FnOnce(&mut RuntimeStatus)) {
     let mut status = RUNTIME_STATUS
         .lock()

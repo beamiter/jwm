@@ -255,6 +255,112 @@ pub struct OutputInfo {
     pub preferred_refresh_mhz: u32,
 }
 
+/// A KMS transaction publishes per-output migration events. A RandR
+/// helper only reports command completion and needs a fresh topology read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputLayoutRefresh {
+    ViaOutputEvents,
+    ReadNow,
+}
+
+/// A position-only edit. Width and height identify the mode the user saw
+/// when opening the panel. They never request a mode change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputPlacement {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl OutputPlacement {
+    pub fn active(outputs: &dyn OutputOps) -> Vec<Self> {
+        outputs
+            .enumerate_outputs()
+            .into_iter()
+            .filter(|o| !o.name.is_empty() && o.width > 0 && o.height > 0)
+            .map(|o| Self {
+                name: o.name,
+                x: o.x,
+                y: o.y,
+                width: o.width,
+                height: o.height,
+            })
+            .collect()
+    }
+
+    /// Hotplug and mode changes can race the open panel. Check the whole
+    /// batch before a backend moves the first output.
+    #[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev", test))]
+    pub(crate) fn validate(requested: &[Self], live: &[Self]) -> Result<(), BackendError> {
+        if requested.len() < 2 || live.len() != requested.len() {
+            return Err(BackendError::Message(
+                "Active displays changed. Reopen the layout panel.".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for entry in requested {
+            if entry.name.is_empty()
+                || !seen.insert(&entry.name)
+                || entry.x < 0
+                || entry.y < 0
+                || entry.width <= 0
+                || entry.height <= 0
+                || entry.x.checked_add(entry.width).is_none()
+                || entry.y.checked_add(entry.height).is_none()
+            {
+                return Err(BackendError::Message(
+                    "Invalid display name or position".into(),
+                ));
+            }
+            if !live.iter().any(|current| {
+                current.name == entry.name
+                    && current.width == entry.width
+                    && current.height == entry.height
+            }) {
+                return Err(BackendError::Message(
+                    "Active displays changed. Reopen the layout panel.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod output_placement_tests {
+    use super::OutputPlacement;
+
+    #[test]
+    fn position_only_layout_revalidates_the_active_monitor_set() {
+        let entry = |name: &str, x| OutputPlacement {
+            name: name.into(),
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let active = [entry("DP-1", 0), entry("HDMI-A-1", 1920)];
+        let mut layout = [entry("HDMI-A-1", 0), entry("DP-1", 1920)];
+        OutputPlacement::validate(&layout, &active).unwrap();
+        assert!(OutputPlacement::validate(&layout, &active[..1]).is_err());
+        for invalid in [
+            entry("DP-1", 0),
+            entry("HDMI-A-2", 0),
+            entry("HDMI-A-1", -1),
+            entry("HDMI-A-1", i32::MAX),
+            OutputPlacement {
+                height: 720,
+                ..entry("HDMI-A-1", 0)
+            },
+        ] {
+            layout[0] = invalid;
+            assert!(OutputPlacement::validate(&layout, &active).is_err());
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VrrCapabilities {
     pub supported: bool,
@@ -2337,11 +2443,45 @@ pub enum NetWmState {
     SkipPager,
 }
 
+/// Client requests read before the WM normalizes any property on map.
+/// Native X11 transports obtain the entire set in one bounded round trip.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InitialNetWmState {
+    pub hidden: bool,
+    pub above: bool,
+    pub below: bool,
+    pub sticky: bool,
+    pub maximize: MaximizeAxes,
+    pub demands_attention: bool,
+    pub skip_taskbar: bool,
+    pub skip_pager: bool,
+}
+
+impl InitialNetWmState {
+    pub(crate) fn read(
+        mut has: impl FnMut(NetWmState) -> Result<bool, BackendError>,
+    ) -> Result<Self, BackendError> {
+        Ok(Self {
+            hidden: has(NetWmState::Hidden)?,
+            above: has(NetWmState::Above)?,
+            below: has(NetWmState::Below)?,
+            sticky: has(NetWmState::Sticky)?,
+            // Optional hints must never prevent adoption.
+            maximize: MaximizeAxes::new(
+                has(NetWmState::MaximizedVert).unwrap_or(false),
+                has(NetWmState::MaximizedHorz).unwrap_or(false),
+            ),
+            demands_attention: has(NetWmState::DemandsAttention).unwrap_or(false),
+            skip_taskbar: has(NetWmState::SkipTaskbar).unwrap_or(false),
+            skip_pager: has(NetWmState::SkipPager).unwrap_or(false),
+        })
+    }
+}
+
 /// EWMH maximize axes that a request names or a window holds.
 ///
-/// xdg-shell, XWayland (Smithay decodes only the MAXIMIZED_HORZ+VERT pair) and
-/// wlr-foreign-toplevel can only express `BOTH`; native X11 `_NET_WM_STATE`
-/// may name a single axis.
+/// xdg-shell and wlr-foreign-toplevel express paired requests. XWayland
+/// and native X11 clients can request either EWMH axis independently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct MaximizeAxes {
     pub vert: bool,
@@ -3085,6 +3225,46 @@ pub enum BackendEvent {
     },
 }
 
+/// Result of raising each managed member of `ordered` from bottom to top.
+/// Parked clients and other outputs retain their relative order. Both the
+/// Wayland input stack and the X11 pager list follow this operation.
+pub(crate) fn restacked_order<T: Copy + Eq + std::hash::Hash>(
+    current: &[T],
+    ordered: &[T],
+) -> Option<Vec<T>> {
+    if ordered.is_empty() || current.ends_with(ordered) {
+        return None;
+    }
+    let mut remaining: std::collections::HashSet<_> = current.iter().copied().collect();
+    let mut promoted = Vec::with_capacity(ordered.len().min(remaining.len()));
+    for &item in ordered.iter().rev() {
+        if remaining.remove(&item) {
+            promoted.push(item);
+        }
+    }
+    let next: Vec<_> = current
+        .iter()
+        .copied()
+        .filter(|item| remaining.contains(item))
+        .chain(promoted.into_iter().rev())
+        .collect();
+    (next != current).then_some(next)
+}
+
+#[cfg(test)]
+#[test]
+fn restacking_a_subset_retains_parked_windows_and_ignores_retired_ids() {
+    let stack = [1, 2, 3, 4, 5];
+    assert_eq!(restacked_order(&stack, &[2, 1]), Some(vec![3, 4, 5, 2, 1]));
+    assert_eq!(
+        restacked_order(&stack, &[2, 0, 1, 2]),
+        Some(vec![3, 4, 5, 1, 2])
+    );
+    assert_eq!(restacked_order(&stack, &[4, 5]), None);
+    assert_eq!(restacked_order(&stack, &[99]), None);
+    assert_eq!(restacked_order(&stack, &[]), None);
+}
+
 pub trait WindowOps: Send {
     /// Atomically fence retained X11 challenge, lifecycle history, mapped
     /// state and complete expected geometry, then configure under GrabServer.
@@ -3263,11 +3443,17 @@ pub trait InputOps: Send {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LayerSurfaceInfo {
+    /// Global logical origin of the negotiated output, even before the
+    /// surface has a buffer or a nonempty rectangle.
+    pub output_origin: Option<(i32, i32)>,
     /// wlr-layer-shell exclusive zone semantics.
-    /// - `0`: does not reserve space
-    /// - `-1`: reserve the full surface dimension along the anchored edge
-    /// - `>0`: reserve that many logical pixels
+    /// - `0`: respect other reservations without adding one
+    /// - `-1`: ignore other reservations without adding one
+    /// - `>0`: reserve that many logical pixels at the effective edge
     pub exclusive_zone: i32,
+    /// The protocol's explicit or unambiguously anchored edge. A positive
+    /// zone without such an edge makes no reservation.
+    pub exclusive_edge: Option<xbar_core::placement::BarEdge>,
     pub anchor_top: bool,
     pub anchor_bottom: bool,
     pub anchor_left: bool,
@@ -3501,6 +3687,12 @@ pub trait PropertyOps: Send {
         Ok(())
     }
 
+    /// Read the pre-map state before publishing any changes. The default
+    /// suits the Wayland in-process state and backends with no EWMH hints.
+    fn initial_net_wm_state(&self, win: WindowId) -> Result<InitialNetWmState, BackendError> {
+        InitialNetWmState::read(|state| self.has_net_wm_state_flag(win, state))
+    }
+
     /// Query one EWMH state atom when the backend exposes `_NET_WM_STATE`.
     /// Non-X11 backends may keep the default because JWM already owns their
     /// live state; this read is primarily an adoption/migration seam.
@@ -3518,7 +3710,7 @@ pub trait PropertyOps: Send {
     /// Wayland (udev/x11/winit override): xdg stages `xdg_toplevel::State::Maximized`
     /// (set iff `axes.both()`) WITHOUT sending; the caller's following
     /// `WindowOps::configure` delivers state and size in one configure.
-    /// XWayland: `X11Surface::set_maximized(axes.both())`. wlr: per-axis flags.
+    /// XWayland publishes both EWMH flags in one update, preserving each axis.
     /// Default: per-axis writes, axes turning off before axes turning on.
     fn set_maximized_state(&self, win: WindowId, axes: MaximizeAxes) -> Result<(), BackendError> {
         let writes = [
@@ -3784,6 +3976,7 @@ pub enum EwmhFeature {
     WmStateSkipTaskbar,
     WmStateSkipPager,
     ClientList,
+    ClientListStacking,
     ClientInfo,
     WmWindowType,
     WmWindowTypeDialog,
@@ -4713,6 +4906,14 @@ pub trait CompositorWindowEffects: Send {
     }
 
     fn compositor_set_window_shaped(&mut self, _window: WindowId, _shaped: bool) {}
+
+    /// Test the cached visual contour, independently of the input region.
+    /// Capture already tested the outer rectangle. Coordinates here are
+    /// relative to the content origin and may be negative on a WM border.
+    fn compositor_window_covers_point(&self, _window: WindowId, _x: i32, _y: i32) -> bool {
+        true
+    }
+
     fn compositor_set_window_urgent(&mut self, _window: WindowId, _urgent: bool) {}
     fn compositor_set_window_pip(&mut self, _window: WindowId, _pip: bool) {}
     fn compositor_force_full_redraw(&mut self) {}
@@ -4835,6 +5036,19 @@ pub trait CompositorAnnotation: Send {
 
 /// Output hardware capabilities and runtime display controls.
 pub trait DisplayControl: Send {
+    /// Position active outputs through the host display's own transport.
+    fn supports_output_layout(&self) -> bool {
+        false
+    }
+    fn apply_output_layout(
+        &mut self,
+        _layout: &[OutputPlacement],
+    ) -> Result<OutputLayoutRefresh, BackendError> {
+        Err(BackendError::Unsupported(
+            "display layout is unavailable on this backend",
+        ))
+    }
+
     fn query_vrr_capabilities(&self, _output: OutputId) -> Option<VrrCapabilities> {
         None
     }
@@ -4952,6 +5166,16 @@ pub trait EventHandler {
     fn duplicate_update_readiness_fd(&self) -> Option<std::os::fd::OwnedFd> {
         None
     }
+
+    /// IPC-only readiness while the seat is paused. The aggregate update fd
+    /// also contains worker completions that must wait for presentation.
+    fn duplicate_ipc_readiness_fd(&self) -> Option<std::os::fd::OwnedFd> {
+        None
+    }
+
+    /// Answer snapshot requests without ticking policy or accessing devices.
+    /// Handlers providing the descriptor above must drain its readiness here.
+    fn poll_inactive_ipc(&mut self) {}
 
     /// Notifier attached to every handler-owned worker queue that is polled
     /// from [`EventHandler::update`]. X11 backends also attach it to their
@@ -5160,6 +5384,11 @@ pub trait Backend:
         _clients: &[WindowId],
         _stack: &[WindowId],
     ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    /// Publish a restack without changing client membership or mapping order.
+    fn on_client_stacking_changed(&mut self, _stack: &[WindowId]) -> Result<(), BackendError> {
         Ok(())
     }
 

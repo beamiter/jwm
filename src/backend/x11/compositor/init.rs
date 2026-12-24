@@ -332,67 +332,6 @@ impl<C: CompositorConnection> Compositor<C> {
             None
         };
 
-        // WaterLily is a separate, input-transparent compositor layer. Keeping
-        // it out of the post-process shader prevents its dimensions and updates
-        // from changing how client windows are sampled or color processed.
-        let waterlily_program = Self::optional_program(
-            &shader_cache,
-            &gl,
-            "waterlily_layer",
-            shaders::VERTEX_SHADER,
-            shaders::WATERLILY_FRAGMENT_SHADER,
-        )?;
-        let waterlily_uniforms = unsafe {
-            WaterlilyUniforms {
-                projection: gl.get_uniform_location(waterlily_program, "u_projection"),
-                rect: gl.get_uniform_location(waterlily_program, "u_rect"),
-                texture: gl.get_uniform_location(waterlily_program, "u_texture"),
-                scene_texture: gl.get_uniform_location(waterlily_program, "u_scene_texture"),
-                scene_available: gl.get_uniform_location(waterlily_program, "u_scene_available"),
-                screen_size: gl.get_uniform_location(waterlily_program, "u_screen_size"),
-                opacity: gl.get_uniform_location(waterlily_program, "u_opacity"),
-            }
-        };
-
-        // Volumetric WaterLily frames (true 3D solves such as jellyfish and
-        // turbulence) ray-march through a perspective camera instead of
-        // stretching a pre-projected quad.
-        let waterlily_volume_program = Self::optional_program(
-            &shader_cache,
-            &gl,
-            "waterlily_volume",
-            shaders::VERTEX_SHADER,
-            shaders::WATERLILY_VOLUME_FRAGMENT_SHADER,
-        )?;
-        let waterlily_volume_uniforms = unsafe {
-            WaterlilyVolumeUniforms {
-                projection: gl.get_uniform_location(waterlily_volume_program, "u_projection"),
-                rect: gl.get_uniform_location(waterlily_volume_program, "u_rect"),
-                volume: gl.get_uniform_location(waterlily_volume_program, "u_volume"),
-                occupancy: gl.get_uniform_location(waterlily_volume_program, "u_occupancy"),
-                material: gl.get_uniform_location(waterlily_volume_program, "u_material"),
-                material_available: gl
-                    .get_uniform_location(waterlily_volume_program, "u_material_available"),
-                jelly_geometry: gl
-                    .get_uniform_location(waterlily_volume_program, "u_jelly_geometry"),
-                scene_texture: gl.get_uniform_location(waterlily_volume_program, "u_scene_texture"),
-                scene_available: gl
-                    .get_uniform_location(waterlily_volume_program, "u_scene_available"),
-                screen_size: gl.get_uniform_location(waterlily_volume_program, "u_screen_size"),
-                opacity: gl.get_uniform_location(waterlily_volume_program, "u_opacity"),
-                camera_position: gl
-                    .get_uniform_location(waterlily_volume_program, "u_camera_position"),
-                camera_right: gl.get_uniform_location(waterlily_volume_program, "u_camera_right"),
-                camera_up: gl.get_uniform_location(waterlily_volume_program, "u_camera_up"),
-                camera_forward: gl
-                    .get_uniform_location(waterlily_volume_program, "u_camera_forward"),
-                tan_half_fov: gl.get_uniform_location(waterlily_volume_program, "u_tan_half_fov"),
-                box_half_extents: gl
-                    .get_uniform_location(waterlily_volume_program, "u_box_half_extents"),
-                time: gl.get_uniform_location(waterlily_volume_program, "u_time"),
-            }
-        };
-
         // Compile the frosted-glass surface shader used by the self-drawn
         // panels under `appearance.ui_theme = "glass"`. Compiled unconditionally
         // so switching themes at runtime never has to touch the GL context.
@@ -805,7 +744,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let ui_theme = crate::backend::compositor_common::ui_theme::theme();
         let wants_blur_chain = behavior.blur_enabled || ui_theme.needs_backdrop();
         let blur_fbos = if wants_blur_chain {
-            unsafe { Self::create_blur_fbos(&gl, screen_w, screen_h, behavior.blur_strength) }
+            unsafe { Self::create_blur_fbos(&gl, screen_w, screen_h) }
         } else {
             Vec::new()
         };
@@ -844,29 +783,15 @@ impl<C: CompositorConnection> Compositor<C> {
             None
         };
 
-        // The external simulation worker is optional: compositor startup must
-        // not fail when its private wake socket cannot be created.
-        // Advertise independent poses only after all real geometry, MSAA and
-        // bloom resources exist. Failure leaves the negotiated v3 fallback.
-        let jelly_renderer =
-            match jelly_renderer::JellyRenderer::new(&gl, &shader_cache, screen_w, screen_h) {
-                Ok(renderer) => Some(renderer),
-                Err(error) => {
-                    log::warn!("compositor: fine jelly anatomy unavailable: {error}");
-                    None
-                }
-            };
-        let waterlily_ipc = match WaterlilyIpc::bind_default(jelly_renderer.is_some()) {
-            Ok(ipc) => Some(ipc),
-            Err(err) => {
-                log::warn!("compositor: WaterLily frame IPC disabled: {err}");
-                None
+        let mut waterlily = WaterlilyLayer::new(screen_w, screen_h);
+        waterlily.initialize_gpu(&gl, shaders::VERTEX_SHADER, |name, vs, fs| {
+            if name.starts_with("jelly_") {
+                shader_cache.get_or_compile(&gl, name, vs, fs)
+            } else {
+                Self::optional_program(&shader_cache, &gl, name, vs, fs)
             }
-        };
-        let waterlily_frame_reader =
-            crate::backend::compositor_common::waterlily::WaterlilyFrameReader::new(
-                waterlily::default_frame_path(),
-            );
+        })?;
+        waterlily.bind();
 
         // Parse P4: blur_strength_by_hz configuration
         let blur_strength_by_hz = parse_blur_strength_by_hz(&behavior.blur_strength_by_hz);
@@ -1188,31 +1113,7 @@ impl<C: CompositorConnection> Compositor<C> {
             magnifier_zoom: finite_clamp(behavior.magnifier_zoom, 1.0, 32.0, 2.0),
             magnifier_uniforms,
             desktop_visual,
-            // External WaterLily simulation layer
-            waterlily_program,
-            waterlily_uniforms,
-            waterlily_volume_program,
-            waterlily_volume_uniforms,
-            jelly_renderer,
-            waterlily_scene_fbo: None,
-            waterlily_ipc,
-            waterlily_loop_signal: None,
-            waterlily_frame_reader,
-            waterlily_texture: None,
-            waterlily_effect_enabled: std::env::var("JWM_WATERLILY_ENABLED")
-                .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
-                .unwrap_or(false),
-            waterlily_active: false,
-            waterlily_requested_case: None,
-            waterlily_requested_palette: None,
-            waterlily_layer_dirty: false,
-            waterlily_opacity: std::env::var("JWM_WATERLILY_OPACITY")
-                .ok()
-                .and_then(|value| value.parse::<f32>().ok())
-                .filter(|value| value.is_finite())
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0),
-            waterlily_pointer_sent: None,
+            waterlily,
             // Window tilt
             tilt_program,
             tilt_uniforms,
@@ -1330,8 +1231,7 @@ impl<C: CompositorConnection> Compositor<C> {
             scratch_particle_data: Vec::new(),
             scratch_wobbly_flat: Vec::new(),
             // Wallpaper (texture loaded asynchronously)
-            astronomy_wallpaper: astronomy_wallpaper::AstronomyWallpaper::default(),
-            solar_system_wallpaper: solar_system_wallpaper::SolarSystemWallpaper::default(),
+            celestial: Default::default(),
             wallpaper_texture: None,
             wallpaper_mode,
             wallpaper_requested_mode: wallpaper_mode,
@@ -1569,57 +1469,7 @@ impl<C: CompositorConnection> Compositor<C> {
         fs_src: &str,
     ) -> Result<glow::Program, String> {
         unsafe {
-            // The shader set is authored as desktop `#version 330 core`, but the
-            // compositor also runs on EGL/GLES3. Apply the same ESSL rewrite
-            // `ShaderCache` does, so this path (live shader reload) is not the
-            // one place that hands raw desktop GLSL to a GLES driver.
-            let is_gles = gl.get_parameter_string(glow::VERSION).contains("OpenGL ES");
-            let vs_src = ShaderCache::prepare_source(vs_src, is_gles);
-            let fs_src = ShaderCache::prepare_source(fs_src, is_gles);
-            let (vs_src, fs_src) = (vs_src.as_ref(), fs_src.as_ref());
-
-            let vs = gl
-                .create_shader(glow::VERTEX_SHADER)
-                .map_err(|e| format!("create vs: {e}"))?;
-            gl.shader_source(vs, vs_src);
-            gl.compile_shader(vs);
-            if !gl.get_shader_compile_status(vs) {
-                let info = gl.get_shader_info_log(vs);
-                gl.delete_shader(vs);
-                return Err(format!("vertex shader: {info}"));
-            }
-
-            let fs = gl.create_shader(glow::FRAGMENT_SHADER).map_err(|e| {
-                gl.delete_shader(vs);
-                format!("create fs: {e}")
-            })?;
-            gl.shader_source(fs, fs_src);
-            gl.compile_shader(fs);
-            if !gl.get_shader_compile_status(fs) {
-                let info = gl.get_shader_info_log(fs);
-                gl.delete_shader(vs);
-                gl.delete_shader(fs);
-                return Err(format!("fragment shader: {info}"));
-            }
-
-            let program = gl.create_program().map_err(|e| {
-                gl.delete_shader(vs);
-                gl.delete_shader(fs);
-                format!("create program: {e}")
-            })?;
-            gl.attach_shader(program, vs);
-            gl.attach_shader(program, fs);
-            gl.link_program(program);
-            if !gl.get_program_link_status(program) {
-                let info = gl.get_program_info_log(program);
-                gl.delete_program(program);
-                gl.delete_shader(vs);
-                gl.delete_shader(fs);
-                return Err(format!("link program: {info}"));
-            }
-            gl.delete_shader(vs);
-            gl.delete_shader(fs);
-            Ok(program)
+            crate::backend::compositor_common::gl_material::create_program(gl, vs_src, fs_src)
         }
     }
 }

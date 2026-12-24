@@ -82,6 +82,16 @@ step() {
     read -r ack
     [ "$ack" = go ]
 }
+edit_layout() {
+    # Use the same panel and keyboard path as an interactive session.
+    jwm-tool msg monitor_layout >/dev/null
+    sleep .5
+    step "layout_$1"
+    step "layout_$2"
+    sleep .6
+    status "panel_$3"
+    report "monitors_$3" jwm-tool msg get_monitors
+}
 status() {
     # A transition can still be in flight on the slower output after the
     # primary has settled. Require two idle samples with the same queue
@@ -129,6 +139,9 @@ switch_vt() {
     chvt 2 </dev/tty0
     sleep 1
     test "$(cat /sys/class/tty/tty0/active)" = tty2
+    if [ "${1:-}" = check-input ]; then
+        report paused_gesture jwm-tool msg get_gesture
+    fi
     chvt 1 </dev/tty0
 }
 recover_primary() {
@@ -234,6 +247,7 @@ sleep 2
 step blue
 status mapped
 report idle jwm-tool perf kms --seconds 2
+report pointer_before jwm-tool msg get_metrics
 step move
 sleep .5
 step visible
@@ -263,6 +277,7 @@ step empty
 report return jwm-tool msg view --args '{"value":1}'
 sleep 1
 step restored
+report pointer_after jwm-tool msg get_metrics
 if $dual; then
     # The final mode matches the initial mode and the sampled primary
     # never changed. The secondary's intervening modesets still invalidate
@@ -297,14 +312,17 @@ fi
 # The serial console is independent of the guest virtual terminals. Verify
 # the kernel actually switched, then check delivery after reacquiring KMS.
 status pre_vt
+report before_vt_inputs jwm-tool msg get_inputs
 jwm-tool perf kms --seconds 5 >/vt-timing 2>/vt-error &
 probe=$!
 sleep .6
-switch_vt
+switch_vt check-input
 if wait "$probe"; then exit 1; fi
 grep -q 'KMS session or presentation settings changed during measurement' /vt-error
 test "$(cat /sys/class/tty/tty0/active)" = tty1
 status post_vt
+# No QMP input between switching back and checking device discovery.
+report after_vt_inputs jwm-tool msg get_inputs
 step vt
 report away_vt jwm-tool msg view --args '{"value":2}'
 sleep 1
@@ -338,6 +356,12 @@ if $dual; then
     step recovery_final
     close_client
     status recovery_released
+    # Exercise both a position-only swap and a framebuffer resize. Escape
+    # must discard the proposed change without disturbing published heads.
+    edit_layout right ret swapped
+    edit_layout left ret restored
+    edit_layout down ret vertical
+    edit_layout left esc cancelled
 fi
 jwm-tool msg quit
 wait "$wm"

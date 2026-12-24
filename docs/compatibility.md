@@ -8,18 +8,16 @@ current development/testing contract, not a production-support promise.
 | Surface | Current status | Important gaps |
 | --- | --- | --- |
 | Wayland DRM/KMS | **Primary production backend** | Needs DRM/GBM/EGL, input, seat permissions, and real-hardware validation ([hardware-validation](hardware-validation.md)) |
-| Nested Wayland | CI/development smoke backends | Not a production DRM/KMS substitute; capture is absent where unsupported; no shell panels or lock screen; wlr-output-management (kanshi/wlr-randr) is advertised only on DRM/KMS |
+| Nested Wayland | CI/development smoke backends | Host presentation and capture vary. The built-in lock screen and wlr-output-management (kanshi/wlr-randr) require a desktop backend |
 | X11RB | First-class compatibility; integrated compositor | Inherits X11's session-wide trust model; server/driver extensions vary |
 | XCB | Differential policy coverage with X11RB | Parity tests cannot cover every server, extension, or GPU |
 | XWayland | Available in Wayland sessions | Inherits X11 isolation limits and application/driver quirks |
 | Portal/bars | Optional, separate components | Portal needs PipeWire 1.2 metadata; some toolkit bars have narrower gates |
 
-The shell panels — the control center and its pickers, the window switcher,
-the tags overview, the lock screen — draw through JWM's own compositor, and
-the nested Wayland backends cannot start one, so on those they refuse to open
-rather than half-appearing. Everything that does not need a panel (layouts,
-tags, keybindings, IPC) works there, which is what makes them useful for
-development.
+Both nested Wayland hosts render the control center, pickers, switcher and
+workspace previews using the desktop's shared panel layout and hit targets.
+They also run the same window-policy smoke scenario as the X11 hosts. For
+physical monitor changes with wlr-output-management, use DRM/KMS.
 
 The experimental `wayland-x11` backend refuses new `ext-session-lock-v1`
 requests with `finished`. Its pinned Smithay host backend exposes only the
@@ -47,12 +45,11 @@ that area and no gaps. What each protocol can express differs:
 
 | Protocol | Maximize support |
 | --- | --- |
-| Native X11 | Per axis: `_NET_WM_STATE_MAXIMIZED_VERT` and `_HORZ` are independent, and one message naming both is a single request. EWMH source indication (`data[3]`) is honored: pager (2) may promote a tiled window; application/unspecified (0/1) may not |
+| Native X11 and XWayland | `_NET_WM_STATE_MAXIMIZED_VERT` and `_HORZ` are independent. One message naming both is a single request. Pager requests (`data[3] == 2`) may promote a tiled window. Application and unspecified requests (0/1) cannot. A client may change geometry along a free axis |
 | xdg-shell | Both axes only; `Maximized` is reported only while both are set, and every set/unset request gets exactly one configure, a refused one included |
-| XWayland | Only the paired request; `Maximized` is published only for both axes, and a maximized window cannot move or resize itself |
 | wlr-foreign-toplevel | Both axes; taskbar set/unset requests go through the same policy and are treated as pager/user origin (may promote a tiled window), and managed XWayland windows are listed and accept them too |
 
-A maximize that an application (or xdg/XWayland) requests, or that a window
+A maximize that an application requests, or that a window
 already carries when JWM starts managing it, is refused for a window the
 tiling layout manages, as in sway: the current state is republished, so the
 client does not believe a maximize that did not happen, and pre-set maximized
@@ -65,6 +62,68 @@ requests; fixed-size windows and docks are never maximized. Native X11,
 XWayland and xdg-shell interactive move/resize requests feed the shared drag
 pipeline and unmaximize in place. See
 [window placement](window-placement.md#maximize).
+
+Native xdg-shell clients publish minimum and maximum sizes on commit. JWM
+advertises fullscreen, minimize and, where allowed, maximize through xdg-shell
+capabilities. XWayland clients keep their ICCCM size increments, aspect ratios,
+focus and urgency hints. Both X11 paths also import the initial sticky,
+skip-taskbar, skip-pager and demands-attention states.
+
+An xdg toplevel can withdraw its buffer and map again with the same role.
+JWM answers the next bufferless commit with a fresh configure and returns
+the window to policy once its new buffer arrives. A late configure from the
+previous mapping cannot satisfy that handshake.
+
+Wayland pointer and touch input follows committed surface regions. An empty
+region lets the next surface receive the event. A click on a subsurface can
+focus the application's toplevel and still deliver the click to the child.
+JWM keeps its own window borders interactive. Menus stay above their parent
+and below applications stacked above it. They use their committed window
+geometry, including the offset for client-side shadows. A popup's
+texture and frame callbacks belong to that surface even if another client
+uses the same Wayland object number. See also
+[input method candidates](virtual-keyboard.md#candidate-windows).
+
+Wayland layer-shell panels follow their output when the layout changes.
+Positive exclusive zones reserve the declared edge, including offsets
+from other panels. Zero and negative zones leave tiled work areas intact.
+A soft-disabled head keeps its layer roles and releases their reservations
+until it returns. Unplugging the head closes those roles. A centered overlay
+keeps the active application selected. A layer requesting exclusive keyboard
+input receives both key edges while it owns the seat.
+
+XWayland uses the client's root position for floating and override-redirect
+windows. A nonrectangular X11 bounding shape clips the window on both X11
+and Wayland. The input region can further restrict clicks without changing
+the visible pixels. An empty bounding shape hides the entire client until
+the client changes or resets it. In the screenshot and recording selectors,
+pointing through a hole in the bounding shape picks the visible window
+underneath. An input-only hole leaves the visible window selectable. The
+resulting capture is still a rectangle, including any background in its holes.
+
+Closing a native Wayland window sends one `xdg_toplevel.close` event.
+Native X11 and XWayland use `WM_DELETE_WINDOW` when the client supports
+it. A client without that protocol can lose all windows on its X connection
+when closed. The XWM targets that connection alone.
+
+Native X11 and the DRM/KMS XWayland server support
+[extended X11 frame feedback](x11-frame-feedback.md). Nested hosts do not
+advertise this extension. Native Wayland clients use Wayland frame callbacks
+and presentation feedback independently.
+
+X11 pagers can read the current desktop, desktop count, names, viewports and
+work areas on the root window in native X11 and XWayland sessions. A
+`_NET_CURRENT_DESKTOP` request selects one tag on the selected monitor.
+JWM ignores out-of-range indices and requests targeting a locked monitor.
+Native Wayland workspace clients can target a specific output through
+ext-workspace.
+
+Desktop widgets follow the output they were placed on and stay behind
+ordinary applications. The [desktop clock](../crates/jwm_desktop_clock/README.md)
+uses a bottom-layer surface on Wayland. For X11-only clock builds JWM can
+use the session's XWayland server. Transparency requires an ARGB visual on
+that server. Both DRM/KMS and X11 preserve the transparent face even when
+`detect_client_opacity` is off.
 
 Managed-client Above/Below is handled consistently for XWayland and native X11
 policy: conflicting flags resolve to Above, property writes are echoed back,
@@ -150,8 +209,8 @@ wayland-udev --doctor` and validate modeset, hotplug, suspend/resume, VT switch,
 multi-monitor, capture, and rendering on real hardware. HDR remains conditional
 where output coherence is not guaranteed; VRR, direct scanout, color management,
 and EGL/GBM behavior remain driver-sensitive. Live output layouts that would
-grow or shrink the global framebuffer envelope are refused until a full KMS
-reinit — see [output layout](output-layout.md).
+grow or shrink the global framebuffer envelope require the experimental
+modeset opt-in. See [output layout](output-layout.md).
 
 ## Variable refresh rate (VRR)
 

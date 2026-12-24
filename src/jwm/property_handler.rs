@@ -11,6 +11,15 @@ use crate::jwm::rules::RuleMatcher;
 use crate::jwm::types::STEXT_MAX_LEN;
 use log::debug;
 
+/// Presence controls decoration ownership, while the actual insets control
+/// backdrop blur. A deleted property must clear even a retained visual.
+pub(super) fn refresh_gtk_frame_extents(backend: &mut dyn Backend, win: WindowId) -> bool {
+    let extents = backend.property_ops().get_gtk_frame_extents(win);
+    let [left, right, top, bottom] = extents.unwrap_or_default();
+    backend.compositor_set_frame_extents(win, left, right, top, bottom);
+    extents.is_some()
+}
+
 /// `_NET_WM_ALLOWED_ACTIONS` for a managed client. Fixed-size clients omit
 /// Resize, MaximizeHorz and MaximizeVert; everyone else gets the previous
 /// static list in its previous order.
@@ -276,6 +285,11 @@ impl Jwm {
             .clients
             .get(client_key)
             .is_some_and(super::statusbar::StatusBarBuilder::is_minimized_dock_eligible);
+        let previous_layer = self
+            .state
+            .clients
+            .get(client_key)
+            .and_then(|c| c.state.dock_layer_info);
         self.updatewindowtype(backend, client_key);
         self.reconcile_minimized_dock_eligibility(backend, client_key, was_dock_eligible);
 
@@ -299,6 +313,14 @@ impl Jwm {
         // native border in the same event instead of leaving the previous
         // type's server border installed until an unrelated focus/layout pass.
         self.reconcile_client_decoration_hints(backend, client_key)?;
+
+        // A layer may change its exclusive zone or edge without changing
+        // the buffer size or its rectangle. No ConfigureNotify follows.
+        if let Some(client) = self.state.clients.get(client_key)
+            && previous_layer != client.state.dock_layer_info
+        {
+            self.arrange(backend, client.mon);
+        }
 
         if let Some(client) = self.state.clients.get(client_key) {
             debug!("Window type updated for window {:?}", client.win);
@@ -435,7 +457,7 @@ impl Jwm {
             .property_ops()
             .get_motif_hints(win)
             .is_some_and(|motif| motif.decorations_none());
-        let gtk_client_frame = backend.property_ops().get_gtk_frame_extents(win).is_some();
+        let gtk_client_frame = refresh_gtk_frame_extents(backend, win);
         let hinted_borderless = motif_borderless || gtk_client_frame;
         let window_types = backend.property_ops().get_window_types(win);
         let popup_like = RuleMatcher::types_are_popup_like(&window_types);
@@ -531,7 +553,7 @@ impl Jwm {
             Some(c) => c.win,
             None => return,
         };
-        if backend.property_ops().get_gtk_frame_extents(win).is_some() {
+        if refresh_gtk_frame_extents(backend, win) {
             if let Some(client) = self.state.clients.get_mut(client_key) {
                 client.state.no_decorations = true;
                 client.geometry.border_w = 0;

@@ -1,13 +1,8 @@
 mod annotations;
-mod astronomy_wallpaper;
+mod desktop_visual;
 mod effects;
 mod expose;
-mod frame_sync;
-mod jelly_renderer;
-mod solar_system_wallpaper;
-#[cfg(all(test, feature = "wayland-backends"))]
-pub(crate) use jelly_renderer::check_pipeline_for_test as check_jelly_pipeline_for_test;
-mod desktop_visual;
+use crate::backend::x11_frame_sync as frame_sync;
 mod overview;
 mod pipeline;
 #[cfg(all(test, feature = "wayland-backends"))]
@@ -19,7 +14,6 @@ mod screenshot_toolbar;
 mod tfp;
 mod transitions;
 mod types;
-mod waterlily;
 
 // Optimization modules
 
@@ -144,12 +138,12 @@ mod config;
 mod event_apply;
 mod features;
 pub(crate) mod init;
-mod procedural_wallpaper_cache;
 mod recording_gpu;
 mod render;
 mod rules;
 mod wallpaper;
 
+use crate::backend::compositor_common::waterlily_gl::WaterlilyLayer;
 pub use crate::backend::x11::compositor_common::present::PresentController;
 pub use async_x11::{DeferredOpQueue, EventQueue, InputPriority, PriorityEventQueue};
 pub use blur_optimize::{BlurCache, BlurCacheStats, GaussianBlurParams};
@@ -161,7 +155,6 @@ pub use dirty_region::{DirtyRect, DirtyRegionTracker};
 pub use frame_rate::{AdaptiveFrameRate, FrameRateLimiter};
 pub(crate) use frame_stats::FrameStats;
 pub use gpu_fence_sync::GPUFenceSyncManager;
-pub(crate) use latency::latency_stats;
 pub use oml_sync_control::OmlSyncControl;
 pub use pbo_uploader::PBOUploader;
 pub use per_monitor::{MonitorRenderRegion, PerMonitorRenderer};
@@ -190,7 +183,6 @@ pub(crate) use wallpaper_common::{
     WallpaperImageData, WallpaperMode, compute_wallpaper_rect, parse_wallpaper_mode,
     resolve_wallpaper_selection_for_tag_at,
 };
-use waterlily::{WaterlilyIpc, WaterlilyTexture};
 pub(crate) use wobbly::WobblyState;
 
 use crate::backend::x11::compositor_common::{
@@ -207,7 +199,6 @@ use transitions_common::TransitionMode;
 
 use crate::backend::compositor_common::window_animation::{
     RectSpring, WindowAnimationFrame, WindowAnimationStyle, WindowReflowTracker,
-    scale_carrier_progress, window_animation_frame,
 };
 
 // ---------------------------------------------------------------------------
@@ -710,34 +701,7 @@ where
     desktop_visual: Option<desktop_visual::DesktopVisualLayer>,
 
     // --- Legacy WaterLily consumer compatibility ---
-    waterlily_program: glow::Program,
-    waterlily_uniforms: WaterlilyUniforms,
-    /// Ray-marching program for volumetric (version-2) frames.
-    waterlily_volume_program: glow::Program,
-    waterlily_volume_uniforms: WaterlilyVolumeUniforms,
-    /// Negotiated independent fine anatomy, with isolated MSAA and bloom.
-    jelly_renderer: Option<jelly_renderer::JellyRenderer>,
-    /// Private scene snapshot used only by the WaterLily frosted backdrop.
-    waterlily_scene_fbo: Option<(glow::Framebuffer, glow::Texture)>,
-    waterlily_ipc: Option<WaterlilyIpc>,
-    /// Kept for wake-socket rebinds after a failed startup bind (for example
-    /// when a restart overlapped the previous instance's listener).
-    waterlily_loop_signal: Option<calloop::LoopSignal>,
-    waterlily_frame_reader: crate::backend::compositor_common::waterlily::WaterlilyFrameReader,
-    waterlily_texture: Option<WaterlilyTexture>,
-    waterlily_effect_enabled: bool,
-    waterlily_active: bool,
-    /// Last delivered `case …` / `palette …` worker requests (verbatim,
-    /// including `next` / `auto`). Reported by `get_waterlily_status`.
-    waterlily_requested_case: Option<String>,
-    waterlily_requested_palette: Option<String>,
-    /// A WaterLily publication/visibility change that must reach the front
-    /// buffer before fullscreen bypass paths may resume.
-    waterlily_layer_dirty: bool,
-    waterlily_opacity: f32,
-    /// Last pointer sample forwarded to the worker and when, for throttling
-    /// the `pointer X Y` stream to roughly the worker's frame rate.
-    waterlily_pointer_sent: Option<(std::time::Instant, f32, f32)>,
+    pub(crate) waterlily: WaterlilyLayer,
 
     // --- Window 3D tilt ---
     tilt_program: glow::Program,
@@ -902,8 +866,7 @@ where
 
     // --- Wallpaper ---
     /// Default wallpaper texture (used for monitors without a per-monitor override).
-    astronomy_wallpaper: astronomy_wallpaper::AstronomyWallpaper,
-    solar_system_wallpaper: solar_system_wallpaper::SolarSystemWallpaper,
+    pub(crate) celestial: crate::backend::compositor_common::celestial::CelestialWallpapers,
     wallpaper_texture: Option<glow::Texture>,
     /// Layout mode of the texture currently stored in `wallpaper_texture`.
     wallpaper_mode: WallpaperMode,
@@ -1217,6 +1180,29 @@ impl<C: CompositorConnection> Compositor<C> {
 // All raw graphics-platform handles are only used from that thread.
 unsafe impl<C: CompositorConnection> Send for Compositor<C> {}
 
+impl<C: CompositorConnection> Compositor<C> {
+    pub(crate) fn start_frame_feedback(&mut self) {
+        if self.frame_sync.is_none() && frame_sync::FrameSync::enabled() {
+            self.frame_sync = frame_sync::FrameSync::start(
+                frame_sync::Server::Native,
+                self.root,
+                self.cm_selection_owner,
+                self.windows.keys().copied().collect(),
+            );
+        }
+    }
+
+    pub(crate) fn set_event_loop_signal(&mut self, signal: calloop::LoopSignal) {
+        if let Some(feedback) = &self.frame_sync {
+            feedback.set_loop_signal(signal.clone());
+        }
+        if let Some(layer) = &self.desktop_visual {
+            layer.set_loop_signal(signal.clone());
+        }
+        self.waterlily.set_event_loop_signal(signal);
+    }
+}
+
 impl<C: CompositorConnection> Drop for Compositor<C> {
     fn drop(&mut self) {
         crate::backend::compositor_common::companion_scene::presentation_route(Vec::new(), false);
@@ -1225,9 +1211,7 @@ impl<C: CompositorConnection> Drop for Compositor<C> {
             layer.destroy(&self.gl);
         }
         self.clear_overview_snapshots();
-        if let Some(renderer) = self.jelly_renderer.take() {
-            renderer.destroy(&self.gl);
-        }
+        self.waterlily.release(&self.gl);
         unsafe {
             self.gl.delete_program(self.program);
             self.gl.delete_program(self.thumbnail_downsample_program);
@@ -1238,8 +1222,6 @@ impl<C: CompositorConnection> Drop for Compositor<C> {
             self.gl.delete_program(self.border_program);
             self.gl.delete_program(self.gradient_border_program);
             self.gl.delete_program(self.postprocess_program);
-            self.gl.delete_program(self.waterlily_program);
-            self.gl.delete_program(self.waterlily_volume_program);
             self.gl.delete_program(self.hud_program);
             self.gl.delete_program(self.hud_text_program);
             self.gl.delete_program(self.annotation_line_program);
@@ -1349,10 +1331,6 @@ impl<C: CompositorConnection> Drop for Compositor<C> {
                 self.gl.delete_framebuffer(fbo);
                 self.gl.delete_texture(tex);
             }
-            if let Some((fbo, tex)) = self.waterlily_scene_fbo.take() {
-                self.gl.delete_framebuffer(fbo);
-                self.gl.delete_texture(tex);
-            }
             if let Some((fbo, tex)) = self.presented_scene_fbo.take() {
                 self.gl.delete_framebuffer(fbo);
                 self.gl.delete_texture(tex);
@@ -1362,15 +1340,6 @@ impl<C: CompositorConnection> Drop for Compositor<C> {
                 self.gl.delete_texture(tex);
             }
             self.screenshot_freeze_size = None;
-            if let Some(frame) = self.waterlily_texture.take() {
-                self.gl.delete_texture(frame.texture);
-                if let Some(texture) = frame.occupancy_texture {
-                    self.gl.delete_texture(texture);
-                }
-                if let Some(texture) = frame.material_texture {
-                    self.gl.delete_texture(texture);
-                }
-            }
             if let Some((fbo, tex)) = self.transition_fbo.take() {
                 self.gl.delete_framebuffer(fbo);
                 self.gl.delete_texture(tex);
@@ -1379,8 +1348,7 @@ impl<C: CompositorConnection> Drop for Compositor<C> {
                 self.gl.delete_framebuffer(fbo);
                 self.gl.delete_texture(tex);
             }
-            self.astronomy_wallpaper.cleanup(&self.gl);
-            self.solar_system_wallpaper.cleanup(&self.gl);
+            self.celestial.cleanup(&self.gl);
             if let Some(tex) = self.wallpaper_texture.take() {
                 self.gl.delete_texture(tex);
             }

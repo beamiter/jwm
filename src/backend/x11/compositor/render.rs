@@ -6,7 +6,8 @@ use crate::backend::compositor_common::attention::{
     attention_border_style, attention_signal_active,
 };
 use crate::backend::compositor_common::border_style::{
-    CLOCK_GLASS, WindowBorderInputs, counts_for_smart_borders, window_border_style,
+    WindowBorderInputs, counts_for_smart_borders, is_desktop_clock, is_status_bar_class,
+    window_border_style,
 };
 use crate::backend::compositor_common::client_edges::{CLIENT_RING, QUAD, ShadowCaster};
 use crate::backend::compositor_common::debug_hud as hud;
@@ -18,6 +19,10 @@ use crate::backend::compositor_common::genie::{
 };
 use crate::backend::compositor_common::minimized_thumbnail::{ThumbnailPurpose, ThumbnailSource};
 use crate::backend::compositor_common::panel_text;
+use crate::backend::compositor_common::rules::{
+    blur_draw_rect, blur_levels_for_quality, blur_sampling_margin, frosted_blur_strength,
+    use_client_alpha,
+};
 use crate::backend::compositor_common::system_ui_panel as panel;
 use crate::backend::compositor_common::ui_theme::{self, UiPalette};
 use crate::backend::compositor_common::window_glow::{
@@ -26,6 +31,14 @@ use crate::backend::compositor_common::window_glow::{
 use glow::HasContext;
 
 type GlScissor = (i32, i32, i32, i32);
+
+#[derive(Clone, Copy)]
+struct ClientClip<'a> {
+    slide: Option<GlScissor>,
+    repair: Option<GlScissor>,
+    shape: Option<&'a [crate::core::types::Rect]>,
+    size: (u32, u32),
+}
 
 #[derive(Clone, Copy)]
 struct MinimizedRenderSource {
@@ -120,11 +133,6 @@ fn resolve_and_draw_each<State, Item, Source>(
         };
         draw(state, source);
     }
-}
-
-fn is_status_bar_class(class_name: &str, status_bar_name: &str) -> bool {
-    !status_bar_name.is_empty()
-        && (class_name == status_bar_name || class_name.contains(status_bar_name))
 }
 
 fn tfp_refresh_is_latency_critical(
@@ -254,22 +262,7 @@ fn intersect_gl_scissors(a: GlScissor, b: GlScissor) -> Option<GlScissor> {
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
-fn terminal_slide_scissor(rect: crate::core::types::Rect, width: u32, height: u32) -> GlScissor {
-    let max_x = i64::from(width.min(i32::MAX as u32));
-    let max_y = i64::from(height.min(i32::MAX as u32));
-    let x = i64::from(rect.x);
-    let y = i64::from(rect.y);
-    let left = x.clamp(0, max_x);
-    let top = y.clamp(0, max_y);
-    let right = (x + i64::from(rect.w.max(0))).clamp(0, max_x);
-    let bottom = (y + i64::from(rect.h.max(0))).clamp(0, max_y);
-    (
-        left as i32,
-        (max_y - bottom) as i32,
-        (right - left) as i32,
-        (bottom - top) as i32,
-    )
-}
+use crate::backend::compositor_common::math::gl_scissor;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct WallpaperBlendPlan {
@@ -393,15 +386,6 @@ fn is_opaque_occluder(
         && identity_scale(window_scale)
         && identity_scale(animation_scale)
         && !geometry_deformation_active
-}
-
-/// Conservative screen-space reach of the dual-Kawase filter.
-///
-/// Every extra level doubles the source-pixel footprint.  Keeping a slightly
-/// wider margin than the exact kernel avoids stale blur along adjoining window
-/// edges without coupling distant tiled clients.
-fn blur_sampling_margin(blur_levels: usize) -> i32 {
-    1i32 << (blur_levels.min(6) as u32 + 2)
 }
 
 fn blur_sampling_rect(backdrop: DirtyRect, blur_levels: usize) -> DirtyRect {
@@ -530,7 +514,7 @@ impl<C: CompositorConnection> Compositor<C> {
     }
 
     fn window_layer_opacity(&self, wt: &WindowTexture, focused: bool, is_bar: bool) -> f32 {
-        let base = if is_bar {
+        let base = if is_bar || is_desktop_clock(&wt.class_name) {
             1.0
         } else if focused {
             self.active_opacity
@@ -564,6 +548,57 @@ impl<C: CompositorConnection> Compositor<C> {
         self.draw_arrays(mode, first, count);
         unsafe {
             if let Some((x, y, w, h)) = repair {
+                self.gl.scissor(x, y, w, h);
+            } else {
+                self.gl.disable(glow::SCISSOR_TEST);
+            }
+        }
+    }
+
+    // Composite pixmaps can retain old pixels outside the X bounding
+    // shape. Clip the actual scene draw, including a partial repair or an
+    // animated slide. The server supplies disjoint rectangles, so no pixel
+    // is blended twice. An empty shape draws nothing.
+    fn draw_client_arrays(
+        &self,
+        clip: ClientClip<'_>,
+        (x, y, w, h): (f32, f32, f32, f32),
+        mode: u32,
+        (first, count): (i32, i32),
+    ) {
+        let Some(shape) = clip.shape else {
+            self.draw_window_arrays(clip.slide, clip.repair, mode, (first, count));
+            return;
+        };
+        let bounds = match (clip.slide, clip.repair) {
+            (Some(a), Some(b)) => {
+                let Some(overlap) = intersect_gl_scissors(a, b) else {
+                    return;
+                };
+                Some(overlap)
+            }
+            (a, b) => a.or(b),
+        };
+        let scale = [
+            f64::from(w) / f64::from(clip.size.0.max(1)),
+            f64::from(h) / f64::from(clip.size.1.max(1)),
+        ];
+        unsafe {
+            self.gl.enable(glow::SCISSOR_TEST);
+            for &rect in shape {
+                let projected = crate::backend::compositor_common::math::project_shape_rect(
+                    rect,
+                    [x.into(), y.into()],
+                    scale,
+                );
+                let region = gl_scissor(projected, self.screen_w, self.screen_h);
+                if let Some((x, y, w, h)) = intersect_gl_scissors(region, bounds.unwrap_or(region))
+                {
+                    self.gl.scissor(x, y, w, h);
+                    self.draw_arrays(mode, first, count);
+                }
+            }
+            if let Some((x, y, w, h)) = clip.repair {
                 self.gl.scissor(x, y, w, h);
             } else {
                 self.gl.disable(glow::SCISSOR_TEST);
@@ -1246,7 +1281,7 @@ impl<C: CompositorConnection> Compositor<C> {
             vrr_active: false,
             current_refresh_rate: self.frame_clock.hz,
             input_latency_measurement: Some(super::benchmark::X11_POINTER_TO_SWAP_RETURN.into()),
-            input_latency_samples: self.frame_stats.latency_samples.len() as u32,
+            input_latency_samples: self.frame_stats.pointer_latency.len() as u32,
             input_latency_avg_ms: latency_stats.0,
             input_latency_p50_ms: latency_stats.1,
             input_latency_p95_ms: latency_stats.2,
@@ -5353,8 +5388,8 @@ impl<C: CompositorConnection> Compositor<C> {
             || self.recording_region_overlay.is_some()
             || self.desktop_visual_visible()
             || self.desktop_visual_pending()
-            || self.waterlily_visible()
-            || self.waterlily_layer_dirty
+            || self.waterlily.visible()
+            || self.waterlily.dirty()
             || self.transition_start.is_some()
             || self.overview_active
             || self.overview_closing
@@ -5435,7 +5470,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     * self.peek_opacity_for(&wt.class_name);
                 wt.has_rgba
                     || wt.is_frosted
-                    || wt.is_shaped
+                    || wt.bounding_shape.is_some()
                     // Shadows, borders, and rounded corners live outside or
                     // clip the edge of an output-covering performance window.
                     // Suppress them for direct candidates so the composited
@@ -5546,7 +5581,7 @@ impl<C: CompositorConnection> Compositor<C> {
                         wt.is_fullscreen,
                         wt.bypass_compositor,
                         wt.has_rgba,
-                        wt.is_shaped,
+                        wt.bounding_shape.is_some(),
                     )
                 })
             {
@@ -6126,12 +6161,9 @@ impl<C: CompositorConnection> Compositor<C> {
                 guard.observe_sbc(completed);
             }
         }
-        let terminal_slide_clip = self.terminal_slide_clip.map(|(id, rect)| {
-            (
-                id,
-                terminal_slide_scissor(rect, self.screen_w, self.screen_h),
-            )
-        });
+        let terminal_slide_clip = self
+            .terminal_slide_clip
+            .map(|(id, rect)| (id, gl_scissor(rect, self.screen_w, self.screen_h)));
         let clip_for = |window| {
             terminal_slide_clip
                 .filter(|(id, _)| *id == window)
@@ -6239,7 +6271,7 @@ impl<C: CompositorConnection> Compositor<C> {
                         wt.has_rgba,
                         opacity,
                         radius,
-                        wt.is_shaped,
+                        wt.bounding_shape.is_some(),
                         wt.scale,
                         wt.anim_scale,
                         (self.wobbly_windows && wt.wobbly.is_some()) || self.window_tilt,
@@ -6251,11 +6283,6 @@ impl<C: CompositorConnection> Compositor<C> {
         } else {
             Vec::new()
         };
-        drop(astronomy_cfg);
-        // Resolve current scene clips independently: a visible Earth must not
-        // keep hidden Solar outputs ticking or a fast covered Moon animating.
-        let astronomy_changed = self.prepare_astronomy_wallpaper(&celestial_occluders)
-            | self.prepare_solar_system_wallpaper(&celestial_occluders);
         // Wallpaper-only bar readback still needs conservative whole-output
         // coverage, independently of each celestial renderer's visible clips.
         let outputs: Vec<_> = self
@@ -6264,6 +6291,15 @@ impl<C: CompositorConnection> Compositor<C> {
             .take(129)
             .map(|m| (m.mon_x, m.mon_y, m.mon_w, m.mon_h))
             .collect();
+        // Keep independently covered outputs asleep, even in mixed scenes.
+        let astronomy_changed = self.celestial.prepare(
+            astronomy_cfg.behavior(),
+            (self.screen_w, self.screen_h),
+            &outputs,
+            &celestial_occluders,
+            || self.graphics.wallpaper_power_allows_animation(),
+        );
+        drop(astronomy_cfg);
         let astronomy_occluded =
             crate::backend::compositor_common::animated_wallpaper::astronomy_fully_covered(
                 (self.screen_w, self.screen_h),
@@ -6293,13 +6329,7 @@ impl<C: CompositorConnection> Compositor<C> {
         // A producer can publish between the pending observation and poll.
         // When the generic endpoint exists, establish the context before any
         // possible frame upload/retirement rather than relying on a racy hint.
-        if (self.desktop_visual.is_some()
-            || self
-                .waterlily_ipc
-                .as_ref()
-                .is_some_and(WaterlilyIpc::has_pending))
-            && !self.context_current
-        {
+        if (self.desktop_visual.is_some() || self.waterlily.pending()) && !self.context_current {
             if let Err(error) = self.graphics.make_current() {
                 self.invalidate_native_loss_route();
                 log::error!(
@@ -6312,8 +6342,19 @@ impl<C: CompositorConnection> Compositor<C> {
             self.context_current = true;
         }
         self.poll_desktop_visual();
-        self.poll_waterlily_frame();
-        let external_layer_dirty = self.waterlily_layer_dirty
+        if self.waterlily.pending() {
+            self.waterlily.poll(&self.gl, || {
+                self.conn
+                    .query_pointer_root(self.root)
+                    .map(|(x, y)| (f32::from(x), f32::from(y)))
+            });
+            if self.waterlily.dirty() {
+                self.damage_tracker.mark_all_dirty();
+                self.dirty_region_tracker.mark_all_dirty();
+                self.needs_render = true;
+            }
+        }
+        let external_layer_dirty = self.waterlily.dirty()
             || self
                 .desktop_visual
                 .as_ref()
@@ -7088,8 +7129,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     continue;
                 };
                 let is_focused = focused == Some(win);
-                let is_statusbar = wt.class_name == frame_status_bar_name
-                    || wt.class_name.contains(frame_status_bar_name);
+                let is_statusbar = is_status_bar_class(&wt.class_name, frame_status_bar_name);
                 let layer_opacity = self.window_layer_opacity(wt, is_focused, is_statusbar);
                 let direct_candidate =
                     window_prefers_direct_presentation(wt.is_fullscreen, wt.bypass_compositor);
@@ -7113,7 +7153,7 @@ impl<C: CompositorConnection> Compositor<C> {
                         wt.has_rgba,
                         layer_opacity,
                         corner_radius,
-                        wt.is_shaped,
+                        wt.bounding_shape.is_some(),
                         wt.scale,
                         wt.anim_scale,
                         geometry_deformation_active,
@@ -7479,8 +7519,17 @@ impl<C: CompositorConnection> Compositor<C> {
             }
         }
 
-        self.draw_astronomy_wallpaper(use_scissor.then_some(damage_scissor));
-        self.draw_solar_system_wallpaper(use_scissor.then_some(damage_scissor));
+        let cache_ten_bit = crate::backend::compositor_common::celestial::uses_ten_bit(
+            self.hdr_enabled,
+            self.hdr_output_10bit,
+            self.needs_postprocess() && self.postprocess_fbo.is_some(),
+        );
+        self.celestial.draw(
+            &self.gl,
+            self.quad_vao,
+            cache_ten_bit,
+            use_scissor.then_some(damage_scissor),
+        );
 
         // Wallpaper-only readback MUST precede the first client/overlay draw.
         // Failed/partial probes queue a single full repair; static success is cached.
@@ -7511,12 +7560,9 @@ impl<C: CompositorConnection> Compositor<C> {
                 )
                     .hash(&mut key);
             }
-            let (astronomy_key, astronomy_dynamic) = self.astronomy_wallpaper.bar_metric_source();
-            astronomy_key.hash(&mut key);
-            let (solar_key, solar_dynamic) = self.solar_system_wallpaper.bar_metric_source();
-            solar_key.hash(&mut key);
-            let dynamic = astronomy_dynamic
-                || solar_dynamic
+            let (celestial_key, live) = self.celestial.bar_metric_source();
+            celestial_key.hash(&mut key);
+            let dynamic = live
                 || self.wallpaper_transition_start.is_some()
                 || self
                     .monitor_wallpapers
@@ -7527,8 +7573,7 @@ impl<C: CompositorConnection> Compositor<C> {
             // until every celestial clip is drawn again. This does not resume
             // hidden animation, and ineligible probes do not request repairs.
             // Never let a PBO or pack offset make a driver write unbounded.
-            let pack_safe = !self.astronomy_wallpaper.has_hidden_clips()
-                && !self.solar_system_wallpaper.has_hidden_clips()
+            let pack_safe = self.celestial.can_sample_wallpaper()
                 && crate::backend::compositor_common::bar_wallpaper::sample_due(
                     key.finish(),
                     dynamic,
@@ -7584,7 +7629,7 @@ impl<C: CompositorConnection> Compositor<C> {
                         || windows.get(&win).is_none_or(|wt| {
                             wt.is_fullscreen
                                 || wt.wobbly.is_some()
-                                || wt.is_shaped
+                                || wt.bounding_shape.is_some()
                                 || wt.scale != 1.0
                                 || wt.class_name == frame_status_bar_name
                                 || wt.class_name.contains(frame_status_bar_name)
@@ -7719,7 +7764,7 @@ impl<C: CompositorConnection> Compositor<C> {
                         continue;
                     }
                     // Feature 14: Skip shadow for shaped windows (non-rectangular)
-                    if wt.is_shaped {
+                    if wt.bounding_shape.is_some() {
                         continue;
                     }
                     // Skip compositor shadow for RGBA windows — they manage their own shadow
@@ -7761,11 +7806,8 @@ impl<C: CompositorConnection> Compositor<C> {
                     // Feature 14: Non-uniform shadow offset (heavier bottom)
                     let sy_offset = oy + bottom_extra;
                     let anim = self.window_animation_frame_for(wt);
-                    let anim_s = anim.scale;
-                    let win_w = w as f32 * anim_s;
-                    let win_h = h as f32 * anim_s;
-                    let cx = x as f32 + (w as f32 - win_w) * 0.5;
-                    let cy = y as f32 + (h as f32 - win_h) * 0.5 + anim.dy;
+                    let (cx, cy, win_w, win_h) =
+                        anim.draw_rect(x as f32, y as f32, w as f32, h as f32);
                     let mut sx = cx + ox - spread;
                     let mut sy = cy + sy_offset - spread;
                     let mut sw = win_w + 2.0 * spread;
@@ -7844,7 +7886,7 @@ impl<C: CompositorConnection> Compositor<C> {
                                 wt.bypass_compositor,
                             ),
                             override_redirect: wt.is_override_redirect,
-                            shaped: wt.is_shaped,
+                            shaped: wt.bounding_shape.is_some(),
                             class_name: &wt.class_name,
                             fade,
                         },
@@ -7861,11 +7903,8 @@ impl<C: CompositorConnection> Compositor<C> {
                         }
                     });
                     let anim = self.window_animation_frame_for(wt);
-                    let scale = wt.scale * anim.scale;
-                    let draw_w = w as f32 * scale;
-                    let draw_h = h as f32 * scale;
-                    let draw_x = x as f32 + (w as f32 - draw_w) * 0.5;
-                    let draw_y = y as f32 + (h as f32 - draw_h) * 0.5 + anim.dy;
+                    let (draw_x, draw_y, draw_w, draw_h) =
+                        anim.draw_rect(x as f32, y as f32, w as f32, h as f32);
                     if draw_w <= 0.0 || draw_h <= 0.0 {
                         continue;
                     }
@@ -8014,7 +8053,10 @@ impl<C: CompositorConnection> Compositor<C> {
                     // Feature 3: Per-window corner radius
                     // Skip compositor rounding for override-redirect RGBA windows
                     // (popups, menus, tooltips) — they manage their own shape.
-                    let radius = if direct_candidate || (wt.is_override_redirect && wt.has_rgba) {
+                    let radius = if direct_candidate
+                        || wt.bounding_shape.is_some()
+                        || (wt.is_override_redirect && wt.has_rgba)
+                    {
                         0.0
                     } else {
                         wt.corner_radius_override.unwrap_or(
@@ -8030,17 +8072,15 @@ impl<C: CompositorConnection> Compositor<C> {
                         .uniform_1_f32(self.win_uniforms.radius.as_ref(), radius);
 
                     // Compute effective opacity
-                    let is_statusbar = wt.class_name == status_bar_name_main
-                        || wt.class_name.contains(status_bar_name_main);
-
-                    let inactive_dim_factor =
-                        if is_statusbar || is_focused || wt.is_override_redirect {
-                            1.0
-                        } else {
-                            self.inactive_dim
-                        };
-                    let dim = inactive_dim_factor;
-                    let desat = if is_statusbar || is_focused || wt.is_override_redirect {
+                    let is_statusbar = is_status_bar_class(&wt.class_name, status_bar_name_main);
+                    let overlay =
+                        is_statusbar || is_desktop_clock(&wt.class_name) || wt.is_override_redirect;
+                    let dim = if overlay || is_focused {
+                        1.0
+                    } else {
+                        self.inactive_dim
+                    };
+                    let desat = if overlay || is_focused {
                         0.0
                     } else {
                         self.inactive_desaturate
@@ -8055,8 +8095,11 @@ impl<C: CompositorConnection> Compositor<C> {
                     // This keeps premultiplied RGB and alpha on the same fade.
                     // Override-redirect RGBA windows (popups, menus, tooltips) always
                     // use their own alpha — they render their own shadows/borders.
-                    let use_texture_alpha =
-                        wt.has_rgba && (self.detect_client_opacity || wt.is_override_redirect);
+                    let use_texture_alpha = use_client_alpha(
+                        wt.has_rgba,
+                        self.detect_client_opacity,
+                        overlay || wt.bounding_shape.is_some(),
+                    );
                     let opacity = if use_texture_alpha {
                         -layer_opacity
                     } else {
@@ -8067,53 +8110,48 @@ impl<C: CompositorConnection> Compositor<C> {
                     // terminal text and its insertion cursor otherwise appear
                     // to flicker on every focus transition.
                     let anim = self.window_animation_frame_for(wt);
-                    let scale = wt.scale * anim.scale;
-                    let (draw_x, draw_y, draw_w, draw_h) = if (scale - 1.0).abs() > f32::EPSILON {
-                        let cw = w as f32 * scale;
-                        let ch = h as f32 * scale;
-                        let cx = x as f32 + (w as f32 - cw) * 0.5;
-                        let cy = y as f32 + (h as f32 - ch) * 0.5 + anim.dy;
-                        (cx, cy, cw, ch)
-                    } else {
-                        (x as f32, y as f32 + anim.dy, w as f32, h as f32)
-                    };
+                    let (draw_x, draw_y, draw_w, draw_h) =
+                        anim.draw_rect(x as f32, y as f32, w as f32, h as f32);
 
+                    let client_clip = ClientClip {
+                        slide: clip_for(win),
+                        repair: use_scissor.then_some(damage_scissor),
+                        shape: wt.bounding_shape.as_deref(),
+                        size: (wt.w, wt.h),
+                    };
                     // Feature 13: Draw blurred background behind translucent windows (with frame extents mask)
                     // Blur is captured per-window so it includes all windows drawn below.
                     if blur_available {
-                        if self.needs_backdrop_blur(wt, status_bar_name_main) {
+                        if self.needs_backdrop_blur(wt, status_bar_name_main)
+                            && let Some((bx, by, bw, bh)) = blur_draw_rect(
+                                (draw_x, draw_y, draw_w, draw_h),
+                                self.blur_use_frame_extents,
+                                wt.has_rgba,
+                                wt.frame_extents,
+                            )
+                        {
                             // Compute the effective filter depth before looking
                             // up the cache: an automatic quality change must
                             // not reuse a result produced at a different level.
-                            let base_levels = if wt.is_frosted {
-                                self.frosted_glass_strength as usize
+                            let quality = self.compute_window_blur_quality(wt, focused);
+                            let depth = if wt.is_frosted && !is_statusbar {
+                                self.frosted_glass_strength
                             } else {
                                 let monitor_id = self.get_window_monitor_id(wt.x, wt.y, wt.w, wt.h);
                                 let monitor_hz = self.get_monitor_refresh_hz(monitor_id);
-                                self.get_blur_strength_for_hz(monitor_hz)
-                                    .unwrap_or(self.blur_strength)
-                                    as usize
-                            }
-                            .clamp(1, self.blur_fbos.len());
-                            let window_quality = self.compute_window_blur_quality(wt, focused);
-                            let blur_levels = match window_quality {
-                                BlurQuality::Full => base_levels,
-                                BlurQuality::Reduced => (base_levels / 2).max(1),
-                                BlurQuality::Minimal => 1,
+                                let depth = self
+                                    .get_blur_strength_for_hz(monitor_hz)
+                                    .unwrap_or(self.blur_strength);
+                                frosted_blur_strength(
+                                    depth,
+                                    self.frosted_glass_strength,
+                                    is_statusbar,
+                                    quality,
+                                )
                             };
+                            let blur_levels =
+                                blur_levels_for_quality(depth, quality, self.blur_fbos.len());
 
-                            // Feature 13: If blur_use_frame_extents, crop blur to client area.
-                            // RGBA windows always use the full rect so transparent areas show blur.
-                            let (bx, by, bw, bh) = if self.blur_use_frame_extents && !wt.has_rgba {
-                                let [fl, fr, ft, fb] = wt.frame_extents;
-                                let bx = draw_x + fl as f32;
-                                let by = draw_y + ft as f32;
-                                let bw = (draw_w - fl as f32 - fr as f32).max(1.0);
-                                let bh = (draw_h - ft as f32 - fb as f32).max(1.0);
-                                (bx, by, bw, bh)
-                            } else {
-                                (draw_x, draw_y, draw_w, draw_h)
-                            };
                             let backdrop_dirty = dirty_below_affects_backdrop(
                                 &blur_damage_below,
                                 enclosing_dirty_rect(bx, by, bw, bh),
@@ -8284,59 +8322,30 @@ impl<C: CompositorConnection> Compositor<C> {
                             if let Some(blur_tex) = blur_tex {
                                 let ui_palette =
                                     crate::backend::compositor_common::ui_theme::palette();
-                                let clock_glass = wt.has_rgba && wt.class_name == CLOCK_GLASS;
-                                let optics = if clock_glass {
-                                    ui_palette.glass.or(ui_theme::GLASS.glass)
-                                } else if is_statusbar {
-                                    ui_palette.glass
-                                } else {
-                                    None
-                                };
-                                if let Some(params) = optics {
+                                if wt.bounding_shape.is_none()
+                                    && let Some(sheet) = ui_palette.window_glass(
+                                        &wt.class_name,
+                                        wt.has_rgba,
+                                        is_statusbar,
+                                        radius,
+                                        (bw, bh),
+                                    )
+                                {
                                     let previous_backdrop = self.glass_backdrop;
                                     self.glass_backdrop = Some(blur_tex);
-                                    if clock_glass {
-                                        // The clock paints the theme tint on its ARGB surface.
-                                        // Refract the actual backdrop once, with Hub optics and
-                                        // the same radius in 460x261 design units as face.c.
-                                        let corner = ui_palette.panel_radius.clamp(18.0, 36.0)
-                                            * (bw / 460.0).min(bh / 261.0);
-                                        self.glass_fill_rounded(
-                                            &proj, bx, by, bw, bh, corner, corner, [0.0; 4], fade,
-                                            &params, false,
-                                        );
-                                    } else {
-                                        // Bar optics, not panel optics: a shallower
-                                        // bevel and a brighter rim, so a strip this
-                                        // thin reads as a sheet with edges rather
-                                        // than as one long lens.
-                                        let params = params.for_status_bar();
-                                        let tint = [
-                                            ui_palette.toast[0],
-                                            ui_palette.toast[1],
-                                            ui_palette.toast[2],
-                                            ui_theme::STATUS_BAR_GLASS_TINT_ALPHA,
-                                        ];
-                                        // Not the window radius: on a strip this
-                                        // thin that is a stadium, and the squircle
-                                        // needs a flat edge to ease its corners
-                                        // out into.
-                                        let sheet_radius =
-                                            ui_palette.status_bar_sheet_radius(radius, bw.min(bh));
-                                        self.glass_fill_rounded(
-                                            &proj,
-                                            bx,
-                                            by,
-                                            bw,
-                                            bh,
-                                            sheet_radius,
-                                            sheet_radius,
-                                            tint,
-                                            fade,
-                                            &params,
-                                            true,
-                                        );
-                                    }
+                                    self.glass_fill_rounded(
+                                        &proj,
+                                        bx,
+                                        by,
+                                        bw,
+                                        bh,
+                                        sheet.radius,
+                                        sheet.radius,
+                                        sheet.tint,
+                                        fade,
+                                        &sheet.params,
+                                        sheet.bar_frost,
+                                    );
                                     self.glass_backdrop = previous_backdrop;
                                     // `glass_fill_rounded` binds the glass program
                                     // behind the tracker's back. Forget what the
@@ -8391,9 +8400,9 @@ impl<C: CompositorConnection> Compositor<C> {
                                         bw,
                                         bh,
                                     );
-                                    self.draw_window_arrays(
-                                        clip_for(win),
-                                        use_scissor.then_some(damage_scissor),
+                                    self.draw_client_arrays(
+                                        client_clip,
+                                        (draw_x, draw_y, draw_w, draw_h),
                                         glow::TRIANGLE_STRIP,
                                         QUAD,
                                     );
@@ -8443,9 +8452,9 @@ impl<C: CompositorConnection> Compositor<C> {
                                 ghost.width,
                                 ghost.height,
                             );
-                            self.draw_window_arrays(
-                                clip_for(win),
-                                use_scissor.then_some(damage_scissor),
+                            self.draw_client_arrays(
+                                client_clip,
+                                (ghost.x, ghost.y, ghost.width, ghost.height),
                                 glow::TRIANGLE_STRIP,
                                 QUAD,
                             );
@@ -8517,9 +8526,9 @@ impl<C: CompositorConnection> Compositor<C> {
                             .uniform_1_i32(self.wobbly_uniforms.grid_n.as_ref(), grid_n);
                         // Grid: (grid_n-1)^2 quads, 6 verts each
                         let quads = grid_n - 1;
-                        self.draw_window_arrays(
-                            clip_for(win),
-                            use_scissor.then_some(damage_scissor),
+                        self.draw_client_arrays(
+                            client_clip,
+                            (draw_x, draw_y, draw_w, draw_h),
                             glow::TRIANGLES,
                             (0, quads * quads * 6),
                         );
@@ -8598,9 +8607,9 @@ impl<C: CompositorConnection> Compositor<C> {
                         self.gl
                             .uniform_2_f32(self.tilt_uniforms.light_dir.as_ref(), 0.0, -1.0);
                         // Grid: grid^2 quads, 6 verts each
-                        self.draw_window_arrays(
-                            clip_for(win),
-                            use_scissor.then_some(damage_scissor),
+                        self.draw_client_arrays(
+                            client_clip,
+                            (draw_x, draw_y, draw_w, draw_h),
                             glow::TRIANGLES,
                             (0, grid * grid * 6),
                         );
@@ -8653,9 +8662,9 @@ impl<C: CompositorConnection> Compositor<C> {
                                 .uniform_1_f32(self.win_uniforms.ripple_amplitude.as_ref(), 0.0);
                         }
 
-                        self.draw_window_arrays(
-                            clip_for(win),
-                            use_scissor.then_some(damage_scissor),
+                        self.draw_client_arrays(
+                            client_clip,
+                            (draw_x, draw_y, draw_w, draw_h),
                             glow::TRIANGLE_STRIP,
                             QUAD,
                         );
@@ -8841,7 +8850,7 @@ impl<C: CompositorConnection> Compositor<C> {
                                 wt.bypass_compositor,
                             ),
                             override_redirect: wt.is_override_redirect,
-                            shaped: wt.is_shaped,
+                            shaped: wt.bounding_shape.is_some(),
                             class_name: &wt.class_name,
                             fade: fade * peek_mul,
                         },
@@ -9081,8 +9090,14 @@ impl<C: CompositorConnection> Compositor<C> {
         // client sampling, magnification, accessibility filters, or HDR state.
         // The Composite Overlay Window has an empty input shape, so the quad
         // remains click-through and cannot take keyboard focus.
-        let waterlily_backdrop = self.prepare_waterlily_backdrop(use_scissor);
-        self.render_waterlily_layer(&proj, waterlily_backdrop);
+        if self
+            .waterlily
+            .draw(&self.gl, self.quad_vao, &proj, None, false)
+        {
+            self.gl_state_tracker.reset_draw_bindings();
+            self.frame_draw_calls
+                .set(self.frame_draw_calls.get().saturating_add(1));
+        }
         self.render_desktop_visual(&proj);
 
         // Tick tilt after the render loop has set tilt_target from the focused window.
@@ -9838,6 +9853,10 @@ impl<C: CompositorConnection> Compositor<C> {
                     // Deferred/budget-skipped/failed imports retain dirty. Their
                     // old image is not evidence for the new client's frame.
                     (!wt.dirty
+                        && wt
+                            .bounding_shape
+                            .as_ref()
+                            .is_none_or(|region| !region.is_empty())
                         && !wt.fading_out
                         && wt.binding.is_some()
                         && !self
@@ -9927,7 +9946,7 @@ impl<C: CompositorConnection> Compositor<C> {
             self.presented_scene_status.invalidate();
         }
         self.buffer_age_damage_history.record(frame_damage);
-        self.waterlily_layer_dirty = false;
+        self.waterlily.presented();
         if let Some(layer) = self.desktop_visual.as_mut() {
             layer.dirty = false;
         }
@@ -10532,15 +10551,15 @@ mod tests {
     fn terminal_slide_scissor_clips_output_in_gl_coordinates() {
         use crate::core::types::Rect;
         assert_eq!(
-            super::terminal_slide_scissor(Rect::new(0, 400, 1280, 400), 1280, 800),
+            super::gl_scissor(Rect::new(0, 400, 1280, 400), 1280, 800),
             (0, 0, 1280, 400)
         );
         assert_eq!(
-            super::terminal_slide_scissor(Rect::new(-40, -20, 100, 200), 1280, 800),
+            super::gl_scissor(Rect::new(-40, -20, 100, 200), 1280, 800),
             (0, 620, 60, 180)
         );
         assert_eq!(
-            super::terminal_slide_scissor(Rect::new(0, 900, 1280, 400), 1280, 800),
+            super::gl_scissor(Rect::new(0, 900, 1280, 400), 1280, 800),
             (0, 0, 1280, 0)
         );
     }
@@ -10965,21 +10984,13 @@ mod glass_backdrop_contract_tests {
     fn the_status_bar_draws_through_the_bar_optics() {
         let source = include_str!("render.rs");
         let body = compact_item(source, "pub(crate) fn render_frame(");
+        assert!(body.contains(
+            "ui_palette.window_glass(&wt.class_name,wt.has_rgba,is_statusbar,radius,(bw,bh)"
+        ));
         assert!(
-            body.contains("params.for_status_bar()"),
-            "the bar must retune the theme's optics for its own thickness"
-        );
-        assert!(
-            body.contains("ui_theme::STATUS_BAR_GLASS_TINT_ALPHA"),
-            "the bar tint must come from the shared constant"
-        );
-        assert!(
-            body.contains("ui_palette.status_bar_sheet_radius(radius,bw.min(bh))"),
-            "the sheet must round through the shared bar radius, not the window's"
-        );
-        assert!(
-            body.contains("tint,fade,&params,true,"),
-            "status bar must use full interior frost coverage"
+            body.contains(
+                "sheet.radius,sheet.radius,sheet.tint,fade,&sheet.params,sheet.bar_frost,"
+            )
         );
         let fill = compact_item(source, "unsafe fn glass_fill_rounded(");
         assert!(
@@ -10989,9 +11000,7 @@ mod glass_backdrop_contract_tests {
         // The sheet is drawn behind the state tracker's back; the restore
         // of the window program must go through a reset first, or the
         // tracker's dedupe leaves the glass program bound for the bar pixmap.
-        let sheet_at = body
-            .find("ui_palette.status_bar_sheet_radius(radius,bw.min(bh))")
-            .expect("sheet");
+        let sheet_at = body.find("ui_palette.window_glass(").expect("sheet");
         let pixmap_at = body[sheet_at..]
             .find("bind_texture(glow::TEXTURE_2D,Some(wt.gl_texture))")
             .map(|at| sheet_at + at)

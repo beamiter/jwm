@@ -19,6 +19,14 @@ pub(crate) fn pointer_button_detail(button_code: u32) -> u8 {
     }
 }
 
+/// The QueryPointer mask carries buttons 1–5 in bits 8–12.
+pub(crate) fn pointer_button_mask(button_code: u32) -> u16 {
+    match pointer_button_detail(button_code) {
+        detail @ 1..=5 => 1u16 << (7 + detail),
+        _ => 0,
+    }
+}
+
 pub(crate) fn mods_from_smithay(mods: &ModifiersState) -> Mods {
     let mut out = Mods::empty();
 

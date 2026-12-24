@@ -1,5 +1,5 @@
 use super::fbo_presentation::OutputRoute;
-use crate::backend::wayland_udev::capture_popup_snapshot;
+use crate::backend::wayland_udev::{capture_popup_snapshot, xwayland_feedback::XWaylandFeedback};
 
 #[path = "kms_flip.rs"]
 mod kms_flip;
@@ -83,15 +83,45 @@ use crate::backend::common_define::{StdCursorKind, WindowId};
 use crate::backend::error::{BackendErrorContext, ErrorBoundary};
 
 use crate::backend::wayland::cursor::{CursorBitmaps, FrameCursor};
+use crate::backend::wayland::shape::{Mask, Shaped};
 
 smithay::backend::renderer::element::render_elements! {
     pub(crate) KmsRenderElement<=GlesRenderer>;
     Surface=WaylandSurfaceRenderElement<GlesRenderer>,
     PhysicalSurface=PhysicalRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+    Shaped=Shaped<WaylandSurfaceRenderElement<GlesRenderer>>,
     Solid=SolidColorRenderElement,
     Memory=MemoryRenderBufferRenderElement<GlesRenderer>,
     PhysicalMemory=PhysicalRenderElement<MemoryRenderBufferRenderElement<GlesRenderer>>,
     Texture=PhysicalRenderElement<TextureRenderElement<GlesTexture>>,
+}
+
+impl KmsRenderElement {
+    /// Use one representation for desktop draws, offscreen window textures
+    /// and both single-window capture paths. Unmasked trees keep Smithay's
+    /// regular element identity and hardware-plane eligibility.
+    pub(super) fn window_tree(
+        renderer: &mut GlesRenderer,
+        root: &WlSurface,
+        mask: Option<&Mask>,
+        origin: Point<i32, Physical>,
+        scale: Scale<f64>,
+        kind: Kind,
+        physical: bool,
+    ) -> Vec<Self> {
+        if mask.is_none() && !physical {
+            return render_elements_from_surface_tree(renderer, root, origin, scale, 1.0, kind);
+        }
+        let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+            render_elements_from_surface_tree(renderer, root, origin, scale, 1.0, kind);
+        elements
+            .into_iter()
+            .map(|element| match mask {
+                Some(mask) => Self::Shaped(Shaped::new(element, mask, root, origin, scale)),
+                None => Self::PhysicalSurface(PhysicalRenderElement(element)),
+            })
+            .collect()
+    }
 }
 
 /// The WM has already positioned and sized this element in scanout pixels.
@@ -8744,6 +8774,20 @@ impl KmsState {
                 continue;
             };
             let location: Point<i32, Physical> = (x, y).into();
+            // Only the selected root inherits the client's contour. A
+            // separately authorized popup has its own surface geometry.
+            let mask = state.bounding_shape(authority.window);
+            let mut render_tree = |root: &WlSurface, origin| {
+                KmsRenderElement::window_tree(
+                    renderer,
+                    root,
+                    mask.filter(|_| root == surface),
+                    origin,
+                    scale,
+                    Kind::Unspecified,
+                    false,
+                )
+            };
             let elements: Vec<KmsRenderElement> =
                 if authority.include_popups || family_proof.is_some() {
                     let trees = if let Some(proof) = &family_proof {
@@ -8775,12 +8819,7 @@ impl KmsState {
                     let mut elements = Vec::new();
                     let mut complete = true;
                     for item in trees {
-                        let tree = SurfaceTree::from_surface(&item.surface);
-                        let location: Point<i32, Physical> = item.origin.into();
-                        let rendered: Vec<KmsRenderElement> =
-                            AsRenderElements::<GlesRenderer>::render_elements(
-                                &tree, renderer, location, scale, 1.0,
-                            );
+                        let rendered = render_tree(&item.surface, item.origin.into());
                         complete &= rendered.len() == item.mapped;
                         elements.extend(rendered);
                     }
@@ -8791,10 +8830,7 @@ impl KmsState {
                     }
                     elements
                 } else {
-                    let tree = SurfaceTree::from_surface(surface);
-                    AsRenderElements::<GlesRenderer>::render_elements(
-                        &tree, renderer, location, scale, 1.0,
-                    )
+                    render_tree(surface, location)
                 };
 
             // dmabuf fast path: render the window straight into the client buffer.
@@ -10382,6 +10418,7 @@ impl KmsState {
             )]
             let mut visible_surfaces: HashSet<wayland_server::Weak<WlSurface>> = HashSet::new();
             let mut frame_roots: Vec<WlSurface> = Vec::new();
+            let mut ime_regions = Vec::new();
 
             // Client cursor trees participate in visibility and callbacks
             // exactly like other surfaces. Keep them outside the trusted
@@ -10752,6 +10789,15 @@ impl KmsState {
             };
 
             let use_compositor = compositor.is_some() && !direct_scanout_eligible;
+            let x11_feedback = state.x11_feedback.as_ref().filter(|_| {
+                !state.session_locked
+                    && !builtin_session_lock_shield
+                    && !out.drm_mode_uncertain
+                    && !state.output_has_monitor_shade(output_rect_global)
+            });
+            let direct_x11_snapshot = x11_feedback
+                .filter(|_| !use_compositor)
+                .and_then(XWaylandFeedback::sample);
 
             if use_compositor {
                 let comp = compositor.unwrap();
@@ -10762,7 +10808,7 @@ impl KmsState {
                     if !comp
                         .composited_window_overlaps_output(window_id, output_rect_global_physical)
                     {
-                        return;
+                        return false;
                     }
                     frame_roots.push(surface.clone());
                     with_surface_tree_downward(
@@ -10781,6 +10827,7 @@ impl KmsState {
                         },
                         |_, _, _| true,
                     );
+                    true
                 };
                 for win in state.window_stack.iter().rev() {
                     if state.mapped_windows.contains(win)
@@ -10793,15 +10840,17 @@ impl KmsState {
                     let surface = popup.wl_surface();
                     let window_id =
                         crate::backend::wayland_udev::compositor::XDG_POPUP_WINDOW_ID_PREFIX
-                            | u64::from(surface.id().protocol_id());
+                            | crate::backend::wayland_udev::compositor::popup_surface_id(surface);
                     collect_composited_root(surface, window_id);
                 }
                 for anchor in &im_popups {
                     let surface = &anchor.surface;
                     let window_id =
                         crate::backend::wayland_udev::compositor::IME_POPUP_WINDOW_ID_PREFIX
-                            | u64::from(surface.id().protocol_id());
-                    collect_composited_root(surface, window_id);
+                            | crate::backend::wayland_udev::compositor::popup_surface_id(surface);
+                    if collect_composited_root(surface, window_id) {
+                        ime_regions.push(anchor.region(output_rect_global));
+                    }
                 }
                 // Wrap the compositor's output FBO texture as a full-screen render element.
                 let (sw, sh) = comp.screen_size();
@@ -10852,14 +10901,7 @@ impl KmsState {
                     // exclude client-side shadows). `state.window_geometry` tracks the window-geometry
                     // origin in global coords, but the wl_surface buffer origin must be shifted by
                     // -committed_geometry.loc to visually align.
-                    let (toplevel_off_x, toplevel_off_y) = with_states(&surface, |states| {
-                        let mut cached = states.cached_state.get::<SurfaceCachedState>();
-                        cached
-                            .current()
-                            .geometry
-                            .map(|r| (r.loc.x, r.loc.y))
-                            .unwrap_or((0, 0))
-                    });
+                    let offset = state.surface_window_geometry_loc(&surface);
 
                     // Render any popups belonging to this toplevel above it (but below cursor).
                     // Popups are separate wl_surfaces, not subsurfaces, so they won't appear in the
@@ -10889,20 +10931,8 @@ impl KmsState {
                             |_, _, _| true,
                         );
 
-                        let (popup_off_x, popup_off_y) = with_states(&popup_surface, |states| {
-                            let mut cached = states.cached_state.get::<SurfaceCachedState>();
-                            cached
-                                .current()
-                                .geometry
-                                .map(|r| (r.loc.x, r.loc.y))
-                                .unwrap_or((0, 0))
-                        });
-
-                        let location: Point<i32, Physical> = (
-                            popup_rect.loc.x - ox - popup_off_x,
-                            popup_rect.loc.y - oy - popup_off_y,
-                        )
-                            .into();
+                        let origin = state.popup_buffer_origin(&popup_surface, popup_rect);
+                        let location: Point<i32, Physical> = (origin.x - ox, origin.y - oy).into();
                         let tree = SurfaceTree::from_surface(&popup_surface);
                         let popup_elements: Vec<KmsRenderElement> =
                             AsRenderElements::<GlesRenderer>::render_elements(
@@ -10921,6 +10951,47 @@ impl KmsState {
                     );
                     if !win_rect.overlaps(output_rect_global) {
                         continue;
+                    }
+
+                    // Front-to-back order puts IME candidates below xdg menus
+                    // and above their text field, as on the desktop FBO path.
+                    for anchor in im_popups.iter().filter(|anchor| {
+                        anchor.parent_window == *win && anchor.rect.overlaps(output_rect_global)
+                    }) {
+                        let im_surface = anchor.surface.clone();
+                        frame_roots.push(im_surface.clone());
+                        with_surface_tree_downward(
+                            &im_surface,
+                            (),
+                            |_, _, _| TraversalAction::DoChildren(()),
+                            |child_surface, child_states, _| {
+                                let data =
+                                    child_states.data_map.get::<RendererSurfaceStateUserData>();
+                                let Some(data) = data else {
+                                    return;
+                                };
+                                if data.lock_safe().view().is_some() {
+                                    out.output.enter(child_surface);
+                                    visible_surfaces.insert(child_surface.downgrade());
+                                }
+                            },
+                            |_, _, _| true,
+                        );
+                        let location: Point<i32, Physical> =
+                            (anchor.origin.x - ox, anchor.origin.y - oy).into();
+                        let tree = SurfaceTree::from_surface(&im_surface);
+                        let im_elements: Vec<KmsRenderElement> =
+                            AsRenderElements::<GlesRenderer>::render_elements(
+                                &tree,
+                                &mut self.renderer,
+                                location,
+                                scale,
+                                1.0,
+                            );
+                        if !im_elements.is_empty() {
+                            ime_regions.push(anchor.region(output_rect_global));
+                            elements.extend(im_elements);
+                        }
                     }
 
                     frame_roots.push(surface.clone());
@@ -10943,7 +11014,7 @@ impl KmsState {
                     );
 
                     let location: Point<i32, Physical> =
-                        (geo.x - ox - toplevel_off_x, geo.y - oy - toplevel_off_y).into();
+                        (geo.x - ox - offset.x, geo.y - oy - offset.y).into();
                     let window_kind = if Some(*win) == overlay_candidate_window {
                         Kind::ScanoutCandidate
                     } else {
@@ -10962,25 +11033,19 @@ impl KmsState {
                     } else {
                         scale
                     };
-                    let window_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-                        render_elements_from_surface_tree(
-                            &mut self.renderer,
-                            &surface,
-                            location,
-                            window_scale,
-                            1.0,
-                            window_kind,
-                        );
-                    elements.extend(window_elements.into_iter().map(|element| {
-                        if physical_window {
-                            KmsRenderElement::PhysicalSurface(PhysicalRenderElement(element))
-                        } else {
-                            KmsRenderElement::Surface(element)
-                        }
-                    }));
+                    let shape = state.bounding_shape(*win);
+                    elements.extend(KmsRenderElement::window_tree(
+                        &mut self.renderer,
+                        &surface,
+                        shape,
+                        location,
+                        window_scale,
+                        window_kind,
+                        physical_window,
+                    ));
 
-                    // Render window borders (server-side decorations for tiling WM).
-                    if geo.border > 0 {
+                    // A solid rectangle behind a shaped client would fill its holes.
+                    if geo.border > 0 && shape.is_none() {
                         let bw = geo.border as i32;
                         let [cr, cg, cb, ca] = state
                             .window_border_color
@@ -11001,60 +11066,6 @@ impl KmsState {
                             Kind::Unspecified,
                         )));
                     }
-                }
-
-                // IME popup surfaces (candidate windows) above normal windows.
-                for anchor in &im_popups {
-                    let im_surface = anchor.surface.clone();
-                    frame_roots.push(im_surface.clone());
-                    with_surface_tree_downward(
-                        &im_surface,
-                        (),
-                        |_, _, _| TraversalAction::DoChildren(()),
-                        |child_surface, child_states, _| {
-                            let data = child_states.data_map.get::<RendererSurfaceStateUserData>();
-                            let Some(data) = data else {
-                                return;
-                            };
-                            if data.lock_safe().view().is_some() {
-                                out.output.enter(child_surface);
-                                visible_surfaces.insert(child_surface.downgrade());
-                            }
-                        },
-                        |_, _, _| true,
-                    );
-                    // Place the candidate box below the cursor, flipping above it when
-                    // it would overflow the parent monitor's bottom edge, and clamp
-                    // horizontally. Mirrors the compositor render path in backend.rs.
-                    let bbox = smithay::desktop::utils::bbox_from_surface_tree(
-                        &im_surface,
-                        Point::<i32, smithay::utils::Logical>::from((0, 0)),
-                    );
-                    let pw = bbox.size.w.max(1);
-                    let ph = bbox.size.h.max(1);
-                    let bx = (anchor.x + bbox.loc.x)
-                        .min(anchor.area_right - pw)
-                        .max(anchor.area_left);
-                    let below_top = anchor.cursor_bottom + bbox.loc.y;
-                    let by = if below_top + ph <= anchor.area_bottom {
-                        below_top
-                    } else {
-                        (anchor.cursor_top - ph).max(anchor.area_top)
-                    };
-                    // Convert the clamped bbox top-left back to the root surface origin.
-                    let abs_x = bx - bbox.loc.x;
-                    let abs_y = by - bbox.loc.y;
-                    let location: Point<i32, Physical> = (abs_x - ox, abs_y - oy).into();
-                    let tree = SurfaceTree::from_surface(&im_surface);
-                    let im_elements: Vec<KmsRenderElement> =
-                        AsRenderElements::<GlesRenderer>::render_elements(
-                            &tree,
-                            &mut self.renderer,
-                            location,
-                            scale,
-                            1.0,
-                        );
-                    elements.extend(im_elements);
                 }
 
                 // Layer surfaces below normal windows.
@@ -11507,6 +11518,13 @@ impl KmsState {
                             output_generation,
                         ));
                     }
+                    let desktop_visible = || {
+                        compositor_element_index
+                            .and_then(|index| elements.get(index))
+                            .is_some_and(|element| {
+                                presentation_element_visible(&res.states, element.id().clone())
+                            })
+                    };
                     let direct_feedback_count = callbacks.len();
                     let mut compositor_feedback_debug = None;
                     if use_compositor
@@ -11530,17 +11548,7 @@ impl KmsState {
                             )
                         }) {
                             Some("unsafe_cursor_or_overlay")
-                        } else if !compositor_element_index
-                            .and_then(|index| elements.get(index))
-                            .and_then(|element| {
-                                res.states.element_render_state(element.id().clone())
-                            })
-                            .is_some_and(|r| {
-                                r.visible_area > 0
-                                    && r.presentation_state
-                                        != smithay::backend::renderer::element::RenderElementPresentationState::Skipped
-                            })
-                        {
+                        } else if !desktop_visible() {
                             Some("compositor_element_not_visible")
                         } else {
                             None
@@ -11598,6 +11606,30 @@ impl KmsState {
                         Self::deliver_frame_callbacks(out, &flush_tx, &flush_pending, None);
                         continue;
                     }
+
+                    // A desktop frame can acknowledge only the bindings drawn
+                    // into this texture and overlapping this output. Direct
+                    // paths use Smithay’s actual visible element states.
+                    let x11_frames = if let Some(snapshot) = direct_x11_snapshot {
+                        XWaylandFeedback::direct_frames(state, &snapshot, |surface| {
+                            if let Some(mask) = state
+                                .surface_to_window
+                                .get(&surface.id())
+                                .and_then(|win| state.bounding_shape(*win))
+                            {
+                                presentation_element_visible(&res.states, mask.id().clone())
+                            } else {
+                                presentation_element_visible(&res.states, surface)
+                            }
+                        })
+                    } else if let (Some(feedback), Some(comp)) = (x11_feedback, compositor)
+                        && use_compositor
+                        && desktop_visible()
+                    {
+                        feedback.composited_frames(state, comp, &frame_roots)
+                    } else {
+                        Vec::new()
+                    };
 
                     let primary = match &res.primary_element {
                         PrimaryPlaneElement::Element(element) if client_direct_scanout => {
@@ -11724,6 +11756,10 @@ impl KmsState {
                             break;
                         }
                         Ok(outcome) => {
+                            state.submit_ime_regions(output_rect_global, ime_regions);
+                            if let Some(feedback) = x11_feedback {
+                                feedback.queued(x11_frames, queue_boundary.monotonic);
+                            }
                             if primary_repaint.is_some() && client_direct_scanout {
                                 out.redraw.direct_repaints =
                                     out.redraw.direct_repaints.saturating_add(1);

@@ -327,7 +327,52 @@ pub(crate) struct UiPalette {
     pub(crate) meter_h: f32,
 }
 
+/// The compositor-owned sheet underneath an ARGB shell window. The client
+/// remains responsible for its foreground and any additional tint.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WindowGlass {
+    pub(crate) params: GlassParams,
+    pub(crate) tint: [f32; 4],
+    pub(crate) radius: f32,
+    pub(crate) bar_frost: bool,
+}
+
 impl UiPalette {
+    /// Resolve the same optical material for both GL implementations.
+    pub(crate) fn window_glass(
+        &self,
+        class_name: &str,
+        has_alpha: bool,
+        status_bar: bool,
+        window_radius: f32,
+        (width, height): (f32, f32),
+    ) -> Option<WindowGlass> {
+        if has_alpha && class_name == super::border_style::CLOCK_GLASS {
+            // face.c paints its own tint in a 460 x 261 design coordinate
+            // system. The explicit glass setting works with flat themes too.
+            return Some(WindowGlass {
+                params: self.glass.or(GLASS.glass)?,
+                tint: [0.0; 4],
+                radius: self.panel_radius.clamp(18.0, 36.0) * (width / 460.0).min(height / 261.0),
+                bar_frost: false,
+            });
+        }
+        if !status_bar {
+            return None;
+        }
+        Some(WindowGlass {
+            params: self.glass?.for_status_bar(),
+            tint: [
+                self.toast[0],
+                self.toast[1],
+                self.toast[2],
+                STATUS_BAR_GLASS_TINT_ALPHA,
+            ],
+            radius: self.status_bar_sheet_radius(window_radius, width.min(height)),
+            bar_frost: true,
+        })
+    }
+
     /// Keep the thumb's boundary visible without flattening the lens face.
     /// The light theme needs a darker edge on the pale inactive track.
     pub(crate) fn dnd_thumb_edge(&self, on: bool) -> [f32; 4] {
@@ -1683,6 +1728,40 @@ mod tests {
 
     /// A bar the user already asked to be square, or one whose height the
     /// renderer cannot vouch for, must not gain corners here.
+    #[test]
+    fn window_glass_matches_the_shell_surface_and_theme() {
+        use crate::backend::compositor_common::border_style::{CLOCK_CLEAR, CLOCK_GLASS};
+        for palette in [GLASS, GLASS_DARK, AURORA, MATERIAL, PAPER] {
+            let window = |name, alpha| palette.window_glass(name, alpha, false, 6., (920., 522.));
+            assert!(window(CLOCK_CLEAR, true).is_none());
+            assert!(window(CLOCK_GLASS, false).is_none());
+            assert!(window("jwm-desktop-clock", true).is_none());
+            let clock = window(CLOCK_GLASS, true).unwrap();
+            assert!(!clock.bar_frost);
+            assert_eq!(clock.tint, [0.; 4]);
+            assert_eq!(clock.radius, palette.panel_radius.clamp(18., 36.) * 2.);
+            assert_eq!(
+                clock.params.bevel_width,
+                palette.glass.or(GLASS.glass).unwrap().bevel_width
+            );
+
+            for size in [(1200., 30.), (30., 1200.)] {
+                let bar = palette.window_glass("bar", true, true, 400., size);
+                assert_eq!(bar.is_some(), palette.glass.is_some());
+                if let Some(sheet) = bar {
+                    assert!(sheet.bar_frost);
+                    assert_eq!(
+                        sheet.params.bevel_width,
+                        palette.glass.unwrap().for_status_bar().bevel_width
+                    );
+                    assert_eq!(sheet.radius, palette.status_bar_sheet_radius(400., 30.));
+                    assert_eq!(sheet.tint[3], STATUS_BAR_GLASS_TINT_ALPHA);
+                    assert_eq!(&sheet.tint[..3], &palette.toast[..3]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_status_bar_sheet_radius_degrades_safely() {
         let glass = UiTheme::Glass.palette();

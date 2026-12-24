@@ -160,7 +160,7 @@ usage() {
     会话启动尊重已有目录偏好和持久关闭选择。
     jwm-files-default disable 可撤销并关闭自动关联；重启、登录或升级不会重新接管，主动 enable 才重新启用。
   - 同时安装原生 jwm-notes 备忘录和 jwm-image-viewer 图片查看器（Cairo/Pango 自绘，支持 X11/Wayland）。
-  - 依赖齐全时安装 jwm-desktop-clock 桌面时钟，保留已有开关。Wayland 桌面模式另需 gtk4-layer-shell-0。
+  - 依赖齐全时安装 jwm-desktop-clock 桌面时钟，保留已有开关。原生 Wayland 时钟需要 gtk4-layer-shell-0，缺少时可通过 XWayland 显示。
   - 通过用户配置目录中的 jwm-mimeapps.list 设置 JWM 会话的默认音视频、文本、图片应用；Ubuntu/GNOME 的默认设置不变。
   - jwm 通过 ~/.config/jwm/config_x11.toml 和 config_wayland.toml 的 status_bar.name
     在运行时选择 bar，切换 bar 不需要重编 jwm。
@@ -687,7 +687,7 @@ build_and_install_desktop_clock() {
     install_system_binary "$clock_dir/jwm-desktop-clock" /usr/local/bin
     sudo install -Dm644 "$clock_dir/org.jwm.DesktopClock.desktop" /usr/local/share/applications/org.jwm.DesktopClock.desktop
     if "$clock_dir/jwm-desktop-clock" --desktop-capabilities | grep -Fxq 'wayland-layer-shell=no'; then
-        warn "桌面时钟已支持 X11，Wayland 桌面模式需安装 gtk4-layer-shell-0 开发库后重新构建"
+        warn "桌面时钟已支持 X11 和 XWayland。若要原生显示，请安装 gtk4-layer-shell-0 开发库后重新构建"
     fi
 }
 

@@ -560,6 +560,7 @@ uniform int   u_scene_linear;
 // 1 when u_backdrop holds encoded sRGB (the client-blur seed) rather than the
 // bound target's own domain. Only matters when u_scene_linear == 1.
 uniform int   u_backdrop_encoded;
+uniform float u_bar_frost;
 // The pre-blur scene blit is already in framebuffer orientation.
 uniform int   u_backdrop_upright;
 in vec2 v_uv;
@@ -594,12 +595,11 @@ void main() {
     float gradient_len = length(gradient);
     // Outward surface normal in gl_FragCoord space (y up).
     vec2 normal = gradient_len > 1e-4 ? gradient / gradient_len : vec2(0.0);
-    // fwidth keeps the antialiased band one screen pixel wide whatever the
-    // sheet's size, exactly like the window and border programs. Solid glass
-    // widens it a little and floors it above a pixel: a thick edge has no
-    // geometrically sharp silhouette, and the floor keeps the squircle's very
-    // shallow corner tangent from stair-stepping.
-    float aa_w = max(fwidth(dist) * 1.25, 0.75);
+    // Pixel-aligned bars need full coverage on the last interior row.
+    // Broad panels keep the softer silhouette at shallow corner tangents.
+    float pixel_width = max(fwidth(dist), 0.0001);
+    float aa_w = u_bar_frost > 0.5 ? pixel_width * 0.5
+                                  : max(fwidth(dist) * 1.25, 0.75);
 
     float mask = 1.0 - smoothstep(-aa_w, aa_w, dist);
     if (mask <= 0.0) {

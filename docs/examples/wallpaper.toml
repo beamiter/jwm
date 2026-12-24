@@ -1,7 +1,7 @@
 # Wallpaper example (TOML, not YAML).
-# Merge these keys into the existing [behavior] section of config_x11.toml;
-# do not add a second [behavior] or duplicate keys. Replace example paths/connectors.
-# Celestial effects require the X11 compositor. Native Wayland uses static wallpaper.
+# Merge these keys into the existing [behavior] section of config_x11.toml
+# or config_wayland.toml. Replace example paths and connectors.
+# Celestial effects require composited X11 or native Wayland (DRM/KMS).
 [behavior]
 
 # Live effect: "off" (default) = static; "astronomy" = configurable celestial scenes.

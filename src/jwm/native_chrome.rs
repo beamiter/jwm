@@ -1,4 +1,4 @@
-//! Native X11 chrome that is visible when the compositor is off.
+//! Native chrome for compositor-off X11 and the nested Wayland hosts.
 //!
 //! The GPU overlay owns rounded rings, frost and the wallpaper. Without it
 //! JWM still has an X11 border pixel and the root window, so those two follow
@@ -14,7 +14,7 @@ use crate::jwm::Jwm;
 use log::warn;
 
 /// Push the live `appearance.ui_theme` inks and compositor border colours
-/// into the X11 colormap schemes used for native `BorderPixel`.
+/// into the native frame schemes used by X11 and Wayland.
 pub(crate) fn apply_native_color_schemes(backend: &mut dyn Backend) -> Result<(), BackendError> {
     let (focused, unfocused, urgent, pip) = {
         let cfg = CONFIG.load();

@@ -2,8 +2,8 @@
 
 use crate::Jwm;
 use crate::backend::api::{
-    Backend, Geometry, MaximizeAxes, MinimizedRestoreState, NetWmState, PropertyOps, StackMode,
-    WindowChanges, WindowType,
+    Backend, Geometry, MaximizeAxes, MinimizedRestoreState, NetWmState, StackMode, WindowChanges,
+    WindowType,
 };
 use crate::backend::common_define::{EventMaskBits, Mods, WindowId};
 use crate::config::{BackendFamily, CONFIG, get_backend_family};
@@ -110,17 +110,6 @@ fn modeless_parent_dialog_position(
     Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?))
 }
 
-/// One pre-map maximize atom, read best-effort: manage must never abort
-/// because this optional adoption could not be read.
-fn initial_maximize_axis(property_ops: &dyn PropertyOps, win: WindowId, state: NetWmState) -> bool {
-    property_ops
-        .has_net_wm_state_flag(win, state)
-        .unwrap_or_else(|error| {
-            warn!("[manage] could not read initial {state:?} for {win:?}: {error}");
-            false
-        })
-}
-
 /// Supplement focus() after sel_mon changes: it only saw the target monitor's
 /// remembered selection, not the client that previously held global focus.
 fn missing_monitor_focus_updates<K: Copy + Eq>(
@@ -212,41 +201,34 @@ impl Jwm {
         // in place. Capture both current ICCCM IconicState and the legacy JWM
         // form that only wrote EWMH Hidden before setup rewrites/normalizes it.
         let initial_wm_state = backend.property_ops().get_wm_state(win)?;
-        let initial_ewmh_hidden = backend
-            .property_ops()
-            .has_net_wm_state_flag(win, NetWmState::Hidden)?;
-        let initial_ewmh_above = backend
-            .property_ops()
-            .has_net_wm_state_flag(win, NetWmState::Above)?;
-        let initial_ewmh_below = backend
-            .property_ops()
-            .has_net_wm_state_flag(win, NetWmState::Below)?;
-        let initial_ewmh_sticky = backend
-            .property_ops()
-            .has_net_wm_state_flag(win, NetWmState::Sticky)?;
-        // Pre-map maximize atoms are adopted through the shared maximize
-        // transaction once the window type (and so floating) is known. The
-        // read is best-effort: an unreadable atom counts as not maximized and
-        // never makes the window unmanageable.
-        let initial_ewmh_max_vert =
-            initial_maximize_axis(backend.property_ops(), win, NetWmState::MaximizedVert);
-        let initial_ewmh_max_horz =
-            initial_maximize_axis(backend.property_ops(), win, NetWmState::MaximizedHorz);
-        let initial_maximize = MaximizeAxes::new(initial_ewmh_max_vert, initial_ewmh_max_horz);
-        let publicly_minimized =
-            wm_state_or_ewmh_is_minimized(initial_wm_state, initial_ewmh_hidden);
+        let initial = backend.property_ops().initial_net_wm_state(win)?;
+        let initial_maximize = initial.maximize;
+        let publicly_minimized = wm_state_or_ewmh_is_minimized(initial_wm_state, initial.hidden);
         client.state.is_hidden = publicly_minimized;
-        // Adopt pre-map EWMH stacking requests before the client enters the
-        // shared stack. Above wins an invalid double state, and the public
-        // property is normalized best-effort without making the window
-        // unmanageable when that cleanup fails. Sticky is adopted the same
-        // way maximize / Above / Below are: the atom on the window is the
-        // source of truth across a seamless restart.
-        client.state.is_above = initial_ewmh_above;
-        client.state.is_below = initial_ewmh_below && !initial_ewmh_above;
-        client.state.is_sticky = initial_ewmh_sticky;
-        if initial_ewmh_above
-            && initial_ewmh_below
+        // Adopt the task and pager flags before constructing any minimized
+        // visual, and the attention request before combining it with WM_HINTS.
+        client.state.skip_taskbar = initial.skip_taskbar;
+        client.state.skip_pager = initial.skip_pager;
+        client.state.demands_attention = initial.demands_attention && !self.do_not_disturb;
+        if initial.demands_attention
+            && self.do_not_disturb
+            && let Err(error) = backend.property_ops().set_net_wm_state_flag(
+                win,
+                NetWmState::DemandsAttention,
+                false,
+            )
+        {
+            warn!(
+                "[manage] could not suppress initial demands-attention state for {win:?}: {error}"
+            );
+        }
+        // Above wins an invalid double state. Normalize the public property
+        // best-effort without making the client unmanageable.
+        client.state.is_above = initial.above;
+        client.state.is_below = initial.below && !initial.above;
+        client.state.is_sticky = initial.sticky;
+        if initial.above
+            && initial.below
             && let Err(error) =
                 backend
                     .property_ops()
@@ -367,12 +349,14 @@ impl Jwm {
             // Check if this is a scratchpad before starting default animation
             let is_scratchpad = claimed_scratchpad_name.is_some();
 
-            let is_minimized = self
+            // Persistent desktop surfaces have their final placement from
+            // the first frame. Animating them also misaligns their controls.
+            let skip_appear = self
                 .state
                 .clients
                 .get(client_key)
-                .is_some_and(|client| client.state.is_hidden);
-            if cfg.animation_enabled() && !is_scratchpad && !is_minimized {
+                .is_some_and(|client| client.state.is_hidden || client.state.is_desktop);
+            if cfg.animation_enabled() && !is_scratchpad && !skip_appear {
                 if let Some(client) = self.state.clients.get(client_key) {
                     let target = Rect::new(
                         client.geometry.x,
@@ -1853,6 +1837,7 @@ impl Jwm {
             return Ok(());
         };
 
+        self.clear_ping_state(win);
         self.retire_dock_hover(backend, client_key);
         // Remove any external strut reservation for this window
         self.remove_strut_on_unmanage(backend, win);
@@ -2055,16 +2040,28 @@ impl Jwm {
         // Window types are authoritative here: initial adoption sets is_dock
         // later, after this placement pass.
         let types = backend.property_ops().get_window_types(win);
-        if types.contains(&WindowType::Dock) {
-            return;
-        }
-        // X11 desktop widgets position themselves before MapWindow. Assign
-        // their actual output before attachment instead of clamping every
-        // widget into the selected monitor's work area.
-        if types.contains(&WindowType::Desktop) && backend.capabilities().supports_client_list {
-            if let Some(output) = self.monitor_for_client_drop(client_key) {
+        // A desktop widget owns its root position on both X11 paths.
+        // Layer-shell also names its output before the first buffer arrives.
+        // Assign the right monitor before attachment, without a work-area clamp.
+        let layer = backend.property_ops().get_layer_surface_info(win);
+        if types.contains(&WindowType::Desktop) || layer.is_some() {
+            let layer_output = layer
+                .and_then(|info| info.output_origin)
+                .and_then(|origin| {
+                    self.state.monitor_order.iter().copied().find(|&key| {
+                        self.state.monitors.get(key).is_some_and(|monitor| {
+                            (monitor.geometry.m_x, monitor.geometry.m_y) == origin
+                        })
+                    })
+                });
+            if let Some(output) = layer_output.or_else(|| self.monitor_for_client_drop(client_key))
+            {
                 self.state.clients[client_key].mon = Some(output);
             }
+            return;
+        }
+
+        if types.contains(&WindowType::Dock) {
             return;
         }
 
@@ -2671,6 +2668,7 @@ mod unmanage_minimized_tests {
 
     #[derive(Default)]
     struct ClientPropertyOps {
+        layer_info: Option<crate::backend::api::LayerSurfaceInfo>,
         title: Arc<Mutex<String>>,
         test_struts:
             Arc<Mutex<std::collections::HashMap<WindowId, crate::backend::api::StrutPartial>>>,
@@ -2683,6 +2681,9 @@ mod unmanage_minimized_tests {
         above: AtomicBool,
         below: AtomicBool,
         sticky: AtomicBool,
+        skip_taskbar: AtomicBool,
+        skip_pager: AtomicBool,
+        demands_attention: AtomicBool,
         wm_state: AtomicI64,
         dock_type: AtomicBool,
         /// Report `_NET_WM_WINDOW_TYPE_DIALOG` (a floating type) instead of Normal.
@@ -2714,6 +2715,13 @@ mod unmanage_minimized_tests {
     }
 
     impl PropertyOps for ClientPropertyOps {
+        fn get_layer_surface_info(
+            &self,
+            _win: WindowId,
+        ) -> Option<crate::backend::api::LayerSurfaceInfo> {
+            self.layer_info
+        }
+
         fn get_window_strut_partial(
             &self,
             win: WindowId,
@@ -3028,6 +3036,8 @@ mod unmanage_minimized_tests {
                     .push(ProtocolWrite::Below(on));
             } else if state == NetWmState::Sticky {
                 self.sticky.store(on, Ordering::Relaxed);
+            } else if state == NetWmState::DemandsAttention {
+                self.demands_attention.store(on, Ordering::Relaxed);
             }
             Ok(())
         }
@@ -3049,6 +3059,9 @@ mod unmanage_minimized_tests {
                 NetWmState::Above => self.above.load(Ordering::Relaxed),
                 NetWmState::Below => self.below.load(Ordering::Relaxed),
                 NetWmState::Sticky => self.sticky.load(Ordering::Relaxed),
+                NetWmState::SkipTaskbar => self.skip_taskbar.load(Ordering::Relaxed),
+                NetWmState::SkipPager => self.skip_pager.load(Ordering::Relaxed),
+                NetWmState::DemandsAttention => self.demands_attention.load(Ordering::Relaxed),
                 NetWmState::MaximizedVert => self.maximized_vert.load(Ordering::Relaxed),
                 NetWmState::MaximizedHorz => self.maximized_horz.load(Ordering::Relaxed),
                 _ => false,
@@ -3431,6 +3444,7 @@ mod unmanage_minimized_tests {
         dock_targets: Vec<(WindowId, Option<CompositorRect>)>,
         previews: Vec<(Option<WindowId>, Option<CompositorRect>)>,
         pips: Vec<(WindowId, bool)>,
+        toolkit_frames: Vec<(WindowId, [u32; 4])>,
         iconify_requests: Vec<WindowId>,
         iconify_observations: Vec<(WindowId, bool, bool, Geometry)>,
         fail_next_iconify: AtomicBool,
@@ -3457,6 +3471,7 @@ mod unmanage_minimized_tests {
                 dock_targets: Vec::new(),
                 previews: Vec::new(),
                 pips: Vec::new(),
+                toolkit_frames: Vec::new(),
                 iconify_requests: Vec::new(),
                 iconify_observations: Vec::new(),
                 fail_next_iconify: AtomicBool::new(false),
@@ -3474,6 +3489,18 @@ mod unmanage_minimized_tests {
     impl CompositorMedia for ClientSpyBackend {}
     impl CompositorWorkspaceEffects for ClientSpyBackend {}
     impl CompositorWindowEffects for ClientSpyBackend {
+        fn compositor_set_frame_extents(
+            &mut self,
+            window: WindowId,
+            left: u32,
+            right: u32,
+            top: u32,
+            bottom: u32,
+        ) {
+            self.toolkit_frames
+                .push((window, [left, right, top, bottom]));
+        }
+
         fn compositor_cancel_window_iconify(
             &mut self,
             window: WindowId,
@@ -4767,6 +4794,10 @@ mod unmanage_minimized_tests {
             .store(true, Ordering::Relaxed);
         jwm.handle_gtk_frame_extents_change(&mut backend, client_key)
             .unwrap();
+        assert_eq!(
+            backend.toolkit_frames.last(),
+            Some(&(window, [8, 8, 28, 8]))
+        );
         assert!(jwm.state.clients[client_key].state.no_decorations);
         assert_eq!(jwm.state.clients[client_key].geometry.border_w, 0);
         assert_eq!(
@@ -4786,6 +4817,7 @@ mod unmanage_minimized_tests {
             .store(false, Ordering::Relaxed);
         jwm.handle_gtk_frame_extents_change(&mut backend, client_key)
             .unwrap();
+        assert_eq!(backend.toolkit_frames.last(), Some(&(window, [0; 4])));
         let client = &jwm.state.clients[client_key];
         assert!(client.state.is_fullscreen);
         assert_eq!(client.geometry.border_w, 0);
@@ -6514,43 +6546,89 @@ mod unmanage_minimized_tests {
 
     #[test]
     fn desktop_windows_keep_their_own_output_and_leave_both_selections_alone() {
-        let mut backend = ClientSpyBackend::new();
-        backend.supports_client_list = true;
-        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
-        jwm.add_monitor(second_output());
-        let first = jwm.state.monitor_order[0];
-        let second = jwm.state.monitor_order[1];
-        jwm.switch_to_monitor(&mut backend, second).unwrap();
-        let right = manage_window(&mut jwm, &mut backend, 0x6701);
-        jwm.switch_to_monitor(&mut backend, first).unwrap();
-        let left = manage_window(&mut jwm, &mut backend, 0x6702);
-        for (id, x, output) in [(0x6703, 1372, first), (0x6704, 3292, second)] {
-            let win = WindowId::from_raw(id);
-            backend
-                .property_ops
-                .popup_properties
-                .lock()
-                .unwrap()
-                .insert(win, (WindowType::Desktop, None));
-            jwm.manage(
-                &mut backend,
-                win,
-                &Geometry {
-                    x,
-                    y: 76,
-                    w: 460,
-                    h: 261,
-                    border: 0,
-                },
-            )
-            .unwrap();
-            let widget = &jwm.state.clients[jwm.wintoclient(win).unwrap()];
-            assert_eq!(widget.mon, Some(output));
-            assert_eq!((widget.geometry.x, widget.geometry.y), (x, 76));
-            assert!(widget.state.is_desktop);
-            assert_eq!(jwm.state.sel_mon, Some(first));
-            assert_eq!(jwm.state.monitors[first].sel, Some(left));
-            assert_eq!(jwm.state.monitors[second].sel, Some(right));
+        for supports_client_list in [true, false] {
+            let mut backend = ClientSpyBackend::new();
+            backend.supports_client_list = supports_client_list;
+            let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+            jwm.add_monitor(second_output());
+            let first = jwm.state.monitor_order[0];
+            let second = jwm.state.monitor_order[1];
+            jwm.switch_to_monitor(&mut backend, second).unwrap();
+            let right = manage_window(&mut jwm, &mut backend, 0x6701);
+            jwm.switch_to_monitor(&mut backend, first).unwrap();
+            let left = manage_window(&mut jwm, &mut backend, 0x6702);
+            for (id, x, output) in [(0x6703, 1372, first), (0x6704, 3292, second)] {
+                let win = WindowId::from_raw(id);
+                backend
+                    .property_ops
+                    .popup_properties
+                    .lock()
+                    .unwrap()
+                    .insert(win, (WindowType::Desktop, None));
+                jwm.manage(
+                    &mut backend,
+                    win,
+                    &Geometry {
+                        x,
+                        y: 76,
+                        w: 460,
+                        h: 261,
+                        border: 0,
+                    },
+                )
+                .unwrap();
+                let widget = &jwm.state.clients[jwm.wintoclient(win).unwrap()];
+                assert_eq!(widget.mon, Some(output));
+                assert_eq!((widget.geometry.x, widget.geometry.y), (x, 76));
+                assert!(widget.state.is_desktop);
+                assert!(
+                    !jwm.animations
+                        .active
+                        .contains_key(&jwm.wintoclient(win).unwrap())
+                );
+                jwm.arrange(&mut backend, None);
+                assert_eq!(
+                    jwm.state.clients[jwm.wintoclient(win).unwrap()].geometry.x,
+                    x
+                );
+                assert_eq!(jwm.state.sel_mon, Some(first));
+                assert_eq!(jwm.state.monitors[first].sel, Some(left));
+                assert_eq!(jwm.state.monitors[second].sel, Some(right));
+            }
+            if !supports_client_list {
+                // A layer is advertised before the client attaches its first
+                // buffer. Its zero-area placeholder cannot win an overlap test.
+                let win = WindowId::from_raw(0x6705);
+                backend.property_ops.layer_info = Some(crate::backend::api::LayerSurfaceInfo {
+                    output_origin: Some((1920, 0)),
+                    ..Default::default()
+                });
+                backend
+                    .property_ops
+                    .popup_properties
+                    .lock()
+                    .unwrap()
+                    .insert(win, (WindowType::Desktop, None));
+                jwm.manage(
+                    &mut backend,
+                    win,
+                    &Geometry {
+                        x: 0,
+                        y: 0,
+                        w: 0,
+                        h: 0,
+                        border: 0,
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    jwm.state.clients[jwm.wintoclient(win).unwrap()].mon,
+                    Some(second)
+                );
+                assert_eq!(jwm.state.sel_mon, Some(first));
+                assert_eq!(jwm.state.monitors[first].sel, Some(left));
+                assert_eq!(jwm.state.monitors[second].sel, Some(right));
+            }
         }
     }
 
@@ -6648,6 +6726,35 @@ mod unmanage_minimized_tests {
             both.6.contains(&ProtocolWrite::Below(false)),
             "conflicting Above+Below was not normalized on the client"
         );
+    }
+
+    #[test]
+    fn manage_adopts_initial_skip_flags_before_minimize_and_honors_dnd() {
+        for dnd in [false, true] {
+            let mut backend = ClientSpyBackend::new();
+            for flag in [
+                &backend.property_ops.hidden,
+                &backend.property_ops.skip_pager,
+                &backend.property_ops.skip_taskbar,
+                &backend.property_ops.demands_attention,
+            ] {
+                flag.store(true, Ordering::Relaxed);
+            }
+            let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+            jwm.do_not_disturb = dnd;
+            let key = manage_window(&mut jwm, &mut backend, 0x8271);
+            let state = &jwm.state.clients[key].state;
+            assert!(state.is_hidden && state.skip_pager && state.skip_taskbar);
+            assert_eq!(state.demands_attention, !dnd);
+            assert_eq!(state.is_urgent, !dnd);
+            assert_eq!(
+                backend
+                    .property_ops
+                    .demands_attention
+                    .load(Ordering::Relaxed),
+                !dnd
+            );
+        }
     }
 
     #[test]

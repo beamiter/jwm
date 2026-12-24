@@ -1379,6 +1379,34 @@ index 70c1f73..21d02b5 100644
              }
          }
      }
+diff --git a/src/backend/libinput/mod.rs b/src/backend/libinput/mod.rs
+index 4ab39dd..cdc38bd 100644
+--- a/src/backend/libinput/mod.rs
++++ b/src/backend/libinput/mod.rs
+@@ -710,6 +710,23 @@ impl EventSource for LibinputInputBackend {
+     type Ret = ();
+     type Error = io::Error;
+ 
++    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
++
++    fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
++        use libinput::{ffi, AsRaw};
++
++        // Seat assignment and resume can populate libinput's userspace
++        // queue without making its fd readable. Route these events through
++        // the normal dispatcher before sleeping for the first physical input.
++        // SAFETY: the backend owns a live context throughout this call. The
++        // query only peeks at the queue and returns no borrowed event.
++        let next = unsafe { ffi::libinput_next_event_type(self.context.as_raw_mut()) };
++        if next == ffi::libinput_event_type_LIBINPUT_EVENT_NONE {
++            return Ok(None);
++        }
++        Ok(self.token.map(|token| (Readiness::EMPTY, token)))
++    }
++
+     #[profiling::function]
+     fn process_events<F>(&mut self, _: Readiness, token: Token, mut callback: F) -> io::Result<PostAction>
+     where
 diff --git a/src/backend/renderer/gles/mod.rs b/src/backend/renderer/gles/mod.rs
 index 28b4458..7518d19 100644
 --- a/src/backend/renderer/gles/mod.rs
@@ -4948,7 +4976,7 @@ index 40e3ee4..0000000
 -    });
 -}
 diff --git a/src/xwayland/xwm/mod.rs b/src/xwayland/xwm/mod.rs
-index 29e2f57..e744669 100644
+index 29e2f57..a985f51 100644
 --- a/src/xwayland/xwm/mod.rs
 +++ b/src/xwayland/xwm/mod.rs
 @@ -181,8 +181,8 @@ use x11rb::{
@@ -4962,7 +4990,122 @@ index 29e2f57..e744669 100644
          },
      },
      rust_connection::{ConnectionError, DefaultStream, RustConnection},
-@@ -1048,12 +1048,14 @@ impl X11Wm {
+@@ -228,6 +228,12 @@ mod atoms {
+             _NET_WM_NAME,
+             _NET_WM_MOVERESIZE,
+             _NET_WM_PID,
++            _NET_WM_ICON,
++            _NET_WM_USER_TIME,
++            _NET_WM_BYPASS_COMPOSITOR,
++            _NET_WM_STRUT,
++            _NET_WM_STRUT_PARTIAL,
++            _NET_CLOSE_WINDOW,
+             _NET_WM_WINDOW_OPACITY,
+             _NET_WM_WINDOW_TYPE,
+             _NET_WM_WINDOW_TYPE_COMBO,
+@@ -257,6 +263,19 @@ mod atoms {
+             _NET_SUPPORTED,
+             _NET_ACTIVE_WINDOW,
+             _NET_CLIENT_LIST,
++            _NET_CLIENT_INFO,
++            _NET_FRAME_EXTENTS,
++            _NET_WM_ALLOWED_ACTIONS,
++            _NET_WM_ACTION_MOVE,
++            _NET_WM_ACTION_RESIZE,
++            _NET_WM_ACTION_MINIMIZE,
++            _NET_WM_ACTION_MAXIMIZE_HORZ,
++            _NET_WM_ACTION_MAXIMIZE_VERT,
++            _NET_WM_ACTION_FULLSCREEN,
++            _NET_WM_ACTION_CLOSE,
++            _NET_WM_ACTION_STICK,
++            _NET_WM_ACTION_ABOVE,
++            _NET_WM_ACTION_BELOW,
+             _NET_CLIENT_LIST_STACKING,
+             _NET_WM_PING,
+             _NET_WM_STATE,
+@@ -274,6 +293,11 @@ mod atoms {
+             _NET_WM_STATE_STICKY,
+             _NET_WM_SYNC_REQUEST,
+             _NET_WM_SYNC_REQUEST_COUNTER,
++            _NET_NUMBER_OF_DESKTOPS,
++            _NET_CURRENT_DESKTOP,
++            _NET_DESKTOP_NAMES,
++            _NET_DESKTOP_VIEWPORT,
++            _NET_WORKAREA,
+             _NET_SHOWING_DESKTOP,
+             _NET_SUPPORTING_WM_CHECK,
+             _XSETTINGS_SETTINGS,
+@@ -360,6 +384,17 @@ pub trait XwmHandler {
+     /// [`X11Wm`] getter for a given ID.
+     fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm;
+ 
++    /// Extra EWMH features implemented by the compositor itself.
++    fn additional_supported_atoms(_atoms: &Atoms) -> Vec<u32> {
++        Vec::new()
++    }
++
++    /// A pager or taskbar requested a graceful close via _NET_CLOSE_WINDOW.
++    fn close_window_request(&mut self, _xwm: XwmId, _window: X11Surface) {}
++
++    /// A pager requested a zero-based desktop index on the root window.
++    fn current_desktop_request(&mut self, _xwm: XwmId, _index: u32) {}
++
+     /// A new X11 window was created.
+     ///
+     /// New windows are not mapped yet, but various information is already accessible.
+@@ -418,10 +453,34 @@ pub trait XwmHandler {
+         geometry: Rectangle<i32, Logical>,
+         above: Option<X11Window>,
+     );
++    /// The bounding or input shape of a window has changed. Windows must
++    /// first opt into notifications with [X11Surface::watch_shape].
++    fn shape_notify(
++        &mut self,
++        _xwm: XwmId,
++        _window: X11Surface,
++        _kind: x11rb::protocol::shape::SK,
++        _shaped: bool,
++    ) {
++    }
++
+     /// A window property has changed.
+     fn property_notify(&mut self, xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+         let _ = (xwm, window, property);
+     }
++    /// Offer an intact 32-bit _NET_WM_STATE message to policy before the
++    /// individual callbacks lose atom order, source indication or toggle intent.
++    /// Return true when handled. Other compositors retain the default dispatch.
++    fn net_wm_state_request(
++        &mut self,
++        _xwm: XwmId,
++        _window: &X11Surface,
++        _atoms: &Atoms,
++        _data: [u32; 5],
++    ) -> bool {
++        false
++    }
++
+     /// Window requests to be maximized.
+     fn maximize_request(&mut self, xwm: XwmId, window: X11Surface) {
+         let _ = (xwm, window);
+@@ -924,7 +983,7 @@ impl X11Wm {
+             atoms._NET_WM_PING,
+             atoms._GTK_FRAME_EXTENTS,
+         ];
+-        let net_supported = if sync_supported {
++        let mut net_supported = if sync_supported {
+             net_supported_base
+                 .into_iter()
+                 .chain([atoms._NET_WM_SYNC_REQUEST, atoms._NET_WM_SYNC_REQUEST_COUNTER])
+@@ -932,6 +991,7 @@ impl X11Wm {
+         } else {
+             net_supported_base.to_vec()
+         };
++        net_supported.extend(D::additional_supported_atoms(&atoms));
+         conn.change_property32(
+             PropMode::REPLACE,
+             screen.root,
+@@ -1048,12 +1108,14 @@ impl X11Wm {
              span,
          };
  
@@ -4980,7 +5123,113 @@ index 29e2f57..e744669 100644
                  }
              }
              calloop::channel::Event::Closed => {
-@@ -2400,25 +2402,29 @@ where
+@@ -1068,6 +1130,12 @@ impl X11Wm {
+         self.id
+     }
+ 
++    /// Root and compositor selection owner for this instance. A separate
++    /// observer connection must verify the owner before advertising on the root.
++    pub fn compositor_selection_authority(&self) -> (X11Window, X11Window) {
++        (self.screen.root, *self.wm_window)
++    }
++
+     /// Whether or not the XSYNC extension is present
+     ///
+     /// This can be used to tell if the `_NET_WM_SYNC_REQUEST` protocol can be used.
+@@ -1470,6 +1538,52 @@ impl X11Wm {
+         Err(PrimaryOutputError::OutputUnknown)
+     }
+ 
++    /// Publish the compositor's desktop list on the root window. Names are
++    /// NUL-terminated UTF-8 strings and viewports are x/y pairs in root pixels.
++    pub fn set_desktop_info(
++        &self,
++        current: u32,
++        total: u32,
++        names: &[u8],
++        viewports: &[u32],
++    ) -> Result<(), ConnectionError> {
++        let root = self.screen.root;
++        for (property, value) in [
++            (self.atoms._NET_NUMBER_OF_DESKTOPS, total),
++            (self.atoms._NET_CURRENT_DESKTOP, current),
++        ] {
++            self.conn
++                .change_property32(PropMode::REPLACE, root, property, AtomEnum::CARDINAL, &[value])?;
++        }
++        self.conn.change_property8(
++            PropMode::REPLACE,
++            root,
++            self.atoms._NET_DESKTOP_NAMES,
++            self.atoms.UTF8_STRING,
++            names,
++        )?;
++        self.conn.change_property32(
++            PropMode::REPLACE,
++            root,
++            self.atoms._NET_DESKTOP_VIEWPORT,
++            AtomEnum::CARDINAL,
++            viewports,
++        )?;
++        self.conn.flush()
++    }
++
++    /// Publish one x/y/width/height tuple per desktop in root pixels.
++    pub fn set_workarea(&self, areas: &[u32]) -> Result<(), ConnectionError> {
++        self.conn.change_property32(
++            PropMode::REPLACE,
++            self.screen.root,
++            self.atoms._NET_WORKAREA,
++            AtomEnum::CARDINAL,
++            areas,
++        )?;
++        self.conn.flush()
++    }
++
+     /// Sets the state of the "showing desktop" flag
+     ///
+     /// This updates the `_NET_SHOWING_DESKTOP` property on the root window to reflect whether or
+@@ -1561,6 +1675,20 @@ where
+     }
+ 
+     match event {
++        Event::ShapeNotify(n) if n.response_type & 0x80 == 0 => {
++            use x11rb::protocol::shape::SK;
++            if matches!(n.shape_kind, SK::BOUNDING | SK::INPUT) {
++                if let Some(surface) = xwm
++                    .windows
++                    .iter()
++                    .find(|w| w.window_id() == n.affected_window)
++                    .cloned()
++                {
++                    drop(_guard);
++                    state.shape_notify(xwm_id, surface, n.shape_kind, n.shaped);
++                }
++            }
++        }
+         Event::CreateNotify(n) => {
+             if n.window == *xwm.wm_window
+                 || n.window == *xwm.xsettings.window
+@@ -1725,7 +1853,9 @@ where
+                 if n.override_redirect {
+                     drop(_guard);
+                     state.mapped_override_redirect_window(xwm_id, surface);
+-                } else {
++                } else if !xwm.client_list.contains(&surface.window_id()) {
++                    // Restoring a hidden reparenting frame maps the frame a
++                    // second time without withdrawing or remanaging its child.
+                     xwm.client_list.push(surface.window_id());
+                     xwm.client_list_stacking.push(surface.window_id());
+                     conn.change_property32(
+@@ -1884,6 +2014,7 @@ where
+                             state.last_configure.loc.y as i16,
+                         )?;
+                         if let Some(frame) = state.mapped_onto.take() {
++                            state.frame_iconified = false;
+                             conn.destroy_window(frame)?;
+                         }
+                         conn.change_property32(
+@@ -2400,25 +2531,29 @@ where
                  }
              }
          }
@@ -5022,3 +5271,685 @@ index 29e2f57..e744669 100644
                  )?;
              }
          }
+@@ -2499,6 +2634,19 @@ where
+                         }
+                     }
+                 }
++                x if x == xwm.atoms._NET_CURRENT_DESKTOP
++                    && msg.format == 32
++                    && msg.window == xwm.screen.root =>
++                {
++                    drop(_guard);
++                    state.current_desktop_request(xwm_id, msg.data.as_data32()[0]);
++                }
++                x if x == xwm.atoms._NET_CLOSE_WINDOW && msg.format == 32 => {
++                    if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
++                        drop(_guard);
++                        state.close_window_request(xwm_id, surface);
++                    }
++                }
+                 x if x == xwm.atoms.WM_CHANGE_STATE => {
+                     let data = msg.data.as_data32();
+                     if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
+@@ -2529,6 +2677,12 @@ where
+                     );
+                     if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
+                         drop(_guard);
++                        if msg.format != 32
++                            || state.net_wm_state_request(xwm_id, &surface, &surface.atoms, data)
++                        {
++                            return Ok(());
++                        }
++                        let xwm = state.xwm_state(xwm_id);
+                         match &data[1..=2] {
+                             &[x, y]
+                                 if (x == xwm.atoms._NET_WM_STATE_MAXIMIZED_HORZ
+diff --git a/src/xwayland/xwm/surface.rs b/src/xwayland/xwm/surface.rs
+index 90fc338..4c6655a 100644
+--- a/src/xwayland/xwm/surface.rs
++++ b/src/xwayland/xwm/surface.rs
+@@ -55,7 +55,7 @@ use x11rb::{
+         sync::{Alarm, ConnectionExt as _, Counter, CreateAlarmAux, Int64, TESTTYPE, VALUETYPE},
+         xproto::{
+             Atom, AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
+-            InputFocus, PropMode, Window as X11Window,
++            InputFocus, MapState, PropMode, Window as X11Window,
+         },
+     },
+     rust_connection::{ConnectionError, RustConnection},
+@@ -131,6 +131,7 @@ pub(crate) struct SharedSurfaceState {
+     pub(super) wl_surface_id: Option<u32>,
+     pub(super) wl_surface_serial: Option<u64>,
+     pub(super) mapped_onto: Option<X11Window>,
++    pub(super) frame_iconified: bool,
+     pub(super) last_configure: Rectangle<i32, Logical>,
+     pub(super) override_redirect: bool,
+ 
+@@ -169,7 +170,7 @@ pub(crate) struct SharedSurfaceState {
+     pub(crate) opacity: Option<u32>,
+     opaque_region: Option<RegionAttributes>,
+     opaque_region_dirty: bool,
+-    frame_extents: FrameExtents<i32, Physical>,
++    frame_extents: Option<FrameExtents<i32, Physical>>,
+     pending_enter: Option<(
+         Box<dyn std::any::Any + Send + 'static>,
+         Vec<Keycode>,
+@@ -360,6 +361,7 @@ impl X11Surface {
+                 pending_configure: None,
+                 buffered_configure: None,
+                 mapped_onto: None,
++                frame_iconified: false,
+                 last_configure: geometry,
+                 override_redirect,
+                 title: String::from(""),
+@@ -402,6 +404,57 @@ impl X11Surface {
+         self.state.lock().unwrap().mapped_onto
+     }
+ 
++    /// Hide only the reparenting frame of a managed Iconic client. The child
++    /// stays mapped and owns its XID, WM_STATE and client-list entry. Showing
++    /// the frame confirms that the child is viewable before returning success.
++    /// Returns false if no such frame exists or visibility was not confirmed.
++    pub fn set_frame_iconified(&self, iconic: bool) -> Result<bool, ReplyError> {
++        let Some(conn) = self.conn.upgrade() else {
++            return Ok(false);
++        };
++        let mut state = self.state.lock().unwrap();
++        let Some(frame) = state.mapped_onto else {
++            return Ok(false);
++        };
++        if state.override_redirect || !state.alive {
++            return Ok(false);
++        }
++        if iconic {
++            if !state.net_state.contains(&self.atoms._NET_WM_STATE_HIDDEN) {
++                return Ok(false);
++            }
++            conn.unmap_window(frame)?.check()?;
++        } else {
++            conn.map_window(frame)?.check()?;
++            if conn.get_window_attributes(self.window)?.reply()?.map_state != MapState::VIEWABLE {
++                return Ok(false);
++            }
++        }
++        state.frame_iconified = iconic;
++        Ok(true)
++    }
++
++    /// Whether this client's frame is hidden by a checked iconification.
++    pub fn is_frame_iconified(&self) -> bool {
++        self.state.lock().unwrap().frame_iconified
++    }
++
++    /// XWayland can destroy the backing surface while keeping the X11
++    /// client alive. Forget only this association, never a newer one.
++    pub fn forget_destroyed_surface(&self, surface: &WlSurface) {
++        use wayland_server::Resource;
++        let mut state = self.state.lock().unwrap();
++        if state.wl_surface_id == Some(surface.id().protocol_id()) {
++            state.wl_surface_id = None;
++        }
++        if state.wl_surface.as_ref() == Some(surface) {
++            state.wl_surface = None;
++            state.wl_surface_serial = None;
++            state.opaque_regions_hook_id = None;
++            state.deferred_sync_hook_id = None;
++        }
++    }
++
+     /// Set the X11 windows as mapped/unmapped affecting its visibility.
+     ///
+     /// It is an error to call this function on override redirect windows
+@@ -1192,9 +1245,7 @@ impl X11Surface {
+ 
+     /// Returns if the window is in the maximized state
+     pub fn is_maximized(&self) -> bool {
+-        let state = self.state.lock().unwrap();
+-        state.net_state.contains(&self.atoms._NET_WM_STATE_MAXIMIZED_HORZ)
+-            && state.net_state.contains(&self.atoms._NET_WM_STATE_MAXIMIZED_VERT)
++        self.maximized_axes() == (true, true)
+     }
+ 
+     /// Returns if the window is in the fullscreen state
+@@ -1309,23 +1360,92 @@ impl X11Surface {
+     ///
+     /// Allows the client to reflect this state in their UI.
+     pub fn set_maximized(&self, maximized: bool) -> Result<(), ConnectionError> {
+-        if maximized {
+-            self.change_net_state(
+-                &[
+-                    self.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+-                    self.atoms._NET_WM_STATE_MAXIMIZED_VERT,
+-                ],
+-                &[],
+-            )?;
++        self.set_maximized_axes(maximized, maximized)
++    }
++
++    /// The horizontal and vertical EWMH flags, independently.
++    pub fn maximized_axes(&self) -> (bool, bool) {
++        let state = self.state.lock().unwrap();
++        (
++            state.net_state.contains(&self.atoms._NET_WM_STATE_MAXIMIZED_HORZ),
++            state.net_state.contains(&self.atoms._NET_WM_STATE_MAXIMIZED_VERT),
++        )
++    }
++
++    /// Replace both flags in a single property write, retaining unrelated state.
++    pub fn set_maximized_axes(&self, horizontal: bool, vertical: bool) -> Result<(), ConnectionError> {
++        let h = self.atoms._NET_WM_STATE_MAXIMIZED_HORZ;
++        let v = self.atoms._NET_WM_STATE_MAXIMIZED_VERT;
++        match (horizontal, vertical) {
++            (true, true) => self.change_net_state(&[h, v], &[]),
++            (true, false) => self.change_net_state(&[h], &[v]),
++            (false, true) => self.change_net_state(&[v], &[h]),
++            (false, false) => self.change_net_state(&[], &[h, v]),
++        }
++    }
++
++    /// Set the EWMH skip-taskbar flag.
++    pub fn set_skip_taskbar(&self, skip: bool) -> Result<(), ConnectionError> {
++        let atom = self.atoms._NET_WM_STATE_SKIP_TASKBAR;
++        if skip {
++            self.change_net_state(&[atom], &[])
+         } else {
+-            self.change_net_state(
+-                &[],
+-                &[
+-                    self.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+-                    self.atoms._NET_WM_STATE_MAXIMIZED_VERT,
+-                ],
+-            )?;
++            self.change_net_state(&[], &[atom])
+         }
++    }
++
++    /// Set the EWMH skip-pager flag.
++    pub fn set_skip_pager(&self, skip: bool) -> Result<(), ConnectionError> {
++        let atom = self.atoms._NET_WM_STATE_SKIP_PAGER;
++        if skip {
++            self.change_net_state(&[atom], &[])
++        } else {
++            self.change_net_state(&[], &[atom])
++        }
++    }
++
++    /// Change only the ICCCM urgency bit, retaining fields not represented by
++    /// WmHints and declining to replace malformed or truncated properties.
++    pub fn set_urgent_hint(&self, urgent: bool) -> Result<(), ConnectionError> {
++        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
++        let atom = self.atoms.WM_HINTS;
++        let Some(reply) = conn
++            .get_property(false, self.window, atom, AtomEnum::ANY, 0, 20)?
++            .reply_unchecked()?
++        else {
++            return Err(ConnectionError::UnknownError);
++        };
++        let mut words = if reply.type_ == 0 {
++            if !urgent {
++                return Ok(());
++            }
++            vec![0; 9]
++        } else {
++            if reply.type_ != atom
++                || reply.format != 32
++                || reply.bytes_after != 0
++                || !(8..=20).contains(&reply.value_len)
++            {
++                return Err(ConnectionError::UnknownError);
++            }
++            reply
++                .value32()
++                .ok_or(ConnectionError::UnknownError)?
++                .collect::<Vec<_>>()
++        };
++        const URGENCY: u32 = 1 << 8;
++        let flags = words.first_mut().ok_or(ConnectionError::UnknownError)?;
++        if (*flags & URGENCY != 0) == urgent {
++            return Ok(());
++        }
++        *flags = (*flags & !URGENCY) | if urgent { URGENCY } else { 0 };
++        conn.change_property32(PropMode::REPLACE, self.window, atom, atom, &words)?;
++        conn.flush()?;
++        // An immediate EWMH attention update may consult these hints again
++        // before the server's PropertyNotify reaches the event loop.
++        let mut hints = WmHints::from_reply(&reply)?.unwrap_or_else(WmHints::new);
++        hints.urgent = urgent;
++        self.state.lock().unwrap().hints = Some(hints);
+         Ok(())
+     }
+ 
+@@ -1463,23 +1583,38 @@ impl X11Surface {
+             .unwrap()
+             .window_type
+             .iter()
+-            .find_map(|atom| match atom {
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_COMBO => Some(WmWindowType::Combo),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_DESKTOP => Some(WmWindowType::Desktop),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_DND => Some(WmWindowType::Dnd),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_DOCK => Some(WmWindowType::Dock),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_DROPDOWN_MENU => Some(WmWindowType::DropdownMenu),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_DIALOG => Some(WmWindowType::Dialog),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_MENU => Some(WmWindowType::Menu),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_NOTIFICATION => Some(WmWindowType::Notification),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_NORMAL => Some(WmWindowType::Normal),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_POPUP_MENU => Some(WmWindowType::PopupMenu),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_SPLASH => Some(WmWindowType::Splash),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_TOOLBAR => Some(WmWindowType::Toolbar),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_TOOLTIP => Some(WmWindowType::Tooltip),
+-                x if *x == self.atoms._NET_WM_WINDOW_TYPE_UTILITY => Some(WmWindowType::Utility),
+-                _ => None,
+-            })
++            .find_map(|atom| self.window_type_from_atom(*atom))
++    }
++
++    /// All recognized EWMH window types in client preference order.
++    pub fn window_types(&self) -> Vec<WmWindowType> {
++        self.state
++            .lock()
++            .unwrap()
++            .window_type
++            .iter()
++            .filter_map(|atom| self.window_type_from_atom(*atom))
++            .collect()
++    }
++
++    fn window_type_from_atom(&self, atom: Atom) -> Option<WmWindowType> {
++        match atom {
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_COMBO => Some(WmWindowType::Combo),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_DESKTOP => Some(WmWindowType::Desktop),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_DND => Some(WmWindowType::Dnd),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_DOCK => Some(WmWindowType::Dock),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_DROPDOWN_MENU => Some(WmWindowType::DropdownMenu),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_DIALOG => Some(WmWindowType::Dialog),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_MENU => Some(WmWindowType::Menu),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_NOTIFICATION => Some(WmWindowType::Notification),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_NORMAL => Some(WmWindowType::Normal),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_POPUP_MENU => Some(WmWindowType::PopupMenu),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_SPLASH => Some(WmWindowType::Splash),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_TOOLBAR => Some(WmWindowType::Toolbar),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_TOOLTIP => Some(WmWindowType::Tooltip),
++            x if x == self.atoms._NET_WM_WINDOW_TYPE_UTILITY => Some(WmWindowType::Utility),
++            _ => None,
++        }
+     }
+ 
+     fn change_net_state(&self, added: &[Atom], removed: &[Atom]) -> Result<(), ConnectionError> {
+@@ -1608,7 +1743,7 @@ impl X11Surface {
+                 let mut state = self.state.lock().unwrap();
+                 state.opaque_region = None;
+                 state.opaque_region_dirty = true;
+-                Ok(None)
++                Ok(Some(WmWindowProperty::Other(atom)))
+             }
+             atom if atom == self.atoms._GTK_FRAME_EXTENTS => {
+                 self.update_toolkit_frame_extents()?;
+@@ -1661,52 +1796,43 @@ impl X11Surface {
+ 
+     fn update_motif_hints(&self) -> Result<(), ConnectionError> {
+         let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
+-        let Some(hints) = (match conn
++        let hints = match conn
+             .get_property(
+                 false,
+                 self.window,
+                 self.atoms._MOTIF_WM_HINTS,
+                 AtomEnum::ANY,
+                 0,
+-                2048,
++                5,
+             )?
+             .reply_unchecked()
+         {
+-            Ok(Some(reply)) => reply.value32().map(|vals| vals.collect::<Vec<_>>()),
+-            Ok(None) | Err(ConnectionError::ParseError(_)) => return Ok(()),
++            Ok(Some(reply)) => reply
++                .value32()
++                .and_then(|vals| MwmHints::parse(&vals.collect::<Vec<_>>())),
++            Ok(None) | Err(ConnectionError::ParseError(_)) => None,
+             Err(err) => return Err(err),
+-        }) else {
+-            return Ok(());
+         };
+-
+-        if let Some(hints) = MwmHints::parse(&hints) {
+-            let mut state = self.state.lock().unwrap();
+-            state.motif_hints = hints;
+-        }
++        // Removing or invalidating the property restores default decorations.
++        self.state.lock().unwrap().motif_hints = hints.unwrap_or_default();
+         Ok(())
+     }
+ 
+     fn update_startup_id(&self) -> Result<(), ConnectionError> {
+-        if let Some(startup_id) = self.read_window_property_string(self.atoms._NET_STARTUP_ID)? {
+-            let mut state = self.state.lock().unwrap();
+-            state.startup_id = Some(startup_id);
+-        }
++        let startup_id = self.read_window_property_string(self.atoms._NET_STARTUP_ID)?;
++        self.state.lock().unwrap().startup_id = startup_id;
+         Ok(())
+     }
+ 
+     fn update_pid(&self) -> Result<(), ConnectionError> {
+-        if let Some(pid) = self.read_window_property_u32(self.atoms._NET_WM_PID)? {
+-            let mut state = self.state.lock().unwrap();
+-            state.pid = Some(pid);
+-        }
++        let pid = self.read_window_property_u32(self.atoms._NET_WM_PID)?;
++        self.state.lock().unwrap().pid = pid;
+         Ok(())
+     }
+ 
+     fn update_opacity(&self) -> Result<(), ConnectionError> {
+-        if let Some(opacity) = self.read_window_property_u32(self.atoms._NET_WM_WINDOW_OPACITY)? {
+-            let mut state = self.state.lock().unwrap();
+-            state.opacity = Some(opacity);
+-        }
++        let opacity = self.read_window_property_u32(self.atoms._NET_WM_WINDOW_OPACITY)?;
++        self.state.lock().unwrap().opacity = opacity;
+         Ok(())
+     }
+ 
+@@ -1736,7 +1862,7 @@ impl X11Surface {
+     }
+ 
+     fn update_toolkit_frame_extents(&self) -> Result<(), ConnectionError> {
+-        let frame_extents = self.fetch_gtk_frame_extents()?.unwrap_or_default();
++        let frame_extents = self.fetch_gtk_frame_extents()?;
+         self.state.lock().unwrap().frame_extents = frame_extents;
+         Ok(())
+     }
+@@ -1745,6 +1871,12 @@ impl X11Surface {
+     ///
+     /// This is usually the width of the drop shadows at the edges of the surface.
+     pub fn frame_extents(&self) -> FrameExtents<i32, Logical> {
++        self.toolkit_frame_extents().unwrap_or_default()
++    }
++
++    /// Preserve the distinction between no property and a client-drawn frame
++    /// whose four shadow margins happen to be zero.
++    pub fn toolkit_frame_extents(&self) -> Option<FrameExtents<i32, Logical>> {
+         let scale = self
+             .client_scale
+             .as_ref()
+@@ -1754,14 +1886,12 @@ impl X11Surface {
+             .lock()
+             .unwrap()
+             .frame_extents
+-            .to_f64()
+-            .to_logical(scale)
+-            .to_i32_round()
++            .map(|extents| extents.to_f64().to_logical(scale).to_i32_round())
+     }
+ 
+     fn update_protocols(&self) -> Result<(), ConnectionError> {
+         let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
+-        let Some(protocols) = (match conn
++        let protocols = match conn
+             .get_property(
+                 false,
+                 self.window,
+@@ -1773,11 +1903,10 @@ impl X11Surface {
+             .reply_unchecked()
+         {
+             Ok(Some(reply)) => reply.value32().map(|vals| vals.collect::<Vec<_>>()),
+-            Ok(None) | Err(ConnectionError::ParseError(_)) => return Ok(()),
++            Ok(None) | Err(ConnectionError::ParseError(_)) => None,
+             Err(err) => return Err(err),
+-        }) else {
+-            return Ok(());
+-        };
++        }
++        .unwrap_or_default();
+ 
+         let mut state = self.state.lock().unwrap();
+         state.protocols = protocols
+@@ -1928,6 +2057,111 @@ impl X11Surface {
+         }
+     }
+ 
++    /// Select SHAPE notifications before querying the initial bounding
++    /// shape. Returns None on a server without the extension.
++    pub fn watch_shape(&self) -> Option<bool> {
++        use x11rb::protocol::shape::ConnectionExt as _;
++        let conn = self.conn.upgrade()?;
++        conn.shape_select_input(self.window, true).ok()?;
++        Some(
++            conn.shape_query_extents(self.window)
++                .ok()?
++                .reply()
++                .ok()?
++                .bounding_shaped,
++        )
++    }
++
++    /// Mirror the client's effective input shape to its reparenting frame.
++    /// XWayland routes the compositor's pointer focus back through the X11
++    /// tree, so a rectangular parent would otherwise swallow clicks in holes.
++    /// Keep regions server-side to avoid scaling or truncating coordinates.
++    pub fn sync_frame_input_shape(&self, bounding: bool, input: bool) -> Result<(), ConnectionError> {
++        use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
++        let Some(frame) = self.mapped_window_id() else {
++            return Ok(());
++        };
++        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
++        if bounding {
++            conn.shape_combine(SO::SET, SK::INPUT, SK::BOUNDING, frame, 0, 0, self.window)?;
++        }
++        if input {
++            let op = if bounding { SO::INTERSECT } else { SO::SET };
++            conn.shape_combine(op, SK::INPUT, SK::INPUT, frame, 0, 0, self.window)?;
++        } else if !bounding {
++            // Restore the dynamic default, not a fixed window-sized rectangle.
++            conn.shape_mask(SO::SET, SK::INPUT, frame, 0, 0, x11rb::NONE)?;
++        }
++        conn.flush()
++    }
++
++    /// Read the complete server region in window-local logical coordinates.
++    /// An empty region is a valid shape, distinct from a missing extension.
++    pub fn shape_rectangles(&self, kind: x11rb::protocol::shape::SK) -> Option<Vec<Rectangle<i32, Logical>>> {
++        use x11rb::protocol::shape::ConnectionExt as _;
++        let conn = self.conn.upgrade()?;
++        let reply = conn.shape_get_rectangles(self.window, kind).ok()?.reply().ok()?;
++        let scale = self
++            .client_scale
++            .as_ref()
++            .map(|s| s.load(Ordering::Acquire))
++            .unwrap_or(1.);
++        Some(
++            reply
++                .rectangles
++                .into_iter()
++                .map(|r| {
++                    Rectangle::<i32, Client>::new(
++                        (r.x as i32, r.y as i32).into(),
++                        (r.width as i32, r.height as i32).into(),
++                    )
++                    .to_f64()
++                    .to_logical(scale)
++                    .to_i32_round()
++                })
++                .collect(),
++        )
++    }
++
++    /// The atoms interned by the XWM managing this surface.
++    pub fn atoms(&self) -> &super::Atoms {
++        &self.atoms
++    }
++
++    /// Read a bounded CARDINAL list. A partial reply must never be interpreted
++    /// as a complete set of icons or a complete opaque region.
++    pub fn read_cardinals(&self, property: Atom, limit: u32) -> Option<Vec<u32>> {
++        let conn = self.conn.upgrade()?;
++        let reply = conn
++            .get_property(false, self.window, property, AtomEnum::CARDINAL, 0, limit)
++            .ok()?
++            .reply()
++            .ok()?;
++        if reply.type_ != AtomEnum::CARDINAL.into() || reply.bytes_after != 0 {
++            return None;
++        }
++        Some(reply.value32()?.collect())
++    }
++
++    /// Publish compositor-owned 32-bit values on this window.
++    pub fn replace_property32(
++        &self,
++        property: Atom,
++        kind: AtomEnum,
++        values: &[u32],
++    ) -> Result<(), ConnectionError> {
++        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
++        conn.change_property32(PropMode::REPLACE, self.window, property, kind, values)?;
++        conn.flush()
++    }
++
++    /// Remove a compositor-owned window property.
++    pub fn delete_property(&self, property: Atom) -> Result<(), ConnectionError> {
++        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
++        conn.delete_property(self.window, property)?;
++        conn.flush()
++    }
++
+     fn read_window_property_u32(&self, atom: impl Into<Atom>) -> Result<Option<u32>, ConnectionError> {
+         let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
+         let reply = match conn
+@@ -1989,20 +2223,69 @@ impl X11Surface {
+         }
+     }
+ 
++    fn delete_window_event(&self) -> ClientMessageEvent {
++        ClientMessageEvent::new(
++            32,
++            self.window,
++            self.atoms.WM_PROTOCOLS,
++            [self.atoms.WM_DELETE_WINDOW, 0, 0, 0, 0],
++        )
++    }
++
++    /// Request an ICCCM close, or disconnect the owning X client when forced
++    /// or when it has no WM_DELETE_WINDOW handler. Returns true for a graceful
++    /// request. Query the property at the point of use as a PropertyNotify
++    /// may still be queued. A failed query must never trigger a disconnect.
++    pub fn close_client(&self, force: bool) -> Result<bool, ReplyError> {
++        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
++        if self.window == x11rb::NONE || !self.alive() {
++            return Err(ConnectionError::UnknownError.into());
++        }
++        if !force {
++            let reply = conn
++                .get_property(
++                    false,
++                    self.window,
++                    self.atoms.WM_PROTOCOLS,
++                    AtomEnum::ATOM,
++                    0,
++                    1024,
++                )?
++                .reply()?;
++            if reply
++                .value32()
++                .is_some_and(|mut atoms| atoms.any(|atom| atom == self.atoms.WM_DELETE_WINDOW))
++            {
++                conn.send_event(
++                    false,
++                    self.window,
++                    EventMask::NO_EVENT,
++                    self.delete_window_event(),
++                )?
++                .check()?;
++                return Ok(true);
++            }
++            if reply.bytes_after != 0 {
++                return Err(ConnectionError::UnknownError.into());
++            }
++        }
++        conn.kill_client(self.window)?.check()?;
++        Ok(false)
++    }
++
+     /// Send a close request to this window.
+     ///
+-    /// Will outright destroy windows that don't support the `NET_DELETE_WINDOW` protocol.
++    /// Will outright destroy windows that don't support the `WM_DELETE_WINDOW` protocol.
+     pub fn close(&self) -> Result<(), ConnectionError> {
+         let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
+         let state = self.state.lock().unwrap();
+         if state.protocols.contains(&WMProtocol::DeleteWindow) {
+-            let event = ClientMessageEvent::new(
+-                32,
++            conn.send_event(
++                false,
+                 self.window,
+-                self.atoms.WM_PROTOCOLS,
+-                [self.atoms.WM_DELETE_WINDOW, 0, 0, 0, 0],
+-            );
+-            conn.send_event(false, self.window, EventMask::NO_EVENT, event)?;
++                EventMask::NO_EVENT,
++                self.delete_window_event(),
++            )?;
+         } else {
+             conn.destroy_window(self.window)?;
+         }
+@@ -2146,10 +2429,13 @@ impl IsAlive for X11Surface {
+     }
+ }
+ 
+-impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
+-    fn enter(&self, seat: &Seat<D>, data: &mut D, keys: Vec<KeysymHandle<'_>>, serial: Serial) {
++impl X11Surface {
++    /// Apply just the ICCCM side of keyboard enter for compositors whose
++    /// keyboard target is the underlying wl_surface. Do not send a second
++    /// wl_keyboard.enter to the same client.
++    pub fn enter_x11_keyboard(&self) -> bool {
+         let (set_input_focus, send_take_focus) = match self.input_model() {
+-            WmInputModel::None => return,
++            WmInputModel::None => return false,
+             WmInputModel::Passive => (true, false),
+             WmInputModel::LocallyActive => (true, true),
+             WmInputModel::GloballyActive => (false, true),
+@@ -2179,12 +2465,27 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
+                         self.window, err
+                     );
+                 }
+-                let _ = conn.flush();
+             }
+ 
+             let _ = conn.flush();
+         }
+ 
++        true
++    }
++
++    /// Release X focus unless another X11 surface takes it in this dispatch.
++    pub fn leave_x11_keyboard(&self) {
++        if let Some(release) = &self.focus_release {
++            release.schedule();
++        }
++    }
++}
++
++impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
++    fn enter(&self, seat: &Seat<D>, data: &mut D, keys: Vec<KeysymHandle<'_>>, serial: Serial) {
++        if !self.enter_x11_keyboard() {
++            return;
++        }
+         let mut state = self.state.lock().unwrap();
+         if let Some(surface) = state.wl_surface.as_ref() {
+             KeyboardTarget::enter(surface, seat, data, keys, serial);
+@@ -2202,11 +2503,7 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
+         if self.input_model() == WmInputModel::None {
+             return;
+         }
+-
+-        if let Some(release) = &self.focus_release {
+-            release.schedule();
+-        }
+-
++        self.leave_x11_keyboard();
+         let mut state = self.state.lock().unwrap();
+         let _ = state.pending_enter.take();
+         if let Some(surface) = state.wl_surface.as_ref() {

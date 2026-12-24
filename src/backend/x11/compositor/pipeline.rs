@@ -1,4 +1,5 @@
 use super::*;
+use crate::backend::compositor_common::gl_material::allocate_capture_target;
 
 /// Match the final drawable, after color processing. GLX/EGL selection
 /// requests minimum component sizes and an HDR setting can change without
@@ -69,75 +70,6 @@ pub(super) unsafe fn copy_presented_scene(
     }
 }
 
-unsafe fn allocate_capture_target(
-    gl: &glow::Context,
-    w: u32,
-    h: u32,
-    label: &str,
-    ten_bit: bool,
-) -> Result<(glow::Framebuffer, glow::Texture), String> {
-    let (internal_format, data_type) = if ten_bit {
-        (glow::RGB10_A2, glow::UNSIGNED_INT_2_10_10_10_REV)
-    } else {
-        (glow::RGBA8, glow::UNSIGNED_BYTE)
-    };
-    unsafe {
-        let tex = gl
-            .create_texture()
-            .map_err(|e| format!("{label} tex: {e}"))?;
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        gl.tex_image_2d(
-            glow::TEXTURE_2D,
-            0,
-            internal_format as i32,
-            w as i32,
-            h as i32,
-            0,
-            glow::RGBA,
-            data_type,
-            glow::PixelUnpackData::Slice(None),
-        );
-        for (name, value) in [
-            (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
-            (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
-            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
-            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
-        ] {
-            gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
-        }
-
-        let fbo = match gl.create_framebuffer() {
-            Ok(fbo) => fbo,
-            Err(error) => {
-                gl.bind_texture(glow::TEXTURE_2D, None);
-                gl.delete_texture(tex);
-                return Err(format!("{label}: {error}"));
-            }
-        };
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-        gl.framebuffer_texture_2d(
-            glow::FRAMEBUFFER,
-            glow::COLOR_ATTACHMENT0,
-            glow::TEXTURE_2D,
-            Some(tex),
-            0,
-        );
-        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-        if status != glow::FRAMEBUFFER_COMPLETE {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.delete_framebuffer(fbo);
-            gl.delete_texture(tex);
-            return Err(format!(
-                "{label} incomplete (format=0x{internal_format:04x}, status=0x{status:04x})"
-            ));
-        }
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        gl.bind_texture(glow::TEXTURE_2D, None);
-        Ok((fbo, tex))
-    }
-}
-
 #[cfg(all(test, feature = "wayland-backends"))]
 pub(crate) fn check_presented_scene_for_test(gl: &glow::Context) {
     // The test pbuffer has 8-bit RGBA channels. Choose an alpha that cannot
@@ -203,18 +135,13 @@ pub(crate) fn check_presented_scene_for_test(gl: &glow::Context) {
 impl<C: CompositorConnection> Compositor<C> {
     /// Create the dual Kawase blur FBO mipmap chain.
     /// Each level is half the size of the previous.
-    pub(super) unsafe fn create_blur_fbos(
-        gl: &glow::Context,
-        w: u32,
-        h: u32,
-        levels: u32,
-    ) -> Vec<BlurFboLevel> {
-        let levels = levels.clamp(1, 6);
-        let mut fbos = Vec::new();
+    pub(super) unsafe fn create_blur_fbos(gl: &glow::Context, w: u32, h: u32) -> Vec<BlurFboLevel> {
+        use crate::backend::compositor_common::rules::BLUR_CHAIN_LEVELS;
+        let mut fbos = Vec::with_capacity(BLUR_CHAIN_LEVELS);
         let mut cur_w = w / 2;
         let mut cur_h = h / 2;
         unsafe {
-            for _ in 0..levels {
+            for _ in 0..BLUR_CHAIN_LEVELS {
                 if cur_w == 0 {
                     cur_w = 1;
                 }

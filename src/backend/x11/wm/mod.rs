@@ -1,11 +1,20 @@
 use crate::backend::api::OutputInfo;
 use crate::backend::api::{
-    AllowedAction, BackendEvent, EwmhFeature, EwmhSourceIndication, HitTarget, IconData,
-    MaximizeAxes, MotifWmHints, NetWmAction, NetWmState, NormalHints, PropertyKind, StackMode,
-    StrutPartial, WindowChanges, WindowType, WmHints,
+    BackendEvent, EwmhFeature, EwmhSourceIndication, HitTarget, MaximizeAxes, MotifWmHints,
+    NetWmAction, NetWmState, NormalHints, PropertyKind, StackMode, WindowChanges, WindowType,
+    WmHints,
 };
 use crate::backend::common_define::{OutputId, WindowId};
+pub use crate::backend::ewmh_properties::{
+    AllowedActionAtoms, atom_for_allowed_action, parse_icon_data, parse_opaque_region, parse_strut,
+    parse_strut_partial,
+};
+pub use crate::backend::ewmh_state::{
+    NetWmStateAtoms, expand_net_wm_state_requests, net_wm_action_from_raw, net_wm_state_from_atom,
+};
 use std::ops::BitOr;
+
+pub(crate) mod output_layout;
 
 /// Protocol-free flush-batching coordinator shared by both X11 transports.
 pub mod batch;
@@ -52,34 +61,6 @@ pub struct WindowTypeAtoms<A> {
 }
 
 #[derive(Clone, Copy)]
-pub struct NetWmStateAtoms<A> {
-    pub fullscreen: A,
-    pub maximized_vert: A,
-    pub maximized_horz: A,
-    pub hidden: A,
-    pub above: A,
-    pub below: A,
-    pub demands_attention: A,
-    pub sticky: A,
-    pub skip_taskbar: A,
-    pub skip_pager: A,
-}
-
-#[derive(Clone, Copy)]
-pub struct AllowedActionAtoms<A> {
-    pub move_: A,
-    pub resize: A,
-    pub minimize: A,
-    pub maximize_horz: A,
-    pub maximize_vert: A,
-    pub fullscreen: A,
-    pub close: A,
-    pub stick: A,
-    pub above: A,
-    pub below: A,
-}
-
-#[derive(Clone, Copy)]
 pub struct EwmhFeatureAtoms<A> {
     pub active_window: A,
     pub supported: A,
@@ -97,6 +78,7 @@ pub struct EwmhFeatureAtoms<A> {
     pub wm_state_skip_taskbar: A,
     pub wm_state_skip_pager: A,
     pub client_list: A,
+    pub client_list_stacking: A,
     pub client_info: A,
     pub wm_window_type: A,
     pub wm_window_type_dialog: A,
@@ -202,6 +184,7 @@ pub const SUPPORTED_EWMH_FEATURES: &[EwmhFeature] = &[
     EwmhFeature::WmStateSkipTaskbar,
     EwmhFeature::WmStateSkipPager,
     EwmhFeature::ClientList,
+    EwmhFeature::ClientListStacking,
     EwmhFeature::ClientInfo,
     EwmhFeature::WmWindowType,
     EwmhFeature::WmWindowTypeDialog,
@@ -268,50 +251,6 @@ pub fn atom_for_net_wm_state<A: Copy>(state: NetWmState, atoms: NetWmStateAtoms<
     }
 }
 
-pub fn net_wm_state_from_atom<A: Copy + Eq>(
-    atom: A,
-    atoms: NetWmStateAtoms<A>,
-) -> Option<NetWmState> {
-    Some(if atom == atoms.fullscreen {
-        NetWmState::Fullscreen
-    } else if atom == atoms.maximized_vert {
-        NetWmState::MaximizedVert
-    } else if atom == atoms.maximized_horz {
-        NetWmState::MaximizedHorz
-    } else if atom == atoms.hidden {
-        NetWmState::Hidden
-    } else if atom == atoms.above {
-        NetWmState::Above
-    } else if atom == atoms.below {
-        NetWmState::Below
-    } else if atom == atoms.demands_attention {
-        NetWmState::DemandsAttention
-    } else if atom == atoms.sticky {
-        NetWmState::Sticky
-    } else if atom == atoms.skip_taskbar {
-        NetWmState::SkipTaskbar
-    } else if atom == atoms.skip_pager {
-        NetWmState::SkipPager
-    } else {
-        return None;
-    })
-}
-
-pub fn atom_for_allowed_action<A: Copy>(action: AllowedAction, atoms: AllowedActionAtoms<A>) -> A {
-    match action {
-        AllowedAction::Move => atoms.move_,
-        AllowedAction::Resize => atoms.resize,
-        AllowedAction::Minimize => atoms.minimize,
-        AllowedAction::MaximizeHorz => atoms.maximize_horz,
-        AllowedAction::MaximizeVert => atoms.maximize_vert,
-        AllowedAction::Fullscreen => atoms.fullscreen,
-        AllowedAction::Close => atoms.close,
-        AllowedAction::Stick => atoms.stick,
-        AllowedAction::Above => atoms.above,
-        AllowedAction::Below => atoms.below,
-    }
-}
-
 pub fn atom_for_ewmh_feature<A: Copy>(feature: EwmhFeature, atoms: EwmhFeatureAtoms<A>) -> A {
     match feature {
         EwmhFeature::ActiveWindow => atoms.active_window,
@@ -330,6 +269,7 @@ pub fn atom_for_ewmh_feature<A: Copy>(feature: EwmhFeature, atoms: EwmhFeatureAt
         EwmhFeature::WmStateSkipTaskbar => atoms.wm_state_skip_taskbar,
         EwmhFeature::WmStateSkipPager => atoms.wm_state_skip_pager,
         EwmhFeature::ClientList => atoms.client_list,
+        EwmhFeature::ClientListStacking => atoms.client_list_stacking,
         EwmhFeature::ClientInfo => atoms.client_info,
         EwmhFeature::WmWindowType => atoms.wm_window_type,
         EwmhFeature::WmWindowTypeDialog => atoms.wm_window_type_dialog,
@@ -384,15 +324,6 @@ pub fn property_kind_from_atom<A: Copy + Eq>(atom: A, atoms: PropertyKindAtoms<A
         PropertyKind::UserTime
     } else {
         PropertyKind::Other
-    }
-}
-
-pub fn net_wm_action_from_raw(action: u32) -> Option<NetWmAction> {
-    match action {
-        0 => Some(NetWmAction::Remove),
-        1 => Some(NetWmAction::Add),
-        2 => Some(NetWmAction::Toggle),
-        _ => None,
     }
 }
 
@@ -488,15 +419,7 @@ pub fn current_desktop_request(
     if type_ != net_current_desktop || format != 32 {
         return None;
     }
-    let index = data[0];
-    if index >= number_of_desktops {
-        return None;
-    }
-    let tag_mask = 1u32.checked_shl(index)?;
-    Some(BackendEvent::WorkspaceActivate {
-        monitor: None,
-        tag_mask,
-    })
+    crate::backend::ewmh_state::desktop_activation(data[0], number_of_desktops)
 }
 
 /// The event for a ClientMessage that [`classify_client_message`] reports as
@@ -694,66 +617,6 @@ pub fn enrich_background_event<Lookup, Invalidate>(
         BackendEvent::ScreenLayoutChanged => invalidate_cache(),
         _ => {}
     }
-}
-
-/// One `_NET_WM_STATE` ClientMessage -> policy events in message order. Decoded
-/// MaximizedVert/MaximizedHorz atoms merge into ONE
-/// `BackendEvent::WindowMaximizeRequest { window, action, axes, source }`
-/// placed where the first maximize atom appeared; every other decoded atom
-/// becomes a `WindowStateRequest`. Zero, unknown and repeated atoms are
-/// skipped. An empty result keeps the transports' generic ClientMessage
-/// fallback. `source` is the EWMH `data[3]` indication and applies only to
-/// the coalesced maximize event.
-pub fn expand_net_wm_state_requests<F>(
-    window: WindowId,
-    action: NetWmAction,
-    first: u32,
-    second: u32,
-    source: EwmhSourceIndication,
-    mut decode_state: F,
-) -> Vec<BackendEvent>
-where
-    F: FnMut(u32) -> Option<NetWmState>,
-{
-    // Pagers and toolkits maximize by naming both axes in one message. Two
-    // per-axis events would run two policy transactions, and a Toggle would
-    // flip each axis on its own (vert on, horz off when only one was set),
-    // so the axes of one message travel together.
-    let mut events = Vec::with_capacity(2);
-    let mut axes = MaximizeAxes::NONE;
-    let mut maximize_index = None;
-    for (index, atom) in [first, second].into_iter().enumerate() {
-        // A repeated atom names the same state twice; acting on it twice
-        // would make a Toggle cancel itself.
-        if atom == 0 || (index == 1 && atom == first) {
-            continue;
-        }
-        let Some(state) = decode_state(atom) else {
-            continue;
-        };
-        if let Some(axis) = MaximizeAxes::from_net_wm_state(state) {
-            axes = axes.union(axis);
-            maximize_index.get_or_insert(events.len());
-        } else {
-            events.push(BackendEvent::WindowStateRequest {
-                window,
-                action,
-                state,
-            });
-        }
-    }
-    if let Some(index) = maximize_index {
-        events.insert(
-            index,
-            BackendEvent::WindowMaximizeRequest {
-                window,
-                action,
-                axes,
-                source,
-            },
-        );
-    }
-    events
 }
 
 /// `current` with only the two maximize atoms rewritten to `axes`. If the list
@@ -1084,68 +947,6 @@ pub fn parse_wm_hints(values: &[u32]) -> Option<WmHints> {
     })
 }
 
-/// Largest width or height an X11 `ConfigureWindow` accepts (a CARD16).
-///
-/// `WM_NORMAL_HINTS` words are client-written INT32s with no server-side
-/// validation, and the size-hint consumers (`calculate_constrained_size`,
-/// `total_width()`) do plain `i32` arithmetic on them. A hint the server could
-/// never satisfy is therefore recorded as absent (`0`, the convention every
-/// consumer already uses) instead of being carried as `i32::MAX` into a
-/// subtraction that overflows or a `ConfigureWindow` the server rejects.
-const MAX_NORMAL_HINT_DIMENSION: u32 = u16::MAX as u32;
-
-/// Widest aspect band a hint may ask for, as `w/h` and `h/w`. Real clients
-/// stay within a few to one; the bound exists so `h * aspect` for any
-/// displayable `h` stays far inside `i32` instead of saturating to `i32::MAX`
-/// when a client writes a ratio like `0xFFFF_FFFF : 1`.
-const MAX_NORMAL_HINT_ASPECT: f32 = 256.0;
-
-/// One `WM_NORMAL_HINTS` dimension word, or `0` (absent) when it exceeds what
-/// the X server could ever configure. Negative INT32s arrive as words above
-/// `i32::MAX` and land in the same bucket.
-fn bounded_normal_hint_dimension(word: u32) -> i32 {
-    if word > MAX_NORMAL_HINT_DIMENSION {
-        0
-    } else {
-        word as i32
-    }
-}
-
-/// The `PAspect` pair, or `(0.0, 0.0)` (absent) unless both ratios are
-/// well-formed and inside the sane band. The two are only ever applied
-/// together, so a bad half disables the pair the same way a zero denominator
-/// always has.
-///
-/// Dropping both when only one is out of band looks lossy — a client asking
-/// "never narrower than 4:3, no practical maximum" appears to lose its
-/// minimum too — but the only consumer is the WM's aspect-ratio constraint,
-/// whose gate is `min_aspect > 0.0 && max_aspect > 0.0`. A surviving half
-/// would be read by nobody, while making `0.0` mean "absent" in one field and
-/// "the pair is half-present" in the other. Keeping the halves independent is
-/// therefore a change to that gate, not to this parser: this side is pinned
-/// by `a_half_aspect_pair_is_recorded_absent`, and the gate that makes it
-/// harmless by `a_half_aspect_pair_constrains_nothing` beside the consumer.
-fn bounded_normal_hint_aspects(
-    min_num: u32,
-    min_den: u32,
-    max_num: u32,
-    max_den: u32,
-) -> (f32, f32) {
-    fn ratio(num: u32, den: u32) -> Option<f32> {
-        if num == 0 || den == 0 {
-            return None;
-        }
-        let value = num as f32 / den as f32;
-        (1.0 / MAX_NORMAL_HINT_ASPECT..=MAX_NORMAL_HINT_ASPECT)
-            .contains(&value)
-            .then_some(value)
-    }
-    match (ratio(min_num, min_den), ratio(max_num, max_den)) {
-        (Some(min_aspect), Some(max_aspect)) => (min_aspect, max_aspect),
-        _ => (0.0, 0.0),
-    }
-}
-
 pub fn parse_normal_hints(values: &[u32]) -> Option<NormalHints> {
     if values.len() < 18 {
         return None;
@@ -1158,145 +959,13 @@ pub fn parse_normal_hints(values: &[u32]) -> Option<NormalHints> {
     const P_BASE_SIZE: u32 = 1 << 8;
 
     let flags = values[0];
-    let mut base_w = 0;
-    let mut base_h = 0;
-    let mut inc_w = 0;
-    let mut inc_h = 0;
-    let mut max_w = 0;
-    let mut max_h = 0;
-    let mut min_w = 0;
-    let mut min_h = 0;
-    let mut min_aspect = 0.0;
-    let mut max_aspect = 0.0;
-
-    if flags & P_RESIZE_INC != 0 {
-        inc_w = bounded_normal_hint_dimension(values[9]);
-        inc_h = bounded_normal_hint_dimension(values[10]);
-    }
-    if flags & P_MAX_SIZE != 0 {
-        max_w = bounded_normal_hint_dimension(values[7]);
-        max_h = bounded_normal_hint_dimension(values[8]);
-    }
-    match (flags & P_BASE_SIZE != 0, flags & P_MIN_SIZE != 0) {
-        (true, true) => {
-            base_w = bounded_normal_hint_dimension(values[15]);
-            base_h = bounded_normal_hint_dimension(values[16]);
-            min_w = bounded_normal_hint_dimension(values[5]);
-            min_h = bounded_normal_hint_dimension(values[6]);
-        }
-        (true, false) => {
-            base_w = bounded_normal_hint_dimension(values[15]);
-            base_h = bounded_normal_hint_dimension(values[16]);
-            min_w = base_w;
-            min_h = base_h;
-        }
-        (false, true) => {
-            min_w = bounded_normal_hint_dimension(values[5]);
-            min_h = bounded_normal_hint_dimension(values[6]);
-            base_w = min_w;
-            base_h = min_h;
-        }
-        (false, false) => {}
-    }
-    if flags & P_ASPECT != 0 {
-        (min_aspect, max_aspect) =
-            bounded_normal_hint_aspects(values[11], values[12], values[13], values[14]);
-    }
-
-    Some(NormalHints {
-        base_w,
-        base_h,
-        inc_w,
-        inc_h,
-        max_w,
-        max_h,
-        min_w,
-        min_h,
-        min_aspect,
-        max_aspect,
-    })
-}
-
-pub fn parse_strut_partial(values: &[u32]) -> Option<StrutPartial> {
-    if values.len() < 12 {
-        return None;
-    }
-    Some(StrutPartial {
-        left: values[0],
-        right: values[1],
-        top: values[2],
-        bottom: values[3],
-        left_start_y: values[4],
-        left_end_y: values[5],
-        right_start_y: values[6],
-        right_end_y: values[7],
-        top_start_x: values[8],
-        top_end_x: values[9],
-        bottom_start_x: values[10],
-        bottom_end_x: values[11],
-    })
-}
-
-pub fn parse_strut(values: &[u32]) -> Option<StrutPartial> {
-    if values.len() < 4 {
-        return None;
-    }
-    Some(StrutPartial {
-        left: values[0],
-        right: values[1],
-        top: values[2],
-        bottom: values[3],
-        ..Default::default()
-    })
-}
-
-pub fn parse_icon_data(values: &[u32]) -> Option<Vec<IconData>> {
-    let mut icons = Vec::new();
-    let mut i = 0usize;
-    while i + 2 <= values.len() {
-        let width = values[i];
-        let height = values[i + 1];
-        i += 2;
-
-        if width == 0 || height == 0 {
-            break;
-        }
-
-        let pixel_count = (width as usize).checked_mul(height as usize)?;
-        let rgba_bytes = pixel_count.checked_mul(4)?;
-        if i + pixel_count > values.len() {
-            break;
-        }
-
-        let mut data = Vec::with_capacity(rgba_bytes);
-        for argb in &values[i..i + pixel_count] {
-            let [b, g, r, a] = argb.to_le_bytes();
-            data.extend_from_slice(&[r, g, b, a]);
-        }
-        icons.push(IconData {
-            width,
-            height,
-            data,
-        });
-        i += pixel_count;
-    }
-
-    if icons.is_empty() { None } else { Some(icons) }
-}
-
-pub fn parse_opaque_region(values: &[u32]) -> Option<Vec<(i32, i32, u32, u32)>> {
-    if values.len() < 4 || values.len() % 4 != 0 {
-        return None;
-    }
-    let regions = values
-        .chunks_exact(4)
-        .map(|c| (c[0] as i32, c[1] as i32, c[2], c[3]))
-        .collect::<Vec<_>>();
-    if regions.is_empty() {
-        None
-    } else {
-        Some(regions)
-    }
+    Some(NormalHints::from_constraints(
+        (flags & P_MIN_SIZE != 0).then_some((values[5], values[6])),
+        (flags & P_MAX_SIZE != 0).then_some((values[7], values[8])),
+        (flags & P_BASE_SIZE != 0).then_some((values[15], values[16])),
+        (flags & P_RESIZE_INC != 0).then_some((values[9], values[10])),
+        (flags & P_ASPECT != 0).then_some([values[11], values[12], values[13], values[14]]),
+    ))
 }
 
 pub fn parse_motif_hints(values: &[u32]) -> Option<MotifWmHints> {

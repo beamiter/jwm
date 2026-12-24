@@ -1,10 +1,10 @@
 //! X11 compositor timing at the successful platform-swap boundary.
 
+use crate::backend::compositor_common::latency::PointerLatency;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const FRAME_SAMPLES: usize = 120;
-const INPUT_SAMPLES: usize = 300;
 
 /// Keep the allocation bounded even on the first wrap.
 fn append(samples: &mut VecDeque<f32>, limit: usize, value: f32) {
@@ -29,15 +29,13 @@ pub(crate) struct FrameStats {
     pub(crate) draw_calls: u32,
     pub(crate) blur_cache_hits: u64,
     pub(crate) blur_cache_misses: u64,
-    pub(crate) last_input_time: Option<Instant>,
-    pub(crate) latency_samples: VecDeque<f32>,
+    pub(crate) pointer_latency: PointerLatency,
 }
 
 impl FrameStats {
     pub(crate) fn new() -> Self {
         Self {
             frame_times_ms: VecDeque::with_capacity(FRAME_SAMPLES),
-            latency_samples: VecDeque::with_capacity(INPUT_SAMPLES),
             ..Self::default()
         }
     }
@@ -75,10 +73,7 @@ impl FrameStats {
             self.fps = (self.frame_count - count) as f32 / elapsed.as_secs_f32();
             self.fps_epoch = Some((now, self.frame_count));
         }
-        let elapsed = now.checked_duration_since(self.last_input_time.take()?)?;
-        let latency = elapsed.as_secs_f32() * 1000.0;
-        append(&mut self.latency_samples, INPUT_SAMPLES, latency);
-        Some(latency)
+        self.pointer_latency.complete(now)
     }
 
     pub(crate) fn fps(&self, now: Instant) -> f32 {
@@ -120,8 +115,8 @@ mod tests {
         assert_eq!(stats.frame_count, 0);
         assert_eq!(stats.fps(Instant::now()), 0.0);
         assert_eq!(stats.frame_times_ms.capacity(), 120);
-        assert_eq!(stats.latency_samples.capacity(), 300);
-        assert!(stats.last_input_time.is_none());
+        assert_eq!(stats.pointer_latency.samples.capacity(), 300);
+        assert!(stats.pointer_latency.pending.is_none());
         assert_eq!(stats.interval_summary_ms(), (0.0, 0.0, 0.0));
     }
 
@@ -132,7 +127,7 @@ mod tests {
             let mut stats = FrameStats::new();
             for frame in 0..=2 * hz {
                 let at = start + Duration::from_nanos(frame * 1_000_000_000 / hz);
-                stats.last_input_time = Some(at - Duration::from_millis(1));
+                stats.pointer_latency.pending = Some(at - Duration::from_millis(1));
                 stats.swapped(at, Duration::ZERO, Duration::from_nanos(1_000_000_000 / hz));
             }
             assert_eq!(stats.frame_count, 2 * hz + 1);
@@ -143,8 +138,11 @@ mod tests {
             assert!((max - min).abs() < 0.001);
             assert_eq!(stats.frame_times_ms.len(), FRAME_SAMPLES);
             assert_eq!(stats.frame_times_ms.capacity(), FRAME_SAMPLES);
-            assert_eq!(stats.latency_samples.len(), (2 * hz + 1).min(300) as usize);
-            assert_eq!(stats.latency_samples.capacity(), INPUT_SAMPLES);
+            assert_eq!(
+                stats.pointer_latency.samples.len(),
+                (2 * hz + 1).min(300) as usize
+            );
+            assert_eq!(stats.pointer_latency.samples.capacity(), 300);
         }
     }
 
@@ -153,12 +151,12 @@ mod tests {
         let mut stats = FrameStats::new();
         let now = Instant::now();
         let period = Duration::from_millis(10);
-        stats.last_input_time = Some(now);
+        stats.pointer_latency.pending = Some(now);
         let end = now + Duration::from_micros(2500);
         assert_eq!(stats.swapped(end, Duration::ZERO, period), Some(2.5));
         assert!(stats.frame_times_ms.is_empty());
         assert_eq!(stats.swapped(end + period, Duration::ZERO, period), None);
-        assert_eq!(stats.latency_samples, [2.5]);
+        assert_eq!(stats.pointer_latency.samples, [2.5]);
         assert_eq!(stats.interval_summary_ms(), (10.0, 10.0, 10.0));
     }
 

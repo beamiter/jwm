@@ -1,6 +1,7 @@
 # Extended X11 frame feedback
 
-The X11 compositor enables extended frame feedback with shared Eva.
+Native X11 and DRM/KMS sessions with XWayland enable extended X11 frame
+feedback with shared Eva. Both use the same XSync worker.
 `JWM_X11_FRAME_SYNC=1` explicitly enables it and `JWM_X11_FRAME_SYNC=0`
 explicitly disables it. It supports GTK clients advertising
 `_NET_WM_SYNC_REQUEST` and the two-counter `_NET_WM_SYNC_REQUEST_COUNTER` property.
@@ -10,11 +11,11 @@ or enable a compositor-owned body.
 
 The protocol is described in the author's
 [extended synchronization specification](https://fishsoup.net/misc/wm-spec-synchronization.html).
-`_NET_WM_FRAME_DRAWN` records submission, not scanout. When precise presentation
-timing is unavailable, the protocol permits a nearby actual buffer-swap time.
-JWM uses actual `CLOCK_MONOTONIC` timestamps immediately before and after a
-successful native swap. A measured zero offset remains zero (unknown); neither
-an estimated timestamp nor a timer manufactures successful presentation.
+`_NET_WM_FRAME_DRAWN` records submission. JWM measures `CLOCK_MONOTONIC`
+immediately before and after a successful native swap on X11 or a successful
+DRM queue operation on Wayland. The latter describes KMS submission only.
+An offset of zero remains unknown. Wayland presentation feedback still uses
+its own page-flip receipts.
 
 The feedback reports scene inclusion of a client-ready counter; the client must
 separately establish that its producer published the corresponding image. It is
@@ -31,12 +32,18 @@ capability remains unchanged.
 - Only observed, nonnegative, even counter values are candidates. Each window
   watch has a generation and a specific native counter resource. Replayed,
   future and previous-generation submissions cannot acknowledge the new watch.
-- A candidate is captured before pixmap import. It is acknowledged only after
-  its window participated in a successfully swapped scene with a current imported
-  binding. Dirty, failed/deferred imports, fading windows, Genie animations and
-  windows absent from the scene do not gain positive feedback.
-- A pending ready frame in the scene requires composition; direct presentation
-  cannot skip its required swap. Existing bypass policy applies after feedback.
+- Native X11 samples the counter before pixmap import and requires the current
+  binding in a successful swap. A pending ready frame in the scene keeps that
+  swap on the composited path. Dirty or deferred imports, fading windows and
+  Genie animations wait for a regular draw.
+- DRM/KMS starts the worker on the XWM's own display before publishing
+  `DISPLAY` to child processes. A composited draw must match the sampled
+  surface, its commit epoch, the newly imported texture and the submitted
+  desktop generation and serial. When KMS renders surface elements directly,
+  it checks visibility in the render result for that output. Neither path
+  acknowledges a hidden client, a thumbnail or a failed queue operation.
+  Disconnecting XWayland retires the worker. Nested hosts leave this
+  capability unadvertised.
 - The worker checks actual compositor-selection ownership before feedback and
   validates the current counter resource. Destroy/unmap/property-change/alarm
   destruction invalidates a watch. Buffered X events are preserved before
@@ -45,13 +52,13 @@ capability remains unchanged.
   owner, preserving unrelated `_NET_SUPPORTED` hints. A replacement worker's
   advertisement cannot be removed by an old owner. Queue overflow or connection
   failure retires this worker instead of silently accepting lost controls.
-- At initial registration and re-exec, the new supporting WM window is
+- At native X11 registration and re-exec, the new supporting WM window is
   published after the feedback worker advertises its verified XSync capability.
   An existing GTK client refreshes its cached `_NET_SUPPORTED` list when it
   discovers that new window. The worker attaches its render-loop wake once
   the backend starts dispatching. [GTK 4.20.3 hint cache](https://github.com/GNOME/gtk/blob/4.20.3/gdk/x11/gdkscreen-x11.c#L1071-L1195)
 
-This is a local-session X11 path. Full odd-frame image freezing, remote-X clock
+This path handles local X11 clients. Full odd-frame image freezing, remote-X clock
 calibration, multi-monitor presentation timing and physical scanout validation
 remain outside its verified scope. In particular, withholding odd-counter
 feedback is not a claim that every other rendering path freezes an odd frame.
@@ -136,7 +143,7 @@ and the earlier pairwise smokes alone were not a full multi-instance uniqueness 
 See sibling `jcompanion/docs/evidence/matrix-checks-2026-10-31.json` and the
 retained `023-waiting-ember-2.png` in the after-fairness report directory.
 
-`frame_sync` debug records (watch resource, observed counter, publication,
+`x11_frame_sync` debug records (watch resource, observed counter, publication,
 successful submission and invalidation) run on its worker. JWM's logger sends
 debug output to its per-process log file; the normal stdout copy includes Info
 and higher levels. Inspect the correct process's file when tracing feedback.

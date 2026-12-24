@@ -1,15 +1,16 @@
 # Interactive Solar System wallpaper
 
-**Wallpaper → Solar System 3D** is available on the X11 compositor (xcb and
-x11rb). Open the native picker with `Alt+Ctrl+W`; select all screens, a connector
+**Wallpaper → Solar System 3D** is available on composited X11 (xcb and
+x11rb) and native Wayland (DRM/KMS). Open the native picker with `Alt+Ctrl+W`.
+Select all screens, a connector
 or a shared group and choose the Solar System scene. The common configuration
 is `wallpaper_effect = "astronomy"` with
 `wallpaper_astronomy_scene = "solar-system"`; the earlier
 `wallpaper_effect = "solar-system"` value remains supported. Span, Mirror and
 Independent layouts can combine a Solar System screen with other celestial
 themes. See the [multi-display guide](astronomy-wallpaper.md#display-layouts).
-Native Wayland retains the existing static fallback. Selecting a static image
-with **Apply to: All screens** restores ordinary wallpaper behavior.
+Selecting a static image with **Apply to: All screens** restores ordinary
+wallpaper behavior.
 
 The [celestial explorer guide](celestial-explorer.md) covers the shared body,
 galaxy and Solar System controls. All gestures start on uncovered wallpaper with

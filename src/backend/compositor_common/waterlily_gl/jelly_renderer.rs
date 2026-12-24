@@ -1,8 +1,7 @@
 //! Bounded geometry resources, supersampled 4x MSAA, and tissue-only bloom.
 
-use super::shader_cache::ShaderCache;
+use super::VolumeCamera;
 use super::shaders;
-use super::waterlily::VolumeCamera;
 use crate::backend::compositor_common::jelly_geometry::JellyVertex;
 use glow::HasContext;
 
@@ -230,31 +229,28 @@ pub(super) struct JellyRenderer {
 impl JellyRenderer {
     pub(super) fn new(
         gl: &glow::Context,
-        cache: &ShaderCache,
+        compile: &mut impl FnMut(&str, &str, &str) -> Result<glow::Program, String>,
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
         let _state = StateGuard::new(gl);
         let mut guard = CreationGuard::new(gl);
-        let mesh_program = cache.get_or_compile(
-            gl,
+        let mesh_program = compile(
             "jelly_mesh",
             shaders::JELLY_MESH_VERTEX_SHADER,
             shaders::JELLY_MESH_FRAGMENT_SHADER,
         )?;
         guard.programs.push(mesh_program);
-        let blur_program = cache.get_or_compile(
-            gl,
+        let blur_program = compile(
             "jelly_blur",
             shaders::JELLY_SCREEN_VERTEX_SHADER,
             shaders::JELLY_BLUR_FRAGMENT_SHADER,
         )?;
         guard.programs.push(blur_program);
-        let composite_program = cache.get_or_compile(
-            gl,
+        let composite_program = compile(
             "jelly_composite",
             shaders::JELLY_SCREEN_VERTEX_SHADER,
-            shaders::JELLY_COMPOSITE_FRAGMENT_SHADER,
+            &super::color_output(shaders::JELLY_COMPOSITE_FRAGMENT_SHADER),
         )?;
         guard.programs.push(composite_program);
         unsafe {
@@ -327,6 +323,7 @@ impl JellyRenderer {
         camera: &VolumeCamera,
         size: [u32; 2],
         opacity: f32,
+        scene_linear: bool,
     ) -> Result<(), String> {
         let saved = StateGuard::new(gl);
         if self.targets.width != size[0] as i32 || self.targets.height != size[1] as i32 {
@@ -440,6 +437,11 @@ impl JellyRenderer {
             }
             gl.enable(glow::BLEND);
             gl.use_program(Some(self.composite_program));
+            gl.uniform_1_i32(
+                gl.get_uniform_location(self.composite_program, "u_scene_linear")
+                    .as_ref(),
+                i32::from(scene_linear),
+            );
             gl.uniform_1_i32(
                 gl.get_uniform_location(self.composite_program, "u_anatomy")
                     .as_ref(),
@@ -605,12 +607,14 @@ impl Drop for StateGuard<'_> {
 
 /// Exercise actual GL resources and state restoration from the shared headless
 /// harness, including the real geometry, MSAA resolve, mip reduction and bloom.
-#[cfg(all(test, feature = "wayland-backends"))]
-pub(crate) fn check_pipeline_for_test(gl: &glow::Context, cache_path: std::path::PathBuf) {
+#[cfg(all(test, feature = "backend-wayland-udev"))]
+pub(crate) fn check_pipeline_for_test(gl: &glow::Context) {
     use crate::backend::compositor_common::jelly_geometry::build_jelly_mesh;
     use crate::backend::compositor_common::waterlily::JellyPose;
     let saved = StateGuard::new(gl);
-    let cache = ShaderCache::new(cache_path);
+    let mut compile = |_: &str, vs: &str, fs: &str| unsafe {
+        crate::backend::compositor_common::gl_material::create_program(gl, vs, fs)
+    };
     let camera = VolumeCamera {
         position: [0.0, 0.1, -1.5],
         right: [1.0, 0.0, 0.0],
@@ -629,7 +633,7 @@ pub(crate) fn check_pipeline_for_test(gl: &glow::Context, cache_path: std::path:
     };
     let vertices = build_jelly_mesh(&[pose], 1, camera.position);
     let output = Targets::new(gl, 64, 64).unwrap();
-    let mut renderer = JellyRenderer::new(gl, &cache, 64, 64).unwrap();
+    let mut renderer = JellyRenderer::new(gl, &mut compile, 64, 64).unwrap();
     renderer.upload(gl, &vertices).unwrap();
     unsafe {
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(output.glow_a.framebuffer));
@@ -656,7 +660,7 @@ pub(crate) fn check_pipeline_for_test(gl: &glow::Context, cache_path: std::path:
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.enable(glow::SCISSOR_TEST);
             gl.color_mask(false, true, false, true);
-            renderer.render(gl, &camera, [16, 16], 1.0).unwrap();
+            renderer.render(gl, &camera, [16, 16], 1.0, false).unwrap();
             let mut pixels = vec![0_u8; 16 * 16 * 4];
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
             gl.read_pixels(
@@ -713,7 +717,7 @@ pub(crate) fn check_pipeline_for_test(gl: &glow::Context, cache_path: std::path:
         gl.clear(glow::COLOR_BUFFER_BIT);
         gl.scissor(0, 0, 8, 16);
         gl.enable(glow::SCISSOR_TEST);
-        renderer.render(gl, &camera, [16, 16], 1.0).unwrap();
+        renderer.render(gl, &camera, [16, 16], 1.0, false).unwrap();
         let mut partial = vec![0_u8; 16 * 16 * 4];
         gl.read_pixels(
             0,
@@ -742,7 +746,9 @@ pub(crate) fn check_pipeline_for_test(gl: &glow::Context, cache_path: std::path:
         );
         let before_failure = StateGuard::new(gl);
         assert!(
-            renderer.render(gl, &camera, [8192, 8192], 1.0).is_err(),
+            renderer
+                .render(gl, &camera, [8192, 8192], 1.0, false)
+                .is_err(),
             "oversized targets must fail before unbounded allocation"
         );
         let after_failure = StateGuard::new(gl);

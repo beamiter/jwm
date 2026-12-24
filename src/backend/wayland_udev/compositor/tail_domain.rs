@@ -89,6 +89,9 @@ pub(crate) enum TailOverlayClass {
     /// Full-frame postprocess filter chain. The filters run on an encoded
     /// sRGB copy; on a linear target the result is decoded back.
     Postprocess,
+    /// WaterLily samples an encoded copy and decodes the premultiplied
+    /// simulation and anatomy layers into the current target.
+    Waterlily,
     /// Debug HUD card (section 18a, under the toasts; it reports the HDR
     /// route, so being up must not change it).
     DebugHud,
@@ -112,7 +115,7 @@ pub(crate) enum TailOverlayClass {
 
 impl TailOverlayClass {
     /// Stable report order: the visual draw order, linear-target passes first.
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::WorkspaceTransition,
         Self::SnapPreview,
         Self::Overview,
@@ -122,6 +125,7 @@ impl TailOverlayClass {
         Self::Particles,
         Self::EdgeGlow,
         Self::Postprocess,
+        Self::Waterlily,
         Self::DebugHud,
         Self::Annotation,
         Self::ScreenshotToolbar,
@@ -142,6 +146,7 @@ impl TailOverlayClass {
             | Self::EdgeGlow
             | Self::Particles
             | Self::Postprocess
+            | Self::Waterlily
             | Self::DebugHud
             | Self::Toast
             | Self::Osd
@@ -167,6 +172,7 @@ impl TailOverlayClass {
             | Self::EdgeGlow
             | Self::Particles
             | Self::Postprocess
+            | Self::Waterlily
             | Self::DebugHud
             | Self::Toast
             | Self::Osd
@@ -188,6 +194,7 @@ impl TailOverlayClass {
             | Self::Particles
             | Self::EdgeGlow
             | Self::Postprocess
+            | Self::Waterlily
             | Self::DebugHud
             | Self::Toast
             | Self::Osd
@@ -216,6 +223,7 @@ impl TailOverlayClass {
             Self::Particles => visibility.particles,
             Self::EdgeGlow => visibility.edge_glow,
             Self::Postprocess => visibility.postprocess,
+            Self::Waterlily => visibility.waterlily,
             Self::DebugHud => visibility.debug_hud,
             Self::Annotation => visibility.annotation,
             Self::ScreenshotToolbar => visibility.screenshot_toolbar,
@@ -241,6 +249,7 @@ pub(crate) struct TailOverlayVisibility {
     pub particles: bool,
     pub edge_glow: bool,
     pub postprocess: bool,
+    pub waterlily: bool,
     pub debug_hud: bool,
     pub annotation: bool,
     pub screenshot_toolbar: bool,
@@ -365,6 +374,7 @@ impl WaylandCompositor {
                 && self.edge_glow_active
                 && !self.edge_glow_suppressed,
             postprocess: self.postprocess_active,
+            waterlily: self.waterlily.visible() && !self.waterlily_suppressed(),
             debug_hud: self.debug_hud_enabled || self.debug_hud_extended,
             annotation: self.annotation_active,
             screenshot_toolbar: self.screenshot_toolbar.is_some(),
@@ -420,6 +430,7 @@ mod tests {
             TailOverlayClass::Particles => visibility.particles = true,
             TailOverlayClass::EdgeGlow => visibility.edge_glow = true,
             TailOverlayClass::Postprocess => visibility.postprocess = true,
+            TailOverlayClass::Waterlily => visibility.waterlily = true,
             TailOverlayClass::DebugHud => visibility.debug_hud = true,
             TailOverlayClass::Annotation => visibility.annotation = true,
             TailOverlayClass::ScreenshotToolbar => visibility.screenshot_toolbar = true,
@@ -538,6 +549,7 @@ mod tests {
             particles: true,
             edge_glow: true,
             postprocess: true,
+            waterlily: true,
             debug_hud: true,
             annotation: true,
             screenshot_toolbar: true,

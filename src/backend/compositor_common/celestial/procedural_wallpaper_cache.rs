@@ -4,7 +4,7 @@ use glow::HasContext;
 
 /// SDR color effects also render through the compositor's RGB10_A2 scene FBO.
 /// Match that destination before quantizing procedural shader output.
-pub(super) fn uses_ten_bit(hdr: bool, output_ten_bit: bool, postprocess_active: bool) -> bool {
+pub(crate) fn uses_ten_bit(hdr: bool, output_ten_bit: bool, postprocess_active: bool) -> bool {
     hdr || output_ten_bit || postprocess_active
 }
 

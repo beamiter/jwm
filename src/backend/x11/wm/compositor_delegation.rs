@@ -368,77 +368,7 @@ macro_rules! delegate_compositor_capabilities {
         }
 
         impl crate::backend::api::CompositorControl for $backend {
-            fn compositor_astronomy_begin_drag(&mut self, root_x: f64, root_y: f64) -> bool {
-                self.compositor.as_mut().is_some_and(|c| c.astronomy_begin_drag(root_x, root_y))
-            }
-
-            fn compositor_astronomy_abort_drag(&mut self) {
-                if let Some(compositor) = self.compositor.as_mut() {
-                    compositor.astronomy_abort_drag();
-                }
-            }
-
-            fn compositor_astronomy_drag_motion(&mut self, root_x: f64, root_y: f64) -> bool {
-                self.compositor.as_mut().is_some_and(|c| c.astronomy_drag_motion(root_x, root_y))
-            }
-
-            fn compositor_astronomy_drag_active(&self) -> bool {
-                self.compositor.as_ref().is_some_and(|c| c.astronomy_drag_active())
-            }
-
-            fn compositor_astronomy_end_drag(&mut self, activate_click: bool) {
-                if let Some(compositor) = self.compositor.as_mut() {
-                    compositor.astronomy_end_drag(activate_click);
-                }
-            }
-
-            fn compositor_astronomy_zoom(&mut self, root_x: f64, root_y: f64, steps: f64) -> bool {
-                self.compositor.as_mut().is_some_and(|c| c.astronomy_zoom(root_x, root_y, steps))
-            }
-
-            fn compositor_astronomy_reset(&mut self, root_x: f64, root_y: f64) -> bool {
-                self.compositor.as_mut().is_some_and(|c| c.astronomy_reset(root_x, root_y))
-            }
-
-            fn compositor_solar_system_interactive(&self) -> bool {
-                self.compositor.as_ref().is_some_and(|c| c.solar_system_interactive())
-            }
-
-            fn compositor_solar_system_begin_drag(&mut self, root_x: f64, root_y: f64) -> bool {
-                self.compositor.as_mut().is_some_and(|c| c.solar_system_begin_drag(root_x, root_y))
-            }
-
-            fn compositor_solar_system_abort_drag(&mut self) {
-                if let Some(compositor) = self.compositor.as_mut() {
-                    compositor.solar_system_abort_drag();
-                }
-            }
-
-            fn compositor_solar_system_drag_motion(&mut self, root_x: f64, root_y: f64) -> bool {
-                self.compositor.as_mut().is_some_and(|c| c.solar_system_drag_motion(root_x, root_y))
-            }
-
-            fn compositor_solar_system_drag_active(&self) -> bool {
-                self.compositor.as_ref().is_some_and(|c| c.solar_system_drag_active())
-            }
-
-            fn compositor_solar_system_end_drag(&mut self, activate_click: bool) {
-                if let Some(compositor) = self.compositor.as_mut() {
-                    compositor.solar_system_end_drag(activate_click);
-                }
-            }
-
-            fn compositor_solar_system_zoom(&mut self, root_x: f64, root_y: f64, steps: f64) -> bool {
-                self.compositor.as_mut().is_some_and(|c| c.solar_system_zoom(root_x, root_y, steps))
-            }
-
-            fn compositor_solar_system_leave_closeup(&mut self, root_x: f64, root_y: f64) -> bool {
-                self.compositor.as_mut().is_some_and(|c| c.solar_system_leave_closeup(root_x, root_y))
-            }
-
-            fn compositor_solar_system_camera_delta(&mut self, azimuth: f32, elevation: f32, zoom_steps: f32) -> bool {
-                self.compositor.as_mut().is_some_and(|c| c.solar_system_camera_delta(azimuth, elevation, zoom_steps))
-            }
+            $crate::backend::compositor_common::celestial::delegate_celestial_controls!();
 
             fn compositor_set_color_temperature(&mut self, temperature: f32) {
                 if let Some(compositor) = self.compositor.as_mut() {
@@ -488,29 +418,7 @@ macro_rules! delegate_compositor_capabilities {
                 }
             }
 
-            fn compositor_toggle_waterlily_effect(&mut self) -> Option<bool> {
-                self.compositor
-                    .as_mut()
-                    .map(|compositor| compositor.toggle_waterlily_effect())
-            }
-
-            fn compositor_set_waterlily_case(&mut self, case: &str) -> Option<bool> {
-                self.compositor
-                    .as_mut()
-                    .map(|compositor| compositor.set_waterlily_case(case))
-            }
-
-            fn compositor_set_waterlily_palette(&mut self, palette: &str) -> Option<bool> {
-                self.compositor
-                    .as_mut()
-                    .map(|compositor| compositor.set_waterlily_palette(palette))
-            }
-
-            fn compositor_waterlily_status(&self) -> Option<crate::backend::api::WaterlilyStatus> {
-                self.compositor
-                    .as_ref()
-                    .map(|compositor| compositor.waterlily_status())
-            }
+            $crate::backend::compositor_common::waterlily_gl::delegate_waterlily_controls!();
 
             fn compositor_set_transition_mode(&mut self, mode: &str) {
                 if let Some(compositor) = self.compositor.as_mut() {
@@ -1014,7 +922,7 @@ macro_rules! delegate_compositor_capabilities {
             fn compositor_set_monitors(&mut self, monitors: &[(u32, i32, i32, u32, u32, u32)]) {
                 let outputs = crate::backend::api::OutputOps::enumerate_outputs(self.output_ops.as_ref());
                 if let Some(compositor) = self.compositor.as_mut() {
-                    compositor.set_astronomy_output_identities(&outputs);
+                    compositor.celestial.set_astronomy_output_identities(&outputs);
                     compositor.set_monitors(monitors);
                 }
             }
@@ -1110,6 +1018,18 @@ macro_rules! delegate_compositor_capabilities {
                 {
                     compositor.set_frame_extents(x11_window, left, right, top, bottom);
                 }
+            }
+
+            fn compositor_window_covers_point(
+                &self,
+                window: crate::backend::common_define::WindowId,
+                x: i32,
+                y: i32,
+            ) -> bool {
+                let (Some(compositor), Ok(xid)) = (self.compositor.as_ref(), self.ids.x11(window)) else {
+                    return true;
+                };
+                compositor.window_covers_point(xid, x, y)
             }
 
             fn compositor_set_window_shaped(
@@ -1210,9 +1130,8 @@ macro_rules! delegate_compositor_capabilities {
                     }
                     compositor.set_window_override_redirect(x11_window, override_redirect);
                     compositor.set_window_shaped(x11_window, shaped);
-                    if let Some([left, right, top, bottom]) = frame_extents {
-                        compositor.set_frame_extents(x11_window, left, right, top, bottom);
-                    }
+                    let [left, right, top, bottom] = frame_extents.unwrap_or_default();
+                    compositor.set_frame_extents(x11_window, left, right, top, bottom);
                 }
             }
 

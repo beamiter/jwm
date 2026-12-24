@@ -6,7 +6,7 @@
 //! height and RGB remains the authored material/contact tint.  Version-2
 //! volumetric frames render through the dedicated ray-marching shader below.
 
-pub(super) const WATERLILY_FRAGMENT_SHADER: &str = r#"#version 330 core
+pub const WATERLILY_FRAGMENT_SHADER: &str = r#"#version 330 core
 
 uniform sampler2D u_texture;
 uniform sampler2D u_scene_texture;
@@ -357,7 +357,7 @@ void main() {
 /// smooth height/depth participating-medium illumination instead of exposing
 /// the producer's one-cell shell normal as rings or glitter. The ambient
 /// floor follows voxel albedo, so stacked layers retain their authored hue.
-pub(super) const WATERLILY_VOLUME_FRAGMENT_SHADER: &str = r#"#version 330 core
+pub const WATERLILY_VOLUME_FRAGMENT_SHADER: &str = r#"#version 330 core
 
 uniform sampler3D u_volume;
 uniform sampler3D u_occupancy;

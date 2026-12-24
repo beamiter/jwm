@@ -124,34 +124,8 @@ impl ShaderCache {
         hasher.finish()
     }
 
-    /// Rewrite a desktop `#version 330 core` source into ESSL 3.00 for the
-    /// EGL/GLES3 path.
-    ///
-    /// ESSL has no default precision for `float`, and none at all for the
-    /// sampler types outside `sampler2D`/`samplerCube` (which default to
-    /// `lowp`) — a declaration without one is a compile error, which is why
-    /// every sampler type the shader set uses gets an explicit default here.
-    /// `sampler2D` is pinned to `highp` rather than left at the spec's `lowp`
-    /// default because the compositor samples full-screen window textures,
-    /// where low-precision coordinates would be visible on any GPU that
-    /// honours the qualifier.
     pub(crate) fn prepare_source(source: &str, is_gles: bool) -> Cow<'_, str> {
-        if !is_gles {
-            return Cow::Borrowed(source);
-        }
-        let source = source.trim_start();
-        let body = source
-            .strip_prefix("#version")
-            .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
-            .unwrap_or(source);
-        Cow::Owned(format!(
-            "#version 300 es\n\
-             precision highp float;\n\
-             precision highp int;\n\
-             precision highp sampler2D;\n\
-             precision highp sampler3D;\n\
-             {body}"
-        ))
+        crate::backend::compositor_common::gl_material::prepare_source(source, is_gles)
     }
 
     /// Get or compile a shader program

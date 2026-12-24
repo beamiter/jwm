@@ -1,9 +1,12 @@
 //! Extended X11 frame feedback, enabled by default for shared Eva. X11 I/O belongs to the worker; the
-//! compositor consumes immutable counter snapshots and reports successful swaps.
+//! compositor consumes immutable counter snapshots and reports successful X11
+//! swaps or KMS submissions of XWayland content.
 //! A swap timestamp is the protocol's permitted nearby presentation time, NOT
 //! physical scanout or a companion CompositorPresented retirement certificate.
 use crate::backend::update_notifier::AsyncUpdateNotifier;
 use arc_swap::{ArcSwap, ArcSwapOption};
+#[cfg(not(feature = "x11-backends"))]
+use smithay::reexports::x11rb;
 use std::{
     collections::HashMap,
     sync::{
@@ -35,14 +38,14 @@ fn timing_trace_enabled() -> bool {
 
 const LIMIT: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Frame {
+pub(crate) struct Frame {
     pub window: u32,
     pub generation: u64,
     pub counter_id: u32,
     pub counter: u64,
 }
 #[derive(Default)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     pub revision: u64,
     pub frames: HashMap<u32, Frame>,
 }
@@ -55,7 +58,28 @@ struct Startup<'a> {
     signal: &'a ArcSwapOption<calloop::LoopSignal>,
     advertised: mpsc::SyncSender<()>,
 }
-pub(super) struct FrameSync {
+// The native compositor connects to its session display. A Wayland session
+// can inherit a DISPLAY belonging to an entirely different X server. Always
+// name the instance that supplied both the root and the selection owner.
+pub(crate) enum Server {
+    #[cfg(feature = "x11-backends")]
+    Native,
+    #[cfg(feature = "backend-wayland-udev")]
+    XWayland(u32),
+}
+impl Server {
+    fn connect(&self) -> Result<RustConnection> {
+        let (connection, _) = match self {
+            #[cfg(feature = "x11-backends")]
+            Self::Native => xbar_core::x11_connection::connect(None)?,
+            #[cfg(feature = "backend-wayland-udev")]
+            Self::XWayland(number) => x11rb::connect(Some(&format!(":{number}")))?,
+        };
+        Ok(connection)
+    }
+}
+
+pub(crate) struct FrameSync {
     tx: Option<mpsc::SyncSender<Command>>,
     wake: AsyncUpdateNotifier,
     loop_signal: Arc<ArcSwapOption<calloop::LoopSignal>>,
@@ -67,16 +91,17 @@ pub(super) struct FrameSync {
     _worker: std::thread::JoinHandle<()>,
 }
 impl FrameSync {
-    pub(super) fn start(root: u32, owner: u32, windows: Vec<u32>) -> Option<Self> {
-        if !requested(
+    pub(crate) fn enabled() -> bool {
+        requested(
             crate::config::CONFIG
                 .load()
                 .behavior()
                 .eva_companion_enabled,
             std::env::var("JWM_X11_FRAME_SYNC").ok().as_deref(),
-        ) {
-            return None;
-        }
+        )
+    }
+
+    pub(crate) fn start(server: Server, root: u32, owner: u32, windows: Vec<u32>) -> Option<Self> {
         let wake = AsyncUpdateNotifier::new().ok()?;
         let worker_wake = wake.clone();
         let snapshot = Arc::new(ArcSwap::from_pointee(Snapshot::default()));
@@ -91,7 +116,7 @@ impl FrameSync {
             .name("jwm-x11-frame-sync".into())
             .spawn(move || {
                 if let Err(error) = worker(
-                    (root, owner),
+                    (server, root, owner),
                     windows,
                     rx,
                     &worker_wake,
@@ -121,12 +146,13 @@ impl FrameSync {
             observed: 0,
             _worker: worker,
         };
-        // The EWMH check window is published only after the worker has
-        // announced its real capability. GDK clients cache that first list.
+        // Wait for the real capability before the native WM publishes its
+        // check window or the Wayland backend publishes its child DISPLAY.
+        // GDK clients cache the first list.
         startup.recv_timeout(Duration::from_secs(2)).ok()?;
         Some(feedback)
     }
-    pub(super) fn set_loop_signal(&self, signal: calloop::LoopSignal) {
+    pub(crate) fn set_loop_signal(&self, signal: calloop::LoopSignal) {
         self.loop_signal.store(Some(Arc::new(signal)));
         wake_event_loop(&self.loop_signal);
     }
@@ -143,22 +169,31 @@ impl FrameSync {
         }
         self.wake.notify();
     }
-    pub(super) fn track(&mut self, window: u32) {
+    pub(crate) fn track(&mut self, window: u32) {
         self.send(Command::Track(window));
     }
-    pub(super) fn forget(&mut self, window: u32) {
+    pub(crate) fn forget(&mut self, window: u32) {
         self.send(Command::Forget(window));
     }
-    pub(super) fn pending(&self) -> bool {
+    pub(crate) fn pending(&self) -> bool {
         self.snapshot.load().revision != self.observed
     }
-    pub(super) fn needs_composition(&self, scene: &[(u32, i32, i32, u32, u32)]) -> bool {
+    #[cfg(feature = "x11-backends")]
+    pub(crate) fn needs_composition(&self, scene: &[(u32, i32, i32, u32, u32)]) -> bool {
         let snapshot = self.snapshot.load();
         scene
             .iter()
             .any(|entry| snapshot.frames.contains_key(&entry.0))
     }
-    pub(super) fn take_snapshot(&mut self) -> Arc<Snapshot> {
+    // A single KMS output may sample while another output is still waiting
+    // for a redraw. Only the main event loop consumes the revision.
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn ready_snapshot(&self) -> Option<Arc<Snapshot>> {
+        let snapshot = self.snapshot.load();
+        (!snapshot.frames.is_empty()).then(|| Arc::clone(&snapshot))
+    }
+
+    pub(crate) fn take_snapshot(&mut self) -> Arc<Snapshot> {
         let snapshot = self.snapshot.load_full();
         if snapshot.revision != self.observed
             && !snapshot.frames.is_empty()
@@ -174,7 +209,7 @@ impl FrameSync {
         self.observed = snapshot.revision;
         snapshot
     }
-    pub(super) fn swapped(&mut self, frames: Vec<Frame>, drawn: u64, swapped: u64) {
+    pub(crate) fn swapped(&mut self, frames: Vec<Frame>, drawn: u64, swapped: u64) {
         if !frames.is_empty() {
             self.send(Command::Swapped(frames, drawn, swapped));
         }
@@ -277,7 +312,7 @@ impl Tracker {
     }
 }
 
-pub(super) fn monotonic_micros() -> u64 {
+pub(crate) fn monotonic_micros() -> u64 {
     let mut time: libc::timespec = unsafe { std::mem::zeroed() };
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 || time.tv_sec < 0 {
         return 0;
@@ -485,7 +520,7 @@ fn forget(conn: &RustConnection, tracker: &mut Tracker, window: u32) {
 }
 
 fn worker(
-    authority: (u32, u32),
+    authority: (Server, u32, u32),
     windows: Vec<u32>,
     rx: mpsc::Receiver<Command>,
     wake: &AsyncUpdateNotifier,
@@ -495,8 +530,8 @@ fn worker(
 ) -> Result<()> {
     use nix::poll::{PollFd, PollFlags, poll};
     use std::os::fd::AsFd;
-    let (conn, _) = xbar_core::x11_connection::connect(None)?;
-    let (root, owner) = authority;
+    let (server, root, owner) = authority;
+    let conn = server.connect()?;
     if !conn.setup().roots.iter().any(|screen| screen.root == root) {
         return Err("wrong X11 root".into());
     }

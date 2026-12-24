@@ -5713,9 +5713,7 @@ impl Jwm {
                     .features
                     .screenshot
                     .get_selection_rect()
-                    .is_none_or(|rect| {
-                        !crate::jwm::features::capture::rect_contains_point(rect, xi, yi)
-                    });
+                    .is_none_or(|rect| !rect.contains_point(xi, yi));
                 // The default selection mode supports double-clicking the crop.
                 // Explicit annotation tools keep their canvas gestures; the veil
                 // remains a confirmation surface regardless of the active tool.
@@ -6080,7 +6078,14 @@ impl Jwm {
                 .filter(|&key| {
                     self.state.clients.get(key).and_then(|client| client.mon) == new_monitor_key
                 });
-            self.switch_monitor_focusing(backend, new_monitor_key, target)?;
+            // The first motion (also after a layout reset) can already be
+            // on the selected monitor. A redundant root focus in the middle
+            // of a text-input session cancels the current composition.
+            if new_monitor_key != self.state.sel_mon {
+                self.switch_monitor_focusing(backend, new_monitor_key, target)?;
+            } else if target.is_some() && target != self.get_selected_client_key() {
+                self.focus(backend, target)?;
+            }
         }
         self.state.motion_mon = new_monitor_key;
 

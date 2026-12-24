@@ -90,12 +90,18 @@ const vec3 COSMIC_NEBULA_DIRECTION[12] = vec3[12](
 );
 const float COSMIC_NEBULA_RADIUS[12] = float[12](0.032, 0.026, 0.039, 0.025, 0.062, 0.048, 0.034, 0.036, 0.023, 0.033, 0.038, 0.037);
 
+// A close-up visits just the selected landmark. Keeping the range uniform
+// across a draw also avoids duplicating the noise kernel for every object.
+ivec2 cosmic_target_range(int count) {
+    if (cosmic_focus_target == 0) return ivec2(0,count);
+    if (cosmic_focus_target < 1 || cosmic_focus_target > count) return ivec2(0);
+    return ivec2(cosmic_focus_target-1,cosmic_focus_target);
+}
+
 vec3 cosmic_nebulae(vec3 q, float footprint) {
     vec3 emission = vec3(0.0);
-    for (int i=0; i<12; i++) {
-        // A selected close-up keeps the genuine starfield but subdues unrelated
-        // illustrative clouds, so neighbouring landmarks cannot occlude it.
-        if (cosmic_focus_target != 0 && cosmic_focus_target != i+1) continue;
+    ivec2 targets = cosmic_target_range(12);
+    for (int i=targets.x; i<targets.y; ++i) {
         vec3 centre = COSMIC_NEBULA_DIRECTION[i];
         float radius = COSMIC_NEBULA_RADIUS[i];
         vec3 delta = (q-centre)/radius;
@@ -386,8 +392,8 @@ vec3 cosmic_deep_sky(vec3 world, vec3 world_dx, vec3 world_dy, vec3 background) 
     vec3 q=cosmic_galactic(world), dx=cosmic_galactic(world_dx), dy=cosmic_galactic(world_dy);
     float footprint=max(max(length(dx),length(dy)),1e-10);
     vec3 color=background+cosmic_galaxy_volume(q)*(1.0-nebula_blend);
-    for (int i=0; i<DEEP_SKY_COUNT; ++i) {
-        if (cosmic_focus_target != 0 && cosmic_focus_target != i+1) continue;
+    ivec2 targets = cosmic_target_range(DEEP_SKY_COUNT);
+    for (int i=targets.x; i<targets.y; ++i) {
         vec3 position=DEEP_SKY_POSITION_LY[i];
         float distance_ly=length(position);
         vec3 direction=position/distance_ly;

@@ -334,6 +334,34 @@ impl CaptureCounters {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeRemap {
+    /// xdg-shell starts its next lifetime with a bufferless commit.
+    AwaitInitialCommit,
+    /// Layer roles negotiate their own configure, or xdg already received it.
+    AwaitBuffer,
+}
+
+/// The topmost input surface and the action JWM may take on its behalf.
+/// An xdg popup owns its events. Only queries about the whole window tree
+/// (constraints, drag targets, etc.) should see it as part of its parent.
+#[derive(Default)]
+pub(crate) struct SeatHit {
+    pub window: Option<WindowId>,
+    pub popup_parent: Option<WindowId>,
+    pub focus: Option<(WlSurface, Point<f64, Logical>)>,
+}
+
+impl SeatHit {
+    fn surface(window: Option<WindowId>, surface: WlSurface, origin: Point<f64, Logical>) -> Self {
+        Self {
+            window,
+            popup_parent: None,
+            focus: Some((surface, origin)),
+        }
+    }
+}
+
 pub struct JwmWaylandState {
     pub display_handle: DisplayHandle,
     /// Payloads copied by clients, waiting to be drained into the history. Filled
@@ -447,6 +475,9 @@ pub struct JwmWaylandState {
     /// When input last arrived, for the session idle policy. Kept beside the
     /// idle notifier because both are fed from the same libinput callback.
     pub last_input: std::time::Instant,
+    /// The latest local pointer event awaiting a completed compositor pass.
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) pending_pointer_dispatch: Option<std::time::Instant>,
     /// Whether this backend can verify a locked frame before acknowledging a lock.
     /// Nested X11 disables this until host Present completion preserves serial/mode.
     pub(crate) session_lock_supported: bool,
@@ -496,12 +527,20 @@ pub struct JwmWaylandState {
 
     /// The X11 WM instance (set after XWayland becomes ready).
     pub x11_wm: Option<X11Wm>,
+    /// Published only after the WM handshake. Clear DISPLAY on disconnect.
+    x11_environment: Option<crate::child_environment::ChildEnvironment>,
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) x11_feedback:
+        Option<crate::backend::wayland_udev::xwayland_feedback::XWaylandFeedback>,
+    pub(super) xwm_desktop: super::properties::XwmDesktop,
 
     /// Map from X11Surface window_id -> our WindowId.
     pub x11_surface_to_window: HashMap<u32, WindowId>,
 
     /// Map from our WindowId -> X11Surface (for property queries etc.).
     pub x11_surfaces: HashMap<WindowId, X11Surface>,
+    /// Only nonrectangular or input-shaped X11 clients have entries.
+    pub(super) x11_shapes: HashMap<WindowId, super::shape::WindowShape>,
 
     /// XWayland may associate a `wl_surface` with an X11 window before we allocate a `WindowId`.
     /// Stash the association so we can wire it up once `map_window_request`/`mapped_override_redirect_window`
@@ -548,7 +587,8 @@ pub struct JwmWaylandState {
 
     pub next_window_raw: u64,
     pub toplevels: HashMap<WindowId, ToplevelSurface>,
-    pub layer_surfaces: HashMap<WindowId, WlSurface>,
+    // The create request carries the layer before the first wl_surface.commit.
+    pub layer_surfaces: HashMap<WindowId, (WlSurface, Layer)>,
     pub surface_to_window: HashMap<ObjectId, WindowId>,
     /// Monotonic per-window generation advanced by commits on the root
     /// surface or any of its subsurfaces. The udev renderer uses this to avoid
@@ -556,6 +596,10 @@ pub struct JwmWaylandState {
     surface_commit_epochs: HashMap<WindowId, u64>,
 
     pub pending_initial_configure: HashSet<WindowId>,
+    /// An xdg_wm_base pong identifies a client, while the policy tracks
+    /// individual windows. Remember only probes that were actually sent.
+    pub(crate) pending_xdg_pings: HashSet<WindowId>,
+    pub(crate) xdg_size_hints: HashMap<WindowId, crate::backend::api::NormalHints>,
     /// Reports the first real buffer size of native child dialogs even when
     /// the WM previously marked their window IDs as mapped.
     pub(crate) initial_dialog_buffer_reported: HashSet<WindowId>,
@@ -568,15 +612,25 @@ pub struct JwmWaylandState {
     recent_popup_keys: RecentPopupKeys<ClientId>,
 
     pub im_popups: Vec<ImPopupSurface>,
+    pub(crate) ime_pointer_regions: Mutex<Vec<super::ime::ImePointerRegion>>,
+    pub(crate) ime_pressed_buttons: HashSet<u32>,
     virtual_keyboards:
         HashMap<smithay::wayland::virtual_keyboard::VirtualKeyboardDevice, VirtualKeyboardDelivery>,
     pub im_client_id: Option<ObjectId>,
+    /// Input method popups have no xdg app ID. Cache the peer's executable
+    /// basename once per connection for compositor class rules.
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) im_popup_class: String,
     /// (popup surface, failure kind) pairs `im_popup_positions` has already
     /// warned about; the warn-once contract lives with that function. `Mutex`
     /// because the position query — and therefore the gate — only has `&self`.
     im_popup_warned: Mutex<HashSet<(ObjectId, ImPopupWarn)>>,
 
     pub active_toplevel: Option<WindowId>,
+    // The Wayland seat targets wl_surface. Keep its X focus counterpart
+    // separate from the policy selection (e.g. a keyboard-interactive layer).
+    x11_keyboard_focus: Option<WindowId>,
+    pending_x11_keyboard_focus: Option<WindowId>,
     layer_keyboard_restore: HashMap<ObjectId, WlSurface>,
     pub popup_grab_toplevel: Option<WindowId>,
     pub popup_grab_prev_kbd_focus: Option<WlSurface>,
@@ -592,6 +646,10 @@ pub struct JwmWaylandState {
     /// surface remains alive. A later buffer commit must not map one again
     /// behind JWM's back.
     manager_unmapped_windows: HashSet<WindowId>,
+    /// A native role can survive a null buffer or a temporarily disabled
+    /// output. Policy drops its client on withdrawal and needs a new
+    /// MapRequest when the same role becomes visible again.
+    withdrawn_native_windows: HashMap<WindowId, NativeRemap>,
     pub window_title: HashMap<WindowId, String>,
     pub window_app_id: HashMap<WindowId, String>,
     pub window_activation_app_id: HashMap<WindowId, String>,
@@ -605,7 +663,8 @@ pub struct JwmWaylandState {
 
     pub window_layer_info: HashMap<WindowId, LayerSurfaceInfo>,
 
-    /// Per-window border color (ARGB, used for server-side decoration in tiling WM).
+    pub(crate) native_colors: super::properties::WaylandColors,
+    /// Resolved RGBA for native server-side borders.
     pub window_border_color: HashMap<WindowId, [f32; 4]>,
 
     /// Shared queue for pending wlr-screencopy copy requests (filled by screencopy Dispatch,
@@ -686,25 +745,7 @@ struct PendingSessionLock {
     owed_outputs: HashSet<String>,
 }
 
-/// Placement anchor for an IME candidate popup. Carries the cursor line in
-/// absolute coords plus the parent window's rect so the renderer can decide
-/// whether to draw the popup below the cursor or flip it above when it would
-/// overflow the bottom edge — the popup height isn't known until its texture
-/// has been imported, so the final clamp happens at render time.
-pub struct ImPopupAnchor {
-    pub surface: WlSurface,
-    #[cfg(feature = "backend-wayland-nested")]
-    pub parent_window: WindowId,
-    pub x: i32,
-    /// Top of the text-cursor line (popup top when flipped above).
-    pub cursor_top: i32,
-    /// Bottom of the text-cursor line (popup top when placed below).
-    pub cursor_bottom: i32,
-    pub area_left: i32,
-    pub area_top: i32,
-    pub area_right: i32,
-    pub area_bottom: i32,
-}
+pub use super::ime::ImPopupAnchor;
 
 /// The live idle inhibitors of one surface, with the surface itself so the
 /// visibility check can find the window it belongs to.
@@ -805,6 +846,12 @@ impl JwmWaylandState {
 
     #[allow(dead_code)]
     pub(crate) fn set_manager_window_mapped(&mut self, win: WindowId, mapped: bool) {
+        if mapped && self.withdrawn_native_windows.contains_key(&win) {
+            return;
+        }
+        if !mapped {
+            self.forget_x11_focus(win);
+        }
         if self.mapped_windows.contains(&win) != mapped
             || self.manager_unmapped_windows.contains(&win) == mapped
         {
@@ -828,6 +875,42 @@ impl JwmWaylandState {
 
     fn manager_allows_surface_map(&self, win: WindowId) -> bool {
         manager_allows_surface_map(&self.manager_unmapped_windows, win)
+    }
+
+    fn withdraw_native_window(&mut self, win: WindowId) {
+        if self.withdrawn_native_windows.contains_key(&win) {
+            return;
+        }
+        let next = if self.toplevels.contains_key(&win) {
+            self.pending_initial_configure.remove(&win);
+            self.pending_size_reconfigure.remove(&win);
+            self.initial_dialog_buffer_reported.remove(&win);
+            NativeRemap::AwaitInitialCommit
+        } else {
+            NativeRemap::AwaitBuffer
+        };
+        self.withdrawn_native_windows.insert(win, next);
+        self.take_window_mapping(win);
+        self.forget_surface_commit_epoch(win);
+        self.compositor_dead_windows.push(win.raw());
+        self.push_event(BackendEvent::WindowUnmapped {
+            window: win,
+            from_configure: false,
+        });
+        self.needs_redraw = true;
+    }
+
+    fn map_native_buffer(&mut self, win: WindowId) {
+        self.invalidate_presentation_generation();
+        self.mapped_windows.insert(win);
+        if self.withdrawn_native_windows.remove(&win).is_some()
+            && (self.foreign_toplevel_handles.contains_key(&win)
+                || self.layer_surfaces.contains_key(&win))
+        {
+            self.push_event(BackendEvent::WindowCreated(win));
+        }
+        self.push_event(BackendEvent::WindowMapped(win));
+        self.needs_redraw = true;
     }
 
     fn take_window_mapping(&mut self, win: WindowId) -> bool {
@@ -856,7 +939,10 @@ impl JwmWaylandState {
         self.take_window_mapping(win);
         self.toplevels.remove(&win);
         self.layer_surfaces.remove(&win);
+        self.withdrawn_native_windows.remove(&win);
         self.pending_initial_configure.remove(&win);
+        self.pending_xdg_pings.remove(&win);
+        self.xdg_size_hints.remove(&win);
         self.initial_dialog_buffer_reported.remove(&win);
         self.pending_size_reconfigure.remove(&win);
         self.retire_window_geometry(win);
@@ -918,11 +1004,8 @@ impl JwmWaylandState {
         }
     }
 
-    /// Queue a two-axis maximize request for shared policy. xdg-shell,
-    /// XWayland (Smithay only decodes the MAXIMIZED_HORZ+VERT pair) and
-    /// wlr-foreign-toplevel cannot name a single axis, so every Wayland-side
-    /// entry names `BOTH`. Nothing is confirmed here: policy publishes the
-    /// accepted state through `set_window_maximized`.
+    /// xdg-shell and the fallback paired XWM callbacks name both axes.
+    /// Raw EWMH messages use the shared per-axis decoder instead.
     fn request_window_maximize(&mut self, window: WindowId, on: bool) {
         self.push_event(BackendEvent::WindowMaximizeRequest {
             window,
@@ -992,6 +1075,10 @@ impl JwmWaylandState {
             NetWmState::Hidden => surface.set_hidden(on),
             NetWmState::Above => surface.set_above(on),
             NetWmState::Below => surface.set_below(on),
+            NetWmState::Sticky => surface.set_sticky(on),
+            NetWmState::DemandsAttention => surface.set_demands_attention(on),
+            NetWmState::SkipTaskbar => surface.set_skip_taskbar(on),
+            NetWmState::SkipPager => surface.set_skip_pager(on),
             _ => return Ok(()),
         };
         result.map_err(|error| BackendError::Other(Box::new(error)))
@@ -1005,10 +1092,12 @@ impl JwmWaylandState {
                 NetWmState::Fullscreen => surface.is_fullscreen(),
                 NetWmState::Above => surface.is_above(),
                 NetWmState::Below => surface.is_below(),
-                // Smithay tracks only the atom pair, so each axis reads as
-                // the pair; single-axis XWayland state is not expressible.
-                NetWmState::MaximizedVert | NetWmState::MaximizedHorz => surface.is_maximized(),
-                _ => false,
+                NetWmState::MaximizedVert => surface.maximized_axes().1,
+                NetWmState::MaximizedHorz => surface.maximized_axes().0,
+                NetWmState::Sticky => surface.is_sticky(),
+                NetWmState::DemandsAttention => surface.demands_attention(),
+                NetWmState::SkipTaskbar => surface.is_skip_taskbar(),
+                NetWmState::SkipPager => surface.is_skip_pager(),
             })
     }
 
@@ -1034,9 +1123,8 @@ impl JwmWaylandState {
 
     /// Publish the maximize state shared policy accepted for `win`.
     ///
-    /// XWayland gets `_NET_WM_STATE` through `X11Surface::set_maximized`,
-    /// which can only express the two-axis pair, so a single axis is published
-    /// as not maximized. An xdg toplevel only has `State::Maximized` staged:
+    /// XWayland publishes both independent axes in one property write.
+    /// An xdg toplevel only has `State::Maximized` staged:
     /// nothing is sent here, because the caller's following
     /// `WindowOps::configure` must deliver the state and the new size in ONE
     /// configure. Dual-axis maximize also clears `Tiled*` so clients do not
@@ -1052,12 +1140,12 @@ impl JwmWaylandState {
     ) -> Result<(), BackendError> {
         let maximized = axes.both();
         if let Some(surface) = self.x11_surfaces.get(&win)
-            && surface.is_maximized() != maximized
+            && surface.maximized_axes() != (axes.horz, axes.vert)
         {
             // Fail before any other write so policy's rollback starts from a
             // backend that still matches the previous published state.
             surface
-                .set_maximized(maximized)
+                .set_maximized_axes(axes.horz, axes.vert)
                 .map_err(|error| BackendError::Other(Box::new(error)))?;
         }
         if let Some(toplevel) = self.toplevels.get(&win) {
@@ -1121,6 +1209,9 @@ impl JwmWaylandState {
         let cached = match flag {
             NetWmState::MaximizedVert => self.window_maximized.get(&win).map(|axes| axes.vert),
             NetWmState::MaximizedHorz => self.window_maximized.get(&win).map(|axes| axes.horz),
+            NetWmState::Below if self.layer_surfaces.contains_key(&win) => {
+                Some(self.is_lower_layer(win))
+            }
             _ => None,
         };
         cached.unwrap_or_else(|| self.has_x11_net_state(win, flag))
@@ -1270,6 +1361,9 @@ impl JwmWaylandState {
     }
 
     pub(crate) fn raise_window(&mut self, win: WindowId) -> Result<(), BackendError> {
+        if self.window_stack.last() == Some(&win) {
+            return Ok(());
+        }
         if let Some(surface) = self.x11_surfaces.get(&win).cloned() {
             let xwm = self.x11_wm.as_mut().ok_or_else(|| {
                 BackendError::Message("XWayland surface has no active X11 window manager".into())
@@ -1280,8 +1374,9 @@ impl JwmWaylandState {
         if let Some(pos) = self.window_stack.iter().position(|window| *window == win) {
             self.window_stack.remove(pos);
             self.window_stack.push(win);
+            self.invalidate_presentation_generation();
+            self.needs_redraw = true;
         }
-        self.needs_redraw = true;
         Ok(())
     }
 
@@ -1321,6 +1416,67 @@ impl JwmWaylandState {
 
     fn forget_surface_commit_epoch(&mut self, win: WindowId) {
         self.surface_commit_epochs.remove(&win);
+    }
+
+    /// WM positions describe the outer frame. XWayland and subsurfaces see
+    /// the client area in compositor coordinates, including the border offset.
+    pub(crate) fn position_window(&mut self, win: WindowId, x: i32, y: i32) {
+        if let Some(geo) = self.window_geometry.get_mut(&win) {
+            geo.x = x.saturating_add(geo.border as i32);
+            geo.y = y.saturating_add(geo.border as i32);
+            let geometry = *geo;
+            self.configure_x11_geometry(win, geometry);
+            self.reconstrain_popups_for_toplevel(win);
+            self.needs_redraw = true;
+            self.request_client_flush();
+        }
+    }
+
+    fn configure_x11_geometry(&self, win: WindowId, geometry: Geometry) {
+        if let Some(x11) = self.x11_surfaces.get(&win) {
+            let Geometry { x, y, w, h, .. } = geometry;
+            let _ = x11.configure(Some(smithay::utils::Rectangle::new(
+                (x, y).into(),
+                (w as i32, h as i32).into(),
+            )));
+        }
+    }
+
+    pub(crate) fn configure_policy_window(
+        &mut self,
+        win: WindowId,
+        mut geometry: Geometry,
+        force: bool,
+    ) {
+        let Geometry { w, h, border, .. } = geometry;
+        crate::backend::wayland_udev::image_copy_capture::toplevel_capture_geometry_changing(
+            self, win, w, h,
+        );
+        geometry.x = geometry.x.saturating_add(border as i32);
+        geometry.y = geometry.y.saturating_add(border as i32);
+        self.window_geometry.insert(win, geometry);
+        self.pending_initial_configure.remove(&win);
+
+        // The placeholder is only a request for the dialog's first natural
+        // size. A later explicit resize to 800×600 must still reach it.
+        let choose_natural_size = !self.initial_dialog_buffer_reported.contains(&win)
+            && w == 800
+            && h == 600
+            && self.is_dialog_like_toplevel(win);
+        let tiled = self.should_advertise_tiled(win);
+        if let Some(toplevel) = self.try_lookup_toplevel(win) {
+            toplevel.with_pending_state(|s| {
+                s.size = (!choose_natural_size).then_some((w as i32, h as i32).into());
+                Self::set_toplevel_tiled_state(s, tiled);
+            });
+        }
+        // Even a translation must pay a pending maximize reply. Otherwise
+        // avoid asking native clients to repaint on each animation frame.
+        self.send_toplevel_configure(win, force);
+        self.configure_x11_geometry(win, geometry);
+        self.reconstrain_popups_for_toplevel(win);
+        self.needs_redraw = true;
+        self.request_client_flush();
     }
 
     pub(crate) fn set_toplevel_tiled_state(state: &mut ToplevelState, tiled: bool) {
@@ -1365,17 +1521,11 @@ impl JwmWaylandState {
         true
     }
 
-    fn surface_window_geometry_loc(&self, surface: &WlSurface) -> Point<i32, Logical> {
+    pub(crate) fn surface_window_geometry_loc(&self, surface: &WlSurface) -> Point<i32, Logical> {
         // xdg_surface.set_window_geometry sets this. When non-zero, the compositor must shift the
         // wl_surface buffer origin by -loc so the window-geometry aligns with the WM's x/y.
-        with_states(surface, |states| {
-            let mut cached = states.cached_state.get::<SurfaceCachedState>();
-            cached
-                .current()
-                .geometry
-                .map(|r| r.loc)
-                .unwrap_or_else(|| (0, 0).into())
-        })
+        self.surface_window_geometry_rect(surface)
+            .map_or_else(Point::default, |r| r.loc)
     }
 
     pub(crate) fn surface_window_geometry_rect(
@@ -1388,7 +1538,6 @@ impl JwmWaylandState {
         })
     }
 
-    #[cfg(feature = "backend-wayland-udev")]
     pub(crate) fn is_explicit_native_modeless_dialog(&self, win: WindowId) -> bool {
         let Some(toplevel) = self.toplevels.get(&win) else {
             return false;
@@ -1461,17 +1610,14 @@ impl JwmWaylandState {
         Some((geo.x - offset.x, geo.y - offset.y).into())
     }
 
-    fn popup_buffer_origin(
+    /// A popup's global rectangle starts at its window geometry. The buffer
+    /// can extend beyond that geometry to include client-side shadows.
+    pub(crate) fn popup_buffer_origin(
         &self,
-        win: WindowId,
-        popup_surface: &WlSurface,
-        popup_rect: Rectangle<i32, Logical>,
-    ) -> Option<Point<i32, Logical>> {
-        // `popup_rect.loc` is the window-geometry origin of the popup in global coords.
-        // Convert it to the actual buffer origin by subtracting the committed geometry loc.
-        let _ = win;
-        let offset = self.surface_window_geometry_loc(popup_surface);
-        Some((popup_rect.loc.x - offset.x, popup_rect.loc.y - offset.y).into())
+        surface: &WlSurface,
+        rect: Rectangle<i32, Logical>,
+    ) -> Point<i32, Logical> {
+        rect.loc - self.surface_window_geometry_loc(surface)
     }
 
     pub fn ensure_dmabuf_global(
@@ -1654,6 +1800,10 @@ impl SessionLockHandler for JwmWaylandState {
         self.active_session_lock = None;
         self.lock_surfaces.clear();
         self.session_locked = true;
+        #[cfg(feature = "backend-wayland-udev")]
+        {
+            self.pending_pointer_dispatch = None;
+        }
         crate::backend::wayland_udev::image_copy_capture::stop_all_toplevel_capture_sessions(self);
         self.session_lock_epoch = self.session_lock_epoch.wrapping_add(1);
         self.revoke_unlocked_input();
@@ -1747,6 +1897,7 @@ impl JwmWaylandState {
     /// Drop pre-lock input ownership before accepting any more input. A
     /// missing or crashed locker surface must leave the seat unfocused.
     fn revoke_unlocked_input(&mut self) {
+        self.pending_x11_keyboard_focus = None;
         let mode = crate::backend::scroll::ScrollMode::Locked(self.session_lock_epoch);
         crate::backend::wayland_scroll::set_mode(self, mode);
         self.recent_popup_keys.entries.clear();
@@ -1835,6 +1986,113 @@ impl JwmWaylandState {
                 .all(|delivery| !delivery.has_held())
             && self.im_popups.iter().all(|popup| !popup.alive())
     }
+    pub(crate) fn x11_supports_take_focus(&self, win: WindowId) -> bool {
+        use smithay::xwayland::xwm::WmInputModel;
+        self.x11_surfaces.get(&win).is_some_and(|x11| {
+            matches!(
+                x11.input_model(),
+                WmInputModel::GloballyActive | WmInputModel::LocallyActive
+            )
+        })
+    }
+
+    fn x11_can_receive_focus(&self, win: WindowId) -> bool {
+        self.x11_surfaces.get(&win).is_some_and(|x11| {
+            !x11.is_override_redirect()
+                && !x11.is_frame_iconified()
+                && self.mapped_windows.contains(&win)
+                && !matches!(
+                    x11.input_model(),
+                    smithay::xwayland::xwm::WmInputModel::None
+                )
+        })
+    }
+
+    /// A MapRequest can win the race against xwayland_shell association.
+    /// Clear the previous seat owner and retain only the latest policy target.
+    pub(crate) fn focus_policy_window(&mut self, win: Option<WindowId>) {
+        self.pending_x11_keyboard_focus = None;
+        if self.session_locked {
+            return;
+        }
+        let serial = SCOUNTER.next_serial();
+        let Some(win) = win else {
+            self.set_keyboard_focus(None, serial);
+            return;
+        };
+        if self.x11_surfaces.contains_key(&win) && !self.x11_can_receive_focus(win) {
+            return;
+        }
+        if let Some(surface) = self.surface_for_window(win) {
+            if self
+                .im_client_id
+                .as_ref()
+                .is_some_and(|id| surface.id().same_client_as(id))
+                || self.surface_is_behind_monitor_shade(&surface)
+            {
+                return;
+            }
+            self.set_keyboard_focus(Some(surface), serial);
+        } else if self.x11_surfaces.contains_key(&win) {
+            self.set_keyboard_focus(None, serial);
+            self.pending_x11_keyboard_focus = Some(win);
+        }
+    }
+
+    fn finish_x11_keyboard_association(&mut self, win: WindowId, surface: &WlSurface) {
+        if self.pending_x11_keyboard_focus != Some(win) {
+            return;
+        }
+        self.pending_x11_keyboard_focus = None;
+        if self.active_toplevel == Some(win)
+            && self.x11_can_receive_focus(win)
+            && !self.session_locked
+            && !self.surface_is_behind_monitor_shade(surface)
+            && surface.is_alive()
+            && self
+                .seat
+                .get_keyboard()
+                .is_some_and(|kbd| kbd.current_focus().is_none())
+        {
+            self.set_keyboard_focus(Some(surface.clone()), SCOUNTER.next_serial());
+            self.request_client_flush();
+        }
+    }
+
+    fn forget_x11_focus(&mut self, win: WindowId) {
+        if self.pending_x11_keyboard_focus == Some(win) {
+            self.pending_x11_keyboard_focus = None;
+        }
+        if self.x11_keyboard_focus == Some(win) {
+            self.set_keyboard_focus(None, SCOUNTER.next_serial());
+            self.sync_x11_keyboard_focus(None);
+        }
+    }
+
+    fn sync_x11_keyboard_focus(&mut self, next: Option<WindowId>) {
+        let next = next.filter(|win| {
+            self.x11_surfaces
+                .get(win)
+                .is_some_and(|x| !x.is_override_redirect())
+        });
+        if self.x11_keyboard_focus == next {
+            return;
+        }
+        if let Some(previous) = self.x11_keyboard_focus.take()
+            && let Some(surface) = self.x11_surfaces.get(&previous)
+        {
+            surface.leave_x11_keyboard();
+            let _ = surface.set_activated(false);
+        }
+        if let Some(win) = next
+            && let Some(surface) = self.x11_surfaces.get(&win)
+            && surface.enter_x11_keyboard()
+        {
+            self.x11_keyboard_focus = Some(win);
+            let _ = surface.set_activated(true);
+        }
+    }
+
     pub(crate) fn set_keyboard_focus(&mut self, focus: Option<WlSurface>, serial: Serial) {
         if self
             .seat
@@ -1857,6 +2115,113 @@ impl JwmWaylandState {
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, focus, serial);
         }
+    }
+
+    /// A pointer hit may be a subsurface. Keyboard interactivity belongs
+    /// to the layer root, and a layer never replaces the active toplevel.
+    /// Only a click can grant on-demand keyboard focus.
+    pub(crate) fn focus_pointer_target(
+        &mut self,
+        location: Point<f64, Logical>,
+        serial: Serial,
+        clicked: bool,
+    ) {
+        use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
+        let Some((win, surface, _)) = self.surface_under(location) else {
+            return;
+        };
+        if self.session_locked {
+            self.set_keyboard_focus(Some(surface), serial);
+            return;
+        }
+        if self
+            .im_client_id
+            .as_ref()
+            .is_some_and(|id| surface.id().same_client_as(id))
+        {
+            return;
+        }
+        if let Some(window) = win {
+            if self.x11_surfaces.contains_key(&window) && !self.x11_can_receive_focus(window) {
+                return;
+            }
+            // wl_pointer targets the child, but text-input and keyboard
+            // focus stay on the role surface that owns its subsurface tree.
+            let mut root = surface;
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            self.set_keyboard_focus(Some(root), serial);
+            if clicked {
+                self.set_active_toplevel(Some(window));
+            }
+        } else if clicked {
+            let layer = self.outputs.iter().find_map(|output| {
+                let map = layer_map_for_output(output);
+                let layer = map.layer_for_surface(&surface, WindowSurfaceType::ALL)?;
+                layer.layer_surface().with_cached_state(|state| {
+                    (state.keyboard_interactivity != KeyboardInteractivity::None)
+                        .then(|| layer.wl_surface().clone())
+                })
+            });
+            if let Some(root) = layer {
+                self.focus_keyboard_layer(root, serial);
+            }
+        }
+    }
+
+    /// The topmost eligible mapped layer owns keyboard input on both hosts.
+    /// Keep status bars and edge sensors from swallowing desktop bindings.
+    pub(crate) fn exclusive_keyboard_layer(&self) -> Option<WlSurface> {
+        use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
+        if self.session_locked || self.layer_surfaces.is_empty() {
+            return None;
+        }
+        let cfg = crate::config::CONFIG.load();
+        let bar_name = cfg.status_bar_name();
+        for level in [Layer::Overlay, Layer::Top] {
+            for output in &self.outputs {
+                if !self.soft_disabled_outputs.is_empty()
+                    && self.soft_disabled_outputs.contains(&output.name())
+                {
+                    continue;
+                }
+                let map = layer_map_for_output(output);
+                for layer in map.layers_on(level).rev() {
+                    let surface = layer.wl_surface();
+                    let Some(win) = self.surface_to_window.get(&surface.id()) else {
+                        continue;
+                    };
+                    if !self.mapped_windows.contains(win)
+                        || !surface.is_alive()
+                        || self
+                            .im_client_id
+                            .as_ref()
+                            .is_some_and(|id| surface.id().same_client_as(id))
+                        || self.surface_is_behind_monitor_shade(surface)
+                    {
+                        continue;
+                    }
+                    let name = self.window_title.get(win).map_or("", String::as_str);
+                    let app_id = self.window_app_id.get(win).map_or("", String::as_str);
+                    let shell = name.starts_with("jwm-shell-");
+                    if (!bar_name.is_empty() && (name == bar_name || app_id == bar_name))
+                        || (shell && name.ends_with("-sensor"))
+                    {
+                        continue;
+                    }
+                    let exclusive = layer.layer_surface().with_cached_state(|state| {
+                        let zone: i32 = state.exclusive_zone.into();
+                        state.keyboard_interactivity == KeyboardInteractivity::Exclusive
+                            && (zone <= 0 || shell)
+                    });
+                    if exclusive && !layer.geometry().size.is_empty() {
+                        return Some(surface.clone());
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Preserve the actual application owner before an explicit layer takes
@@ -2027,6 +2392,7 @@ impl JwmWaylandState {
                         | BackendEvent::MotionNotify { .. }
                         | BackendEvent::GestureSwipeAction { .. }
                         | BackendEvent::GestureSwipe(_)
+                        | BackendEvent::WorkspaceActivate { .. }
                         | BackendEvent::MoveResizeRequest { .. }
                 )
             });
@@ -2040,6 +2406,7 @@ impl JwmWaylandState {
     /// are failed, lock surfaces take the new output size, and a pending
     /// session lock stops waiting on outputs that are gone.
     pub(crate) fn refresh_output_dependent_state(&mut self) {
+        self.ime_pointer_regions.lock_safe().clear();
         // kanshi and wlr-randr learn about hotplugged heads and about the
         // outcome of their own Apply (the handler refreshes before the ack).
         let heads_changed = self.output_management.as_ref().is_some_and(|management| {
@@ -2056,6 +2423,18 @@ impl JwmWaylandState {
             self.request_client_flush();
         }
         self.reconfigure_lock_surfaces();
+        if !self.layer_surfaces.is_empty() {
+            for output in self.outputs.clone() {
+                let mut map = layer_map_for_output(&output);
+                if map.arrange() {
+                    self.needs_redraw = true;
+                    self.request_client_flush();
+                }
+                // A change of origin alone moves every layer globally,
+                // even when the local arrangement stayed the same.
+                self.sync_arranged_layers(&output, &map, None);
+            }
+        }
         self.settle_pending_session_lock();
         // A rebuilt output (VT switch back, re-plugged monitor) is a new
         // `Output` of the same connector. Workspace groups must follow it, or
@@ -2751,6 +3130,7 @@ impl XWaylandShellHandler for JwmWaylandState {
 
         if let Some(win_id) = self.x11_surface_to_window.get(&x11_id).copied() {
             self.surface_to_window.insert(wl_surface.id(), win_id);
+            self.finish_x11_keyboard_association(win_id, &wl_surface);
             self.needs_redraw = true;
         } else {
             self.pending_x11_wl_surfaces.insert(x11_id, wl_surface);
@@ -2813,6 +3193,25 @@ impl XwmHandler for JwmWaylandState {
         self.x11_wm.as_mut().expect("X11Wm not yet started")
     }
 
+    fn disconnected(&mut self, xwm: XwmId) {
+        if self.x11_wm.as_ref().is_none_or(|wm| wm.id() != xwm) {
+            return;
+        }
+        #[cfg(feature = "backend-wayland-udev")]
+        self.x11_feedback.take();
+        if let Some(environment) = self.x11_environment.take() {
+            environment.remove("DISPLAY");
+        }
+        // There will be no more X11 DestroyNotify events. Retire each
+        // window once, including windows still waiting for a wl_surface.
+        // Smithay can still look up the WM from a queued Wayland commit.
+        self.pending_x11_wl_surfaces.clear();
+        let windows: Vec<_> = self.x11_surfaces.values().cloned().collect();
+        for window in windows {
+            self.destroyed_window(xwm, window);
+        }
+    }
+
     fn new_window(&mut self, _xwm: XwmId, window: X11Surface) {
         debug!(
             "[xwayland] new_window: id={} title={:?} class={:?} override_redirect={}",
@@ -2854,8 +3253,10 @@ impl XwmHandler for JwmWaylandState {
             warn!("[xwayland] set_hidden(true) for Iconic map failed: {e:?}");
         }
 
-        // Send a configure with the requested geometry (or a reasonable default).
-        let geo = window.geometry();
+        // Smithay’s geometry() is local to the buffer and omits toolkit
+        // margins. last_configure() retains the root-relative X11 rectangle,
+        // including the original CreateWindow position before the first map.
+        let geo = window.last_configure();
         let w = if geo.size.w > 0 {
             geo.size.w as u32
         } else {
@@ -2874,8 +3275,13 @@ impl XwmHandler for JwmWaylandState {
         // Allocate a WindowId and track the surface.
         let win_id = self.alloc_window_id();
         let x11_id = window.window_id();
+        #[cfg(feature = "backend-wayland-udev")]
+        if let Some(feedback) = &mut self.x11_feedback {
+            feedback.track(x11_id);
+        }
         self.x11_surface_to_window.insert(x11_id, win_id);
         self.x11_surfaces.insert(win_id, window.clone());
+        self.watch_x11_shape(win_id, &window);
 
         if let Some(wl_surface) = self.pending_x11_wl_surfaces.remove(&x11_id) {
             self.surface_to_window.insert(wl_surface.id(), win_id);
@@ -2932,12 +3338,13 @@ impl XwmHandler for JwmWaylandState {
         let x11_id = window.window_id();
         self.x11_surface_to_window.insert(x11_id, win_id);
         self.x11_surfaces.insert(win_id, window.clone());
+        self.watch_x11_shape(win_id, &window);
 
         if let Some(wl_surface) = self.pending_x11_wl_surfaces.remove(&x11_id) {
             self.surface_to_window.insert(wl_surface.id(), win_id);
         }
 
-        let geo = window.geometry();
+        let geo = window.last_configure();
         self.window_geometry.insert(
             win_id,
             Geometry {
@@ -2965,9 +3372,18 @@ impl XwmHandler for JwmWaylandState {
         let x11_id = window.window_id();
         info!("[xwayland] unmapped_window: id={}", x11_id);
 
+        self.pending_x11_wl_surfaces.remove(&x11_id);
         if let Some(win_id) = self.x11_surface_to_window.remove(&x11_id) {
+            #[cfg(feature = "backend-wayland-udev")]
+            if !window.is_override_redirect()
+                && let Some(feedback) = &mut self.x11_feedback
+            {
+                feedback.forget(x11_id);
+            }
+            self.forget_x11_focus(win_id);
             self.forget_surface_commit_epoch(win_id);
             self.x11_surfaces.remove(&win_id);
+            self.x11_shapes.remove(&win_id);
             self.x11_wl_surfaces.remove(&win_id);
             let was_managed = self.take_window_mapping(win_id);
             self.surface_to_window.retain(|_, w| *w != win_id);
@@ -3000,9 +3416,18 @@ impl XwmHandler for JwmWaylandState {
         let x11_id = window.window_id();
         info!("[xwayland] destroyed_window: id={}", x11_id);
 
+        self.pending_x11_wl_surfaces.remove(&x11_id);
         if let Some(win_id) = self.x11_surface_to_window.remove(&x11_id) {
+            #[cfg(feature = "backend-wayland-udev")]
+            if !window.is_override_redirect()
+                && let Some(feedback) = &mut self.x11_feedback
+            {
+                feedback.forget(x11_id);
+            }
+            self.forget_x11_focus(win_id);
             self.forget_surface_commit_epoch(win_id);
             self.x11_surfaces.remove(&win_id);
+            self.x11_shapes.remove(&win_id);
             self.x11_wl_surfaces.remove(&win_id);
             self.take_window_mapping(win_id);
             self.surface_to_window.retain(|_, w| *w != win_id);
@@ -3033,7 +3458,7 @@ impl XwmHandler for JwmWaylandState {
         y: Option<i32>,
         w: Option<u32>,
         h: Option<u32>,
-        _reorder: Option<Reorder>,
+        reorder: Option<Reorder>,
     ) {
         let x11_id = window.window_id();
         debug!(
@@ -3046,15 +3471,18 @@ impl XwmHandler for JwmWaylandState {
                 .get(&x11_id)
                 .map(|&win_id| ManagedXwaylandWindow {
                     window: win_id,
-                    maximized: window.is_maximized(),
+                    maximized: self.published_maximize_axes(win_id),
                     configured: self.window_geometry.get(&win_id).copied(),
                 });
-        match route_xwayland_configure_request(managed, window.geometry(), x, y, w, h) {
+        match route_xwayland_configure_request(managed, window.last_configure(), x, y, w, h) {
             XwaylandConfigureRoute::Policy {
                 window: win_id,
-                mask_bits,
-                changes,
+                mut mask_bits,
+                mut changes,
             } => {
+                if let Some(reorder) = reorder {
+                    mask_bits |= self.set_xwayland_reorder(win_id, reorder, &mut changes);
+                }
                 // Same contract as the X11 backends: policy keeps a tiled or
                 // fullscreen client in its slot and replies through
                 // WindowOps::configure, which reaches `X11Surface::configure`.
@@ -3140,20 +3568,37 @@ impl XwmHandler for JwmWaylandState {
         });
     }
 
+    fn net_wm_state_request(
+        &mut self,
+        _xwm: XwmId,
+        window: &X11Surface,
+        atoms: &smithay::xwayland::xwm::Atoms,
+        data: [u32; 5],
+    ) -> bool {
+        self.dispatch_xwm_state_request(window.window_id(), atoms, data)
+    }
+
+    fn shape_notify(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        kind: smithay::reexports::x11rb::protocol::shape::SK,
+        shaped: bool,
+    ) {
+        self.update_x11_shape(&window, kind, shaped);
+    }
+
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         let x11_id = window.window_id();
         if let Some(win_id) = self.x11_surface_to_window.get(&x11_id).copied() {
-            match property {
+            let kind = match property {
                 WmWindowProperty::Title => {
                     let title = window.title();
                     if let Some(ref ftm) = self.foreign_toplevel_mgmt {
                         ftm.update_title(win_id, &title);
                     }
                     self.window_title.insert(win_id, title);
-                    self.push_event(BackendEvent::PropertyChanged {
-                        window: win_id,
-                        kind: PropertyKind::Title,
-                    });
+                    PropertyKind::Title
                 }
                 WmWindowProperty::Class => {
                     let class = window.class();
@@ -3161,22 +3606,77 @@ impl XwmHandler for JwmWaylandState {
                         ftm.update_app_id(win_id, &class);
                     }
                     self.window_app_id.insert(win_id, class);
-                    self.push_event(BackendEvent::PropertyChanged {
-                        window: win_id,
-                        kind: PropertyKind::Class,
-                    });
+                    PropertyKind::Class
                 }
-                // Smithay now parses `_MOTIF_WM_HINTS`; forward so JWM can drop
-                // SSD borders for Steam/Electron/etc. XWayland clients the same
-                // way the native X11 backends already do.
-                WmWindowProperty::MotifHints => {
-                    self.push_event(BackendEvent::PropertyChanged {
-                        window: win_id,
-                        kind: PropertyKind::MotifHints,
-                    });
+                WmWindowProperty::MotifHints => PropertyKind::MotifHints,
+                WmWindowProperty::Hints => PropertyKind::Urgency,
+                WmWindowProperty::NormalHints => PropertyKind::SizeHints,
+                WmWindowProperty::TransientFor => PropertyKind::TransientFor,
+                WmWindowProperty::WindowType => PropertyKind::WindowType,
+                WmWindowProperty::FrameExtents => PropertyKind::GtkFrameExtents,
+                WmWindowProperty::Other(atom) => {
+                    let atoms = window.atoms();
+                    if atom == atoms._NET_WM_STRUT || atom == atoms._NET_WM_STRUT_PARTIAL {
+                        PropertyKind::Strut
+                    } else if atom == atoms._NET_WM_ICON {
+                        PropertyKind::NetWmIcon
+                    } else if atom == atoms._NET_WM_USER_TIME {
+                        PropertyKind::UserTime
+                    } else if atom == atoms._NET_WM_BYPASS_COMPOSITOR {
+                        PropertyKind::BypassCompositor
+                    } else if atom == atoms._NET_WM_OPAQUE_REGION {
+                        PropertyKind::OpaqueRegion
+                    } else {
+                        return;
+                    }
                 }
-                _ => {}
-            }
+                WmWindowProperty::Protocols => PropertyKind::Protocols,
+                _ => return,
+            };
+            self.push_event(BackendEvent::PropertyChanged {
+                window: win_id,
+                kind,
+            });
+        }
+    }
+
+    fn additional_supported_atoms(atoms: &smithay::xwayland::xwm::Atoms) -> Vec<u32> {
+        vec![
+            atoms._NET_SUPPORTED,
+            atoms._NET_SUPPORTING_WM_CHECK,
+            atoms._NET_WM_NAME,
+            atoms._NET_WM_WINDOW_TYPE,
+            atoms._NET_WM_WINDOW_TYPE_DIALOG,
+            atoms._NET_WM_BYPASS_COMPOSITOR,
+            atoms._NET_CLIENT_INFO,
+            atoms._NET_NUMBER_OF_DESKTOPS,
+            atoms._NET_CURRENT_DESKTOP,
+            atoms._NET_DESKTOP_NAMES,
+            atoms._NET_DESKTOP_VIEWPORT,
+            atoms._NET_WORKAREA,
+            atoms._NET_CLOSE_WINDOW,
+            atoms._NET_WM_ALLOWED_ACTIONS,
+            atoms._NET_FRAME_EXTENTS,
+            atoms._NET_WM_STRUT,
+            atoms._NET_WM_STRUT_PARTIAL,
+            atoms._NET_WM_ICON,
+            atoms._NET_WM_USER_TIME,
+        ]
+    }
+
+    fn current_desktop_request(&mut self, _xwm: XwmId, index: u32) {
+        self.request_xwm_desktop(index);
+    }
+
+    fn close_window_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Some(&window) = self.x11_surface_to_window.get(&surface.window_id()) {
+            self.push_event(BackendEvent::CloseWindowRequest { window });
+        }
+    }
+
+    fn ping_acked(&mut self, _xwm: XwmId, surface: X11Surface, _timestamp: u32) {
+        if let Some(&window) = self.x11_surface_to_window.get(&surface.window_id()) {
+            self.push_event(BackendEvent::PingResponse { window });
         }
     }
 
@@ -3351,6 +3851,53 @@ impl JwmWaylandState {
         entry.last_bound_unix_ms = Some(now);
     }
 
+    pub(crate) fn publish_xwayland(
+        &mut self,
+        wm: X11Wm,
+        environment: &crate::child_environment::ChildEnvironment,
+        display: String,
+    ) {
+        self.x11_wm = Some(wm);
+        self.x11_environment = Some(environment.clone());
+        if let Err(error) = self.replay_xwm_desktop() {
+            log::warn!("[xwayland] failed to publish initial desktop properties: {error}");
+        }
+        environment.set("DISPLAY", display);
+    }
+
+    pub(super) fn published_xwm(&self) -> Option<&X11Wm> {
+        self.x11_environment.as_ref()?;
+        self.x11_wm.as_ref()
+    }
+
+    pub(crate) fn xwayland_status(&self) -> crate::backend::api::XWaylandStatus {
+        // Iconic frames can legitimately have no wl_surface until restore.
+        let visible_frames = self
+            .x11_surfaces
+            .iter()
+            .filter(|(_, x11)| !x11.is_frame_iconified())
+            .map(|(&win, _)| win);
+        let mapped = visible_frames.clone().count();
+        let associated = visible_frames
+            .filter(|&win| {
+                self.surface_for_window(win).is_some_and(|surface| {
+                    surface.is_alive() && self.surface_to_window.get(&surface.id()) == Some(&win)
+                })
+            })
+            .count();
+        crate::backend::api::XWaylandStatus {
+            available: true,
+            wm_ready: self.x11_environment.is_some(),
+            display: self
+                .x11_environment
+                .as_ref()
+                .and_then(|env| env.var("DISPLAY").ok()),
+            mapped_window_count: mapped,
+            associated_surface_count: associated,
+            pending_association_count: mapped - associated,
+        }
+    }
+
     pub fn protocol_bind_counts_snapshot(&self) -> Vec<crate::backend::api::ProtocolBindStatus> {
         let mut counts: Vec<_> = self.protocol_bind_counts.values().cloned().collect();
         counts.sort_by(|a, b| a.protocol.cmp(&b.protocol));
@@ -3410,7 +3957,11 @@ impl JwmWaylandState {
             info!("[udev/focus] active_toplevel {:?} -> {:?}", prev, win);
         }
 
-        if let Some(prev_win) = prev {
+        // A null-buffer commit already reset this role. Deactivation of the
+        // previous client must not consume the next initial configure.
+        if let Some(prev_win) = prev
+            && !self.withdrawn_native_windows.contains_key(&prev_win)
+        {
             if let Some(toplevel) = self.toplevels.get(&prev_win).cloned() {
                 let size = self
                     .window_geometry
@@ -3524,7 +4075,16 @@ impl JwmWaylandState {
         // selection to be available.
         let data_device_state = DataDeviceState::new::<JwmWaylandState>(dh);
         let primary_selection_state = PrimarySelectionState::new::<JwmWaylandState>(dh);
-        let xdg_shell_state = XdgShellState::new::<JwmWaylandState>(dh);
+        // Expose actions implemented by this shell from the first configure.
+        // The per-window policy can narrow these as size constraints change.
+        let xdg_shell_state = XdgShellState::new_with_capabilities::<JwmWaylandState>(
+            dh,
+            [
+                xdg_toplevel::WmCapabilities::Fullscreen,
+                xdg_toplevel::WmCapabilities::Maximize,
+                xdg_toplevel::WmCapabilities::Minimize,
+            ],
+        );
         let xdg_decoration_state = XdgDecorationState::new::<JwmWaylandState>(dh);
         let viewporter_state = ViewporterState::new::<JwmWaylandState>(dh);
 
@@ -3820,6 +4380,8 @@ impl JwmWaylandState {
 
                 idle_inhibiting_surfaces: HashMap::new(),
                 last_input: std::time::Instant::now(),
+                #[cfg(feature = "backend-wayland-udev")]
+                pending_pointer_dispatch: None,
                 session_lock_supported: true,
                 session_locked: false,
                 session_lock_epoch: 0,
@@ -3838,11 +4400,18 @@ impl JwmWaylandState {
 
                 xwayland_shell_state,
                 x11_wm: None,
+                x11_environment: None,
+                #[cfg(feature = "backend-wayland-udev")]
+                x11_feedback: None,
+                xwm_desktop: Default::default(),
                 x11_surface_to_window: HashMap::new(),
                 x11_surfaces: HashMap::new(),
+                x11_shapes: HashMap::new(),
                 pending_x11_wl_surfaces: HashMap::new(),
                 x11_wl_surfaces: HashMap::new(),
                 active_toplevel: None,
+                x11_keyboard_focus: None,
+                pending_x11_keyboard_focus: None,
                 layer_keyboard_restore: HashMap::new(),
 
                 outputs: Vec::new(),
@@ -3860,6 +4429,8 @@ impl JwmWaylandState {
                 surface_commit_epochs: HashMap::new(),
 
                 pending_initial_configure: HashSet::new(),
+                pending_xdg_pings: HashSet::new(),
+                xdg_size_hints: HashMap::new(),
                 initial_dialog_buffer_reported: HashSet::new(),
                 pending_size_reconfigure: HashMap::new(),
 
@@ -3870,8 +4441,12 @@ impl JwmWaylandState {
                 recent_popup_keys: RecentPopupKeys::default(),
 
                 im_popups: Vec::new(),
+                ime_pointer_regions: Mutex::new(Vec::new()),
+                ime_pressed_buttons: HashSet::new(),
                 virtual_keyboards: HashMap::new(),
                 im_client_id: None,
+                #[cfg(feature = "backend-wayland-udev")]
+                im_popup_class: String::new(),
                 im_popup_warned: Mutex::new(HashSet::new()),
 
                 popup_grab_toplevel: None,
@@ -3885,6 +4460,7 @@ impl JwmWaylandState {
 
                 mapped_windows: HashSet::new(),
                 manager_unmapped_windows: HashSet::new(),
+                withdrawn_native_windows: HashMap::new(),
                 window_title: HashMap::new(),
                 window_app_id: HashMap::new(),
                 window_activation_app_id: HashMap::new(),
@@ -3895,6 +4471,7 @@ impl JwmWaylandState {
 
                 window_layer_info: HashMap::new(),
 
+                native_colors: Default::default(),
                 window_border_color: HashMap::new(),
 
                 screencopy_pending,
@@ -3941,10 +4518,12 @@ impl JwmWaylandState {
         let Some(toplevel) = self.toplevels.get(&win).cloned() else {
             return;
         };
-        if toplevel.is_initial_configure_sent() {
-            return;
+        if !toplevel.is_initial_configure_sent() {
+            self.send_initial_toplevel_size(win, &toplevel);
         }
+    }
 
+    fn send_initial_toplevel_size(&mut self, win: WindowId, toplevel: &ToplevelSurface) {
         let (w, h) = self
             .window_geometry
             .get(&win)
@@ -4145,6 +4724,18 @@ impl JwmWaylandState {
             })
     }
 
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn output_has_monitor_shade(&self, output: Rectangle<i32, Logical>) -> bool {
+        self.monitor_shades
+            .iter()
+            .any(|shade| shade.overlaps(output))
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn any_output_locked(&self) -> bool {
+        self.session_locked || !self.monitor_shades.is_empty()
+    }
+
     pub(crate) fn point_in_monitor_shade(&self, location: Point<f64, Logical>) -> bool {
         self.monitor_shades
             .iter()
@@ -4155,6 +4746,12 @@ impl JwmWaylandState {
         &self,
         location: Point<f64, Logical>,
     ) -> Option<(Option<WindowId>, WlSurface, Point<f64, Logical>)> {
+        let hit = self.seat_hit(location);
+        let (surface, origin) = hit.focus?;
+        Some((hit.window.or(hit.popup_parent), surface, origin))
+    }
+
+    pub(crate) fn seat_hit(&self, location: Point<f64, Logical>) -> SeatHit {
         if self.session_locked {
             for output in &self.outputs {
                 let Some(mode) = output.current_mode() else {
@@ -4172,7 +4769,7 @@ impl JwmWaylandState {
                         // Keep the session locked (no passthrough to apps) and
                         // wait for a replacement locker / PAM UI.
                         if !lock_surface.alive() {
-                            return None;
+                            return SeatHit::default();
                         }
                         let origin: Point<f64, Logical> =
                             (rect.loc.x as f64, rect.loc.y as f64).into();
@@ -4182,31 +4779,32 @@ impl JwmWaylandState {
                             rect.loc,
                             WindowSurfaceType::ALL,
                         ) {
-                            return Some((
-                                None,
-                                surface,
-                                (surf_loc.x as f64, surf_loc.y as f64).into(),
-                            ));
+                            return SeatHit::surface(None, surface, surf_loc.to_f64());
                         }
-                        return Some((None, lock_surface.wl_surface().clone(), origin));
+                        return SeatHit::surface(None, lock_surface.wl_surface().clone(), origin);
                     }
-                    return None;
+                    return SeatHit::default();
                 }
             }
 
-            return None;
+            return SeatHit::default();
         }
 
         // Nothing under a monitor-lock shade may receive input; see
         // `monitor_shades`.
         if self.point_in_monitor_shade(location) {
-            return None;
+            return SeatHit::default();
         }
 
         // Test interactivity in paint order. Desktop widgets live on the
         // bottom layer, below ordinary clients but above the wallpaper.
         let layer_hit = |layers: &[Layer]| {
             for output in &self.outputs {
+                if !self.soft_disabled_outputs.is_empty()
+                    && self.soft_disabled_outputs.contains(&output.name())
+                {
+                    continue;
+                }
                 let Some(mode) = output.current_mode() else {
                     continue;
                 };
@@ -4236,7 +4834,7 @@ impl JwmWaylandState {
                         if let Some((surface, child_offset)) =
                             ls.surface_under(local_location - root, WindowSurfaceType::ALL)
                         {
-                            return Some((
+                            return Some(SeatHit::surface(
                                 None,
                                 surface,
                                 output_origin + root + child_offset.to_f64(),
@@ -4249,12 +4847,8 @@ impl JwmWaylandState {
             None
         };
         if let Some(hit) = layer_hit(&[Layer::Overlay, Layer::Top]) {
-            return Some(hit);
+            return hit;
         }
-        if let Some((win, surface, origin)) = self.popup_surface_under(location) {
-            return Some((Some(win), surface, origin));
-        }
-
         for win in self.window_stack.iter().rev() {
             if self.layer_surfaces.contains_key(win)
                 || !self.mapped_windows.contains(win)
@@ -4262,7 +4856,27 @@ impl JwmWaylandState {
             {
                 continue;
             }
-            let geo = self.window_geometry.get(win)?;
+            // Match the scene: a menu can extend past its parent but stays
+            // below any higher application. Its input holes reveal the next
+            // menu or surface in the same top-to-bottom walk.
+            for (popup, rect) in self.front_popups_for_toplevel(*win) {
+                if !rect.to_f64().contains(location) {
+                    continue;
+                }
+                let origin = self.popup_buffer_origin(popup, rect);
+                if let Some((surface, offset)) =
+                    under_from_surface_tree(popup, location, origin, WindowSurfaceType::ALL)
+                {
+                    return SeatHit {
+                        window: None,
+                        popup_parent: Some(*win),
+                        focus: Some((surface, offset.to_f64())),
+                    };
+                }
+            }
+            let Some(geo) = self.window_geometry.get(win) else {
+                continue;
+            };
             // Hit test includes border area so clicks on the border count as
             // clicking the window. `geo` stores the content-area origin
             // (x = original_x + bw), so expand outward by `border`.
@@ -4278,84 +4892,47 @@ impl JwmWaylandState {
                 // For X11 windows, descend into subsurfaces so DnD enter/motion/drop
                 // target the correct child surface (xdnd drop targeting).
                 if let Some(x11) = self.x11_surfaces.get(win) {
+                    if !self.shape_accepts_input(*win, location - origin.to_f64()) {
+                        continue;
+                    }
                     if let Some((surface, surf_loc)) =
                         x11.surface_under(location, origin, WindowSurfaceType::ALL)
                     {
-                        return Some((
-                            Some(*win),
-                            surface,
-                            (surf_loc.x as f64, surf_loc.y as f64).into(),
-                        ));
+                        return SeatHit::surface(Some(*win), surface, surf_loc.to_f64());
                     }
                 }
                 if let Some(surface) = self.surface_for_window(*win) {
                     if let Some((under_surface, surf_loc)) =
                         under_from_surface_tree(&surface, location, origin, WindowSurfaceType::ALL)
                     {
-                        return Some((
-                            Some(*win),
-                            under_surface,
-                            (surf_loc.x as f64, surf_loc.y as f64).into(),
-                        ));
+                        return SeatHit::surface(Some(*win), under_surface, surf_loc.to_f64());
                     }
-                    return Some((
-                        Some(*win),
-                        surface,
-                        (origin.x as f64, origin.y as f64).into(),
-                    ));
+                    // For native content a miss includes explicit input holes, empty
+                    // regions and missing buffers. Only the server-side border
+                    // belongs to JWM. XWayland already checked its X11 SHAPE
+                    // masks above, including legacy WL_SURFACE_ID associations.
+                    let on_border = location.x < x0 + bw
+                        || location.x >= x1 - bw
+                        || location.y < y0 + bw
+                        || location.y >= y1 - bw;
+                    if on_border || self.x11_surfaces.contains_key(win) {
+                        return SeatHit::surface(Some(*win), surface, origin.to_f64());
+                    }
                 }
             }
         }
 
-        layer_hit(&[Layer::Bottom])
+        layer_hit(&[Layer::Bottom]).unwrap_or_default()
     }
 
     pub fn popup_surface_under(
         &self,
         location: Point<f64, Logical>,
     ) -> Option<(WindowId, WlSurface, Point<f64, Logical>)> {
-        if self.session_locked || self.point_in_monitor_shade(location) {
-            return None;
-        }
-        // Popups are always above their parent toplevel. Prefer them for hit-testing.
-        for win in self.window_stack.iter().rev() {
-            if !self.mapped_windows.contains(win)
-                || self.terminal_exit_visual.is_some_and(|(id, _)| id == *win)
-            {
-                continue;
-            }
-
-            for (popup_surface, popup_rect) in self.popup_rects_for_toplevel(*win) {
-                let x0 = popup_rect.loc.x as f64;
-                let y0 = popup_rect.loc.y as f64;
-                let x1 = x0 + popup_rect.size.w as f64;
-                let y1 = y0 + popup_rect.size.h as f64;
-                if location.x >= x0 && location.y >= y0 && location.x < x1 && location.y < y1 {
-                    let origin = self
-                        .popup_buffer_origin(*win, &popup_surface, popup_rect)
-                        .unwrap_or(popup_rect.loc);
-                    if let Some((surface, surf_loc)) = under_from_surface_tree(
-                        &popup_surface,
-                        location,
-                        origin,
-                        WindowSurfaceType::ALL,
-                    ) {
-                        return Some((
-                            *win,
-                            surface,
-                            (surf_loc.x as f64, surf_loc.y as f64).into(),
-                        ));
-                    }
-                    return Some((
-                        *win,
-                        popup_surface,
-                        (origin.x as f64, origin.y as f64).into(),
-                    ));
-                }
-            }
-        }
-
-        None
+        let hit = self.seat_hit(location);
+        let parent = hit.popup_parent?;
+        let (surface, origin) = hit.focus?;
+        Some((parent, surface, origin))
     }
 
     pub fn constrain_pointer_location(
@@ -4432,12 +5009,12 @@ impl JwmWaylandState {
 
         if let Some(win) = self.surface_to_window.get(&parent_id).copied() {
             let parent_geo = self.window_geometry.get(&win)?;
-            return Some((parent_geo.x + geo.loc.x, parent_geo.y + geo.loc.y).into());
+            return Some(Point::from((parent_geo.x, parent_geo.y)) + geo.loc);
         }
 
         let parent_popup = self.popups.get(&parent_id)?;
         let parent_origin = self.popup_global_origin(parent_popup, depth.saturating_add(1))?;
-        Some((parent_origin.x + geo.loc.x, parent_origin.y + geo.loc.y).into())
+        Some(parent_origin + geo.loc)
     }
 
     pub fn dismiss_popups_for_toplevel(&mut self, win: WindowId) {
@@ -4582,36 +5159,65 @@ impl JwmWaylandState {
         self.needs_redraw = true;
     }
 
+    fn popup_placement(&self, popup: &PopupSurface) -> Option<Rectangle<i32, Logical>> {
+        let size = Self::popup_committed_geometry(popup)?.size;
+        if size.is_empty() {
+            return None;
+        }
+        Some(Rectangle::new(self.popup_global_origin(popup, 0)?, size))
+    }
+
+    /// Front to back without allocating a temporary list for every pointer event.
+    fn front_popups_for_toplevel(
+        &self,
+        win: WindowId,
+    ) -> impl Iterator<Item = (&WlSurface, Rectangle<i32, Logical>)> {
+        self.popup_order.iter().rev().filter_map(move |id| {
+            let popup = self.popups.get(id)?;
+            if self.popup_root_toplevel(popup, 0) != Some(win) {
+                return None;
+            }
+            Some((popup.wl_surface(), self.popup_placement(popup)?))
+        })
+    }
+
     pub fn popup_rects_for_toplevel(
         &self,
         win: WindowId,
     ) -> Vec<(WlSurface, Rectangle<i32, Logical>)> {
-        // Front-to-back order: newest popups first.
-        let mut out = Vec::new();
-
-        for id in self.popup_order.iter().rev() {
-            let Some(popup) = self.popups.get(id) else {
-                continue;
-            };
-            if self.popup_root_toplevel(popup, 0) != Some(win) {
-                continue;
-            }
-
-            let Some(geo) = Self::popup_committed_geometry(popup) else {
-                continue;
-            };
-            let Some(origin) = self.popup_global_origin(popup, 0) else {
-                continue;
-            };
-
-            let rect = Rectangle::<i32, Logical>::new(origin, geo.size);
-            out.push((popup.wl_surface().clone(), rect));
-        }
-
-        out
+        self.front_popups_for_toplevel(win)
+            .map(|(surface, rect)| (surface.clone(), rect))
+            .collect()
     }
 
-    pub fn popup_grab_area(&self, win: WindowId) -> Option<Rectangle<i32, Logical>> {
+    /// Permit motion between the parent and its menus. A press must land on
+    /// an actual input surface in the grabbed chain, including subsurfaces.
+    pub(crate) fn update_popup_grab_for_pointer(
+        &mut self,
+        location: Point<f64, Logical>,
+        button: Option<smithay::backend::input::ButtonState>,
+    ) {
+        use smithay::backend::input::ButtonState;
+        let Some(win) = self.popup_grab_toplevel else {
+            return;
+        };
+        if self.session_locked || self.point_in_monitor_shade(location) {
+            return;
+        }
+        let outside = match button {
+            None => self
+                .popup_grab_area(win)
+                .is_some_and(|area| !area.to_f64().contains(location)),
+            Some(ButtonState::Pressed) => self.seat_hit(location).popup_parent != Some(win),
+            Some(ButtonState::Released) => false,
+        };
+        if outside {
+            self.dismiss_popups_for_toplevel(win);
+            self.needs_redraw = true;
+        }
+    }
+
+    fn popup_grab_area(&self, win: WindowId) -> Option<Rectangle<i32, Logical>> {
         // Define a conservative grab area: union of parent toplevel and all its popups.
         // This approximates the "popup grab" region well enough for toolkits.
         let parent_geo = self.window_geometry.get(&win).copied()?;
@@ -4643,9 +5249,6 @@ impl JwmWaylandState {
 
     /// Convert smithay's parsed Motif hints into JWM's wire-compatible struct
     /// so `MotifWmHints::decorations_none` keeps matching the X11 backends.
-    // Only the DRM/KMS backend runs XWayland; the nested ones have no X11
-    // surfaces to read Motif hints from.
-    #[cfg(any(test, feature = "backend-wayland-udev"))]
     pub(crate) fn motif_wm_hints_from_smithay(
         hints: &smithay::xwayland::xwm::MwmHints,
     ) -> crate::backend::api::MotifWmHints {
@@ -4693,19 +5296,31 @@ impl JwmWaylandState {
         if let Some(t) = self.toplevels.get(&win) {
             return Some(t.wl_surface().clone());
         }
-        if let Some(surface) = self.layer_surfaces.get(&win) {
+        if let Some((surface, _)) = self.layer_surfaces.get(&win) {
             return Some(surface.clone());
         }
         // Fall back to X11 surface. Prefer the manually-resolved legacy association
         // (XWayland < 23.1, WL_SURFACE_ID path) before smithay's own accessor, which is
         // only populated for the modern xwayland_shell protocol.
-        if let Some(s) = self.x11_wl_surfaces.get(&win) {
-            return Some(s.clone());
+        self.x11_wl_surfaces
+            .get(&win)
+            .cloned()
+            .or_else(|| self.x11_surfaces.get(&win)?.wl_surface())
+            .filter(Resource::is_alive)
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    fn input_method_class(&self, surface: &WlSurface) -> Option<String> {
+        let pid = surface
+            .client()?
+            .get_credentials(&self.display_handle)
+            .ok()?
+            .pid;
+        if pid <= 0 {
+            return None;
         }
-        if let Some(x11) = self.x11_surfaces.get(&win) {
-            return x11.wl_surface();
-        }
-        None
+        let executable = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        Some(executable.file_name()?.to_str()?.to_owned())
     }
 
     /// Process that owns `win`, for closed-placement ancestry and swallowing.
@@ -4732,27 +5347,38 @@ impl JwmWaylandState {
             .and_then(|(win, surface, origin)| win.map(|w| (w, surface, origin)))
     }
 
-    /// Returns active IME popup surfaces with their absolute (global) position.
-    /// Each entry is (wl_surface, x, y).
-    pub fn xdg_popup_positions(&self) -> Vec<(WlSurface, i32, i32, u32, u32)> {
-        let mut result = Vec::new();
-        for id in &self.popup_order {
-            let Some(popup) = self.popups.get(id) else {
-                continue;
-            };
-            let Some(geo) = Self::popup_committed_geometry(popup) else {
-                continue;
-            };
-            let Some(origin) = self.popup_global_origin(popup, 0) else {
-                continue;
-            };
-            let w = geo.size.w as u32;
-            let h = geo.size.h as u32;
-            if w > 0 && h > 0 {
-                result.push((popup.wl_surface().clone(), origin.x, origin.y, w, h));
+    /// Parents determine stacking between applications, creation order
+    /// determines stacking within a single popup tree.
+    pub(crate) fn mapped_popups(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (WindowId, &WlSurface, Rectangle<i32, Logical>)> {
+        self.popup_order.iter().filter_map(|id| {
+            let popup = self.popups.get(id)?;
+            let win = self.popup_root_toplevel(popup, 0)?;
+            if !self.mapped_windows.contains(&win)
+                || self
+                    .terminal_exit_visual
+                    .is_some_and(|(exiting, _)| exiting == win)
+            {
+                return None;
             }
-        }
-        result
+            Some((win, popup.wl_surface(), self.popup_placement(popup)?))
+        })
+    }
+
+    /// Mapped xdg popups in creation order, in desktop coordinates.
+    pub fn xdg_popup_positions(&self) -> Vec<(WlSurface, i32, i32, u32, u32)> {
+        self.mapped_popups()
+            .map(|(_, surface, rect)| {
+                (
+                    surface.clone(),
+                    rect.loc.x,
+                    rect.loc.y,
+                    rect.size.w as u32,
+                    rect.size.h as u32,
+                )
+            })
+            .collect()
     }
 
     pub fn im_popup_positions(&self) -> Vec<ImPopupAnchor> {
@@ -4812,32 +5438,31 @@ impl JwmWaylandState {
                     continue;
                 }
             };
-            let abs_x = geo.x + loc.x;
-            let cursor_top = geo.y + loc.y;
-            let cursor_bottom = cursor_top + cursor_rect.size.h;
-            // Debug, not info: the manual KMS path calls this once per output
-            // per frame and the compositor path once per frame, so at info
-            // (the default release filter) an open candidate window formatted
-            // and wrote a line per popup per frame for as long as it was up.
-            log::debug!(
-                "[ime-pos] popup {:?} parent={parent_win:?} loc=({},{}) cursor_h={} -> x={abs_x} cursor_top={cursor_top} cursor_bottom={cursor_bottom}",
-                popup.wl_surface().id(),
-                loc.x,
-                loc.y,
+            if !self.mapped_windows.contains(&parent_win)
+                || self
+                    .terminal_exit_visual
+                    .is_some_and(|(win, _)| win == parent_win)
+            {
+                continue;
+            }
+            let area = Rectangle::new((geo.x, geo.y).into(), (geo.w as i32, geo.h as i32).into());
+            // text-input-v3 cursor coordinates are local to wl_surface, which
+            // can include client-side shadows outside the window geometry.
+            let origin = self.toplevel_buffer_origin(parent_win).unwrap_or(area.loc);
+            let cursor = (
+                origin.x.saturating_add(loc.x),
+                origin.y.saturating_add(loc.y),
+            )
+                .into();
+            if let Some(anchor) = ImPopupAnchor::new(
+                popup.wl_surface(),
+                parent_win,
+                area,
+                cursor,
                 cursor_rect.size.h,
-            );
-            result.push(ImPopupAnchor {
-                surface: popup.wl_surface().clone(),
-                #[cfg(feature = "backend-wayland-nested")]
-                parent_window: parent_win,
-                x: abs_x,
-                cursor_top,
-                cursor_bottom,
-                area_left: geo.x,
-                area_top: geo.y,
-                area_right: geo.x + geo.w as i32,
-                area_bottom: geo.y + geo.h as i32,
-            });
+            ) {
+                result.push(anchor);
+            }
         }
         // Retire every warned pair this call did not fail again: gone popups
         // and cleared conditions leave the set, so their next failure warns.
@@ -5048,6 +5673,7 @@ impl CompositorHandler for JwmWaylandState {
                 );
                 self.surface_to_window.insert(surface.id(), win_id);
                 self.x11_wl_surfaces.insert(win_id, surface.clone());
+                self.finish_x11_keyboard_association(win_id, surface);
                 self.needs_redraw = true;
             }
         }
@@ -5074,11 +5700,14 @@ impl CompositorHandler for JwmWaylandState {
 
         // Root-surface mapping/unmapping -> translate into JWM window events.
         if let Some(win) = win {
+            self.commit_size_hints(win, surface);
             match buf_state {
                 BufferState::NewBuffer => {
-                    if self.manager_allows_surface_map(win) && !self.mapped_windows.contains(&win) {
-                        self.invalidate_presentation_generation();
-                        self.mapped_windows.insert(win);
+                    if !self.mapped_windows.contains(&win)
+                        && self.manager_allows_surface_map(win)
+                        && !self.layer_on_disabled_output(win)
+                    {
+                        self.map_native_buffer(win);
                         info!("[udev/wayland] window mapped win={win:?}");
 
                         let offset = self.surface_window_geometry_loc(surface);
@@ -5091,8 +5720,6 @@ impl CompositorHandler for JwmWaylandState {
                                 offset.y
                             );
                         }
-
-                        self.push_event(BackendEvent::WindowMapped(win));
 
                         // Refine the fractional scale now that the window has a
                         // geometry and we know which output it lands on.
@@ -5145,18 +5772,32 @@ impl CompositorHandler for JwmWaylandState {
                         self.enforce_toplevel_configure_size(win, surface);
                     }
                 }
-                BufferState::Removed => {
-                    let was_managed = self.take_window_mapping(win);
+                // XWayland can drop its buffer and recreate the backing
+                // wl_surface during iconification. Only the XWM knows when
+                // the managed child itself withdraws.
+                BufferState::Removed if self.x11_surfaces.contains_key(&win) => {
+                    self.invalidate_presentation_generation();
                     self.forget_surface_commit_epoch(win);
-                    if was_managed {
-                        info!("[udev/wayland] window unmapped win={win:?}");
-                        self.compositor_dead_windows.push(win.raw());
-                        self.push_event(BackendEvent::WindowUnmapped {
-                            window: win,
-                            from_configure: false,
-                        });
+                }
+                BufferState::Removed => {
+                    if self.mapped_windows.contains(&win)
+                        || self.manager_unmapped_windows.contains(&win)
+                    {
+                        self.withdraw_native_window(win);
                     }
-                    self.needs_redraw = true;
+                }
+                BufferState::None
+                    if self.withdrawn_native_windows.get(&win)
+                        == Some(&NativeRemap::AwaitInitialCommit) =>
+                {
+                    // Only the client's new bufferless commit starts the
+                    // handshake. Ignore any configure still in flight from
+                    // the previous lifetime and send one fresh initial size.
+                    self.withdrawn_native_windows
+                        .insert(win, NativeRemap::AwaitBuffer);
+                    if let Some(toplevel) = self.toplevels.get(&win).cloned() {
+                        self.send_initial_toplevel_size(win, &toplevel);
+                    }
                 }
                 BufferState::None => {}
             }
@@ -5169,90 +5810,8 @@ impl CompositorHandler for JwmWaylandState {
             self.needs_redraw = true;
         }
 
-        // Ensure initial configure for layer surfaces, similar to Anvil.
-        // Layer surfaces cannot attach a buffer before the initial configure is acked.
-        for output in &self.outputs {
-            let mut map = layer_map_for_output(output);
-            if map
-                .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
-                .is_none()
-            {
-                continue;
-            }
-
-            let initial_configure_sent = with_states(surface, |states| {
-                states
-                    .data_map
-                    .get::<LayerSurfaceData>()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .initial_configure_sent
-            });
-
-            map.arrange();
-
-            if !initial_configure_sent {
-                if let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL) {
-                    layer.layer_surface().send_configure();
-                    self.needs_redraw = true;
-                }
-            }
-
-            // Update tracked geometry for JWM and emit a configure notify when it changes.
-            if let (Some(win), Some(layer)) = (
-                win,
-                map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL),
-            ) {
-                let layer_info = layer
-                    .layer_surface()
-                    .with_cached_state(|data| LayerSurfaceInfo {
-                        exclusive_zone: data.exclusive_zone.into(),
-                        anchor_top: data.anchor.contains(Anchor::TOP),
-                        anchor_bottom: data.anchor.contains(Anchor::BOTTOM),
-                        anchor_left: data.anchor.contains(Anchor::LEFT),
-                        anchor_right: data.anchor.contains(Anchor::RIGHT),
-                    });
-                self.window_layer_info.insert(win, layer_info);
-
-                if let Some(geo) = map.layer_geometry(layer) {
-                    let origin = output.current_location() + geo.loc;
-                    let new_geo = Geometry {
-                        x: origin.x,
-                        y: origin.y,
-                        w: geo.size.w.max(0) as u32,
-                        h: geo.size.h.max(0) as u32,
-                        border: 0,
-                    };
-
-                    let changed = self
-                        .window_geometry
-                        .get(&win)
-                        .map(|old| {
-                            old.x != new_geo.x
-                                || old.y != new_geo.y
-                                || old.w != new_geo.w
-                                || old.h != new_geo.h
-                        })
-                        .unwrap_or(true);
-
-                    if changed {
-                        self.window_geometry.insert(win, new_geo);
-                        self.pending_events.lock().unwrap().push_back(
-                            BackendEvent::WindowConfigured {
-                                window: win,
-                                x: new_geo.x,
-                                y: new_geo.y,
-                                width: new_geo.w,
-                                height: new_geo.h,
-                                border_width: 0,
-                            },
-                        );
-                    }
-                }
-            }
-
-            break;
+        if win.is_some_and(|window| self.layer_surfaces.contains_key(&window)) {
+            self.arrange_committed_layer(surface);
         }
         let inactive_layer = self
             .layer_shell_state
@@ -5306,22 +5865,29 @@ impl CompositorHandler for JwmWaylandState {
         }
 
         if let Some(win) = self.surface_to_window.remove(&surface.id()) {
+            if let Some(x11) = self.x11_surfaces.get(&win) {
+                x11.forget_destroyed_surface(surface);
+                if self.x11_wl_surfaces.get(&win) == Some(surface) {
+                    self.x11_wl_surfaces.remove(&win);
+                }
+                if self.surface_for_window(win).is_none() {
+                    self.invalidate_presentation_generation();
+                    self.forget_surface_commit_epoch(win);
+                    if self.x11_keyboard_focus == Some(win) {
+                        self.forget_x11_focus(win);
+                        if self.active_toplevel == Some(win) && self.x11_can_receive_focus(win) {
+                            self.pending_x11_keyboard_focus = Some(win);
+                        }
+                    }
+                }
+                self.needs_redraw = true;
+                return;
+            }
             log::info!(
                 "[udev/wayland] surface_destroyed win={win:?} (client disconnected abruptly)"
             );
-            // If this surface is a layer-shell surface, ensure it is also removed from the layer map.
-            for output in &self.outputs {
-                let map = layer_map_for_output(output);
-                let layer = map
-                    .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
-                    .cloned();
-                drop(map);
-
-                if let Some(layer) = layer {
-                    let mut map = layer_map_for_output(output);
-                    map.unmap_layer(&layer);
-                    break;
-                }
+            if self.layer_surfaces.contains_key(&win) {
+                self.detach_layer(surface);
             }
 
             self.remove_wayland_window(win);
@@ -5384,6 +5950,9 @@ impl SeatHandler for JwmWaylandState {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&Self::KeyboardFocus>) {
+        self.pending_x11_keyboard_focus = None;
+        let owner = focused.and_then(|surface| self.surface_to_window.get(&surface.id()).copied());
+        self.sync_x11_keyboard_focus(owner);
         crate::backend::wayland_udev::viewer_handoff::focus_changed(self, focused);
         crate::backend::wayland_udev::remote_keyboard::focus_changed(self);
         for delivery in self.virtual_keyboards.values_mut() {
@@ -5405,7 +5974,18 @@ impl InputMethodHandler for JwmWaylandState {
         // ZwpInputPopupSurfaceV2 destructor only flips the alive tracker, it never
         // calls `dismiss_popup`, so stale dead entries would otherwise pile up here.
         self.im_popups.retain(|p| p.alive());
-        self.im_client_id = Some(surface.wl_surface().id());
+        let id = surface.wl_surface().id();
+        #[cfg(feature = "backend-wayland-udev")]
+        if self
+            .im_client_id
+            .as_ref()
+            .is_none_or(|previous| !previous.same_client_as(&id))
+        {
+            self.im_popup_class = self
+                .input_method_class(surface.wl_surface())
+                .unwrap_or_default();
+        }
+        self.im_client_id = Some(id);
         log::info!(
             "[ime] new_popup surface={:?} has_parent={} alive={} surface_alive={} total={}",
             surface.wl_surface().id(),
@@ -6053,6 +6633,20 @@ impl XdgDecorationHandler for JwmWaylandState {
 }
 
 impl XdgShellHandler for JwmWaylandState {
+    fn client_pong(&mut self, client: smithay::wayland::shell::xdg::ShellClient) {
+        // Smithay has already matched the outstanding serial and permits
+        // only one ping in flight per xdg_wm_base.
+        let target = self.pending_xdg_pings.iter().copied().find(|win| {
+            self.toplevels
+                .get(win)
+                .is_some_and(|surface| surface.client() == client)
+        });
+        if let Some(window) = target {
+            self.pending_xdg_pings.remove(&window);
+            self.push_event(BackendEvent::PingResponse { window });
+        }
+    }
+
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
     }
@@ -6551,6 +7145,257 @@ impl XdgShellHandler for JwmWaylandState {
     }
 }
 
+/// Match the edge used by Smithay’s layer map. A corner needs an explicit
+/// edge (layer-shell v5). With three anchors the unpaired edge wins.
+fn layer_exclusive_edge(
+    anchor: Anchor,
+    explicit: Option<Anchor>,
+) -> Option<xbar_core::placement::BarEdge> {
+    use xbar_core::placement::BarEdge;
+    let edges = explicit.unwrap_or(anchor);
+    let top = edges.contains(Anchor::TOP);
+    let bottom = edges.contains(Anchor::BOTTOM);
+    let left = edges.contains(Anchor::LEFT);
+    let right = edges.contains(Anchor::RIGHT);
+    match (top != bottom, left != right) {
+        (true, false) => Some(if top { BarEdge::Top } else { BarEdge::Bottom }),
+        (false, true) => Some(if left { BarEdge::Left } else { BarEdge::Right }),
+        _ => None,
+    }
+}
+
+fn layer_policy_info(
+    surface: &WlrLayerSurface,
+    origin: Point<i32, Logical>,
+) -> (Layer, LayerSurfaceInfo) {
+    surface.with_cached_state(|data| {
+        (
+            data.layer,
+            LayerSurfaceInfo {
+                output_origin: Some((origin.x, origin.y)),
+                exclusive_zone: data.exclusive_zone.into(),
+                exclusive_edge: layer_exclusive_edge(data.anchor, data.exclusive_edge),
+                anchor_top: data.anchor.contains(Anchor::TOP),
+                anchor_bottom: data.anchor.contains(Anchor::BOTTOM),
+                anchor_left: data.anchor.contains(Anchor::LEFT),
+                anchor_right: data.anchor.contains(Anchor::RIGHT),
+            },
+        )
+    })
+}
+
+impl JwmWaylandState {
+    fn layer_on_disabled_output(&self, win: WindowId) -> bool {
+        if self.soft_disabled_outputs.is_empty() {
+            return false;
+        }
+        self.layer_surfaces.get(&win).is_some_and(|(surface, _)| {
+            self.outputs.iter().any(|output| {
+                self.soft_disabled_outputs.contains(&output.name())
+                    && layer_map_for_output(output)
+                        .layers()
+                        .any(|layer| layer.wl_surface() == surface)
+            })
+        })
+    }
+
+    /// LayerMap belongs to an Output instance. Rebuilding KMS can replace
+    /// that instance while keeping the connector and every client alive.
+    /// An unplug, in contrast, ends the layer role's visible lifetime.
+    #[cfg(any(feature = "backend-wayland-udev", test))]
+    pub(crate) fn reconcile_layer_outputs(&mut self, previous: &[Output]) {
+        if self.layer_surfaces.is_empty() {
+            return;
+        }
+        for old in previous {
+            if self.outputs.contains(old) {
+                continue;
+            }
+            let replacement = self
+                .outputs
+                .iter()
+                .find(|o| o.name() == old.name())
+                .cloned();
+            let layers = {
+                let mut map = layer_map_for_output(old);
+                let layers: Vec<_> = map.layers().cloned().collect();
+                for layer in layers.iter().rev() {
+                    map.unmap_layer(layer);
+                }
+                layers
+            };
+            for layer in layers {
+                if let Some(output) = &replacement
+                    && layer_map_for_output(output).map_layer(&layer).is_ok()
+                {
+                    continue;
+                }
+                layer.layer_surface().send_close();
+                let surface = layer.wl_surface();
+                self.release_layer_keyboard_focus(surface);
+                if let Some(win) = self.surface_to_window.remove(&surface.id()) {
+                    self.remove_wayland_window(win);
+                }
+            }
+            self.request_client_flush();
+            self.needs_redraw = true;
+        }
+    }
+
+    /// A disabled head still owns its layer roles and their last buffers.
+    /// Withdraw the reservations while it is dark. Re-adopt buffered layers
+    /// *after* policy has learned which monitor owns the enabled output.
+    #[cfg(any(feature = "backend-wayland-udev", test))]
+    pub(crate) fn sync_layer_visibility(&mut self) {
+        if self.layer_surfaces.is_empty()
+            || (self.soft_disabled_outputs.is_empty() && self.withdrawn_native_windows.is_empty())
+        {
+            return;
+        }
+        for output in self.outputs.clone() {
+            let disabled = self.soft_disabled_outputs.contains(&output.name());
+            // Restoring keyboard focus may call back into seat policy.
+            // Release the non-reentrant layer-map guard before doing so.
+            let layers: Vec<_> = layer_map_for_output(&output).layers().cloned().collect();
+            for layer in layers {
+                let surface = layer.wl_surface();
+                let Some(&win) = self.surface_to_window.get(&surface.id()) else {
+                    continue;
+                };
+                if disabled {
+                    self.release_layer_keyboard_focus(surface);
+                    self.withdraw_native_window(win);
+                } else if self.withdrawn_native_windows.contains_key(&win)
+                    && !layer.geometry().size.is_empty()
+                    && self.manager_allows_surface_map(win)
+                {
+                    self.map_native_buffer(win);
+                }
+            }
+        }
+    }
+
+    fn detach_layer(&mut self, surface: &WlSurface) {
+        self.release_layer_keyboard_focus(surface);
+        for output in self.outputs.clone() {
+            let mut map = layer_map_for_output(&output);
+            let layer = map
+                .layers()
+                .find(|layer| layer.wl_surface() == surface)
+                .cloned();
+            if let Some(layer) = layer {
+                map.unmap_layer(&layer);
+                self.sync_arranged_layers(&output, &map, None);
+                self.needs_redraw = true;
+                break;
+            }
+        }
+    }
+
+    fn arrange_committed_layer(&mut self, surface: &WlSurface) {
+        for index in 0..self.outputs.len() {
+            let output = self.outputs[index].clone();
+            let mut map = layer_map_for_output(&output);
+            if map
+                .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                .is_none()
+            {
+                continue;
+            }
+            let initial_configure_sent = with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<LayerSurfaceData>()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .initial_configure_sent
+            });
+            // The initial configure follows the first state commit. No buffer
+            // may be attached until the client has acknowledged this size.
+            if map.arrange() {
+                self.needs_redraw = true;
+            }
+            if !initial_configure_sent
+                && let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+            {
+                layer.layer_surface().send_configure();
+                self.needs_redraw = true;
+            }
+            self.sync_arranged_layers(&output, &map, Some(surface));
+            break;
+        }
+    }
+
+    /// An exclusive panel can move other layers without those clients
+    /// committing again. Publish all affected rectangles after each arrange.
+    fn sync_arranged_layers(
+        &mut self,
+        output: &Output,
+        map: &smithay::desktop::LayerMap,
+        committed: Option<&WlSurface>,
+    ) {
+        let origin = output.current_location();
+        for layer in map.layers() {
+            let Some(&win) = self.surface_to_window.get(&layer.wl_surface().id()) else {
+                continue;
+            };
+            if committed == Some(layer.wl_surface()) {
+                let (level, info) = layer_policy_info(layer.layer_surface(), origin);
+                let old = self.window_layer_info.insert(win, info);
+                let level_changed = self
+                    .layer_surfaces
+                    .get_mut(&win)
+                    .is_some_and(|(_, current)| std::mem::replace(current, level) != level);
+                if level_changed || old != Some(info) {
+                    self.needs_redraw = true;
+                    self.push_event(BackendEvent::PropertyChanged {
+                        window: win,
+                        kind: PropertyKind::WindowType,
+                    });
+                }
+            } else if let Some(info) = self.window_layer_info.get_mut(&win) {
+                // Don't read uncommitted anchors or replace the initial layer
+                // declared by get_layer_surface with cached defaults.
+                info.output_origin = Some((origin.x, origin.y));
+            }
+
+            let Some(geo) = map.layer_geometry(layer) else {
+                continue;
+            };
+            let x = origin.x.saturating_add(geo.loc.x);
+            let y = origin.y.saturating_add(geo.loc.y);
+            let w = geo.size.w.max(0) as u32;
+            let h = geo.size.h.max(0) as u32;
+            if self
+                .window_geometry
+                .get(&win)
+                .is_some_and(|old| (old.x, old.y, old.w, old.h) == (x, y, w, h))
+            {
+                continue;
+            }
+            self.window_geometry.insert(
+                win,
+                Geometry {
+                    x,
+                    y,
+                    w,
+                    h,
+                    border: 0,
+                },
+            );
+            self.push_event(BackendEvent::WindowConfigured {
+                window: win,
+                x,
+                y,
+                width: w,
+                height: h,
+                border_width: 0,
+            });
+        }
+    }
+}
+
 impl WlrLayerShellHandler for JwmWaylandState {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
         &mut self.layer_shell_state
@@ -6560,16 +7405,21 @@ impl WlrLayerShellHandler for JwmWaylandState {
         &mut self,
         surface: WlrLayerSurface,
         output: Option<WlOutput>,
-        _layer: Layer,
+        layer: Layer,
         namespace: String,
     ) {
-        let output = output
-            .as_ref()
-            .and_then(Output::from_resource)
-            .or_else(|| {
-                // If the client didn't pick an output, prefer the one under the pointer.
-                let location = self.pointer_location;
-                self.outputs.iter().find_map(|o| {
+        let output = if let Some(resource) = output {
+            Output::from_resource(&resource).filter(|output| self.outputs.contains(output))
+        } else {
+            // If the client didn't pick an output, prefer the one under the pointer.
+            let location = self.pointer_location;
+            let mut active = self
+                .outputs
+                .iter()
+                .filter(|o| !self.soft_disabled_outputs.contains(&o.name()));
+            active
+                .clone()
+                .find_map(|o| {
                     let Some(mode) = o.current_mode() else {
                         return None;
                     };
@@ -6583,50 +7433,40 @@ impl WlrLayerShellHandler for JwmWaylandState {
                         None
                     }
                 })
-            })
-            .or_else(|| self.outputs.first().cloned());
+                .or_else(|| active.next().cloned())
+        };
         let Some(output) = output else {
+            surface.send_close();
+            self.request_client_flush();
             return;
         };
 
-        // Log the client-provided intent; very useful to confirm whether bars are using layer-shell
-        // and which anchors/exclusive zone they request.
-        surface.with_cached_state(|data| {
-            log::info!(
-                "[layer-shell] new_surface ns='{}' layer={:?} anchor={:?} excl_zone={:?} size={:?} margin={:?} kbd={:?}",
-                namespace,
-                data.layer,
-                data.anchor,
-                data.exclusive_zone,
-                data.size,
-                data.margin,
-                data.keyboard_interactivity
-            );
-        });
+        // Only the role and output have been negotiated. Anchors, size and
+        // margins become reliable at the first commit.
+        log::debug!(
+            "[layer-shell] new_surface ns='{namespace}' layer={layer:?} output={}",
+            output.name()
+        );
 
         let win = self.alloc_window_id();
         let obj_id = surface.wl_surface().id();
 
-        let layer_info = surface.with_cached_state(|data| LayerSurfaceInfo {
-            exclusive_zone: data.exclusive_zone.into(),
-            anchor_top: data.anchor.contains(Anchor::TOP),
-            anchor_bottom: data.anchor.contains(Anchor::BOTTOM),
-            anchor_left: data.anchor.contains(Anchor::LEFT),
-            anchor_right: data.anchor.contains(Anchor::RIGHT),
-        });
+        let origin = output.current_location();
+        let (_, layer_info) = layer_policy_info(&surface, origin);
 
         // Track as a JWM window so status bars (and other docks) can be detected via title/app_id.
         self.surface_to_window.insert(obj_id, win);
         self.layer_surfaces
-            .insert(win, surface.wl_surface().clone());
+            .insert(win, (surface.wl_surface().clone(), layer));
         self.window_layer_info.insert(win, layer_info);
 
-        // Placeholder geometry until the layer map arranges and we observe it in `commit()`.
+        // The first arrange may replace this placeholder with a zero-sized
+        // rectangle. Output ownership stays in the layer metadata.
         self.window_geometry.insert(
             win,
             Geometry {
-                x: 0,
-                y: 0,
+                x: origin.x,
+                y: origin.y,
                 w: 1,
                 h: 1,
                 border: 0,
@@ -6636,30 +7476,19 @@ impl WlrLayerShellHandler for JwmWaylandState {
         self.window_app_id.insert(win, namespace.clone());
         self.window_is_fullscreen.insert(win, false);
 
-        self.push_event(BackendEvent::WindowCreated(win));
-
+        if self.soft_disabled_outputs.contains(&output.name()) {
+            self.withdrawn_native_windows
+                .insert(win, NativeRemap::AwaitBuffer);
+        } else {
+            self.push_event(BackendEvent::WindowCreated(win));
+        }
         let mut map = layer_map_for_output(&output);
         let _ = map.map_layer(&DesktopLayerSurface::new(surface, namespace));
         self.needs_redraw = true;
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
-        self.release_layer_keyboard_focus(surface.wl_surface());
-        for output in &self.outputs {
-            let map = layer_map_for_output(output);
-            let layer = map
-                .layers()
-                .find(|&layer| layer.layer_surface() == &surface)
-                .cloned();
-            drop(map);
-
-            if let Some(layer) = layer {
-                let mut map = layer_map_for_output(output);
-                map.unmap_layer(&layer);
-                self.needs_redraw = true;
-                break;
-            }
-        }
+        self.detach_layer(surface.wl_surface());
 
         // The wl_surface may outlive its layer role and even take a new one,
         // which allocates a fresh WindowId. Retire this role's window now, as
@@ -6703,8 +7532,8 @@ fn output_logical_size(
 #[derive(Debug, Clone, Copy)]
 struct ManagedXwaylandWindow {
     window: WindowId,
-    /// The window carries the `_NET_WM_STATE` maximized pair.
-    maximized: bool,
+    /// A partial maximize still leaves a free axis for ConfigureRequest.
+    maximized: MaximizeAxes,
     /// The geometry JWM last configured the window with, if any.
     configured: Option<Geometry>,
 }
@@ -6748,11 +7577,10 @@ fn route_xwayland_configure_request(
                 .into(),
         ));
     };
-    // A maximized window's geometry belongs to shared policy (the work
-    // area); a client self-resize would silently un-maximize it behind JWM's
-    // back. A restack-only request, or a window JWM never configured, still
-    // goes to policy like any other.
-    if managed.maximized
+    // Only a full maximize owns the whole rectangle. Shared policy strips
+    // just the locked axes on a partial maximize, and updates the restore
+    // rectangle for any accepted movement on a free axis.
+    if managed.maximized.both()
         && (x.is_some() || y.is_some() || w.is_some() || h.is_some())
         && let Some(g) = managed.configured
     {
@@ -7380,7 +8208,9 @@ mod protocol_hardening_tests {
         XwaylandConfigureRoute, frame_callback_timestamp, order_clipboard_captures,
         output_logical_size, route_xwayland_configure_request,
     };
-    use crate::backend::api::{BackendEvent, Geometry, NetWmAction, NetWmState};
+    use crate::backend::api::{
+        BackendEvent, Geometry, MaximizeAxes, NetWmAction, NetWmState, WindowType,
+    };
     use crate::backend::clipboard_offer::CapturedClipboard;
     use crate::backend::common_define::{ConfigWindowBits, WindowId};
     use crate::backend::wayland_udev::image_copy_capture::wire_test_client::{Server, test_output};
@@ -7789,7 +8619,7 @@ mod protocol_hardening_tests {
     fn ordinary(window: WindowId) -> Option<ManagedXwaylandWindow> {
         Some(ManagedXwaylandWindow {
             window,
-            maximized: false,
+            maximized: MaximizeAxes::NONE,
             configured: None,
         })
     }
@@ -7865,7 +8695,7 @@ mod protocol_hardening_tests {
         let maximized = |configured| {
             Some(ManagedXwaylandWindow {
                 window,
-                maximized: true,
+                maximized: MaximizeAxes::BOTH,
                 configured,
             })
         };
@@ -7882,6 +8712,39 @@ mod protocol_hardening_tests {
                 XwaylandConfigureRoute::Reply(rect) => assert_eq!(rect, jwm_rect),
                 other => panic!("a maximized window left the work area: {other:?}"),
             }
+        }
+
+        for axes in [MaximizeAxes::VERT, MaximizeAxes::HORZ] {
+            let managed = ManagedXwaylandWindow {
+                window,
+                maximized: axes,
+                configured: Some(work_area),
+            };
+            let XwaylandConfigureRoute::Policy {
+                mask_bits, changes, ..
+            } = route_xwayland_configure_request(
+                Some(managed),
+                current,
+                Some(41),
+                Some(53),
+                Some(540),
+                Some(310),
+            )
+            else {
+                panic!("a single-axis maximize must leave the free axis to policy")
+            };
+            assert_eq!(
+                mask_bits,
+                (ConfigWindowBits::X
+                    | ConfigWindowBits::Y
+                    | ConfigWindowBits::WIDTH
+                    | ConfigWindowBits::HEIGHT)
+                    .bits()
+            );
+            assert_eq!(
+                (changes.x, changes.y, changes.width, changes.height),
+                (Some(41), Some(53), Some(540), Some(310))
+            );
         }
 
         // A restack-only request names no geometry: policy handles it.
@@ -7915,7 +8778,7 @@ mod protocol_hardening_tests {
         // The gate never catches an ordinary window JWM configured.
         let configured = Some(ManagedXwaylandWindow {
             window,
-            maximized: false,
+            maximized: MaximizeAxes::NONE,
             configured: Some(work_area),
         });
         match route_xwayland_configure_request(configured, current, None, None, Some(400), None) {
@@ -7998,6 +8861,183 @@ mod protocol_hardening_tests {
     }
 
     #[test]
+    fn layer_exclusive_edge_respects_explicit_corners_and_unpaired_anchors() {
+        use super::{Anchor, layer_exclusive_edge};
+        use xbar_core::placement::BarEdge;
+        for (anchor, edge) in [
+            (Anchor::TOP, BarEdge::Top),
+            (Anchor::BOTTOM, BarEdge::Bottom),
+            (Anchor::LEFT, BarEdge::Left),
+            (Anchor::RIGHT, BarEdge::Right),
+        ] {
+            assert_eq!(layer_exclusive_edge(anchor, None), Some(edge));
+            assert_eq!(
+                layer_exclusive_edge(Anchor::all(), Some(anchor)),
+                Some(edge)
+            );
+            let span = if edge.is_vertical() {
+                Anchor::TOP | Anchor::BOTTOM
+            } else {
+                Anchor::LEFT | Anchor::RIGHT
+            };
+            assert_eq!(layer_exclusive_edge(span | anchor, None), Some(edge));
+            assert_eq!(layer_exclusive_edge(span, None), None);
+        }
+        let corner = Anchor::TOP | Anchor::RIGHT;
+        assert_eq!(
+            layer_exclusive_edge(corner, Some(Anchor::RIGHT)),
+            Some(BarEdge::Right)
+        );
+        for ambiguous in [Anchor::empty(), corner, Anchor::all()] {
+            assert_eq!(layer_exclusive_edge(ambiguous, None), None);
+        }
+    }
+
+    #[test]
+    fn native_input_regions_route_hits_to_siblings_and_subsurfaces() {
+        use crate::backend::wayland_udev::image_copy_capture::authority_tests::{
+            App, sized_shm_buffer_file,
+        };
+
+        let mut server = Server::new();
+        let lower = App::with_size_color(&mut server, [0xff; 4], 40, 30);
+        let mut upper = App::with_size_color(&mut server, [0xff; 4], 40, 30);
+        let pick = |server: &Server, x, y| {
+            server
+                .state
+                .surface_under((x, y).into())
+                .map(|(win, s, origin)| (win.unwrap(), s.id().protocol_id(), (origin.x, origin.y)))
+        };
+        let top = Some((upper.window, upper.surface, (0., 0.)));
+        let bottom = Some((lower.window, lower.surface, (0., 0.)));
+        assert_eq!(pick(&server, 10., 8.), top);
+        let c = &mut upper.client;
+        let compositor = c.bind("wl_compositor", 6);
+        let region = c.new_id();
+        c.request(compositor, 1, &[region]);
+        c.request(region, 1, &[0, 0, 3, 4]);
+        c.request(upper.surface, 5, &[region]);
+        // The set_input_region request copies the region and takes effect on commit.
+        c.request(region, 2, &[0, 0, 3, 4]);
+        server.roundtrip();
+        assert_eq!(pick(&server, 10., 8.), top);
+        c.request(upper.surface, 6, &[]);
+        server.roundtrip();
+        assert_eq!(pick(&server, 2.99, 3.5), top);
+        assert_eq!(pick(&server, 3., 2.), bottom);
+        assert_eq!(pick(&server, 2., 4.), bottom);
+
+        let subcompositor = c.bind("wl_subcompositor", 1);
+        let child = c.new_id();
+        c.request(compositor, 0, &[child]);
+        let sub = c.new_id();
+        c.request(subcompositor, 1, &[sub, child, upper.surface]);
+        c.request(sub, 1, &[9, 7]);
+        let (buf, _backing) = sized_shm_buffer_file(&mut server, c, [0xff; 4], 5, 4);
+        c.request(child, 1, &[buf, 0, 0]);
+        c.request(child, 6, &[]);
+        c.request(upper.surface, 5, &[region]); // empty
+        c.request(region, 0, &[]);
+        c.request(upper.surface, 6, &[]);
+        server.roundtrip();
+        assert_eq!(pick(&server, 2., 2.), bottom);
+        assert_eq!(
+            pick(&server, 10., 8.),
+            Some((upper.window, child, (9., 7.)))
+        );
+        assert_eq!(pick(&server, 14., 8.), bottom);
+        server.state.focus_pointer_target(
+            (10., 8.).into(),
+            smithay::utils::SERIAL_COUNTER.next_serial(),
+            true,
+        );
+        assert_eq!(
+            server.state.seat.get_keyboard().unwrap().current_focus(),
+            server.state.surface_for_window(upper.window)
+        );
+        server
+            .state
+            .window_geometry
+            .get_mut(&upper.window)
+            .unwrap()
+            .border = 2;
+        assert_eq!(pick(&server, -1., 2.), top, "the WM owns the border");
+        c.request(upper.surface, 5, &[0]); // infinite
+        c.request(upper.surface, 6, &[]);
+        server.roundtrip();
+        assert_eq!(pick(&server, 14., 8.), top);
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    #[test]
+    fn popup_hit_follows_the_stack_of_its_parent() {
+        use crate::backend::wayland_udev::image_copy_capture::{
+            authority_tests::App, popup_tests::Popup,
+        };
+        let mut server = Server::new();
+        let mut app = App::with_size_color(&mut server, [0xff; 4], 40, 30);
+        let popup = Popup::new(
+            &mut server,
+            &mut app.client,
+            app.xdg,
+            (4, 5, 10, 10),
+            [0xff; 4],
+        );
+        let top = App::with_size_color(&mut server, [0xff; 4], 40, 30);
+        let point = (6., 8.).into();
+        let hit = server.state.seat_hit(point);
+        assert_eq!(hit.window, Some(top.window));
+        assert_eq!(hit.popup_parent, None);
+        assert!(server.state.popup_surface_under(point).is_none());
+
+        server.state.window_stack = vec![top.window, app.window];
+        let hit = server.state.seat_hit(point);
+        assert_eq!(hit.popup_parent, Some(app.window));
+        assert_eq!(hit.focus.unwrap().0.id().protocol_id(), popup.surface);
+        server.state.mapped_windows.remove(&app.window);
+        assert_eq!(server.state.seat_hit(point).window, Some(top.window));
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    #[test]
+    fn popup_empty_input_region_reveals_its_parent() {
+        use crate::backend::wayland_udev::image_copy_capture::{
+            authority_tests::App, popup_tests::Popup,
+        };
+        let mut server = Server::new();
+        let mut app = App::with_size_color(&mut server, [0xff; 4], 40, 30);
+        let popup = Popup::new(
+            &mut server,
+            &mut app.client,
+            app.xdg,
+            (4, 5, 10, 10),
+            [0xff; 4],
+        );
+        let point = (6., 8.).into();
+        let pick = |s: &Server| {
+            s.state
+                .surface_under(point)
+                .map(|(_, s, _)| s.id().protocol_id())
+        };
+        assert_eq!(pick(&server), Some(popup.surface));
+        let hit = server.state.seat_hit(point);
+        assert_eq!(hit.popup_parent, Some(app.window));
+        assert_eq!(hit.window, None);
+        let compositor = app.client.bind("wl_compositor", 6);
+        let region = app.client.new_id();
+        app.client.request(compositor, 1, &[region]);
+        app.client.request(popup.surface, 5, &[region]);
+        app.client.request(region, 0, &[]);
+        app.client.request(popup.surface, 6, &[]);
+        server.roundtrip();
+        assert!(server.state.popup_surface_under(point).is_none());
+        assert_eq!(pick(&server), Some(app.surface));
+        let hit = server.state.seat_hit(point);
+        assert_eq!(hit.window, Some(app.window));
+        assert_eq!(hit.popup_parent, None);
+    }
+
+    #[test]
     fn layer_pointer_hit_respects_regions_and_subsurface_origin() {
         use crate::backend::wayland_udev::image_copy_capture::wire_test_client::Client;
         use std::os::fd::AsRawFd;
@@ -8038,6 +9078,18 @@ mod protocol_hardening_tests {
             let mut args = vec![role, surface, wl_output, level];
             args.extend(string_words(label));
             client.request(shell, 0, &args);
+            if level == 1 {
+                // The toolkit has not committed anchors or an exclusive
+                // zone, but the window already belongs below applications.
+                server.roundtrip();
+                let (&win, _) = server.state.layer_surfaces.iter().next().unwrap();
+                assert_eq!(
+                    server.state.window_layer_info[&win].output_origin,
+                    Some((105, 13))
+                );
+                assert_eq!(server.state.policy_window_types(win), [WindowType::Desktop]);
+                assert!(server.state.has_window_net_state(win, NetWmState::Below));
+            }
             client.request(role, 0, &[40, 30]); // set_size
             client.request(role, 1, &[1 | 4]); // top | left
             client.request(role, 3, &[5, 0, 0, 6]); // local offset (6, 5)
@@ -8063,7 +9115,7 @@ mod protocol_hardening_tests {
             let buffer = client.new_id();
             client.request(pool, 0, &[buffer, 0, 40, 30, 160, 1]); // XRGB8888
             client.request(surface, 1, &[buffer, 0, 0]);
-            surface
+            (surface, role)
         };
         let pick = |server: &Server, x, y| {
             server
@@ -8076,15 +9128,22 @@ mod protocol_hardening_tests {
         };
         // A non-exclusive desktop widget can be dragged before any upper
         // layer maps; the same point must prefer the upper layers later.
-        let widget = make_layer(&mut client, &mut server, 1, "fixture-desktop-clock");
+        let (widget, _) = make_layer(&mut client, &mut server, 1, "fixture-desktop-clock");
         client.request(widget, 6, &[]);
         server.roundtrip();
+        let (&win, _) = server.state.layer_surfaces.iter().next().unwrap();
+        assert_eq!(
+            server.state.window_layer_info[&win].output_origin,
+            Some((105, 13))
+        );
+        assert_eq!(server.state.policy_window_types(win), [WindowType::Desktop]);
+        assert!(server.state.has_window_net_state(win, NetWmState::Below));
         assert_eq!(pick(&server, 117.0, 24.0), Some((widget, (111.0, 18.0))));
         assert_eq!(pick(&server, 109.0, 20.0), None);
-        let top = make_layer(&mut client, &mut server, 2, "fixture-top");
+        let (top, top_role) = make_layer(&mut client, &mut server, 2, "fixture-top");
         client.request(top, 6, &[]);
         server.roundtrip();
-        let overlay = make_layer(&mut client, &mut server, 3, "fixture-overlay");
+        let (overlay, overlay_role) = make_layer(&mut client, &mut server, 3, "fixture-overlay");
         let region = client.new_id();
         client.request(compositor, 1, &[region]);
         client.request(region, 1, &[0, 0, 3, 3]);
@@ -8115,8 +9174,238 @@ mod protocol_hardening_tests {
 
         assert_eq!(pick(&server, 121.0, 26.0), Some((child, (120.0, 25.0))));
         assert_eq!(pick(&server, 117.0, 24.0), Some((top, (111.0, 18.0))));
+        // Clicking a child cannot circumvent the layer's keyboard policy.
+        let keyboard = server.state.seat.get_keyboard().unwrap();
+        let key_target = || keyboard.current_focus().map(|s| s.id().protocol_id());
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        server
+            .state
+            .focus_pointer_target((121., 26.).into(), serial, true);
+        assert_eq!(key_target(), None);
+        client.request(overlay_role, 4, &[2]); // on demand
+        client.request(overlay, 6, &[]);
+        server.roundtrip();
+        server
+            .state
+            .focus_pointer_target((121., 26.).into(), serial, false);
+        assert_eq!(key_target(), None);
+        server
+            .state
+            .focus_pointer_target((121., 26.).into(), serial, true);
+        assert_eq!(key_target(), Some(overlay));
+        assert!(server.state.active_toplevel.is_none());
+
+        let exclusive = |server: &Server| {
+            server
+                .state
+                .exclusive_keyboard_layer()
+                .map(|s| s.id().protocol_id())
+        };
+        assert_eq!(exclusive(&server), None);
+        client.request(top_role, 4, &[1]); // exclusive, neutral zone
+        client.request(top_role, 2, &[0]);
+        client.request(top, 6, &[]);
+        server.roundtrip();
+        assert_eq!(exclusive(&server), Some(top));
+        client.request(overlay_role, 4, &[1]); // overlay with zone -1 wins
+        client.request(overlay, 6, &[]);
+        server.roundtrip();
+        assert_eq!(exclusive(&server), Some(overlay));
         server.state.session_locked = true;
+        assert_eq!(exclusive(&server), None);
         assert_eq!(pick(&server, 121.0, 26.0), None);
+    }
+
+    #[test]
+    fn layer_reservation_reflows_other_panels_without_another_client_commit() {
+        let mut server = Server::new();
+        let output = test_output("LAYER-STACK");
+        server.state.outputs.push(output.clone());
+        let mut client = RawClient::connect(&mut server, JwmClientState::default());
+        let compositor = client.bind("wl_compositor", 6);
+        let shell = client.bind("zwlr_layer_shell_v1", 4);
+        let create_panel = |client: &mut RawClient, server: &mut Server, zone| {
+            let surface = client.new_id();
+            client.request(compositor, 0, &[surface]);
+            let role = client.new_id();
+            let mut args = vec![role, surface, 0, 2];
+            args.extend(string_words("fixture-panel"));
+            client.request(shell, 0, &args);
+            client.request(role, 0, &[0, 6]);
+            client.request(role, 1, &[1 | 4 | 8]); // top, left, right
+            client.request(role, 2, &[zone]);
+            client.request(surface, 6, &[]);
+            server.roundtrip();
+            (surface, role, created_window(server))
+        };
+        let (surface, role, first) = create_panel(&mut client, &mut server, 8);
+        let (_, _, second) = create_panel(&mut client, &mut server, 4);
+        assert_eq!(server.state.window_geometry[&second].y, 8);
+        client.request(role, 2, &[15]); // same buffer and position
+        client.request(surface, 6, &[]);
+        server.roundtrip();
+        let events = drain_events(&server);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, BackendEvent::PropertyChanged {
+            window, kind: super::PropertyKind::WindowType
+        } if *window == first))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, BackendEvent::WindowConfigured {
+            window, y: 15, ..
+        } if *window == second))
+        );
+        output.change_current_state(None, None, None, Some((-100, 32).into()));
+        server.state.refresh_output_dependent_state();
+        assert_eq!(server.state.window_geometry[&second].y, 47);
+        assert_eq!(
+            server.state.window_layer_info[&second].output_origin,
+            Some((-100, 32))
+        );
+        client.request(role, 7, &[]); // withdraw the first reservation
+        server.roundtrip();
+        assert_eq!(server.state.window_geometry[&second].y, 32);
+    }
+
+    #[test]
+    fn wire_native_remap_recreates_policy_once_per_mapped_lifetime() {
+        use crate::backend::wayland_udev::image_copy_capture::authority_tests::App;
+        let mut server = Server::new();
+        let mut app = App::new(&mut server);
+        drain_events(&server);
+        for _ in 0..2 {
+            server.state.set_active_toplevel(Some(app.window));
+            app.unmap(&mut server);
+            server.state.set_active_toplevel(None);
+            // A late configure from the old lifetime does not answer
+            // the new empty commit. Drain it before requesting a remap.
+            server.state.toplevels[&app.window].send_configure();
+            server.roundtrip();
+            app.client.events();
+            app.remap(&mut server);
+            app.client.request(app.surface, 6, &[]);
+            server.roundtrip();
+            let lifecycle = drain_events(&server)
+                .into_iter()
+                .filter_map(|event| match event {
+                    BackendEvent::WindowUnmapped { window, .. } if window == app.window => {
+                        Some("unmap")
+                    }
+                    BackendEvent::WindowCreated(w) if w == app.window => Some("adopt"),
+                    BackendEvent::WindowMapped(w) if w == app.window => Some("map"),
+                    BackendEvent::WindowDestroyed(w) if w == app.window => Some("destroy"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(lifecycle, ["unmap", "adopt", "map"]);
+        }
+    }
+
+    #[test]
+    fn layer_survives_output_rebuild_and_soft_disable_but_closes_on_unplug() {
+        use crate::backend::wayland_udev::image_copy_capture::authority_tests::sized_shm_buffer_file;
+        use smithay::desktop::layer_map_for_output;
+        let mut server = Server::new();
+        let original = test_output("PANEL");
+        server.state.outputs.push(original.clone());
+        let mut client = server.connect();
+        let compositor = client.bind("wl_compositor", 6);
+        let shell = client.bind("zwlr_layer_shell_v1", 4);
+        let (buffer, _file) = sized_shm_buffer_file(&mut server, &mut client, [255; 4], 40, 30);
+        let surface = client.new_id();
+        client.request(compositor, 0, &[surface]);
+        let role = client.new_id();
+        let mut args = vec![role, surface, 0, 3];
+        args.extend(string_words("fixture-overlay"));
+        client.request(shell, 0, &args);
+        client.request(role, 0, &[40, 30]);
+        client.request(role, 4, &[1]); // keyboard exclusive, no anchors
+        client.request(surface, 6, &[]);
+        server.roundtrip();
+        let win = created_window(&server);
+        assert_eq!(
+            server.state.policy_window_types(win),
+            [WindowType::Notification]
+        );
+        let configure = client
+            .events()
+            .into_iter()
+            .find(|e| e.sender == role && e.opcode == 0)
+            .unwrap();
+        client.request(role, 6, &[configure.args[0]]);
+        client.request(surface, 1, &[buffer, 0, 0]);
+        client.request(surface, 6, &[]);
+        server.roundtrip();
+        assert!(server.state.exclusive_keyboard_layer().is_some());
+        let replacement = test_output("PANEL");
+        replacement.change_current_state(None, None, None, Some((300, 42).into()));
+        let x = server.state.window_geometry[&win].x;
+        server.state.outputs = vec![replacement.clone()];
+        server
+            .state
+            .reconcile_layer_outputs(std::slice::from_ref(&original));
+        server.state.refresh_output_dependent_state();
+        assert_eq!(layer_map_for_output(&original).layers().count(), 0);
+        assert_eq!(layer_map_for_output(&replacement).layers().count(), 1);
+        assert_eq!(server.state.window_geometry[&win].x, x + 300);
+        assert!(server.state.exclusive_keyboard_layer().is_some());
+        drain_events(&server);
+
+        server
+            .state
+            .soft_disabled_outputs
+            .insert(replacement.name());
+        server.state.sync_layer_visibility();
+        client.request(surface, 1, &[buffer, 0, 0]);
+        client.request(surface, 6, &[]);
+        server.roundtrip();
+        assert!(server.state.exclusive_keyboard_layer().is_none());
+        assert!(!server.state.mapped_windows.contains(&win));
+        assert_eq!(
+            drain_events(&server)
+                .iter()
+                .filter(|e| matches!(e,
+            BackendEvent::WindowUnmapped { window, .. } if *window == win))
+                .count(),
+            1
+        );
+        server.state.soft_disabled_outputs.clear();
+        server.state.sync_layer_visibility();
+        assert_eq!(created_window(&server), win);
+        assert!(server.state.exclusive_keyboard_layer().is_some());
+        assert!(
+            !client
+                .events()
+                .iter()
+                .any(|e| e.sender == role && e.opcode == 1)
+        );
+
+        server.state.outputs.clear();
+        server.state.reconcile_layer_outputs(&[replacement]);
+        server.roundtrip();
+        assert_eq!(
+            client
+                .events()
+                .iter()
+                .filter(|e| e.sender == role && e.opcode == 1)
+                .count(),
+            1
+        );
+        assert!(!server.state.layer_surfaces.contains_key(&win));
+        client.request(role, 7, &[]);
+        server.roundtrip();
+        assert_eq!(
+            drain_events(&server)
+                .iter()
+                .filter(|e| matches!(e,
+            BackendEvent::WindowDestroyed(w) if *w == win))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -9246,6 +10535,10 @@ mod protocol_hardening_tests {
             fingers: 3,
             direction: "left",
             config_signature: String::new(),
+        });
+        server.state.push_event(BackendEvent::WorkspaceActivate {
+            monitor: None,
+            tag_mask: 2,
         });
         let events = server.state.pending_events.lock().unwrap();
         assert_eq!(events.len(), 1);

@@ -10,6 +10,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -101,7 +102,11 @@ class Console:
     def step(self, label):
         positions = {"move": (180, 276), "to_second": (1300, 280),
                      "back": (230, 320), "hide": (600, 280)}
-        if label == "motion":
+        if label in ("layout_right", "layout_left", "layout_down", "layout_ret", "layout_esc"):
+            key = label.removeprefix("layout_")
+            self.command("send-key", keys=[{"type": "qcode", "data": key}], **{"hold-time": 60})
+            time.sleep(.2)
+        elif label == "motion":
             for i in range(75):
                 self.move(100 + 3 * i, 300 - i)
                 time.sleep(.025)
@@ -227,6 +232,25 @@ def validate_vt(snapshots, dual):
     completions = [rows[k][0]["flips"]["completed"] for k in ("post_vt", "final_vt")]
     require(completions[1] > completions[0], "no new frame after VT return")
     return {"session_started_ns": sessions, "primary_completed_after_resume": completions}
+
+
+def validate_vt_inputs(read):
+    def runtime(name):
+        response = read(name)
+        require(response["success"], f"{name}: input query failed")
+        return response["data"]["runtime"]
+
+    before = runtime("before_vt_inputs")
+    paused = runtime("paused_gesture")
+    after = runtime("after_vt_inputs")
+    require(paused["provider"] == "libinput" and paused["state"] == "suspended"
+            and paused["session_active"] is False and paused["operational"] is False,
+            "inactive VT did not report suspended input")
+    require(before["active"] and after["active"], "input session did not resume")
+    devices = sorted(d["identifier"] for d in before["devices"])
+    require(devices and devices == sorted(d["identifier"] for d in after["devices"]),
+            "input devices missing before first physical event")
+    return len(devices)
 
 
 def dma_feedback(events, count, direct, warmup):
@@ -392,6 +416,45 @@ def validate_dma_recovery(read):
                 generations=generations, steady=steady)
 
 
+def validate_pointer_timing(before, after):
+    """Check a real guest input sample, without assuming one render per motion."""
+    for sample in (before, after):
+        require(sample.get("input_latency_measurement") == "wayland_pointer_to_render_end",
+                "missing Wayland pointer timing boundary")
+    count = after["input_latency_samples"]
+    require(0 <= before["input_latency_samples"] < count <= 300,
+            "pointer input did not produce a fresh compositor sample")
+    times = [after[f"input_latency_{name}_ms"] for name in ("p50", "p95", "p99")]
+    require(all(math.isfinite(t) for t in times) and 0 <= times[0] <= times[1] <= times[2],
+            f"invalid pointer percentiles {times}")
+    return {"samples": count, "p95_ms": times[1]}
+
+
+def validate_panel_layout(read, refresh):
+    """Match both WM and KMS geometry after each keyboard operation."""
+    vertical = [(0, SECONDARY[1]), (0, 0)]
+    positions = {
+        "swapped": [(SECONDARY[0], 0), (0, 0)],
+        "restored": [(0, 0), (PRIMARY[0], 0)],
+        "vertical": vertical,
+        "cancelled": vertical,
+    }
+    for action, origins in positions.items():
+        status = read("panel_" + action)["wayland_status"]
+        heads = sorted(status["outputs"], key=lambda head: head["name"])
+        monitors = sorted(read("monitors_" + action)["data"], key=lambda mon: mon["name"])
+        require(len(heads) == len(monitors) == 2, f"{action} lost an output")
+        for i, ((x, y), (w, h)) in enumerate(zip(origins, [PRIMARY, SECONDARY])):
+            head, monitor = heads[i], monitors[i]
+            require(head["name"] == monitor["name"] == f"Virtual-{i + 1}"
+                    and head["refresh_mhz"] == refresh[i] and head["scale"] == 1.0,
+                    f"{action} changed connector, scale or mode")
+            require(head["geometry"] == dict(x=x, y=y, width=w, height=h)
+                    and [monitor[k] for k in ("x", "y", "w", "h")] == [x, y, w, h],
+                    f"{action} inconsistent geometry on {head['name']}")
+    return positions
+
+
 def validate(out, dual):
     """Check pixels independently of what the compositor says it drew."""
     def read(label):
@@ -439,6 +502,7 @@ def validate(out, dual):
         require(all(not h["tearing"] and h["blocker"] for h in hints["outputs"]),
                 f"{label} missing synchronous fallback reason")
     require(read("away")["success"] and read("return")["success"], "tag change failed")
+    pointer = validate_pointer_timing(read("pointer_before")["data"], read("pointer_after")["data"])
     solid("visible", BLUE, cursor=(180, 276))
     solid("empty", BACKGROUND)
     for name in ("hidden", "restored", "compositor"):
@@ -479,6 +543,7 @@ def validate(out, dual):
         require(layout(label) == refresh, f"{label} lost a mode on VT switch")
     vt = validate_vt({label: read(label)["wayland_status"]
                       for label in ("pre_vt", "post_vt", "final_vt")}, dual)
+    vt["resumed_input_devices"] = validate_vt_inputs(read)
     require(read("away_vt")["success"] and read("return_vt")["success"], "VT tag change failed")
     for label in ("vt", "dark_vt", "blue_vt"):
         solid(label, BACKGROUND if label == "dark_vt" else BLUE)
@@ -529,6 +594,7 @@ def validate(out, dual):
                 size = (1280, 720) if label == "plugged" else SECONDARY
                 solid("recovery_" + label + "-second", BACKGROUND, size)
     return {"refresh_mhz": refresh, "motion": read("motion")["outputs"],
+            "pointer_timing": pointer, "panel_layout": validate_panel_layout(read, refresh) if dual else None,
             "hotplug": hotplug, "vt": vt, "dmabuf": dma, "retained_buffer": recovery, "passed": True}
 
 

@@ -60,7 +60,7 @@ if [[ -z ${JWM_TOOL:-} ]]; then
 fi
 command -v python3 >/dev/null 2>&1 || fail 'python3 is required to validate IPC status'
 
-status=$("$JWM_TOOL" msg get_waterlily_status --raw) || fail 'status query failed; use a running composited X11 JWM session'
+status=$("$JWM_TOOL" msg get_waterlily_status --raw) || fail 'status query failed. Use a running JWM session on composited X11 or native Wayland (DRM/KMS)'
 # Parse the actual success envelope, never a text match that could confuse an
 # error or a nested extension field with the layer's enabled state.
 flags=$(python3 -c '

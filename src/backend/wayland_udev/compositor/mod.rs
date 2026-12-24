@@ -50,6 +50,7 @@ mod render;
 #[allow(dead_code, unreachable_pub)]
 mod render_batcher;
 mod rules;
+mod screenshot_freeze;
 mod screenshot_readback;
 mod screenshot_toolbar;
 #[allow(dead_code, unreachable_pub)]
@@ -80,8 +81,11 @@ use crate::backend::compositor_common::effects::MotionTrail;
 use crate::backend::compositor_common::genie::{GenieDirection, PreviewDirection};
 use crate::backend::compositor_common::math;
 use crate::backend::compositor_common::minimized_thumbnail::snapshot_shader_opacity;
-use crate::backend::compositor_common::rules::{CornerRadiusRule, OpacityRule, ScaleRule};
+use crate::backend::compositor_common::rules::{
+    BLUR_CHAIN_LEVELS, CornerRadiusRule, OpacityRule, ScaleRule,
+};
 use crate::backend::compositor_common::wallpaper::{WallpaperImageData, WallpaperMode};
+use crate::backend::wayland::shape::Mask;
 
 static NEXT_OUTPUT_TEXTURE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -93,6 +97,28 @@ pub(crate) const XDG_POPUP_WINDOW_ID_PREFIX: u64 = 0xFE00_0000_0000_0000;
 pub(crate) const IME_POPUP_WINDOW_ID_PREFIX: u64 = 0xFF00_0000_0000_0000;
 const AUXILIARY_WINDOW_ID_MASK: u64 = 0xFF00_0000_0000_0000;
 
+/// wl_surface protocol numbers are scoped to one client and can be
+/// reused as soon as that client destroys the surface. Keep scene identity
+/// on the actual object for both texture import and KMS frame attribution.
+pub(super) fn popup_surface_id(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+) -> u64 {
+    struct SceneId(u64);
+    static NEXT_POPUP: AtomicU64 = AtomicU64::new(1);
+    smithay::wayland::compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .get_or_insert_threadsafe(|| {
+                SceneId(NEXT_POPUP.fetch_add(1, Ordering::Relaxed) & !AUXILIARY_WINDOW_ID_MASK)
+            })
+            .0
+    })
+}
+
+pub(super) fn is_ime_popup_window_id(window_id: u64) -> bool {
+    window_id & AUXILIARY_WINDOW_ID_MASK == IME_POPUP_WINDOW_ID_PREFIX
+}
+
 pub(crate) fn is_auxiliary_window_id(window_id: u64) -> bool {
     matches!(
         window_id & AUXILIARY_WINDOW_ID_MASK,
@@ -103,7 +129,6 @@ pub(crate) fn is_auxiliary_window_id(window_id: u64) -> bool {
 use crate::backend::compositor_common::transitions::TransitionMode;
 use crate::backend::compositor_common::window_animation::{
     RectSpring, WindowAnimationFrame, WindowAnimationStyle, WindowReflowTracker,
-    scale_carrier_progress, window_animation_frame,
 };
 use crate::backend::compositor_common::wobbly::WobblyState;
 
@@ -389,6 +414,7 @@ pub(crate) struct GlassUniforms {
     /// `u_backdrop_encoded`: the bound backdrop holds encoded sRGB, which a
     /// sheet drawn into the linear target decodes before using it.
     pub backdrop_encoded: i32,
+    pub bar_frost: i32,
     /// `u_backdrop_upright`: a raw scene blit has not passed through the Kawase flip.
     pub backdrop_upright: i32,
 }
@@ -698,7 +724,7 @@ pub(crate) struct WindowState {
     pub opacity_override: Option<f32>,
     pub corner_radius_override: Option<f32>,
     pub frame_extents: [u32; 4],
-    pub is_shaped: bool,
+    pub bounding_shape: Option<Mask>,
     /// Edge panels and their transparent sensors own their entire appearance.
     pub is_shell_layer: bool,
     pub is_fullscreen: bool,
@@ -739,8 +765,31 @@ pub(crate) struct WindowState {
 }
 
 impl WindowState {
+    fn skips_open_close_effects(&self, fade_exclude: &[String]) -> bool {
+        self.is_shell_layer
+            || crate::backend::compositor_common::rules::skips_open_close_effects(
+                &self.class_name,
+                fade_exclude,
+            )
+    }
+
+    /// An app ID may arrive after the first texture import. Settle effects
+    /// here as well as on re-adoption to avoid animating IME candidates.
+    fn settle_excluded_effects(&mut self, fade_exclude: &[String]) {
+        if self.skips_open_close_effects(fade_exclude) {
+            self.fade_opacity = if self.fading_out { 0.0 } else { 1.0 };
+            self.anim_scale = 1.0;
+            self.anim_scale_target = 1.0;
+            self.ripple_active = false;
+            self.ripple_progress = 0.0;
+        }
+    }
+
     fn skips_frame_effects(&self) -> bool {
-        self.is_shaped || self.is_fullscreen || self.is_shell_layer
+        self.bounding_shape.is_some()
+            || self.is_fullscreen
+            || self.is_shell_layer
+            || crate::backend::compositor_common::border_style::is_desktop_clock(&self.class_name)
     }
 }
 
@@ -753,7 +802,7 @@ struct WindowVisualMetadata {
     opacity_override: Option<f32>,
     corner_radius_override: Option<f32>,
     frame_extents: [u32; 4],
-    is_shaped: bool,
+    bounding_shape: Option<Mask>,
     is_fullscreen: bool,
     is_urgent: bool,
     is_pip: bool,
@@ -770,7 +819,7 @@ impl From<&WindowState> for WindowVisualMetadata {
             opacity_override: window.opacity_override,
             corner_radius_override: window.corner_radius_override,
             frame_extents: window.frame_extents,
-            is_shaped: window.is_shaped,
+            bounding_shape: window.bounding_shape.clone(),
             is_fullscreen: window.is_fullscreen,
             is_urgent: window.is_urgent,
             is_pip: window.is_pip,
@@ -788,7 +837,7 @@ impl WindowVisualMetadata {
         window.opacity_override = self.opacity_override;
         window.corner_radius_override = self.corner_radius_override;
         window.frame_extents = self.frame_extents;
-        window.is_shaped = self.is_shaped;
+        window.bounding_shape.clone_from(&self.bounding_shape);
         window.is_fullscreen = self.is_fullscreen;
         window.is_urgent = self.is_urgent;
         window.is_pip = self.is_pip;
@@ -1131,6 +1180,8 @@ pub(crate) struct WaylandCompositor {
     /// context failure so teardown can still release every owned name.
     prepared_resize: Option<PreparedCompositorResize>,
     desktop_visual: Option<desktop_visual::DesktopVisualLayer>,
+    pub(crate) waterlily: crate::backend::compositor_common::waterlily_gl::WaterlilyLayer,
+    pub(crate) external_session_locked: bool,
     /// Actual storage format chosen when the output FBO was allocated. This is
     /// a hardware property and must not be inferred from the runtime HDR
     /// post-processing toggle.
@@ -1512,6 +1563,7 @@ pub(crate) struct WaylandCompositor {
     gl_renderer: String,
     gl_version: String,
     perf_metrics: perf_metrics::PerfMetrics,
+    pub(super) pointer_latency: crate::backend::compositor_common::latency::PointerLatency,
     cache_warmup_mgr: cache_warmup::CacheWarmupManager,
     direct_scanout_mgr: direct_scanout::DirectScanoutManager,
     gpu_fence_sync_mgr: gpu_fence_sync::GpuFenceSyncManager,
@@ -1541,6 +1593,10 @@ pub(crate) struct WaylandCompositor {
     wallpaper_load_failed: bool,
     wallpaper_img_w: u32,
     wallpaper_img_h: u32,
+    /// Shared material programs use a glow dispatch table for the same
+    /// Smithay EGL context. Load it only when a live effect is requested.
+    pub(crate) celestial: crate::backend::compositor_common::celestial::CelestialWallpapers,
+    material_gl: Option<glow::Context>,
     monitor_wallpapers: Vec<MonitorWallpaper>,
     monitor_identities: Vec<u64>,
     pending_wallpaper: Option<wallpaper::DeferredWallpaperLoad>,
@@ -1564,6 +1620,7 @@ pub(crate) struct WaylandCompositor {
     /// Kawase depth the frosted-glass theme asks for, independent of
     /// `blur_strength` (mirrors the X11 field of the same name).
     frosted_glass_strength: u32,
+    fade_exclude: Vec<String>,
     shadow_exclude: Vec<String>,
     blur_exclude: Vec<String>,
     rounded_corners_exclude: Vec<String>,
@@ -1637,6 +1694,8 @@ pub(crate) struct WaylandCompositor {
     border_gradient_speed: f32,
 
     // --- Screenshot ---
+    terminal_slide_clip: Option<(u64, crate::core::types::Rect)>,
+    screenshot_freeze: screenshot_freeze::ScreenshotFreeze,
     screenshot_requests: crate::backend::compositor_common::screenshot::ScreenshotQueue,
     screenshot_readback: screenshot_readback::ScreenshotReadback,
 
@@ -1818,10 +1877,10 @@ pub(crate) struct WaylandCompositor {
     /// Whether last frame drew ordinary client rings; the frame that
     /// flips it repairs in full, since the rings lie outside any damage box.
     prev_ordinary_borders: bool,
-    /// XWayland override-redirect windows (menus, tooltips, IME lists) in the
+    /// Layer surfaces and XWayland override-redirect windows in the
     /// scene. Like the synthetic xdg/IME popup ids they are unmanaged
     /// overlays: no client-border count, no ring.
-    override_redirect_windows: std::collections::HashSet<u64>,
+    unmanaged_windows: std::collections::HashSet<u64>,
 
     // --- Texture pool ---
     texture_pool: texture_pool::TexturePool,
@@ -2428,6 +2487,7 @@ impl WaylandCompositor {
                 alpha: get_uniform_loc(gl, glass_program, "u_alpha"),
                 scene_linear: get_uniform_loc(gl, glass_program, "u_scene_linear"),
                 backdrop_encoded: get_uniform_loc(gl, glass_program, "u_backdrop_encoded"),
+                bar_frost: get_uniform_loc(gl, glass_program, "u_bar_frost"),
                 backdrop_upright: get_uniform_loc(gl, glass_program, "u_backdrop_upright"),
             };
 
@@ -2693,10 +2753,10 @@ impl WaylandCompositor {
             )?;
 
             // ----- Create blur FBO chain (6 levels, each half the previous) -----
-            let mut blur_fbos = Vec::with_capacity(6);
+            let mut blur_fbos = Vec::with_capacity(BLUR_CHAIN_LEVELS);
             let mut bw = screen_w / 2;
             let mut bh = screen_h / 2;
-            for _ in 0..6 {
+            for _ in 0..BLUR_CHAIN_LEVELS {
                 if bw < 1 {
                     bw = 1;
                 }
@@ -2807,6 +2867,10 @@ impl WaylandCompositor {
                 output_internal_format,
                 prepared_resize: None,
                 desktop_visual: None,
+                waterlily: crate::backend::compositor_common::waterlily_gl::WaterlilyLayer::new(
+                    screen_w, screen_h,
+                ),
+                external_session_locked: false,
                 output_texture_generation: next_output_texture_generation(),
                 fbo_provenance: fbo_provenance::FboProvenance::default(),
                 // Treat a failed FP16 allocation as disabled. In particular,
@@ -3059,6 +3123,7 @@ impl WaylandCompositor {
                 gl_renderer: gl_string(gl, ffi::RENDERER),
                 gl_version: gl_string(gl, ffi::VERSION),
                 perf_metrics: perf_metrics::PerfMetrics::new(),
+                pointer_latency: Default::default(),
                 cache_warmup_mgr: cache_warmup::CacheWarmupManager::new(),
                 direct_scanout_mgr: direct_scanout::DirectScanoutManager::new(screen_w, screen_h),
                 gpu_fence_sync_mgr: gpu_fence_sync::GpuFenceSyncManager::new(),
@@ -3082,6 +3147,8 @@ impl WaylandCompositor {
                 wallpaper_load_failed: false,
                 wallpaper_img_w: 0,
                 wallpaper_img_h: 0,
+                celestial: Default::default(),
+                material_gl: None,
                 monitor_wallpapers: Vec::new(),
                 monitor_identities: Vec::new(),
                 pending_wallpaper: None,
@@ -3102,6 +3169,7 @@ impl WaylandCompositor {
                 frosted_glass_rules: Vec::new(),
                 // Config default; apply_config installs the live value.
                 frosted_glass_strength: 2,
+                fade_exclude: Vec::new(),
                 shadow_exclude: Vec::new(),
                 blur_exclude: Vec::new(),
                 rounded_corners_exclude: Vec::new(),
@@ -3161,6 +3229,8 @@ impl WaylandCompositor {
                 border_gradient_speed: 0.0,
 
                 // Screenshot
+                terminal_slide_clip: None,
+                screenshot_freeze: Default::default(),
                 screenshot_requests: Default::default(),
                 screenshot_readback: screenshot_readback::ScreenshotReadback::new(),
 
@@ -3261,7 +3331,7 @@ impl WaylandCompositor {
                 transition_exclude_top: 0,
                 transition_draws_linear: false,
                 prev_ordinary_borders: false,
-                override_redirect_windows: std::collections::HashSet::new(),
+                unmanaged_windows: std::collections::HashSet::new(),
 
                 // Texture pool
                 texture_pool: texture_pool::TexturePool::new(),
@@ -3356,8 +3426,13 @@ impl WaylandCompositor {
             // Jobs and synchronization objects may still reference the main
             // render targets. Retire them before deleting any target storage.
             self.recording.stop(gl);
+            if let Some(context) = self.material_gl.take() {
+                self.celestial.cleanup(&context);
+                self.waterlily.release(&context);
+            }
             self.discard_prepared_resize(gl);
             self.release_desktop_visual(gl);
+            self.screenshot_freeze.release(gl);
             self.screenshot_requests.clear();
             self.screenshot_readback.clear(gl);
             self.gpu_fence_sync_mgr.clear(gl);
@@ -3814,6 +3889,9 @@ mod gpu_release_contract_tests {
         "program",
         "prepared_resize",
         "desktop_visual",
+        "celestial",
+        "waterlily",
+        "screenshot_freeze",
         "shadow_program",
         "blur_down_program",
         "blur_up_program",
@@ -3930,6 +4008,8 @@ mod gpu_release_contract_tests {
         for field in RAW_GPU_OWNER_FIELDS {
             let release_reference = match *field {
                 "prepared_resize" => "self.discard_prepared_resize(gl)".to_string(),
+                "celestial" => "self.celestial.cleanup(&context)".to_string(),
+                "waterlily" => "self.waterlily.release(&context)".to_string(),
                 "desktop_visual" => "self.release_desktop_visual(gl)".to_string(),
                 "overview_title_textures" => "self.clear_overview_textures(gl)".to_string(),
                 "glass_backdrop_caches" => "self.release_glass_backdrop_caches(gl)".to_string(),
@@ -4411,6 +4491,8 @@ impl WaylandCompositor {
     /// Returns true if the compositor has pending work that requires a new frame.
     pub(crate) fn needs_render(&self) -> bool {
         self.needs_render
+            || self.celestial.due()
+            || (self.waterlily.pending() && !self.waterlily_suppressed())
             || self.desktop_visual.as_ref().is_some_and(|layer| layer.pending())
             || crate::backend::compositor_common::bar_wallpaper::needs_frame()
             // A recording that is due for its next capture. The udev loop gates
@@ -4488,6 +4570,7 @@ impl WaylandCompositor {
             preview_lease,
             toast_boundary,
             osd_boundary,
+            self.celestial.deadline(Instant::now()),
             self.eva_overlay.next_wakeup(Instant::now()),
             crate::backend::compositor_common::bar_wallpaper::next_wakeup(),
         ]
@@ -4723,11 +4806,11 @@ impl WaylandCompositor {
         self.pending_recording.stop_tracked(reporter);
     }
 
-    pub(crate) fn set_window_override_redirect(&mut self, window_id: u64, override_redirect: bool) {
-        if override_redirect {
-            self.override_redirect_windows.insert(window_id);
+    pub(crate) fn set_window_unmanaged(&mut self, window_id: u64, unmanaged: bool) {
+        if unmanaged {
+            self.unmanaged_windows.insert(window_id);
         } else {
-            self.override_redirect_windows.remove(&window_id);
+            self.unmanaged_windows.remove(&window_id);
         }
     }
 
@@ -4735,11 +4818,13 @@ impl WaylandCompositor {
     /// take no part in client border counting or glow.
     pub(crate) fn is_unmanaged_overlay(&self, window_id: u64) -> bool {
         is_auxiliary_window_id(window_id)
-            || self.override_redirect_windows.contains(&window_id)
-            || self
-                .windows
-                .get(&window_id)
-                .is_some_and(|win| win.is_shell_layer)
+            || self.unmanaged_windows.contains(&window_id)
+            || self.windows.get(&window_id).is_some_and(|win| {
+                win.is_shell_layer
+                    || crate::backend::compositor_common::border_style::is_desktop_clock(
+                        &win.class_name,
+                    )
+            })
     }
 
     pub(crate) fn recording_failed(&self) -> bool {
@@ -4757,6 +4842,9 @@ impl WaylandCompositor {
             log::warn!("benchmark: refused to start: {error}");
             return false;
         }
+        self.pointer_latency.pending = None;
+        self.benchmark.input_latency_kind =
+            Some(crate::backend::compositor_common::benchmark::WAYLAND_POINTER_TO_RENDER_END);
         self.benchmark.system_info = SystemInfo {
             gpu: self.gl_renderer.clone(),
             driver: self.gl_version.clone(),
@@ -5016,6 +5104,7 @@ impl WaylandCompositor {
 
     /// Collect compositor metrics from all subsystems.
     pub(crate) fn get_metrics(&self) -> crate::backend::api::CompositorMetrics {
+        let latency = self.pointer_latency.statistics();
         let avg = self.perf_metrics.avg_frame_time().as_secs_f32() * 1000.0;
         let max = self.perf_metrics.max_frame_time().as_secs_f32() * 1000.0;
         let min = self.perf_metrics.min_frame_time().as_secs_f32() * 1000.0;
@@ -5061,15 +5150,14 @@ impl WaylandCompositor {
             vrr_enabled: crate::config::CONFIG.load().behavior().vrr_enabled,
             vrr_active: self.output_vrr_active,
             current_refresh_rate: self.frame_clock.hz,
-            // Wayland does not yet accumulate input→present samples the way the
-            // X11 compositor does; leave these at zero rather than inventing a
-            // number from frame time alone.
-            input_latency_measurement: None,
-            input_latency_samples: 0,
-            input_latency_avg_ms: 0.0,
-            input_latency_p50_ms: 0.0,
-            input_latency_p95_ms: 0.0,
-            input_latency_p99_ms: 0.0,
+            input_latency_measurement: Some(
+                crate::backend::compositor_common::benchmark::WAYLAND_POINTER_TO_RENDER_END.into(),
+            ),
+            input_latency_samples: self.pointer_latency.len() as u32,
+            input_latency_avg_ms: latency.0,
+            input_latency_p50_ms: latency.1,
+            input_latency_p95_ms: latency.2,
+            input_latency_p99_ms: latency.3,
             direct_scanout_active: self.direct_scanout_mgr.is_active(),
             direct_scanout_count: ds_stats.scanout_count,
             direct_scanout_bypass_time_ms: ds_stats.bypass_time_ms,
@@ -5222,10 +5310,10 @@ impl WaylandCompositor {
                 "scene resize",
             )?;
 
-            let mut blur_fbos = Vec::with_capacity(6);
+            let mut blur_fbos = Vec::with_capacity(BLUR_CHAIN_LEVELS);
             let mut bw = w / 2;
             let mut bh = h / 2;
-            for _ in 0..6 {
+            for _ in 0..BLUR_CHAIN_LEVELS {
                 bw = bw.max(1);
                 bh = bh.max(1);
                 let (fbo, texture) = allocation.create_required_fbo_texture(
@@ -5309,6 +5397,9 @@ impl WaylandCompositor {
         let (w, h) = (prepared.width, prepared.height);
         let replacement = prepared.targets;
         unsafe {
+            // A retained screenshot must never be stretched across a new layout.
+            self.screenshot_freeze.release(gl);
+            self.waterlily.resize(self.material_gl.as_ref(), w, h);
             let old = CompositorFramebufferTargets {
                 output_fbo: std::mem::replace(&mut self.output_fbo, replacement.output_fbo),
                 output_texture: std::mem::replace(

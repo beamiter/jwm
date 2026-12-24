@@ -1,7 +1,7 @@
 # Wallpaper pipeline and validation
 
 The shared image pipeline serves static wallpaper and picker previews on X11
-and native Wayland. The X11 compositor additionally renders Astronomy and the
+and native Wayland. Both desktop compositors also render Astronomy and the
 interactive Solar System. The following describes the current pipeline,
 including decoded-image reuse, independent output transitions and material
 minification filtering.

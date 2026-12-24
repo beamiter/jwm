@@ -17,13 +17,12 @@ use smithay::{
         },
         gles::GlesRenderer,
     },
-    desktop::{space::SurfaceTree, utils::bbox_from_surface_tree},
+    desktop::utils::bbox_from_surface_tree,
     reexports::wayland_server::Resource,
     utils::{Physical, Rectangle},
 };
 
-pub(super) type Thumbnail =
-    CropRenderElement<crate::backend::wayland::preview::PreviewElement<GlesRenderer>>;
+pub(super) type Thumbnail = CropRenderElement<crate::backend::wayland::preview::PreviewElement>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
@@ -161,7 +160,10 @@ pub(super) fn append(
         if bounds.is_empty() {
             continue;
         }
-        let tree = SurfaceTree::from_surface(&surface);
+        let tree = crate::backend::wayland::shape::nested::WindowTree {
+            root: &surface,
+            mask: clients.bounding_shape(window),
+        };
         let previews = constrain_as_render_elements::<GlesRenderer, _, Thumbnail, _, _>(
             &tree,
             builder.renderer,

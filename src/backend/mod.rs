@@ -16,14 +16,18 @@ pub mod edid;
 pub mod error;
 #[cfg(any(feature = "x11-backends", feature = "backend-wayland-nested"))]
 pub(crate) mod eva_x11_output;
-// Currently published by the native X11 provider; the snapshot itself has no
-// dependency on platform implementation types.
-#[cfg(feature = "x11-backends")]
+#[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
+pub mod ewmh_properties;
+#[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
+pub mod ewmh_state;
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
 pub(crate) mod gesture_status;
 pub mod gesture_swipe;
 pub mod hdr_metadata;
 #[cfg(any(feature = "x11-backends", feature = "backend-wayland-nested"))]
 pub(crate) mod interactive_resize;
+#[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
+mod normal_hints;
 pub mod recording_admission;
 pub mod recording_completion;
 pub mod scroll;
@@ -54,6 +58,8 @@ pub(crate) mod power_supply;
 pub(crate) mod shader_source;
 #[doc(hidden)]
 pub mod update_notifier;
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+pub(crate) mod x11_frame_sync;
 
 /// Diagnostics for the X11 damage pipeline. Counters are bumped at each stage
 /// so the periodic render-frequency log line can show where DamageNotify

@@ -154,13 +154,23 @@ protocol bindings do not yet describe XInput 2.4 gestures. Wayland-only
 build profiles do not acquire this dependency through the gesture feature.
 
 Run `jwm-tool msg get_gesture` to inspect the configured bindings and runtime
-capability. `runtime.operational` is false when the X11 hook failed, no capable
-device is present, or bindings are disabled; `runtime.reason` explains the
-state. `configured_fingers` lists configuration intent, while
+capability. Both desktop backends report `runtime.provider`,
+`native_gesture_devices`, `fallback_gesture_devices` and `session_active`.
+DRM/KMS counts enabled libinput touchpads as native devices. X11 reports its
+XI version in `server_version` and counts any libinput fallback separately.
+`runtime.operational` is false when the provider is inactive or no capable
+device is available. `runtime.reason` explains the state.
+`configured_fingers` lists configuration intent, while
 `intercepted_fingers` and `will_intercept` reflect current runtime support.
 `window_preview_active` and `window_preview_target` identify an in-progress
 touchpad window choice; `showing_desktop` reports the selected view's snapshot.
 An application's active grab can still temporarily prevent delivery.
+
+While a DRM/KMS session is paused on another VT, the IPC server can still
+answer `get_inputs` and `get_gesture` (including their aliases) from the input
+snapshot. Other requests receive `session is inactive`. Commands rejected
+during the pause will not run later when the seat becomes active. On resume,
+pending device additions are processed before waiting for physical input.
 
 ## Validation
 

@@ -722,6 +722,40 @@ impl X11TextureSourceOps for XcbCompositorProtocol<'_> {
 }
 
 impl X11WindowResourceOps for XcbCompositorProtocol<'_> {
+    fn watch_bounding_shape(&self, window: u32) -> Option<Vec<crate::core::types::Rect>> {
+        let window = x::Window::new(window);
+        self.conn.send_request(&shape::SelectInput {
+            destination_window: window,
+            enable: true,
+        });
+        let extents = self.conn.send_request(&shape::QueryExtents {
+            destination_window: window,
+        });
+        if !self.conn.wait_for_reply(extents).ok()?.bounding_shaped() {
+            return None;
+        }
+        let region = self.conn.send_request(&shape::GetRectangles {
+            window,
+            source_kind: shape::Sk::Bounding,
+        });
+        Some(
+            self.conn
+                .wait_for_reply(region)
+                .ok()?
+                .rectangles()
+                .iter()
+                .map(|r| {
+                    crate::core::types::Rect::new(
+                        r.x.into(),
+                        r.y.into(),
+                        r.width.into(),
+                        r.height.into(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
     fn destroy_window_resource(&self, window: u32) -> Result<(), String> {
         self.conn
             .send_and_check_request(&x::DestroyWindow {
@@ -952,6 +986,10 @@ impl X11TextureSourceOps for XcbSharedCompositorConnection {
 }
 
 impl X11WindowResourceOps for XcbSharedCompositorConnection {
+    fn watch_bounding_shape(&self, window: u32) -> Option<Vec<crate::core::types::Rect>> {
+        self.protocol().watch_bounding_shape(window)
+    }
+
     fn destroy_window_resource(&self, window: u32) -> Result<(), String> {
         let protocol = self.protocol();
         <XcbCompositorProtocol<'_> as X11WindowResourceOps>::destroy_window_resource(
@@ -969,7 +1007,9 @@ pub(crate) fn create_shared_compositor_connection(
 #[cfg(test)]
 mod parity_tests {
     use super::*;
-    use crate::backend::x11::compositor_common::x11_bootstrap::verify_overlay_input_shape;
+    use crate::backend::x11::compositor_common::{
+        verify_client_bounding_shape, verify_overlay_input_shape,
+    };
 
     #[test]
     fn overlay_input_shape_round_trip() {
@@ -1004,6 +1044,7 @@ mod parity_tests {
         // the borrowed protocol would miss a dropped forwarding override.
         let shared = XcbSharedCompositorConnection::new(connection.clone());
         verify_overlay_input_shape(&shared, overlay.resource_id(), query);
+        verify_client_bounding_shape(&shared, display);
         protocol.release_overlay_window(root).unwrap();
     }
 }

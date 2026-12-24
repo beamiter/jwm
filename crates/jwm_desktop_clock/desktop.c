@@ -291,7 +291,7 @@ gboolean desktop_prepare(GtkWindow *window,const DesktopConfig *config,const Des
 #ifdef HAVE_LAYER_SHELL
     if(gtk_layer_is_supported()) {
         gtk_layer_init_for_window(window);
-        gtk_layer_set_namespace(window,"jwm-desktop-clock");
+        /* desktop_background sets the namespace before the first map. */
         gtk_layer_set_layer(window,GTK_LAYER_SHELL_LAYER_BOTTOM);
         gtk_layer_set_keyboard_mode(window,GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
         gtk_layer_set_exclusive_zone(window,0);
@@ -346,14 +346,21 @@ void desktop_position(GtkWindow *window,const DesktopOutput *output,int top,int 
 #endif
 }
 
-/* Both X11 transports update per-window effects on WM_CLASS changes.
- * Keep the instance stable and switch the backdrop without remapping. */
+/* Use the same effect identifier on both display servers. Changing a
+ * layer-shell namespace remaps the role, keeping the GTK view and timer. */
 void desktop_background(GtkWindow *window,gboolean glass) {
+    const char *name=glass?"jwm-desktop-clock-glass":"jwm-desktop-clock-transparent";
+#ifdef HAVE_LAYER_SHELL
+    if(gtk_layer_is_layer_window(window)) {
+        gtk_layer_set_namespace(window,name);
+        return;
+    }
+#endif
     GdkSurface *surface=gtk_native_get_surface(GTK_NATIVE(window));
     if(!surface||!GDK_IS_X11_SURFACE(surface)) return;
     Display *x=gdk_x11_display_get_xdisplay(gdk_surface_get_display(surface));
     XClassHint hint={.res_name="jwm-desktop-clock",
-        .res_class=glass?"jwm-desktop-clock-glass":"jwm-desktop-clock-transparent"};
+        .res_class=(char *)name};
     XSetClassHint(x,gdk_x11_surface_get_xid(surface),&hint);
     XFlush(x);
 }

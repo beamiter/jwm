@@ -201,6 +201,28 @@ and [validation guidance](../CONTRIBUTING.md#ui-changes).
   cannot monopolize the compositor loop. Outbound partial writes advance a
   cursor and compact in batches, keeping the existing pending-byte limit and
   writable-readiness behavior without shifting the entire suffix per write.
+- `backend::normal_hints`, `ewmh_properties` and `ewmh_state` translate X11
+  hints and requests for both X11 transports and the Wayland XWM.
+  `wayland_properties` also reads committed xdg-shell size constraints.
+  `wayland_stack` mirrors policy geometry and stacking to XWayland, including
+  stack-only requests. The keyboard seat and XWM synchronize focus when the
+  corresponding Wayland surface becomes available. The XWM publishes the
+  latest desktop and work area snapshot as soon as its connection is ready.
+  X11 pager requests use the same tag bounds and monitor lock checks on all
+  three transports. The nested hosts use the resolved X11 native frame
+  schemes for focused, unfocused, urgent and picture-in-picture borders.
+  An XWayland client can outlive its backing Wayland surface. Only the XWM
+  reports withdrawal of the managed child.
+- X11 bounding regions and input regions have separate lifetimes. Native
+  transports read the client contour through `X11WindowResourceOps`. The
+  XWM mirrors the effective input region to its reparenting frame, and
+  `wayland_shape` clips surface trees and previews. Both renderers project
+  shared pixel edges through `compositor_common::math`.
+- `backend::x11_frame_sync` owns XSync watches for native X11 and KMS
+  XWayland. Each backend supplies its own display, ownership check and
+  [frame submission boundary](x11-frame-feedback.md). The Wayland adapter
+  also checks the associated surface and the current desktop texture before
+  acknowledging a composited frame.
 - Native xdg fullscreen/minimize and Wayland activation requests, together with
   XWayland fullscreen/minimize/activation, enter the same policy events as
   native X11. Protocol callbacks do not pre-confirm fullscreen or keyboard
@@ -212,8 +234,8 @@ and [validation guidance](../CONTRIBUTING.md#ui-changes).
   mutually exclusive, adopt existing EWMH flags on manage, and roll back both
   protocol properties and the cached order when a property or restack fails.
 - Maximize requests from native X11, xdg-shell, XWayland and
-  wlr-foreign-toplevel enter one `WindowMaximizeRequest` event; the shared X11
-  `_NET_WM_STATE` expander coalesces a message naming both maximize atoms into
+  wlr-foreign-toplevel enter one `WindowMaximizeRequest` event. The X11 and
+  XWayland `_NET_WM_STATE` expander coalesces a message naming both atoms into
   one request instead of two per-axis transactions and carries EWMH source
   indication so a pager (`data[3] == 2`) maps to `MaximizeOrigin::User`;
   wlr-foreign-toplevel maximize requests use the same pager origin.
@@ -228,6 +250,14 @@ and [validation guidance](../CONTRIBUTING.md#ui-changes).
   pending-event drain answers any request that policy dropped without
   replying. `arrange` refits maximized windows whenever the work area changes
   (struts, docks, the bar, the tab bar, output resize).
+- `backend::compositor_common` owns the celestial scenes, WaterLily adapter
+  and GL material helpers used by composited X11 and Wayland DRM/KMS.
+  Each compositor owns its GL context, frame scheduling, damage, capture and
+  resource teardown. The desktop picker checks compositor availability.
+- The display layout panel edits named `OutputPlacement` values. The X11
+  backend applies positions through RandR. The Wayland DRM/KMS backend
+  revalidates the active heads and uses the same transaction as
+  wlr-output-management. See [output layout](output-layout.md).
 - Versioned runtime health and capability snapshots expose the actual selected
   backend and supported control surface without changing legacy IPC envelopes.
 - Session snapshots use an atomic private state store, validate schema and

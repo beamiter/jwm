@@ -4,26 +4,6 @@ use glow::HasContext;
 
 use crate::backend::x11::compositor_common::wallpaper::parse_wallpaper_mode;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WallpaperUploadFormat {
-    internal: i32,
-    external: u32,
-    pixel_type: u32,
-}
-
-/// Decoded wallpapers are RGBA8 source images even when the compositor output
-/// is 10-bit. Keep their source texture RGBA8 and let the render target perform
-/// the normalized conversion. GLES 3 rejects RGB10_A2 + UNSIGNED_BYTE, while
-/// changing only the type would incorrectly reinterpret the unpacked byte data
-/// as packed 2:10:10:10 pixels.
-fn wallpaper_upload_format() -> WallpaperUploadFormat {
-    WallpaperUploadFormat {
-        internal: glow::RGBA8 as i32,
-        external: glow::RGBA,
-        pixel_type: glow::UNSIGNED_BYTE,
-    }
-}
-
 pub(super) use crate::backend::compositor_common::wallpaper_decode::DeferredWallpaperLoad;
 impl<C: CompositorConnection> Compositor<C> {
     /// Explicitly reload existing image requests without disturbing visible textures.
@@ -111,106 +91,7 @@ impl<C: CompositorConnection> Compositor<C> {
         gl: &glow::Context,
         data: &WallpaperImageData,
     ) -> Option<(glow::Texture, u32, u32)> {
-        let expected_len = usize::try_from(data.width)
-            .ok()?
-            .checked_mul(usize::try_from(data.height).ok()?)?
-            .checked_mul(4)?;
-        if data.width == 0 || data.height == 0 || data.rgba.len() != expected_len {
-            log::warn!(
-                "compositor: invalid wallpaper image data ({}x{}, {} bytes)",
-                data.width,
-                data.height,
-                data.rgba.len()
-            );
-            return None;
-        }
-
-        unsafe {
-            // Attribute the error check below to this upload rather than an
-            // unrelated, already-reported operation.
-            for _ in 0..8 {
-                if gl.get_error() == glow::NO_ERROR {
-                    break;
-                }
-            }
-            let tex = match gl.create_texture() {
-                Ok(t) => t,
-                Err(e) => {
-                    log::warn!("compositor: failed to create wallpaper texture: {}", e);
-                    return None;
-                }
-            };
-            let max_size = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32;
-            if data.width > max_size || data.height > max_size {
-                gl.delete_texture(tex);
-                return None;
-            }
-            let previous_texture = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
-            let previous_unpack = gl.get_parameter_buffer(glow::PIXEL_UNPACK_BUFFER_BINDING);
-            let unpack_names = [
-                glow::UNPACK_ALIGNMENT,
-                glow::UNPACK_ROW_LENGTH,
-                glow::UNPACK_SKIP_ROWS,
-                glow::UNPACK_SKIP_PIXELS,
-            ];
-            let unpack_values = unpack_names.map(|name| gl.get_parameter_i32(name));
-            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
-            for name in unpack_names {
-                gl.pixel_store_i32(name, if name == glow::UNPACK_ALIGNMENT { 1 } else { 0 });
-            }
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            let upload = wallpaper_upload_format();
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                upload.internal,
-                data.width as i32,
-                data.height as i32,
-                0,
-                upload.external,
-                upload.pixel_type,
-                glow::PixelUnpackData::Slice(Some(&data.rgba)),
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            let upload_error = gl.get_error();
-            gl.bind_texture(glow::TEXTURE_2D, previous_texture);
-            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, previous_unpack);
-            for (name, value) in unpack_names.into_iter().zip(unpack_values) {
-                gl.pixel_store_i32(name, value);
-            }
-            if upload_error != glow::NO_ERROR {
-                gl.delete_texture(tex);
-                log::warn!(
-                    "compositor: wallpaper texture upload failed with GL error 0x{upload_error:x}"
-                );
-                return None;
-            }
-            log::info!(
-                "compositor: uploaded wallpaper texture ({}x{})",
-                data.width,
-                data.height
-            );
-            Some((tex, data.width, data.height))
-        }
+        crate::backend::compositor_common::gl_material::upload_wallpaper_texture(gl, data)
     }
 
     /// Poll the side preview's decode: on arrival, upload and ask for the
@@ -404,16 +285,6 @@ impl<C: CompositorConnection> Compositor<C> {
 
 #[cfg(test)]
 mod tests {
-    use super::wallpaper_upload_format;
-
-    #[test]
-    fn rgba8_wallpaper_source_format_is_valid_for_gles_and_hdr_outputs() {
-        let format = wallpaper_upload_format();
-        assert_eq!(format.internal, glow::RGBA8 as i32);
-        assert_eq!(format.external, glow::RGBA);
-        assert_eq!(format.pixel_type, glow::UNSIGNED_BYTE);
-    }
-
     #[test]
     fn monitor_texture_sharing_uses_selection_provenance() {
         let production = include_str!("wallpaper.rs")

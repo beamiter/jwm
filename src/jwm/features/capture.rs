@@ -11,15 +11,6 @@ use crate::jwm::features::capture_plan::MIN_SCREENSHOT_SIZE;
 
 const MIN_RECORDING_SIZE: i32 = 16;
 
-/// Whether `(x, y)` lands inside `rect` (half-open on the right/bottom edges).
-#[must_use]
-pub(crate) fn rect_contains_point(rect: Rect, x: i32, y: i32) -> bool {
-    x >= rect.x
-        && y >= rect.y
-        && x < rect.x.saturating_add(rect.w)
-        && y < rect.y.saturating_add(rect.h)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureTarget {
     Region,
@@ -278,27 +269,24 @@ impl Jwm {
         self.state.sel_mon
     }
 
-    /// Whether this client is a sensible interactive capture source under the
-    /// pointer: visible, not chrome (bar/dock), and covering the point.
-    fn capture_client_covers_point(
+    /// Return the full selection rectangle only for a visible, non-chrome
+    /// client whose visual contour includes this point.
+    fn capture_client_rect_at(
         &self,
-        client_key: ClientKey,
+        backend: &dyn Backend,
+        key: ClientKey,
         x: i32,
         y: i32,
         status_bar_name: &str,
-    ) -> bool {
-        let Some(client) = self.state.clients.get(client_key) else {
-            return false;
-        };
+    ) -> Option<Rect> {
+        let client = self.state.clients.get(key)?;
         if client.state.is_hidden
             || client.state.is_swallowed
             || client.state.is_dock
             || client.is_status_bar(status_bar_name)
+            || !self.is_client_visible_by_key(key)
         {
-            return false;
-        }
-        if !self.is_client_visible_by_key(client_key) {
-            return false;
+            return None;
         }
         let rect = Rect::new(
             client.geometry.x,
@@ -306,52 +294,55 @@ impl Jwm {
             client.total_width(),
             client.total_height(),
         );
-        rect_contains_point(rect, x, y)
+        let border = client.geometry.border_w;
+        (rect.contains_point(x, y)
+            && backend.compositor_window_covers_point(
+                client.win,
+                x.saturating_sub(rect.x).saturating_sub(border),
+                y.saturating_sub(rect.y).saturating_sub(border),
+            ))
+        .then_some(rect)
     }
 
-    /// Topmost managed client under the pointer, walked from the compositor's
-    /// stacking order. Interactive capture runs under an overlay / pointer
-    /// grab, so backend hit-testing sees the overlay (or nothing on Wayland)
-    /// rather than the window the user is pointing at — the WM has to probe
-    /// itself from client geometry.
-    fn capture_client_at_pointer(&self, pointer: (f64, f64)) -> Option<ClientKey> {
-        // Capture hit tests use half-open rectangles, just like normal pointer
-        // delivery. Rounding can select the adjacent window or output.
+    /// Interactive capture grabs the pointer, so backend hit-testing can
+    /// see the overlay or miss the clients entirely. Walk the stacking order
+    /// using the same geometry and cached visual shape for hints and clicks.
+    fn capture_client_at_pointer(
+        &self,
+        backend: &dyn Backend,
+        pointer: (f64, f64),
+    ) -> Option<(ClientKey, Rect)> {
+        // Rounding can select the adjacent window or output.
         let x = pointer.0.floor() as i32;
         let y = pointer.1.floor() as i32;
         let mon_key = self.monitor_at_capture_pointer(x, y)?;
         let config = CONFIG.load();
-        let status_bar_name = config.status_bar_name();
+        let probe = |key| {
+            self.capture_client_rect_at(backend, key, x, y, config.status_bar_name())
+                .map(|rect| (key, rect))
+        };
 
         if let Some(stacking) = self.last_stacking.get(mon_key) {
-            for &win in stacking.iter().rev() {
-                let Some(client_key) = self.wintoclient(win) else {
-                    continue;
-                };
-                if self.capture_client_covers_point(client_key, x, y, status_bar_name) {
-                    return Some(client_key);
-                }
-            }
+            stacking
+                .iter()
+                .rev()
+                .filter_map(|&win| self.wintoclient(win))
+                .find_map(probe)
         } else {
-            for &client_key in self.get_monitor_stack(mon_key) {
-                if self.capture_client_covers_point(client_key, x, y, status_bar_name) {
-                    return Some(client_key);
-                }
-            }
+            self.get_monitor_stack(mon_key)
+                .iter()
+                .copied()
+                .find_map(probe)
         }
-        None
     }
 
-    /// Capture rectangle for the managed window currently under the pointer.
-    fn probe_window_capture_rect(&self, pointer: (f64, f64)) -> Option<Rect> {
-        let client_key = self.capture_client_at_pointer(pointer)?;
-        let client = self.state.clients.get(client_key)?;
-        self.clamp_capture_rect(Rect::new(
-            client.geometry.x,
-            client.geometry.y,
-            client.total_width(),
-            client.total_height(),
-        ))
+    fn probe_window_capture_rect(
+        &self,
+        backend: &dyn Backend,
+        pointer: (f64, f64),
+    ) -> Option<Rect> {
+        let (_, rect) = self.capture_client_at_pointer(backend, pointer)?;
+        self.clamp_capture_rect(rect)
     }
 
     fn window_capture_rect(
@@ -361,7 +352,7 @@ impl Jwm {
         pointer: (f64, f64),
     ) -> Option<Rect> {
         // Prefer the WM stacking probe: see `capture_client_at_pointer`.
-        if let Some(rect) = self.probe_window_capture_rect(pointer) {
+        if let Some(rect) = self.probe_window_capture_rect(backend, pointer) {
             return Some(rect);
         }
 
@@ -379,25 +370,21 @@ impl Jwm {
             return None;
         }
 
-        let rect = if let Some(client_key) = self.wintoclient(window) {
-            let client = self.state.clients.get(client_key)?;
-            let config = CONFIG.load();
-            if client.state.is_hidden
-                || client.state.is_swallowed
-                || client.state.is_dock
-                || client.is_status_bar(config.status_bar_name())
-            {
-                return None;
-            }
-            Rect::new(
-                client.geometry.x,
-                client.geometry.y,
-                client.total_width(),
-                client.total_height(),
-            )
+        let x = pointer.0.floor() as i32;
+        let y = pointer.1.floor() as i32;
+        let rect = if let Some(key) = self.wintoclient(window) {
+            self.capture_client_rect_at(backend, key, x, y, CONFIG.load().status_bar_name())?
         } else {
             let geometry = backend.window_ops().get_geometry(window).ok()?;
-            let border = i32::try_from(geometry.border).ok()?.saturating_mul(2);
+            let border = i32::try_from(geometry.border).ok()?;
+            if !backend.compositor_window_covers_point(
+                window,
+                x.saturating_sub(geometry.x).saturating_sub(border),
+                y.saturating_sub(geometry.y).saturating_sub(border),
+            ) {
+                return None;
+            }
+            let border = border.saturating_mul(2);
             Rect::new(
                 geometry.x,
                 geometry.y,
@@ -432,7 +419,7 @@ impl Jwm {
         backend: &mut dyn Backend,
         pointer: (f64, f64),
     ) -> bool {
-        let Some(rect) = self.probe_window_capture_rect(pointer) else {
+        let Some(rect) = self.probe_window_capture_rect(backend, pointer) else {
             return false;
         };
         let ok = self.commit_screenshot_rect(backend, rect);
@@ -448,7 +435,7 @@ impl Jwm {
         backend: &mut dyn Backend,
         pointer: (f64, f64),
     ) -> bool {
-        let Some(rect) = self.probe_window_capture_rect(pointer) else {
+        let Some(rect) = self.probe_window_capture_rect(backend, pointer) else {
             return false;
         };
         let ok = self.apply_recording_rect(backend, rect);
@@ -467,7 +454,7 @@ impl Jwm {
         }
 
         if self.features.screenshot.active && !self.features.screenshot.committed {
-            let probe = self.probed_capture_hint_title(self.last_mouse_root);
+            let probe = self.probed_capture_hint_title(backend, self.last_mouse_root);
             let label =
                 capture_hint_label(true, self.features.capture.screenshot.label(), false, probe);
             backend.compositor_set_capture_hint(Some(label));
@@ -488,7 +475,7 @@ impl Jwm {
                 if armed {
                     None
                 } else {
-                    self.probed_capture_hint_title(self.last_mouse_root)
+                    self.probed_capture_hint_title(backend, self.last_mouse_root)
                 },
             );
             let label = if self.features.recording.adjusting_region {
@@ -506,8 +493,12 @@ impl Jwm {
     }
 
     /// Soft-probed window title (or class) for the selection hint chip.
-    fn probed_capture_hint_title(&self, pointer: (f64, f64)) -> Option<&str> {
-        let client_key = self.capture_client_at_pointer(pointer)?;
+    fn probed_capture_hint_title(
+        &self,
+        backend: &dyn Backend,
+        pointer: (f64, f64),
+    ) -> Option<&str> {
+        let (client_key, _) = self.capture_client_at_pointer(backend, pointer)?;
         let client = self.state.clients.get(client_key)?;
         let name = client.name.trim();
         if !name.is_empty() {
@@ -571,7 +562,7 @@ impl Jwm {
         } else if matches!(
             self.features.capture.recording,
             CaptureTarget::Region | CaptureTarget::Window
-        ) && self.probe_window_capture_rect(pointer).is_some()
+        ) && self.probe_window_capture_rect(backend, pointer).is_some()
         {
             // Soft-probe: advertise click-to-pick with a hand.
             StdCursorKind::Hand
@@ -598,7 +589,7 @@ impl Jwm {
         let kind = if matches!(
             self.features.capture.screenshot,
             CaptureTarget::Region | CaptureTarget::Window
-        ) && self.probe_window_capture_rect(pointer).is_some()
+        ) && self.probe_window_capture_rect(backend, pointer).is_some()
         {
             StdCursorKind::Hand
         } else {
@@ -634,7 +625,7 @@ impl Jwm {
             .features
             .screenshot
             .get_selection_rect()
-            .is_some_and(|rect| rect_contains_point(rect, px, py));
+            .is_some_and(|rect| rect.contains_point(px, py));
         let kind = if inside {
             self.features.screenshot.tool.cursor()
         } else {
@@ -764,7 +755,7 @@ impl Jwm {
         // the probed window on release.
         let preview = match target {
             CaptureTarget::Region | CaptureTarget::Window => self
-                .probe_window_capture_rect(pointer)
+                .probe_window_capture_rect(backend, pointer)
                 .map(|rect| (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32)),
             CaptureTarget::Monitor | CaptureTarget::Desktop => self
                 .capture_target_rect(backend, hit, pointer, target)
@@ -897,7 +888,7 @@ impl Jwm {
         let target = self.features.capture.recording;
         let preview = match target {
             CaptureTarget::Region | CaptureTarget::Window => self
-                .probe_window_capture_rect(pointer)
+                .probe_window_capture_rect(backend, pointer)
                 .and_then(Self::recording_region_tuple),
             CaptureTarget::Monitor | CaptureTarget::Desktop => self
                 .capture_target_rect(backend, hit, pointer, target)
@@ -1275,9 +1266,76 @@ mod tests {
                 } else {
                     (coordinate, 100.0)
                 };
-                assert_eq!(jwm.capture_client_at_pointer(pointer), Some(expected));
+                assert_eq!(
+                    jwm.capture_client_at_pointer(&backend, pointer)
+                        .map(|(key, _)| key),
+                    Some(expected)
+                );
             }
         }
+    }
+
+    #[test]
+    fn capture_probes_the_visible_shape_through_an_overlay_grab() {
+        use crate::backend::common_define::WindowId;
+        use crate::core::models::WMClient;
+        use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
+
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 800, 600)]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mon = jwm.state.monitor_order[0];
+        let below = WindowId::from_raw(100);
+        let above = WindowId::from_raw(101);
+        for (window, name, x, y) in [(below, "Document", 10, 10), (above, "Frame", 30, 60)] {
+            let mut client = WMClient::new(window);
+            client.name = name.into();
+            client.mon = Some(mon);
+            client.state.tags = 1;
+            client.state.is_floating = true;
+            client.geometry.x = x;
+            client.geometry.y = y;
+            client.geometry.w = 350;
+            client.geometry.h = 280;
+            client.geometry.border_w = 3;
+            let key = jwm.insert_client(client);
+            jwm.attach_to_monitor(key, mon);
+            jwm.attachstack(key);
+        }
+        jwm.last_stacking.insert(mon, vec![below, above]);
+        let hit = HitTarget::Surface(above);
+        let top = Rect::new(30, 60, 356, 286);
+        let bottom = Rect::new(10, 10, 356, 286);
+        backend.bounding_shape = Some((above, vec![Rect::new(0, 0, 50, 280)]));
+        // The contour starts inside the border, and its right edge is exclusive.
+        for (x, name, expected) in [
+            (32.99, "Document", bottom),
+            (33., "Frame", top),
+            (82.99, "Frame", top),
+            (83., "Document", bottom),
+        ] {
+            let point = (x, 134.);
+            assert_eq!(jwm.probed_capture_hint_title(&backend, point), Some(name));
+            assert_eq!(
+                jwm.window_capture_rect(&mut backend, hit, point),
+                Some(expected)
+            );
+        }
+        // An explicit empty shape has no ink. A stale backend hit must not
+        // resurrect it, even where there is no window behind it.
+        backend.bounding_shape = Some((above, vec![]));
+        assert_eq!(
+            jwm.probe_window_capture_rect(&backend, (55., 154.)),
+            Some(bottom)
+        );
+        assert_eq!(
+            jwm.window_capture_rect(&mut backend, hit, (55., 320.)),
+            None
+        );
+        backend.bounding_shape = None;
+        assert_eq!(
+            jwm.window_capture_rect(&mut backend, hit, (55., 320.)),
+            Some(top)
+        );
     }
 
     #[test]
@@ -1331,10 +1389,10 @@ mod tests {
     #[test]
     fn rect_contains_point_is_half_open() {
         let rect = Rect::new(10, 20, 30, 40);
-        assert!(rect_contains_point(rect, 10, 20));
-        assert!(rect_contains_point(rect, 39, 59));
-        assert!(!rect_contains_point(rect, 40, 20));
-        assert!(!rect_contains_point(rect, 10, 60));
-        assert!(!rect_contains_point(rect, 9, 20));
+        assert!(rect.contains_point(10, 20));
+        assert!(rect.contains_point(39, 59));
+        assert!(!rect.contains_point(40, 20));
+        assert!(!rect.contains_point(10, 60));
+        assert!(!rect.contains_point(9, 20));
     }
 }

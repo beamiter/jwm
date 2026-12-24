@@ -2,14 +2,12 @@
 //! The KMS backend has different configure, focus and decoration policies.
 
 use crate::backend::api::{
-    CloseResult, Geometry, LayerSurfaceInfo, MaximizeAxes, NetWmState, NormalHints, PropertyOps,
-    WindowAttributes, WindowChanges, WindowOps, WindowType, WmHints,
+    CloseResult, Geometry, MaximizeAxes, NetWmState, PropertyOps, WindowAttributes, WindowChanges,
+    WindowOps, WindowType,
 };
 use crate::backend::common_define::{Pixel, WindowId};
 use crate::backend::error::BackendError;
 use crate::backend::wayland::state::JwmWaylandState;
-use smithay::reexports::wayland_server::Resource;
-use smithay::utils::{Rectangle, SERIAL_COUNTER};
 use std::cell::{Ref, RefCell};
 use std::marker::PhantomData;
 
@@ -62,75 +60,19 @@ impl NestedState {
 }
 
 impl PolicyOps {
+    fn with_property_state<R>(&self, f: impl FnOnce(&JwmWaylandState) -> R) -> R {
+        f(&self.state.borrow())
+    }
+
     fn focus(state: &mut JwmWaylandState, win: Option<WindowId>) {
-        if let Some(win) = win {
-            if let Some(surface) = state.surface_for_window(win) {
-                state.set_keyboard_focus(Some(surface), SERIAL_COUNTER.next_serial());
-            }
-        } else if let Some(kbd) = state.seat.get_keyboard() {
-            kbd.set_focus(state, None, SERIAL_COUNTER.next_serial());
-        }
-        state.request_client_flush();
-    }
-
-    #[inline]
-    fn place(&self, win: WindowId, mut geometry: Geometry, force: bool) {
-        let state = &mut *self.state.borrow_mut();
-        geometry.x += geometry.border as i32;
-        geometry.y += geometry.border as i32;
-        state.window_geometry.insert(win, geometry);
-        Self::send_configure(state, win, geometry, force);
-    }
-
-    fn send_configure(state: &mut JwmWaylandState, win: WindowId, geometry: Geometry, force: bool) {
-        // The pending set is normally empty after a window's first configure.
-        if !state.pending_initial_configure.is_empty() {
-            state.pending_initial_configure.remove(&win);
-        }
-        let Geometry { x, y, w, h, .. } = geometry;
-        // Match udev's placeholder convention: a new native transient
-        // chooses its size before the first visible placement.
-        let choose_natural_size = !state.initial_dialog_buffer_reported.contains(&win)
-            && w == 800
-            && h == 600
-            && state.is_dialog_like_toplevel(win);
-        if let Some(toplevel) = state.try_lookup_toplevel(win) {
-            toplevel.with_pending_state(|s| {
-                s.size = (!choose_natural_size).then_some((w as i32, h as i32).into());
-            });
-        }
-        // Explicit configures always resend. An animation needs a wire
-        // configure only for initial state, an owed reply or a real change.
-        state.send_toplevel_configure(win, force);
-        if let Some(x11) = state.x11_surfaces.get(&win) {
-            let _ = x11.configure(Some(Rectangle::new(
-                (x, y).into(),
-                (w as i32, h as i32).into(),
-            )));
-        }
-        state.reconstrain_popups_for_toplevel(win);
-        state.needs_redraw = true;
+        state.focus_policy_window(win);
         state.request_client_flush();
     }
 }
 
 impl WindowOps for PolicyOps {
     fn set_position(&self, win: WindowId, x: i32, y: i32) -> Result<(), BackendError> {
-        let state = &mut *self.state.borrow_mut();
-        if let Some(geo) = state.window_geometry.get_mut(&win) {
-            let bw = geo.border as i32;
-            geo.x = x + bw;
-            geo.y = y + bw;
-            // Keep XWayland popup positions and ConfigureNotify in root coordinates.
-            if let Some(x11) = state.x11_surfaces.get(&win) {
-                let _ = x11.configure(Some(Rectangle::new(
-                    (geo.x, geo.y).into(),
-                    (geo.w as i32, geo.h as i32).into(),
-                )));
-            }
-        }
-        state.needs_redraw = true;
-        state.request_client_flush();
+        self.state.borrow_mut().position_window(win, x, y);
         Ok(())
     }
 
@@ -143,7 +85,9 @@ impl WindowOps for PolicyOps {
         h: u32,
         border: u32,
     ) -> Result<(), BackendError> {
-        self.place(win, Geometry { x, y, w, h, border }, true);
+        self.state
+            .borrow_mut()
+            .configure_policy_window(win, Geometry { x, y, w, h, border }, true);
         Ok(())
     }
 
@@ -152,16 +96,21 @@ impl WindowOps for PolicyOps {
         win: WindowId,
         frame: Geometry,
     ) -> Result<(), BackendError> {
-        self.place(win, frame, false);
+        self.state
+            .borrow_mut()
+            .configure_policy_window(win, frame, false);
         Ok(())
     }
 
     fn set_decoration_style(
         &self,
-        _win: WindowId,
-        _border_width: u32,
-        _border_color: Pixel,
+        win: WindowId,
+        border_width: u32,
+        border_color: Pixel,
     ) -> Result<(), BackendError> {
+        self.state
+            .borrow_mut()
+            .set_policy_decoration(win, border_width, border_color);
         Ok(())
     }
 
@@ -186,6 +135,14 @@ impl WindowOps for PolicyOps {
         Ok(())
     }
 
+    fn get_window_shaped(&self, win: WindowId) -> bool {
+        self.state.borrow().bounding_shape(win).is_some()
+    }
+
+    fn supports_take_focus(&self, win: WindowId) -> Result<bool, BackendError> {
+        Ok(self.state.borrow().x11_supports_take_focus(win))
+    }
+
     fn set_input_focus(&self, win: WindowId) -> Result<(), BackendError> {
         Self::focus(&mut self.state.borrow_mut(), Some(win));
         Ok(())
@@ -197,14 +154,7 @@ impl WindowOps for PolicyOps {
     }
 
     fn close_window(&self, win: WindowId) -> Result<CloseResult, BackendError> {
-        let mut state = self.state.borrow_mut();
-        if let Some(toplevel) = state.try_lookup_toplevel(win) {
-            toplevel.send_close();
-        } else if let Some(x11) = state.x11_surfaces.get(&win) {
-            let _ = x11.close();
-        }
-        state.request_client_flush();
-        Ok(CloseResult::Graceful)
+        self.state.borrow().close_policy_window(win, false)
     }
 
     fn get_window_attributes(&self, win: WindowId) -> Result<WindowAttributes, BackendError> {
@@ -242,7 +192,14 @@ impl WindowOps for PolicyOps {
     }
 
     fn kill_client(&self, win: WindowId) -> Result<(), BackendError> {
-        self.close_window(win).map(|_| ())
+        self.state
+            .borrow()
+            .close_policy_window(win, true)
+            .map(|_| ())
+    }
+
+    fn restack_windows(&self, windows: &[WindowId]) -> Result<(), BackendError> {
+        self.state.borrow_mut().restack_policy_windows(windows)
     }
 
     fn apply_window_changes(
@@ -250,74 +207,18 @@ impl WindowOps for PolicyOps {
         win: WindowId,
         changes: WindowChanges,
     ) -> Result<(), BackendError> {
-        let state = &mut *self.state.borrow_mut();
-        // Keep the outside position when only the border changes. Resolve
-        // missing fields in place, with one lookup for the whole update.
-        let current = state.window_geometry.entry(win).or_default();
-        let old_border = current.border as i32;
-        let border = changes.border_width.unwrap_or(current.border);
-        let geometry = Geometry {
-            x: changes.x.unwrap_or(current.x - old_border) + border as i32,
-            y: changes.y.unwrap_or(current.y - old_border) + border as i32,
-            w: changes.width.unwrap_or(current.w),
-            h: changes.height.unwrap_or(current.h),
-            border,
-        };
-        *current = geometry;
-        Self::send_configure(state, win, geometry, true);
-        Ok(())
+        self.state
+            .borrow_mut()
+            .apply_policy_changes(win, changes, true)
     }
 }
 
 impl PropertyOps for PolicyOps {
-    fn get_title(&self, win: WindowId) -> String {
-        let state = self.state.borrow();
-        state
-            .window_title
-            .get(&win)
-            .filter(|s| !s.is_empty())
-            .or_else(|| state.window_app_id.get(&win).filter(|s| !s.is_empty()))
-            .cloned()
-            .unwrap_or_else(|| "Wayland Window".to_owned())
+    fn is_explicit_native_modeless_dialog(&self, win: WindowId) -> bool {
+        self.state.borrow().is_explicit_native_modeless_dialog(win)
     }
 
-    fn get_class(&self, win: WindowId) -> (String, String) {
-        // Keep missing identity distinct from a client that actually used
-        // "app". Only the title may fall back to a display label.
-        let value = self
-            .state
-            .borrow()
-            .window_app_id
-            .get(&win)
-            .cloned()
-            .unwrap_or_default();
-        (value.clone(), value)
-    }
-
-    fn get_window_types(&self, win: WindowId) -> Vec<WindowType> {
-        let state = self.state.borrow();
-        let title = state.window_title.get(&win).map_or("", String::as_str);
-        let app_id = state.window_app_id.get(&win).map_or("", String::as_str);
-        // Auto-hidden shell panels and their edge sensors remain docks even
-        // when they deliberately reserve no exclusive zone.
-        if let Some(info) = state.window_layer_info.get(&win)
-            && (info.exclusive_zone != 0
-                || title.starts_with("jwm-shell-")
-                || app_id.starts_with("jwm-shell-"))
-        {
-            return vec![WindowType::Dock];
-        }
-        let cfg = crate::config::CONFIG.load();
-        let bar_name = cfg.status_bar_name();
-        if !bar_name.is_empty() && (title == bar_name || app_id == bar_name) {
-            return vec![WindowType::Dock];
-        }
-        vec![WindowType::Normal]
-    }
-
-    fn get_layer_surface_info(&self, win: WindowId) -> Option<LayerSurfaceInfo> {
-        self.state.borrow().window_layer_info.get(&win).copied()
-    }
+    crate::backend::wayland::properties::delegate_surface_properties!();
 
     fn set_net_wm_state_flag(
         &self,
@@ -355,57 +256,31 @@ impl PropertyOps for PolicyOps {
         Ok(())
     }
 
-    fn transient_for(&self, win: WindowId) -> Option<WindowId> {
-        let state = self.state.borrow();
-        let parent = state.toplevels.get(&win)?.parent()?;
-        state.surface_to_window.get(&parent.id()).copied()
+    fn send_ping(&self, win: WindowId, timestamp: u32) -> Result<bool, BackendError> {
+        self.state.borrow_mut().ping_client(win, timestamp)
     }
 
-    fn get_wm_hints(&self, _win: WindowId) -> Option<WmHints> {
-        None
+    fn get_wm_state(&self, win: WindowId) -> Result<i64, BackendError> {
+        use crate::backend::api::{ICCCM_ICONIC_STATE, ICCCM_NORMAL_STATE};
+        Ok(i64::from(
+            if self
+                .state
+                .borrow()
+                .has_x11_net_state(win, NetWmState::Hidden)
+            {
+                ICCCM_ICONIC_STATE
+            } else {
+                ICCCM_NORMAL_STATE
+            },
+        ))
     }
 
-    fn set_urgent_hint(&self, _win: WindowId, _urgent: bool) -> Result<(), BackendError> {
-        Ok(())
-    }
-
-    fn fetch_normal_hints(&self, _win: WindowId) -> Result<Option<NormalHints>, BackendError> {
-        Ok(None)
-    }
-
-    fn set_window_strut_top(
-        &self,
-        _win: WindowId,
-        _top: u32,
-        _start_x: u32,
-        _end_x: u32,
-    ) -> Result<(), BackendError> {
-        Ok(())
-    }
-
-    fn set_window_type_dock(&self, _win: WindowId) -> Result<(), BackendError> {
-        Ok(())
-    }
-
-    fn clear_window_strut(&self, _win: WindowId) -> Result<(), BackendError> {
-        Ok(())
-    }
-
-    fn get_wm_state(&self, _win: WindowId) -> Result<i64, BackendError> {
-        Ok(1)
-    }
-
-    fn set_wm_state(&self, _win: WindowId, _state: i64) -> Result<(), BackendError> {
-        Ok(())
-    }
-
-    fn set_client_info_props(
-        &self,
-        _win: WindowId,
-        _tags: u32,
-        _monitor_num: u32,
-    ) -> Result<(), BackendError> {
-        Ok(())
+    fn set_wm_state(&self, win: WindowId, state: i64) -> Result<(), BackendError> {
+        self.set_net_wm_state_flag(
+            win,
+            NetWmState::Hidden,
+            state == i64::from(crate::backend::api::ICCCM_ICONIC_STATE),
+        )
     }
 
     fn has_net_wm_state_flag(&self, win: WindowId, flag: NetWmState) -> Result<bool, BackendError> {

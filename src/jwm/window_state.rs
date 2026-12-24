@@ -202,6 +202,15 @@ fn minimized_restore_snapshot(
     })
 }
 
+fn noninteractive_type(types: &[WindowType]) -> bool {
+    types.iter().any(|kind| {
+        matches!(
+            kind,
+            WindowType::Notification | WindowType::Tooltip | WindowType::Dock | WindowType::Desktop
+        )
+    })
+}
+
 fn wm_hint_urgency_policy(
     hinted_urgent: bool,
     is_focused: bool,
@@ -548,8 +557,9 @@ impl Jwm {
 
     /// Request physical ICCCM IconicState only after JWM has a hidden,
     /// addressable Dock client and the real X11 window is either already
-    /// unmapped or safely parked outside the desktop. Non-X11 backends keep a
-    /// no-op implementation of the compositor hook.
+    /// unmapped or safely parked outside the desktop. An XWM can hide the
+    /// reparenting frame after snapshot admission. Native xdg clients keep
+    /// their compositor-managed minimize behavior.
     pub(super) fn request_iconify_for_hidden_dock_client(
         &self,
         backend: &mut dyn Backend,
@@ -1585,6 +1595,12 @@ impl Jwm {
         let is_transient = backend.property_ops().transient_for(win).is_some();
 
         let layer_info = backend.property_ops().get_layer_surface_info(win);
+        let layer_below = layer_info.and_then(|_| {
+            backend
+                .property_ops()
+                .has_net_wm_state_flag(win, crate::backend::api::NetWmState::Below)
+                .ok()
+        });
 
         if let Some(c) = self.state.clients.get_mut(client_key) {
             c.state.is_dock = is_dock;
@@ -1592,6 +1608,9 @@ impl Jwm {
             // desktop layer out: it is floated onto every tag below, exactly
             // like a dock, and would otherwise get a row on each of them.
             c.state.is_desktop = is_desktop;
+            if let Some(below) = layer_below {
+                c.state.is_below = below;
+            }
             c.state.dock_layer_info = if is_dock { layer_info } else { None };
 
             if is_popup_like || is_desktop || is_dock {
@@ -1601,15 +1620,9 @@ impl Jwm {
                     c.geometry.border_w = 0;
                 }
 
-                if types.contains(&WindowType::Notification)
-                    || types.contains(&WindowType::Tooltip)
-                    || types.contains(&WindowType::Dock)
-                    || types.contains(&WindowType::Desktop)
-                {
-                    if !is_transient {
-                        c.state.tags = crate::config::CONFIG.load().tagmask();
-                        c.state.never_focus = true;
-                    }
+                if noninteractive_type(&types) && !is_transient {
+                    c.state.tags = crate::config::CONFIG.load().tagmask();
+                    c.state.never_focus = true;
                 }
             }
         }
@@ -1635,52 +1648,44 @@ impl Jwm {
     }
 
     pub(super) fn updatewmhints(&mut self, backend: &mut dyn Backend, client_key: ClientKey) {
-        let (win, previous_never_focus, monitor) = match self.state.clients.get(client_key) {
-            Some(c) => (c.win, c.state.never_focus, c.mon),
-            None => return,
+        let Some(client) = self.state.clients.get(client_key) else {
+            return;
         };
-        if let Some(hints) = backend.property_ops().get_wm_hints(win) {
-            let is_focused = self.is_client_selected(client_key);
-            // Under DND, suppress urgency on unfocused clients to silence
-            // taskbar/tag highlights and prevent focus-stealing chains.
-            let (urgent, clear_hint) =
-                wm_hint_urgency_policy(hints.urgent, is_focused, self.do_not_disturb);
-            if clear_hint {
-                // This is the sole PropertyNotify path that writes WM_HINTS:
-                // an active policy suppression must clear the source flag.
-                let _ = self.seturgent(backend, client_key, false);
-            } else {
-                // A standing EWMH _NET_WM_STATE_DEMANDS_ATTENTION keeps the
-                // client urgent even after it drops its ICCCM hint: the two
-                // requests are independent, and only focus or an EWMH Remove
-                // withdraws the EWMH one.
-                let demands_attention = self
-                    .state
-                    .clients
-                    .get(client_key)
-                    .is_some_and(|client| client.state.demands_attention);
-                let _ =
-                    self.sync_client_urgent_state(backend, client_key, urgent || demands_attention);
+        let win = client.win;
+        let monitor = client.mon;
+        let previous_never_focus = client.state.never_focus;
+        let demands_attention = client.state.demands_attention;
+        let hints = backend.property_ops().get_wm_hints(win);
+        // Deleting WM_HINTS withdraws the input and urgency requests. The
+        // absence of any hints on a fresh window needs no decoration update.
+        if hints.is_none() && !client.state.is_urgent && !demands_attention && !previous_never_focus
+        {
+            return;
+        }
+        let (urgent, clear_hint) = wm_hint_urgency_policy(
+            hints.as_ref().is_some_and(|h| h.urgent),
+            self.is_client_selected(client_key),
+            self.do_not_disturb,
+        );
+        if clear_hint {
+            // Only active suppression writes back the property.
+            let _ = self.seturgent(backend, client_key, false);
+        } else {
+            // ICCCM urgency and EWMH demands-attention are independent.
+            let _ = self.sync_client_urgent_state(backend, client_key, urgent || demands_attention);
+        }
+        // An ICCCM change cannot turn a noninteractive desktop, dock,
+        // notification or tooltip into a keyboard target.
+        let never_focus = hints.and_then(|h| h.input) == Some(false)
+            || previous_never_focus
+                && noninteractive_type(&backend.property_ops().get_window_types(win))
+                && backend.property_ops().transient_for(win).is_none();
+        if previous_never_focus != never_focus {
+            if let Some(client) = self.state.clients.get_mut(client_key) {
+                client.state.never_focus = never_focus;
             }
-            if let Some(input_ok) = hints.input {
-                if let Some(c) = self.state.clients.get_mut(client_key) {
-                    c.state.never_focus = !input_ok;
-                }
-            } else {
-                if let Some(c) = self.state.clients.get_mut(client_key) {
-                    c.state.never_focus = false;
-                }
-            }
-            let never_focus = self
-                .state
-                .clients
-                .get(client_key)
-                .map(|client| client.state.never_focus)
-                .unwrap_or(previous_never_focus);
-            if previous_never_focus != never_focus {
-                if let Some(mk) = monitor {
-                    self.broadcast_monitor_bar_ipc(backend, mk);
-                }
+            if let Some(mk) = monitor {
+                self.broadcast_monitor_bar_ipc(backend, mk);
             }
         }
     }

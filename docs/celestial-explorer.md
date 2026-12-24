@@ -1,14 +1,14 @@
 # Celestial explorer: bodies, close-ups and the whole sky
 
-JWM's X11 wallpapers provide twelve selectable scenes: the Sun, eight planets,
+JWM's desktop wallpapers include twelve scenes covering the Sun, eight planets,
 Moon, a 3D Solar System and a Milky Way panorama. Turn a globe with the mouse,
 zoom into its surface, or drag empty sky to look around a complete celestial
 sphere. In Solar System, click the Sun or a planet for an isolated close-up
 that keeps following it as the scene animates.
 
 These controls run inside the existing compositor background, below ordinary
-windows. They work on both xcb and x11rb without a new desktop window or an
-additional enable setting. Native Wayland keeps the existing static fallback.
+windows. They work on X11 (xcb and x11rb) and native Wayland (DRM/KMS)
+without a new desktop window or an additional enable setting.
 
 ## Start exploring
 

@@ -710,6 +710,23 @@ impl EventSource for LibinputInputBackend {
     type Ret = ();
     type Error = io::Error;
 
+    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+
+    fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
+        use libinput::{ffi, AsRaw};
+
+        // Seat assignment and resume can populate libinput's userspace
+        // queue without making its fd readable. Route these events through
+        // the normal dispatcher before sleeping for the first physical input.
+        // SAFETY: the backend owns a live context throughout this call. The
+        // query only peeks at the queue and returns no borrowed event.
+        let next = unsafe { ffi::libinput_next_event_type(self.context.as_raw_mut()) };
+        if next == ffi::libinput_event_type_LIBINPUT_EVENT_NONE {
+            return Ok(None);
+        }
+        Ok(self.token.map(|token| (Readiness::EMPTY, token)))
+    }
+
     #[profiling::function]
     fn process_events<F>(&mut self, _: Readiness, token: Token, mut callback: F) -> io::Result<PostAction>
     where

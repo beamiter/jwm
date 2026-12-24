@@ -752,7 +752,8 @@ pub struct BehaviorConfig {
     /// popup on every keystroke, so any per-map effect turns typing into a
     /// flicker. The default covers the common input methods; set it to `[]`
     /// to animate everything again. Matched case-insensitively against the
-    /// WM_CLASS class. X11 compositor only.
+    /// WM_CLASS class or the native Wayland app ID. Input method popups
+    /// without an app ID use the input method executable name.
     #[serde(default = "default_fade_exclude")]
     pub fade_exclude: Vec<String>,
     /// Bar background material: false = transparent (default), true = frosted.
@@ -1540,7 +1541,7 @@ pub struct BehaviorConfig {
 
     // --- Window swallowing ---
     /// Hide a terminal window when a child process opens its own window
-    /// (X11 only — relies on _NET_WM_PID + /proc walk).
+    /// using X11 _NET_WM_PID or the Wayland client PID and /proc ancestry.
     #[serde(default = "default_true")]
     pub swallow_enabled: bool,
     /// Class names of terminals that may be swallowed. Empty = no swallowing.
@@ -5458,7 +5459,7 @@ impl Config {
                 "# Set to 60 for a full day every hour (24x speed).\n",
             )),
             ("behavior", "wallpaper_effect") => Some(concat!(
-                "# Live effect: \"off\" (default), \"astronomy\", or \"solar-system\" (X11 only).\n",
+                "# Live effect: \"off\" (default), \"astronomy\", or \"solar-system\" (X11 or native Wayland).\n",
                 "# Astronomy draws above the static fallback; failures/disable restore it.\n",
                 "# Example: wallpaper_effect = \"astronomy\"\n",
             )),

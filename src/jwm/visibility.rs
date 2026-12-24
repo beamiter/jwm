@@ -136,6 +136,8 @@ impl Jwm {
         client_key: ClientKey,
         mon_key: MonitorKey,
     ) {
+        // Desktop widgets follow their output, including areas outside the
+        // work area. A floating-client resize would clamp them on every arrange.
         // Dock windows manage their own visibility via togglebar /
         // position_secondary_bar_on_monitor.  Letting show_client run on them
         // causes an infinite loop: move_window sends ConfigureWindow with the
@@ -145,8 +147,7 @@ impl Jwm {
             .state
             .clients
             .get(client_key)
-            .map(|c| c.state.is_dock)
-            .unwrap_or(false)
+            .is_some_and(|c| c.state.is_dock || c.state.is_desktop)
         {
             return;
         }

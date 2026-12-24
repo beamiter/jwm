@@ -2945,6 +2945,21 @@ mod scratchpad_reveal_tests {
     }
 
     #[test]
+    fn first_motion_on_the_selected_monitor_preserves_keyboard_focus() {
+        for window in [None, Some(WindowId::from_raw(0x731))] {
+            let (mut jwm, mut backend, _, _, _) = motion_crossing_fixture();
+            let selected = jwm.get_selected_client_key();
+            jwm.state.motion_mon = None;
+            backend.focus_requests.clear();
+            jwm.on_motion_notify_internal(&mut backend, window, 100, 100, 0)
+                .unwrap();
+            assert_eq!(jwm.state.motion_mon, jwm.state.sel_mon);
+            assert_eq!(jwm.get_selected_client_key(), selected);
+            assert!(backend.focus_requests.is_empty());
+        }
+    }
+
+    #[test]
     fn motion_onto_a_window_of_another_monitor_focuses_it_directly() {
         // On Wayland, and on X11 when the window does not take motion itself,
         // the motion reaches JWM before the enter does.

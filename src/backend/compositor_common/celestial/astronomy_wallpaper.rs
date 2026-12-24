@@ -2315,7 +2315,7 @@ impl AstronomyWallpaper {
     }
 }
 
-impl<C: CompositorConnection> Compositor<C> {
+impl CelestialWallpapers {
     fn astronomy_interaction_available(&self) -> bool {
         let a = &self.astronomy_wallpaper;
         a.enabled
@@ -2328,17 +2328,10 @@ impl<C: CompositorConnection> Compositor<C> {
                 a.layout.as_str(),
                 "per-output" | "earth-moon" | "mirror" | "independent"
             ) || self
-                .monitor_wallpapers
+                .monitor_rects
                 .iter()
-                .take(129)
-                .map(|m| (m.mon_x, m.mon_y, m.mon_w, m.mon_h))
+                .copied()
                 .eq(a.layout_outputs.iter().copied()))
-            && !self.overview_active
-            && !self.overview_closing
-            && !self.expose_active
-            && self.expose_entries.is_empty()
-            && self.genie_active.is_empty()
-            && !self.transition_active()
     }
 
     /// The WM admits unmodified primary-button desktop presses and owns the
@@ -2400,7 +2393,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 if data.width != data.height.saturating_mul(2) || data.width <= base_width {
                     return false;
                 }
-                let Some((texture, _, _)) = Self::upload_wallpaper_texture(gl, &data) else {
+                let Some((texture, _, _)) = gl_material::upload_wallpaper_texture(gl, &data) else {
                     log::warn!("astronomy wallpaper: detail upload unavailable; keeping base map");
                     return false;
                 };
@@ -2470,22 +2463,23 @@ impl<C: CompositorConnection> Compositor<C> {
         }
     }
 
-    /// CPU/X11-only maintenance, deliberately before fullscreen/unchanged gates.
+    /// CPU-only maintenance, deliberately before fullscreen/unchanged gates.
     pub(super) fn prepare_astronomy_wallpaper(
         &mut self,
+        behavior: &crate::config::BehaviorConfig,
+        power: &mut impl FnMut() -> Option<bool>,
         opaque_rects: &[(i32, i32, u32, u32)],
     ) -> bool {
         let now = Instant::now();
-        let cfg = crate::config::CONFIG.load();
-        let enabled = cfg.behavior().wallpaper_effect == "astronomy";
-        let configured = &cfg.behavior().wallpaper_earth_texture;
-        let layout = &cfg.behavior().wallpaper_astronomy_layout;
+        let enabled = behavior.wallpaper_effect == "astronomy";
+        let configured = &behavior.wallpaper_earth_texture;
+        let layout = &behavior.wallpaper_astronomy_layout;
         let sample_unix = if enabled {
             wall_clock_seconds(SystemTime::now())
         } else {
             0.0
         };
-        let use_system_zone = enabled && cfg.behavior().wallpaper_astronomy_timezone == "system";
+        let use_system_zone = enabled && behavior.wallpaper_astronomy_timezone == "system";
         let system_offset = if use_system_zone {
             chrono::TimeZone::timestamp_opt(&chrono::Local, sample_unix.floor() as i64, 0)
                 .single()
@@ -2495,29 +2489,24 @@ impl<C: CompositorConnection> Compositor<C> {
         };
         let offset_seconds = presentation_offset(
             use_system_zone,
-            cfg.behavior().wallpaper_timezone_offset_hours,
+            behavior.wallpaper_timezone_offset_hours,
             system_offset,
         );
         let a = &mut self.astronomy_wallpaper;
-        if a.has_drag() && !a.config_matches(cfg.behavior()) {
+        if a.has_drag() && !a.config_matches(behavior) {
             a.end_drag(wall_clock_seconds(SystemTime::now()));
         }
         let layout_changed = a.update_layout(
             enabled,
             layout,
             (self.screen_w, self.screen_h),
-            self.monitor_wallpapers
-                .iter()
-                .map(|m| (m.mon_x, m.mon_y, m.mon_w, m.mon_h)),
+            self.monitor_rects.iter().copied(),
         );
-        let moon_configured = &cfg.behavior().wallpaper_moon_texture;
-        let overrides = &cfg.behavior().wallpaper_astronomy_bodies;
+        let moon_configured = &behavior.wallpaper_moon_texture;
+        let overrides = &behavior.wallpaper_astronomy_bodies;
         let assignments_changed = a.update_bodies(overrides, layout_changed);
-        let scenes_changed = a.update_scene_plan(
-            cfg.behavior(),
-            enabled,
-            assignments_changed || layout_changed,
-        );
+        let scenes_changed =
+            a.update_scene_plan(behavior, enabled, assignments_changed || layout_changed);
         let bodies_changed = assignments_changed || scenes_changed;
         let visibility_changed = a.update_visibility(opaque_rects);
         if visibility_changed {
@@ -2530,16 +2519,15 @@ impl<C: CompositorConnection> Compositor<C> {
             a.end_drag(sample_unix);
             a.clear_presented();
         }
-        let (earth_view, moon_view) = configured_views(cfg.behavior());
+        let (earth_view, moon_view) = configured_views(behavior);
         let view_changed = a.update_views(earth_view, moon_view);
-        let sky_changed = a.sky_period != cfg.behavior().wallpaper_sky_rotation_minutes;
+        let sky_changed = a.sky_period != behavior.wallpaper_sky_rotation_minutes;
         if sky_changed {
             a.reset_sky();
         }
-        a.sky_period = cfg.behavior().wallpaper_sky_rotation_minutes;
-        let earth_period_changed =
-            a.earth_period != cfg.behavior().wallpaper_earth_rotation_minutes;
-        let moon_period_changed = a.moon_period != cfg.behavior().wallpaper_moon_rotation_minutes;
+        a.sky_period = behavior.wallpaper_sky_rotation_minutes;
+        let earth_period_changed = a.earth_period != behavior.wallpaper_earth_rotation_minutes;
+        let moon_period_changed = a.moon_period != behavior.wallpaper_moon_rotation_minutes;
         let periods_changed = sky_changed || earth_period_changed || moon_period_changed;
         if earth_period_changed {
             a.reset_orientation(CelestialBody::Earth);
@@ -2547,8 +2535,8 @@ impl<C: CompositorConnection> Compositor<C> {
         if moon_period_changed {
             a.reset_orientation(CelestialBody::Moon);
         }
-        a.earth_period = cfg.behavior().wallpaper_earth_rotation_minutes;
-        a.moon_period = cfg.behavior().wallpaper_moon_rotation_minutes;
+        a.earth_period = behavior.wallpaper_earth_rotation_minutes;
+        a.moon_period = behavior.wallpaper_moon_rotation_minutes;
         let changed = a.enabled != enabled
             || a.configured_path != *configured
             || a.moon_configured_path != *moon_configured
@@ -2606,7 +2594,7 @@ impl<C: CompositorConnection> Compositor<C> {
             // Do not paint it over an explicitly configured user texture.
             if enabled && earth_required && configured.is_empty() {
                 if let Some(path) = resolve_cloud_texture() {
-                    a.cloud_pending = Some(Self::load_wallpaper_async(
+                    a.cloud_pending = Some(wallpaper::load_wallpaper(
                         &path,
                         2048,
                         1024,
@@ -2640,7 +2628,7 @@ impl<C: CompositorConnection> Compositor<C> {
             .last_power_query
             .is_none_or(|last| now.saturating_duration_since(last) >= POWER_QUERY_INTERVAL)
         {
-            a.observe_power(now, self.graphics.wallpaper_power_allows_animation())
+            a.observe_power(now, power())
         } else {
             false
         };
@@ -2667,27 +2655,28 @@ impl<C: CompositorConnection> Compositor<C> {
     }
 
     /// Called with a current context, after the normal static wallpaper pass.
-    pub(super) fn draw_astronomy_wallpaper(&mut self, repair: Option<(i32, i32, i32, i32)>) {
-        let cache_ten_bit = procedural_wallpaper_cache::uses_ten_bit(
-            self.hdr_enabled,
-            self.hdr_output_10bit,
-            self.needs_postprocess() && self.postprocess_fbo.is_some(),
-        );
+    pub(super) fn draw_astronomy_wallpaper(
+        &mut self,
+        gl: &glow::Context,
+        quad_vao: glow::VertexArray,
+        cache_ten_bit: bool,
+        repair: Option<(i32, i32, i32, i32)>,
+    ) {
         let a = &mut self.astronomy_wallpaper;
         unsafe {
             for tex in a.retired.drain(..) {
-                self.gl.delete_texture(tex);
+                gl.delete_texture(tex);
             }
         }
         if a.failed {
             unsafe {
-                a.fail_material(&self.gl);
+                a.fail_material(gl);
             }
             return;
         }
         if !a.enabled {
             unsafe {
-                a.cache.cleanup(&self.gl);
+                a.cache.cleanup(gl);
             }
             return;
         }
@@ -2696,7 +2685,7 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         if a.draw_plan.is_empty() {
             unsafe {
-                a.cache.cleanup(&self.gl);
+                a.cache.cleanup(gl);
             }
             return;
         }
@@ -2725,10 +2714,9 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         // Upload helpers bind the active unit; compositor convention is unit zero.
         unsafe {
-            self.gl.active_texture(glow::TEXTURE0);
+            gl.active_texture(glow::TEXTURE0);
             if a.max_texture_edge == 0 {
-                a.max_texture_edge =
-                    self.gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32;
+                a.max_texture_edge = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32;
             }
         }
         if let Some(load) = a.pending.as_ref().filter(|_| earth_visible) {
@@ -2741,23 +2729,21 @@ impl<C: CompositorConnection> Compositor<C> {
                             "astronomy wallpaper: Earth texture must be equirectangular 2:1; keeping static wallpaper"
                         );
                         unsafe {
-                            a.fail_material(&self.gl);
+                            a.fail_material(gl);
                         }
                         return;
                     }
-                    a.texture = Self::upload_wallpaper_texture(&self.gl, &data).map(|v| v.0);
+                    a.texture = gl_material::upload_wallpaper_texture(gl, &data).map(|v| v.0);
                     if a.texture.is_none() {
                         unsafe {
-                            a.fail_material(&self.gl);
+                            a.fail_material(gl);
                         }
                         return;
                     }
                     a.earth_width = data.width;
                     if let Some(texture) = a.texture
                         && !unsafe {
-                            procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                &self.gl, texture,
-                            )
+                            procedural_wallpaper_cache::prepare_equirectangular_texture(gl, texture)
                         }
                     {
                         log::warn!(
@@ -2768,7 +2754,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     a.pending = None;
                     unsafe {
-                        a.fail_material(&self.gl);
+                        a.fail_material(gl);
                     }
                     log::warn!("astronomy wallpaper: Earth image failed; keeping static wallpaper");
                     return;
@@ -2786,23 +2772,21 @@ impl<C: CompositorConnection> Compositor<C> {
                             "astronomy wallpaper: Moon texture must be equirectangular 2:1; keeping static wallpaper"
                         );
                         unsafe {
-                            a.fail_material(&self.gl);
+                            a.fail_material(gl);
                         }
                         return;
                     }
-                    a.moon_texture = Self::upload_wallpaper_texture(&self.gl, &data).map(|v| v.0);
+                    a.moon_texture = gl_material::upload_wallpaper_texture(gl, &data).map(|v| v.0);
                     if a.moon_texture.is_none() {
                         unsafe {
-                            a.fail_material(&self.gl);
+                            a.fail_material(gl);
                         }
                         return;
                     }
                     a.moon_width = data.width;
                     if let Some(texture) = a.moon_texture
                         && !unsafe {
-                            procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                &self.gl, texture,
-                            )
+                            procedural_wallpaper_cache::prepare_equirectangular_texture(gl, texture)
                         }
                     {
                         log::warn!(
@@ -2813,7 +2797,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     a.moon_pending = None;
                     unsafe {
-                        a.fail_material(&self.gl);
+                        a.fail_material(gl);
                     }
                     log::warn!("astronomy wallpaper: Moon image failed; keeping static wallpaper");
                     return;
@@ -2832,11 +2816,11 @@ impl<C: CompositorConnection> Compositor<C> {
                     a.cloud_pending = None;
                     if data.width == data.height.saturating_mul(2) {
                         a.cloud_texture =
-                            Self::upload_wallpaper_texture(&self.gl, &data).map(|v| v.0);
+                            gl_material::upload_wallpaper_texture(gl, &data).map(|v| v.0);
                         if let Some(texture) = a.cloud_texture
                             && !unsafe {
                                 procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                    &self.gl, texture,
+                                    gl, texture,
                                 )
                             }
                         {
@@ -2868,11 +2852,11 @@ impl<C: CompositorConnection> Compositor<C> {
                         ));
                     } else if data.width == data.height.saturating_mul(2) {
                         a.sky_texture =
-                            Self::upload_wallpaper_texture(&self.gl, &data).map(|v| v.0);
+                            gl_material::upload_wallpaper_texture(gl, &data).map(|v| v.0);
                         if let Some(texture) = a.sky_texture
                             && !unsafe {
                                 procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                    &self.gl, texture,
+                                    gl, texture,
                                 )
                             }
                         {
@@ -2898,11 +2882,11 @@ impl<C: CompositorConnection> Compositor<C> {
                             map.pending = None;
                             if data.width * 3 == data.height * 4 {
                                 map.texture =
-                                    Self::upload_wallpaper_texture(&self.gl, &data).map(|v| v.0);
+                                    gl_material::upload_wallpaper_texture(gl, &data).map(|v| v.0);
                                 if let Some(texture) = map.texture {
                                     unsafe {
                                         procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                            &self.gl, texture,
+                                            gl, texture,
                                         );
                                     }
                                     a.cache.invalidate();
@@ -2915,9 +2899,9 @@ impl<C: CompositorConnection> Compositor<C> {
                 }
             }
             let earth_changed = earth_visible
-                && Self::poll_astronomy_detail(&self.gl, &mut a.earth_detail, a.earth_width);
-            let moon_changed = moon_visible
-                && Self::poll_astronomy_detail(&self.gl, &mut a.moon_detail, a.moon_width);
+                && Self::poll_astronomy_detail(gl, &mut a.earth_detail, a.earth_width);
+            let moon_changed =
+                moon_visible && Self::poll_astronomy_detail(gl, &mut a.moon_detail, a.moon_width);
             if earth_changed || moon_changed {
                 a.cache.invalidate();
             }
@@ -2943,11 +2927,11 @@ impl<C: CompositorConnection> Compositor<C> {
                             );
                             continue;
                         }
-                        map.texture = Self::upload_wallpaper_texture(&self.gl, &data).map(|v| v.0);
+                        map.texture = gl_material::upload_wallpaper_texture(gl, &data).map(|v| v.0);
                         if let Some(texture) = map.texture {
                             unsafe {
                                 procedural_wallpaper_cache::prepare_equirectangular_texture(
-                                    &self.gl, texture,
+                                    gl, texture,
                                 );
                             }
                             a.cache.invalidate();
@@ -2968,21 +2952,21 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         if a.program.is_none() {
             match unsafe {
-                Self::create_program(
-                    &self.gl,
+                gl_material::create_program(
+                    gl,
                     VERTEX,
                     &crate::backend::compositor_common::panorama::cosmic_shader_source(FRAGMENT),
                 )
             } {
                 Ok(program) => {
-                    a.program = Some(unsafe { AstronomyProgram::new(&self.gl, program) });
+                    a.program = Some(unsafe { AstronomyProgram::new(gl, program) });
                 }
                 Err(error) => {
                     // Failure stops future animation wakes. Release the uploaded
                     // image now, while this draw owns a current GL context,
                     // rather than waiting indefinitely for another frame.
                     unsafe {
-                        a.fail_material(&self.gl);
+                        a.fail_material(gl);
                     }
                     log::warn!(
                         "astronomy wallpaper shader failed; keeping static wallpaper: {error}"
@@ -2993,12 +2977,12 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         let cached = unsafe {
             a.cache
-                .ensure(&self.gl, self.screen_w, self.screen_h, cache_ten_bit)
+                .ensure(gl, self.screen_w, self.screen_h, cache_ten_bit)
         };
         if cached && a.cache.valid() {
             unsafe {
                 a.cache.present(
-                    &self.gl,
+                    gl,
                     a.draw_plan
                         .iter()
                         .enumerate()
@@ -3008,14 +2992,13 @@ impl<C: CompositorConnection> Compositor<C> {
             }
             return;
         }
-        let cache_state = cached.then(|| unsafe { a.cache.begin(&self.gl) });
+        let cache_state = cached.then(|| unsafe { a.cache.begin(gl) });
         let repair = if cached { None } else { repair };
         let frames = a.material_frames();
         let Some(program) = a.program.as_ref() else {
             return;
         };
         unsafe {
-            let gl = &self.gl;
             gl.use_program(Some(program.program));
             gl.uniform_1_i32(program.earth_map.as_ref(), 0);
             gl.uniform_1_i32(program.cloud_map.as_ref(), 1);
@@ -3048,7 +3031,7 @@ impl<C: CompositorConnection> Compositor<C> {
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, a.cloud_texture);
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_vertex_array(Some(self.quad_vao));
+            gl.bind_vertex_array(Some(quad_vao));
             gl.enable(glow::SCISSOR_TEST);
             for frame in &frames {
                 let canvas = &frame.canvas;
@@ -3138,7 +3121,7 @@ impl<C: CompositorConnection> Compositor<C> {
             a.cache.finish();
             unsafe {
                 a.cache.present(
-                    &self.gl,
+                    gl,
                     a.draw_plan
                         .iter()
                         .enumerate()

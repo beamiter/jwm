@@ -50,7 +50,8 @@ not a new tiling paradigm and not a feature-count race.
   media keys / now-playing controls (`mpv` runtime).
 - Opt-in, data-only [desktop visual extensions](docs/desktop-visual.md): any
   program can publish bounded RGBA images through the independent SDK/protocol.
-- Full-screen WaterLily.jl simulation frames on the X11RB/XCB compositor,
+- Full-screen WaterLily.jl simulation frames on composited X11 (x11rb/xcb)
+  and native Wayland (DRM/KMS),
   produced by [juliafun/waterlily](https://github.com/beamiter/juliafun/tree/master/waterlily) on CPU, CUDA, or ROCm (no Julia dependency in JWM).
 - Live configuration reload and a newline-delimited JSON IPC API exposed through
   `jwm-tool`.
@@ -1004,7 +1005,8 @@ own surface back down, so nobody has to reach for `Esc`. They are mutually
 exclusive too — one panel's key replaces whatever other panel is up, keeping
 the grabs — and none of them replaces the lock screen.
 
-On X11, the native **Wallpaper** configurator (`Alt+Ctrl+W`) offers the Sun,
+On composited X11 and native Wayland (DRM/KMS), the **Wallpaper**
+configurator (`Alt+Ctrl+W`) offers the Sun,
 eight planets, Moon, Solar System 3D and a Milky Way panorama. Drag bodies or
 the sky, zoom, and click a Solar System planet for an isolated close-up. Choose
 **Span**, **Mirror**, or **Independent** layouts; connector-based assignments
@@ -1013,8 +1015,9 @@ its own theme. The picker saves these choices and includes source-backed body
 facts, material provenance and orbital-clock controls. Solar distances are
 compressed and bodies enlarged for navigation; see the
 [celestial wallpaper guide](docs/astronomy-wallpaper.md) and
-[scientific model notes](docs/astronomy-science.md). Native Wayland retains the
-static-wallpaper fallback.
+[scientific model notes](docs/astronomy-science.md). To rearrange active
+displays, open [Display Layout](docs/output-layout.md#arrange-active-displays)
+with `Alt+Ctrl+O`.
 
 The Alt+Ctrl+Tab window switcher and the `cube` tag-switch transition are both
 the Compiz-style lit prism documented in [cube effects](docs/cube-effects.md).

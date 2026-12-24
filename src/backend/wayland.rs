@@ -6,6 +6,18 @@
 #[path = "wayland_udev/state.rs"]
 pub mod state;
 
+#[path = "wayland_ime.rs"]
+pub(crate) mod ime;
+
+#[path = "wayland_shape.rs"]
+pub(crate) mod shape;
+
+#[path = "wayland_stack.rs"]
+mod stack;
+
+#[path = "wayland_properties.rs"]
+pub(crate) mod properties;
+
 #[path = "wayland_cursor.rs"]
 pub(crate) mod cursor;
 

@@ -11,7 +11,9 @@ use crate::perf_contract::{
     self, MeasurementSemantics, PerfBaselineV1, ScenarioResult, SystemLabel, VerdictOutcome,
     default_budgets,
 };
-use jwm::backend::compositor_common::benchmark::X11_POINTER_TO_SWAP_RETURN;
+use jwm::backend::compositor_common::benchmark::{
+    WAYLAND_POINTER_TO_RENDER_END, X11_POINTER_TO_SWAP_RETURN,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -150,16 +152,27 @@ fn insert_percentiles(metrics: &mut BTreeMap<String, f64>, prefix: &str, stats: 
     true
 }
 
+fn input_boundary(backend: &str) -> Option<&'static str> {
+    match backend {
+        "x11rb" | "xcb" => Some(X11_POINTER_TO_SWAP_RETURN),
+        "wayland-udev" => Some(WAYLAND_POINTER_TO_RENDER_END),
+        _ => None,
+    }
+}
+
 /// Keep the timing contract local to the measured run. Rolling IPC history
 /// can contain input from before warmup or even a previous benchmark.
-fn input_scenario(report: &Value) -> ScenarioResult {
+fn input_scenario(report: &Value, backend: &str) -> ScenarioResult {
     let Some(stats) = report.get("input_latency") else {
         return ScenarioResult::skipped("benchmark reported no input timing");
     };
     let Some(count) = stats["count"].as_u64().filter(|n| *n > 0) else {
         return ScenarioResult::skipped("no input samples during the measured frames");
     };
-    if stats["measurement_kind"].as_str() != Some(X11_POINTER_TO_SWAP_RETURN) {
+    let Some(boundary) = input_boundary(backend) else {
+        return ScenarioResult::skipped("input timing unavailable on this backend");
+    };
+    if stats["measurement_kind"].as_str() != Some(boundary) {
         return ScenarioResult::skipped("unknown or legacy input timing boundary");
     }
     if report["frame_time"]["count"]
@@ -842,7 +855,7 @@ fn record_baseline(
                         "swap_duration".into(),
                         FrameTiming::Swap.scenario(report, &backend, options.frames),
                     );
-                    scenarios.insert("input_latency".into(), input_scenario(report));
+                    scenarios.insert("input_latency".into(), input_scenario(report, &backend));
                 }
             }
 
@@ -980,7 +993,7 @@ fn record_baseline(
         let (kind, source, clock) = match name.as_str() {
             "idle" => ("process_counters", "procfs", "linux_proc_ticks"),
             "input_latency" => (
-                X11_POINTER_TO_SWAP_RETURN,
+                input_boundary(&backend).ok_or("unsupported input timing backend")?,
                 "compositor_benchmark",
                 "rust_instant_monotonic",
             ),
@@ -1554,9 +1567,12 @@ mod tests {
             "frame_time": {"count": 5},
             "input_latency": {"count": 3, "p50_ms": 0.0, "p95_ms": 2.5, "p99_ms": 3.5}
         });
-        assert_eq!(input_scenario(&report).status, ScenarioStatus::Skipped);
+        assert_eq!(
+            input_scenario(&report, "x11rb").status,
+            ScenarioStatus::Skipped
+        );
         report["input_latency"]["measurement_kind"] = json!(X11_POINTER_TO_SWAP_RETURN);
-        let sample = input_scenario(&report);
+        let sample = input_scenario(&report, "xcb");
         assert_eq!(sample.status, ScenarioStatus::Recorded);
         assert_eq!(sample.metrics["input_latency_samples"], 3.0);
         assert_eq!(sample.metrics["input_latency_p50_ms"], 0.0);
@@ -1572,7 +1588,25 @@ mod tests {
         ] {
             let mut other = report.clone();
             other["input_latency"][field] = invalid;
-            assert_eq!(input_scenario(&other).status, ScenarioStatus::Skipped);
+            assert_eq!(
+                input_scenario(&other, "x11rb").status,
+                ScenarioStatus::Skipped
+            );
+        }
+        assert_eq!(
+            input_scenario(&report, "wayland-udev").status,
+            ScenarioStatus::Skipped
+        );
+        report["input_latency"]["measurement_kind"] = json!(WAYLAND_POINTER_TO_RENDER_END);
+        assert_eq!(
+            input_scenario(&report, "wayland-udev").status,
+            ScenarioStatus::Recorded
+        );
+        for backend in ["wayland-winit", "wayland-x11", "xcb", "x11rb"] {
+            assert_eq!(
+                input_scenario(&report, backend).status,
+                ScenarioStatus::Skipped
+            );
         }
     }
 

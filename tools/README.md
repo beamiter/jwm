@@ -230,6 +230,16 @@ class/tags/浮动/minimized/maximized/几何/焦点 + 工作区布局/占用;传
 第几个快照、哪个部分发生分歧;每条场景命令都对 `jwm::ipc` 注册表
 校验,矩阵不会与合成器脱节。
 
+**Wayland 与 X11 的策略对照**
+在有 X11 显示、Xephyr 和两种原生客户端的宿主上运行
+`jwm-tool nested-smoke --backend all --json --save`。如果至少一个 X11
+传输完成了场景，每个完成场景的 Wayland 后端会多出
+`cross_backend_policy` 步骤。它逐份比较焦点、标签、浮动、全屏、最大化、
+最小化、窗口相对位置，以及工作区的布局和占用。不同终端的字符格会使
+宽高略有差异，因此这里比较窗口的左右和上下顺序，并单独检查窗口是否
+已停靠到屏幕左侧。原始坐标和尺寸仍保存在 `scenario`。任意一项策略
+差异都会让矩阵失败，报告会指出发生差异的快照和后端。
+
 ### 守护进程日志
 
 守护进程日志写入 `~/.local/share/jwm/jwm_daemon.log`，并做有界轮转：
@@ -267,7 +277,7 @@ journalctl --user -u jwm-daemon -f
 
 ## WaterLily 着色器检查
 
-安装 `glslangValidator` 后，可独立编译检查 X11 WaterLily 后处理着色器：
+安装 `glslangValidator` 后，可独立编译检查 X11 和原生 Wayland 共用的 WaterLily 后处理着色器。
 
 ```bash
 python3 tools/validate_waterlily_shaders.py

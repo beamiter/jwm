@@ -515,10 +515,18 @@ void main(){
  // Filtered interior materials need one ray; silhouettes and thin rings pay for
  // four fixed subpixel rays. Enlarged planets do not multiply all material work.
  vec2 pixel=gl_FragCoord.xy-canvas_origin;
- bool needs_aa;vec3 color=shade(pixel,true,needs_aa);
- if(needs_aa){color=vec3(0);for(int i=0;i<4;i++){
-  vec2 offset=vec2(float(i&1),float(i>>1))*.5-.25;bool unused;
-  color+=shade(pixel+offset,false,unused)*.25;
- }}
+ // Share one copy of the ray shader between the centre and edge passes.
+ // The classifier returns zero for an edge, then the four subpixel rays
+ // replace that sample with their average.
+ vec3 color=vec3(0);
+ int rays=1;
+ for(int i=0;i<rays;++i){
+  int sample_index=max(0,i-1);
+  vec2 offset=i==0 ? vec2(0) : vec2(float(sample_index&1),float(sample_index>>1))*.5-.25;
+  bool needs_aa;
+  vec3 sample_color=shade(pixel+offset,i==0,needs_aa);
+  if(i==0 && needs_aa) rays=5;
+  color+=sample_color*(i==0 ? 1. : .25);
+ }
  frag_color=vec4(pow(tone(color),vec3(1./2.2)),1.);
 }

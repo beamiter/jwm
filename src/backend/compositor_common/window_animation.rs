@@ -73,6 +73,41 @@ pub struct WindowAnimationFrame {
 }
 
 impl WindowAnimationFrame {
+    /// Resolve the transform once for the client, shadow, glow and ring.
+    /// A persistent per-application scale also applies with motion disabled.
+    pub fn for_window(
+        style: Option<WindowAnimationStyle>,
+        scale_from: f32,
+        anim_scale: f32,
+        fade_opacity: f32,
+        window_scale: f32,
+    ) -> Self {
+        let mut frame = style.map_or(Self::REST, |style| {
+            let progress = if style.uses_fade() {
+                fade_opacity
+            } else {
+                scale_carrier_progress(anim_scale, scale_from)
+            };
+            window_animation_frame(style, progress, scale_from)
+        });
+        if window_scale.is_finite() && window_scale > 0.0 {
+            frame.scale *= window_scale;
+        }
+        frame
+    }
+
+    /// Transform a client rectangle about its center, then translate it.
+    pub fn draw_rect(self, x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        let width = w * self.scale;
+        let height = h * self.scale;
+        (
+            x + (w - width) * 0.5,
+            y + (h - height) * 0.5 + self.dy,
+            width,
+            height,
+        )
+    }
+
     /// A settled window renders with the identity transform.
     pub const REST: Self = Self {
         scale: 1.0,
@@ -353,6 +388,21 @@ impl<Id: Copy + Eq + std::hash::Hash> WindowReflowTracker<Id> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_scale_survives_reduced_motion_and_combines_with_animation_once() {
+        let plain = WindowAnimationFrame::for_window(None, 0.8, 0.8, 0.4, 0.75);
+        assert_eq!(plain.draw_rect(10., -10., 80., 40.), (20., -5., 60., 30.));
+        let zoom =
+            WindowAnimationFrame::for_window(Some(WindowAnimationStyle::Scale), 0.8, 0.8, 1., 0.75);
+        assert!((zoom.scale - 0.6).abs() < 1e-6);
+        let slide =
+            WindowAnimationFrame::for_window(Some(WindowAnimationStyle::Slide), 0.8, 1., 0., 0.75);
+        assert_eq!(
+            slide.draw_rect(10., -10., 80., 40.),
+            (20., -5. + SLIDE_OFFSET_PX, 60., 30.)
+        );
+    }
 
     const STYLES: [WindowAnimationStyle; 3] = [
         WindowAnimationStyle::Scale,

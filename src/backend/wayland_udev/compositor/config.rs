@@ -347,6 +347,7 @@ impl WaylandCompositor {
         if !shades.is_empty() && self.layout_preview.active() {
             self.clear_snap_preview_state_immediate();
         }
+        self.set_screenshot_freeze(false);
         self.monitor_shades = shades.to_vec();
         self.force_full_redraw();
     }
@@ -496,6 +497,9 @@ impl WaylandCompositor {
         // against the lock's own fill.
         let was_locked = self.system_ui.as_deref().is_some_and(|ui| ui.locked);
         let now_locked = overlay.as_ref().is_some_and(|ui| ui.locked);
+        if now_locked {
+            self.set_screenshot_freeze(false);
+        }
         if was_locked && !now_locked {
             self.invalidate_glass_backdrop();
             self.force_full_damage_next = true;
@@ -689,18 +693,13 @@ impl WaylandCompositor {
     /// carriers. Scale styles progress through `anim_scale`; alpha-driven
     /// styles progress through `fade_opacity` (which also applies the alpha).
     pub(crate) fn window_animation_frame_for(&self, win: &WindowState) -> WindowAnimationFrame {
-        if !self.window_animation_enabled {
-            return WindowAnimationFrame::REST;
-        }
-        let progress = if self.window_animation_style.uses_fade() {
-            win.fade_opacity
-        } else {
-            scale_carrier_progress(win.anim_scale, self.window_animation_scale)
-        };
-        window_animation_frame(
-            self.window_animation_style,
-            progress,
+        WindowAnimationFrame::for_window(
+            self.window_animation_enabled
+                .then_some(self.window_animation_style),
             self.window_animation_scale,
+            win.anim_scale,
+            win.fade_opacity,
+            win.scale,
         )
     }
 
@@ -742,7 +741,6 @@ impl WaylandCompositor {
         self.shadow_inactive_opacity = finite_clamp(b.shadow_inactive_opacity, 0.0, 1.0, 1.0);
         self.blur_enabled = b.blur_enabled;
         self.blur_strength = b.blur_strength;
-        let blur_status_bar_changed = self.blur_status_bar != b.blur_status_bar;
         self.blur_status_bar = b.blur_status_bar;
         self.inactive_opacity = finite_clamp(b.inactive_opacity, 0.0, 1.0, 0.9);
         self.active_opacity = finite_clamp(b.active_opacity, 0.0, 1.0, 1.0);
@@ -848,6 +846,9 @@ impl WaylandCompositor {
         self.blur_strength_by_hz = Self::parse_blur_strength_by_hz(&b.blur_strength_by_hz);
         self.blur_quality_by_monitor =
             Self::parse_blur_quality_by_monitor(&b.blur_quality_by_monitor);
+        if !self.monitor_refresh_rates.is_empty() {
+            self.apply_dynamic_blur_strength(self.frame_clock.hz);
+        }
 
         // --- Subpixel rendering ---
         self.subpixel_mgr.set_enabled(b.blur_enabled);
@@ -856,10 +857,9 @@ impl WaylandCompositor {
         self.opacity_rules = Self::parse_opacity_rules(&b.opacity_rules);
         self.corner_radius_rules = Self::parse_corner_radius_rules(&b.corner_radius_rules);
         self.scale_rules = Self::parse_scale_rules(&b.scale_rules);
-        let new_frosted = Self::parse_frosted_glass_rules(&b.frosted_glass_rules);
-        let frosted_rules_changed = new_frosted != self.frosted_glass_rules;
-        self.frosted_glass_rules = new_frosted;
+        self.frosted_glass_rules = Self::parse_frosted_glass_rules(&b.frosted_glass_rules);
         self.frosted_glass_strength = b.frosted_glass_strength;
+        self.fade_exclude.clone_from(&b.fade_exclude);
         self.shadow_exclude.clone_from(&b.shadow_exclude);
         self.blur_exclude.clone_from(&b.blur_exclude);
         self.rounded_corners_exclude
@@ -868,9 +868,7 @@ impl WaylandCompositor {
         self.blur_use_frame_extents = b.blur_use_frame_extents;
         self.shadow_bottom_extra = b.shadow_bottom_extra;
 
-        if blur_status_bar_changed || frosted_rules_changed {
-            self.reapply_frosted_rules();
-        }
+        self.reapply_window_rules();
 
         // --- Window tabs ---
         self.window_tabs_enabled = b.window_tabs;
@@ -1254,21 +1252,36 @@ impl WaylandCompositor {
         top: u32,
         bottom: u32,
     ) {
-        if let Some(win) = self.windows.get_mut(&window) {
-            win.frame_extents = [left, right, top, bottom];
+        let extents = [left, right, top, bottom];
+        if let Some(win) = self.windows.get_mut(&window)
+            && win.frame_extents != extents
+        {
+            win.frame_extents = extents;
+            if self.blur_use_frame_extents {
+                self.needs_render = true;
+                self.force_full_damage_next = true;
+            }
         }
         if let Some(metadata) = self.minimized_window_metadata.get_mut(&window) {
-            metadata.frame_extents = [left, right, top, bottom];
+            metadata.frame_extents = extents;
         }
     }
 
-    pub(crate) fn set_window_shaped(&mut self, window: u64, shaped: bool) {
-        if let Some(win) = self.windows.get_mut(&window) {
-            win.is_shaped = shaped;
+    pub(crate) fn set_bounding_shape(&mut self, window: u64, shape: Option<&Mask>) {
+        // A shape can change to another nonrectangular contour with no
+        // buffer commit. Keep the stable mask identity for damage tracking.
+        let id = shape.map(Mask::id);
+        if let Some(win) = self.windows.get_mut(&window)
+            && win.bounding_shape.as_ref().map(Mask::id) != id
+        {
+            win.bounding_shape = shape.cloned();
             self.needs_render = true;
+            self.force_full_damage_next = true;
         }
-        if let Some(metadata) = self.minimized_window_metadata.get_mut(&window) {
-            metadata.is_shaped = shaped;
+        if let Some(metadata) = self.minimized_window_metadata.get_mut(&window)
+            && metadata.bounding_shape.as_ref().map(Mask::id) != id
+        {
+            metadata.bounding_shape = shape.cloned();
         }
     }
 
@@ -1761,6 +1774,15 @@ impl WaylandCompositor {
     }
 
     pub(super) fn arm_static_minimized_capture(&mut self, window_id: u64) -> bool {
+        if self
+            .minimized_thumbnails
+            .pinned_generation(window_id)
+            .is_some()
+        {
+            // XWayland may have destroyed the surface behind this frame.
+            // Its pinned CPU image can repopulate the GPU tier directly.
+            return false;
+        }
         if should_request_static_minimized_capture(
             self.genie_targets.contains_key(&window_id)
                 || self
@@ -2468,7 +2490,7 @@ impl WaylandCompositor {
                 opacity_override: None,
                 corner_radius_override: None,
                 frame_extents: [0; 4],
-                is_shaped: false,
+                bounding_shape: None,
                 is_shell_layer: false,
                 is_fullscreen: false,
                 is_urgent: initial_urgency,
@@ -2506,6 +2528,7 @@ impl WaylandCompositor {
             };
             win.ripple_active = ripple_enabled;
             win.ripple_progress = 0.0;
+            win.settle_excluded_effects(&self.fade_exclude);
         }
         self.predictive_render_mgr.register_window(window_id);
         self.needs_render = true;
@@ -2517,7 +2540,7 @@ impl WaylandCompositor {
     /// may use the close fade but never targets the Dock with a genie effect.
     pub(crate) fn remove_window(&mut self, window_id: u64) {
         self.pending_window_urgency.discard(window_id);
-        self.override_redirect_windows.remove(&window_id);
+        self.unmanaged_windows.remove(&window_id);
         self.minimized_window_metadata.remove(&window_id);
         self.discard_minimized_visual(window_id);
         if let Some(win) = self.windows.get_mut(&window_id) {
@@ -2611,6 +2634,8 @@ impl WaylandCompositor {
             return;
         }
 
+        let skip_effects = reason == WindowRetirement::Closed
+            && self.windows[&window_id].skips_open_close_effects(&self.fade_exclude);
         let closing_scene_rect = self
             .prev_scene
             .iter()
@@ -2620,6 +2645,7 @@ impl WaylandCompositor {
             closing_scene_rect.map(|(x, y, w, h)| (x as f32, y as f32, w as f32, h as f32));
 
         if reason == WindowRetirement::Closed
+            && !skip_effects
             && let Some((x, y, w, h)) = closing_scene_rect
         {
             self.spawn_particles_for_window(x, y, w, h);
@@ -2700,7 +2726,9 @@ impl WaylandCompositor {
                 if self.window_animation_enabled && self.window_animation_style.uses_scale() {
                     win.anim_scale_target = self.window_animation_scale;
                 }
-                if win.texture_owner.is_none() || win.closing_rect.is_none() {
+                if skip_effects {
+                    win.settle_excluded_effects(&self.fade_exclude);
+                } else if win.texture_owner.is_none() || win.closing_rect.is_none() {
                     // There is nothing safe or visible to animate. Let the
                     // normal fade cleanup retire the metadata this frame.
                     win.fade_opacity = 0.0;
@@ -2794,7 +2822,7 @@ impl WaylandCompositor {
                 opacity_override: None,
                 corner_radius_override: None,
                 frame_extents: [0; 4],
-                is_shaped: false,
+                bounding_shape: None,
                 is_shell_layer: false,
                 is_fullscreen: false,
                 is_urgent: initial_urgency,
@@ -2862,6 +2890,7 @@ impl WaylandCompositor {
             win.ripple_progress = 0.0;
         }
         if inserted || cancel_stale_retirement || restore_requested {
+            win.settle_excluded_effects(&self.fade_exclude);
             self.predictive_render_mgr.register_window(window_id);
         }
         let tex_id = texture_owner.tex_id();
@@ -2914,25 +2943,42 @@ impl WaylandCompositor {
             return;
         }
 
+        self.apply_window_rules(window_id, class_name, shell_layer);
+    }
+
+    pub(super) fn apply_window_rules(
+        &mut self,
+        window_id: u64,
+        class_name: &str,
+        shell_layer: bool,
+    ) {
         let frosted = self.resolve_frosted_for_class(class_name);
-        let opacity_override = self.lookup_opacity_rule(class_name);
+        let opacity_override = self.lookup_opacity_rule(class_name).or_else(|| {
+            use crate::backend::compositor_common::border_style::{
+                is_desktop_clock, is_status_bar_class,
+            };
+            // Desktop chrome stays at its own alpha when an application
+            // gains focus. A user opacity rule still takes precedence.
+            (shell_layer
+                || is_desktop_clock(class_name)
+                || is_status_bar_class(class_name, CONFIG.load().status_bar_name()))
+            .then_some(1.0)
+        });
         let corner_radius_override = self.lookup_corner_radius_rule(class_name);
         let scale = self.lookup_scale_rule(class_name);
 
         if let Some(win) = self.windows.get_mut(&window_id) {
-            if win.is_shell_layer != shell_layer {
-                win.is_shell_layer = shell_layer;
-                // Decorations extend outside the surface's damage.
-                self.force_full_damage_next = true;
-            }
+            // Changing an app ID or reloading the rules can remove a
+            // scaled quad, its shadow or its ring beyond the client bounds.
+            self.force_full_damage_next = true;
+            win.is_shell_layer = shell_layer;
             win.class_name = class_name.to_string();
             win.is_frosted = frosted.0;
             win.frosted_strength = frosted.1;
             win.opacity_override = opacity_override;
             win.corner_radius_override = corner_radius_override;
-            if let Some(s) = scale {
-                win.scale = s;
-            }
+            win.scale = scale.unwrap_or(1.0);
+            win.settle_excluded_effects(&self.fade_exclude);
             self.subpixel_mgr.register_window(window_id, class_name);
             self.needs_render = true;
         }
@@ -2942,9 +2988,7 @@ impl WaylandCompositor {
             metadata.frosted_strength = frosted.1;
             metadata.opacity_override = opacity_override;
             metadata.corner_radius_override = corner_radius_override;
-            if let Some(s) = scale {
-                metadata.scale = s;
-            }
+            metadata.scale = scale.unwrap_or(1.0);
         }
     }
 

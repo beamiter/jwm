@@ -1793,11 +1793,12 @@ impl Jwm {
                 }
                 let reason = match spec["canonical_name"].as_str() {
                     Some("monitor_layout")
-                        if !matches!(self.runtime_backend.as_str(), "x11rb" | "xcb") =>
+                        if !matches!(
+                            self.runtime_backend.as_str(),
+                            "x11rb" | "xcb" | "wayland-udev"
+                        ) =>
                     {
-                        Some(
-                            "monitor_layout requires the X11 RandR backend; the selected backend is not X11",
-                        )
+                        Some("monitor_layout requires a Wayland DRM/KMS or X11 RandR session")
                     }
                     Some("monitor_layout") if self.state.monitors.len() < 2 => {
                         Some("monitor_layout requires at least two current outputs")

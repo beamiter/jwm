@@ -266,6 +266,52 @@ fn assert_pixels(bytes: &[u8], expected: impl Fn(u32, u32) -> [u8; 4]) {
 }
 
 #[test]
+fn wire_toplevel_capture_clips_the_current_bounding_shape_but_keeps_popup_pixels() {
+    use smithay::utils::Rectangle;
+    let Some(mut gl) = HeadlessSmithayGles::new() else {
+        return;
+    };
+    let mut server = server();
+    let red = [0, 0, 255, 255];
+    let green = [0, 255, 0, 255];
+    let mut app = App::with_size_color(&mut server, red, 32, 24);
+    let mut normal = Capture::new(&mut server, (32, 24), false);
+    let mut with_popup = Capture::new(&mut server, (32, 24), true);
+    let _popup = Popup::new(&mut server, &mut app.client, app.xdg, (10, 6, 8, 8), green);
+    // Inject the same local region the XWM wire test obtains from X11.
+    // The surface itself is a real, fully populated SHM buffer. Changing
+    // only the contour must also affect an existing streaming session.
+    server.state.set_test_bounding_shape(
+        app.window,
+        Some(vec![
+            Rectangle::new((0, 0).into(), (8, 24).into()),
+            Rectangle::new((20, 3).into(), (12, 12).into()),
+        ]),
+    );
+    let root = |x, y| {
+        if x < 8 || (x >= 20 && (3..15).contains(&y)) {
+            red
+        } else {
+            [0; 4]
+        }
+    };
+    assert_pixels(&normal.pixels(&mut server, &mut gl), root);
+    assert_pixels(&with_popup.pixels(&mut server, &mut gl), |x, y| {
+        if (10..18).contains(&x) && (6..14).contains(&y) {
+            green
+        } else {
+            root(x, y)
+        }
+    });
+    server
+        .state
+        .set_test_bounding_shape(app.window, Some(vec![]));
+    assert_pixels(&normal.pixels(&mut server, &mut gl), |_, _| [0; 4]);
+    server.state.set_test_bounding_shape(app.window, None);
+    assert_pixels(&normal.pixels(&mut server, &mut gl), |_, _| red);
+}
+
+#[test]
 fn wire_popup_capture_nested_order_alpha_negative_clip_and_foreign_root_isolation() {
     let Some(mut gl) = HeadlessSmithayGles::new() else {
         return;

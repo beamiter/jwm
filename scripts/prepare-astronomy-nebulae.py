@@ -18,7 +18,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets/astronomy"
-SHADERS = ROOT / "src/backend/x11/compositor/shaders"
+SHADERS = ROOT / "src/backend/compositor_common/celestial/shaders"
 RUST = ROOT / "src/backend/compositor_common/deep_sky_catalog.rs"
 TILE = 1024
 

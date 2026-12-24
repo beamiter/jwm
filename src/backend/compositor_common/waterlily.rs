@@ -2,8 +2,7 @@
 //!
 //! The Julia worker publishes only completed frames. A tiny Unix-stream message
 //! wakes the compositor, while the pixels live in a private double-buffer file.
-//! Keeping the transport independent from GL/Smithay lets Wayland consume the
-//! same protocol in a later iteration.
+//! The X11 and Wayland compositors consume the same bounded frame contract.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
@@ -526,7 +525,7 @@ fn invalid_data(message: &'static str) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::os::unix::ffi::OsStrExt;
@@ -535,7 +534,13 @@ mod tests {
 
     static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
-    fn header(width: u32, height: u32, stride: u32, slot: u32, sequence: u64) -> [u8; 64] {
+    pub(crate) fn header(
+        width: u32,
+        height: u32,
+        stride: u32,
+        slot: u32,
+        sequence: u64,
+    ) -> [u8; 64] {
         let mut bytes = [0u8; 64];
         bytes[..8].copy_from_slice(&WATERLILY_MAGIC);
         for (offset, value) in [
@@ -557,7 +562,7 @@ mod tests {
         bytes
     }
 
-    fn volume_header(
+    pub(crate) fn volume_header(
         width: u32,
         height: u32,
         depth: u32,

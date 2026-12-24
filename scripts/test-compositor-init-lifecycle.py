@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fault-inject the current X11 compositor startup and shader cleanup code.
+"""Fault-inject X11 compositor startup and shared GL/GLES shader cleanup.
 
 Runs exact Rust source fragments with mock protocol/GL call recorders. No X server,
 GL driver, display, texture import, or user session is opened. This checks cleanup
@@ -48,11 +48,17 @@ use std::cell::RefCell;
 mod glow {
 use super::*;
 pub const VERSION:u32=0;pub const VERTEX_SHADER:u32=1;pub const FRAGMENT_SHADER:u32=2;pub type Program=u32;
-pub struct Context {pub fail:&'static str,pub live:RefCell<Vec<u32>>}
+pub struct Context {pub fail:&'static str,pub gles:bool,pub live:RefCell<Vec<u32>>}
 impl Context {
-pub fn get_parameter_string(&self,_:u32)->String{"OpenGL".into()}
+pub fn get_parameter_string(&self,_:u32)->String{if self.gles {"OpenGL ES".into()} else {"OpenGL".into()}}
 pub fn create_shader(&self,n:u32)->Result<u32,String>{if (n==1&&self.fail=="vs")||(n==2&&self.fail=="fs"){return Err("allocation".into());}self.live.borrow_mut().push(n);Ok(n)}
-pub fn shader_source(&self,_:u32,_:&str){} pub fn compile_shader(&self,_:u32){}
+pub fn shader_source(&self,n:u32,source:&str){
+    let version = if self.gles {"#version 300 es"} else {"#version 330 core"};
+    assert!(source.starts_with(version));
+    assert_eq!(source.matches("#version").count(), 1);
+    assert!(source.ends_with(if n == VERTEX_SHADER {"vertex"} else {"fragment"}));
+}
+pub fn compile_shader(&self,_:u32){}
 pub fn get_shader_compile_status(&self,n:u32)->bool{!((n==1&&self.fail=="vs_compile")||(n==2&&self.fail=="fs_compile"))}
 pub fn get_shader_info_log(&self,_:u32)->String{"compile".into()}
 pub fn delete_shader(&self,n:u32){self.live.borrow_mut().retain(|v|*v!=n);}
@@ -62,23 +68,23 @@ pub fn get_program_link_status(&self,_:u32)->bool{self.fail!="link"}
 pub fn get_program_info_log(&self,_:u32)->String{"link".into()}
 pub fn delete_program(&self,n:u32){self.live.borrow_mut().retain(|v|*v!=n);}
 }}
-struct ShaderCache;
-impl ShaderCache{fn prepare_source(s:&str,_:bool)->std::borrow::Cow<'_,str>{s.into()}}
 '''
 
 SHADER_TESTS = r'''
 #[test] fn shader_failure_paths_retire_every_created_object(){
+for gles in [false,true] {
 for fail in ["vs","vs_compile","fs","fs_compile","program","link", "none"] {
-let gl=glow::Context {fail,live:RefCell::new(Vec::new())};
-let result=unsafe{create_program(&gl,"vertex","fragment")};
+let gl=glow::Context {fail,gles,live:RefCell::new(Vec::new())};
+let result=unsafe{create_program(&gl,"#version 330 core\nvertex","#version 330 core\nfragment")};
 assert_eq!(result.is_ok(),fail=="none");
 let expected=if fail=="none" {vec![3]}else{vec![]};
-assert_eq!(*gl.live.borrow(),expected,"failure stage {fail}");
-}}
+assert_eq!(*gl.live.borrow(),expected,"failure stage {fail}, GLES={gles}");
+}}}
 '''
 
 def fixtures(repo: Path) -> dict[str, str]:
     init = (repo / "src/backend/x11/compositor/init.rs").read_text()
+    material = (repo / "src/backend/compositor_common/gl_material.rs").read_text()
     bootstrap = (repo / "src/backend/x11/compositor/common/x11_bootstrap.rs").read_text()
     # Deliberately require the production boundaries. If code is reorganized,
     # fail visibly rather than silently testing an outdated copied algorithm.
@@ -89,6 +95,15 @@ def fixtures(repo: Path) -> dict[str, str]:
     start = init.index("    pub(crate) unsafe fn create_program(")
     end = init.index("\n}\n\n#[cfg(test)]", start)
     shader_body = init[start:end]
+    start = material.index("pub(crate) fn prepare_source(")
+    compile_start = material.index("pub(crate) unsafe fn create_program(", start)
+    end = material.index("\n}\n", compile_start) + 2
+    shared_shader = (
+        "mod backend { pub mod compositor_common { pub mod gl_material {\n"
+        "use crate::glow; use std::borrow::Cow;\n"
+        + material[start:end]
+        + "\n}}}\n"
+    )
     return {
         "bootstrap": (
             "#![allow(dead_code, unused_variables)]\n"
@@ -100,7 +115,7 @@ def fixtures(repo: Path) -> dict[str, str]:
             + "guard.active = false; Ok(()) }\n"
             + BOOTSTRAP_TESTS
         ),
-        "shader": MOCK_GLOW + shader_body + SHADER_TESTS,
+        "shader": MOCK_GLOW + shared_shader + shader_body + SHADER_TESTS,
     }
 
 

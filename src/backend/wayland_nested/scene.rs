@@ -2,8 +2,13 @@
 //! age and host input transport differ. A failed submit never activates a
 //! new IME hit region or releases the pending frame callbacks.
 
-use super::{NestedCursor, SharedState, input::ImePointerRegion};
+use super::{NestedCursor, SharedState};
 use crate::backend::common_define::WindowId;
+use crate::backend::wayland::ime::ImePointerRegion;
+use crate::backend::wayland::shape::{
+    Mask,
+    nested::{WindowElement, WindowTree},
+};
 use crate::backend::wayland::state::{ImPopupAnchor, JwmWaylandState};
 use crate::sync_ext::MutexExt;
 use smithay::backend::renderer::Color32F;
@@ -13,8 +18,6 @@ use smithay::backend::renderer::element::{AsRenderElements, Id, Kind};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::layer_map_for_output;
-use smithay::desktop::space::SurfaceTree;
-use smithay::desktop::utils::bbox_from_surface_tree;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::{Resource, Weak, protocol::wl_surface::WlSurface};
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale};
@@ -38,8 +41,9 @@ smithay::backend::renderer::element::render_elements! {
     Workspace=workspace_preview::Thumbnail,
     Glass=smithay::backend::renderer::gles::element::TextureShaderElement,
     Surface=WaylandSurfaceRenderElement<GlesRenderer>,
+    Window=WindowElement,
     Solid=SolidColorRenderElement,
-    Preview=crate::backend::wayland::preview::PreviewElement<GlesRenderer>,
+    Preview=crate::backend::wayland::preview::PreviewElement,
     Memory=smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement<GlesRenderer>,
 }
 
@@ -75,11 +79,11 @@ impl Frame {
     pub(crate) fn presented(
         self,
         output: &Output,
-        shared: &Mutex<SharedState>,
+        state: &JwmWaylandState,
         panel: &mut PanelState,
     ) {
         panel.presented(self.panel_hit);
-        shared.lock_safe().ime_pointer_regions = self.ime_regions;
+        *state.ime_pointer_regions.lock_safe() = self.ime_regions;
         super::send_frames(output, &self.roots, &self.visible);
     }
 }
@@ -136,11 +140,8 @@ impl Scene {
         if lock_shield.is_some() || self.dock_group.is_none() {
             self.group_titles.clear();
         }
-        let wm_grab = {
-            let mut input = shared.lock_safe();
-            input.ime_pointer_regions.clear();
-            input.system_ui_grab_active
-        };
+        state.ime_pointer_regions.lock_safe().clear();
+        let wm_grab = shared.lock_safe().system_ui_grab_active;
         let mut frame = Frame::default();
         self.cursor.append(
             renderer,
@@ -359,20 +360,23 @@ impl Builder<'_> {
     }
 
     fn surface(&mut self, root: &WlSurface, origin: Point<i32, Logical>) -> bool {
+        self.window_surface(root, origin, None)
+    }
+
+    fn window_surface(
+        &mut self,
+        root: &WlSurface,
+        origin: Point<i32, Logical>,
+        mask: Option<&Mask>,
+    ) -> bool {
         self.track(root);
-        let tree = SurfaceTree::from_surface(root);
-        let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-            AsRenderElements::<GlesRenderer>::render_elements(
-                &tree,
-                self.renderer,
-                (origin.x, origin.y).into(),
-                self.scale,
-                1.0,
-            );
+        let tree = WindowTree { root, mask };
+        let elements: Vec<WindowElement> =
+            tree.render_elements(self.renderer, (origin.x, origin.y).into(), self.scale, 1.0);
         let drawable = !elements.is_empty();
         self.frame
             .elements
-            .extend(elements.into_iter().map(NestedElement::Surface));
+            .extend(elements.into_iter().map(NestedElement::Window));
         drawable
     }
 
@@ -390,27 +394,8 @@ impl Builder<'_> {
     }
 
     fn ime(&mut self, anchor: &ImPopupAnchor, interactive: bool) {
-        let surface = &anchor.surface;
-        let bbox = bbox_from_surface_tree(surface, Point::<i32, Logical>::from((0, 0)));
-        let width = bbox.size.w.max(1);
-        let height = bbox.size.h.max(1);
-        let x = (anchor.x + bbox.loc.x)
-            .min(anchor.area_right - width)
-            .max(anchor.area_left);
-        let below = anchor.cursor_bottom + bbox.loc.y;
-        let y = if below + height <= anchor.area_bottom {
-            below
-        } else {
-            (anchor.cursor_top - height).max(anchor.area_top)
-        };
-        let origin = (x - bbox.loc.x, y - bbox.loc.y).into();
-        if self.surface(surface, origin) && interactive {
-            self.frame.ime_regions.push(ImePointerRegion {
-                parent: anchor.parent_window,
-                surface: surface.downgrade(),
-                origin,
-                output: self.bounds,
-            });
+        if self.surface(&anchor.surface, anchor.origin) && interactive {
+            self.frame.ime_regions.push(anchor.region(self.bounds));
         }
     }
 
@@ -452,7 +437,7 @@ impl Builder<'_> {
             if !exiting(state, win) {
                 for (popup, rect) in state.popup_rects_for_toplevel(win) {
                     if rect.overlaps(self.bounds) {
-                        self.surface(&popup, rect.loc);
+                        self.surface(&popup, state.popup_buffer_origin(&popup, rect));
                     }
                 }
             }
@@ -465,8 +450,13 @@ impl Builder<'_> {
             }) {
                 self.ime(anchor, true);
             }
-            self.surface(&surface, rect.loc);
-            if geo.border > 0 {
+            let mask = state.bounding_shape(win);
+            self.window_surface(
+                &surface,
+                rect.loc - state.surface_window_geometry_loc(&surface),
+                mask,
+            );
+            if geo.border > 0 && mask.is_none() {
                 let w = geo.border as i32;
                 let [r, g, b, a] = state
                     .window_border_color

@@ -55,6 +55,21 @@ fn expose_rect_pending(current: (f32, f32, f32, f32), target: (f32, f32, f32, f3
 }
 
 impl<C: CompositorConnection> Compositor<C> {
+    pub(crate) fn celestial_input_ready(&self) -> bool {
+        !self.overview_active
+            && !self.overview_closing
+            && !self.expose_active
+            && self.expose_entries.is_empty()
+            && self.genie_active.is_empty()
+            && !self.transition_active()
+            && self.celestial.matches_layout(
+                (self.screen_w, self.screen_h),
+                self.monitor_wallpapers
+                    .iter()
+                    .map(|m| (m.mon_x, m.mon_y, m.mon_w, m.mon_h)),
+            )
+    }
+
     pub(super) fn overview_animation_pending(&self) -> bool {
         overview_animation_pending_state(
             self.overview_active,
@@ -107,8 +122,7 @@ impl<C: CompositorConnection> Compositor<C> {
             // dispatch timeout and rebuilt the scene ~1000 times a second to
             // feed a 30 fps encoder; `compositor_frame_deadline` now sleeps
             // exactly until the next frame instead.
-            || self.astronomy_wallpaper.due()
-            || self.solar_system_wallpaper.due()
+            || self.celestial.due()
             || self.recording_frame_due()
             || self.iconic_snapshot_recapture_pending()
         {
@@ -217,16 +231,7 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         // The worker wake thread must be observable even while fullscreen
         // unredirect/direct-scanout has stopped regular XDamage rendering.
-        if self
-            .waterlily_ipc
-            .as_ref()
-            .is_some_and(WaterlilyIpc::has_pending)
-        {
-            return true;
-        }
-        // The native-size WaterLily layer follows smooth random waypoints even
-        // when the worker publishes more slowly than the display refresh.
-        if self.waterlily_visible() {
+        if self.waterlily.pending() {
             return true;
         }
         // Magnifier and edge glow are pointer-driven. Their setters arm one
@@ -314,18 +319,12 @@ impl<C: CompositorConnection> Compositor<C> {
     /// carriers. Scale styles progress through `anim_scale`; alpha-driven
     /// styles progress through `fade_opacity` (which also applies the alpha).
     pub(super) fn window_animation_frame_for(&self, wt: &WindowTexture) -> WindowAnimationFrame {
-        if !self.window_animation {
-            return WindowAnimationFrame::REST;
-        }
-        let progress = if self.window_animation_style.uses_fade() {
-            wt.fade_opacity
-        } else {
-            scale_carrier_progress(wt.anim_scale, self.window_animation_scale)
-        };
-        window_animation_frame(
-            self.window_animation_style,
-            progress,
+        WindowAnimationFrame::for_window(
+            self.window_animation.then_some(self.window_animation_style),
             self.window_animation_scale,
+            wt.anim_scale,
+            wt.fade_opacity,
+            wt.scale,
         )
     }
 
@@ -544,6 +543,13 @@ impl<C: CompositorConnection> Compositor<C> {
 
         self.blur_use_frame_extents = behavior.blur_use_frame_extents;
         self.blur_quality_auto = behavior.blur_quality_auto;
+        self.blur_strength_by_hz = parse_blur_strength_by_hz(&behavior.blur_strength_by_hz);
+        self.blur_quality_by_monitor =
+            parse_blur_quality_by_monitor(&behavior.blur_quality_by_monitor);
+        self.blur_strength = self
+            .get_blur_strength_for_hz(self.frame_clock.hz)
+            .unwrap_or(behavior.blur_strength);
+        self.blur_enabled = behavior.blur_enabled;
 
         // --- Blur (may need FBO rebuild) ---
         // The frosted-glass UI theme samples the same chain, so a theme switch
@@ -552,10 +558,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let wants_blur_chain = behavior.blur_enabled
             || crate::backend::compositor_common::ui_theme::theme().needs_backdrop();
         let chain_present = !self.blur_fbos.is_empty();
-        let blur_changed = self.blur_enabled != behavior.blur_enabled
-            || self.blur_strength != behavior.blur_strength
-            || wants_blur_chain != chain_present;
-        if blur_changed {
+        if wants_blur_chain != chain_present {
             self.clear_window_blur_caches();
             self.release_glass_backdrop_cache();
             // Tear down old blur FBOs
@@ -569,20 +572,12 @@ impl<C: CompositorConnection> Compositor<C> {
                     self.gl.delete_texture(tex);
                 }
             }
-            self.blur_enabled = behavior.blur_enabled;
-            self.blur_strength = behavior.blur_strength;
             // Recreate both the filter chain and its full-size capture target.
             // Previously a false -> true hot reload created only blur_fbos, so
             // blur stayed unavailable until the compositor restarted.
             if wants_blur_chain {
-                self.blur_fbos = unsafe {
-                    Self::create_blur_fbos(
-                        &self.gl,
-                        self.screen_w,
-                        self.screen_h,
-                        self.blur_strength,
-                    )
-                };
+                self.blur_fbos =
+                    unsafe { Self::create_blur_fbos(&self.gl, self.screen_w, self.screen_h) };
                 self.scene_fbo =
                     unsafe { Self::create_scene_fbo(&self.gl, self.screen_w, self.screen_h).ok() };
             }
@@ -694,6 +689,24 @@ impl<C: CompositorConnection> Compositor<C> {
         self.frosted_glass_rules
             .clone_from(&behavior.frosted_glass_rules);
         self.frosted_glass_strength = behavior.frosted_glass_strength;
+
+        // Class events need not recur after a rule reload. Resolve the live
+        // and the detached, minimized clients against the new rules now.
+        let classes: Vec<_> = self
+            .windows
+            .iter()
+            .map(|(&id, window)| (id, window.class_name.clone()))
+            .chain(
+                self.minimized_window_metadata
+                    .iter()
+                    .filter(|(id, _)| !self.windows.contains_key(id))
+                    .map(|(&id, metadata)| (id, metadata.class_name.clone())),
+            )
+            .collect();
+        for (id, class) in classes {
+            self.set_window_class(id, &class);
+        }
+        self.invalidate_window_blur_caches();
 
         // --- Overview ---
         self.overview_enabled = behavior.overview_enabled;
@@ -987,7 +1000,7 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         // A pointer event that predates the run must not become its first
         // sample, even with no warmup frames.
-        self.frame_stats.last_input_time = None;
+        self.frame_stats.pointer_latency.pending = None;
         self.benchmark.input_latency_kind = Some(super::benchmark::X11_POINTER_TO_SWAP_RETURN);
         self.benchmark.system_info = super::benchmark::SystemInfo {
             gpu: self.gl_renderer.clone(),

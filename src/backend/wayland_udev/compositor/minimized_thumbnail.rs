@@ -3,8 +3,8 @@
 //! Full-resolution `GlesTexture` owners remain the only source for reverse
 //! Genie. This module owns the independent bounded CPU tier and a smaller raw
 //! GLES residency cache used by static Dock cards and as a hover fallback.
-//! Wayland's current minimize path keeps its hidden surface mapped, so every
-//! CPU entry remains recapturable; this layer does not authorize true unmap.
+//! Native surfaces stay mapped. An XWayland frame can be hidden only after
+//! its current CPU generation has been reserved against eviction.
 
 use super::*;
 use crate::backend::compositor_common::capture::flip_rgba_vertical;
@@ -30,8 +30,7 @@ void main() {
 
 const MINIMIZED_GPU_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
 const MINIMIZED_GPU_CACHE_MAX_ENTRIES: usize = 64;
-// The udev path still parks a mapped surface offscreen. Until a future
-// true-unmap gate exists, every CPU snapshot must remain an LRU victim.
+// Every capture starts off recapturable, including XWayland clients.
 const WAYLAND_SNAPSHOT_RETENTION: SnapshotRetention = SnapshotRetention::RecapturableMapped;
 
 #[derive(Clone, Copy)]
@@ -194,6 +193,9 @@ pub(super) struct MinimizedThumbnailState {
     color_transforms:
         HashMap<u64, Option<crate::backend::wayland_udev::color_pipeline::ColorTransform>>,
     pending_captures: HashSet<u64>,
+    // Color-plan changes retire the drawable copy. The backend still owns
+    // the CPU pixels until XWayland has remapped this particular generation.
+    invalidated_iconic: Vec<(u64, SnapshotGeneration)>,
     /// A CPU snapshot is uploaded at most once per explicit demand event.
     /// Consuming this gate on failure prevents an unrelated render loop from
     /// retrying allocation forever under GPU pressure.
@@ -221,6 +223,7 @@ impl MinimizedThumbnailState {
                 generations: HashMap::new(),
                 color_transforms: HashMap::new(),
                 pending_captures: HashSet::new(),
+                invalidated_iconic: Vec::new(),
                 gpu_upload_armed: HashSet::new(),
                 retired_gpu_textures: Vec::new(),
                 generation_clock: 0,
@@ -244,6 +247,7 @@ impl MinimizedThumbnailState {
             generations: HashMap::new(),
             color_transforms: HashMap::new(),
             pending_captures: HashSet::new(),
+            invalidated_iconic: Vec::new(),
             gpu_upload_armed: HashSet::new(),
             retired_gpu_textures: Vec::new(),
             generation_clock: 0,
@@ -282,6 +286,18 @@ impl MinimizedThumbnailState {
         self.cpu
             .peek(&window_id)
             .is_some_and(|snapshot| snapshot.generation() == *generation)
+    }
+
+    fn reserve_iconic(&mut self, window_id: u64) -> Option<SnapshotGeneration> {
+        let current = *self.generations.get(&window_id)?;
+        self.cpu.reserve_iconic_snapshot(&window_id, current).ok()
+    }
+
+    pub(super) fn pinned_generation(&self, window_id: u64) -> Option<SnapshotGeneration> {
+        let current = *self.generations.get(&window_id)?;
+        self.cpu
+            .has_iconic_snapshot_reservation(&window_id, current)
+            .then_some(current)
     }
 
     fn current_gpu_available(&self, window_id: u64) -> bool {
@@ -359,6 +375,9 @@ impl MinimizedThumbnailState {
     }
 
     fn retire(&mut self, window_id: u64) -> bool {
+        if let Some(generation) = self.pinned_generation(window_id) {
+            self.invalidated_iconic.push((window_id, generation));
+        }
         let pending = self.pending_captures.remove(&window_id);
         let upload = self.gpu_upload_armed.remove(&window_id);
         let cpu = self.cpu.remove(&window_id).is_some();
@@ -425,6 +444,37 @@ impl WaylandCompositor {
 
     pub(super) fn arm_minimized_snapshot_capture(&mut self, window_id: u64) -> bool {
         self.minimized_thumbnails.arm_capture(window_id)
+    }
+
+    pub(crate) fn request_iconic_snapshot(&mut self, window_id: u64) {
+        if self.minimized_windows.contains(&window_id) {
+            self.arm_minimized_snapshot_capture(window_id);
+            self.arm_static_minimized_capture(window_id);
+            self.needs_render = true;
+        }
+    }
+
+    pub(crate) fn reserve_iconic_snapshot(&mut self, window_id: u64) -> Option<MinimizedSnapshot> {
+        if !self.minimized_windows.contains(&window_id) {
+            return None;
+        }
+        self.minimized_thumbnails.reserve_iconic(window_id)?;
+        self.pending_minimized_visuals.remove(&window_id);
+        self.minimized_thumbnails.cpu.peek(&window_id).cloned()
+    }
+
+    pub(crate) fn take_invalidated_iconic(&mut self) -> Vec<(u64, SnapshotGeneration)> {
+        std::mem::take(&mut self.minimized_thumbnails.invalidated_iconic)
+    }
+
+    pub(crate) fn release_iconic_snapshot(
+        &mut self,
+        window_id: u64,
+        generation: SnapshotGeneration,
+    ) {
+        self.minimized_thumbnails
+            .cpu
+            .release_iconic_snapshot_reservation(&window_id, generation);
     }
 
     pub(super) fn touch_minimized_snapshot(&mut self, window_id: u64) -> bool {
@@ -692,9 +742,7 @@ impl WaylandCompositor {
         match self.minimized_thumbnails.cpu.admit(
             window_id,
             captured.cpu,
-            // Hidden Wayland surfaces remain mapped and can be imported again;
-            // pinning here would make the 128-entry cache reject every newer
-            // addressable window once full.
+            // Only the backend may promote this entry to an Iconic pin.
             WAYLAND_SNAPSHOT_RETENTION,
         ) {
             AdmissionOutcome::Admitted { evicted } => {
@@ -1053,6 +1101,49 @@ mod tests {
             snapshot_texture_uv_rect(SnapshotTextureStorage::CpuTopLeftUpload),
             [0.0, 0.0, 1.0, 1.0]
         );
+    }
+
+    #[test]
+    fn xwayland_iconic_needs_current_cpu_pixels_and_releases_only_that_capture() {
+        let mut state = MinimizedThumbnailState::for_tests();
+        assert!(state.arm_capture(23));
+        let generation = state.generations[&23];
+        assert_eq!(state.reserve_iconic(23), None);
+        let pixels = MinimizedSnapshot::try_new(1, 1, generation.get(), false, vec![1; 4]).unwrap();
+        state.cpu.admit(23, pixels, WAYLAND_SNAPSHOT_RETENTION);
+        let newer = next_snapshot_generation(&mut state.generation_clock);
+        state.generations.insert(23, newer);
+        assert_eq!(state.reserve_iconic(23), None);
+        state.generations.insert(23, generation);
+        assert_eq!(state.reserve_iconic(23), Some(generation));
+        assert!(!state.cpu.release_iconic_snapshot_reservation(&23, newer));
+        assert!(state.cpu.has_iconic_snapshot_reservation(&23, generation));
+        assert!(
+            state
+                .cpu
+                .release_iconic_snapshot_reservation(&23, generation)
+        );
+        assert!(state.current_cpu_available(23));
+        state.retire(23);
+        assert_eq!(state.reserve_iconic(23), None);
+        assert!(state.invalidated_iconic.is_empty());
+    }
+
+    #[test]
+    fn retiring_a_pinned_color_plan_requests_one_remap_before_recapture() {
+        let mut state = MinimizedThumbnailState::for_tests();
+        let generation = state.ensure_generation(23);
+        let pixels = MinimizedSnapshot::try_new(1, 1, generation.get(), false, vec![7; 4]).unwrap();
+        state.cpu.admit(23, pixels, WAYLAND_SNAPSHOT_RETENTION);
+        assert_eq!(state.reserve_iconic(23), Some(generation));
+        let owner = state.cpu.peek(&23).unwrap().clone();
+        state.retire(23);
+        state.retire(23);
+        assert_eq!(state.invalidated_iconic, [(23, generation)]);
+        assert_eq!(owner.rgba().as_ref(), &[7; 4]);
+        assert!(!state.current_cpu_available(23));
+        assert_ne!(state.ensure_generation(23), generation);
+        assert_eq!(state.reserve_iconic(23), None);
     }
 
     #[test]

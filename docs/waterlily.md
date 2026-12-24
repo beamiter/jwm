@@ -9,9 +9,9 @@ moved with the implementation to that directory's `README.md`.
 
 ## Existing effects continue to work
 
-The original X11RB/XCB effect consumer is retained as a compatibility adapter;
-its shaders, volume/material renderer and negotiated `jelly-pose-v1` rendering
-have not been replaced by a generic flat image. Existing `JWMLILY` protocol
+Composited X11 (x11rb and xcb) and native Wayland (DRM/KMS) share the
+compatibility adapter, shaders, volume/material renderer and negotiated
+`jelly-pose-v1` rendering. Existing `JWMLILY` protocol
 versions 1–4, config keys `waterlily_enabled` / `waterlily_opacity`, and all old
 `JWM_WATERLILY_*` environment variables continue to work.
 
@@ -46,7 +46,7 @@ jwm-tool msg get_waterlily_status --raw
 prints compact `waterlily` for WaterLily operators. The older
 `toggle_excalibur` alias remains deprecated. The legacy
 adapter's pointer behavior is unchanged; it is **not** a capability of the new
-protocol. The legacy layer remains unavailable on Wayland as before.
+protocol. The nested Wayland backends do not run the effect consumer.
 
 ## Generic desktop visual extensions
 

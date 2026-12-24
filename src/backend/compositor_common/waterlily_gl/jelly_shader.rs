@@ -1,6 +1,6 @@
 //! Resolution-independent translucent jelly anatomy and isolated soft bloom.
 
-pub(super) const JELLY_MESH_VERTEX_SHADER: &str = r#"#version 330 core
+pub const JELLY_MESH_VERTEX_SHADER: &str = r#"#version 330 core
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec4 a_color;
@@ -28,7 +28,7 @@ void main() {
 }
 "#;
 
-pub(super) const JELLY_MESH_FRAGMENT_SHADER: &str = r#"#version 330 core
+pub const JELLY_MESH_FRAGMENT_SHADER: &str = r#"#version 330 core
 uniform vec3 u_camera_position;
 uniform vec3 u_box_half_extents;
 uniform float u_opacity;
@@ -75,7 +75,7 @@ void main() {
 }
 "#;
 
-pub(super) const JELLY_SCREEN_VERTEX_SHADER: &str = r#"#version 330 core
+pub const JELLY_SCREEN_VERTEX_SHADER: &str = r#"#version 330 core
 out vec2 v_uv;
 void main() {
     vec2 position = vec2(
@@ -87,7 +87,7 @@ void main() {
 }
 "#;
 
-pub(super) const JELLY_BLUR_FRAGMENT_SHADER: &str = r#"#version 330 core
+pub const JELLY_BLUR_FRAGMENT_SHADER: &str = r#"#version 330 core
 uniform sampler2D u_input;
 uniform vec2 u_direction;
 in vec2 v_uv;
@@ -102,7 +102,7 @@ void main() {
 }
 "#;
 
-pub(super) const JELLY_COMPOSITE_FRAGMENT_SHADER: &str = r#"#version 330 core
+pub const JELLY_COMPOSITE_FRAGMENT_SHADER: &str = r#"#version 330 core
 uniform sampler2D u_anatomy;
 uniform sampler2D u_glow;
 in vec2 v_uv;

@@ -35,6 +35,16 @@ impl WallpaperScope {
 }
 
 impl SystemUiState {
+    pub(crate) fn set_live_wallpaper_available(&mut self, available: bool) {
+        if let Self::ListPanel {
+            kind: ListKind::Wallpaper { live_available, .. },
+            ..
+        } = self
+        {
+            *live_available = available;
+        }
+    }
+
     pub(crate) fn wallpaper_scope(&self) -> Option<WallpaperScope> {
         let (ListKind::Wallpaper { scope, .. }, _, _) = self.list_panel()? else {
             return None;
@@ -81,7 +91,15 @@ impl SystemUiState {
         parts: &mut OverlayParts,
         reserved: impl Fn(u32) -> bool,
     ) -> Vec<WallpaperRow> {
-        let Some((kind @ ListKind::Wallpaper { scope, .. }, rows, selected)) = self.list_panel()
+        let Some((
+            kind @ ListKind::Wallpaper {
+                scope,
+                live_available,
+                ..
+            },
+            rows,
+            selected,
+        )) = self.list_panel()
         else {
             return Vec::new();
         };
@@ -124,8 +142,8 @@ impl SystemUiState {
                 || (wallpaper::is_control_choice(key)
                     && !crate::jwm::features::wallpaper_controls::is_choice(key))
             {
-                if crate::config::get_backend_family() == crate::config::BackendFamily::Wayland {
-                    Some("Requires X11 compositor".to_owned())
+                if !live_available {
+                    Some("Requires desktop compositor".to_owned())
                 } else if wallpaper::is_effect_choice(key) {
                     Some(match self.wallpaper_target() {
                         wallpaper::WallpaperTarget::All => "Enter apply to all screens".into(),

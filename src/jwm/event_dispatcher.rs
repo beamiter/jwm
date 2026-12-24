@@ -359,6 +359,18 @@ fn sync_configured_client_geometry(
         info!("[wayland_configure_sync] cancel stale appear animation win={win:?}");
         wm.animations.remove(client_key);
     }
+
+    // Layer-shell controls its own position. This commit may be the
+    // panel's first nonzero size, or a move caused by another exclusive
+    // surface. configurenotify sees the new rectangle as already synced.
+    if let Some(client) = wm.state.clients.get(client_key)
+        && client
+            .state
+            .dock_layer_info
+            .is_some_and(|layer| layer.exclusive_zone > 0 && layer.exclusive_edge.is_some())
+    {
+        wm.arrange(backend, client.mon);
+    }
 }
 
 // =================================================================================
@@ -752,7 +764,7 @@ impl WMController for Jwm {
                 .features
                 .screenshot
                 .get_selection_rect()
-                .is_none_or(|rect| !crate::jwm::features::capture::rect_contains_point(rect, x, y));
+                .is_none_or(|rect| !rect.contains_point(x, y));
             if self.screenshot_toolbar_contains(self.last_mouse_root.0, self.last_mouse_root.1) {
                 self.features.capture.clear_confirm_double_click();
             }
@@ -1357,7 +1369,7 @@ impl WMController for Jwm {
                 .features
                 .screenshot
                 .get_selection_rect()
-                .is_none_or(|rect| !crate::jwm::features::capture::rect_contains_point(rect, x, y));
+                .is_none_or(|rect| !rect.contains_point(x, y));
             if self.screenshot_toolbar_contains(root_x, root_y) {
                 self.features.capture.clear_confirm_double_click();
             } else {
@@ -2708,6 +2720,13 @@ impl Jwm {
                 log::warn!("could not select monitor {index} for a workspace activation: {error}");
                 return;
             }
+        } else if self
+            .state
+            .sel_mon
+            .is_some_and(|key| self.monitor_key_is_locked(key))
+        {
+            debug!("ignoring pager activation on the locked selected monitor");
+            return;
         }
         let _ = self.view(backend, &WMArgEnum::UInt(tag_mask));
     }
@@ -2831,6 +2850,8 @@ mod tests {
         /// Report a `WM_HINTS` property even while the urgency bit is clear
         /// (a client that dropped its hint rather than never setting one).
         wm_hints_present: AtomicBool,
+        wm_hints_no_input: AtomicBool,
+        desktop_role: AtomicBool,
     }
 
     impl MapRestorePropertyOps {
@@ -2847,6 +2868,8 @@ mod tests {
                 attention_writes: Mutex::new(Vec::new()),
                 wm_hints_urgent: AtomicBool::new(false),
                 wm_hints_present: AtomicBool::new(false),
+                wm_hints_no_input: AtomicBool::new(false),
+                desktop_role: AtomicBool::new(false),
             }
         }
 
@@ -2870,7 +2893,11 @@ mod tests {
         }
 
         fn get_window_types(&self, _win: WindowId) -> Vec<WindowType> {
-            vec![WindowType::Normal]
+            if self.desktop_role.load(AtomicOrdering::Relaxed) {
+                vec![WindowType::Desktop]
+            } else {
+                vec![WindowType::Normal]
+            }
         }
 
         fn is_fullscreen(&self, _win: WindowId) -> bool {
@@ -2890,7 +2917,10 @@ mod tests {
             let urgent = self.wm_hints_urgent.load(AtomicOrdering::Relaxed);
             (urgent || self.wm_hints_present.load(AtomicOrdering::Relaxed)).then_some(WmHints {
                 urgent,
-                input: None,
+                input: self
+                    .wm_hints_no_input
+                    .load(AtomicOrdering::Relaxed)
+                    .then_some(false),
             })
         }
 
@@ -3414,6 +3444,7 @@ mod tests {
         /// Every lock-shade payload pushed, newest last.
         monitor_shade_pushes: Vec<Vec<crate::backend::api::MonitorShade>>,
         x11_client_list: bool,
+        pager_stacks: Vec<Vec<WindowId>>,
         /// Accept track-only drags and report every motion and release as
         /// part of one; off, the backend has no drag support at all.
         track_drags: bool,
@@ -3490,6 +3521,7 @@ mod tests {
                 system_ui_scale: None,
                 monitor_shade_pushes: Vec::new(),
                 x11_client_list: false,
+                pager_stacks: Vec::new(),
                 track_drags: false,
                 track_starts: 0,
                 track_releases: 0,
@@ -3802,6 +3834,11 @@ mod tests {
                 supports_client_list: self.x11_client_list,
                 ..Capabilities::default()
             }
+        }
+
+        fn on_client_stacking_changed(&mut self, stack: &[WindowId]) -> Result<(), BackendError> {
+            self.pager_stacks.push(stack.to_vec());
+            Ok(())
         }
 
         fn root_window(&self) -> Option<WindowId> {
@@ -4354,6 +4391,23 @@ mod tests {
         assert_eq!(backend.rendered_frames, 1);
         assert_eq!(backend.window_groups_pushes.len(), 1);
         assert_eq!(backend.window_groups_pushes[0][0].tabs.len(), 2);
+    }
+
+    #[test]
+    fn ping_responses_clear_liveness_without_scheduling_idle_frames() {
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        let window = WindowId::from_raw(41);
+        jwm.pending_pings.insert(window, std::time::Instant::now());
+        jwm.unresponsive_windows.insert(window);
+        for _ in 0..2 {
+            jwm.handle_event(&mut backend, BackendEvent::PingResponse { window })
+                .unwrap();
+        }
+        assert!(!jwm.pending_pings.contains_key(&window));
+        assert!(!jwm.unresponsive_windows.contains(&window));
+        assert_eq!(backend.scene_requests, 0);
+        assert_eq!(backend.motion_requests, 0);
     }
 
     #[test]
@@ -11342,6 +11396,38 @@ mod tests {
     }
 
     #[test]
+    fn desktop_axis_accumulates_high_resolution_wheel_at_the_event_position() {
+        use crate::backend::scroll::{PointerScroll, ScrollSource};
+        let (mut jwm, mut backend) = solar_input_fixture();
+        let mut wheel = |target, v120, x| {
+            jwm.handle_event(
+                &mut backend,
+                BackendEvent::PointerScroll {
+                    target,
+                    state: 0,
+                    root_x: x,
+                    root_y: 500.5,
+                    scroll: PointerScroll {
+                        source: ScrollSource::Wheel,
+                        v120: Some((0.0, v120)),
+                        delta: (0.0, v120 / 8.0),
+                        device: "wheel".into(),
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        };
+        wheel(HitTarget::Surface(WindowId::from_raw(19)), -120., 699.);
+        let desktop = HitTarget::Background { output: None };
+        wheel(desktop, -60., 700.);
+        wheel(desktop, -60., 701.);
+        wheel(desktop, 120., 702.);
+        assert_eq!(backend.solar_zooms, [(701., 500.5, 1.), (702., 500.5, -1.)]);
+        assert!(jwm.wallpaper_drag.is_none());
+    }
+
+    #[test]
     fn celestial_wheel_zooms_at_the_event_point_without_grabbing_or_using_future_pointer() {
         for solar in [false, true] {
             let (mut jwm, mut backend) = if solar {
@@ -14860,6 +14946,7 @@ mod tests {
     fn stacking_requests_restack_immediately_and_keep_above_below_exclusive() {
         let (mut jwm, key, target, selected) = jwm_with_stacking_target();
         let mut backend = RenderSpyBackend::new();
+        backend.x11_client_list = true;
         let monitor = jwm.state.clients[key].mon.unwrap();
         jwm.restack(&mut backend, Some(monitor)).unwrap();
         assert_eq!(jwm.last_stacking[monitor], [target, selected]);
@@ -14900,6 +14987,7 @@ mod tests {
                 expected
             );
             assert_eq!(jwm.last_stacking[monitor], order);
+            assert_eq!(backend.pager_stacks.last().unwrap(), &order);
             assert_eq!(
                 backend.window_ops.restacks.lock().unwrap().last().unwrap(),
                 &order
@@ -14908,6 +14996,14 @@ mod tests {
         let calls = backend.window_ops.restacks.lock().unwrap().len();
         jwm.on_window_state_request(&mut backend, target, NetWmAction::Remove, NetWmState::Below);
         assert_eq!(backend.window_ops.restacks.lock().unwrap().len(), calls);
+        assert_eq!(
+            backend.pager_stacks,
+            [[selected, target], [target, selected]]
+        );
+        assert_eq!(
+            jwm.client_stack_windows(&jwm.state.client_order),
+            [target, selected]
+        );
     }
 
     #[test]
@@ -14952,6 +15048,7 @@ mod tests {
     fn failed_stacking_order_restores_properties_state_and_physical_order() {
         let (mut jwm, key, target, selected) = jwm_with_stacking_target();
         let mut backend = RenderSpyBackend::new();
+        backend.x11_client_list = true;
         let monitor = jwm.state.clients[key].mon.unwrap();
         jwm.restack(&mut backend, Some(monitor)).unwrap();
         backend.window_ops.restacks.lock().unwrap().clear();
@@ -14980,6 +15077,7 @@ mod tests {
             (false, false)
         );
         assert_eq!(jwm.last_stacking[monitor], [target, selected]);
+        assert!(backend.pager_stacks.is_empty());
         assert_eq!(
             *backend.window_ops.restacks.lock().unwrap(),
             vec![vec![selected, target], vec![target, selected]],
@@ -16052,6 +16150,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn deleting_wm_hints_restores_input_and_urgency_only_for_interactive_clients() {
+        use crate::core::types::Rect;
+        let (mut jwm, monitor) = jwm_with_maximize_monitor();
+        let mut backend = RenderSpyBackend::new();
+        let key = add_maximize_test_client(
+            &mut jwm,
+            monitor,
+            WindowId::from_raw(0x6e71),
+            Rect::new(100, 100, 400, 300),
+            true,
+        );
+        add_maximize_test_client(
+            &mut jwm,
+            monitor,
+            WindowId::from_raw(0x6e72),
+            Rect::new(600, 100, 400, 300),
+            true,
+        );
+        for desktop in [false, true] {
+            backend
+                .property_ops
+                .desktop_role
+                .store(desktop, AtomicOrdering::Relaxed);
+            backend
+                .property_ops
+                .wm_hints_no_input
+                .store(true, AtomicOrdering::Relaxed);
+            backend
+                .property_ops
+                .wm_hints_urgent
+                .store(true, AtomicOrdering::Relaxed);
+            jwm.updatewmhints(&mut backend, key);
+            assert!(jwm.state.clients[key].state.never_focus);
+            assert!(jwm.state.clients[key].state.is_urgent);
+            backend
+                .property_ops
+                .wm_hints_urgent
+                .store(false, AtomicOrdering::Relaxed);
+            assert!(
+                backend
+                    .property_ops
+                    .get_wm_hints(jwm.state.clients[key].win)
+                    .is_none()
+            );
+            jwm.updatewmhints(&mut backend, key);
+            assert_eq!(jwm.state.clients[key].state.never_focus, desktop);
+            assert!(!jwm.state.clients[key].state.is_urgent);
+        }
+    }
+
     /// The mirror of an EWMH Remove that keeps a standing ICCCM hint: a
     /// client that drops its urgency hint while its DEMANDS_ATTENTION
     /// request still stands stays urgent until that request goes too.
@@ -16105,6 +16254,15 @@ mod tests {
         assert!(jwm.state.clients[key].state.demands_attention);
         assert!(jwm.state.clients[key].state.is_urgent);
         assert_eq!(backend.compositor_urgency.last(), Some(&(window, true)));
+
+        // Deleting WM_HINTS entirely also leaves the EWMH request intact.
+        backend
+            .property_ops
+            .wm_hints_present
+            .store(false, AtomicOrdering::Relaxed);
+        jwm.updatewmhints(&mut backend, key);
+        assert!(jwm.state.clients[key].state.demands_attention);
+        assert!(jwm.state.clients[key].state.is_urgent);
 
         // Withdrawn as well, nothing keeps it urgent.
         jwm.on_window_state_request(
@@ -16208,6 +16366,11 @@ mod tests {
         assert!(jwm.monitor_is_locked(0));
         jwm.activate_workspace(&mut backend, Some(0), 0b1000);
         assert_eq!(jwm.state.sel_mon, Some(right));
+        assert_eq!(tags(&jwm), (0b1, 0b10));
+
+        // A root pager request follows selection, including its lock state.
+        jwm.state.sel_mon = Some(left);
+        jwm.activate_workspace(&mut backend, None, 0b1000);
         assert_eq!(tags(&jwm), (0b1, 0b10));
     }
 
@@ -19015,6 +19178,16 @@ impl EventHandler for Jwm {
                             }
                         }
                     }
+                    // X11 imports the pixmap at MapNotify, after the initial
+                    // decoration decision. Replay CSD insets once the visual
+                    // exists, including remaps after it was discarded.
+                    if backend.has_compositor()
+                        && self
+                            .wintoclient(win)
+                            .is_some_and(|key| self.state.clients[key].state.no_decorations)
+                    {
+                        super::property_handler::refresh_gtk_frame_extents(backend, win);
+                    }
                     // Some X11 notification daemons (e.g. dunst) use override_redirect windows.
                     // Those bypass MapRequest, so they won't be managed/clamped via normal paths.
                     // Clamp them to the monitor workarea here to avoid being covered by the status bar.
@@ -19243,7 +19416,10 @@ impl EventHandler for Jwm {
             }
 
             BackendEvent::PingResponse { window } => {
-                self.handle_ping_response(window);
+                // The probe changes no pixels. Requesting a frame here wakes
+                // every idle monitor once per ping interval.
+                self.clear_ping_state(window);
+                return Ok(());
             }
             BackendEvent::ShapeChanged { window, shaped } => {
                 backend.compositor_set_window_shaped(window, shaped);
@@ -19405,6 +19581,10 @@ impl EventHandler for Jwm {
                 }
             }
         }
+        self.duplicate_ipc_readiness_fd()
+    }
+
+    fn duplicate_ipc_readiness_fd(&self) -> Option<std::os::fd::OwnedFd> {
         let ipc = self.ipc_server.as_ref()?;
         match ipc.duplicate_readiness_fd() {
             Ok(fd) => fd,
@@ -19413,6 +19593,10 @@ impl EventHandler for Jwm {
                 None
             }
         }
+    }
+
+    fn poll_inactive_ipc(&mut self) {
+        self.process_inactive_ipc();
     }
 
     fn async_update_notifier(
@@ -19503,14 +19687,16 @@ impl Jwm {
             None => return,
         };
         if let std::collections::hash_map::Entry::Vacant(entry) = self.pending_pings.entry(win) {
-            let ts = now.elapsed().subsec_millis();
+            // The probe is stamped at dispatch, not by timing this function.
+            // Zero means CurrentTime to X11 and is rejected by XWayland.
+            let ts = (now.saturating_duration_since(self.started_at).as_millis() as u32).max(1);
             if let Ok(true) = backend.property_ops().send_ping(win, ts) {
                 entry.insert(now);
             }
         }
     }
 
-    pub(crate) fn handle_ping_response(&mut self, window: WindowId) {
+    pub(crate) fn clear_ping_state(&mut self, window: WindowId) {
         self.pending_pings.remove(&window);
         self.unresponsive_windows.remove(&window);
     }

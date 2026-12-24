@@ -1,6 +1,8 @@
 // Config rule lookups, VRR, monitor, blur quality
 use super::*;
-use crate::backend::compositor_common::border_style::CLOCK_CLEAR;
+use crate::backend::compositor_common::border_style::{
+    CLOCK_GLASS, is_status_bar_class, shell_owns_backdrop,
+};
 use crate::backend::compositor_common::rules as common_rules;
 use glow::HasContext;
 use std::collections::HashMap;
@@ -44,24 +46,6 @@ pub(super) fn frosted_steady_blur_quality() -> BlurQuality {
 /// frosted-glass rule, so it needs the same guarantee without `is_frosted`.
 pub(super) fn status_bar_steady_blur_quality() -> BlurQuality {
     frosted_steady_blur_quality()
-}
-
-/// The four-panel frontend paints its own frosted sheet and rounded ARGB
-/// silhouette. A second compositor-owned status-bar sheet is rectangular for
-/// override-redirect panels and would fill their transparent corners.
-fn shell_owns_backdrop(
-    four_edge: bool,
-    has_rgba: bool,
-    class_name: &str,
-    status_bar_name: &str,
-) -> bool {
-    // A rectangular blur behind clear clock pixels would leave a visible
-    // patch of wallpaper even though the client draws no panel there.
-    has_rgba
-        && (class_name == CLOCK_CLEAR
-            || (four_edge
-                && !status_bar_name.is_empty()
-                && (class_name == status_bar_name || class_name.contains(status_bar_name))))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,12 +175,12 @@ impl<C: CompositorConnection> Compositor<C> {
 
     /// Record input event for latency tracking (Task 8)
     pub(crate) fn record_input_event(&mut self) {
-        self.frame_stats.last_input_time = Some(std::time::Instant::now());
+        self.frame_stats.pointer_latency.pending = Some(std::time::Instant::now());
     }
 
     /// Compute latency statistics (p50, p95, p99)
     pub(super) fn compute_latency_stats(&self) -> (f32, f32, f32, f32) {
-        latency_stats(self.frame_stats.latency_samples.iter().copied())
+        self.frame_stats.pointer_latency.statistics()
     }
 
     /// P5B: Build monitor rectangles from RandR outputs
@@ -273,7 +257,7 @@ impl<C: CompositorConnection> Compositor<C> {
             return false;
         }
         self.windows.values().any(|wt| {
-            (wt.class_name == bar_name || wt.class_name.contains(bar_name))
+            is_status_bar_class(&wt.class_name, bar_name)
                 && !shell_owns_backdrop(
                     cfg.desktop_shell_enabled(),
                     wt.has_rgba,
@@ -290,15 +274,18 @@ impl<C: CompositorConnection> Compositor<C> {
     /// at init, so per-window blur quality and per-monitor refresh lookups went
     /// stale when displays were added/removed or modes changed.
     ///
-    /// Map-only (no GL): the global Hz->blur_strength FBO rebuild is left to the
-    /// config-apply path, which runs with a current GL context — recreating FBOs
-    /// here (event-dispatch context) cannot assume the GL context is bound.
+    /// No current GL context is needed. Every supported filter depth is
+    /// available in the existing chain.
     pub(crate) fn refresh_monitor_layout(&mut self, root: u32) {
         self.monitor_rects = Self::build_monitor_rects(&self.conn, root);
         self.monitor_refresh_rates = Self::build_monitor_refresh_rates(&self.conn, root);
         self.frame_clock = crate::backend::compositor_common::frame_clock::FrameClock::from_rates(
             self.monitor_refresh_rates.values().copied(),
         );
+        if let Some(depth) = self.get_blur_strength_for_hz(self.frame_clock.hz) {
+            self.blur_strength = depth;
+        }
+        self.needs_render = true;
         log::info!(
             "compositor: monitor layout refreshed: {} monitors",
             self.monitor_rects.len()
@@ -336,12 +323,11 @@ impl<C: CompositorConnection> Compositor<C> {
         // / overview animation when auto is on; returning that rewritten value
         // made every frosted client flash plain translucent alpha until Full
         // returned, the bar included.
-        if wt.is_frosted {
+        if wt.is_frosted || wt.class_name == CLOCK_GLASS {
             return frosted_steady_blur_quality();
         }
         let status_bar_name = cfg.status_bar_name();
-        let is_statusbar = !status_bar_name.is_empty()
-            && (wt.class_name == status_bar_name || wt.class_name.contains(status_bar_name));
+        let is_statusbar = is_status_bar_class(&wt.class_name, status_bar_name);
         if is_statusbar {
             return status_bar_steady_blur_quality();
         }
@@ -443,9 +429,10 @@ impl<C: CompositorConnection> Compositor<C> {
             return;
         }
         for (&win, cache) in &self.window_blur_caches {
-            let is_statusbar = self.windows.get(&win).is_some_and(|wt| {
-                wt.class_name == status_bar_name || wt.class_name.contains(status_bar_name)
-            });
+            let is_statusbar = self
+                .windows
+                .get(&win)
+                .is_some_and(|wt| is_status_bar_class(&wt.class_name, status_bar_name));
             if !is_statusbar {
                 cache.valid.set(false);
             }
@@ -726,10 +713,7 @@ impl<C: CompositorConnection> Compositor<C> {
         //
         // An empty configured name must match nothing: `contains("")` is true
         // for every class, which would otherwise exclude every window here.
-        if !self.blur_status_bar
-            && !status_bar_name.is_empty()
-            && (wt.class_name == status_bar_name || wt.class_name.contains(status_bar_name))
-        {
+        if !self.blur_status_bar && is_status_bar_class(&wt.class_name, status_bar_name) {
             return false;
         }
         if class_matches_exclude(&wt.class_name, &self.blur_exclude) {
@@ -743,10 +727,10 @@ impl<C: CompositorConnection> Compositor<C> {
         //
         // "Large" = covers at least 80 % of any single monitor in both dimensions.
         if wt.is_override_redirect && wt.has_rgba {
-            let dominated = self
-                .monitor_wallpapers
-                .iter()
-                .any(|mw| wt.w >= mw.mon_w * 4 / 5 && wt.h >= mw.mon_h * 4 / 5);
+            let dominated = self.monitor_wallpapers.iter().any(|mw| {
+                u64::from(wt.w) >= u64::from(mw.mon_w) * 4 / 5
+                    && u64::from(wt.h) >= u64::from(mw.mon_h) * 4 / 5
+            });
             if dominated {
                 return false;
             }

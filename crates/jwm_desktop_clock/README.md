@@ -72,13 +72,17 @@ For a one-time choice, pass `--background liquid-glass` or
 `--background transparent` to a new clock process or to `--preview`.
 Preview images use the built-in palette and retain their alpha channel.
 
-Transparency requires a compositing display server. The updated JWM X11
-compositor leaves the wallpaper sharp in transparent mode. With backdrop
-blur enabled, Liquid Glass also uses Shell Hub's refracting glass shader.
-Other compositors get the translucent tint, highlight and rim drawn by the
-clock. The X11 instance stays `jwm-desktop-clock`. Only the widget changes
-its class between `jwm-desktop-clock-transparent` and
-`jwm-desktop-clock-glass` to update the compositor without remapping.
+Transparency requires a compositing display server and an alpha channel.
+JWM's DRM/KMS and X11 compositors leave the wallpaper sharp in transparent
+mode. With backdrop blur enabled, Liquid Glass also uses Shell Hub's
+refracting glass shader. Other compositors get the translucent tint,
+highlight and rim drawn by the clock.
+
+The resident widget reports its background as `jwm-desktop-clock-transparent`
+or `jwm-desktop-clock-glass`. X11 updates the class in place and keeps the
+instance `jwm-desktop-clock`. Native Wayland uses the layer-shell namespace.
+The toolkit can remap the layer surface when this changes. The helper
+retains the view and any active timers.
 
 ## Build and run
 
@@ -177,10 +181,17 @@ The resident widget defaults to the Cairo renderer to reduce memory use.
 An explicit `GSK_RENDERER` takes precedence. Both modes hide ICU lunar dates
 by default because of known calendar boundary discrepancies.
 
-Native Wayland support is compiled only when
-`pkg-config --exists gtk4-layer-shell-0` succeeds, and still
-requires a compositor with wlr-layer-shell support. Run
+For native Wayland, install the GTK4 layer-shell development package before
+building. Check it with `pkg-config --exists gtk4-layer-shell-0`. The
+compositor must also support wlr-layer-shell. Run
 `jwm-desktop-clock --desktop-capabilities` to check which backends the binary
-was built for. That is not a visibility check; `--desktop-status` also reports
-only the configured preference. If the desktop role is not
-available it does not fall back to a normal focusable window.
+was built for. This command reports build support and `--desktop-status`
+reports the configured preference. Neither checks visibility.
+
+At login JWM prefers a native bottom-layer surface on Wayland. If the
+helper reports X11 desktop support only, JWM waits for its own XWayland
+display before starting it. Setting `GDK_BACKEND=wayland` prevents that
+fallback. For a manual start of an X11-only build from a Wayland terminal,
+use `GDK_BACKEND=x11 jwm-desktop-clock --desktop` with the session's
+`DISPLAY`. Without a desktop role the helper never creates a normal,
+focusable application window.

@@ -51,6 +51,14 @@ Use `--topology single` to skip the second boot.
   flips while reusing the desktop. The other head must do neither. Coalescing
   can cause fewer than 75 completions. The fixture checks queue accounting,
   stale events, errors, refresh units and timings in all three windows.
+- Pointer motion followed by a workspace change must produce a fresh
+  `wayland_pointer_to_render_end` sample. The check rejects missing samples,
+  incorrect timing labels and invalid percentiles.
+- After the dual guest finishes the retained-buffer checks, virtual keyboard
+  input drives the display layout panel. Swapping the heads, restoring their
+  order and placing one below the other must update both WM and KMS geometry
+  while preserving modes and scales. Cancelling an edit keeps the vertical
+  arrangement.
 - The client commits a real asynchronous presentation hint on its shared
   memory surface. It must appear on the correct head and be removed on
   disconnect. On this fixture flips must stay synchronous. The
@@ -75,8 +83,10 @@ Use `--topology single` to skip the second boot.
   The serial test driver checks the guest kernel's active terminal, the new
   KMS session clock, mode and generation of each head, refusal of a timing
   sample spanning the switch, and successful delivery of fresh frames after
-  returning. The client must still cover the primary when returning to its
-  tag. Both the client and compositor must exit cleanly.
+  returning. The guest queries the suspended input session from its serial
+  console and checks that all input devices are rediscovered before any
+  further QMP input. The client must still cover the primary when returning
+  to its tag. Both the client and compositor must exit cleanly.
 - The dual guest enables DMA-BUF import and feedback in its own environment.
   The client rotates three immutable XRGB8888 buffers from the guest DRM
   node and reserves a fourth color for the final commit. Each stream pauses

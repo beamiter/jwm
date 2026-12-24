@@ -33,7 +33,7 @@ spec = importlib.util.spec_from_file_location("nebula_assets", ROOT / "scripts/p
 prepare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prepare)
 targets = json.loads((ROOT / "assets/astronomy/deep-sky-catalog.json").read_text())
-shaders = ROOT / "src/backend/x11/compositor/shaders"
+shaders = ROOT / "src/backend/compositor_common/celestial/shaders"
 source = (shaders / "animated_wallpaper.frag").read_text()
 for marker, filename in (("COSMIC_SKY", "cosmic_sky.glsl"), ("DEEP_SKY_CATALOG", "deep_sky_catalog.glsl"), ("PLANET_SURFACE", "planet_surface.glsl"), ("SOLAR_OPTICS", "solar_optics.glsl")):
     source = source.replace("// JWM_" + marker + "_INCLUDE", (shaders / filename).read_text())

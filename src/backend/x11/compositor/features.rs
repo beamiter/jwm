@@ -567,7 +567,7 @@ impl<C: CompositorConnection> Compositor<C> {
         // From here on the stored coordinates describe the pointer rather than
         // the initial value, so pointer-driven highlights may trust them.
         self.pointer_seen = true;
-        self.forward_waterlily_pointer(x, y);
+        self.waterlily.forward_waterlily_pointer(x, y);
         if self.edge_glow {
             self.edge_glow_tick(x, y);
         }
@@ -2387,8 +2387,7 @@ impl<C: CompositorConnection> Compositor<C> {
             toast_boundary,
             osd_boundary,
             pixmap_refresh,
-            self.astronomy_wallpaper.deadline(now),
-            self.solar_system_wallpaper.deadline(now),
+            self.celestial.deadline(now),
             crate::backend::compositor_common::bar_wallpaper::next_wakeup(),
             self.eva_overlay.next_wakeup(std::time::Instant::now()),
         ]

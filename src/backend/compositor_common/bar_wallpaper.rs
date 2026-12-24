@@ -417,7 +417,7 @@ mod tests {
     fn backend_hooks_precede_windows_and_force_safe_probe_repair() {
         let x = include_str!("../x11/compositor/render.rs");
         let sample = x.find("bar_wallpaper::sample_frame(").unwrap();
-        assert!(x.find("self.draw_astronomy_wallpaper(use_scissor").unwrap() < sample);
+        assert!(x.find("self.celestial.draw(").unwrap() < sample);
         assert!(sample < x.find("let restoring_scene;").unwrap());
         assert!(x.contains("first_visible == 0 && !astronomy_occluded && pack_safe"));
         assert!(x.contains("std::mem::take(&mut self.needs_render) || bar_wallpaper_probe"));
@@ -428,6 +428,17 @@ mod tests {
                 .unwrap()
                 < sample
         );
+        let live = w
+            .find("self.draw_celestial_wallpaper(damage_scissor)")
+            .unwrap();
+        assert!(
+            w.find("self.render_wallpaper(gl, &projection, damage_scissor)")
+                .unwrap()
+                < live
+                && live < sample
+        );
+        assert!(w.contains("self.celestial.can_sample_wallpaper()"));
+        assert!(x.contains("self.celestial.can_sample_wallpaper()"));
         assert!(sample < w.find("// 6. Occlusion culling").unwrap());
         assert!(w.contains("if bar_wallpaper_probe {\n            self.needs_render = true;\n            self.force_full_damage_next = true;"));
         // Wallpaper is explicitly encoded before the separate linear scene pass.

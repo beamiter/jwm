@@ -7,7 +7,7 @@ use crate::backend::compositor_common::attention::{
     attention_border_style, attention_signal_active,
 };
 use crate::backend::compositor_common::border_style::{
-    WindowBorderInputs, counts_for_smart_borders, window_border_style,
+    WindowBorderInputs, counts_for_smart_borders, is_status_bar_class, window_border_style,
 };
 use crate::backend::compositor_common::capture::clip_region;
 use crate::backend::compositor_common::client_edges::{CLIENT_RING, ShadowCaster};
@@ -21,6 +21,9 @@ use crate::backend::compositor_common::genie::{
 };
 use crate::backend::compositor_common::minimized_thumbnail::ThumbnailPurpose;
 use crate::backend::compositor_common::panel_text;
+use crate::backend::compositor_common::rules::{
+    blur_draw_rect, blur_sampling_margin, use_client_alpha,
+};
 use crate::backend::compositor_common::system_ui_panel as panel;
 use crate::backend::compositor_common::ui_theme::{self, UiPalette};
 use crate::backend::compositor_common::window_glow::{WindowGlowSettings, WindowGlowTarget};
@@ -29,6 +32,8 @@ use smithay::backend::renderer::gles::ffi;
 #[derive(Clone, Copy)]
 enum ChromeBackdrop {
     CachedGlass,
+    /// Filtered lower windows in the current render target's color domain.
+    WindowStack(u32),
     /// The encoded, upright scene copy made by this panel immediately before blur.
     FreshEncodedScene(std::num::NonZeroU32),
 }
@@ -146,10 +151,7 @@ fn shadow_quad(
 ) -> ([f32; 4], [f32; 2]) {
     let bottom_extra = bottom_extra.max(0.0);
     let (x, y, w, h) = rect;
-    let draw_w = w as f32 * anim.scale;
-    let draw_h = h as f32 * anim.scale;
-    let draw_x = x as f32 + (w as f32 - draw_w) * 0.5;
-    let draw_y = y as f32 + (h as f32 - draw_h) * 0.5 + anim.dy;
+    let (draw_x, draw_y, draw_w, draw_h) = anim.draw_rect(x as f32, y as f32, w as f32, h as f32);
     (
         [
             draw_x + offset[0] - spread,
@@ -429,6 +431,14 @@ fn is_opaque_output_occluder(candidate: OcclusionCandidate) -> bool {
     let (x, y, width, height) = candidate.rect;
     let (screen_width, screen_height) = candidate.screen_size;
 
+    is_opaque_occluder(candidate)
+        && x <= 0
+        && y <= 0
+        && i64::from(x) + i64::from(width) >= i64::from(screen_width)
+        && i64::from(y) + i64::from(height) >= i64::from(screen_height)
+}
+
+fn is_opaque_occluder(candidate: OcclusionCandidate) -> bool {
     !candidate.has_alpha
         && candidate.fade_opacity >= 1.0
         && candidate.effective_opacity >= 1.0
@@ -441,10 +451,294 @@ fn is_opaque_output_occluder(candidate: OcclusionCandidate) -> bool {
         && !candidate.ripple_active
         && !candidate.focused_tilt_active
         && !candidate.samples_background
-        && x <= 0
-        && y <= 0
-        && i64::from(x) + i64::from(width) >= i64::from(screen_width)
-        && i64::from(y) + i64::from(height) >= i64::from(screen_height)
+}
+
+/// Restore the parent scissor on all exits. The terminal slide nests in
+/// frame damage, and nonrectangular backdrops may nest inside both.
+struct WindowClip<'a> {
+    gl: &'a ffi::Gles2,
+    applied: [i32; 4],
+    parent: Option<[i32; 4]>,
+}
+
+impl<'a> WindowClip<'a> {
+    fn enter(gl: &'a ffi::Gles2, rect: [i32; 4], damage: Option<[i32; 4]>) -> Self {
+        let [x, y, w, h] = damage.map_or(rect, |area| {
+            intersect_scissors(rect, area).unwrap_or([0; 4])
+        });
+        unsafe {
+            gl.Enable(ffi::SCISSOR_TEST);
+            gl.Scissor(x, y, w, h);
+        }
+        Self {
+            gl,
+            applied: [x, y, w, h],
+            parent: damage,
+        }
+    }
+}
+
+impl Drop for WindowClip<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some([x, y, w, h]) = self.parent {
+                self.gl.Scissor(x, y, w, h);
+            } else {
+                self.gl.Disable(ffi::SCISSOR_TEST);
+            }
+        }
+    }
+}
+
+impl WaylandCompositor {
+    pub(crate) fn set_terminal_slide_clip(
+        &mut self,
+        clip: Option<(u64, crate::core::types::Rect)>,
+    ) {
+        if self.terminal_slide_clip != clip {
+            self.terminal_slide_clip = clip;
+            self.needs_render = true;
+            self.force_full_damage_next = true;
+            self.invalidate_glass_backdrop();
+        }
+    }
+
+    fn occlusion_candidate(
+        &self,
+        (win, x, y, w, h): (u64, i32, i32, u32, u32),
+        focused: Option<u64>,
+    ) -> Option<OcclusionCandidate> {
+        if self.terminal_slide_clip.is_some_and(|(id, _)| id == win) {
+            return None;
+        }
+        let ws = self.windows.get(&win)?;
+        // Policy geometry alone is insufficient until a real import succeeded.
+        ws.gl_texture.as_ref()?;
+        let is_focused = focused == Some(win);
+        Some(OcclusionCandidate {
+            rect: (x, y, w, h),
+            screen_size: (self.screen_w, self.screen_h),
+            has_alpha: ws.has_alpha,
+            fade_opacity: ws.fade_opacity,
+            effective_opacity: self.window_rule_opacity(ws, is_focused) * ws.fade_opacity,
+            anim_scale: ws.anim_scale,
+            window_scale: ws.scale,
+            corner_radius: self.window_draw_radius(ws),
+            is_shaped: ws.bounding_shape.is_some(),
+            has_wobbly_deformation: ws.wobbly.is_some(),
+            ripple_active: ws.ripple_active,
+            focused_tilt_active: is_focused
+                && (self.tilt_x.abs() > 0.001 || self.tilt_y.abs() > 0.001),
+            samples_background: self.blur_enabled && ws.is_frosted,
+        })
+    }
+
+    fn celestial_scene_stable(&self) -> bool {
+        !self.overview_active
+            && self.overview_opacity <= 0.0001
+            && !self.expose_active
+            && self.expose_entries.is_empty()
+            && self.genie_active.is_empty()
+            && !self.transition_active
+            && !self.peek_active
+            && self.peek_opacity <= 0.0001
+    }
+
+    pub(crate) fn celestial_input_ready(&self) -> bool {
+        self.celestial.configured()
+            && self.celestial_scene_stable()
+            && self.celestial.matches_layout(
+                (self.screen_w, self.screen_h),
+                self.monitor_wallpapers
+                    .iter()
+                    .map(|m| (m.mon_x, m.mon_y, m.mon_w, m.mon_h)),
+            )
+    }
+
+    pub(super) fn prepare_celestial_wallpaper(
+        &mut self,
+        behavior: &crate::config::BehaviorConfig,
+        scene: &[(u64, i32, i32, u32, u32)],
+        focused: Option<u64>,
+    ) -> bool {
+        use crate::backend::compositor_common::{
+            animated_wallpaper::occluder_stable_before_effects, celestial::CelestialWallpapers,
+        };
+        let enabled = CelestialWallpapers::enabled(behavior);
+        if !enabled
+            && self.celestial.configured()
+            && let Some(context) = self.material_gl.as_ref()
+        {
+            unsafe { self.celestial.cleanup(context) };
+            if !self.waterlily.gpu_ready() {
+                self.material_gl = None;
+            }
+        }
+        let occluders = if enabled
+            && self.celestial_scene_stable()
+            && !self.window_reflow.is_animating()
+            && (!self.window_animation_enabled || self.prev_scene.as_slice() == scene)
+        {
+            scene
+                .iter()
+                .filter_map(|&entry| {
+                    let ws = self.windows.get(&entry.0)?;
+                    if ws.is_moving
+                        || !occluder_stable_before_effects(
+                            ws.fading_out,
+                            ws.anim_scale,
+                            ws.anim_scale_target,
+                            self.peek_start.is_some(),
+                        )
+                    {
+                        return None;
+                    }
+                    let candidate = self.occlusion_candidate(entry, focused)?;
+                    is_opaque_occluder(candidate).then_some(candidate.rect)
+                })
+                .take(129)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let outputs = self
+            .monitor_wallpapers
+            .iter()
+            .take(if enabled { 129 } else { 0 })
+            .map(|m| (m.mon_x, m.mon_y, m.mon_w, m.mon_h))
+            .collect::<Vec<_>>();
+        // The KMS loop only presents while the output is powered and the
+        // session is active. No X11 DPMS query is needed for this route.
+        self.celestial.prepare(
+            behavior,
+            (self.screen_w, self.screen_h),
+            &outputs,
+            &occluders,
+            || Some(true),
+        )
+    }
+
+    /// Load GL functions for the current Smithay EGL context. The dispatch
+    /// table is shared by optional materials and never creates a new context.
+    fn material_context() -> glow::Context {
+        unsafe {
+            glow::Context::from_loader_function(|symbol| {
+                egl::get_proc_address(symbol) as *const std::ffi::c_void
+            })
+        }
+    }
+
+    pub(super) fn waterlily_suppressed(&self) -> bool {
+        self.external_session_locked
+            || !self.monitor_shades.is_empty()
+            || self.system_ui.as_deref().is_some_and(|ui| ui.locked)
+    }
+
+    fn poll_waterlily(&mut self) {
+        if self.waterlily_suppressed() || !self.waterlily.pending() {
+            return;
+        }
+        if self.waterlily.needs_gpu() {
+            let context = self.material_gl.get_or_insert_with(Self::material_context);
+            if let Err(error) =
+                self.waterlily
+                    .initialize_gpu(context, shaders::VERTEX_SHADER, |_, vs, fs| unsafe {
+                        crate::backend::compositor_common::gl_material::create_program(
+                            context, vs, fs,
+                        )
+                    })
+            {
+                log::warn!("[wayland] disabling WaterLily: {error}");
+                self.waterlily.toggle_waterlily_effect();
+            }
+        }
+        if let Some(context) = self.material_gl.as_ref() {
+            let pointer = self.pointer_seen.then_some((self.mouse_x, self.mouse_y));
+            self.waterlily.poll(context, || pointer);
+            if !self.waterlily.enabled() {
+                self.waterlily.release(context);
+                if !self.celestial.configured() {
+                    self.material_gl = None;
+                }
+            }
+        }
+        if self.waterlily.dirty() {
+            self.force_full_redraw();
+            self.force_full_damage_next = true;
+            self.invalidate_glass_backdrop();
+        }
+    }
+
+    fn render_waterlily(&mut self, gl: &ffi::Gles2, projection: &[f32; 16], scene_linear: bool) {
+        use crate::backend::wayland_udev::color_pipeline::{
+            IDENTITY_CTM, OutputToneMapPlan, TransferKind,
+        };
+        if !self.waterlily.visible() || self.waterlily_suppressed() {
+            return;
+        }
+        let (Some(context), Some(quad)) = (
+            self.material_gl.as_ref(),
+            std::num::NonZeroU32::new(self.quad_vao),
+        ) else {
+            return;
+        };
+        debug_assert_eq!(
+            tail_domain::TailOverlayClass::Waterlily.domain(),
+            tail_domain::TailOverlayDomain::CommonLinearAware
+        );
+        // Only the backdrop is copied to sRGB. Blend the overlay into the
+        // original scene so translucent regions keep their HDR headroom.
+        let (source, target) = if scene_linear {
+            let srgb = TransferKind::Srgb;
+            self.dispatch_scene_linear_encode_pass(
+                gl,
+                projection,
+                self.postprocess_fbo,
+                srgb.shader_id(),
+                srgb.gamma_for_shader(),
+                IDENTITY_CTM,
+                OutputToneMapPlan::IDENTITY,
+                None,
+            );
+            (self.postprocess_fbo, self.linear_fbo)
+        } else {
+            (self.output_fbo, self.output_fbo)
+        };
+        unsafe {
+            gl.BindFramebuffer(ffi::FRAMEBUFFER, target);
+            gl.ActiveTexture(ffi::TEXTURE0);
+            gl.Enable(ffi::BLEND);
+            gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);
+        }
+        let source = std::num::NonZeroU32::new(source).map(glow::NativeFramebuffer);
+        if self.waterlily.draw(
+            context,
+            glow::NativeVertexArray(quad),
+            projection,
+            source,
+            scene_linear,
+        ) {
+            self.gl_state_tracker.reset();
+            self.frame_draw_calls
+                .set(self.frame_draw_calls.get().saturating_add(1));
+        }
+    }
+
+    pub(super) fn draw_celestial_wallpaper(&mut self, damage: Option<[i32; 4]>) {
+        if !self.celestial.configured() {
+            return;
+        }
+        let Some(quad) = std::num::NonZeroU32::new(self.quad_vao) else {
+            return;
+        };
+        let context = self.material_gl.get_or_insert_with(Self::material_context);
+        self.celestial.draw(
+            context,
+            glow::NativeVertexArray(quad),
+            self.output_internal_format == GL_RGB10_A2,
+            damage.map(|[x, y, w, h]| (x, y, w, h)),
+        );
+    }
 }
 
 /// One frame's partial-damage verdict, plus what it obliges the next frame
@@ -1466,8 +1760,7 @@ mod tests {
             &format!("pub(crate) fn render_{}(", "frame"),
         ));
         let gate = format!(
-            "ifis_status_bar&&{}(self.glass_backdrop.is_some(),\
-             self.glass_backdrop_linear,scene_linear_active",
+            "if{}(blur_tex!=0,backdrop_linear,scene_linear_active",
             "status_bar_glass_backdrop_usable"
         );
         assert!(
@@ -1475,8 +1768,10 @@ mod tests {
             "the status bar must check the backdrop domain before the glass sheet"
         );
         assert!(
-            frame.contains("&params,scene_linear_active,ChromeBackdrop::CachedGlass,"),
-            "the status bar must keep the existing cached-glass source"
+            frame.contains("&sheet.params,scene_linear_active,glass,sheet.bar_frost,")
+                && frame.contains("ChromeBackdrop::CachedGlass")
+                && frame.contains("ChromeBackdrop::WindowStack(tex)"),
+            "the status bar must use the same backdrop as the flat blur path"
         );
     }
 
@@ -1994,18 +2289,8 @@ impl WaylandCompositor {
                 };
 
                 let anim = self.window_animation_frame_for(win);
-                let scale = anim.scale.max(0.01);
-                let draw_w = w * scale;
-                let draw_h = h * scale;
-                let draw_x = x + (w - draw_w) * 0.5;
-                let draw_y = y + (h - draw_h) * 0.5 + anim.dy;
-                let radius = if win.skips_frame_effects() {
-                    0.0
-                } else {
-                    win.corner_radius_override
-                        .or_else(|| self.lookup_corner_radius_rule(&win.class_name))
-                        .unwrap_or(self.corner_radius)
-                };
+                let (draw_x, draw_y, draw_w, draw_h) = anim.draw_rect(x, y, w, h);
+                let radius = self.window_draw_radius(win);
                 let [uv_x, uv_y, uv_w, uv_h] = oriented_content_uv(win.content_uv, win.y_inverted);
 
                 self.set_rect_uniform(gl, self.win_uniforms.rect, draw_x, draw_y, draw_w, draw_h);
@@ -2526,7 +2811,7 @@ impl WaylandCompositor {
     // Helper: blit one FBO into another
     // =========================================================================
 
-    fn blit_fbo(&self, gl: &ffi::Gles2, src_fbo: u32, dst_fbo: u32, w: u32, h: u32) {
+    pub(super) fn blit_fbo(&self, gl: &ffi::Gles2, src_fbo: u32, dst_fbo: u32, w: u32, h: u32) {
         unsafe {
             gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, src_fbo);
             gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, dst_fbo);
@@ -3151,6 +3436,20 @@ impl WaylandCompositor {
                 self.companion_node.as_ref(),
             );
         unsafe { self.poll_desktop_visual(gl) };
+        self.poll_waterlily();
+        // Evaluate wall-clock and visibility changes before the unchanged-frame
+        // gate. A material change invalidates the entire wallpaper and any
+        // frosted backdrop sampled from it, even on a client-only wakeup.
+        let celestial_changed = self.prepare_celestial_wallpaper(
+            crate::config::CONFIG.load().behavior(),
+            scene,
+            focused,
+        );
+        if celestial_changed {
+            self.needs_render = true;
+            self.force_full_damage_next = true;
+            self.invalidate_glass_backdrop();
+        }
         let bar_wallpaper_probe = crate::backend::compositor_common::bar_wallpaper::begin_frame();
         if bar_wallpaper_probe {
             self.needs_render = true;
@@ -3649,10 +3948,14 @@ impl WaylandCompositor {
         // Only scissor on provably "calm" frames: no animation, no blur, no
         // effect overlays, no tilt. Everything excluded here either redraws the
         // whole screen continuously or samples regions outside any damage box.
+        // Opacity rules also sample the backdrop, even without a frost
+        // rule. Partial damage would scissor the lower-resolution passes.
         let blur_would_run = self.blur_enabled
-            && scene
-                .iter()
-                .any(|&(win_id, ..)| self.windows.get(&win_id).map_or(false, |ws| ws.is_frosted));
+            && scene.iter().any(|&(id, _, _, w, h)| {
+                self.windows
+                    .get(&id)
+                    .is_some_and(|ws| self.window_backdrop_blur_strength(id, ws, w, h).is_some())
+            });
         // Ordinary borders whenever they are enabled and at least one counted
         // client is on screen — a lone tiled window still gets all four sides.
         // A flip changes the ring of windows no damage box covers, so the
@@ -3704,6 +4007,7 @@ impl WaylandCompositor {
             && self.expose_opacity <= 0.0001
             && self.expose_entries.is_empty()
             && !self.annotation_active
+            && !self.screenshot_freeze.active()
             // Toasts, OSD, system UI, HUD, REC/MIC chips, ...: every tail
             // class redraws over its own retained pixels, so a settled card
             // would thicken with each partial frame.
@@ -3712,7 +4016,10 @@ impl WaylandCompositor {
             && self.companion_node.is_none()
             && self.tilt_x.abs() <= 0.001
             && self.tilt_y.abs() <= 0.001
-            && !blur_would_run;
+            && !blur_would_run
+            // The ordinary damage box is based on the policy rectangle.
+            // A scale above 1 can paint beyond it, even without animation.
+            && !scene.iter().any(|(id, ..)| self.windows.get(id).is_some_and(|win| win.scale > 1.0));
         let frame_is_calm = frame_is_calm_outside_tabs && !tabs_visible;
         let partial_plan = partial_damage_plan(
             self.partial_damage_enabled,
@@ -3786,6 +4093,8 @@ impl WaylandCompositor {
             }
         }
 
+        self.draw_celestial_wallpaper(damage_scissor);
+
         // output_fbo is a global logical-pixel canvas, not a scaled output
         // target. Sample here, before clients and KMS external elements exist.
         {
@@ -3815,28 +4124,33 @@ impl WaylandCompositor {
                 )
                     .hash(&mut key);
             }
-            let wallpaper_dynamic = self.wallpaper_transition_start.is_some()
+            let (celestial_key, live) = self.celestial.bar_metric_source();
+            celestial_key.hash(&mut key);
+            let wallpaper_dynamic = live
+                || self.wallpaper_transition_start.is_some()
                 || self
                     .monitor_wallpapers
                     .iter()
                     .any(|wallpaper| wallpaper.previous.is_some());
-            let pack_safe = crate::backend::compositor_common::bar_wallpaper::sample_due(
-                key.finish(),
-                wallpaper_dynamic,
-            ) && unsafe {
-                [
-                    ffi::PIXEL_PACK_BUFFER_BINDING,
-                    ffi::PACK_ROW_LENGTH,
-                    ffi::PACK_SKIP_PIXELS,
-                    ffi::PACK_SKIP_ROWS,
-                ]
-                .iter()
-                .all(|&p| {
-                    let mut value = 0;
-                    gl.GetIntegerv(p, &mut value);
-                    value == 0
-                })
-            };
+            let pack_safe = self.celestial.can_sample_wallpaper()
+                && crate::backend::compositor_common::bar_wallpaper::sample_due(
+                    key.finish(),
+                    wallpaper_dynamic,
+                )
+                && unsafe {
+                    [
+                        ffi::PIXEL_PACK_BUFFER_BINDING,
+                        ffi::PACK_ROW_LENGTH,
+                        ffi::PACK_SKIP_PIXELS,
+                        ffi::PACK_SKIP_ROWS,
+                    ]
+                    .iter()
+                    .all(|&p| {
+                        let mut value = 0;
+                        gl.GetIntegerv(p, &mut value);
+                        value == 0
+                    })
+                };
             crate::backend::compositor_common::bar_wallpaper::sample_frame(
                 key.finish(),
                 wallpaper_dynamic,
@@ -3866,37 +4180,10 @@ impl WaylandCompositor {
         {
             for i in (0..scene.len()).rev() {
                 let (win_id, x, y, w, h) = scene[i];
-                let Some(ws) = self.windows.get(&win_id) else {
-                    continue;
-                };
-                // The window pass cannot occlude anything until an import
-                // succeeded, even if policy has already made it fullscreen.
-                if ws.gl_texture.is_none() {
-                    continue;
-                }
-                let is_focused = focused == Some(win_id);
-                let effective_opacity = self.window_rule_opacity(ws, is_focused) * ws.fade_opacity;
-                let corner_radius = self.window_draw_radius(ws);
-                let focused_tilt_active =
-                    is_focused && (self.tilt_x.abs() > 0.001 || self.tilt_y.abs() > 0.001);
-
-                if is_opaque_output_occluder(OcclusionCandidate {
-                    rect: (x, y, w, h),
-                    screen_size: (self.screen_w, self.screen_h),
-                    has_alpha: ws.has_alpha,
-                    fade_opacity: ws.fade_opacity,
-                    effective_opacity,
-                    anim_scale: ws.anim_scale,
-                    window_scale: ws.scale,
-                    corner_radius,
-                    is_shaped: ws.is_shaped,
-                    has_wobbly_deformation: ws.wobbly.is_some(),
-                    ripple_active: ws.ripple_active,
-                    focused_tilt_active,
-                    // Frosted windows require the complete lower scene as
-                    // their blur source even if their own output is opaque.
-                    samples_background: self.blur_enabled && ws.is_frosted,
-                }) {
+                if self
+                    .occlusion_candidate((win_id, x, y, w, h), focused)
+                    .is_some_and(is_opaque_output_occluder)
+                {
                     first_visible = i;
                     break;
                 }
@@ -3910,11 +4197,11 @@ impl WaylandCompositor {
             && !self.expose_active;
         let (reflowed_scene, reflow_animating) = if reflow_enabled {
             let windows = &self.windows;
-            let override_redirect = &self.override_redirect_windows;
+            let unmanaged = &self.unmanaged_windows;
             self.window_reflow
                 .resolve_scene(scene, std::time::Instant::now(), true, |win_id| {
                     is_auxiliary_window_id(win_id)
-                        || override_redirect.contains(&win_id)
+                        || unmanaged.contains(&win_id)
                         || windows.get(&win_id).is_none_or(|wt| {
                             wt.skips_frame_effects()
                                 || wt.is_moving
@@ -3938,18 +4225,60 @@ impl WaylandCompositor {
             scene
         };
         let visible_scene = &scene_for_draw[first_visible..];
+        let terminal_clip = self.terminal_slide_clip.map(|(id, rect)| {
+            let (x, y, w, h) = crate::backend::compositor_common::math::gl_scissor(
+                rect,
+                self.screen_w,
+                self.screen_h,
+            );
+            (id, [x, y, w, h])
+        });
+        let clip_window = |win| {
+            terminal_clip
+                .filter(|(id, _)| *id == win)
+                .map(|(_, rect)| WindowClip::enter(gl, rect, damage_scissor))
+        };
         let glow_settings = WindowGlowSettings::from_behavior(frame_behavior);
 
         // =================================================================
         // 7. Draw shadows
         // =================================================================
         // Test the same blur consumers that will sample the shadow pass.
-        let has_frosted = visible_scene.iter().any(|&(win_id, _, _, w, h)| {
-            self.windows
-                .get(&win_id)
-                .and_then(|ws| self.window_backdrop_blur_strength(ws, w, h))
-                .is_some()
-        });
+        // The cached desktop is useful only for consumers that can see it
+        // directly. Recheck against the actual animated bounds at draw time.
+        let mut has_frosted = false;
+        let mut desktop_levels = None;
+        if blur_would_run && !self.blur_fbos.is_empty() {
+            for (index, &(id, x, y, w, h)) in visible_scene.iter().enumerate() {
+                let Some(window) = self.windows.get(&id) else {
+                    continue;
+                };
+                if self
+                    .window_backdrop_blur_strength(id, window, w, h)
+                    .is_none()
+                {
+                    continue;
+                }
+                has_frosted = true;
+                let levels = self.window_blur_levels(
+                    window,
+                    (x, y, w, h),
+                    focused == Some(id),
+                    is_status_bar_class(&window.class_name, frame_status_bar_name),
+                );
+                let footprint =
+                    dirty_region::DirtyRect::new(x as f32, y as f32, w as f32, h as f32)
+                        .expand(blur_sampling_margin(levels) as f32);
+                if !visible_scene[..index].iter().any(|&(_, x, y, w, h)| {
+                    footprint.intersects(&dirty_region::DirtyRect::new(
+                        x as f32, y as f32, w as f32, h as f32,
+                    ))
+                }) {
+                    desktop_levels = Some(levels);
+                    break;
+                }
+            }
+        }
 
         self.frame_profiler.zone_start("shadows");
         if self.shadow_enabled && self.shadow_radius > 0.0 {
@@ -3965,6 +4294,7 @@ impl WaylandCompositor {
                 gl.Uniform1f(self.shadow_uniforms.spread, spread);
 
                 for &(win_id, x, y, w, h) in visible_scene {
+                    let _slide = clip_window(win_id);
                     let wt = match self.windows.get(&win_id) {
                         Some(wt) => wt,
                         None => continue,
@@ -4062,6 +4392,7 @@ impl WaylandCompositor {
                 gl.BindVertexArray(self.quad_vao);
 
                 for &(win_id, x, y, w, h) in visible_scene {
+                    let _slide = clip_window(win_id);
                     let Some(wt) = self.windows.get(&win_id) else {
                         continue;
                     };
@@ -4073,7 +4404,7 @@ impl WaylandCompositor {
                             focused: focused == Some(win_id),
                             fullscreen: wt.is_fullscreen,
                             override_redirect: self.is_unmanaged_overlay(win_id),
-                            shaped: wt.is_shaped,
+                            shaped: wt.bounding_shape.is_some(),
                             class_name: &wt.class_name,
                             fade: wt.fade_opacity,
                         },
@@ -4094,11 +4425,8 @@ impl WaylandCompositor {
                             .unwrap_or(self.corner_radius)
                     };
                     let anim = self.window_animation_frame_for(wt);
-                    let scale = anim.scale;
-                    let draw_w = w as f32 * scale;
-                    let draw_h = h as f32 * scale;
-                    let draw_x = x as f32 + (w as f32 - draw_w) * 0.5;
-                    let draw_y = y as f32 + (h as f32 - draw_h) * 0.5 + anim.dy;
+                    let (draw_x, draw_y, draw_w, draw_h) =
+                        anim.draw_rect(x as f32, y as f32, w as f32, h as f32);
                     if draw_w <= 0.0 || draw_h <= 0.0 {
                         continue;
                     }
@@ -4139,7 +4467,7 @@ impl WaylandCompositor {
         // 8. Blur pass (for frosted/translucent windows)
         // =================================================================
         self.frame_profiler.zone_start("blur");
-        let blur_result_tex = if self.blur_enabled && has_frosted && !self.blur_fbos.is_empty() {
+        let blur_result_tex = if let Some(levels) = desktop_levels {
             self.temporal_blur_total_count += 1;
 
             const FNV_PRIME: u64 = 0x100000001b3;
@@ -4158,7 +4486,7 @@ impl WaylandCompositor {
                             focused: focused == Some(win_id),
                             fullscreen: wt.is_fullscreen,
                             override_redirect: self.is_unmanaged_overlay(win_id),
-                            shaped: wt.is_shaped,
+                            shaped: wt.bounding_shape.is_some(),
                             class_name: &wt.class_name,
                             fade: wt.fade_opacity,
                         },
@@ -4178,10 +4506,9 @@ impl WaylandCompositor {
             };
             // The chosen depth can change on focus, a mode change, config
             // reload or a change in work pressure without moving any window.
-            let blur_quality = self.compute_max_visible_blur_quality(visible_scene, focused);
             let current_hash = [
                 glow_hash,
-                blur_quality as u64,
+                levels as u64,
                 u64::from(self.blur_strength),
                 u64::from(self.frosted_glass_strength),
                 u64::from(self.status_bar_frosted()),
@@ -4191,6 +4518,8 @@ impl WaylandCompositor {
                 (hash ^ word).wrapping_mul(FNV_PRIME)
             });
             let can_reuse = self.temporal_blur_enabled
+                && !celestial_changed
+                && self.terminal_slide_clip.is_none()
                 && current_hash == self.prev_window_positions_hash
                 && self.prev_blur_fbo.is_some()
                 // Position hash alone misses in-place texture updates (video,
@@ -4211,11 +4540,10 @@ impl WaylandCompositor {
                     self.screen_h,
                 );
 
-                // Run blur downsample/upsample passes. Per-window quality:
-                // pick the highest quality among visible frosted windows so
-                // focused windows stay sharp while unfocused/off-screen ones
-                // don't drive cost up.
-                self.run_blur_passes(gl, self.scene_texture, &projection, blur_quality);
+                // Clients at the same depth can share this desktop sample.
+                // A different head or an overlapping client can still request
+                // a fresh result from the window stack below.
+                self.run_blur_passes_levels(gl, self.scene_texture, None, levels);
 
                 // Record blur operation for cache warmup statistics
                 self.cache_warmup_mgr
@@ -4232,7 +4560,7 @@ impl WaylandCompositor {
                     // In-place content damage is the motion the displacement
                     // sum cannot see — a video wallpaper, a player under the
                     // bar — and it is what a frosted bar ghosts on.
-                    let content_dirty = !self.content_dirty_ids.is_empty();
+                    let content_dirty = celestial_changed || !self.content_dirty_ids.is_empty();
                     let ratio = self.temporal_mix_ratio_for_motion(visible_scene, content_dirty);
                     let mixed = match self.prev_blur_fbo {
                         Some((_, prev_tex)) if ratio > 0.001 => unsafe {
@@ -4252,11 +4580,6 @@ impl WaylandCompositor {
                 display_tex
             };
 
-            // Re-bind output FBO for further drawing
-            unsafe {
-                gl.BindFramebuffer(ffi::FRAMEBUFFER, self.output_fbo);
-                gl.Viewport(0, 0, self.screen_w as i32, self.screen_h as i32);
-            }
             Some(tex)
         } else {
             None
@@ -4272,10 +4595,18 @@ impl WaylandCompositor {
         // half-drawn target, so on a linear frame it samples this encoded
         // seed and the glass program decodes it (`u_backdrop_encoded`, see
         // `status_bar_glass_backdrop_usable`).
-        if let Some(tex) = blur_result_tex {
+        let desktop_blur = blur_result_tex.and_then(|tex| {
             self.glass_backdrop = self.store_glass_backdrop(gl, tex, false);
+            // Both the blur passes and the owned copy change the draw FBO.
+            // Restore it *after* the blit so neither windows nor the glass
+            // shader draw into the half-size texture they are sampling.
+            unsafe {
+                gl.BindFramebuffer(ffi::FRAMEBUFFER, self.output_fbo);
+                gl.Viewport(0, 0, self.screen_w as i32, self.screen_h as i32);
+            }
             self.glass_backdrop_linear = false;
-        }
+            self.glass_backdrop
+        });
 
         self.frame_profiler.zone_end();
 
@@ -4307,6 +4638,8 @@ impl WaylandCompositor {
         // An actual quad records evidence only if the complete render pass
         // later leaves the sampled region visible.
         let presentation_route = presentation_gl_clean
+            && self.terminal_slide_clip.is_none()
+            && !self.screenshot_freeze.active()
             && presentation_candidate
                 .is_some_and(|c| c.covers_scene(scene, (self.screen_w, self.screen_h)))
             && damage_scissor.is_none()
@@ -4363,6 +4696,7 @@ impl WaylandCompositor {
             gl.BindVertexArray(self.quad_vao);
 
             for &(win_id, x, y, w, h) in visible_scene {
+                let slide = clip_window(win_id);
                 let wt = match self.windows.get(&win_id) {
                     Some(wt) => wt,
                     None => continue,
@@ -4383,13 +4717,22 @@ impl WaylandCompositor {
                 // --- Compute effective opacity (per-window rules override) ---
                 let rule_opacity = self.window_rule_opacity(wt, is_focused);
                 let has_explicit_transparency = rule_opacity < 1.0;
-                let use_texture_alpha =
-                    wt.has_alpha && !(wt.is_moving && !has_explicit_transparency);
+                let is_status_bar = is_status_bar_class(&wt.class_name, status_bar_name);
+                let overlay = is_status_bar || self.is_unmanaged_overlay(win_id);
+                // During an interactive resize, intermediate buffers may be
+                // incomplete. Never fill the holes of a shaped client or menu.
+                let use_texture_alpha = use_client_alpha(
+                    wt.has_alpha,
+                    self.detect_client_opacity && (!wt.is_moving || has_explicit_transparency),
+                    wt.bounding_shape.is_some() || overlay,
+                );
 
-                // --- Compute dim factor ---
-                let inactive_dim_factor = if is_focused { 1.0 } else { self.inactive_dim };
-                let dim = inactive_dim_factor;
-                let desat = if is_focused {
+                let dim = if is_focused || overlay {
+                    1.0
+                } else {
+                    self.inactive_dim
+                };
+                let desat = if is_focused || overlay {
                     0.0
                 } else {
                     self.inactive_desaturate
@@ -4406,22 +4749,14 @@ impl WaylandCompositor {
 
                 // --- Compute scale from animation ---
                 let anim = self.window_animation_frame_for(wt);
-                let scale = anim.scale;
-                let (draw_x, draw_y, draw_w, draw_h) = if (scale - 1.0).abs() > f32::EPSILON {
-                    let cw = w as f32 * scale;
-                    let ch = h as f32 * scale;
-                    let cx = x as f32 + (w as f32 - cw) * 0.5;
-                    let cy = y as f32 + (h as f32 - ch) * 0.5 + anim.dy;
-                    (cx, cy, cw, ch)
-                } else {
-                    (x as f32, y as f32 + anim.dy, w as f32, h as f32)
-                };
+                let (draw_x, draw_y, draw_w, draw_h) =
+                    anim.draw_rect(x as f32, y as f32, w as f32, h as f32);
 
                 // Only a standard unchanged quad has exact draw bounds. An
                 // unbounded later draw invalidates an earlier candidate even
                 // if their nominal scene rectangles do not intersect.
                 let unchanged_quad = presentation_route
-                    && !wt.is_shaped
+                    && wt.bounding_shape.is_none()
                     && !wt.is_moving
                     && !wt.is_frosted
                     && !wt.fading_out
@@ -4430,7 +4765,7 @@ impl WaylandCompositor {
                     && wt.motion_trail.is_empty()
                     && !wt.is_genie_minimizing
                     && !wt.is_genie_restoring
-                    && scale == 1.0
+                    && anim.scale == 1.0
                     && wt.scale == 1.0
                     && anim.dy == 0.0
                     && x >= 0
@@ -4454,50 +4789,71 @@ impl WaylandCompositor {
                 // `ui_theme::STATUS_BAR_GLASS_TINT_ALPHA`. The sheet needs a
                 // backdrop it can bring into the bound target's domain;
                 // without one the bar keeps the flat quad.
-                if self.blur_enabled
-                    && let Some(blur_tex) = blur_result_tex
-                    && let Some(frosted_strength) = self.window_backdrop_blur_strength(wt, w, h)
+                if has_frosted
+                    && let Some(frosted_strength) =
+                        self.window_backdrop_blur_strength(win_id, wt, w, h)
+                    && let Some((bx, by, bw, bh)) = blur_draw_rect(
+                        (draw_x, draw_y, draw_w, draw_h),
+                        self.blur_use_frame_extents,
+                        wt.has_alpha,
+                        wt.frame_extents,
+                    )
                 {
-                    let is_status_bar = !status_bar_name.is_empty()
-                        && (wt.class_name == status_bar_name
-                            || wt.class_name.contains(&status_bar_name));
-                    if is_status_bar
-                        && status_bar_glass_backdrop_usable(
-                            self.glass_backdrop.is_some(),
-                            self.glass_backdrop_linear,
-                            scene_linear_active,
+                    let parent = slide.as_ref().map(|clip| clip.applied).or(damage_scissor);
+                    let levels =
+                        self.window_blur_levels(wt, (x, y, w, h), is_focused, is_status_bar);
+                    let sheet = if wt.bounding_shape.is_none() {
+                        ui_palette.window_glass(
+                            &wt.class_name,
+                            wt.has_alpha,
+                            is_status_bar,
+                            radius,
+                            (bw, bh),
                         )
-                        && let Some(params) = ui_palette.glass
+                    } else {
+                        None
+                    };
+                    // Include the furthest refracted edge tap as well as
+                    // the filter kernel. The same bounds govern both reuse
+                    // of the desktop and partial evaluation of a live stack.
+                    let refraction = sheet.map_or(0., |s| s.params.refraction.abs() + 1.);
+                    let footprint = dirty_region::DirtyRect::new(bx, by, bw, bh)
+                        .expand(blur_sampling_margin(levels) as f32 + refraction);
+                    let cached = desktop_blur.filter(|_| {
+                        desktop_levels == Some(levels)
+                            && !self.composited_window_bounds.values().any(|r| {
+                                footprint.intersects(&dirty_region::DirtyRect::new(
+                                    r.x, r.y, r.width, r.height,
+                                ))
+                            })
+                    });
+                    let (blur_tex, backdrop_linear, glass) = if let Some(tex) = cached {
+                        (tex, self.glass_backdrop_linear, ChromeBackdrop::CachedGlass)
+                    } else {
+                        let tex = self.blur_window_stack(gl, footprint, levels, parent);
+                        (tex, scene_linear_active, ChromeBackdrop::WindowStack(tex))
+                    };
+                    if status_bar_glass_backdrop_usable(
+                        blur_tex != 0,
+                        backdrop_linear,
+                        scene_linear_active,
+                    ) && let Some(sheet) = sheet
                     {
-                        // Bar optics, not panel optics: a shallower bevel and a
-                        // brighter rim, so a strip this thin reads as a sheet
-                        // with edges rather than as one long lens.
-                        let params = params.for_status_bar();
-                        let tint = [
-                            ui_palette.toast[0],
-                            ui_palette.toast[1],
-                            ui_palette.toast[2],
-                            ui_theme::STATUS_BAR_GLASS_TINT_ALPHA,
-                        ];
-                        // Not the window radius: on a strip this thin that is a
-                        // stadium, and the squircle needs a flat edge to ease
-                        // its corners out into.
-                        let sheet_radius =
-                            ui_palette.status_bar_sheet_radius(radius, draw_w.min(draw_h));
                         self.glass_fill_rounded(
                             gl,
                             &projection,
-                            draw_x,
-                            draw_y,
-                            draw_w,
-                            draw_h,
-                            sheet_radius,
-                            sheet_radius,
-                            tint,
+                            bx,
+                            by,
+                            bw,
+                            bh,
+                            sheet.radius,
+                            sheet.radius,
+                            sheet.tint,
                             fade,
-                            &params,
+                            &sheet.params,
                             scene_linear_active,
-                            ChromeBackdrop::CachedGlass,
+                            glass,
+                            sheet.bar_frost,
                         );
                         // glass_fill_rounded binds its own program; restore the
                         // window path before the bar texture / trail draws.
@@ -4514,11 +4870,17 @@ impl WaylandCompositor {
                     } else {
                         gl.ActiveTexture(ffi::TEXTURE0);
                         gl.BindTexture(ffi::TEXTURE_2D, blur_tex);
+                        // The lower stack may already be in linear light.
+                        // Decode only an encoded desktop on a linear target.
+                        gl.Uniform1i(
+                            self.win_uniforms.scene_linear,
+                            i32::from(scene_linear_active && !backdrop_linear),
+                        );
 
-                        let uv_sx = draw_x / self.screen_w as f32;
-                        let uv_sy = draw_y / self.screen_h as f32;
-                        let uv_sw = draw_w / self.screen_w as f32;
-                        let uv_sh = draw_h / self.screen_h as f32;
+                        let uv_sx = bx / self.screen_w as f32;
+                        let uv_sy = by / self.screen_h as f32;
+                        let uv_sw = bw / self.screen_w as f32;
+                        let uv_sh = bh / self.screen_h as f32;
 
                         let blur_opacity = fade * frosted_strength.max(0.1);
 
@@ -4527,17 +4889,31 @@ impl WaylandCompositor {
                         gl.Uniform1f(self.win_uniforms.dim, 1.0);
                         gl.Uniform1f(self.win_uniforms.desat, 0.0);
                         gl.Uniform1f(self.win_uniforms.radius, radius);
-                        gl.Uniform2f(self.win_uniforms.size, draw_w, draw_h);
-                        self.set_rect_uniform(
-                            gl,
-                            self.win_uniforms.rect,
-                            draw_x,
-                            draw_y,
-                            draw_w,
-                            draw_h,
-                        );
-                        self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                        gl.Uniform2f(self.win_uniforms.size, bw, bh);
+                        self.set_rect_uniform(gl, self.win_uniforms.rect, bx, by, bw, bh);
+                        if let Some(shape) = &wt.bounding_shape {
+                            for rect in shape.projected_rects(
+                                (draw_x, draw_y, draw_w, draw_h),
+                                (wt.width, wt.height),
+                            ) {
+                                let clip = crate::backend::compositor_common::math::gl_scissor(
+                                    rect,
+                                    self.screen_w,
+                                    self.screen_h,
+                                );
+                                let region = WindowClip::enter(gl, clip.into(), parent);
+                                if region.applied[2] > 0 && region.applied[3] > 0 {
+                                    self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                                }
+                            }
+                        } else {
+                            self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+                        }
 
+                        gl.Uniform1i(
+                            self.win_uniforms.scene_linear,
+                            i32::from(scene_linear_active),
+                        );
                         gl.Uniform4f(self.win_uniforms.uv_rect, uv_x, uv_y, uv_w, uv_h);
                     }
                 }
@@ -5011,6 +5387,10 @@ impl WaylandCompositor {
             self.render_transition(gl, &projection, tail_draws_linear);
         }
 
+        // Freeze only the composed desktop. Selection, annotations, the
+        // pointer and lock shields remain live above it on both color routes.
+        self.apply_screenshot_freeze(gl, tail_draws_linear);
+
         // =================================================================
         // 13. Snap preview overlay
         // =================================================================
@@ -5278,6 +5658,8 @@ impl WaylandCompositor {
                 gl.UseProgram(0);
             }
         }
+
+        self.render_waterlily(gl, &projection, tail_draws_linear);
 
         // =================================================================
         // 18a. Debug HUD, toasts, OSD and system UI (common-linear-aware)
@@ -5719,10 +6101,15 @@ impl WaylandCompositor {
         self.frame_profiler.end_frame();
         // Keep this independent of optional profiling. Idle time between
         // frames and the wait for the output are not rendering work.
-        let render_work = frame_start.elapsed();
+        let finished = std::time::Instant::now();
+        let render_work = finished.saturating_duration_since(frame_start);
+        let input_latency = self.pointer_latency.complete(finished);
         if self.benchmark.is_running() {
             let frame_us = render_work.as_micros().min(u128::from(u64::MAX)) as u64;
             self.benchmark.finish_frame(frame_us, |benchmark| {
+                if let Some(latency) = input_latency {
+                    benchmark.record_input_latency(latency);
+                }
                 benchmark.record_window_count(self.windows.len());
                 benchmark.record_boundary(
                     crate::backend::compositor_common::benchmark::FrameBoundary::WaylandRenderStart,
@@ -5783,6 +6170,7 @@ impl WaylandCompositor {
             self.needs_render = true;
         }
 
+        self.waterlily.presented();
         self.last_draw_calls = self.frame_draw_calls.get();
         self.last_gl_state_changes_avoided = self
             .gl_state_tracker
@@ -6307,7 +6695,7 @@ impl WaylandCompositor {
         &mut self,
         gl: &ffi::Gles2,
         palette: &UiPalette,
-        proj: &[f32; 16],
+        _proj: &[f32; 16],
         scene_linear: bool,
     ) {
         self.glass_backdrop = None;
@@ -6330,7 +6718,7 @@ impl WaylandCompositor {
             .glass
             .map_or(1, |glass| glass.blur_levels as usize)
             .clamp(1, self.blur_fbos.len());
-        self.run_blur_passes_levels(gl, self.scene_texture, proj, levels);
+        self.run_blur_passes_levels(gl, self.scene_texture, None, levels);
         self.glass_backdrop =
             self.store_glass_backdrop(gl, self.blur_fbos[0].texture, scene_linear);
         // run_blur_passes leaves its last level bound; overlays keep drawing
@@ -6526,6 +6914,7 @@ impl WaylandCompositor {
         params: &crate::backend::compositor_common::ui_theme::GlassParams,
         scene_linear: bool,
         source: ChromeBackdrop,
+        bar_frost: bool,
     ) {
         let (backdrop, upright, encoded) = match source {
             ChromeBackdrop::CachedGlass => {
@@ -6534,6 +6923,7 @@ impl WaylandCompositor {
                 };
                 (texture, false, !self.glass_backdrop_linear)
             }
+            ChromeBackdrop::WindowStack(texture) => (texture, false, !scene_linear),
             ChromeBackdrop::FreshEncodedScene(texture) if !scene_linear => {
                 (texture.get(), true, true)
             }
@@ -6572,6 +6962,7 @@ impl WaylandCompositor {
             // The client-blur seed stays encoded whatever the frame's route;
             // the program decodes it itself when it lands in a linear target.
             gl.Uniform1i(u.backdrop_encoded, i32::from(encoded));
+            gl.Uniform1f(u.bar_frost, if bar_frost { 1.0 } else { 0.0 });
             gl.Uniform1i(u.backdrop_upright, i32::from(upright));
             self.set_rect_uniform(gl, u.rect, x, y, w, h);
             self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
@@ -6653,6 +7044,7 @@ impl WaylandCompositor {
                         &params,
                         scene_linear,
                         ChromeBackdrop::CachedGlass,
+                        false,
                     );
                     true
                 }
@@ -6736,23 +7128,11 @@ impl WaylandCompositor {
                 return None;
             }
 
-            let radius = if wt.skips_frame_effects() {
-                0.0
-            } else {
-                wt.corner_radius_override.unwrap_or(self.corner_radius)
-            };
+            let radius = self.window_draw_radius(wt);
 
             let anim = self.window_animation_frame_for(wt);
-            let scale = anim.scale;
-            let (draw_x, draw_y, draw_w, draw_h) = if (scale - 1.0).abs() > f32::EPSILON {
-                let cw = w as f32 * scale;
-                let ch = h as f32 * scale;
-                let cx = x as f32 + (w as f32 - cw) * 0.5;
-                let cy = y as f32 + (h as f32 - ch) * 0.5 + anim.dy;
-                (cx, cy, cw, ch)
-            } else {
-                (x as f32, y as f32 + anim.dy, w as f32, h as f32)
-            };
+            let (draw_x, draw_y, draw_w, draw_h) =
+                anim.draw_rect(x as f32, y as f32, w as f32, h as f32);
 
             // Focus pulse, attention pulse, PiP frame, focused and
             // unfocused ring: the shared table both backends draw from.
@@ -9102,6 +9482,7 @@ impl WaylandCompositor {
                             &params,
                             false,
                             ChromeBackdrop::FreshEncodedScene(texture),
+                            false,
                         );
                     } else {
                         self.ui_fill_surface(
@@ -10666,18 +11047,12 @@ mod glass_backdrop_contract_tests {
     fn the_status_bar_draws_through_the_bar_optics() {
         let source = include_str!("render.rs");
         let body = compact_item(source, "pub(crate) fn render_frame(");
-        assert!(
-            body.contains("params.for_status_bar()"),
-            "the bar must retune the theme's optics for its own thickness"
-        );
-        assert!(
-            body.contains("ui_theme::STATUS_BAR_GLASS_TINT_ALPHA"),
-            "the bar tint must come from the shared constant"
-        );
-        assert!(
-            body.contains("ui_palette.status_bar_sheet_radius(radius,draw_w.min(draw_h))"),
-            "the sheet must round through the shared bar radius, not the window's"
-        );
+        assert!(body.contains(
+            "ui_palette.window_glass(&wt.class_name,wt.has_alpha,is_status_bar,radius,(bw,bh)"
+        ));
+        assert!(body.contains("sheet.radius,sheet.radius,sheet.tint,fade,&sheet.params,scene_linear_active,glass,sheet.bar_frost,"));
+        let fill = compact_item(source, "unsafe fn glass_fill_rounded(");
+        assert!(fill.contains("gl.Uniform1f(u.bar_frost,ifbar_frost{1.0}else{0.0})"));
     }
 
     /// Window displacement cannot see a backdrop that repainted where it stood,
@@ -10687,7 +11062,12 @@ mod glass_backdrop_contract_tests {
     fn the_frame_reports_in_place_damage_to_the_mix_ratio() {
         let source = include_str!("render.rs");
         let body = compact_item(source, "pub(crate) fn render_frame(");
-        assert!(body.contains("letcontent_dirty=!self.content_dirty_ids.is_empty();"));
+        assert!(
+            body.contains(
+                "letcontent_dirty=celestial_changed||!self.content_dirty_ids.is_empty();"
+            ),
+            "both live wallpaper frames and surface commits can change the glass backdrop"
+        );
         assert!(
             body.contains("temporal_mix_ratio_for_motion(visible_scene,content_dirty)"),
             "the mix ratio must be told the backdrop repainted"

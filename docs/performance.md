@@ -30,6 +30,7 @@ Two principles carry the whole contract:
 Recorded scenarios include `measurement_kind`, `source`, `clock_domain` and
 `workload` under `measurement`. X11 samples use a monotonic CPU clock from
 the latest observed pointer event to the return of a successful swap.
+Wayland DRM/KMS uses the same clock through the end of a compositor render pass.
 Benchmark frame timings describe CPU render-pass durations, including CPU
 waits. GPU duration and input-to-photon latency require separate measurements.
 `ambient` and `waterlily_paced` workloads differ.
@@ -106,8 +107,8 @@ refuses such a run against a compositor baseline, as unlabeled or as a
 different system, rather than printing `[FAIL]`.
 
 On a composited session, `--waterlily-workload` first asks
-`get_waterlily_status`. When WaterLily is unavailable (no Wayland backend has
-it), no WaterLily worker is connected, or `toggle_waterlily` does not take
+`get_waterlily_status`. When WaterLily is unavailable, no WaterLily
+worker is connected, or `toggle_waterlily` does not take
 effect, the compositor scenarios are written as `skipped` with
 `waterlily workload unavailable: <reason>` instead of measuring ambient
 damage for a paced-workload baseline. An animation that is already running is
@@ -123,7 +124,7 @@ recording switched it on, whether or not the benchmark then started.
 | `frame_cadence` | Observed swap returns or render starts | `cadence_hz`, `interval_{avg,p50,p95,p99}_ms`, `interval_samples` | Adjacent measured frames |
 | `swap_duration` | Time inside X11 swap calls | `swap_{avg,p50,p95,p99}_ms`, `swap_samples` | Successful swaps within measured frames |
 | `damage_redraw` | damage-area and redraw ratios | `dirty_fraction_avg_percent`, `dirty_regions_avg`, `dirty_region_merges_avg` | `get_metrics` sampled once per second across the benchmark window |
-| `input_latency` | X11 pointer event to swap return | `input_latency_{p50,p95,p99}_ms`, `input_latency_samples` | fresh benchmark samples only |
+| `input_latency` | Pointer dispatch to X11 swap return or Wayland render end | `input_latency_{p50,p95,p99}_ms`, `input_latency_samples` | fresh benchmark samples only |
 | `allocation_steady` | allocation counts in steady-state frame production | `allocs_per_frame`, `frames_observed` | `allocations` counter deltas (requires a jwm built with `--features alloc-counter`) |
 | `multi_monitor` | multi-monitor refresh-rate and mixed-scale behavior | `monitor_count`, `refresh_hz` | `get_monitors` + `get_metrics` |
 | `direct_scanout` | direct-scanout entry/exit stability | `scanout_toggles_per_minute`, `scanout_active_end` | `direct_scanout_count` deltas across the window |
@@ -165,6 +166,14 @@ successful swap consumes the latest pointer or button event once. Rapid
 events can coalesce. An event with no immediate repaint can wait for an
 unrelated frame. Keyboard events, client-side input handling and physical
 scanout are outside the measurement. No estimated vblank delay is added.
+
+On Wayland DRM/KMS, `wayland_pointer_to_render_end` starts when JWM dispatches
+local pointer motion, buttons or scrolling. The next completed compositor
+pass consumes the latest event. The interval ends when the CPU finishes
+issuing draw commands, before KMS submission. Hardware cursor updates and
+direct scanout can bypass the compositor, so an event can wait for a later
+pass. Starting a benchmark, locking the session or pausing the seat clears
+the pending timestamp. The benchmark excludes warm-up samples.
 
 `get_metrics` keeps a separate rolling history of at most 300 samples.
 Read `input_latency_measurement` and `input_latency_samples` before using its

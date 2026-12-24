@@ -195,7 +195,7 @@ pub(super) struct WindowTexture {
     pub(super) corner_radius_override: Option<f32>,
     pub(super) scale: f32,
     pub(super) frame_extents: [u32; 4],
-    pub(super) is_shaped: bool,
+    pub(super) bounding_shape: Option<std::sync::Arc<[crate::core::types::Rect]>>,
     pub(super) anim_scale: f32,
     pub(super) anim_scale_target: f32,
     pub(super) is_urgent: bool,
@@ -223,7 +223,7 @@ pub(super) struct WindowVisualMetadata {
     pub(super) corner_radius_override: Option<f32>,
     pub(super) scale: f32,
     pub(super) frame_extents: [u32; 4],
-    pub(super) is_shaped: bool,
+    pub(super) bounding_shape: Option<std::sync::Arc<[crate::core::types::Rect]>>,
     pub(super) is_urgent: bool,
     pub(super) is_pip: bool,
     pub(super) is_frosted: bool,
@@ -241,7 +241,7 @@ impl Default for WindowVisualMetadata {
             corner_radius_override: None,
             scale: 1.0,
             frame_extents: [0; 4],
-            is_shaped: false,
+            bounding_shape: None,
             is_urgent: false,
             is_pip: false,
             is_frosted: false,
@@ -261,7 +261,7 @@ impl From<&WindowTexture> for WindowVisualMetadata {
             corner_radius_override: window.corner_radius_override,
             scale: window.scale,
             frame_extents: window.frame_extents,
-            is_shaped: window.is_shaped,
+            bounding_shape: window.bounding_shape.clone(),
             is_urgent: window.is_urgent,
             is_pip: window.is_pip,
             is_frosted: window.is_frosted,
@@ -280,7 +280,7 @@ impl WindowVisualMetadata {
         window.corner_radius_override = self.corner_radius_override;
         window.scale = self.scale;
         window.frame_extents = self.frame_extents;
-        window.is_shaped = self.is_shaped;
+        window.bounding_shape.clone_from(&self.bounding_shape);
         window.is_urgent = self.is_urgent;
         window.is_pip = self.is_pip;
         window.is_frosted = self.is_frosted;
@@ -818,38 +818,6 @@ pub(super) struct MagnifierUniforms {
     pub(super) magnifier_radius: Option<glow::UniformLocation>,
     pub(super) magnifier_zoom: Option<glow::UniformLocation>,
     pub(super) colorblind_mode: Option<glow::UniformLocation>,
-}
-
-pub(super) struct WaterlilyUniforms {
-    pub(super) projection: Option<glow::UniformLocation>,
-    pub(super) rect: Option<glow::UniformLocation>,
-    pub(super) texture: Option<glow::UniformLocation>,
-    pub(super) scene_texture: Option<glow::UniformLocation>,
-    pub(super) scene_available: Option<glow::UniformLocation>,
-    pub(super) screen_size: Option<glow::UniformLocation>,
-    pub(super) opacity: Option<glow::UniformLocation>,
-}
-
-/// Uniforms of the volumetric WaterLily ray-marcher (version-2/3 frames).
-pub(super) struct WaterlilyVolumeUniforms {
-    pub(super) projection: Option<glow::UniformLocation>,
-    pub(super) rect: Option<glow::UniformLocation>,
-    pub(super) volume: Option<glow::UniformLocation>,
-    pub(super) occupancy: Option<glow::UniformLocation>,
-    pub(super) material: Option<glow::UniformLocation>,
-    pub(super) material_available: Option<glow::UniformLocation>,
-    pub(super) jelly_geometry: Option<glow::UniformLocation>,
-    pub(super) scene_texture: Option<glow::UniformLocation>,
-    pub(super) scene_available: Option<glow::UniformLocation>,
-    pub(super) screen_size: Option<glow::UniformLocation>,
-    pub(super) opacity: Option<glow::UniformLocation>,
-    pub(super) camera_position: Option<glow::UniformLocation>,
-    pub(super) camera_right: Option<glow::UniformLocation>,
-    pub(super) camera_up: Option<glow::UniformLocation>,
-    pub(super) camera_forward: Option<glow::UniformLocation>,
-    pub(super) tan_half_fov: Option<glow::UniformLocation>,
-    pub(super) box_half_extents: Option<glow::UniformLocation>,
-    pub(super) time: Option<glow::UniformLocation>,
 }
 
 pub(super) struct ParticleUniforms {

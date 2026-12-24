@@ -189,10 +189,9 @@ impl App {
     }
 
     pub(crate) fn remap(&mut self, server: &mut Server) {
-        // xdg-shell requires another configure after unmapping.
+        // xdg-shell requires another configure after unmapping. No policy
+        // window exists yet, so the compositor must initiate this handshake.
         self.client.request(self.surface, 6, &[]);
-        roundtrip(server);
-        server.state.toplevels[&self.window].send_configure();
         roundtrip(server);
         let serial = no_protocol_error(&mut self.client)
             .into_iter()

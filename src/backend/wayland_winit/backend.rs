@@ -58,7 +58,6 @@ pub struct WaylandWinitBackend {
     input_ops: wayland_dummy_ops::SharedInputOps,
     key_ops: wayland_key_ops::BindingAwareKeyOps,
     cursor_provider: Box<dyn CursorProvider>,
-    color_allocator: Box<dyn ColorAllocator>,
 
     // NOTE: Field drop order matters.
     // On some EGL stacks (notably NVIDIA + egl-wayland), the EGL display drop path may call
@@ -142,7 +141,7 @@ impl WaylandWinitBackend {
             state.note_locked_frame_presented(&output_name, epoch);
         }
 
-        frame.presented(&self.output, &self.shared, &mut self.scene.panel);
+        frame.presented(&self.output, state, &mut self.scene.panel);
         self.needs_render = false;
         state.needs_redraw = false;
         state.request_client_flush();
@@ -244,7 +243,6 @@ impl WaylandWinitBackend {
             input_ops,
             key_ops,
             cursor_provider: Box::new(wayland_dummy_ops::DummyCursorProvider),
-            color_allocator: Box::new(wayland_dummy_ops::DummyColorAllocator),
         };
 
         // We render our own cursor; hide host cursor.
@@ -255,7 +253,15 @@ impl WaylandWinitBackend {
 }
 
 impl CompositorBenchmark for WaylandWinitBackend {}
-impl BackendDiagnostics for WaylandWinitBackend {}
+impl BackendDiagnostics for WaylandWinitBackend {
+    fn compositor_xwayland_status(&self) -> Option<crate::backend::api::XWaylandStatus> {
+        Some(self.state.borrow().xwayland_status())
+    }
+
+    fn compositor_protocol_bind_counts(&self) -> Vec<crate::backend::api::ProtocolBindStatus> {
+        self.state.borrow().protocol_bind_counts_snapshot()
+    }
+}
 impl CompositorControl for WaylandWinitBackend {}
 impl CompositorMedia for WaylandWinitBackend {
     fn take_screenshot_to_file(&mut self, path: &std::path::Path) -> Result<bool, BackendError> {
@@ -466,6 +472,10 @@ impl CompositorWorkspaceEffects for WaylandWinitBackend {
     }
 }
 impl CompositorWindowEffects for WaylandWinitBackend {
+    fn compositor_window_covers_point(&self, window: WindowId, x: i32, y: i32) -> bool {
+        self.state.borrow().window_covers_point(window, x, y)
+    }
+
     fn compositor_set_mouse_position(&mut self, x: f32, y: f32) {
         if self.scene.expose.hover(x, y) {
             self.request_render();
@@ -613,8 +623,10 @@ impl Backend for WaylandWinitBackend {
     }
 
     fn color_allocator(&mut self) -> &mut dyn ColorAllocator {
-        &mut *self.color_allocator
+        &mut self.state.get_mut().native_colors
     }
+
+    crate::backend::wayland::properties::delegate_desktop_properties!(get_mut);
 
     fn on_focused_client_changed(&mut self, win: Option<WindowId>) -> Result<(), BackendError> {
         self.state.focused_client_changed(win);

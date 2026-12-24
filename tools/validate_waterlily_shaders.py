@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE = (
-    ROOT / "src/backend/x11/compositor/common/waterlily_shader.rs"
+    ROOT / "src/backend/compositor_common/waterlily_gl/waterlily_shader.rs"
 )
 JELLY_SOURCE = DEFAULT_SOURCE.with_name("jelly_shader.rs")
 JELLY_SHADER_NAMES = (

@@ -2168,6 +2168,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) struct DisplaySpyBackend {
+        pub(crate) bounding_shape: Option<(WindowId, Vec<crate::core::types::Rect>)>,
         pub(crate) eva_overlay_supported: bool,
         pub(crate) eva_visible_outputs: Option<Vec<u64>>,
         pub(crate) clipboard_receipts: Vec<crate::backend::clipboard_offer::ClipboardReceipt>,
@@ -2186,6 +2187,7 @@ pub(crate) mod test_support {
     impl DisplaySpyBackend {
         pub(crate) fn new(outputs: Vec<OutputInfo>) -> Self {
             Self {
+                bounding_shape: None,
                 eva_overlay_supported: false,
                 eva_visible_outputs: None,
                 clipboard_receipts: Vec::new(),
@@ -2235,7 +2237,13 @@ pub(crate) mod test_support {
             self.shade_pushes.push(shades.to_vec());
         }
     }
-    impl CompositorWindowEffects for DisplaySpyBackend {}
+    impl CompositorWindowEffects for DisplaySpyBackend {
+        fn compositor_window_covers_point(&self, window: WindowId, x: i32, y: i32) -> bool {
+            self.bounding_shape.as_ref().is_none_or(|(id, rects)| {
+                *id != window || rects.iter().any(|rect| rect.contains_point(x, y))
+            })
+        }
+    }
     impl CompositorAnnotation for DisplaySpyBackend {}
     impl DisplayControl for DisplaySpyBackend {}
     impl RenderScheduler for DisplaySpyBackend {

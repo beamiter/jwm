@@ -32,6 +32,10 @@ use smithay::reexports::wayland_server::{
 use smithay::utils::Transform;
 
 use crate::backend::api::OutputConfigChange;
+#[cfg(any(test, feature = "backend-wayland-udev"))]
+use crate::backend::api::OutputPlacement;
+#[cfg(any(test, feature = "backend-wayland-udev"))]
+use crate::backend::error::BackendError;
 use crate::backend::wayland::state::JwmWaylandState;
 use crate::sync_ext::MutexExt;
 
@@ -847,6 +851,38 @@ fn output_extent_is_supported(position: (i32, i32), mode_size: (i32, i32)) -> bo
             .is_some_and(|right| right <= MAX_FRAMEBUFFER_EXTENT)
         && y.checked_add(height)
             .is_some_and(|bottom| bottom <= MAX_FRAMEBUFFER_EXTENT)
+}
+
+/// Position edits never implicitly enable a soft-disabled output or change
+/// a mode, DPMS, scale, transform or adaptive sync preference.
+#[cfg(any(test, feature = "backend-wayland-udev"))]
+pub(super) fn position_changes(
+    layout: &[OutputPlacement],
+    active: &[OutputPlacement],
+) -> Result<Vec<OutputConfigChange>, BackendError> {
+    OutputPlacement::validate(layout, active)?;
+    let mut changes = Vec::new();
+    for entry in layout {
+        let position = (entry.x, entry.y);
+        if !output_extent_is_supported(position, (entry.width, entry.height)) {
+            return Err(BackendError::Message(format!(
+                "Position of {} exceeds the compositor framebuffer limit",
+                entry.name
+            )));
+        }
+        if !active.contains(entry) {
+            changes.push(OutputConfigChange {
+                name: entry.name.clone(),
+                enabled: true,
+                position: Some(position),
+                mode: None,
+                transform: None,
+                scale: None,
+                adaptive_sync: None,
+            });
+        }
+    }
+    Ok(changes)
 }
 
 /// Project the physical framebuffer envelope after a configuration without
@@ -1951,6 +1987,64 @@ mod tests {
         let cur = mode(1920, 1080, 60_000);
         assert!(mode_is_change(Some(cur), (2560, 1440, 60_000)));
         assert!(mode_is_change(Some(cur), (2560, 1440, 0)));
+    }
+
+    #[test]
+    fn local_layout_moves_only_changed_enabled_outputs_and_preserves_their_modes() {
+        use super::{OutputPlacement, position_changes};
+        let active = [
+            OutputPlacement {
+                name: "DP-1".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            OutputPlacement {
+                name: "DP-2".into(),
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+        ];
+        let mut requested = active.clone();
+        assert!(position_changes(&requested, &active).unwrap().is_empty());
+        requested[0].y = 180;
+        let changes = position_changes(&requested, &active).unwrap();
+        assert_eq!(changes.len(), 1);
+        let change = &changes[0];
+        assert_eq!(change.name, "DP-1");
+        assert_eq!(change.position, Some((0, 180)));
+        assert!(change.enabled);
+        assert!(
+            change.mode.is_none()
+                && change.scale.is_none()
+                && change.transform.is_none()
+                && change.adaptive_sync.is_none()
+        );
+        let topology = [
+            ("DP-1".into(), (0, 0), (1920, 1080)),
+            ("DP-2".into(), (1920, 0), (2560, 1440)),
+        ];
+        assert_eq!(
+            proposed_output_framebuffer_size(&topology, &changes).unwrap(),
+            (4480, 1440)
+        );
+
+        requested[0].x = 2560;
+        requested[1].x = 0;
+        let changes = position_changes(&requested, &active).unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(
+            proposed_output_framebuffer_size(&topology, &changes).unwrap(),
+            (4480, 1440)
+        );
+
+        // The panel may stay open across removal or disabling of DP-2.
+        assert!(position_changes(&requested, &active[..1]).is_err());
+        requested[0].x = 32768;
+        assert!(position_changes(&requested, &active).is_err());
     }
 
     #[test]

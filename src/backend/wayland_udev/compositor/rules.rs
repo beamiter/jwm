@@ -5,6 +5,9 @@
 // ---------------------------------------------------------------------------
 
 use super::*;
+use crate::backend::compositor_common::border_style::{
+    CLOCK_GLASS, is_status_bar_class, shell_owns_backdrop,
+};
 use crate::backend::compositor_common::rules as common_rules;
 
 // BlurQuality is defined in super (mod.rs)
@@ -28,42 +31,10 @@ pub(crate) fn status_bar_frost_strength(
     status_bar_name: &str,
     class_name: &str,
 ) -> Option<f32> {
-    if !blur_status_bar || status_bar_name.is_empty() {
-        return None;
-    }
-    if class_name == status_bar_name || class_name.contains(status_bar_name) {
-        Some(1.0)
-    } else {
-        None
-    }
+    (blur_status_bar && is_status_bar_class(class_name, status_bar_name)).then_some(1.0)
 }
 
-/// Kawase depth for the single global blur pass.
-///
-/// `blur_strength` is the cost dial for client backdrop blur, while a status
-/// bar frosted through `blur_status_bar` is chrome the glass theme owns and
-/// `frosted_glass_strength` is that theme's dial (X11 swaps the two outright
-/// for frosted windows). `compute_max_visible_blur_quality` already keeps the
-/// pass at Full while such a bar is up; without this, a low `blur_strength`
-/// still left the bar's frost reading as flat alpha at that quality.
-///
-/// Taking the deeper of the two never shallows the pass a client asked for.
-///
-/// A floor sits under both. The bar is the one frosted surface that is up all
-/// the time, so a two-level chain on it is the single most visible place the
-/// frost can read as flat alpha instead of glass; four levels is where the
-/// Kawase footprint stops resolving the wallpaper behind it.
-pub(crate) fn frosted_blur_strength(
-    blur_strength: u32,
-    frosted_glass_strength: u32,
-    status_bar_frosted: bool,
-    quality: BlurQuality,
-) -> u32 {
-    if status_bar_frosted && matches!(quality, BlurQuality::Full) {
-        return blur_strength.max(frosted_glass_strength).max(4);
-    }
-    blur_strength
-}
+use common_rules::frosted_blur_strength;
 
 /// Effective backdrop-blur strength for a window, or `None` when it composites
 /// against the unfiltered desktop.
@@ -209,66 +180,79 @@ impl WaylandCompositor {
     pub(crate) fn status_bar_frosted(&self) -> bool {
         let cfg = crate::config::CONFIG.load();
         let bar_name = cfg.status_bar_name();
-        !bar_name.is_empty()
-            && self.windows.values().any(|win| {
-                win.is_frosted && (win.class_name == bar_name || win.class_name.contains(bar_name))
-            })
+        self.windows.values().any(|win| {
+            win.is_frosted
+                && is_status_bar_class(&win.class_name, bar_name)
+                && !shell_owns_backdrop(
+                    cfg.desktop_shell_enabled() || win.is_shell_layer,
+                    win.has_alpha,
+                    &win.class_name,
+                    bar_name,
+                )
+                && !Self::class_matches_exclude(&win.class_name, &self.blur_exclude)
+        })
     }
 
     /// Backdrop-blur strength for one window of this frame's scene, with the
     /// exclusion list and the large-overlay guard resolved against live state.
     pub(crate) fn window_backdrop_blur_strength(
         &self,
+        id: u64,
         window: &WindowState,
         w: u32,
         h: u32,
     ) -> Option<f32> {
+        let clock_glass = window.has_alpha && window.class_name == CLOCK_GLASS;
+        if !window.is_frosted && !clock_glass && !window.opacity_override.is_some_and(|o| o < 1.0) {
+            return None;
+        }
+        let cfg = crate::config::CONFIG.load();
+        if shell_owns_backdrop(
+            cfg.desktop_shell_enabled() || window.is_shell_layer,
+            window.has_alpha,
+            &window.class_name,
+            cfg.status_bar_name(),
+        ) {
+            return None;
+        }
         let blur_excluded = !window.class_name.is_empty()
             && Self::class_matches_exclude(&window.class_name, &self.blur_exclude);
         // "Large" = at least 80% of a single monitor in both dimensions, the
         // same threshold X11 applies to override-redirect RGBA windows.
         let large_alpha_overlay = window.has_alpha
-            && self
-                .monitors
-                .iter()
-                .any(|&(_, _, _, mon_w, mon_h, _)| w >= mon_w * 4 / 5 && h >= mon_h * 4 / 5);
+            && self.is_unmanaged_overlay(id)
+            && self.monitors.iter().any(|&(_, _, _, mon_w, mon_h, _)| {
+                u64::from(w) >= u64::from(mon_w) * 4 / 5 && u64::from(h) >= u64::from(mon_h) * 4 / 5
+            });
         backdrop_blur_strength(
-            window.is_frosted,
-            window.frosted_strength,
+            window.is_frosted || clock_glass,
+            if window.is_frosted {
+                window.frosted_strength
+            } else {
+                1.0
+            },
             window.opacity_override,
             blur_excluded,
             large_alpha_overlay,
         )
     }
 
-    /// Re-apply frosted membership after `blur_status_bar` / rules hot-reload.
-    pub(crate) fn reapply_frosted_rules(&mut self) {
-        let classes: Vec<(u64, String)> = self
+    /// Re-evaluate existing clients on reload. Class equality is a fast
+    /// path only between configuration changes. Include detached Dock entries.
+    pub(super) fn reapply_window_rules(&mut self) {
+        let clients: Vec<_> = self
             .windows
             .iter()
-            .map(|(&id, win)| (id, win.class_name.clone()))
+            .map(|(&id, window)| (id, window.class_name.clone(), window.is_shell_layer))
+            .chain(
+                self.minimized_window_metadata
+                    .iter()
+                    .filter(|(id, _)| !self.windows.contains_key(id))
+                    .map(|(&id, metadata)| (id, metadata.class_name.clone(), false)),
+            )
             .collect();
-        for (id, class_name) in classes {
-            let (is_frosted, strength) = self.resolve_frosted_for_class(&class_name);
-            if let Some(win) = self.windows.get_mut(&id) {
-                if win.is_frosted != is_frosted || (win.frosted_strength - strength).abs() > 1e-6 {
-                    win.is_frosted = is_frosted;
-                    win.frosted_strength = strength;
-                    self.needs_render = true;
-                }
-            }
-        }
-        let minimized: Vec<(u64, String)> = self
-            .minimized_window_metadata
-            .iter()
-            .map(|(&id, metadata)| (id, metadata.class_name.clone()))
-            .collect();
-        for (id, class_name) in minimized {
-            let (is_frosted, strength) = self.resolve_frosted_for_class(&class_name);
-            if let Some(metadata) = self.minimized_window_metadata.get_mut(&id) {
-                metadata.is_frosted = is_frosted;
-                metadata.frosted_strength = strength;
-            }
+        for (id, class, shell_layer) in clients {
+            self.apply_window_rules(id, &class, shell_layer);
         }
     }
 
@@ -430,8 +414,7 @@ impl WaylandCompositor {
                 .iter()
                 .find(|&&(pid, _, _)| pid == id)
             {
-                total_disp +=
-                    u64::from((x - px).unsigned_abs()) + u64::from((y - py).unsigned_abs());
+                total_disp += u64::from(x.abs_diff(px)) + u64::from(y.abs_diff(py));
             }
         }
 
@@ -524,102 +507,54 @@ impl WaylandCompositor {
     // Adaptive blur quality
     // -----------------------------------------------------------------------
 
-    /// Compute the effective blur quality for the screen-wide blur pass.
-    ///
-    /// The Wayland backend runs a single global dual-Kawase pass (unlike the
-    /// X11 backend, which blurs per-window), so quality is computed globally:
-    /// - When `blur_quality_auto` is off, the user's `blur_quality` is used as-is.
-    /// - When on, sustained render cost can reduce quality *below* that baseline, but
-    ///   never raise it above (auto may only reduce cost, never add it).
-    pub(crate) fn compute_global_blur_quality(&self) -> BlurQuality {
-        if !self.blur_quality_auto {
-            return self.blur_quality;
-        }
-
-        Self::more_reduced_blur_quality(self.blur_budget.global(), self.blur_quality)
-    }
-
-    /// Per-window blur quality (mirrors X11's `compute_window_blur_quality`).
-    ///
-    /// Wayland still runs ONE global blur pass per frame, but this lets us pick
-    /// quality based on the most-demanding visible frosted window (focused +
-    /// onscreen wins). Caller should `max` across visible frosted windows.
-    pub(crate) fn compute_window_blur_quality(
+    /// Resolve the same filter depth for the desktop cache and a fresh
+    /// backdrop. Windows on different heads can require different depths.
+    pub(super) fn window_blur_levels(
         &self,
-        class_name: &str,
-        x: i32,
-        y: i32,
-        w: u32,
-        h: u32,
+        window: &WindowState,
+        (x, y, w, h): (i32, i32, u32, u32),
         is_focused: bool,
-    ) -> BlurQuality {
-        if !self.blur_quality_auto {
-            return self.blur_quality;
-        }
-        let max_quality = self.blur_quality;
-
-        // Status bar chrome must keep steady-state frost. Adaptive mode may
-        // reduce quality for ordinary clients under GPU load; chrome sitting
-        // over the wallpaper must not flash plain translucent alpha.
-        let cfg = crate::config::CONFIG.load();
-        let status_bar_name = cfg.status_bar_name();
-        if !status_bar_name.is_empty()
-            && (class_name == status_bar_name || class_name.contains(status_bar_name))
-        {
-            // Match X11: adaptive downgrades must not flash chrome as plain alpha.
-            return BlurQuality::Full;
-        }
-
-        // Per-monitor override (precedence over GPU load).
-        let monitor_id = self.find_window_monitor_id(x, y, w, h);
-        if let Some(&override_quality) = self.blur_quality_by_monitor.get(&monitor_id) {
-            return BlurQuality::min(override_quality, max_quality);
-        }
-
-        let is_onscreen = i64::from(x) + i64::from(w) > 0
-            && i64::from(y) + i64::from(h) > 0
-            && i64::from(x) < i64::from(self.screen_w)
-            && i64::from(y) < i64::from(self.screen_h);
-
-        self.blur_budget
-            .window(is_focused, is_onscreen, max_quality)
-    }
-
-    /// Compute the highest blur quality needed across all visible frosted
-    /// windows. Used to pick blur levels for the single global blur pass:
-    /// the focused/onscreen frosted window drives quality, off-screen and
-    /// unfocused frosted windows do not pull it down.
-    pub(crate) fn compute_max_visible_blur_quality(
-        &self,
-        visible_scene: &[(u64, i32, i32, u32, u32)],
-        focused: Option<u64>,
-    ) -> BlurQuality {
-        let mut best: Option<BlurQuality> = None;
-        for &(win_id, x, y, w, h) in visible_scene {
-            let win = match self.windows.get(&win_id) {
-                Some(w) => w,
-                None => continue,
-            };
-            if !win.is_frosted {
-                continue;
-            }
-            let is_focused = focused == Some(win_id);
-            let q = self.compute_window_blur_quality(&win.class_name, x, y, w, h, is_focused);
-            best = Some(match best {
-                Some(prev) => BlurQuality::max(prev, q),
-                None => q,
-            });
-        }
-        best.unwrap_or_else(|| self.compute_global_blur_quality())
+        is_status_bar: bool,
+    ) -> usize {
+        let monitor = self.find_window_monitor_id(x, y, w, h);
+        let quality = if !self.blur_quality_auto {
+            self.blur_quality
+        } else if window.is_frosted || is_status_bar || window.class_name == CLOCK_GLASS {
+            // Keep explicit frost stable during workspace animations.
+            BlurQuality::Full
+        } else if let Some(&cap) = self.blur_quality_by_monitor.get(&monitor) {
+            Self::more_reduced_blur_quality(cap, self.blur_quality)
+        } else {
+            let visible = i64::from(x) + i64::from(w) > 0
+                && i64::from(y) + i64::from(h) > 0
+                && i64::from(x) < i64::from(self.screen_w)
+                && i64::from(y) < i64::from(self.screen_h);
+            self.blur_budget
+                .window(is_focused, visible, self.blur_quality)
+        };
+        let strength = if window.is_frosted && !is_status_bar {
+            self.frosted_glass_strength
+        } else {
+            let depth = self
+                .monitor_refresh_rates
+                .get(&monitor)
+                .filter(|&&hz| hz > 0)
+                .and_then(|&hz| Self::blur_strength_for_hz(&self.blur_strength_by_hz, hz))
+                .unwrap_or(self.blur_strength);
+            frosted_blur_strength(depth, self.frosted_glass_strength, is_status_bar, quality)
+        };
+        common_rules::blur_levels_for_quality(strength, quality, self.blur_fbos.len())
     }
 
     /// Find which monitor a window belongs to. Picks the monitor with the
     /// largest rectangular overlap area — handles the case where a window
     /// straddles two monitors and most of its area is on one while its center
     /// is on the other. Falls back to center-point containment when no
-    /// overlap (window fully off-screen), then to 0 (primary).
+    /// overlap (window fully off-screen), then to the first active output.
     fn find_window_monitor_id(&self, x: i32, y: i32, w: u32, h: u32) -> u32 {
-        Self::monitor_id_by_overlap(&self.monitors, x, y, w, h).unwrap_or(0)
+        Self::monitor_id_by_overlap(&self.monitors, x, y, w, h)
+            .or_else(|| self.monitors.first().map(|m| m.0))
+            .unwrap_or(0)
     }
 
     pub(crate) fn monitor_id_by_overlap(
@@ -629,33 +564,13 @@ impl WaylandCompositor {
         w: u32,
         h: u32,
     ) -> Option<u32> {
-        if monitors.is_empty() {
-            return None;
-        }
-        let wx2 = x + w as i32;
-        let wy2 = y + h as i32;
-        let mut best: Option<(u32, i64)> = None;
-        for &(id, mx, my, mw, mh, _) in monitors {
-            let mx2 = mx + mw as i32;
-            let my2 = my + mh as i32;
-            let ix = (wx2.min(mx2) - x.max(mx)).max(0) as i64;
-            let iy = (wy2.min(my2) - y.max(my)).max(0) as i64;
-            let area = ix * iy;
-            if area > 0 && best.map_or(true, |(_, ba)| area > ba) {
-                best = Some((id, area));
-            }
-        }
-        if let Some((id, _)) = best {
-            return Some(id);
-        }
-        let cx = x + w as i32 / 2;
-        let cy = y + h as i32 / 2;
-        for &(id, mx, my, mw, mh, _) in monitors {
-            if cx >= mx && cx < mx + mw as i32 && cy >= my && cy < my + mh as i32 {
-                return Some(id);
-            }
-        }
-        None
+        common_rules::monitor_for_rectangles(
+            monitors.iter().map(|&(id, x, y, w, h, _)| (id, x, y, w, h)),
+            x,
+            y,
+            w,
+            h,
+        )
     }
 
     /// Return the more aggressively reduced of two qualities
@@ -673,84 +588,20 @@ impl WaylandCompositor {
     /// Format: "primary:Full,secondary:Reduced,tertiary:Minimal"
     /// Monitor names map to indices: primary=0, secondary=1, tertiary=2, etc.
     pub(crate) fn parse_blur_quality_by_monitor(s: &str) -> HashMap<u32, BlurQuality> {
-        let mut map = HashMap::new();
-
-        if s.is_empty() {
-            return map;
-        }
-
-        for entry in s.split(',') {
-            let entry = entry.trim();
-            if let Some((name, quality_str)) = entry.split_once(':') {
-                let mon_id = match name.trim().to_lowercase().as_str() {
-                    "primary" => 0u32,
-                    "secondary" => 1,
-                    "tertiary" => 2,
-                    "quaternary" => 3,
-                    other => other.parse::<u32>().unwrap_or(0),
-                };
-
-                let quality = match quality_str.trim().to_lowercase().as_str() {
-                    "full" => BlurQuality::Full,
-                    "reduced" => BlurQuality::Reduced,
-                    "minimal" => BlurQuality::Minimal,
-                    _ => BlurQuality::Full,
-                };
-
-                map.insert(mon_id, quality);
-            }
-        }
-
-        map
+        common_rules::parse_blur_quality_by_monitor(s)
     }
 
-    /// Parse dynamic blur strength by monitor Hz from config string.
-    /// Format: "60:2,144:3,240:4"
-    /// Returns Vec<(hz, strength)> sorted by Hz ascending.
     pub(crate) fn parse_blur_strength_by_hz(s: &str) -> Vec<(u32, u32)> {
-        let mut result = Vec::new();
-
-        if s.is_empty() {
-            return result;
-        }
-
-        for entry in s.split(',') {
-            let entry = entry.trim();
-            if let Some((hz_str, strength_str)) = entry.split_once(':') {
-                if let (Ok(hz), Ok(strength)) = (
-                    hz_str.trim().parse::<u32>(),
-                    strength_str.trim().parse::<u32>(),
-                ) {
-                    result.push((hz, strength));
-                }
-            }
-        }
-
-        result.sort_by_key(|&(hz, _)| hz);
-        result
+        common_rules::parse_blur_strength_by_hz(s)
     }
 
-    /// Find the configured blur strength for a refresh rate: exact match, else
-    /// the closest entry below `hz`, else the lowest entry. `table` is sorted
-    /// ascending by `parse_blur_strength_by_hz`. Mirrors the X11 backend lookup.
     pub(crate) fn blur_strength_for_hz(table: &[(u32, u32)], hz: u32) -> Option<u32> {
-        if table.is_empty() {
-            return None;
-        }
-        for (i, &(config_hz, strength)) in table.iter().enumerate() {
-            if config_hz == hz {
-                return Some(strength);
-            }
-            if config_hz > hz {
-                return Some(if i > 0 { table[i - 1].1 } else { strength });
-            }
-        }
-        table.last().map(|p| p.1)
+        common_rules::blur_strength_for_hz(table, hz)
     }
 
-    // A single blur pass follows the fastest head. Keep per-output entries
-    // intact, especially when monitor zero is the slower one.
-    fn apply_dynamic_blur_strength(&mut self, primary_hz: u32) {
+    // Report a default for windows without monitor metadata. Retain all
+    // rates so the renderer can use the actual overlapping output.
+    pub(super) fn apply_dynamic_blur_strength(&mut self, primary_hz: u32) {
         if let Some(strength) = Self::blur_strength_for_hz(&self.blur_strength_by_hz, primary_hz) {
             if strength != self.blur_strength {
                 log::info!(
@@ -765,15 +616,8 @@ impl WaylandCompositor {
         }
     }
 
-    /// Record per-monitor refresh rates and pick blur strength from the highest
-    /// Hz across the live output list.
-    ///
-    /// Why max-Hz: Wayland blur is a single screen-wide dual-Kawase pass shared
-    /// by every monitor (see [[project_wayland_effect_gaps]]), so we cannot
-    /// vary strength per-output the way X11 does. Picking max means the
-    /// highest-Hz display gets a strength that fits its frame budget; lower-Hz
-    /// outputs simply use that same blur — never a quality regression on the
-    /// fast display, never a frame-time blow-up on the slow one.
+    /// The fastest active head determines the frame budget and fallback
+    /// depth. Each visible window uses the refresh rate of its own head.
     pub(crate) fn apply_per_monitor_refresh_rates(&mut self, hz_pairs: &[(u32, u32)]) {
         self.monitor_refresh_rates.clear();
         for &(id, hz) in hz_pairs {

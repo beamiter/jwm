@@ -23,6 +23,42 @@ def snapshot(session, primary_frames, *generations):
     return dict(outputs=outputs, presentation_timing=dict(outputs=rows, session_started_ns=session))
 
 
+class DesktopTests(unittest.TestCase):
+    def test_pointer_requires_a_fresh_sample_with_the_wayland_clock(self):
+        before = dict(input_latency_measurement="wayland_pointer_to_render_end",
+                      input_latency_samples=1)
+        after = dict(before, input_latency_samples=3, input_latency_p50_ms=2,
+                     input_latency_p95_ms=4, input_latency_p99_ms=5)
+        self.assertEqual(KMS.validate_pointer_timing(before, after)["samples"], 3)
+        for invalid in (dict(input_latency_samples=1), dict(input_latency_p99_ms=3),
+                        dict(input_latency_measurement="x11_pointer_to_swap_return"),
+                        dict(input_latency_p50_ms=float("nan"))):
+            with self.assertRaises(RuntimeError):
+                KMS.validate_pointer_timing(before, dict(after, **invalid))
+
+    def test_panel_requires_matching_policy_and_kms_positions_after_cancel(self):
+        data = {}
+        rates = [74993, 59870]
+        for phase, xy in [("swapped", [(1280, 0), (0, 0)]),
+                          ("restored", [(0, 0), (1024, 0)]),
+                          ("vertical", [(0, 768), (0, 0)]),
+                          ("cancelled", [(0, 768), (0, 0)])]:
+            heads, monitors = [], []
+            for i, (x, y) in enumerate(xy):
+                name = f"Virtual-{i + 1}"
+                w, h = [KMS.PRIMARY, KMS.SECONDARY][i]
+                heads.append(dict(name=name, scale=1.0, refresh_mhz=rates[i],
+                                  geometry=dict(x=x, y=y, width=w, height=h)))
+                monitors.append(dict(name=name, x=x, y=y, w=w, h=h))
+            data["panel_" + phase] = dict(wayland_status=dict(outputs=heads))
+            data["monitors_" + phase] = dict(data=monitors[::-1])
+        result = KMS.validate_panel_layout(data.__getitem__, rates)
+        self.assertEqual(result["cancelled"], result["vertical"])
+        data["monitors_cancelled"]["data"][1]["y"] = 0
+        with self.assertRaisesRegex(RuntimeError, "cancelled inconsistent geometry"):
+            KMS.validate_panel_layout(data.__getitem__, rates)
+
+
 class HotplugTests(unittest.TestCase):
     def setUp(self):
         self.data = dict(small=snapshot(100, 8, 1, 2), unplugged=snapshot(100, 9, 1),
@@ -190,6 +226,22 @@ class VTTests(unittest.TestCase):
     def test_fresh_session_and_frames(self):
         result = KMS.validate_vt(self.data, True)
         self.assertEqual(result["primary_completed_after_resume"], [1, 12])
+
+    def test_input_must_discover_devices_before_another_physical_event(self):
+        def reply(**runtime):
+            return {"success": True, "data": {"runtime": runtime}}
+        devices = [{"identifier": "keyboard"}, {"identifier": "pointer"}]
+        cases = dict(before_vt_inputs=reply(active=True, devices=devices),
+                     after_vt_inputs=reply(active=True, devices=devices[::-1]),
+                     paused_gesture=reply(provider="libinput", state="suspended",
+                                          session_active=False, operational=False))
+        self.assertEqual(KMS.validate_vt_inputs(cases.__getitem__), 2)
+        cases["after_vt_inputs"]["data"]["runtime"]["devices"] = []
+        with self.assertRaisesRegex(RuntimeError, "input devices missing"):
+            KMS.validate_vt_inputs(cases.__getitem__)
+        cases["paused_gesture"]["data"]["runtime"]["session_active"] = True
+        with self.assertRaisesRegex(RuntimeError, "suspended input"):
+            KMS.validate_vt_inputs(cases.__getitem__)
 
     def test_switch_without_new_session_or_generation_fails(self):
         for bad in (snapshot(100, 31, 3, 4), snapshot(200, 1, 3, 2), snapshot(200, 1, 1, 4)):

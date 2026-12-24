@@ -286,6 +286,39 @@ impl<T> X11WindowResourceOps for T
 where
     T: Connection + RequestConnection,
 {
+    fn watch_bounding_shape(&self, window: u32) -> Option<Vec<crate::core::types::Rect>> {
+        use x11rb::protocol::shape::{ConnectionExt as _, SK};
+        self.shape_select_input(window, true).ok()?;
+        if !self
+            .shape_query_extents(window)
+            .ok()?
+            .reply()
+            .ok()?
+            .bounding_shaped
+        {
+            return None;
+        }
+        let reply = self
+            .shape_get_rectangles(window, SK::BOUNDING)
+            .ok()?
+            .reply()
+            .ok()?;
+        Some(
+            reply
+                .rectangles
+                .iter()
+                .map(|r| {
+                    crate::core::types::Rect::new(
+                        r.x.into(),
+                        r.y.into(),
+                        r.width.into(),
+                        r.height.into(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
     fn destroy_window_resource(&self, window: u32) -> Result<(), String> {
         self.destroy_window(window)
             .map(|_| ())
@@ -594,7 +627,9 @@ where
 #[cfg(test)]
 mod parity_tests {
     use super::*;
-    use crate::backend::x11::compositor_common::x11_bootstrap::verify_overlay_input_shape;
+    use crate::backend::x11::compositor_common::{
+        verify_client_bounding_shape, verify_overlay_input_shape,
+    };
     use x11rb::protocol::shape::{ConnectionExt as _, SK};
 
     #[test]
@@ -604,6 +639,7 @@ mod parity_tests {
         let (connection, screen) = x11rb::connect(Some(display)).unwrap();
         let root = connection.setup().roots[screen].root;
         connection.query_composite_version().unwrap();
+        verify_client_bounding_shape(&connection, display);
         let overlay = X11BootstrapOps::get_overlay_window(&connection, root).unwrap();
         verify_overlay_input_shape(&connection, overlay, || {
             connection

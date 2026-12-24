@@ -120,6 +120,29 @@ pub(crate) fn axis<B: InputBackend>(
         _ => ScrollSource::Wheel,
     };
     let pointer = state.seat.get_pointer();
+    // Input regions, menus or candidates can change under a stationary
+    // pointer. Re-evaluate before a scroll starts. Keep an implicit grab
+    // intact and let the route tracker terminate any displaced sequence.
+    if mode == ScrollMode::Client
+        && let Some(pointer) = pointer.as_ref()
+        && !pointer.is_grabbed()
+    {
+        let location = (x, y).into();
+        let desired = state.contact_focus(location);
+        if pointer.current_focus().as_ref() != desired.as_ref().map(|(surface, _)| surface) {
+            motion(
+                pointer,
+                state,
+                desired,
+                &MotionEvent {
+                    location,
+                    serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+                    time: event.time(),
+                },
+            );
+            pointer.frame(state);
+        }
+    }
     let focus = if mode.belongs_to_wm() {
         None
     } else {
@@ -142,14 +165,31 @@ pub(crate) fn axis<B: InputBackend>(
         time: event.time().millis(),
         ..Default::default()
     };
-    let deliver = state.scroll_routes.route(&mut packet, focus, !native);
+    // Desktop wheel bindings share the WM's detent accumulator. Absence of
+    // pointer focus alone is insufficient during a grab, a pending enter or
+    // a monitor shade. Never divert a real client's scroll to the desktop.
+    let desktop = mode == ScrollMode::Client
+        && matches!(target, HitTarget::Background { .. })
+        && focus.is_none()
+        && pointer.as_ref().is_some_and(|p| !p.is_grabbed())
+        && state.popup_grab_toplevel.is_none()
+        && !state.session_locked
+        && !state.point_in_monitor_shade((x, y).into())
+        && state.surface_under((x, y).into()).is_none();
+    let deliver = if desktop {
+        state
+            .scroll_routes
+            .route_with_owner(&mut packet, None, !native, true)
+    } else {
+        state.scroll_routes.route(&mut packet, focus, !native)
+    };
     for termination in state.scroll_routes.take_terminations() {
         send_stop(state, termination);
     }
     if !deliver {
         return;
     }
-    if mode.belongs_to_wm() {
+    if mode.belongs_to_wm() || desktop {
         state
             .pending_events
             .lock()

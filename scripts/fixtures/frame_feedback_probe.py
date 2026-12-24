@@ -10,7 +10,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fixtures.daemon_native_log import NativeLogEvidence
 
-MODULE = 'jwm::backend::x11::compositor::frame_sync'
+MODULE = 'jwm::backend::x11_frame_sync'
 DEFAULT_FILTER = 'info,jwm=info,smithay=warn,libseat=warn,drm=warn'
 
 

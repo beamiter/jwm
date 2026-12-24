@@ -98,13 +98,13 @@ impl InputOps for DummyInputOps {
 }
 
 /// Pointer/modifier snapshot a nested backend publishes for
-/// [`SharedInputOps`]: root-relative pointer position and the modifier mask
-/// as JWM `Mods` bits (what `UdevKeyOps::clean_mods` decodes).
+/// [`SharedInputOps`]. The root query combines keyboard modifiers and
+/// physical button holds using the same mask as the DRM backend.
 ///
 /// The pointer is `f64` because that is what the nested backends accumulate
 /// and what `InputOps::get_pointer_position` hands back — `UdevInputOps`
 /// answers from the identical pair of fields, and only `query_pointer_root`
-/// truncates.
+/// rounds down to a pixel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SharedInputSnapshot {
     pub pointer_x: f64,
@@ -147,8 +147,8 @@ impl InputOps for SharedInputOps {
     fn query_pointer_root(&self) -> Result<(i32, i32, u16, u16), BackendError> {
         let snapshot = (self.snapshot)();
         Ok((
-            snapshot.pointer_x as i32,
-            snapshot.pointer_y as i32,
+            snapshot.pointer_x.floor() as i32,
+            snapshot.pointer_y.floor() as i32,
             snapshot.mods,
             0,
         ))
@@ -367,11 +367,13 @@ mod tests {
         };
         let (x, y, mask, _) = ops.query_pointer_root().unwrap();
         // `query_pointer_root` is the integer root query, `UdevInputOps`
-        // truncates the same way, and the sub-pixel position survives on the
+        // rounds down the same way, and the sub-pixel position survives on the
         // float accessor the pointer paths use.
         assert_eq!((x, y), (30, 40));
         assert_eq!(Mods::from_bits_truncate(mask), Mods::ALT | Mods::SHIFT);
         assert_eq!(ops.get_pointer_position().unwrap(), (30.5, 40.5));
+        shared.lock().unwrap().pointer_x = -0.25;
+        assert_eq!(ops.query_pointer_root().unwrap().0, -1);
     }
 
     #[test]

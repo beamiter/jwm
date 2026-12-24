@@ -15,6 +15,7 @@ must expose the same observable behavior through `backend::api`.
 | Pointer warping | Root coordinates must actually move the pointer when the capability is advertised | Real-server root-warp round trips for both transports; X11RB no longer inherits a no-op |
 | Compositor, effects, recording and screenshots | Shared X11 compositor and capability delegation | Shared implementation and existing parity guards; GPU/driver behavior still needs hardware validation |
 | Toast input regions | Replace the overlay INPUT shape, restore click-through on dismissal | Both XCB adapter layers implement the required hook; real-server replacement, clearing, failure and retry checks run for both transports |
+| Client shapes | Apply only the bounding shape to composited pixels. Preserve independent input regions | Both transports read a real client's pre-existing, empty and restored bounding regions in isolated Xvfb tests |
 | Clipboard | Text/PNG, TARGETS, MULTIPLE, TIMESTAMP, INCR, SAVE_TARGETS | XCB rejects empty/multiple-value INCR size headers without indexing an empty list; malformed-transfer drain/recovery regression |
 | Outputs and gamma | RandR monitor and CRTC fallback IDs preserve connector metadata and target the same CRTC | X11RB fallback preserves EDID/HDR metadata and accepts CRTC IDs for gamma; real-server property/gamma fixtures |
 | Cursors, keys, window properties | Shared semantic helpers and complete backend API overrides | Bidirectional method-parity guard for WindowOps, InputOps, PropertyOps, OutputOps, KeyOps, EWMH, colors and cursors |
@@ -35,6 +36,11 @@ and the independent X11RB remote helper are not missing XCB WM features.
 Install the dependencies documented in `CONTRIBUTING.md`, including Xvfb. The
 native tests launch private servers using the existing `IsolatedXvfb` fixture;
 they never inject input into the active desktop and do not require `DISPLAY`.
+
+On a graphical host with Xephyr, `jwm-tool nested-smoke --backend all --json`
+also compares the shared [window policy](compatibility.md#platform-matrix)
+against each available nested Wayland host. The X11 differential still
+checks exact pixel geometry.
 
 ```sh
 cargo fmt --all -- --check

@@ -1,7 +1,7 @@
 //! Standalone source-exact cache checks. Run test-procedural-wallpaper-cache.sh.
 use glow::HasContext;
 use std::ffi::{CString, c_char, c_void};
-#[path = "../src/backend/x11/compositor/procedural_wallpaper_cache.rs"]
+#[path = "../src/backend/compositor_common/celestial/procedural_wallpaper_cache.rs"]
 mod cache;
 unsafe extern "C" {
     fn eglGetPlatformDisplay(

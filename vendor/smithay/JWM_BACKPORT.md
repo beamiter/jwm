@@ -6,6 +6,51 @@ License: MIT, preserved in LICENSE.txt. Package version is unchanged. This tree 
 
 `JWM_BACKPORT.patch` is the complete difference from the base revision (`git diff d33a9c98..` of the vendored tree, excluding these two notes). Applying it to a pristine checkout of the base reproduces this directory.
 
+## Local libinput readiness fix (2026-12-24)
+
+The calloop source checks for queued libinput events before sleeping.
+Seat assignment and VT resume can queue device additions without a new
+kernel input event. The ordinary dispatcher now applies device settings
+and updates the device list before the first key, motion or gesture.
+
+## Local XWM support for shared window policy (2026-12-24)
+
+JWM uses a Wayland surface as its seat target. The X11 parts of keyboard
+enter and leave are factored out so XWayland clients still receive ICCCM
+focus delivery and the focused state. Smithay’s X11 keyboard target uses
+the same helpers.
+
+Optional XWM hooks hand the original state pair, action and source to the
+compositor before the legacy handler collapses them. Additional hooks
+handle taskbar close and root desktop activation requests. The compositor
+advertises the extra atoms it implements and publishes desktop properties,
+viewports and work areas after the XWM handshake. Surface helpers preserve
+independent maximize axes, skip flags, the other WM hints when changing
+urgency, and the distinction between absent and zero toolkit frame extents.
+Removing Motif hints restores the default decorations. The XWM exposes
+the root and expected compositor selection owner so the frame feedback
+worker can verify its independent connection before advertising support.
+The opt-in client close helper checks the current WM_PROTOCOLS property
+before choosing WM_DELETE_WINDOW or the native X11 disconnect fallback.
+The original window-only close API retains its previous behavior.
+
+X11 windows can opt into bounding and input shape changes. The XWM reads
+the server rectangles in window-local logical coordinates and reports real
+SHAPE notifications. A helper mirrors the effective input region to the
+reparenting frame so an X11 parent cannot swallow clicks through a hole.
+JWM owns clipping, hit testing and repaint policy.
+
+After a CPU snapshot is pinned, the compositor may hide a managed client's
+reparenting frame. This preserves the child's Iconic state and both client
+lists. Restoring checks that the child is viewable. A destroyed backing
+Wayland surface can be detached without withdrawing its X11 client.
+
+The wire tests in `src/backend/wayland_udev/lifecycle_tests.rs` in JWM
+exercise delayed surface association, keyboard focus, properties, stacking,
+pager requests, taskbar close and disconnection against an isolated X server.
+Run `scripts/test.sh --lib -- xwm_ delayed_xwayland_association` from JWM
+with Xvfb and Xwayland installed.
+
 ## Local session handoff and mode blob ownership (2026-12-12)
 
 The libseat notifier drains seat events from a dispatch before returning

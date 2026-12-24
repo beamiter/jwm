@@ -51,6 +51,10 @@ pub struct FrameCadence {
 /// return. This is a CPU interval and carries no presentation guarantee.
 pub const X11_POINTER_TO_SWAP_RETURN: &str = "x11_pointer_to_swap_return";
 
+/// Latest local pointer dispatch to completion of the next CPU compositor
+/// pass. KMS submission, page-flip completion and scanout follow later.
+pub const WAYLAND_POINTER_TO_RENDER_END: &str = "wayland_pointer_to_render_end";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LatencyStats {
     #[serde(skip_serializing_if = "Option::is_none")]

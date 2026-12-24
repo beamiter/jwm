@@ -146,6 +146,37 @@ fn keep_selected_parent_tools_visible(
 }
 
 impl Jwm {
+    pub(super) fn client_stack_windows(&self, stack: &[ClientKey]) -> Vec<WindowId> {
+        stack
+            .iter()
+            .filter_map(|&key| self.state.clients.get(key).map(|client| client.win))
+            .collect()
+    }
+
+    /// Keep all mapped clients in the pager list, including parked clients.
+    /// Monitor focus history alone loses layer changes and the order of
+    /// clients on other outputs. XWayland tracks its own XID subsequence.
+    fn publish_restack(
+        &mut self,
+        backend: &mut dyn Backend,
+        ordered: &[WindowId],
+    ) -> Result<(), crate::backend::error::BackendError> {
+        if ordered.is_empty() || !backend.capabilities().supports_client_list {
+            return Ok(());
+        }
+        let raised: Vec<_> = ordered
+            .iter()
+            .filter_map(|&win| self.wintoclient(win))
+            .collect();
+        if let Some(next) =
+            crate::backend::api::restacked_order(&self.state.client_stack_order, &raised)
+        {
+            backend.on_client_stacking_changed(&self.client_stack_windows(&next))?;
+            self.state.client_stack_order = next;
+        }
+        Ok(())
+    }
+
     /// Visual-only closing windows use the same layer order as interactive
     /// clients, without putting them back into the native input stack.
     pub(super) fn monitor_stacking_order(
@@ -258,6 +289,7 @@ impl Jwm {
 
         if need_restack_windows {
             backend.window_ops().restack_windows(&final_bottom_to_top)?;
+            self.publish_restack(backend, &final_bottom_to_top)?;
             self.last_stacking
                 .insert(mon_key, final_bottom_to_top.clone());
         }

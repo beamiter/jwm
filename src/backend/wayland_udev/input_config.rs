@@ -31,21 +31,37 @@ pub(crate) fn status() -> Value {
 }
 
 pub(crate) fn gesture_status() -> Value {
-    let snapshot = status();
-    let count = snapshot["gesture_devices"].as_u64().unwrap_or(0);
+    gesture_snapshot(&status())
+}
+
+fn gesture_snapshot(snapshot: &Value) -> Value {
+    let count = snapshot["gesture_devices"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
     let available = snapshot["available"].as_bool().unwrap_or(false);
     let active = snapshot["active"].as_bool().unwrap_or(false);
-    json!({
-        "available": available,
-        "active": active,
-        "operational": available && active && count > 0,
-        "state": snapshot["state"],
-        "gesture_devices": count,
-        "device_supported": count > 0,
-        "reason": if !active { Some("Input session is inactive") }
-            else if count == 0 { Some("No gesture-capable touchpad is currently present") }
-            else { None },
-    })
+    crate::backend::gesture_status::RuntimeStatus {
+        available,
+        active,
+        state: snapshot["state"]
+            .as_str()
+            .unwrap_or("not_initialized")
+            .into(),
+        provider: "libinput".into(),
+        session_active: available.then_some(active),
+        gesture_devices: count,
+        native_gesture_devices: count,
+        reason: if !active {
+            Some("Input session is inactive".into())
+        } else if count == 0 {
+            Some("No gesture-capable touchpad is currently present".into())
+        } else {
+            None
+        },
+        ..Default::default()
+    }
+    .snapshot()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -526,6 +542,26 @@ impl Drop for InputDevices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gesture_status_distinguishes_native_capacity_from_session_activity() {
+        for (active, devices, operational) in [(false, 1, false), (true, 0, false), (true, 2, true)]
+        {
+            let runtime = gesture_snapshot(&json!({
+                "available": true, "active": active, "gesture_devices": devices,
+                "state": if active { "native_libinput" } else { "suspended" }
+            }));
+            assert_eq!(runtime["provider"], "libinput");
+            assert_eq!(runtime["server_version"], Value::Null);
+            assert_eq!(runtime["session_active"], active);
+            assert_eq!(runtime["native_gesture_devices"], devices);
+            assert_eq!(runtime["fallback_gesture_devices"], 0);
+            assert_eq!(runtime["gesture_devices"], devices);
+            assert_eq!(runtime["device_supported"], devices > 0);
+            assert_eq!(runtime["operational"], operational);
+            assert_eq!(runtime["reason"].is_null(), operational);
+        }
+    }
 
     fn values(value: Value) -> Settings {
         serde_json::from_value(value).unwrap()

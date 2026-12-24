@@ -33,8 +33,6 @@ use std::time::Duration;
 /// State shared by the host callbacks and the policy adapters.
 pub(crate) struct SharedState {
     pub(crate) focused: bool,
-    ime_pointer_regions: Vec<input::ImePointerRegion>,
-    ime_pressed_buttons: HashSet<u32>,
     client_pressed_buttons: HashSet<u32>,
     modal_pressed_buttons: HashSet<u32>,
     /// Physical holds claimed by a configured WM client-button action.
@@ -47,6 +45,8 @@ pub(crate) struct SharedState {
     pointer_x: f64,
     pointer_y: f64,
     mods_state: u16,
+    /// Physical holds survive changes in delivery to clients and modal panels.
+    pointer_buttons: u16,
     /// The WM owns the keyboard while an overlay is up, including releases.
     pub(crate) system_ui_grab_active: bool,
     expose_active: bool,
@@ -78,8 +78,6 @@ impl SharedState {
     pub(crate) fn new() -> Self {
         Self {
             focused: false,
-            ime_pointer_regions: Vec::new(),
-            ime_pressed_buttons: HashSet::new(),
             client_pressed_buttons: HashSet::new(),
             modal_pressed_buttons: HashSet::new(),
             pair_divider: None,
@@ -91,6 +89,7 @@ impl SharedState {
             pointer_x: 0.0,
             pointer_y: 0.0,
             mods_state: 0,
+            pointer_buttons: 0,
             system_ui_grab_active: false,
             expose_active: false,
             panel_active: false,

@@ -2100,6 +2100,38 @@ fn unknown_subscription_topics(topics: &[String]) -> Vec<String> {
 }
 
 impl Jwm {
+    fn input_snapshot_query(&self, name: &str) -> Option<IpcResponse> {
+        let snapshot = match name {
+            "get_gesture_status" | "get_gesture" | "get_gest" => self.query_gesture_status(),
+            "get_inputs" | "get_input_status" => self.query_inputs(),
+            _ => return None,
+        };
+        Some(IpcResponse::ok(Some(snapshot)))
+    }
+
+    /// An inactive seat cannot run the normal update. Drain only the IPC
+    /// sockets, keeping commands out of the queue that resumes with the seat.
+    /// No backend handle is available to these snapshot queries.
+    pub(crate) fn process_inactive_ipc(&mut self) {
+        let Some(ipc) = self.ipc_server.as_mut() else {
+            return;
+        };
+        ipc.accept_connections();
+        for message in ipc.poll_clients() {
+            let (client_id, reply) = match message {
+                IncomingIpc::Query {
+                    client_id, name, ..
+                } => (client_id, self.input_snapshot_query(&name)),
+                IncomingIpc::Command { client_id, .. }
+                | IncomingIpc::Subscribe { client_id, .. } => (client_id, None),
+            };
+            let reply = reply.unwrap_or_else(|| IpcResponse::err("session is inactive"));
+            if let Some(ipc) = self.ipc_server.as_mut() {
+                ipc.respond(client_id, &reply);
+            }
+        }
+    }
+
     pub(crate) fn process_ipc(&mut self, backend: &mut dyn Backend) {
         self.eva_tick(backend);
         let resize_locked = self.features.system_ui.is_locked()
@@ -2997,6 +3029,9 @@ impl Jwm {
         args: &serde_json::Value,
         backend: &mut dyn Backend,
     ) -> IpcResponse {
+        if let Some(snapshot) = self.input_snapshot_query(name) {
+            return snapshot;
+        }
         // Observe the current encoder before constructing any screen-recording
         // snapshot, including queries invoked without a preceding frame tick.
         if matches!(
@@ -3131,10 +3166,6 @@ impl Jwm {
             "get_night_light" | "get_night_light_status" | "get_nl" => {
                 IpcResponse::ok(Some(self.query_night_light()))
             }
-            "get_gesture_status" | "get_gesture" | "get_gest" => {
-                IpcResponse::ok(Some(self.query_gesture_status()))
-            }
-            "get_inputs" | "get_input_status" => IpcResponse::ok(Some(self.query_inputs())),
             "get_wayland_status" | "get_wayland" | "get_wl" => {
                 IpcResponse::ok(Some(self.query_wayland_status(backend)))
             }
@@ -7612,6 +7643,7 @@ mod tests {
             anchor_bottom: false,
             anchor_left: false,
             anchor_right: false,
+            ..Default::default()
         });
         let restored = client_window_info(
             &client,
@@ -8709,6 +8741,52 @@ mod tests {
         assert!(response.success);
         assert_eq!(response.data.unwrap()["executed"], 2);
         assert!(!jwm.features.magnifier.enabled);
+        assert!(jwm.running.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn inactive_session_answers_input_snapshots_without_deferring_commands() {
+        use crate::jwm::features::monitor_lock::test_support::LockSpyBackend;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paused.sock");
+        jwm.ipc_server =
+            Some(crate::ipc_server::IpcServer::new_at_test_path(path.clone()).unwrap());
+        let mut stream = UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        for msg in [
+            r#"{"query":"get_gest"}"#,
+            r#"{"command":"quit"}"#,
+            r#"{"query":"get_windows"}"#,
+            r#"{"subscribe":["bar"]}"#,
+            r#"{"query":"get_input_status"}"#,
+        ] {
+            writeln!(stream, "{msg}").unwrap();
+        }
+        jwm.process_inactive_ipc();
+        let mut reader = BufReader::new(stream);
+        let next = |reader: &mut BufReader<UnixStream>| -> serde_json::Value {
+            let mut frame = String::new();
+            reader.read_line(&mut frame).unwrap();
+            serde_json::from_str(&frame).unwrap()
+        };
+        assert_eq!(next(&mut reader)["data"], jwm.query_gesture_status());
+        for _ in 0..3 {
+            assert_eq!(next(&mut reader)["error"], "session is inactive");
+        }
+        assert_eq!(next(&mut reader)["data"], jwm.query_inputs());
+
+        // Keep the same connection open. Active queries work again and
+        // the rejected quit cannot be replayed when the seat comes back.
+        writeln!(reader.get_mut(), r#"{{"query":"get_windows"}}"#).unwrap();
+        jwm.process_ipc(&mut backend);
+        assert_eq!(next(&mut reader)["success"], true);
         assert!(jwm.running.load(std::sync::atomic::Ordering::SeqCst));
     }
 

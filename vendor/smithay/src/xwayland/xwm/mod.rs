@@ -228,6 +228,12 @@ mod atoms {
             _NET_WM_NAME,
             _NET_WM_MOVERESIZE,
             _NET_WM_PID,
+            _NET_WM_ICON,
+            _NET_WM_USER_TIME,
+            _NET_WM_BYPASS_COMPOSITOR,
+            _NET_WM_STRUT,
+            _NET_WM_STRUT_PARTIAL,
+            _NET_CLOSE_WINDOW,
             _NET_WM_WINDOW_OPACITY,
             _NET_WM_WINDOW_TYPE,
             _NET_WM_WINDOW_TYPE_COMBO,
@@ -257,6 +263,19 @@ mod atoms {
             _NET_SUPPORTED,
             _NET_ACTIVE_WINDOW,
             _NET_CLIENT_LIST,
+            _NET_CLIENT_INFO,
+            _NET_FRAME_EXTENTS,
+            _NET_WM_ALLOWED_ACTIONS,
+            _NET_WM_ACTION_MOVE,
+            _NET_WM_ACTION_RESIZE,
+            _NET_WM_ACTION_MINIMIZE,
+            _NET_WM_ACTION_MAXIMIZE_HORZ,
+            _NET_WM_ACTION_MAXIMIZE_VERT,
+            _NET_WM_ACTION_FULLSCREEN,
+            _NET_WM_ACTION_CLOSE,
+            _NET_WM_ACTION_STICK,
+            _NET_WM_ACTION_ABOVE,
+            _NET_WM_ACTION_BELOW,
             _NET_CLIENT_LIST_STACKING,
             _NET_WM_PING,
             _NET_WM_STATE,
@@ -274,6 +293,11 @@ mod atoms {
             _NET_WM_STATE_STICKY,
             _NET_WM_SYNC_REQUEST,
             _NET_WM_SYNC_REQUEST_COUNTER,
+            _NET_NUMBER_OF_DESKTOPS,
+            _NET_CURRENT_DESKTOP,
+            _NET_DESKTOP_NAMES,
+            _NET_DESKTOP_VIEWPORT,
+            _NET_WORKAREA,
             _NET_SHOWING_DESKTOP,
             _NET_SUPPORTING_WM_CHECK,
             _XSETTINGS_SETTINGS,
@@ -360,6 +384,17 @@ pub trait XwmHandler {
     /// [`X11Wm`] getter for a given ID.
     fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm;
 
+    /// Extra EWMH features implemented by the compositor itself.
+    fn additional_supported_atoms(_atoms: &Atoms) -> Vec<u32> {
+        Vec::new()
+    }
+
+    /// A pager or taskbar requested a graceful close via _NET_CLOSE_WINDOW.
+    fn close_window_request(&mut self, _xwm: XwmId, _window: X11Surface) {}
+
+    /// A pager requested a zero-based desktop index on the root window.
+    fn current_desktop_request(&mut self, _xwm: XwmId, _index: u32) {}
+
     /// A new X11 window was created.
     ///
     /// New windows are not mapped yet, but various information is already accessible.
@@ -418,10 +453,34 @@ pub trait XwmHandler {
         geometry: Rectangle<i32, Logical>,
         above: Option<X11Window>,
     );
+    /// The bounding or input shape of a window has changed. Windows must
+    /// first opt into notifications with [X11Surface::watch_shape].
+    fn shape_notify(
+        &mut self,
+        _xwm: XwmId,
+        _window: X11Surface,
+        _kind: x11rb::protocol::shape::SK,
+        _shaped: bool,
+    ) {
+    }
+
     /// A window property has changed.
     fn property_notify(&mut self, xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         let _ = (xwm, window, property);
     }
+    /// Offer an intact 32-bit _NET_WM_STATE message to policy before the
+    /// individual callbacks lose atom order, source indication or toggle intent.
+    /// Return true when handled. Other compositors retain the default dispatch.
+    fn net_wm_state_request(
+        &mut self,
+        _xwm: XwmId,
+        _window: &X11Surface,
+        _atoms: &Atoms,
+        _data: [u32; 5],
+    ) -> bool {
+        false
+    }
+
     /// Window requests to be maximized.
     fn maximize_request(&mut self, xwm: XwmId, window: X11Surface) {
         let _ = (xwm, window);
@@ -924,7 +983,7 @@ impl X11Wm {
             atoms._NET_WM_PING,
             atoms._GTK_FRAME_EXTENTS,
         ];
-        let net_supported = if sync_supported {
+        let mut net_supported = if sync_supported {
             net_supported_base
                 .into_iter()
                 .chain([atoms._NET_WM_SYNC_REQUEST, atoms._NET_WM_SYNC_REQUEST_COUNTER])
@@ -932,6 +991,7 @@ impl X11Wm {
         } else {
             net_supported_base.to_vec()
         };
+        net_supported.extend(D::additional_supported_atoms(&atoms));
         conn.change_property32(
             PropMode::REPLACE,
             screen.root,
@@ -1068,6 +1128,12 @@ impl X11Wm {
     /// Id of this X11 WM
     pub fn id(&self) -> XwmId {
         self.id
+    }
+
+    /// Root and compositor selection owner for this instance. A separate
+    /// observer connection must verify the owner before advertising on the root.
+    pub fn compositor_selection_authority(&self) -> (X11Window, X11Window) {
+        (self.screen.root, *self.wm_window)
     }
 
     /// Whether or not the XSYNC extension is present
@@ -1472,6 +1538,52 @@ impl X11Wm {
         Err(PrimaryOutputError::OutputUnknown)
     }
 
+    /// Publish the compositor's desktop list on the root window. Names are
+    /// NUL-terminated UTF-8 strings and viewports are x/y pairs in root pixels.
+    pub fn set_desktop_info(
+        &self,
+        current: u32,
+        total: u32,
+        names: &[u8],
+        viewports: &[u32],
+    ) -> Result<(), ConnectionError> {
+        let root = self.screen.root;
+        for (property, value) in [
+            (self.atoms._NET_NUMBER_OF_DESKTOPS, total),
+            (self.atoms._NET_CURRENT_DESKTOP, current),
+        ] {
+            self.conn
+                .change_property32(PropMode::REPLACE, root, property, AtomEnum::CARDINAL, &[value])?;
+        }
+        self.conn.change_property8(
+            PropMode::REPLACE,
+            root,
+            self.atoms._NET_DESKTOP_NAMES,
+            self.atoms.UTF8_STRING,
+            names,
+        )?;
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            self.atoms._NET_DESKTOP_VIEWPORT,
+            AtomEnum::CARDINAL,
+            viewports,
+        )?;
+        self.conn.flush()
+    }
+
+    /// Publish one x/y/width/height tuple per desktop in root pixels.
+    pub fn set_workarea(&self, areas: &[u32]) -> Result<(), ConnectionError> {
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            self.screen.root,
+            self.atoms._NET_WORKAREA,
+            AtomEnum::CARDINAL,
+            areas,
+        )?;
+        self.conn.flush()
+    }
+
     /// Sets the state of the "showing desktop" flag
     ///
     /// This updates the `_NET_SHOWING_DESKTOP` property on the root window to reflect whether or
@@ -1563,6 +1675,20 @@ where
     }
 
     match event {
+        Event::ShapeNotify(n) if n.response_type & 0x80 == 0 => {
+            use x11rb::protocol::shape::SK;
+            if matches!(n.shape_kind, SK::BOUNDING | SK::INPUT) {
+                if let Some(surface) = xwm
+                    .windows
+                    .iter()
+                    .find(|w| w.window_id() == n.affected_window)
+                    .cloned()
+                {
+                    drop(_guard);
+                    state.shape_notify(xwm_id, surface, n.shape_kind, n.shaped);
+                }
+            }
+        }
         Event::CreateNotify(n) => {
             if n.window == *xwm.wm_window
                 || n.window == *xwm.xsettings.window
@@ -1727,7 +1853,9 @@ where
                 if n.override_redirect {
                     drop(_guard);
                     state.mapped_override_redirect_window(xwm_id, surface);
-                } else {
+                } else if !xwm.client_list.contains(&surface.window_id()) {
+                    // Restoring a hidden reparenting frame maps the frame a
+                    // second time without withdrawing or remanaging its child.
                     xwm.client_list.push(surface.window_id());
                     xwm.client_list_stacking.push(surface.window_id());
                     conn.change_property32(
@@ -1886,6 +2014,7 @@ where
                             state.last_configure.loc.y as i16,
                         )?;
                         if let Some(frame) = state.mapped_onto.take() {
+                            state.frame_iconified = false;
                             conn.destroy_window(frame)?;
                         }
                         conn.change_property32(
@@ -2505,6 +2634,19 @@ where
                         }
                     }
                 }
+                x if x == xwm.atoms._NET_CURRENT_DESKTOP
+                    && msg.format == 32
+                    && msg.window == xwm.screen.root =>
+                {
+                    drop(_guard);
+                    state.current_desktop_request(xwm_id, msg.data.as_data32()[0]);
+                }
+                x if x == xwm.atoms._NET_CLOSE_WINDOW && msg.format == 32 => {
+                    if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
+                        drop(_guard);
+                        state.close_window_request(xwm_id, surface);
+                    }
+                }
                 x if x == xwm.atoms.WM_CHANGE_STATE => {
                     let data = msg.data.as_data32();
                     if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
@@ -2535,6 +2677,12 @@ where
                     );
                     if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
                         drop(_guard);
+                        if msg.format != 32
+                            || state.net_wm_state_request(xwm_id, &surface, &surface.atoms, data)
+                        {
+                            return Ok(());
+                        }
+                        let xwm = state.xwm_state(xwm_id);
                         match &data[1..=2] {
                             &[x, y]
                                 if (x == xwm.atoms._NET_WM_STATE_MAXIMIZED_HORZ

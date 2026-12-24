@@ -2,6 +2,50 @@
 // Matrix math utilities for OpenGL (column-major)
 // ---------------------------------------------------------------------------
 
+/// Scale the two ends of each span independently. A shared edge must land
+/// on exactly the same pixel from either side, including in a preview.
+#[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
+pub(crate) fn project_shape_rect(
+    rect: crate::core::types::Rect,
+    offset: [f64; 2],
+    scale: [f64; 2],
+) -> crate::core::types::Rect {
+    let span = |start: i32, length: i32, offset: f64, scale: f64| {
+        let start = f64::from(start);
+        let end = start + f64::from(length.max(0));
+        let a = (start * scale + offset).round() as i32;
+        let b = (end * scale + offset).round() as i32;
+        (a, b.saturating_sub(a).max(0))
+    };
+    let (x, w) = span(rect.x, rect.w, offset[0], scale[0]);
+    let (y, h) = span(rect.y, rect.h, offset[1], scale[1]);
+    crate::core::types::Rect::new(x, y, w, h)
+}
+
+/// Convert top-left screen coordinates to bottom-left GL pixels.
+/// A fully offscreen output has an empty scissor, never an unrestricted one.
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+pub(crate) fn gl_scissor(
+    rect: crate::core::types::Rect,
+    width: u32,
+    height: u32,
+) -> (i32, i32, i32, i32) {
+    let max_x = i64::from(width.min(i32::MAX as u32));
+    let max_y = i64::from(height.min(i32::MAX as u32));
+    let x = i64::from(rect.x);
+    let y = i64::from(rect.y);
+    let left = x.clamp(0, max_x);
+    let top = y.clamp(0, max_y);
+    let right = (x + i64::from(rect.w.max(0))).clamp(0, max_x);
+    let bottom = (y + i64::from(rect.h.max(0))).clamp(0, max_y);
+    (
+        left as i32,
+        (max_y - bottom) as i32,
+        (right - left) as i32,
+        (bottom - top) as i32,
+    )
+}
+
 pub fn ortho(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> [f32; 16] {
     let tx = -(right + left) / (right - left);
     let ty = -(top + bottom) / (top - bottom);

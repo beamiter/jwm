@@ -1,6 +1,45 @@
 //! Backend-independent latency statistics helpers.
 
+use std::collections::VecDeque;
+use std::time::Instant;
+
 const INLINE_LATENCY_SAMPLES: usize = 300;
+
+/// A burst of pointer events contributes one sample at the next successful
+/// frame boundary. The caller defines and labels that boundary.
+pub(crate) struct PointerLatency {
+    pub(crate) pending: Option<Instant>,
+    pub(crate) samples: VecDeque<f32>,
+}
+
+impl Default for PointerLatency {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            samples: VecDeque::with_capacity(INLINE_LATENCY_SAMPLES),
+        }
+    }
+}
+
+impl PointerLatency {
+    pub(crate) fn complete(&mut self, now: Instant) -> Option<f32> {
+        let elapsed = now.checked_duration_since(self.pending.take()?)?;
+        let latency = elapsed.as_secs_f32() * 1000.0;
+        if self.samples.len() == INLINE_LATENCY_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(latency);
+        Some(latency)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub(crate) fn statistics(&self) -> (f32, f32, f32, f32) {
+        latency_stats(self.samples.iter().copied())
+    }
+}
 
 pub(crate) fn latency_stats(samples: impl IntoIterator<Item = f32>) -> (f32, f32, f32, f32) {
     // The compositor retains at most 300 latency samples. Keep that common path
