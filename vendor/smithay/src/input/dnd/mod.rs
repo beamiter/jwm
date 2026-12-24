@@ -105,11 +105,12 @@ pub trait DndFocus<D: SeatHandler>: WaylandFocus + IsAlive + PartialEq {
     where
         S: Source;
 
+    // xwayland implies wayland_frontend; the argument is always present.
     /// An active Drag'n'Drop operation has entered the client
     fn enter<S: Source>(
         &self,
         data: &mut D,
-        #[cfg(feature = "wayland_frontend")] dh: &DisplayHandle,
+        dh: &DisplayHandle,
         source: Arc<S>,
         seat: &Seat<D>,
         location: Point<f64, Logical>,
@@ -143,11 +144,25 @@ pub trait DndFocus<D: SeatHandler>: IsAlive + PartialEq {
     where
         S: Source;
 
+    // Keep both public signatures documented: Rust 1.101 incorrectly
+    // reports missing_docs on this declaration with an enabled cfg parameter.
+    #[cfg(feature = "wayland_frontend")]
     /// An active Drag'n'Drop operation has entered the client
     fn enter<S: Source>(
         &self,
         data: &mut D,
-        #[cfg(feature = "wayland_frontend")] dh: &DisplayHandle,
+        dh: &DisplayHandle,
+        source: Arc<S>,
+        seat: &Seat<D>,
+        location: Point<f64, Logical>,
+        serial: &Serial,
+    ) -> Option<Self::OfferData<S>>;
+
+    #[cfg(not(feature = "wayland_frontend"))]
+    /// An active Drag'n'Drop operation has entered the client
+    fn enter<S: Source>(
+        &self,
+        data: &mut D,
         source: Arc<S>,
         seat: &Seat<D>,
         location: Point<f64, Logical>,

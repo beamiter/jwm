@@ -193,3 +193,13 @@ This correction supports JWM's modal input isolation. It does not bypass authent
 Only this fixed base revision is patched via the root Cargo.toml Git-source patch. Do not change the version to suppress an advisory or replace it with an unrelated update. Review any future upstream update before removing or rebasing these changes: drop each backport that the new base already contains, and keep the local touch change until upstream fixes cancellation.
 
 Permanent public-API regression suite: root `tests/smithay_touch_cancel.rs`, run by the ordinary `cargo test --locked --lib --bins --tests` gate when `wayland-backends` is enabled. It uses actual `TouchHandle`/`SeatState` with recording targets; no display socket, fake physical input, or native session is needed. Private marker/slot assertions are represented by no subsequent frame/motion/up delivery and a successful new sequence.
+
+## Documented DnD trait signatures (Rust 1.101)
+
+Rust 1.101 reports a missing-docs error for the documented `DndFocus::enter`
+declaration when its cfg-gated display-handle parameter is enabled.
+The `xwayland` Cargo feature already implies `wayland_frontend`, so its
+declaration uses the unconditional parameter. In the other trait variant,
+mutually exclusive cfg-gated method declarations retain both original
+signatures and documentation. This does not suppress any lint or change
+the input or transfer implementation.
