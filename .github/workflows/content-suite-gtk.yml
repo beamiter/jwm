@@ -120,6 +120,11 @@ jobs:
           set -o pipefail
           G_DEBUG=fatal-criticals dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_music/Cargo.toml \
             --features gtk-app -- --test-threads=1 2>&1 | tee artifacts/content-suite/music.log
+          G_DEBUG=fatal-criticals dbus-run-session -- xvfb-run -a cargo test --locked --manifest-path crates/jwm_music/Cargo.toml \
+            --features gtk-app --bin jwm-music -- --ignored --exact tests::native_queue_reuses_stable_rows_and_preserves_selected_identity \
+            --nocapture --test-threads=1 2>&1 | tee artifacts/content-suite/music-queue-rows.log
+          grep -F '1 passed; 0 failed; 0 ignored;' artifacts/content-suite/music-queue-rows.log
+          grep -F 'MUSIC_QUEUE_WIDGETS rows=1024' artifacts/content-suite/music-queue-rows.log
       - name: Exercise real Video playback
         if: ${{ !cancelled() && steps.video-build.outcome == 'success' }}
         run: |

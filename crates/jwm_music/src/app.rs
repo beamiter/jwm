@@ -483,6 +483,112 @@ fn dispatch_latest_queries(
     }
 }
 
+// Queue identity and order are authoritative. A catalog refresh or playback
+// cursor update often changes no rows, or only the two current markers.
+// Compare the visible fields, keeping the latest full entries for playback.
+fn queue_row_updates(before: &[QueueEntry], after: &[QueueEntry]) -> Option<Vec<usize>> {
+    if before.len() != after.len() {
+        return None;
+    }
+    let mut updates = Vec::new();
+    for (index, (old, new)) in before.iter().zip(after).enumerate() {
+        if old.id != new.id {
+            return None;
+        }
+        if old.path != new.path
+            || old.title != new.title
+            || old.current != new.current
+            || old.unchanged != new.unchanged
+        {
+            updates.push(index);
+        }
+    }
+    Some(updates)
+}
+
+fn queue_row_text(entry: &QueueEntry) -> String {
+    let title = if entry.title.is_empty() {
+        &entry.path
+    } else {
+        &entry.title
+    };
+    format!(
+        "{}{}{}",
+        if entry.current { "▶ " } else { "" },
+        title,
+        if entry.unchanged {
+            ""
+        } else {
+            " — changed; add again"
+        }
+    )
+}
+
+fn queue_selected_index(entries: &[QueueEntry], selected: Option<i64>) -> Option<i32> {
+    let selected = selected.or_else(|| {
+        entries
+            .iter()
+            .find(|entry| entry.current)
+            .map(|entry| entry.id)
+    });
+    selected
+        .and_then(|id| entries.iter().position(|entry| entry.id == id))
+        .and_then(|index| i32::try_from(index).ok())
+}
+
+fn refresh_queue_rows(
+    list: &gtk::ListBox,
+    entries: &[QueueEntry],
+    updates: Option<Vec<usize>>,
+    selected: Option<i64>,
+) -> bool {
+    // Validate the shape and all affected widgets before changing any label.
+    // Unexpected UI state or changed IDs/order falls back to the old rebuild.
+    let reuse = updates.and_then(|updates| {
+        let count = i32::try_from(entries.len()).ok()?;
+        if list.row_at_index(count).is_some()
+            || (count > 0 && list.row_at_index(count - 1).is_none())
+        {
+            return None;
+        }
+        updates
+            .iter()
+            .map(|&index| {
+                let row = list.row_at_index(i32::try_from(index).ok()?)?;
+                let label = row.child()?.downcast::<gtk::Label>().ok()?;
+                Some((index, label))
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    let reused = reuse.is_some();
+    if let Some(labels) = reuse {
+        for (index, label) in labels {
+            let entry = &entries[index];
+            label.set_label(&queue_row_text(entry));
+            label.set_tooltip_text(Some(&entry.path));
+        }
+    } else {
+        while let Some(child) = list.first_child() {
+            list.remove(&child);
+        }
+        for entry in entries {
+            let label = gtk::Label::new(Some(&queue_row_text(entry)));
+            label.set_xalign(0.);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            label.set_tooltip_text(Some(&entry.path));
+            list.append(&label);
+        }
+    }
+    let desired = queue_selected_index(entries, selected);
+    if !reused || list.selected_row().map(|row| row.index()) != desired {
+        list.unselect_all();
+        if let Some(index) = desired {
+            list.select_row(list.row_at_index(index).as_ref());
+        }
+    }
+    reused
+}
+
 // Read committed catalog snapshots on a separate connection while filesystem
 // enumeration and metadata extraction occupy the mutation worker.
 fn query_worker(
@@ -1633,48 +1739,14 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     next_proof.set(None);
                     previous_proof.set(None);
                     last_probe = Instant::now() - Duration::from_secs(1);
-                    let selected = queue_list.selected_row().and_then(|row| {
-                        queue_entries
-                            .borrow()
-                            .get(row.index() as usize)
-                            .map(|entry| entry.id)
-                    });
-                    while let Some(child) = queue_list.first_child() {
-                        queue_list.remove(&child);
-                    }
-                    for entry in &entries {
-                        let title = if entry.title.is_empty() {
-                            entry.path.clone()
-                        } else {
-                            entry.title.clone()
-                        };
-                        let label = gtk::Label::new(Some(&format!(
-                            "{}{}{}",
-                            if entry.current { "▶ " } else { "" },
-                            title,
-                            if entry.unchanged {
-                                ""
-                            } else {
-                                " — changed; add again"
-                            }
-                        )));
-                        label.set_xalign(0.);
-                        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                        label.set_tooltip_text(Some(&entry.path));
-                        queue_list.append(&label);
-                    }
-                    queue_list.unselect_all();
-                    let selected = selected.or_else(|| {
-                        entries
-                            .iter()
-                            .find(|entry| entry.current)
-                            .map(|entry| entry.id)
-                    });
-                    if let Some(index) =
-                        selected.and_then(|id| entries.iter().position(|entry| entry.id == id))
-                    {
-                        queue_list.select_row(queue_list.row_at_index(index as i32).as_ref());
-                    }
+                    let (selected, updates) = {
+                        let before = queue_entries.borrow();
+                        let selected = queue_list
+                            .selected_row()
+                            .and_then(|row| before.get(row.index() as usize).map(|entry| entry.id));
+                        (selected, queue_row_updates(&before, &entries))
+                    };
+                    refresh_queue_rows(&queue_list, &entries, updates, selected);
                     *queue_entries.borrow_mut() = entries;
                     if !message.is_empty() {
                         status.set_text(&message);
@@ -2142,6 +2214,134 @@ fn open(app: &gtk::Application) -> ExternalOpen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn queue_fixture(count: usize, current: usize, changed: Option<usize>) -> Vec<QueueEntry> {
+        (0..count)
+            .map(|index| QueueEntry {
+                id: index as i64 + 1,
+                path: format!("/fixture/track-{index}.flac"),
+                title: if index % 7 == 0 {
+                    String::new()
+                } else {
+                    format!("Track {index}")
+                },
+                artist: "Fixture".into(),
+                current: index == current,
+                unchanged: changed != Some(index),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn queue_row_update_plan_keeps_order_and_visible_identity() {
+        let before = queue_fixture(1024, 1, None);
+        let mut after = queue_fixture(1024, 999, Some(500));
+        assert_eq!(queue_row_updates(&before, &before), Some(vec![]));
+        assert_eq!(queue_row_updates(&before, &after), Some(vec![1, 500, 999]));
+        assert_eq!(queue_selected_index(&after, Some(2)), Some(1));
+        assert_eq!(queue_selected_index(&after, None), Some(999));
+        assert_eq!(queue_selected_index(&after, Some(9000)), None);
+        after[5].artist = "Different artist".into();
+        assert_eq!(queue_row_updates(&before, &after), Some(vec![1, 500, 999]));
+        after[5].path = "/fixture/replaced.flac".into();
+        assert_eq!(
+            queue_row_updates(&before, &after),
+            Some(vec![1, 5, 500, 999])
+        );
+        after.swap(0, 1);
+        assert_eq!(queue_row_updates(&before, &after), None);
+        after.pop();
+        assert_eq!(queue_row_updates(&before, &after), None);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn native_queue_reuses_stable_rows_and_preserves_selected_identity() {
+        gtk::init().expect("GTK display");
+        let list = gtk::ListBox::new();
+        let reference = gtk::ListBox::new();
+        let before = queue_fixture(1024, 1, None);
+        let after = queue_fixture(1024, 999, Some(500));
+        let selected = Some(88);
+        assert!(!refresh_queue_rows(&list, &before, None, selected));
+        assert!(!refresh_queue_rows(&reference, &before, None, selected));
+        let original: Vec<_> = (0..1024).map(|i| list.row_at_index(i).unwrap()).collect();
+        assert!(refresh_queue_rows(
+            &list,
+            &before,
+            queue_row_updates(&before, &before),
+            selected
+        ));
+        for (index, row) in original.iter().enumerate() {
+            assert_eq!(list.row_at_index(index as i32).as_ref(), Some(row));
+        }
+        // Same workload and alternating order. Timing is widget mutation only,
+        // not mapped-window latency, physical presentation, or a speed gate.
+        let mut rebuilt = Vec::new();
+        let mut reused = Vec::new();
+        for trial in 0..8 {
+            let (old, new) = if trial % 2 == 0 {
+                (&before, &after)
+            } else {
+                (&after, &before)
+            };
+            let one = |use_reuse: bool| {
+                let start = Instant::now();
+                let result = if use_reuse {
+                    refresh_queue_rows(&list, new, queue_row_updates(old, new), selected)
+                } else {
+                    refresh_queue_rows(&reference, new, None, selected)
+                };
+                assert_eq!(result, use_reuse);
+                start.elapsed().as_secs_f64() * 1000.0
+            };
+            if trial % 2 == 0 {
+                rebuilt.push(one(false));
+                reused.push(one(true));
+            } else {
+                reused.push(one(true));
+                rebuilt.push(one(false));
+            }
+            assert_eq!(list.selected_row().unwrap().index(), 87);
+            assert_eq!(reference.selected_row().unwrap().index(), 87);
+            for (i, entry) in new.iter().enumerate() {
+                let row = list.row_at_index(i as i32).unwrap();
+                assert_eq!(row, original[i]);
+                let label = row.child().unwrap().downcast::<gtk::Label>().unwrap();
+                let expected = reference
+                    .row_at_index(i as i32)
+                    .unwrap()
+                    .child()
+                    .unwrap()
+                    .downcast::<gtk::Label>()
+                    .unwrap();
+                assert_eq!(label.text(), expected.text());
+                let expected_text = queue_row_text(entry);
+                assert_eq!(label.text().as_str(), expected_text.as_str());
+                assert_eq!(label.tooltip_text().as_deref(), Some(entry.path.as_str()));
+            }
+        }
+        eprintln!("MUSIC_QUEUE_WIDGETS rows=1024 rebuilt_ms={rebuilt:?} reused_ms={reused:?}");
+        let mut reordered = queue_fixture(1024, 1, None);
+        reordered.swap(0, 87);
+        assert!(!refresh_queue_rows(
+            &list,
+            &reordered,
+            queue_row_updates(&before, &reordered),
+            selected
+        ));
+        assert_eq!(list.selected_row().unwrap().index(), 0);
+        assert_ne!(list.row_at_index(0).unwrap(), original[0]);
+        // A queue shape inconsistency must never silently accept an update.
+        list.remove(&list.row_at_index(1023).unwrap());
+        assert!(!refresh_queue_rows(
+            &list,
+            &reordered,
+            queue_row_updates(&reordered, &reordered),
+            selected
+        ));
+        assert!(list.row_at_index(1023).is_some());
+    }
+
     #[test]
     fn obsolete_queued_queries_never_enter_sql_even_for_same_text_refresh() {
         for same_text in [false, true] {
