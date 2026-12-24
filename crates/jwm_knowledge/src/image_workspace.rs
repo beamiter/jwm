@@ -414,6 +414,14 @@ impl PreparedPictureNote {
         self.image.path()
     }
 
+    /// Metadata witness for the private viewer launch. The reply still has to
+    /// match the full registered fingerprint and oriented frame at commit.
+    pub fn source_version_key(&self) -> [u8; METADATA_BYTES] {
+        self.image.fingerprint[..METADATA_BYTES]
+            .try_into()
+            .expect("metadata prefix is fixed length")
+    }
+
     /// The caller additionally pins the Notes window, document and revision.
     /// Verify that ownership again when applying the returned edit on its UI thread.
     pub fn commit(

@@ -171,3 +171,239 @@ fn legacy_json_preserves_its_player_and_only_video_ranges_can_opt_in() {
         .is_none()
     );
 }
+
+#[cfg(feature = "image-reader")]
+#[test]
+#[ignore = "requires the independently verified multitrack video fixture"]
+fn mixed_picture_video_citations_are_independent_after_reopen() {
+    use jwm_knowledge::{
+        anchors::SourceUnavailable,
+        image_anchors::{ImageFrame, ImageRegion, ImageSelection},
+        image_workspace::{
+            self, CollectImage, ImageAnchorUnavailable, ImageResolution, PictureDraft,
+            PreparedPictureNote, PreviewSize,
+        },
+    };
+    use jwm_markdown::references::{self, ExcerptDraftEdit};
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn identity(path: &Path) -> FileIdentity {
+        let metadata = fs::metadata(path).unwrap();
+        FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+    let input = PathBuf::from(std::env::var_os("JWM_VIDEO_TEST_FIXTURE").expect("synthetic MKV"))
+        .canonicalize()
+        .unwrap();
+    assert!(input.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+    let jpeg =
+        include_bytes!("../../jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg");
+    const VIDEO_ID: &str = "cc6688112233445566778899aabbccdd";
+    const PICTURE_ID: &str = "ee6688112233445566778899aabbccdd";
+    let anchor = MediaAnchor::capture(
+        MediaTimeline::new(4_000_000_000, 2, 2).unwrap(),
+        MediaSelection::Range {
+            start_ns: 1_200_000_000,
+            end_ns: 2_200_000_000,
+        },
+        MediaTracks {
+            audio: Some(1),
+            subtitles: Some(1),
+        },
+    )
+    .and_then(MediaAnchor::for_video)
+    .unwrap();
+    let selection = ImageSelection::Region(ImageRegion::new(4, 8, 12, 16).unwrap());
+    let frame = ImageFrame::new(32, 64).unwrap();
+    let cancel = Cancellation::default();
+    for replace_picture in [false, true] {
+        let path = std::env::temp_dir().join(format!("jwm-mixed-{}", markdown::new_id().unwrap()));
+        fs::create_dir(&path).unwrap();
+        let fixture = Fixture(path);
+        let root = fixture.0.join("source");
+        fs::create_dir(&root).unwrap();
+        let profile = fixture.0.join("profile");
+        let movie = root.join("evidence.mkv");
+        let picture = root.join("evidence.jpg");
+        fs::copy(&input, &movie).unwrap();
+        fs::write(&picture, jpeg).unwrap();
+        let mut store = Store::at(&profile).unwrap();
+        let space = store.create_space("Mixed citations").unwrap();
+        text_workspace::attach_root(&mut store, space, &root).unwrap();
+        let media = media_workspace::register_expected_media(
+            &mut store,
+            space,
+            &root,
+            Path::new("evidence.mkv"),
+            identity(&movie),
+            None,
+            &cancel,
+        )
+        .unwrap();
+        let image = image_workspace::register_expected_image(
+            &mut store,
+            space,
+            &root,
+            Path::new("evidence.jpg"),
+            identity(&picture),
+            CollectImage {
+                collection: None,
+                size: PreviewSize::Original,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let video = media_workspace::capture_playback_range(
+            &mut store,
+            space,
+            &media,
+            PlaybackRangeCapture {
+                request_id: VIDEO_ID,
+                source_version: media.playback_version_key(),
+                anchor,
+                comment: "Non-default tracks",
+            },
+            &cancel,
+        )
+        .unwrap();
+        let root_entry = store.roots(space).unwrap().pop().unwrap();
+        let note_id = store
+            .create_markdown_note(space, &root_entry, "Study.md", None, &cancel)
+            .unwrap();
+        let note = root.join("Study.md");
+        let mut draft = fs::read_to_string(&note).unwrap();
+        draft.push_str("\nVideo: ");
+        let cursor = draft.len();
+        let ExcerptDraftEdit::Insert { at, text } =
+            references::plan_excerpt_draft_edit(&draft, cursor, cursor, VIDEO_ID).unwrap()
+        else {
+            panic!("expected video citation");
+        };
+        draft.insert_str(at, &text);
+        draft.push_str("\nPicture: ");
+        let cursor = draft.len();
+        let view = PictureDraft {
+            text: &draft,
+            cursor,
+            anchor: cursor,
+        };
+        let request =
+            PreparedPictureNote::prepare(&store, &picture, view, PICTURE_ID, &cancel).unwrap();
+        let version = request.source_version_key();
+        assert_eq!(
+            version,
+            jwm_content_core::FileVersion::from(&fs::metadata(&picture).unwrap()).cache_key_bytes()
+        );
+        let ExcerptDraftEdit::Insert { at, text } = request
+            .commit(&mut store, view, version, frame, selection, &cancel)
+            .unwrap()
+        else {
+            panic!("expected picture citation");
+        };
+        draft.insert_str(at, &text);
+        fs::write(&note, &draft).unwrap();
+        drop(store);
+        let mut store = Store::at(&profile).unwrap();
+        let opened = text_workspace::open_text(&mut store, space, &note_id, &cancel).unwrap();
+        assert_eq!(
+            text_workspace::prepare_notes_launch(&store, &opened, &cancel)
+                .unwrap()
+                .file,
+            note
+        );
+        let saved = fs::read_to_string(&note).unwrap();
+        assert_eq!(saved, draft);
+        let links = references::links(&saved);
+        assert_eq!(
+            links.iter().map(|link| link.id).collect::<Vec<_>>(),
+            [VIDEO_ID, PICTURE_ID]
+        );
+        let movie_link = store.locate_excerpt(links[0].id).unwrap().unwrap();
+        let picture_link = store.locate_excerpt(links[1].id).unwrap().unwrap();
+        assert_eq!((movie_link.space, picture_link.space), (space, space));
+        assert_eq!(
+            (movie_link.path, picture_link.path),
+            (movie.clone(), picture.clone())
+        );
+        assert_eq!(movie_link.excerpt, SavedExcerpt::Media(video.clone()));
+        let SavedExcerpt::Image(region) = picture_link.excerpt else {
+            panic!("wrong citation kind");
+        };
+        assert_eq!(region.version, image.version());
+        assert_eq!(region.anchor.selection(), selection);
+        let assert_video = |store: &Store| {
+            let ReopenedMediaExcerpt::Exact {
+                source,
+                anchor: observed,
+            } = media_workspace::reopen_excerpt(store, space, &video, &cancel).unwrap()
+            else {
+                panic!("unchanged video must reopen exactly");
+            };
+            assert_eq!(observed, anchor);
+            let file = source.playback_input(store, &cancel).unwrap();
+            let meta = file.metadata().unwrap();
+            assert_eq!(
+                FileIdentity {
+                    device: meta.dev(),
+                    inode: meta.ino()
+                },
+                identity(&movie)
+            );
+        };
+        let assert_picture = |store: &Store| {
+            let reopened = image_workspace::reopen_excerpt(
+                store,
+                space,
+                &region,
+                PreviewSize::Original,
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(reopened.resolution, ImageResolution::Exact(selection));
+            let source = reopened.source.unwrap();
+            assert_eq!(source.frame(), frame);
+            assert_eq!(source.raster().rgba, image.raster().rgba);
+            assert!(source.raster().rgba[(12 * 32 + 8) * 4 + 2] > 240);
+        };
+        assert_video(&store);
+        assert_picture(&store);
+        // Keep the original inode alive while replacing the selected path
+        // with identical bytes. The unaffected citation must still open.
+        if replace_picture {
+            fs::rename(&picture, fixture.0.join("held.jpg")).unwrap();
+            fs::write(&picture, jpeg).unwrap();
+            let reopened = image_workspace::reopen_excerpt(
+                &store,
+                space,
+                &region,
+                PreviewSize::Original,
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(
+                reopened.resolution,
+                ImageResolution::Unavailable(ImageAnchorUnavailable::Source(
+                    SourceUnavailable::Replaced
+                ))
+            );
+            assert!(reopened.source.is_none());
+            assert_video(&store);
+        } else {
+            fs::rename(&movie, fixture.0.join("held.mkv")).unwrap();
+            fs::copy(&input, &movie).unwrap();
+            assert!(matches!(
+                media_workspace::reopen_excerpt(&store, space, &video, &cancel).unwrap(),
+                ReopenedMediaExcerpt::Unavailable(SourceUnavailable::Replaced)
+            ));
+            assert_picture(&store);
+        }
+        assert_eq!(fs::read_to_string(&note).unwrap(), saved);
+    }
+}

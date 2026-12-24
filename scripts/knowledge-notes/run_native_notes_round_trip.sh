@@ -102,6 +102,9 @@ if [[ ${3-} == --video || ${3-} == --capture-video ]]; then
     cargo test --locked --manifest-path crates/jwm_knowledge/Cargo.toml \
         --target-dir "$work/build" --features media-reader --test native_video_editor_seed -- \
         seed_native_video_notes_round_trip --exact --ignored
+    cargo test --locked --manifest-path crates/jwm_knowledge/Cargo.toml \
+        --target-dir "$work/build" --features media-reader,image-reader --test native_video_editor_seed -- \
+        mixed_picture_video_citations_are_independent_after_reopen --exact --ignored
     fixture="$work/data/video-editor-fixture.json"
 else
     cargo test --locked --manifest-path crates/jwm_knowledge/Cargo.toml \
