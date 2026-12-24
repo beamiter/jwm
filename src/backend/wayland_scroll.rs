@@ -101,6 +101,48 @@ pub(crate) fn remove_device(state: &mut JwmWaylandState, device: &str) {
     cancel_wm_device(state, device, 0);
 }
 
+/// X11 represents the two wheel axes with separate buttons. A binding on
+/// one axis must leave the other half of a diagonal packet with the client.
+fn claim_wheel_axes(
+    mode: ScrollMode,
+    packet: &mut PointerScroll,
+    frame: &mut AxisFrame,
+    claims: impl Fn(u8) -> bool,
+) -> bool {
+    if mode != ScrollMode::Client || packet.source != ScrollSource::Wheel {
+        return false;
+    }
+    let (x, y) = packet.v120.unwrap_or(packet.delta);
+    let horizontal = x != 0.0 && claims(if x < 0.0 { 6 } else { 7 });
+    let vertical = y != 0.0 && claims(if y < 0.0 { 4 } else { 5 });
+    if !horizontal && !vertical {
+        return false;
+    }
+    if horizontal {
+        frame.axis.0 = 0.0;
+        if let Some(v) = &mut frame.v120 {
+            v.0 = 0;
+        }
+    } else {
+        packet.delta.0 = 0.0;
+        if let Some(v) = &mut packet.v120 {
+            v.0 = 0.0;
+        }
+    }
+    if vertical {
+        frame.axis.1 = 0.0;
+        if let Some(v) = &mut frame.v120 {
+            v.1 = 0;
+        }
+    } else {
+        packet.delta.1 = 0.0;
+        if let Some(v) = &mut packet.v120 {
+            v.1 = 0.0;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn axis<B: InputBackend>(
     state: &mut JwmWaylandState,
@@ -113,7 +155,7 @@ pub(crate) fn axis<B: InputBackend>(
     y: f64,
 ) {
     set_mode(state, mode);
-    let frame = crate::backend::wayland_axis::pointer_axis_frame(event, native);
+    let mut frame = crate::backend::wayland_axis::pointer_axis_frame(event, native);
     let source = match event.source() {
         AxisSource::Finger => ScrollSource::Finger,
         AxisSource::Continuous => ScrollSource::Continuous,
@@ -123,12 +165,25 @@ pub(crate) fn axis<B: InputBackend>(
     // Input regions, menus or candidates can change under a stationary
     // pointer. Re-evaluate before a scroll starts. Keep an implicit grab
     // intact and let the route tracker terminate any displaced sequence.
-    if mode == ScrollMode::Client
+    let mut wheel_window = None;
+    if matches!(mode, ScrollMode::Client | ScrollMode::Passthrough)
         && let Some(pointer) = pointer.as_ref()
         && !pointer.is_grabbed()
     {
         let location = (x, y).into();
-        let desired = state.contact_focus(location);
+        let hit = state.contact_hit(location);
+        let desired = hit.focus;
+        if source == ScrollSource::Wheel
+            && !state.session_locked
+            && state.popup_grab_toplevel.is_none()
+        {
+            wheel_window = hit.window.filter(|win| {
+                !state
+                    .x11_surfaces
+                    .get(win)
+                    .is_some_and(|x| x.is_override_redirect())
+            });
+        }
         if pointer.current_focus().as_ref() != desired.as_ref().map(|(surface, _)| surface) {
             motion(
                 pointer,
@@ -189,20 +244,137 @@ pub(crate) fn axis<B: InputBackend>(
     if !deliver {
         return;
     }
-    if mode.belongs_to_wm() || desktop {
+    // A bound wheel belongs to the managed window under the pointer. A
+    // layer, popup, IME candidate, or existing client grab keeps its axes.
+    let binding = wheel_window.filter(|_| {
+        let cfg = crate::config::CONFIG.load();
+        claim_wheel_axes(mode, &mut packet, &mut frame, |detail| {
+            cfg.claims_client_button(detail, modifiers)
+        })
+    });
+    if mode.belongs_to_wm() || desktop || binding.is_some() {
         state
             .pending_events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(BackendEvent::PointerScroll {
-                target,
+                target: binding.map_or(target, HitTarget::Surface),
                 state: modifiers,
                 root_x: x,
                 root_y: y,
                 scroll: packet,
             });
-    } else if let Some(pointer) = pointer {
+        if binding.is_none() || (frame.axis == (0.0, 0.0) && frame.v120.is_none_or(|v| v == (0, 0)))
+        {
+            return;
+        }
+    }
+    if let Some(pointer) = pointer {
         pointer.axis(state, frame);
         pointer.frame(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::backend::input::InputTime;
+
+    #[test]
+    fn client_wheel_bindings_preserve_unbound_axes_and_fractional_steps() {
+        for (sign, horizontal, vertical) in [(-1., 6, 4), (1., 7, 5)] {
+            let dx = 7.5 * sign;
+            let dy = 3.75 * sign;
+            let hx = 60. * sign;
+            let vy = 30. * sign;
+            for detail in [horizontal, vertical] {
+                let mut packet = PointerScroll {
+                    delta: (dx, dy),
+                    v120: Some((hx, vy)),
+                    source: ScrollSource::Wheel,
+                    ..Default::default()
+                };
+                let mut client = AxisFrame::new(InputTime::from_millis(70))
+                    .source(AxisSource::Wheel)
+                    .value(Axis::Horizontal, dx)
+                    .value(Axis::Vertical, dy)
+                    .v120(Axis::Horizontal, hx as i32)
+                    .v120(Axis::Vertical, vy as i32);
+                assert!(claim_wheel_axes(
+                    ScrollMode::Client,
+                    &mut packet,
+                    &mut client,
+                    |button| button == detail
+                ));
+                if detail == horizontal {
+                    assert_eq!(packet.delta, (dx, 0.));
+                    assert_eq!(packet.v120, Some((hx, 0.)));
+                    assert_eq!(client.axis, (0., dy));
+                    assert_eq!(client.v120, Some((0, vy as i32)));
+                } else {
+                    assert_eq!(packet.delta, (0., dy));
+                    assert_eq!(packet.v120, Some((0., vy)));
+                    assert_eq!(client.axis, (dx, 0.));
+                    assert_eq!(client.v120, Some((hx as i32, 0)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_screenshot_keeps_even_bound_wheel_axes_with_the_page() {
+        let mut packet = PointerScroll {
+            delta: (7.5, -15.),
+            v120: Some((60., -120.)),
+            source: ScrollSource::Wheel,
+            ..Default::default()
+        };
+        let mut client = AxisFrame::new(InputTime::from_millis(70))
+            .source(AxisSource::Wheel)
+            .value(Axis::Horizontal, 7.5)
+            .value(Axis::Vertical, -15.)
+            .v120(Axis::Horizontal, 60)
+            .v120(Axis::Vertical, -120);
+        assert!(!claim_wheel_axes(
+            ScrollMode::Passthrough,
+            &mut packet,
+            &mut client,
+            |_| true
+        ));
+        assert_eq!(client.axis, (7.5, -15.));
+        assert_eq!(client.v120, Some((60, -120)));
+    }
+
+    #[test]
+    fn smooth_and_unbound_scroll_stay_with_clients() {
+        for source in [
+            ScrollSource::Finger,
+            ScrollSource::Continuous,
+            ScrollSource::Wheel,
+        ] {
+            let mut packet = PointerScroll {
+                delta: (0., 15.),
+                source,
+                ..Default::default()
+            };
+            let mut client = AxisFrame::new(InputTime::from_millis(11)).value(Axis::Vertical, 15.);
+            assert!(!claim_wheel_axes(
+                ScrollMode::Client,
+                &mut packet,
+                &mut client,
+                |detail| detail == 4 || source != ScrollSource::Wheel
+            ));
+            assert_eq!(client.axis, (0., 15.));
+            if source == ScrollSource::Wheel {
+                assert!(claim_wheel_axes(
+                    ScrollMode::Client,
+                    &mut packet,
+                    &mut client,
+                    |detail| detail == 5
+                ));
+                assert_eq!(client.axis, (0., 0.));
+                assert_eq!(packet.delta, (0., 15.));
+            }
+        }
     }
 }

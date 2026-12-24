@@ -56,6 +56,9 @@ impl PointerScroll {
 pub enum ScrollMode {
     #[default]
     Client,
+    /// During a long screenshot the page receives wheel and finger input
+    /// directly, including buttons otherwise bound to compositor actions.
+    Passthrough,
     SystemUi,
     Capture,
     Locked(u64),

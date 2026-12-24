@@ -146,12 +146,23 @@ impl JwmWaylandState {
 
     /// Touch and a new, ungrabbed scroll use the same visible surface as a
     /// pointer press without affecting the set of captured pointer buttons.
+    #[cfg(any(feature = "backend-wayland-udev", test))]
     pub(crate) fn contact_focus(
         &self,
         location: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        let hit = self.seat_hit(location);
-        self.ime_focus(location, hit.window).or(hit.focus)
+        self.contact_hit(location).focus
+    }
+
+    /// Candidate UI belongs to the IME. A mouse binding must not act on
+    /// the application underneath it, even if it owns keyboard focus.
+    pub(crate) fn contact_hit(&self, location: Point<f64, Logical>) -> super::state::SeatHit {
+        let mut hit = self.seat_hit(location);
+        if let Some(focus) = self.ime_focus(location, hit.window) {
+            hit.focus = Some(focus);
+            hit.window = None;
+        }
+        hit
     }
 
     fn ime_focus(

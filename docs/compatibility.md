@@ -84,6 +84,14 @@ texture and frame callbacks belong to that surface even if another client
 uses the same Wayland object number. See also
 [input method candidates](virtual-keyboard.md#candidate-windows).
 
+On DRM/KMS, a configured `ClkClientWin` press belongs to JWM for the
+whole hold. By default Alt+left moves a window, Alt+right resizes it and
+Alt+middle toggles floating. Releasing Alt first or crossing another window
+does not send an application click. A drag already started in the application
+stays there. Wheel bindings use X11 button numbers 4/5 for up/down and
+6/7 for left/right. Unbound axes and smooth touchpad scrolling stay with
+the application.
+
 Wayland layer-shell panels follow their output when the layout changes.
 Positive exclusive zones reserve the declared edge, including offsets
 from other panels. Zero and negative zones leave tiled work areas intact.

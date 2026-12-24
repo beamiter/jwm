@@ -11,6 +11,8 @@ use crate::sync_ext::MutexExt;
 pub(crate) mod fbo_presentation;
 #[path = "../udev_kms.rs"]
 mod kms;
+#[path = "pointer_input.rs"]
+mod pointer_input;
 #[path = "surface_texture.rs"]
 mod surface_texture;
 use self::kms::KmsState;
@@ -708,6 +710,10 @@ impl TouchRoutes {
 #[derive(Debug, Default)]
 struct ButtonRoutes {
     buttons: HashMap<u32, bool>,
+    shortcut: Option<pointer_input::ShortcutGrab>,
+    /// Extra clicks in an active grab, popup and candidate presses have no
+    /// policy press. Their matching up cannot finish a later WM interaction.
+    skip_wm_release: HashSet<u32>,
     modal: bool,
     owner_epoch: (bool, u64),
     releases_pending: HashSet<u32>,
@@ -724,6 +730,7 @@ impl ButtonRoutes {
     }
 
     fn cancel_delivered(&mut self) {
+        self.shortcut = None;
         for (&button, delivered) in &mut self.buttons {
             if std::mem::replace(delivered, false) {
                 self.releases_pending.insert(button);
@@ -832,8 +839,13 @@ fn scroll_mode(
         ScrollMode::Locked(state.session_lock_epoch)
     } else if shared.screenshot_grab_active {
         ScrollMode::Capture
+    } else if shared.button_routes.shortcut.is_some() {
+        // A synthetic wheel release must not finish the physical drag.
+        ScrollMode::Suspended
     } else if shared.system_ui_grab_active || shared.pair_divider_held {
         ScrollMode::SystemUi
+    } else if shared.scroll_capture_active {
+        ScrollMode::Passthrough
     } else {
         ScrollMode::Client
     }
@@ -907,6 +919,7 @@ struct SharedState {
     scroll_capture_active: bool,
     /// True while JWM's built-in launcher or lock screen owns all input.
     system_ui_grab_active: bool,
+    switcher_active: bool,
     pair_palette_active: bool,
     pair_divider: Option<crate::backend::api::PairDivider>,
     pair_divider_held: bool,
@@ -951,6 +964,7 @@ impl Default for SharedState {
             screenshot_grab_active: false,
             scroll_capture_active: false,
             system_ui_grab_active: false,
+            switcher_active: false,
             pair_palette_active: false,
             pair_divider: None,
             pair_divider_held: false,
@@ -976,6 +990,7 @@ impl SharedState {
     /// four-finger navigation; every other modal keeps all swipe tails out.
     fn allows_wm_swipe(&self, id: u64, fingers: u32) -> bool {
         self.session_active
+            && self.button_routes.shortcut.is_none()
             && !self.scroll_capture_active
             && if self.system_ui_grab_active {
                 !self.screenshot_grab_active && id != 0 && self.wm_swipe_panel == Some(id)
@@ -1020,6 +1035,79 @@ impl SharedState {
             configured
         };
         self.binding_config = Some(config);
+    }
+
+    fn set_system_ui_grab(&mut self, active: bool, switcher: bool) {
+        if self.system_ui_grab_active && (!active || self.switcher_active != switcher) {
+            // A panel can close by pointer while an arrow is still down.
+            // Its timer must not survive into desktop bindings or a new panel.
+            self.repeat = None;
+        }
+        self.system_ui_grab_active = active;
+        self.switcher_active = switcher;
+    }
+
+    fn repeatable_key(&self, keysym: KeySym, mods: Mods) -> bool {
+        use crate::backend::common_define::keys;
+        // libinput supplies only physical edges. JWM's panel navigation
+        // and text editing expect X11-style repeats even for unbound keys.
+        if self.system_ui_grab_active
+            && !self.pair_palette_active
+            && (mods.is_empty() || self.switcher_active)
+        {
+            // The switcher's activation modifier stays down while browsing.
+            match keysym {
+                keys::KEY_Up
+                | keys::KEY_Down
+                | keys::KEY_Left
+                | keys::KEY_Right
+                | keys::KEY_Page_Up
+                | keys::KEY_Page_Down
+                | keys::KEY_BackSpace => return true,
+                keys::KEY_Tab | keys::KEY_ISO_Left_Tab if self.switcher_active => return true,
+                _ => {}
+            }
+        }
+        self.key_bindings
+            .iter()
+            .find(|binding| binding.keysym == keysym && binding.mods == mods)
+            .is_some_and(|binding| binding.repeatable)
+    }
+
+    fn owns_key_repeat(&self, state: &JwmWaylandState) -> bool {
+        // Inhibitors, a new exclusive layer and viewer handoff can take
+        // effect without any further physical event to cancel the timer.
+        self.session_active
+            && !state.session_locked
+            && (self.system_ui_grab_active
+                || self.screenshot_grab_active
+                || self.scroll_capture_active
+                || (!state.seat.keyboard_shortcuts_inhibited()
+                    && state.exclusive_keyboard_layer().is_none()
+                    && !super::viewer_handoff::inhibits(state)
+                    && !super::viewer_handoff::quarantined(state)))
+    }
+
+    fn next_key_repeat(
+        &mut self,
+        state: &JwmWaylandState,
+        generation: u64,
+        now: Instant,
+    ) -> Option<BackendEvent> {
+        let config = CONFIG.load();
+        let allowed = self.owns_key_repeat(state)
+            && self
+                .binding_config
+                .as_ref()
+                .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &config));
+        advance_key_repeat(
+            &mut self.repeat,
+            generation,
+            self.mods_state,
+            allowed,
+            state.session_lock_epoch,
+            now,
+        )
     }
 
     fn replace_key_grabs(&mut self, grabs: &[(Mods, KeySym)]) {
@@ -1101,25 +1189,9 @@ fn arm_key_repeat_timer(
     let timer = Timer::from_duration(KEY_REPEAT_DELAY);
     handle
         .insert_source(timer, move |_, _, state| {
-            let event = {
-                let mut shared = shared.lock_safe();
-                let mods_raw = shared.mods_state;
-                let config = CONFIG.load_full();
-                let repeat_allowed = shared.session_active
-                    && !state.session_locked
-                    && shared
-                        .binding_config
-                        .as_ref()
-                        .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &config));
-                advance_key_repeat(
-                    &mut shared.repeat,
-                    generation,
-                    mods_raw,
-                    repeat_allowed,
-                    state.session_lock_epoch,
-                    Instant::now(),
-                )
-            };
+            let event = shared
+                .lock_safe()
+                .next_key_repeat(state, generation, Instant::now());
             let Some(event) = event else {
                 return TimeoutAction::Drop;
             };
@@ -3584,7 +3656,7 @@ impl UdevBackend {
                     reconcile_touch_routes(state, &shared);
                     let (gesture_modal, wm_swipe_allowed, session_active) = {
                         let s = shared.lock_safe();
-                        (!s.session_active || (!state.session_locked && (s.screenshot_grab_active || s.system_ui_grab_active)),
+                        (!s.session_active || (!state.session_locked && (s.screenshot_grab_active || s.system_ui_grab_active || s.button_routes.shortcut.is_some())),
                         !state.session_locked && s.allows_wm_swipe(state.gesture_swipe_id, state.gesture_swipe.fingers),
                         s.session_active)
                     };
@@ -3609,6 +3681,7 @@ impl UdevBackend {
                         }
                         InputEvent::DeviceRemoved { device } => {
                             input_devices_for_events.borrow_mut().removed(&device);
+                            shared.lock_safe().button_routes.remove_device(device.sysname());
                             crate::backend::wayland_scroll::remove_device(state, device.sysname());
                             if [&state.gesture_swipe_device, &state.gesture_pinch_device, &state.gesture_hold_device]
                                 .into_iter().any(|owner| owner.as_deref() == Some(device.sysname())) {
@@ -3619,286 +3692,35 @@ impl UdevBackend {
                         InputEvent::PointerMotion { event, .. } => {
                             let delta = event.delta();
                             let time = event.time();
-                            let (mut x, mut y, mut output, in_screenshot) = {
-                                let mut s = shared.lock_safe();
-                                s.pointer_x += delta.x;
-                                s.pointer_y += delta.y;
-                                let (x, y) = project_pointer_to_outputs(
-                                    s.enabled_outputs(), s.pointer_x, s.pointer_y,
-                                );
-                                s.pointer_x = x;
-                                s.pointer_y = y;
-                                let output = output_at(s.enabled_outputs(), x, y);
-                                (x, y, output, (s.screenshot_grab_active || s.system_ui_grab_active || s.pair_divider_held) && !state.session_locked)
-                            };
-
-                            let mut location: Point<f64, Logical> = (x, y).into();
-                            if let Some(pointer) = state.seat.get_pointer() {
-                                location = state.constrain_pointer_location(
-                                    state.pointer_location,
-                                    location,
-                                    &pointer,
-                                );
-                                x = location.x;
-                                y = location.y;
-                                let mut s = shared.lock_safe();
-                                s.pointer_x = x;
-                                s.pointer_y = y;
-                                output = output_at(s.enabled_outputs(), x, y);
+                            if let Some(event) = pointer_input::motion(
+                                state, &shared, time,
+                                |s| (s.pointer_x + delta.x, s.pointer_y + delta.y),
+                                Some(RelativeMotionEvent {
+                                    delta, delta_unaccel: event.delta_unaccel(), time,
+                                }),
+                            ) {
+                                pending_events.lock_safe().push_back(event);
                             }
-                            state.pointer_location = location;
-
-                            state.update_popup_grab_for_pointer(location, None);
-                            let under = state.seat_hit(location);
-                            let hit = under.window.map(HitTarget::Surface);
-                            let ime = if in_screenshot {
-                                Default::default()
-                            } else {
-                                state.ime_pointer_target(location, under.window, None)
-                            };
-                            let focus = ime.focus.or(under.focus);
-
-                            if let Some(pointer) = state.seat.get_pointer() {
-                                pointer.relative_motion(
-                                    state,
-                                    if in_screenshot { None } else { focus.clone() },
-                                    &RelativeMotionEvent {
-                                        delta,
-                                        delta_unaccel: event.delta_unaccel(),
-                                        time,
-                                    },
-                                );
-                                crate::backend::wayland_scroll::motion(&pointer,
-                                    state,
-                                    if in_screenshot { None } else { focus },
-                                    &MotionEvent {
-                                        location,
-                                        serial: SCOUNTER.next_serial(),
-                                        time,
-                                    },
-                                );
-                                pointer.frame(state);
-                            }
-
-                            if ime.captured {
-                                return;
-                            }
-                            pending_events.lock_safe().push_back(BackendEvent::MotionNotify {
-                                target: hit.unwrap_or(HitTarget::Background { output }),
-                                root_x: x,
-                                root_y: y,
-                                time: time.millis(),
-                            });
                         }
                         InputEvent::PointerMotionAbsolute { event, .. } => {
-                            let time = event.time();
-                            let (mut x, mut y, mut output, in_screenshot) = {
-                                let mut s = shared.lock_safe();
-                                let (w, h, origin_x, origin_y) = output_bounds(s.enabled_outputs());
-                                let pos = event.position_transformed(smithay::utils::Size::from((w, h)));
-                                let (x, y) = project_pointer_to_outputs(
-                                    s.enabled_outputs(),
-                                    origin_x as f64 + pos.x,
-                                    origin_y as f64 + pos.y,
-                                );
-                                s.pointer_x = x;
-                                s.pointer_y = y;
-                                let output = output_at(s.enabled_outputs(), s.pointer_x, s.pointer_y);
-                                (s.pointer_x, s.pointer_y, output, (s.screenshot_grab_active || s.system_ui_grab_active || s.pair_divider_held) && !state.session_locked)
-                            };
-
-                            let mut location: Point<f64, Logical> = (x, y).into();
-                            if let Some(pointer) = state.seat.get_pointer() {
-                                location = state.constrain_pointer_location(
-                                    state.pointer_location,
-                                    location,
-                                    &pointer,
-                                );
-                                x = location.x;
-                                y = location.y;
-                                let mut s = shared.lock_safe();
-                                s.pointer_x = x;
-                                s.pointer_y = y;
-                                output = output_at(s.enabled_outputs(), x, y);
+                            if let Some(event) = pointer_input::motion(
+                                state, &shared, event.time(),
+                                |s| {
+                                    let (w, h, origin_x, origin_y) = output_bounds(s.enabled_outputs());
+                                    let pos = event.position_transformed(smithay::utils::Size::from((w, h)));
+                                    (origin_x as f64 + pos.x, origin_y as f64 + pos.y)
+                                },
+                                None,
+                            ) {
+                                pending_events.lock_safe().push_back(event);
                             }
-                            state.pointer_location = location;
-
-                            state.update_popup_grab_for_pointer(location, None);
-                            let under = state.seat_hit(location);
-                            let hit = under.window.map(HitTarget::Surface);
-                            let ime = if in_screenshot {
-                                Default::default()
-                            } else {
-                                state.ime_pointer_target(location, under.window, None)
-                            };
-                            let focus = ime.focus.or(under.focus);
-
-                            if let Some(pointer) = state.seat.get_pointer() {
-                                crate::backend::wayland_scroll::motion(&pointer,
-                                    state,
-                                    if in_screenshot { None } else { focus },
-                                    &MotionEvent {
-                                        location,
-                                        serial: SCOUNTER.next_serial(),
-                                        time,
-                                    },
-                                );
-                                pointer.frame(state);
-                            }
-
-                            if ime.captured {
-                                return;
-                            }
-                            pending_events.lock_safe().push_back(BackendEvent::MotionNotify {
-                                target: hit.unwrap_or(HitTarget::Background { output }),
-                                root_x: x,
-                                root_y: y,
-                                time: time.millis(),
-                            });
                         }
                         InputEvent::PointerButton { event, .. } => {
-                            let time = event.time();
-                            let button_code = event.button_code();
-                            let pressed = matches!(event.state(), smithay::backend::input::ButtonState::Pressed);
-
-                            let detail_btn = pointer_button_detail(button_code);
-                            let (x, y, output, in_screenshot, on_toast_card) = {
-                                let s = shared.lock_safe();
-                                let x = s.pointer_x;
-                                let y = s.pointer_y;
-                                let _mods = s.mods_state;
-                                let output = output_at(s.enabled_outputs(), x, y);
-                                (
-                                    x,
-                                    y,
-                                    output,
-                                    (s.screenshot_grab_active || s.system_ui_grab_active || s.pair_divider_held) && !state.session_locked,
-                                    !state.session_locked && press_hits_toast(&s.toast_rects, x, y),
-                                )
-                            };
-                            // A card is drawn over the client, so it absorbs
-                            // its own clicks. The WM still receives the event
-                            // below and remains the actor that dismisses the
-                            // card and invokes the action.
-                            let on_toast = swallow_toast_button(
-                                &mut toast_swallowed_buttons,
-                                button_code,
-                                detail_btn,
-                                pressed,
-                                on_toast_card,
-                            );
-
-                            let location: Point<f64, Logical> = (x, y).into();
-
-                            state.update_popup_grab_for_pointer(location, Some(event.state()));
-                            let under = state.seat_hit(location);
-                            let hit = under.window.map(HitTarget::Surface);
-                            let popup_hit = under.popup_parent.is_some();
-                            let focus = under.focus;
-
-                            let on_divider = {
-                                let pointer_busy=state.seat.get_pointer().is_some_and(|p|p.is_grabbed());
-                                let mut s=shared.lock_safe();
-                                divider_button_route(&mut s,button_code,pressed,state.session_locked,
-                                    pointer_busy,state.popup_grab_toplevel.is_some() || popup_hit)
-                            };
-                            if on_divider && let Some(pointer)=state.seat.get_pointer() {
-                                crate::backend::wayland_scroll::motion(&pointer,state,None,&MotionEvent {
-                                    location,serial:SCOUNTER.next_serial(),time,
-                                });
-                                pointer.frame(state);
-                            }
-                            let deliver_button = shared.lock_safe().button_routes.button(
-                                button_code, pressed, !in_screenshot && !on_toast && !on_divider,
-                            );
-                            reconcile_button_routes(state, &shared);
-                            let ime = if deliver_button {
-                                state.ime_pointer_target(location, under.window, Some((button_code, event.state())))
-                            } else {
-                                Default::default()
-                            };
-                            let captured = ime.captured;
-                            if deliver_button {
-                                if let Some(pointer) = state.seat.get_pointer() {
-                                    let focus = ime.resolve_focus(state, &pointer, focus, !pressed, time);
-                                    // Ensure focus is up-to-date before sending the button.
-                                    crate::backend::wayland_scroll::motion(&pointer,
-                                        state,
-                                        focus,
-                                        &MotionEvent {
-                                            location,
-                                            serial: SCOUNTER.next_serial(),
-                                            time,
-                                        },
-                                    );
-
-                                    pointer.button(
-                                        state,
-                                        &ButtonEvent {
-                                            serial: SCOUNTER.next_serial(),
-                                            time,
-                                            button: button_code,
-                                            state: if pressed {
-                                                smithay::backend::input::ButtonState::Pressed
-                                            } else {
-                                                smithay::backend::input::ButtonState::Released
-                                            },
-                                        },
-                                    );
-                                    pointer.frame(state);
-                                }
-
-                                if pressed && !popup_hit && !captured {
-                                    state.focus_pointer_target(location, SCOUNTER.next_serial(), true);
-                                }
-                            }
-
-                            if captured || wm_button_hidden_by_popup(popup_hit, on_toast || on_divider) {
-                                if std::env::var("JWM_DEBUG_BUTTONS")
-                                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                                    .unwrap_or(false)
-                                {
-                                    log::info!(
-                                        "[udev:btn->popup] button_code={} detail={} x={:.1} y={:.1}",
-                                        button_code,
-                                        detail_btn,
-                                        x,
-                                        y
-                                    );
-                                }
-                            } else if pressed {
-                                let mods_state = shared.lock_safe().mods_state;
-
-                                let debug_buttons = std::env::var("JWM_DEBUG_BUTTONS")
-                                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                                    .unwrap_or(false);
-                                if debug_buttons {
-                                    log::info!(
-                                        "[udev:btn->wm] button_code={} detail={} mods_state=0x{:x} x={:.1} y={:.1} target={:?}",
-                                        button_code,
-                                        detail_btn,
-                                        mods_state,
-                                        x,
-                                        y,
-                                        hit.unwrap_or(HitTarget::Background { output })
-                                    );
-                                }
-                                pending_events.lock_safe().push_back(BackendEvent::ButtonPress {
-                                    target: hit.unwrap_or(HitTarget::Background { output }),
-                                    state: mods_state,
-                                    detail: detail_btn,
-                                    time: time.millis(),
-                                    root_x: x,
-                                    root_y: y,
-                                });
-                            } else {
-                                pending_events.lock_safe().push_back(BackendEvent::ButtonRelease {
-                                    target: hit.unwrap_or(HitTarget::Background { output }),
-                                    detail: detail_btn,
-                                    time: time.millis(),
-                                    root_x: x,
-                                    root_y: y,
-                                });
+                            if let Some(event) = pointer_input::button(
+                                state, &shared, &mut toast_swallowed_buttons,
+                                event.device().sysname(), event.button_code(), event.state(), event.time(),
+                            ) {
+                                pending_events.lock_safe().push_back(event);
                             }
                         }
                         InputEvent::Keyboard { event, .. } => {
@@ -4155,17 +3977,7 @@ impl UdevBackend {
                                         .copied()
                                         .unwrap_or(0);
                                     let clean_mods = Mods::from_bits_truncate(mods_state) & allowed_shortcut_mods();
-                                    let is_repeatable = s
-                                        .key_bindings
-                                        .iter()
-                                        .find(|binding| {
-                                            binding.keysym == keysym
-                                                && binding.mods == clean_mods
-                                        })
-                                        .map(|binding| binding.repeatable)
-                                        .unwrap_or(false);
-
-                                    if is_repeatable {
+                                    if s.repeatable_key(keysym, clean_mods) {
                                         s.repeat_generation = s.repeat_generation.wrapping_add(1);
                                         let generation = s.repeat_generation;
                                         s.repeat = Some(RepeatState {
@@ -4250,8 +4062,15 @@ impl UdevBackend {
                                 // mirror releases to the WM while the grab is
                                 // active, even for a key whose press predates
                                 // it — Alt itself is the common one.
-                                if !session_locked && system_ui_grab_active {
-                                    let mods_state = shared.lock_safe().mods_state;
+                                // A move also needs Shift-up to update precision
+                                // snapping while the pointer stays stationary.
+                                let (moving, mods_state) = {
+                                    let s = shared.lock_safe();
+                                    (s.button_routes.shortcut.is_some(), s.mods_state)
+                                };
+                                if !session_locked && (system_ui_grab_active
+                                    || (moving && !shortcuts_inhibited && !handled_by_exclusive_layer))
+                                {
                                     pending_events.lock_safe().push_back(
                                         BackendEvent::KeyRelease {
                                             keycode: keycode_u8,
@@ -4549,6 +4368,8 @@ impl UdevBackend {
                             crate::backend::scroll::ScrollMode::Suspended,
                         );
                         reconcile_button_routes(state, &shared);
+                        // Suspend drops devices without matching physical ups.
+                        shared.lock_safe().button_routes.buttons.clear();
                         pending_events
                             .lock_safe()
                             .retain(|event| !matches!(event, BackendEvent::KeyPress { .. }));
@@ -5643,7 +5464,9 @@ impl CompositorWorkspaceEffects for UdevBackend {
         }
         {
             let mut shared = self.shared.lock_safe();
-            shared.system_ui_grab_active = overlay.is_some() || shared.pair_palette_active;
+            let active = overlay.is_some() || shared.pair_palette_active;
+            let switcher = overlay.as_ref().is_some_and(|ui| ui.switcher.is_some());
+            shared.set_system_ui_grab(active, switcher);
             shared.wm_swipe_panel = overlay
                 .as_ref()
                 .filter(|ui| !ui.locked)
@@ -5865,8 +5688,9 @@ impl CompositorWorkspaceEffects for UdevBackend {
         {
             let mut shared = self.shared.lock_safe();
             shared.pair_palette_active = palette.is_some();
-            shared.system_ui_grab_active =
-                shared.pair_palette_active || self.compositor_desired.system_ui.is_some();
+            let active = shared.pair_palette_active || self.compositor_desired.system_ui.is_some();
+            let switcher = shared.switcher_active;
+            shared.set_system_ui_grab(active, switcher);
             shared.wm_swipe_panel = None;
             let modal = shared.system_ui_grab_active
                 || shared.screenshot_grab_active
@@ -8009,6 +7833,18 @@ impl Backend for UdevBackend {
                 if matches!(&next, Some(BackendEvent::KeyPress { .. })) {
                     let (changed, token) = {
                         let mut shared = self.shared.lock_safe();
+                        // Recheck a queued timer event too: the recipient
+                        // may have changed later in the same calloop dispatch.
+                        if let Some(BackendEvent::KeyPress {
+                            keycode,
+                            repeat: true,
+                            ..
+                        }) = &next
+                            && (!shared.owns_key_repeat(&self.state)
+                                || shared.repeat.is_none_or(|held| held.keycode != *keycode))
+                        {
+                            continue;
+                        }
                         refresh_shortcut_snapshot(&mut shared)
                     };
                     if let Some(token) = token {
@@ -8478,6 +8314,7 @@ impl Backend for UdevBackend {
                 shared.system_ui_grab_active
                     || shared.screenshot_grab_active
                     || shared.scroll_capture_active
+                    || shared.button_routes.shortcut.is_some()
                     || !shared.session_active
             };
             let capture_inactive = !self.shared.lock_safe().session_active;
@@ -9089,6 +8926,84 @@ mod udev_backend_selection_tests {
             pressed_at,
             timer_token: None,
         })
+    }
+
+    #[test]
+    fn new_client_inhibitor_stops_a_held_shortcut_without_another_key_edge() {
+        use crate::backend::wayland_udev::image_copy_capture::{
+            authority_tests::App, wire_test_client::Server,
+        };
+        let mut server = Server::new();
+        let mut app = App::new(&mut server);
+        server.state.set_active_toplevel(Some(app.window));
+        let start = Instant::now();
+        let mut shared = SharedState::default();
+        shared.refresh_key_bindings(CONFIG.load_full());
+        shared.mods_state = Mods::ALT.bits();
+        shared.repeat = repeat(12, Mods::ALT, 1_000, start);
+        shared.repeat.as_mut().unwrap().session_lock_epoch = server.state.session_lock_epoch;
+        let first = start + KEY_REPEAT_DELAY;
+        assert!(shared.next_key_repeat(&server.state, 12, first).is_some());
+
+        let seat = app.client.bind("wl_seat", 7);
+        let manager = app
+            .client
+            .bind("zwp_keyboard_shortcuts_inhibit_manager_v1", 1);
+        let inhibitor = app.client.new_id();
+        app.client
+            .request(manager, 1, &[inhibitor, app.surface, seat]);
+        server.roundtrip();
+        assert!(server.state.seat.keyboard_shortcuts_inhibited());
+        assert!(
+            shared
+                .next_key_repeat(&server.state, 12, first + KEY_REPEAT_INTERVAL)
+                .is_none()
+        );
+        assert!(shared.repeat.is_none());
+
+        app.client.request(inhibitor, 0, &[]);
+        server.roundtrip();
+        assert!(!server.state.seat.keyboard_shortcuts_inhibited());
+        assert!(
+            shared
+                .next_key_repeat(&server.state, 12, first + KEY_REPEAT_INTERVAL * 2)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn panel_navigation_repeats_only_while_the_grab_owns_the_key() {
+        use crate::backend::common_define::keys;
+        let mut shared = SharedState::default();
+        assert!(!shared.repeatable_key(keys::KEY_Down, Mods::NONE));
+        shared.set_system_ui_grab(true, false);
+        for key in [keys::KEY_Down, keys::KEY_Page_Up, keys::KEY_BackSpace] {
+            assert!(shared.repeatable_key(key, Mods::NONE));
+            assert!(!shared.repeatable_key(key, Mods::SUPER));
+        }
+        for key in [keys::KEY_Escape, keys::KEY_Return, keys::KEY_Delete] {
+            assert!(!shared.repeatable_key(key, Mods::NONE));
+        }
+        shared.repeat = repeat(9, Mods::NONE, 2_000, Instant::now());
+        shared.suppressed_keycodes.insert(42);
+        shared.set_system_ui_grab(true, false);
+        assert!(
+            shared.repeat.is_some(),
+            "repainting the same panel retains repeat"
+        );
+        shared.set_system_ui_grab(false, false);
+        shared.set_system_ui_grab(true, true);
+        assert!(shared.repeatable_key(keys::KEY_Down, Mods::ALT));
+        assert!(shared.repeatable_key(keys::KEY_Tab, Mods::SUPER | Mods::SHIFT));
+        assert!(!shared.repeatable_key(keys::KEY_Delete, Mods::ALT));
+        assert!(
+            shared.repeat.is_none(),
+            "reopening cannot rearm the previous grab"
+        );
+        assert!(
+            shared.suppressed_keycodes.contains(&42),
+            "release stays suppressed"
+        );
     }
 
     #[test]

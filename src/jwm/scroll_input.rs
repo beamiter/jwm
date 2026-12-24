@@ -29,6 +29,7 @@ enum Control {
     List,
     Slider { row: usize, kind: ControlKind },
     Navigation,
+    ButtonBinding { target: HitTarget, modifiers: u16 },
     Capture,
 }
 
@@ -197,7 +198,7 @@ impl Jwm {
         backend.compositor_cancel_scroll();
     }
 
-    fn pointer_scroll_owner(&self, epoch: u64, desktop: bool) -> Option<Owner> {
+    fn pointer_scroll_owner(&self, epoch: u64, target: Option<HitTarget>) -> Option<Owner> {
         if self.features.system_ui.is_locked() {
             return None;
         }
@@ -211,8 +212,12 @@ impl Jwm {
             "expose"
         } else if self.features.annotation_active {
             "annotation"
-        } else if desktop && !self.features.system_ui.is_active() {
-            "desktop"
+        } else if !self.features.system_ui.is_active() {
+            match target? {
+                HitTarget::Background { .. } => "desktop",
+                HitTarget::Surface(win) if self.wintoclient(win).is_some() => "client_button",
+                HitTarget::Surface(_) => return None,
+            }
         } else {
             return None;
         };
@@ -288,12 +293,17 @@ impl Jwm {
             }
             return;
         }
-        let desktop = matches!(target, HitTarget::Background { .. });
-        let Some(owner) = self.pointer_scroll_owner(packet.owner_epoch, desktop) else {
+        let Some(owner) = self.pointer_scroll_owner(packet.owner_epoch, Some(target)) else {
             return;
         };
-        let mut control = self.pointer_scroll_control(backend, x, y);
         let precise = packet.source != ScrollSource::Wheel;
+        let mut control = match owner.panel {
+            "client_button" if precise => return,
+            "client_button" | "desktop" if !precise => {
+                Some(Control::ButtonBinding { target, modifiers })
+            }
+            _ => self.pointer_scroll_control(backend, x, y),
+        };
         let now = Instant::now();
         if packet.has_motion() || packet.phase == ScrollPhase::Started {
             self.features.pointer_scroll.kinetic = None;
@@ -397,7 +407,8 @@ impl Jwm {
                 } else {
                     packet.delta
                 };
-                let allow_horizontal = matches!(control, Control::Navigation);
+                let allow_horizontal =
+                    matches!(control, Control::Navigation | Control::ButtonBinding { .. });
                 if dx != 0.0 || dy != 0.0 {
                     stream.horizontal = Some(allow_horizontal && dx.abs() > dy.abs());
                 }
@@ -413,9 +424,10 @@ impl Jwm {
                     ScrollPhase::Cancelled => xbar_core::ScrollPhase::Cancelled,
                 };
                 let mode = match control {
-                    Control::Slider { .. } | Control::Capture | Control::List => {
-                        ScrollMode::Adjustment
-                    }
+                    Control::ButtonBinding { .. }
+                    | Control::Slider { .. }
+                    | Control::Capture
+                    | Control::List => ScrollMode::Adjustment,
                     Control::Navigation => ScrollMode::Navigation,
                 };
                 if let Some(step) =
@@ -459,7 +471,8 @@ impl Jwm {
             }
         }
         if packet.phase != ScrollPhase::Ended
-            && self.pointer_scroll_owner(backend.compositor_scroll_epoch(), desktop) == Some(owner)
+            && self.pointer_scroll_owner(backend.compositor_scroll_epoch(), Some(target))
+                == Some(owner)
         {
             self.features
                 .pointer_scroll
@@ -482,7 +495,7 @@ impl Jwm {
                         self.last_mouse_root.1,
                     ) == SystemUiHitTarget::Unavailable);
         if !crate::config::CONFIG.load().motion_enabled()
-            || self.pointer_scroll_owner(backend.compositor_scroll_epoch(), false)
+            || self.pointer_scroll_owner(backend.compositor_scroll_epoch(), None)
                 != Some(kinetic.owner)
             || !still_on_list
         {

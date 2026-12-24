@@ -4883,13 +4883,22 @@ impl Config {
             | Mods::MOD3
             | Mods::MOD5;
         let mods = Mods::from_bits_truncate(raw_mods) & mask;
-        let button = MouseButton::from_u8(detail);
-        self.get_buttons().iter().any(|binding| {
-            binding.click_type == WMClickType::ClickClientWin
-                && binding.func.is_some()
-                && binding.button == button
-                && binding.mask & mask == mods
-        })
+        // This also runs on high-resolution wheel packets. Skip unrelated
+        // buttons before resolving actions and cloning their arguments.
+        let matches = |binding: &ButtonConfig| {
+            binding.button == detail
+                && self.convert_button_config(binding).is_some_and(|b| {
+                    b.click_type == WMClickType::ClickClientWin
+                        && b.mask & mask == mods
+                        && b.func.is_some()
+                })
+        };
+        let buttons = &self.inner.mouse_bindings.buttons;
+        if buttons.is_empty() {
+            Self::get_default_button_configs().iter().any(matches)
+        } else {
+            buttons.iter().any(matches)
+        }
     }
 
     pub fn get_buttons(&self) -> Vec<WMButton> {
