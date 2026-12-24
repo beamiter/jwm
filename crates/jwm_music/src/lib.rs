@@ -34,7 +34,9 @@ CREATE TRIGGER IF NOT EXISTS tracks_ai AFTER INSERT ON tracks BEGIN
 INSERT INTO search(rowid,title,artist,album,path) VALUES(new.id,new.title,new.artist,new.album,new.path); END;
 CREATE TRIGGER IF NOT EXISTS tracks_ad AFTER DELETE ON tracks BEGIN
 INSERT INTO search(search,rowid,title,artist,album,path) VALUES('delete',old.id,old.title,old.artist,old.album,old.path); END;
-CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE ON tracks BEGIN
+CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE ON tracks
+WHEN old.id IS NOT new.id OR old.title IS NOT new.title OR old.artist IS NOT new.artist
+OR old.album IS NOT new.album OR old.path IS NOT new.path BEGIN
 INSERT INTO search(search,rowid,title,artist,album,path) VALUES('delete',old.id,old.title,old.artist,old.album,old.path);
 INSERT INTO search(rowid,title,artist,album,path) VALUES(new.id,new.title,new.artist,new.album,new.path); END;
 CREATE TABLE IF NOT EXISTS queue_items(id INTEGER PRIMARY KEY AUTOINCREMENT,track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,identity TEXT NOT NULL);
@@ -636,6 +638,9 @@ impl Library {
             return Err("Music catalog changed during scan; retry".into());
         }
         if summary.indexed != 0 {
+            // The scan already owns the root publication transaction.
+            // Never acquire a writer lock just to upgrade a search trigger.
+            upgrade_search_update_trigger(&transaction)?;
             transaction.execute(
                 "INSERT INTO tracks(root_id,path,identity,title,artist,album,duration)
                   SELECT ?1,path,identity,title,artist,album,duration
@@ -660,6 +665,35 @@ impl Library {
         Ok(summary)
     }
 }
+// SQLite stores the historical trigger without IF NOT EXISTS or the final
+// semicolon. Only the exact shipped predecessor may be replaced.
+const LEGACY_SEARCH_UPDATE_TRIGGER: &str = r#"CREATE TRIGGER tracks_au AFTER UPDATE ON tracks BEGIN
+INSERT INTO search(search,rowid,title,artist,album,path) VALUES('delete',old.id,old.title,old.artist,old.album,old.path);
+INSERT INTO search(rowid,title,artist,album,path) VALUES(new.id,new.title,new.artist,new.album,new.path); END"#;
+const GUARDED_SEARCH_UPDATE_TRIGGER: &str = r#"CREATE TRIGGER tracks_au AFTER UPDATE ON tracks
+WHEN old.id IS NOT new.id OR old.title IS NOT new.title OR old.artist IS NOT new.artist
+OR old.album IS NOT new.album OR old.path IS NOT new.path BEGIN
+INSERT INTO search(search,rowid,title,artist,album,path) VALUES('delete',old.id,old.title,old.artist,old.album,old.path);
+INSERT INTO search(rowid,title,artist,album,path) VALUES(new.id,new.title,new.artist,new.album,new.path); END;"#;
+
+fn search_update_trigger(connection: &Connection) -> rusqlite::Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='tracks_au'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+fn upgrade_search_update_trigger(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    if search_update_trigger(transaction)?.as_deref() == Some(LEGACY_SEARCH_UPDATE_TRIGGER) {
+        transaction.execute("DROP TRIGGER tracks_au", [])?;
+        transaction.execute(GUARDED_SEARCH_UPDATE_TRIGGER, [])?;
+    }
+    Ok(())
+}
+
 // Both path sets are unique and contain only non-null paths copied from
 // tracks. Equal counts and an exact lookup of every current identity prove
 // equality in both directions without building EXCEPT temp trees under the
@@ -1001,6 +1035,207 @@ mod tests {
                 .success()
         );
     }
+    #[test]
+    fn search_trigger_upgrade_is_transactional_and_keeps_payload_and_identity() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let guarded = search_update_trigger(&db).unwrap().unwrap();
+        db.execute("DROP TRIGGER tracks_au", []).unwrap();
+        db.execute(LEGACY_SEARCH_UPDATE_TRIGGER, []).unwrap();
+        assert_eq!(
+            search_update_trigger(&db).unwrap().as_deref(),
+            Some(LEGACY_SEARCH_UPDATE_TRIGGER)
+        );
+        db.execute_batch(
+            "INSERT INTO roots VALUES(1,'/music');
+             INSERT INTO tracks VALUES(1,1,'/music/a','old','title','artist','album',2);
+             INSERT INTO queue_items(track_id,identity) VALUES(1,'old');
+             UPDATE queue_state SET cursor=last_insert_rowid();",
+        )
+        .unwrap();
+        for commit in [false, true] {
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            upgrade_search_update_trigger(&tx).unwrap();
+            assert_eq!(
+                search_update_trigger(&tx).unwrap().as_deref(),
+                Some(guarded.as_str())
+            );
+            tx.execute("UPDATE tracks SET identity='new',duration=3 WHERE id=1", [])
+                .unwrap();
+            tx.execute(
+                "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+                [],
+            )
+            .unwrap();
+            let duration: f64 = tx.query_row(
+                "SELECT t.duration FROM search JOIN tracks t ON t.id=search.rowid WHERE search MATCH 'title'",
+                [],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(duration, 3.);
+            let unchanged: bool = tx.query_row(
+                "SELECT t.identity=q.identity FROM tracks t JOIN queue_items q ON t.id=q.track_id",
+                [],
+                |row| row.get(0),
+            ).unwrap();
+            assert!(!unchanged);
+            if commit {
+                tx.commit().unwrap();
+            } else {
+                tx.rollback().unwrap();
+                assert_eq!(
+                    search_update_trigger(&db).unwrap().as_deref(),
+                    Some(LEGACY_SEARCH_UPDATE_TRIGGER)
+                );
+                assert_eq!(
+                    db.query_row("SELECT duration FROM tracks", [], |row| row
+                        .get::<_, f64>(0))
+                        .unwrap(),
+                    2.
+                );
+            }
+        }
+        assert_eq!(
+            search_update_trigger(&db).unwrap().as_deref(),
+            Some(guarded.as_str())
+        );
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        upgrade_search_update_trigger(&tx).unwrap();
+        tx.execute("DELETE FROM queue_items", []).unwrap();
+        tx.execute("UPDATE tracks SET id=5 WHERE id=1", []).unwrap();
+        assert_eq!(
+            tx.query_row(
+                "SELECT rowid FROM search WHERE search MATCH 'title'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            5
+        );
+        tx.execute(
+            "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        db.execute("DROP TRIGGER tracks_au", []).unwrap();
+        let unknown =
+            LEGACY_SEARCH_UPDATE_TRIGGER.replace("ON tracks BEGIN", "ON tracks WHEN 1 BEGIN");
+        db.execute(&unknown, []).unwrap();
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        upgrade_search_update_trigger(&tx).unwrap();
+        assert_eq!(
+            search_update_trigger(&tx).unwrap().as_deref(),
+            Some(unknown.as_str())
+        );
+        tx.rollback().unwrap();
+    }
+
+    #[test]
+    fn legacy_search_trigger_upgrades_only_with_a_real_changed_scan_publication() {
+        let fixture =
+            std::env::temp_dir().join(format!("jwm-music-fts-upgrade-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let music = fixture.join("music");
+        std::fs::create_dir(&music).unwrap();
+        let track = music.join("Stable.wav");
+        std::fs::write(&track, b"old").unwrap();
+        let db = fixture.join("test.db");
+        let mut scanner = Library::open(&db).unwrap();
+        scanner.add_root(&music).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let extract = |path: &Path, file: &std::fs::File, _: &AtomicBool| -> Result<Track> {
+            Ok(Track {
+                path: path.to_string_lossy().into_owned(),
+                title: "Stable title".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration_seconds: Some(file.metadata()?.len() as f64),
+            })
+        };
+        scanner
+            .scan_with_probe(&music, &cancelled, || Ok(()), extract)
+            .unwrap();
+        // Model a database from the previous release, not an unrecognized trigger.
+        scanner
+            .connection
+            .execute("DROP TRIGGER tracks_au", [])
+            .unwrap();
+        scanner
+            .connection
+            .execute(LEGACY_SEARCH_UPDATE_TRIGGER, [])
+            .unwrap();
+        let mut reader = Library::open(&db).unwrap();
+        let saved = reader.enqueue(&track).unwrap();
+        assert_eq!(
+            search_update_trigger(&reader.connection)
+                .unwrap()
+                .as_deref(),
+            Some(LEGACY_SEARCH_UPDATE_TRIGGER)
+        );
+        let first = reader.search("Stable", 10).unwrap();
+        assert_eq!(first[0].duration_seconds, Some(3.));
+        // Exercise the exact cache fence even on a tiny fast fixture.
+        let revision = reader.search_revision().unwrap();
+        reader.search_cache.borrow_mut().at(revision);
+        reader
+            .search_cache
+            .borrow_mut()
+            .remember("\"Stable\"".into(), 10, &first);
+        let summary = scanner
+            .scan_with_probe(
+                &music,
+                &cancelled,
+                || Ok(()),
+                |_, _, _| panic!("unchanged files must not be re-probed"),
+            )
+            .unwrap();
+        assert_eq!((summary.unchanged, summary.indexed), (1, 0));
+        assert_eq!(
+            search_update_trigger(&reader.connection)
+                .unwrap()
+                .as_deref(),
+            Some(LEGACY_SEARCH_UPDATE_TRIGGER)
+        );
+        std::fs::write(&track, b"new-size").unwrap();
+        let summary = scanner
+            .scan_with_probe(&music, &cancelled, || Ok(()), extract)
+            .unwrap();
+        assert_eq!(summary.indexed, 1);
+        assert_eq!(
+            search_update_trigger(&reader.connection)
+                .unwrap()
+                .as_deref(),
+            Some(GUARDED_SEARCH_UPDATE_TRIGGER.trim_end_matches(';'))
+        );
+        assert_eq!(
+            reader.search("Stable", 10).unwrap()[0].duration_seconds,
+            Some(8.)
+        );
+        let queue = reader.queue().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].id, saved);
+        assert!(!queue[0].unchanged);
+        scanner
+            .connection
+            .execute(
+                "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+                [],
+            )
+            .unwrap();
+        drop(reader);
+        drop(scanner);
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
     #[test]
     fn no_change_add_remove_and_rejected_scan_preserve_the_other_queue() {
         let fixture = std::env::temp_dir().join(format!("jwm-music-noop-{}", std::process::id()));
