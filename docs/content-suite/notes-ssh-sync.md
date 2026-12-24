@@ -89,8 +89,24 @@ On a non-PTY stdin/stdout channel, send six bytes `JWMNS\x01` to receive
 `L` confirms held, and `B` reports contention and ends the process. `Q`
 or input EOF ends the session and releases any held lock. Invalid input
 fails closed. The session has a single 30-second absolute deadline, not
-extended by partial input. It does not expose notebook names, read notes,
-or provide synchronization by itself. Do not use it for write operations.
+extended by partial input. Version 1 does not expose notebook names or read notes.
+
+For version 2, send `JWMNS\x02` and acquire the same lock with `L`.
+Only while held, send `M` once. The helper verifies that the configured
+root still names the locked inode before and after inventory, then returns:
+
+- `M`, followed by a four-byte big-endian payload length (at most 4 MiB);
+- a four-byte big-endian note count;
+- each entry: two-byte big-endian UTF-8 relative-path length (1–4096),
+  exact path bytes, eight-byte big-endian file size, and 32 SHA-256 digest bytes.
+
+No absolute paths or note bodies are transmitted. Invalid entries reject
+the inventory before sending a frame. A truncated frame, disconnect, timeout
+or extra request is failure; discard incomplete data and do not infer
+deletions. The same 30-second deadline governs scanning and nonblocking
+response writes, and `Q` or EOF releases the lock. The frame is an inventory
+observation, not a committed receipt; no synchronization or write operation
+is provided. Use a non-PTY OpenSSH channel with normal host-key verification.
 
 ## Required acceptance before enabling writes
 
