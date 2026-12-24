@@ -512,7 +512,7 @@ def main():
         xdotool("windowfocus", "--sync", xwindow)
         # Select the registered Markdown document, not the read-only excerpt.
         # It exists only in the citation's owning knowledge space.
-        def observed_registered_note():
+        def observed_registered_note(root=files_app):
             def row_member(node):
                 state = node.get_state_set()
                 return node.get_role(), node.get_name(), (
@@ -521,7 +521,7 @@ def main():
                 )
 
             return collected_document_title(
-                stable_observations(files_app, row_member, transient),
+                stable_observations(root, row_member, transient),
                 note.name, str(note.parent), Atspi,
             )
 
@@ -1022,11 +1022,19 @@ def main():
                 until("owned Notes process closed", lambda: (
                     old_wid not in xsearch("--pid", str(old_notes_pid))
                     and not Path(f"/proc/{old_notes_pid}").exists()))
+                if len(original_accessibles) != 1 or xwindow not in xsearch("--pid", str(files.pid)):
+                    raise RuntimeError("original Files window identity is ambiguous after restart")
+                original_editor_route = original_accessibles[0]
+                def original_route_present():
+                    return original_editor_route in tuple(
+                        files_app.get_child_at_index(i) for i in range(files_app.get_child_count()))
+                until("original Files accessibility window retained", original_route_present, transient)
                 xdotool("windowfocus", "--sync", xwindow)
-                click(until("same registered Markdown row after Notes close", observed_registered_note, transient),
-                      Atspi, xwindow)
-                activate(until("same note edit action", lambda: named(
-                    traverse(files_app), "在 Notes 中编辑", Atspi, {roles.PUSH_BUTTON}, require_action=True), transient))
+                click(until("same registered Markdown row in the ORIGINAL Files window",
+                            lambda: observed_registered_note(original_editor_route), transient), Atspi, xwindow)
+                activate(until("same note edit action in original Files window", lambda: named(
+                    traverse(original_editor_route), "在 Notes 中编辑", Atspi,
+                    {roles.PUSH_BUTTON}, require_action=True), transient))
                 wid, notes_pid = until("fresh scoped Notes process for the mixed saved draft", observed_editor)
                 if notes_pid == old_notes_pid or note.read_bytes() != saved:
                     raise RuntimeError("restart did not preserve the saved mixed note")

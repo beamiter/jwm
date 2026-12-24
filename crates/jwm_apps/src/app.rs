@@ -186,6 +186,20 @@ enum PickerMode {
     Save(bool),
     CropExport,
 }
+impl PickerMode {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Notes => "打开 UTF-8 文本文件",
+            Self::Images => "打开图片",
+            Self::Attachment => "插入笔记本附件",
+            Self::VideoCitation => "选择已收录的 Video 文件",
+            Self::PictureCitation => "选择已收录的 Picture 文件",
+            Self::Template => "从只读模板新建笔记",
+            Self::CropExport => "另存裁剪 PNG",
+            Self::Save(_) => "导出 / 另存为文本文件",
+        }
+    }
+}
 // The list is the first Tab stop after the path field.
 const PICKER_LIST_FOCUS: usize = 0;
 
@@ -1218,16 +1232,7 @@ impl App {
         match dialog {
             Dialog::Picker(mut picker) => {
                 picker.offset = picker.offset.min(picker.entries.len().saturating_sub(rows));
-                let title = match picker.mode {
-                    PickerMode::Notes => "打开 UTF-8 文本文件",
-                    PickerMode::Images => "打开图片",
-                    PickerMode::Attachment => "插入笔记本附件",
-                    PickerMode::VideoCitation => "选择已收录的 Video 文件",
-                    PickerMode::PictureCitation => "选择已收录的 Picture 文件",
-                    PickerMode::Template => "从只读模板新建笔记",
-                    PickerMode::CropExport => "另存裁剪 PNG",
-                    PickerMode::Save(_) => "导出 / 另存为文本文件",
-                };
+                let title = picker.mode.title();
                 let built_in = matches!(picker.mode, PickerMode::Template);
                 let heading_width = r.w - if built_in { 244. } else { 48. };
                 ui::text(

@@ -218,11 +218,13 @@ impl Semantics {
                     }
                     nodes.push((*id, node));
                 }
-            } else if matches!(
-                &app.dialog,
-                Some(Dialog::Picker(picker)) if matches!(picker.mode, super::PickerMode::VideoCitation)
-            ) {
-                modal.set_label("选择已收录的 Video 文件");
+            } else if let Some(Dialog::Picker(picker)) = &app.dialog
+                && matches!(
+                    picker.mode,
+                    super::PickerMode::VideoCitation | super::PickerMode::PictureCitation
+                )
+            {
+                modal.set_label(picker.mode.title());
             } else if let Some(Dialog::ImageMetadata(view)) = &app.dialog {
                 modal.set_label("图片信息");
                 modal.set_description(format!("{}\n{}", view.title, view.details));
@@ -470,6 +472,42 @@ mod tests {
     use super::*;
     use gio::prelude::FileExt;
     use std::fs;
+
+    #[test]
+    fn citation_pickers_expose_their_distinct_visual_title_to_accesskit() {
+        let mut app = App::new(true, Vec::new()).unwrap();
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 720, 480).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        let mut semantics = Semantics::default();
+        for (query, command, title) in [
+            ("video", "插入 Video A–B 片段", "选择已收录的 Video 文件"),
+            (
+                "picture",
+                "插入 Picture 区域引用",
+                "选择已收录的 Picture 文件",
+            ),
+        ] {
+            app.action(Action::Palette);
+            app.ime(query.into(), true);
+            app.draw(&cr, 720., 480., false);
+            let palette = semantics.update(&app, 1.);
+            let row = palette
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(command))
+                .unwrap()
+                .0;
+            assert!(semantics.action(&mut app, request(row, Request::Click)));
+            app.draw(&cr, 720., 480., false);
+            let tree = semantics.update(&app, 1.);
+            assert!(
+                matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.mode.title() == title)
+            );
+            let modal = tree.nodes.iter().find(|(id, _)| *id == MODAL).unwrap();
+            assert_eq!(modal.1.label(), Some(title));
+            app.action(Action::Cancel);
+        }
+    }
 
     #[test]
     fn line_jump_exposes_invalid_input_and_an_actionable_destination() {
