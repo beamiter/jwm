@@ -385,6 +385,7 @@ pub struct JwmWaylandState {
     /// seat, so asking for it from inside the handler always answers
     /// `NoSelection`. The request is deferred by one turn of the event loop.
     pub clipboard_pending: Option<Vec<String>>,
+    pub(crate) clipboard_notifier: Option<crate::backend::update_notifier::AsyncUpdateNotifier>,
     pub loop_handle: smithay::reexports::calloop::LoopHandle<'static, JwmWaylandState>,
     pub pending_events: Arc<Mutex<std::collections::VecDeque<BackendEvent>>>,
 
@@ -3202,6 +3203,8 @@ impl XwmHandler for JwmWaylandState {
         if let Some(environment) = self.x11_environment.take() {
             environment.remove("DISPLAY");
         }
+        self.xwayland_selection_cleared(SelectionTarget::Clipboard);
+        self.xwayland_selection_cleared(SelectionTarget::Primary);
         // There will be no more X11 DestroyNotify events. Retire each
         // window once, including windows still waiting for a wl_surface.
         // Smithay can still look up the WM from a queued Wayland commit.
@@ -3799,8 +3802,17 @@ impl JwmWaylandState {
                 // `SelectionHandler::new_selection`, so the history entry JWM
                 // was offering must be retired here. Otherwise
                 // `send_selection` keeps serving it to Wayland pastes.
-                self.retire_clipboard_selection();
+                if self.clipboard_offered.is_none()
+                    && current_data_device_selection_userdata(&self.seat).is_some()
+                {
+                    // The seat already carries an XWayland proxy. A second
+                    // copy must not discard a completed, undrained first one.
+                    self.begin_clipboard_selection();
+                } else {
+                    self.retire_clipboard_selection();
+                }
                 self.clipboard_offered = None;
+                self.capture_xwayland_clipboard(&mime_types);
                 set_data_device_selection(&self.display_handle, &self.seat, mime_types, ());
             }
             SelectionTarget::Primary => {
@@ -3819,7 +3831,9 @@ impl JwmWaylandState {
                     return;
                 }
                 if current_data_device_selection_userdata(&self.seat).is_some() {
-                    self.retire_clipboard_selection();
+                    // The reader checks ownership during transfer. Keep copies
+                    // already received if the owner exits before the next tick.
+                    self.begin_clipboard_selection();
                     clear_data_device_selection(&self.display_handle, &self.seat);
                 }
             }
@@ -4316,6 +4330,7 @@ impl JwmWaylandState {
                 clipboard_delivered_generation: 0,
                 clipboard_offered: None,
                 clipboard_pending: None,
+                clipboard_notifier: None,
                 loop_handle: handle.clone(),
                 pending_events,
                 compositor_dead_windows: Vec::new(),
@@ -6120,6 +6135,18 @@ fn selection_payload_for_mime<'a>(
 /// threads.
 const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CLIPBOARD_IO_WORKERS: usize = 8;
+const MAX_QUEUED_COPIES: usize = 8;
+
+/// A VT switch can pause delivery while XWayland still produces copies.
+/// Keep the newest generations even if the workers finish out of order.
+fn enqueue_clipboard_copy<T>(queue: &mut Vec<(u64, T)>, generation: u64, payload: T) {
+    queue.push((generation, payload));
+    if queue.len() > MAX_QUEUED_COPIES {
+        queue.sort_unstable_by_key(|(generation, _)| *generation);
+        queue.remove(0);
+    }
+}
+
 static ACTIVE_CLIPBOARD_IO_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 struct ClipboardIoPermit<'a>(&'a AtomicUsize);
@@ -6333,6 +6360,74 @@ impl JwmWaylandState {
         self.begin_clipboard_selection();
     }
 
+    // The Wayland seat holds a compositor-owned proxy for an X11 selection.
+    // Reading it as a native data source would fail. Keep the same generation,
+    // I/O budget and completion path while using the native X11 reader.
+    fn capture_xwayland_clipboard(&self, mime_types: &[String]) {
+        use crate::backend::clipboard_offer::{is_secret, preferred_history_mime};
+        if !crate::config::CONFIG.load().behavior().clipboard_history
+            || is_secret(mime_types)
+            || preferred_history_mime(mime_types).is_none()
+        {
+            return;
+        }
+        let Some(wm) = self.published_xwm() else {
+            return;
+        };
+        let Some(owner) = wm.external_clipboard_owner() else {
+            return;
+        };
+        let Some(display) = self
+            .x11_environment
+            .as_ref()
+            .and_then(|env| env.var("DISPLAY").ok())
+        else {
+            return;
+        };
+        let Some(permit) = acquire_clipboard_io_permit() else {
+            return;
+        };
+        let authority = wm.compositor_selection_authority();
+        self.spawn_clipboard_reader(permit, move || {
+            crate::backend::clipboard_x11::read_xwayland_copy(
+                &display,
+                authority,
+                owner,
+                CLIPBOARD_IO_TIMEOUT,
+            )
+        });
+    }
+
+    fn spawn_clipboard_reader(
+        &self,
+        permit: ClipboardIoPermit<'static>,
+        read: impl FnOnce() -> Option<crate::backend::clipboard_offer::CapturedClipboard>
+        + Send
+        + 'static,
+    ) {
+        let generation = self.clipboard_capture_generation;
+        let captured = Arc::clone(&self.clipboard_captured);
+        let notifier = self.clipboard_notifier.clone();
+        let wake = self.client_flush_tx.clone();
+        let worker = std::thread::Builder::new()
+            .name("jwm-clipboard-read".to_string())
+            .spawn(move || {
+                let _permit = permit;
+                if let Some(payload) = read() {
+                    enqueue_clipboard_copy(&mut captured.lock_safe(), generation, payload);
+                    // The DRM loop can sleep with a static desktop. Wake the
+                    // handler after publication. Nested hosts poll on dispatch.
+                    if !notifier.is_some_and(|notifier| notifier.is_healthy() && notifier.notify())
+                    {
+                        let _ = wake.send(());
+                    }
+                }
+            });
+        if let Err(error) = worker {
+            warn!("clipboard: failed to start selection reader: {error}");
+        }
+    }
+
     /// Ask the selection owner for its payload and record it in the history.
     ///
     /// Offers marked as secrets never get this far. Text wins when present;
@@ -6375,53 +6470,31 @@ impl JwmWaylandState {
             return;
         }
 
-        let generation = self.clipboard_capture_generation;
-        let captured = std::sync::Arc::clone(&self.clipboard_captured);
-        let worker = std::thread::Builder::new()
-            .name("jwm-clipboard-read".to_string())
-            .spawn(move || {
-                let _permit = permit;
-                let limit = if as_png {
-                    crate::backend::clipboard_offer::MAX_IMAGE_HISTORY_BYTES + 1
-                } else {
-                    crate::backend::clipboard_offer::MAX_TEXT_BYTES + 1
-                };
-                let Ok(buffer) = read_clipboard_payload(
-                    std::fs::File::from(std::os::fd::OwnedFd::from(read)),
-                    limit,
-                    CLIPBOARD_IO_TIMEOUT,
-                ) else {
-                    return;
-                };
-                let payload = if as_png {
-                    if buffer.is_empty()
-                        || buffer.len() > crate::backend::clipboard_offer::MAX_IMAGE_HISTORY_BYTES
-                    {
-                        return;
-                    }
-                    let Some(png) = crate::backend::clipboard_offer::image_offer_to_history_png(
-                        &buffer,
-                        &mime_for_decode,
-                    ) else {
-                        return;
-                    };
-                    crate::backend::clipboard_offer::CapturedClipboard::Png(png)
-                } else {
-                    if buffer.len() > crate::backend::clipboard_offer::MAX_TEXT_BYTES {
-                        return;
-                    }
-                    let Ok(text) = String::from_utf8(buffer) else {
-                        return;
-                    };
-                    crate::backend::clipboard_offer::CapturedClipboard::Text(text)
-                };
-                if let Ok(mut captured) = captured.lock() {
-                    captured.push((generation, payload));
-                }
-            });
-        if let Err(error) = worker {
-            warn!("clipboard: failed to start selection reader: {error}");
-        }
+        self.spawn_clipboard_reader(permit, move || {
+            use crate::backend::clipboard_offer::{
+                CapturedClipboard, MAX_IMAGE_HISTORY_BYTES, MAX_TEXT_BYTES,
+                image_offer_to_history_png,
+            };
+            let limit = if as_png {
+                MAX_IMAGE_HISTORY_BYTES
+            } else {
+                MAX_TEXT_BYTES
+            };
+            let buffer = read_clipboard_payload(
+                std::fs::File::from(std::os::fd::OwnedFd::from(read)),
+                limit + 1,
+                CLIPBOARD_IO_TIMEOUT,
+            )
+            .ok()?;
+            if buffer.len() > limit {
+                return None;
+            }
+            if as_png {
+                image_offer_to_history_png(&buffer, &mime_for_decode).map(CapturedClipboard::Png)
+            } else {
+                String::from_utf8(buffer).ok().map(CapturedClipboard::Text)
+            }
+        });
     }
 
     /// Payloads copied since the last call, oldest first.
@@ -8114,6 +8187,21 @@ mod clipboard_io_tests {
         drop(write_end);
         worker.join().unwrap();
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn undrained_clipboard_backlog_keeps_only_the_newest_generations() {
+        let mut queue = Vec::new();
+        let limit = super::MAX_QUEUED_COPIES as u64;
+        for generation in (1..=2 * limit).rev() {
+            super::enqueue_clipboard_copy(&mut queue, generation, generation);
+            assert!(queue.len() <= super::MAX_QUEUED_COPIES);
+        }
+        let mut delivered = 0;
+        assert_eq!(
+            super::order_clipboard_captures(queue, &mut delivered),
+            (limit + 1..=2 * limit).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -10123,6 +10211,25 @@ mod protocol_hardening_tests {
             }
             assert_eq!(state.drain_clipboard_captured(), expected);
         }
+    }
+
+    #[test]
+    fn consecutive_xwayland_copies_keep_finished_history_before_drain() {
+        let mut server = Server::new();
+        let state = &mut server.state;
+        state.adopt_xwayland_selection(SelectionTarget::Clipboard, vec!["UTF8_STRING".to_owned()]);
+        state.clipboard_captured.lock().unwrap().push((
+            state.clipboard_capture_generation,
+            CapturedClipboard::Text("first X copy".to_owned()),
+        ));
+        state.adopt_xwayland_selection(
+            SelectionTarget::Clipboard,
+            vec!["application/octet-stream".to_owned()],
+        );
+        assert_eq!(
+            state.drain_clipboard_captured(),
+            vec![CapturedClipboard::Text("first X copy".to_owned())]
+        );
     }
 
     #[test]

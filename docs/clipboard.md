@@ -263,6 +263,14 @@ through a new temporary requestor window, so a late reply from an older owner
 cannot cross into a newer password-manager offer and bypass its secret
 marker.
 
+In Wayland sessions, copies from XWayland applications enter the same
+history as copies from native clients. JWM checks the session's X server
+and the external owner, then requests a fresh target list on a private
+connection. A secret marker on either list suppresses capture. The reader
+stops if ownership changes and leaves paste requests to the XWayland
+bridge. Selecting text for middle-click paste (PRIMARY) does not add it to
+clipboard history.
+
 Screenshots published to the clipboard are also recorded into history. On
 X11, JWM ignores its own selection ownership for capture (so serving an entry
 back does not loop), which means screenshot PNG must be recorded explicitly

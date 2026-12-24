@@ -1200,9 +1200,15 @@ fn connect_xwm(
     event_loop: &EventLoop<'static, JwmWaylandState>,
     state: &mut JwmWaylandState,
 ) -> (XWayland, RustConnection, usize) {
-    let display_number = xvfb.name().trim_start_matches(':');
-    let xwm_socket = UnixStream::connect(format!("/tmp/.X11-unix/X{display_number}"))
-        .expect("connect XWM to isolated Xvfb");
+    use std::os::unix::fs::MetadataExt as _;
+    let display_number = xvfb.name().trim_start_matches(':').parse::<u32>().unwrap();
+    let path = format!("/tmp/.X11-unix/X{display_number}");
+    let socket_id = || {
+        let meta = std::fs::symlink_metadata(&path).expect("isolated server socket");
+        (meta.dev(), meta.ino())
+    };
+    let before = socket_id();
+    let xwm_socket = UnixStream::connect(&path).expect("connect XWM to isolated Xvfb");
 
     let display_handle = display.handle();
     // `X11Wm::start_wm` requires the Wayland client created by
@@ -1211,17 +1217,28 @@ fn connect_xwm(
     // reaches an unconditional unwrap inside Smithay before any X11 event is
     // handled.  Keep this helper instance alive for the lifetime of the XWM;
     // the X11 side under test remains the isolated Xvfb connection above.
-    let (_xwayland_client_owner, xwayland_client) = XWayland::spawn(
-        &display_handle,
-        None,
-        std::iter::empty::<(String, String)>(),
-        std::iter::empty::<String>(),
-        false,
-        Stdio::null(),
-        Stdio::null(),
-        |_| {},
-    )
-    .expect("create Smithay XWayland client data for XWM fixture");
+    let spawn = |number: Option<u32>| {
+        XWayland::spawn(
+            &display_handle,
+            number,
+            std::iter::empty::<(String, String)>(),
+            std::iter::empty::<String>(),
+            false,
+            Stdio::null(),
+            Stdio::null(),
+            |_| {},
+        )
+    };
+    // Xvfb -displayfd can run without a lockfile. Exercise the collision
+    // even if automatic allocation happens to find a lower free number.
+    assert!(spawn(Some(display_number)).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse));
+    let (_xwayland_client_owner, xwayland_client) =
+        spawn(None).expect("create Smithay XWayland client data for XWM fixture");
+    assert_eq!(
+        socket_id(),
+        before,
+        "XWayland replaced the live Xvfb socket"
+    );
     state.publish_xwayland(
         X11Wm::start_wm(
             event_loop.handle(),
@@ -1237,6 +1254,168 @@ fn connect_xwm(
     let (conn, screen_num) =
         smithay::reexports::x11rb::connect(Some(xvfb.name())).expect("connect X11 test client");
     (_xwayland_client_owner, conn, screen_num)
+}
+
+#[test]
+fn xwm_history_reads_external_copies_without_taking_the_selection() {
+    use crate::backend::clipboard_offer::{CapturedClipboard, IsolatedXvfb};
+    use smithay::reexports::x11rb::{
+        protocol::{
+            Event,
+            xproto::{PropMode, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent},
+        },
+        wrapper::ConnectionExt as _,
+    };
+    use std::time::Duration;
+
+    let xvfb = IsolatedXvfb::acquire();
+    let mut fixture = XdgWireFixture::new("xwm-clipboard");
+    let state = &mut fixture.state;
+    let event_loop = &mut fixture._event_loop;
+    let (_xwm, conn, screen) = connect_xwm(&xvfb, &fixture.display, event_loop, state);
+    let notifier = crate::backend::update_notifier::AsyncUpdateNotifier::new().unwrap();
+    state.clipboard_notifier = Some(notifier.clone());
+    let owner = conn.generate_id().unwrap();
+    conn.create_window(
+        0,
+        owner,
+        conn.setup().roots[screen].root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    let clipboard = intern(&conn, b"CLIPBOARD");
+    let targets = intern(&conn, b"TARGETS");
+    let utf8 = intern(&conn, b"UTF8_STRING");
+    let latin1 = u32::from(AtomEnum::STRING);
+    let png = intern(&conn, b"image/png");
+    let secret = intern(&conn, b"x-kde-passwordManagerHint");
+    let mut image = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(2, 2)
+        .write_to(&mut image, image::ImageFormat::Png)
+        .unwrap();
+    let image = image.into_inner();
+
+    for (formats, payload, expected) in [
+        (vec![utf8, secret], &b""[..], None),
+        (
+            vec![utf8, png],
+            "窗口".as_bytes(),
+            Some(CapturedClipboard::Text("窗口".into())),
+        ),
+        (
+            vec![latin1],
+            &b"caf\xe9"[..],
+            Some(CapturedClipboard::Text("café".into())),
+        ),
+        (
+            vec![png],
+            &image[..],
+            Some(CapturedClipboard::Png(image.clone())),
+        ),
+    ] {
+        let generation = state.clipboard_capture_generation;
+        conn.set_selection_owner(owner, clipboard, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut readers = Vec::new();
+        let mut transfers = 0;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "no clipboard result for {formats:?}"
+            );
+            event_loop
+                .dispatch(Duration::from_millis(2), state)
+                .unwrap();
+            while let Some(event) = conn.poll_for_event().unwrap() {
+                let Event::SelectionRequest(request) = event else {
+                    continue;
+                };
+                assert_eq!(request.selection, clipboard);
+                if request.target == targets {
+                    readers.push(request.requestor);
+                    conn.change_property32(
+                        PropMode::REPLACE,
+                        request.requestor,
+                        request.property,
+                        AtomEnum::ATOM,
+                        &formats,
+                    )
+                    .unwrap();
+                } else {
+                    assert!(expected.is_some(), "secret-marked copy was read");
+                    assert_eq!(request.target, formats[0]);
+                    transfers += 1;
+                    conn.change_property8(
+                        PropMode::REPLACE,
+                        request.requestor,
+                        request.property,
+                        request.target,
+                        payload,
+                    )
+                    .unwrap();
+                }
+                conn.send_event(
+                    false,
+                    request.requestor,
+                    EventMask::NO_EVENT,
+                    SelectionNotifyEvent {
+                        response_type: SELECTION_NOTIFY_EVENT,
+                        sequence: 0,
+                        time: request.time,
+                        requestor: request.requestor,
+                        selection: request.selection,
+                        target: request.target,
+                        property: request.property,
+                    },
+                )
+                .unwrap();
+                conn.flush().unwrap();
+            }
+            if notifier.drain().unwrap() > 0
+                || (expected.is_none() && state.clipboard_capture_generation > generation)
+            {
+                assert_eq!(
+                    state.drain_clipboard_captured().as_slice(),
+                    expected.as_slice()
+                );
+                break;
+            }
+        }
+        assert_eq!(transfers, usize::from(expected.is_some()));
+        assert_eq!(readers.len(), 1 + transfers);
+        if transfers == 1 {
+            assert_ne!(readers[0], readers[1], "history needs its own requestor");
+        }
+        assert_eq!(
+            conn.get_selection_owner(clipboard)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .owner,
+            owner
+        );
+    }
+    // JWM's own selection goes back through the XWM proxy without a new capture.
+    state.offer_clipboard_text("chosen");
+    pump_xwm(event_loop, state, |s| {
+        s.published_xwm()
+            .unwrap()
+            .external_clipboard_owner()
+            .is_none()
+    });
+    assert!(state.drain_clipboard_captured().is_empty());
 }
 
 #[test]

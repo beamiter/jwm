@@ -24,6 +24,8 @@
 //! Isolating the connection also means a slow or hostile clipboard owner can
 //! never delay a frame.
 
+#[cfg(not(any(feature = "backend-x11rb", feature = "remote-x11")))]
+use smithay::reexports::x11rb;
 use std::os::fd::AsRawFd as _;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xfixes::ConnectionExt as XFixesExt;
@@ -1271,6 +1273,70 @@ fn intern(conn: &RustConnection, name: &str) -> Result<Atom, String> {
         .map_err(|error| format!("intern {name} reply: {error}"))
 }
 
+/// Read one external XWayland copy on a private connection. Smithay owns
+/// CLIPBOARD_MANAGER and bridges pastes. Its TARGETS notification is only
+/// a trigger: recheck every atom on a fresh requestor, including secret
+/// hints, and abandon the transfer on any subsequent ownership change.
+/// Never inherit the host DISPLAY or act as a second selection owner.
+#[cfg(feature = "wayland-backends")]
+pub(crate) fn read_xwayland_copy(
+    display: &str,
+    (root, wm): (Window, Window),
+    clipboard: Window,
+    timeout: std::time::Duration,
+) -> Option<CapturedClipboard> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut reader = Watcher::new(
+        Some(display),
+        CaptureProfile {
+            capture_existing: false,
+            ..CaptureProfile::HISTORY
+        },
+    )
+    .ok()?;
+    let screen = reader
+        .conn
+        .setup()
+        .roots
+        .iter()
+        .position(|s| s.root == root)?;
+    let selection = intern(&reader.conn, &format!("_NET_WM_CM_S{screen}")).ok()?;
+    if reader
+        .conn
+        .get_selection_owner(selection)
+        .ok()?
+        .reply()
+        .ok()?
+        .owner
+        != wm
+        || !reader.is_current_owner(clipboard)
+    {
+        return None;
+    }
+
+    reader.begin_capture(clipboard, x11rb::CURRENT_TIME);
+    while reader.capture.is_some() && std::time::Instant::now() < deadline {
+        match reader.conn.poll_for_event().ok()? {
+            Some(x11rb::protocol::Event::XfixesSelectionNotify(_)) => return None,
+            Some(event) => {
+                if let Some(copy) = reader.handle(&event) {
+                    return match copy {
+                        CopiedClipboard::Text(text) => Some(CapturedClipboard::Text(text)),
+                        CopiedClipboard::Png(bytes) => Some(CapturedClipboard::Png(bytes)),
+                        #[cfg(feature = "remote-x11")]
+                        CopiedClipboard::Files(_) => None,
+                    };
+                }
+            }
+            None => {
+                reader.wait_for_work(None, Some(deadline)).ok()?;
+                reader.retry_unanswered_conversion(std::time::Instant::now());
+            }
+        }
+    }
+    None
+}
+
 impl Watcher {
     fn effective_profile(&self) -> CaptureProfile {
         #[cfg(feature = "remote-x11")]
@@ -1327,8 +1393,12 @@ impl Watcher {
     /// Open a private connection, create the owner window, and start
     /// watching CLIPBOARD.
     fn new(display: Option<&str>, profile: CaptureProfile) -> Result<Self, String> {
-        let (conn, screen_num) = xbar_core::x11_connection::connect(display)
-            .map_err(|error| format!("clipboard connect: {error}"))?;
+        #[cfg(any(feature = "backend-x11rb", feature = "remote-x11"))]
+        let connect = xbar_core::x11_connection::connect;
+        #[cfg(not(any(feature = "backend-x11rb", feature = "remote-x11")))]
+        let connect = x11rb::connect;
+        let (conn, screen_num) =
+            connect(display).map_err(|error| format!("clipboard connect: {error}"))?;
         let root = conn
             .setup()
             .roots
@@ -1539,7 +1609,7 @@ impl Watcher {
             if handled_event {
                 continue;
             }
-            if let Err(error) = self.wait_for_work(wake, None) {
+            if let Err(error) = self.wait_for_work(Some(wake), None) {
                 log::warn!("clipboard: event wait failed: {error}");
                 return;
             }
@@ -1819,7 +1889,7 @@ impl Watcher {
 
     fn wait_for_work(
         &self,
-        wake: &crate::backend::update_notifier::AsyncUpdateNotifier,
+        wake: Option<&crate::backend::update_notifier::AsyncUpdateNotifier>,
         deadline: Option<std::time::Instant>,
     ) -> std::io::Result<()> {
         let mut descriptors = [
@@ -1829,7 +1899,7 @@ impl Watcher {
                 revents: 0,
             },
             libc::pollfd {
-                fd: wake.as_fd().as_raw_fd(),
+                fd: wake.map_or(-1, |wake| wake.as_fd().as_raw_fd()),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -1966,7 +2036,7 @@ impl Watcher {
                 }
                 let _ = self.handle(&event);
             }
-            if !handled && self.wait_for_work(wake, Some(deadline)).is_err() {
+            if !handled && self.wait_for_work(Some(wake), Some(deadline)).is_err() {
                 return None;
             }
         }
@@ -2129,7 +2199,7 @@ impl Watcher {
                 provisional_failure,
                 protocol_activity,
             );
-            if !handled && self.wait_for_work(wake, Some(poll_deadline)).is_err() {
+            if !handled && self.wait_for_work(Some(wake), Some(poll_deadline)).is_err() {
                 return;
             }
         }

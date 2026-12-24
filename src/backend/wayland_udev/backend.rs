@@ -7981,6 +7981,9 @@ impl Backend for UdevBackend {
         let readiness_source = handler
             .duplicate_update_readiness_fd()
             .and_then(&watch_readiness);
+        self.state.clipboard_notifier = readiness_source
+            .as_ref()
+            .and_then(|_| handler.async_update_notifier());
         let mut readiness_parked = false;
         let mut inactive_ipc_source = None;
         let mut was_active = true;
@@ -8280,7 +8283,15 @@ impl Backend for UdevBackend {
             }
             if should_run_handler_update(
                 can_present,
-                handled_any || update_requested,
+                handled_any
+                    || update_requested
+                    || self.state.clipboard_pending.is_some()
+                    || (self
+                        .state
+                        .clipboard_notifier
+                        .as_ref()
+                        .is_none_or(|n| !n.is_healthy())
+                        && !self.state.clipboard_captured.lock_safe().is_empty()),
                 handler_needs_tick,
                 needs_redraw,
                 compositor_pending,
@@ -9679,7 +9690,7 @@ mod udev_backend_selection_tests {
         assert!(compact.contains("handler.duplicate_update_readiness_fd()"));
         assert!(compact.contains("handler.duplicate_ipc_readiness_fd()"));
         assert!(compact.contains("handler.poll_inactive_ipc()"));
-        assert!(run.contains("handled_any || update_requested"));
+        assert!(compact.contains("handled_any||update_requested"));
     }
 
     #[test]

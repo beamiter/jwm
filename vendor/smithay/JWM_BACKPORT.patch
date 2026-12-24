@@ -4975,8 +4975,135 @@ index 40e3ee4..0000000
 -        state: xkb::State::new(&new_keymap),
 -    });
 -}
+diff --git a/src/xwayland/x11_sockets.rs b/src/xwayland/x11_sockets.rs
+index ddbd91b..67e74a0 100644
+--- a/src/xwayland/x11_sockets.rs
++++ b/src/xwayland/x11_sockets.rs
+@@ -1,6 +1,6 @@
+ use std::{
+     io::{Read, Write},
+-    os::unix::net::UnixStream,
++    os::unix::{fs::MetadataExt, net::UnixStream},
+ };
+ 
+ use tracing::{debug, info, warn};
+@@ -14,9 +14,9 @@ pub(crate) fn prepare_x11_sockets(
+ ) -> Result<(X11Lock, Vec<UnixStream>), std::io::Error> {
+     match display {
+         Some(d) => {
+-            if let Ok(lock) = X11Lock::grab(d) {
++            if let Ok(mut lock) = X11Lock::grab(d) {
+                 // we got a lockfile, try and create the socket
+-                match open_x11_sockets_for_display(d, open_abstract_socket) {
++                match open_x11_sockets_for_display(&mut lock, open_abstract_socket) {
+                     Ok(sockets) => return Ok((lock, sockets)),
+                     Err(err) => return Err(std::io::Error::from(err)),
+                 };
+@@ -25,9 +25,9 @@ pub(crate) fn prepare_x11_sockets(
+         None => {
+             for d in 0..33 {
+                 // if fails, try the next one
+-                if let Ok(lock) = X11Lock::grab(d) {
++                if let Ok(mut lock) = X11Lock::grab(d) {
+                     // we got a lockfile, try and create the socket
+-                    match open_x11_sockets_for_display(d, open_abstract_socket) {
++                    match open_x11_sockets_for_display(&mut lock, open_abstract_socket) {
+                         Ok(sockets) => return Ok((lock, sockets)),
+                         Err(err) => warn!(display = d, "Failed to create sockets: {err}"),
+                     }
+@@ -47,6 +47,7 @@ pub(crate) fn prepare_x11_sockets(
+ #[derive(Debug)]
+ pub(crate) struct X11Lock {
+     display: u32,
++    socket_id: Option<(u64, u64)>,
+ }
+ 
+ impl X11Lock {
+@@ -73,7 +74,10 @@ impl X11Lock {
+                 } else {
+                     debug!(display = number, "X11 lock acquired");
+                     // we got the lockfile and wrote our pid to it, all is good
+-                    Ok(X11Lock { display: number })
++                    Ok(X11Lock {
++                        display: number,
++                        socket_id: None,
++                    })
+                 }
+             }
+             Err(_) => {
+@@ -115,6 +119,17 @@ impl X11Lock {
+         }
+     }
+ 
++    // Servers using -displayfd can own a live socket without a lockfile.
++    // Let bind reject a busy pathname and only clean up our own socket.
++    fn bind_filesystem_socket(&mut self) -> rustix::io::Result<UnixStream> {
++        let path = format!("/tmp/.X11-unix/X{}", self.display);
++        let socket = open_socket(SocketAddrUnix::new(path.as_bytes())?)?;
++        let metadata = std::fs::symlink_metadata(&path)
++            .map_err(|error| Errno::from_io_error(&error).unwrap_or(Errno::IO))?;
++        self.socket_id = Some((metadata.dev(), metadata.ino()));
++        Ok(socket)
++    }
++
+     pub(crate) fn display_number(&self) -> u32 {
+         self.display
+     }
+@@ -123,9 +138,13 @@ impl X11Lock {
+ impl Drop for X11Lock {
+     fn drop(&mut self) {
+         info!("Cleaning up X11 lock.");
+-        // Cleanup all the X11 files
+-        if let Err(e) = ::std::fs::remove_file(format!("/tmp/.X11-unix/X{}", self.display)) {
+-            warn!(error = ?e, "Failed to remove X11 socket");
++        if let Some(id) = self.socket_id {
++            let path = format!("/tmp/.X11-unix/X{}", self.display);
++            if std::fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == id) {
++                if let Err(e) = std::fs::remove_file(&path) {
++                    warn!(error = ?e, "Failed to remove X11 socket");
++                }
++            }
+         }
+         if let Err(e) = ::std::fs::remove_file(format!("/tmp/.X{}-lock", self.display)) {
+             warn!(error = ?e, "Failed to remove X11 lockfile");
+@@ -138,15 +157,12 @@ impl Drop for X11Lock {
+ /// Should only be done after the associated lockfile is acquired!
+ #[cfg(target_os = "linux")]
+ fn open_x11_sockets_for_display(
+-    display: u32,
++    lock: &mut X11Lock,
+     open_abstract_socket: bool,
+ ) -> rustix::io::Result<Vec<UnixStream>> {
+-    let path = format!("/tmp/.X11-unix/X{display}");
+-    let _ = ::std::fs::remove_file(&path);
+-    // We know this path is not too long, these unwrap cannot fail
+-    let fs_addr = SocketAddrUnix::new(path.as_bytes()).unwrap();
+-    let mut sockets = vec![open_socket(fs_addr)?];
++    let mut sockets = vec![lock.bind_filesystem_socket()?];
+     if open_abstract_socket {
++        let path = format!("/tmp/.X11-unix/X{}", lock.display);
+         let abs_addr = SocketAddrUnix::new_abstract_name(path.as_bytes()).unwrap();
+         sockets.push(open_socket(abs_addr)?);
+     }
+@@ -158,14 +174,10 @@ fn open_x11_sockets_for_display(
+ /// Should only be done after the associated lockfile is acquired!
+ #[cfg(not(target_os = "linux"))]
+ fn open_x11_sockets_for_display(
+-    display: u32,
++    lock: &mut X11Lock,
+     _open_abstract_socket: bool,
+ ) -> rustix::io::Result<Vec<UnixStream>> {
+-    let path = format!("/tmp/.X11-unix/X{}", display);
+-    let _ = ::std::fs::remove_file(&path);
+-    // We know this path is not too long, these unwrap cannot fail
+-    let fs_addr = SocketAddrUnix::new(path.as_bytes()).unwrap();
+-    Ok(vec![open_socket(fs_addr)?])
++    Ok(vec![lock.bind_filesystem_socket()?])
+ }
+ 
+ /// Open an unix socket for listening and bind it to given path
 diff --git a/src/xwayland/xwm/mod.rs b/src/xwayland/xwm/mod.rs
-index 29e2f57..a985f51 100644
+index 29e2f57..dd6f69a 100644
 --- a/src/xwayland/xwm/mod.rs
 +++ b/src/xwayland/xwm/mod.rs
 @@ -181,8 +181,8 @@ use x11rb::{
@@ -5123,7 +5250,7 @@ index 29e2f57..a985f51 100644
                  }
              }
              calloop::channel::Event::Closed => {
-@@ -1068,6 +1130,12 @@ impl X11Wm {
+@@ -1068,6 +1130,19 @@ impl X11Wm {
          self.id
      }
  
@@ -5133,10 +5260,27 @@ index 29e2f57..a985f51 100644
 +        (self.screen.root, *self.wm_window)
 +    }
 +
++    /// Current external CLIPBOARD owner reported by XFixes. Never return
++    /// the selection proxy that serves the compositor's own Wayland seat.
++    pub fn external_clipboard_owner(&self) -> Option<X11Window> {
++        let owner = self.clipboard.owner;
++        (owner != x11rb::NONE && owner != *self.clipboard.window).then_some(owner)
++    }
++
      /// Whether or not the XSYNC extension is present
      ///
      /// This can be used to tell if the `_NET_WM_SYNC_REQUEST` protocol can be used.
-@@ -1470,6 +1538,52 @@ impl X11Wm {
+@@ -1308,6 +1383,9 @@ impl X11Wm {
+                 .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp)?;
+         }
+ 
++        // A compositor can publish outside X11 dispatch (a native copy or
++        // a history entry). No subsequent X11 event is guaranteed to flush it.
++        self.conn.flush()?;
+         Ok(())
+     }
+ 
+@@ -1470,6 +1548,52 @@ impl X11Wm {
          Err(PrimaryOutputError::OutputUnknown)
      }
  
@@ -5189,7 +5333,7 @@ index 29e2f57..a985f51 100644
      /// Sets the state of the "showing desktop" flag
      ///
      /// This updates the `_NET_SHOWING_DESKTOP` property on the root window to reflect whether or
-@@ -1561,6 +1675,20 @@ where
+@@ -1561,6 +1685,20 @@ where
      }
  
      match event {
@@ -5210,7 +5354,7 @@ index 29e2f57..a985f51 100644
          Event::CreateNotify(n) => {
              if n.window == *xwm.wm_window
                  || n.window == *xwm.xsettings.window
-@@ -1725,7 +1853,9 @@ where
+@@ -1725,7 +1863,9 @@ where
                  if n.override_redirect {
                      drop(_guard);
                      state.mapped_override_redirect_window(xwm_id, surface);
@@ -5221,7 +5365,7 @@ index 29e2f57..a985f51 100644
                      xwm.client_list.push(surface.window_id());
                      xwm.client_list_stacking.push(surface.window_id());
                      conn.change_property32(
-@@ -1884,6 +2014,7 @@ where
+@@ -1884,6 +2024,7 @@ where
                              state.last_configure.loc.y as i16,
                          )?;
                          if let Some(frame) = state.mapped_onto.take() {
@@ -5229,7 +5373,7 @@ index 29e2f57..a985f51 100644
                              conn.destroy_window(frame)?;
                          }
                          conn.change_property32(
-@@ -2400,25 +2531,29 @@ where
+@@ -2400,25 +2541,29 @@ where
                  }
              }
          }
@@ -5271,7 +5415,7 @@ index 29e2f57..a985f51 100644
                  )?;
              }
          }
-@@ -2499,6 +2634,19 @@ where
+@@ -2499,6 +2644,19 @@ where
                          }
                      }
                  }
@@ -5291,7 +5435,7 @@ index 29e2f57..a985f51 100644
                  x if x == xwm.atoms.WM_CHANGE_STATE => {
                      let data = msg.data.as_data32();
                      if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
-@@ -2529,6 +2677,12 @@ where
+@@ -2529,6 +2687,12 @@ where
                      );
                      if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
                          drop(_guard);

@@ -34,6 +34,21 @@ The opt-in client close helper checks the current WM_PROTOCOLS property
 before choosing WM_DELETE_WINDOW or the native X11 disconnect fallback.
 The original window-only close API retains its previous behavior.
 
+`X11Wm::external_clipboard_owner` exposes the XFixes owner only while an
+external client owns CLIPBOARD. JWM checks this ID and the compositor
+selection on its private history connection. The XWM flushes selection
+ownership changes immediately, including changes made from a native
+Wayland callback or the history picker outside X11 event dispatch.
+The isolated X server regression is
+`xwm_history_reads_external_copies_without_taking_the_selection` in
+`src/backend/wayland_udev/lifecycle_tests.rs` in the root repository.
+
+XWayland display allocation lets bind reject occupied filesystem sockets.
+X servers using `-displayfd` can be live without a traditional lockfile.
+Cleanup checks the bound socket's device and inode. The XWM lifecycle tests
+run such a server alongside the compositor's XWayland client and check that
+its socket survives startup.
+
 X11 windows can opt into bounding and input shape changes. The XWM reads
 the server rectangles in window-local logical coordinates and reports real
 SHAPE notifications. A helper mirrors the effective input region to the

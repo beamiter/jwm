@@ -6,10 +6,17 @@ pub mod color_policy;
 // selection; see the module for why they sit below the history.
 pub mod clipboard_offer;
 
-// X11 CLIPBOARD mechanics, shared by the x11rb backend and the remote helper.
-// Gated on x11rb being present rather than on a backend, because a slim
-// `backend-xcb,remote-x11` build has the helper without the x11rb backend.
-#[cfg(any(feature = "backend-x11rb", feature = "remote-x11"))]
+// XWayland reuses the X11 history reader. Smithay remains the selection
+// owner and handles pastes, so the serving side is unused in slim builds.
+#[cfg(any(
+    feature = "backend-x11rb",
+    feature = "remote-x11",
+    feature = "wayland-backends"
+))]
+#[cfg_attr(
+    not(any(feature = "backend-x11rb", feature = "remote-x11")),
+    allow(dead_code)
+)]
 pub mod clipboard_x11;
 pub mod common_define;
 pub mod edid;

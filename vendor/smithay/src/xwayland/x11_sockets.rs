@@ -1,6 +1,6 @@
 use std::{
     io::{Read, Write},
-    os::unix::net::UnixStream,
+    os::unix::{fs::MetadataExt, net::UnixStream},
 };
 
 use tracing::{debug, info, warn};
@@ -14,9 +14,9 @@ pub(crate) fn prepare_x11_sockets(
 ) -> Result<(X11Lock, Vec<UnixStream>), std::io::Error> {
     match display {
         Some(d) => {
-            if let Ok(lock) = X11Lock::grab(d) {
+            if let Ok(mut lock) = X11Lock::grab(d) {
                 // we got a lockfile, try and create the socket
-                match open_x11_sockets_for_display(d, open_abstract_socket) {
+                match open_x11_sockets_for_display(&mut lock, open_abstract_socket) {
                     Ok(sockets) => return Ok((lock, sockets)),
                     Err(err) => return Err(std::io::Error::from(err)),
                 };
@@ -25,9 +25,9 @@ pub(crate) fn prepare_x11_sockets(
         None => {
             for d in 0..33 {
                 // if fails, try the next one
-                if let Ok(lock) = X11Lock::grab(d) {
+                if let Ok(mut lock) = X11Lock::grab(d) {
                     // we got a lockfile, try and create the socket
-                    match open_x11_sockets_for_display(d, open_abstract_socket) {
+                    match open_x11_sockets_for_display(&mut lock, open_abstract_socket) {
                         Ok(sockets) => return Ok((lock, sockets)),
                         Err(err) => warn!(display = d, "Failed to create sockets: {err}"),
                     }
@@ -47,6 +47,7 @@ pub(crate) fn prepare_x11_sockets(
 #[derive(Debug)]
 pub(crate) struct X11Lock {
     display: u32,
+    socket_id: Option<(u64, u64)>,
 }
 
 impl X11Lock {
@@ -73,7 +74,10 @@ impl X11Lock {
                 } else {
                     debug!(display = number, "X11 lock acquired");
                     // we got the lockfile and wrote our pid to it, all is good
-                    Ok(X11Lock { display: number })
+                    Ok(X11Lock {
+                        display: number,
+                        socket_id: None,
+                    })
                 }
             }
             Err(_) => {
@@ -115,6 +119,17 @@ impl X11Lock {
         }
     }
 
+    // Servers using -displayfd can own a live socket without a lockfile.
+    // Let bind reject a busy pathname and only clean up our own socket.
+    fn bind_filesystem_socket(&mut self) -> rustix::io::Result<UnixStream> {
+        let path = format!("/tmp/.X11-unix/X{}", self.display);
+        let socket = open_socket(SocketAddrUnix::new(path.as_bytes())?)?;
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|error| Errno::from_io_error(&error).unwrap_or(Errno::IO))?;
+        self.socket_id = Some((metadata.dev(), metadata.ino()));
+        Ok(socket)
+    }
+
     pub(crate) fn display_number(&self) -> u32 {
         self.display
     }
@@ -123,9 +138,13 @@ impl X11Lock {
 impl Drop for X11Lock {
     fn drop(&mut self) {
         info!("Cleaning up X11 lock.");
-        // Cleanup all the X11 files
-        if let Err(e) = ::std::fs::remove_file(format!("/tmp/.X11-unix/X{}", self.display)) {
-            warn!(error = ?e, "Failed to remove X11 socket");
+        if let Some(id) = self.socket_id {
+            let path = format!("/tmp/.X11-unix/X{}", self.display);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == id) {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    warn!(error = ?e, "Failed to remove X11 socket");
+                }
+            }
         }
         if let Err(e) = ::std::fs::remove_file(format!("/tmp/.X{}-lock", self.display)) {
             warn!(error = ?e, "Failed to remove X11 lockfile");
@@ -138,15 +157,12 @@ impl Drop for X11Lock {
 /// Should only be done after the associated lockfile is acquired!
 #[cfg(target_os = "linux")]
 fn open_x11_sockets_for_display(
-    display: u32,
+    lock: &mut X11Lock,
     open_abstract_socket: bool,
 ) -> rustix::io::Result<Vec<UnixStream>> {
-    let path = format!("/tmp/.X11-unix/X{display}");
-    let _ = ::std::fs::remove_file(&path);
-    // We know this path is not too long, these unwrap cannot fail
-    let fs_addr = SocketAddrUnix::new(path.as_bytes()).unwrap();
-    let mut sockets = vec![open_socket(fs_addr)?];
+    let mut sockets = vec![lock.bind_filesystem_socket()?];
     if open_abstract_socket {
+        let path = format!("/tmp/.X11-unix/X{}", lock.display);
         let abs_addr = SocketAddrUnix::new_abstract_name(path.as_bytes()).unwrap();
         sockets.push(open_socket(abs_addr)?);
     }
@@ -158,14 +174,10 @@ fn open_x11_sockets_for_display(
 /// Should only be done after the associated lockfile is acquired!
 #[cfg(not(target_os = "linux"))]
 fn open_x11_sockets_for_display(
-    display: u32,
+    lock: &mut X11Lock,
     _open_abstract_socket: bool,
 ) -> rustix::io::Result<Vec<UnixStream>> {
-    let path = format!("/tmp/.X11-unix/X{}", display);
-    let _ = ::std::fs::remove_file(&path);
-    // We know this path is not too long, these unwrap cannot fail
-    let fs_addr = SocketAddrUnix::new(path.as_bytes()).unwrap();
-    Ok(vec![open_socket(fs_addr)?])
+    Ok(vec![lock.bind_filesystem_socket()?])
 }
 
 /// Open an unix socket for listening and bind it to given path

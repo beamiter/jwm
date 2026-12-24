@@ -47,6 +47,7 @@ pub enum CapturedClipboard {
 #[cfg(any(
     feature = "backend-x11rb",
     feature = "backend-xcb",
+    feature = "wayland-backends",
     feature = "remote-x11"
 ))]
 pub(crate) const X11_DIRECT_PROPERTY_BYTES: usize = 64 * 1024;
@@ -72,6 +73,7 @@ pub(crate) const X11_INCR_CHUNK_BYTES: usize = 240 * 1024;
 #[cfg(any(
     feature = "backend-x11rb",
     feature = "backend-xcb",
+    feature = "wayland-backends",
     feature = "remote-x11"
 ))]
 pub(crate) const X11_MAX_MULTIPLE_CONVERSIONS: usize = 64;
@@ -83,6 +85,7 @@ pub(crate) const X11_MAX_MULTIPLE_CONVERSIONS: usize = 64;
 #[cfg(any(
     feature = "backend-x11rb",
     feature = "backend-xcb",
+    feature = "wayland-backends",
     feature = "remote-x11"
 ))]
 pub(crate) const X11_MAX_ACTIVE_INCR_BYTES: usize = 512 * 1024 * 1024;

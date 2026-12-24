@@ -1136,6 +1136,13 @@ impl X11Wm {
         (self.screen.root, *self.wm_window)
     }
 
+    /// Current external CLIPBOARD owner reported by XFixes. Never return
+    /// the selection proxy that serves the compositor's own Wayland seat.
+    pub fn external_clipboard_owner(&self) -> Option<X11Window> {
+        let owner = self.clipboard.owner;
+        (owner != x11rb::NONE && owner != *self.clipboard.window).then_some(owner)
+    }
+
     /// Whether or not the XSYNC extension is present
     ///
     /// This can be used to tell if the `_NET_WM_SYNC_REQUEST` protocol can be used.
@@ -1376,6 +1383,9 @@ impl X11Wm {
                 .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp)?;
         }
 
+        // A compositor can publish outside X11 dispatch (a native copy or
+        // a history entry). No subsequent X11 event is guaranteed to flush it.
+        self.conn.flush()?;
         Ok(())
     }
 
