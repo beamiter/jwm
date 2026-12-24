@@ -689,10 +689,11 @@ fn create_node(
     if recorded.execution.effect == MutationEffect::NeedsReview
         || recorded.record_error.is_some() && recorded.execution.effect == MutationEffect::Completed
     {
-        let note = recorded.record_error.map_or_else(
-            || recorded.execution.detail,
-            |error| format!("最终记录未确认：{error}"),
-        );
+        let note = recorded
+            .record_error
+            .map_or(recorded.execution.detail, |error| {
+                format!("最终记录未确认：{error}")
+            });
         return Ok(MutationOutcome::CopyUnverified {
             detail: format!(
                 "操作 #{} 的创建结果需要核对。{} 目标：{}",
