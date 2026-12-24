@@ -18,6 +18,7 @@ import sys
 import time
 
 from editor_window_receipt import reader_receipt
+from restart_handoff_receipt import snapshot as restart_snapshot
 from notes_key_sequence import (
     SaveObservation, follow_citation, persist_before_follow, send_key, xdotool,
     raise_owned_window, click_owned_center,
@@ -240,6 +241,7 @@ def main():
     witness_evidence = None
     mixed_stage = None
     picture_command_failure = None
+    restart_handoff_failure = None
     if args.frame_witness:
         from video_frame_witness import sample_window
         from video_seek_frame_receipt import FrameWitnessEvidence, observe_seek_frame, state_bits
@@ -1060,11 +1062,50 @@ def main():
                         files_app.get_child_at_index(i) for i in range(files_app.get_child_count()))
                 until("original Files accessibility window retained", original_route_present, transient)
                 raise_owned_window(xwindow, files.pid, pid_for_window)
-                click(until("same registered Markdown row in the ORIGINAL Files window",
-                            lambda: observed_registered_note(original_editor_route), transient), Atspi, xwindow)
-                activate(until("same note edit action in original Files window", lambda: named(
-                    traverse(original_editor_route), "在 Notes 中编辑", Atspi,
-                    {roles.PUSH_BUTTON}, require_action=True), transient))
+                center = control_center(until("same registered Markdown row in the ORIGINAL Files window",
+                    lambda: observed_registered_note(original_editor_route), transient), Atspi)
+                pointer = {"expected_window": xwindow, "expected_pid": files.pid,
+                           "center_window": list(center), "click_sent": False}
+                def restart_click_driver(*argv):
+                    result = xdotool(*argv)
+                    if argv == ("getmouselocation", "--shell"):
+                        targets = [line.partition("=")[2] for line in result.splitlines()
+                                   if line.startswith("WINDOW=")]
+                        pointer["target_matches"] = (len(targets) == 1 and targets[0].isdigit()
+                                                     and int(targets[0]) == int(xwindow))
+                    elif argv == ("click", "1"):
+                        pointer["click_sent"] = True
+                    return result
+
+                def receipt(root):
+                    return restart_snapshot(root, files.pid, note.name, str(note.parent), str(note),
+                                            Atspi, stable_observations, action_index, transient,
+                                            expected_body=saved.decode('utf-8'))
+                try:
+                    click_owned_center(xwindow, center, files.pid, pid_for_window,
+                                       driver=restart_click_driver)
+                    activate(until("same note edit action in original Files window", lambda: named(
+                        traverse(original_editor_route), "在 Notes 中编辑", Atspi,
+                        {roles.PUSH_BUTTON}, require_action=True), transient))
+                except Exception:
+                    # No fallback action or repeated click. Observe selection and reader
+                    # state in the original root, then a fresh PID-owned app root.
+                    restart_handoff_failure = {"pointer": pointer,
+                                               "original": receipt(original_editor_route)}
+                    try:
+                        fresh_app = app(files.pid)
+                        restart_handoff_failure["fresh_app"] = receipt(fresh_app)
+                        if fresh_app is not None and fresh_app.get_process_id() == files.pid:
+                            count = fresh_app.get_child_count()
+                            restart_handoff_failure["fresh_root_count"] = count
+                            restart_handoff_failure["fresh_windows"] = [
+                                {"original": child == original_editor_route, **receipt(child)}
+                                for i in range(min(8, count))
+                                if (child := fresh_app.get_child_at_index(i)) is not None
+                            ]
+                    except Exception as error:
+                        restart_handoff_failure["fresh_error_type"] = type(error).__name__
+                    raise
                 wid, notes_pid = until("fresh scoped Notes process for the mixed saved draft", observed_editor)
                 if notes_pid == old_notes_pid or note.read_bytes() != saved:
                     raise RuntimeError("restart did not preserve the saved mixed note")
@@ -1255,6 +1296,8 @@ def main():
                 if picture_command_failure is not None:
                     failure["picture_command"] = picture_command_failure
                     print("PICTURE_COMMAND_FAILURE " + json.dumps(picture_command_failure), flush=True)
+                if restart_handoff_failure is not None:
+                    failure["restart_handoff"] = restart_handoff_failure
                 print("MIXED_PICTURE_FAILURE " + json.dumps({"stage": mixed_stage}), flush=True)
             args.evidence.with_suffix(".failure.json").write_text(json.dumps(failure, indent=2) + "\n")
             witness_evidence.write_failure_image(args.evidence.with_suffix(".failure.png"))
