@@ -108,6 +108,63 @@ def separate_networks(cleanup):
     return prefix(desktop), prefix(relay), '10.22.0.1', '203.0.113.1'
 
 
+def listener_state(relay, public, port):
+    """Post-failure only: inspect the fixture listener, never reconnect."""
+    try:
+        result = subprocess.run([*relay, 'ss', '-H', '-ltn', f'sport = :{port}'],
+                                capture_output=True, text=True, timeout=1)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return 'unavailable'
+    if result.returncode != 0:
+        return 'unavailable'
+    addresses = {fields[3] for line in result.stdout.splitlines()
+                 if len(fields := line.split()) >= 5 and fields[0] == 'LISTEN'}
+    if f'{public}:{port}' in addresses:
+        return 'present'
+    if addresses.intersection({f'0.0.0.0:{port}', f'*:{port}', f'[::]:{port}'}):
+        return 'wildcard'
+    return 'absent'
+
+
+def connection_failure_evidence(*, mode, netns, error, attempts, last_receipt,
+                                host, service, server, relay, public, port, fault_armed):
+    """Collect bounded test state without printing PINs, tokens or raw logs."""
+    if last_receipt is not None:
+        operation = last_receipt.get('operation')
+        status = last_receipt.get('status')
+        last_receipt = {
+            'operation': operation if operation in (
+                '/', '/pair', '/frame', '/input', '/disconnect') else 'other',
+            'status': status if isinstance(status, int) and 100 <= status <= 599 else None,
+        }
+    return {
+        'mode': mode,
+        'netns': netns,
+        'error_type': type(error).__name__,
+        'errno': error.errno,
+        'connection_attempt': attempts,
+        'last_receipt': last_receipt,
+        'host_exit': host.poll(),
+        'relay_exit': service.poll(),
+        'xserver_exit': server.poll(),
+        'listener': listener_state(relay, public, port),
+        'fault_armed': fault_armed,
+    }
+
+
+def connect_with_failure_evidence(conn, describe):
+    """Preserve the original connection and exception; no retry."""
+    try:
+        conn.connect()
+    except OSError as error:
+        try:
+            print('PHONE_RELAY_CONNECT_FAILURE ' + json.dumps(describe(error)), flush=True)
+        except Exception:
+            # A diagnostic failure must not mask the original connect error.
+            pass
+        raise
+
+
 def run(binary, work, netns):
     env = {k: v for k, v in os.environ.items()
            if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'XAUTHORITY',
@@ -193,10 +250,21 @@ def run(binary, work, netns):
             tls.check_hostname = False
             tls.verify_mode = ssl.CERT_NONE
 
+            attempts = 0
+            last_receipt = None
+
             @contextmanager
             def connection():
+                nonlocal attempts
                 with closing(http.client.HTTPSConnection(public, port, timeout=10, context=tls)) as conn:
-                    conn.connect()
+                    attempts += 1
+                    # Describe is evaluated only after the original
+                    # connect fails; do not probe or retry a successful path.
+                    connect_with_failure_evidence(conn, lambda error: connection_failure_evidence(
+                        mode=mode, netns=netns, error=error, attempts=attempts,
+                        last_receipt=last_receipt, host=host, service=service,
+                        server=server, relay=relay, public=public, port=port,
+                        fault_armed=interrupt and arm.is_set()))
                     conn.auto_open = False
                     certificate = conn.sock.getpeercert(binary_form=True)
                     require(hashlib.sha256(certificate).hexdigest() == fingerprint,
@@ -204,6 +272,7 @@ def run(binary, work, netns):
                     yield conn
 
             def request(path, status, data=None, *, token=None, source=origin, reuse=None, frame_id=None):
+                nonlocal last_receipt
                 headers = {'Origin': source, 'Content-Type': 'application/json'}
                 if frame_id is not None:
                     headers['X-JWM-Frame'] = str(frame_id)
@@ -216,7 +285,13 @@ def run(binary, work, netns):
                         require(response.status == status, f'{path}: expected {status}, got {response.status}')
                         if path == '/frame' and status == 200:
                             require(response.getheader('X-JWM-Frame') == '1', 'unexpected static image revision')
-                        return response.read()
+                        payload = response.read()
+                        # Only fixed fixture operation names and status codes;
+                        # never retain Origin, authorization, or response body.
+                        last_receipt = {'operation': path if path in (
+                            '/', '/pair', '/frame', '/input', '/disconnect') else 'other',
+                                        'status': status}
+                        return payload
 
             require(b'/phone.js' in request('/', 200), 'phone page missing')
             request('/frame', 401)

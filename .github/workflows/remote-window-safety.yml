@@ -77,7 +77,9 @@ jobs:
         run: python3 -B scripts/test-remote-phone.py target/debug/jwm-remote
       - name: Phone relay pairing, TLS reuse and desktop room isolation
         timeout-minutes: 2
-        run: python3 -B scripts/test-remote-phone-relay.py target/debug/jwm-remote
+        run: |
+          python3 -B scripts/test-remote-phone-relay-evidence.py
+          python3 -B scripts/test-remote-phone-relay.py target/debug/jwm-remote
       - name: Phone sharing from the Remote Control Hub on private X11
         timeout-minutes: 2
         run: python3 -B scripts/test-remote-phone-hub.py target/debug/jwm-remote
