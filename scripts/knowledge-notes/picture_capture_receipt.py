@@ -128,3 +128,92 @@ def video_caret_left_count(saved, uri):
     if not all(c.isascii() or c in "来源" for c in tail):
         raise ValueError("unexpected suffix in fixture")
     return len(tail)
+
+
+# Failure-only observations. Do not inspect editor text, paths, window titles
+# or arbitrary accessibility labels: all recorded labels are fixed fixture
+# controls. These observations do not participate in the success predicate.
+PICKER_LABELS = {
+    "备忘录对话框": "generic_modal",
+    "命令面板": "command_palette",
+    "搜索命令": "command_field",
+    "插入 Picture 区域引用": "picture_command",
+    "选择已收录的 Picture 文件": "picture_picker",
+    "选择已收录的 Video 文件": "video_picker",
+    "备忘录正文": "notes_editor",
+}
+
+
+def picker_snapshot(root, expected_pid, walk, atspi, *, deadline=None):
+    from itertools import islice
+    import time
+
+    report = {"root_matches": False, "visited": 0, "nodes": [], "truncated": False}
+    if root is None:
+        return report
+    if deadline is None:
+        deadline = time.monotonic() + 3
+    try:
+        report["root_matches"] = root.get_process_id() == expected_pid
+        if not report["root_matches"]:
+            return report
+        role_names = {
+            atspi.Role.DIALOG: "dialog", atspi.Role.FRAME: "frame",
+            atspi.Role.WINDOW: "window", atspi.Role.PUSH_BUTTON: "button",
+            atspi.Role.LIST_ITEM: "list_item", atspi.Role.TEXT: "text",
+            atspi.Role.LABEL: "label",
+        }
+        for node in islice(walk(root), 128):
+            if time.monotonic() >= deadline:
+                report["truncated"] = True
+                break
+            report["visited"] += 1
+            role = role_names.get(node.get_role(), "other")
+            name = PICKER_LABELS.get(node.get_name(), "other")
+            state = node.get_state_set()
+            focused = state.contains(atspi.StateType.FOCUSED)
+            if name != "other" or focused or role in ("dialog", "frame", "window"):
+                report["nodes"].append({
+                    "role": role, "label": name, "focused": focused,
+                    "showing": state.contains(atspi.StateType.SHOWING),
+                    "sensitive": state.contains(atspi.StateType.SENSITIVE),
+                })
+                if len(report["nodes"]) >= 24:
+                    report["truncated"] = True
+                    break
+        if report["visited"] == 128:
+            report["truncated"] = True
+    except Exception as error:
+        report["error_type"] = type(error).__name__
+    return report
+
+
+def capture_owned_picker_failure(window, expected_pid, owner, output, *, sample=None):
+    """Save a fixture window only, never root or a changed process's window."""
+    import hashlib
+    if not re.fullmatch(r"[0-9]+|0x[0-9a-fA-F]+", window):
+        return {"outcome": "invalid_window"}
+    try:
+        if owner(window) != expected_pid:
+            return {"outcome": "owner_before"}
+        if sample is None:
+            def sample():
+                return subprocess.run(["import", "-window", window, "png:-"],
+                                      capture_output=True, timeout=2, check=True).stdout
+        png = sample()
+        if owner(window) != expected_pid:
+            return {"outcome": "owner_after"}
+        if not isinstance(png, bytes) or len(png) > 2 * 1024 * 1024:
+            return {"outcome": "size"}
+        from PIL import Image
+        with Image.open(BytesIO(png)) as image:
+            width, height = image.size
+            if image.format != "PNG" or not (0 < width <= 1280 and 0 < height <= 900):
+                return {"outcome": "dimensions"}
+            image.verify()
+        with Path(output).open("xb") as stream:
+            stream.write(png)
+        return {"outcome": "saved", "width": width, "height": height,
+                "bytes": len(png), "sha256": hashlib.sha256(png).hexdigest()}
+    except Exception as error:
+        return {"outcome": "unavailable", "error_type": type(error).__name__}

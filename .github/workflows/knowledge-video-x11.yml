@@ -116,5 +116,6 @@ jobs:
           path: |
             ${{ runner.temp }}/knowledge-video-live-capture.failure.json
             ${{ runner.temp }}/knowledge-video-live-capture.failure.png
+            ${{ runner.temp }}/knowledge-video-live-capture.picture-command.png
           if-no-files-found: ignore
           retention-days: 7

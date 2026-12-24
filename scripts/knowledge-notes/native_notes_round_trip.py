@@ -22,7 +22,7 @@ from notes_key_sequence import SaveObservation, follow_citation, persist_before_
 from video_capture_receipt import captured_note_uri, inspect_capture_launch
 from picture_capture_receipt import (
     inspect_picture_launch, picture_rows, sample_picture, source_version,
-    verify_picture_row, video_caret_left_count,
+    verify_picture_row, video_caret_left_count, picker_snapshot, capture_owned_picker_failure,
 )
 from video_launch_receipt import (
     PrerollEvidence, inspect_launch, verify_fresh_player, verify_player_state, verify_selected_tracks,
@@ -236,6 +236,7 @@ def main():
         p.error("--frame-witness requires --capture-video")
     witness_evidence = None
     mixed_stage = None
+    picture_command_failure = None
     if args.frame_witness:
         from video_frame_witness import sample_window
         from video_seek_frame_receipt import FrameWitnessEvidence, observe_seek_frame, state_bits
@@ -951,10 +952,33 @@ def main():
                 if xdotool("getwindowfocus") != wid or pid_for_window(wid) != notes_pid:
                     raise RuntimeError("Notes lost focus before Picture capture")
                 click_center(wid, center)
-                until("scoped Picture source picker", lambda: any(
-                    n.get_name() == "选择已收录的 Picture 文件"
-                    and n.get_state_set().contains(Atspi.StateType.SHOWING)
-                    for n in traverse(notes_app)), transient)
+                try:
+                    until("scoped Picture source picker", lambda: any(
+                        n.get_name() == "选择已收录的 Picture 文件"
+                        and n.get_state_set().contains(Atspi.StateType.SHOWING)
+                        for n in traverse(notes_app)), transient)
+                except Exception:
+                    # No extra input, focus changes or observation on the
+                    # successful path. Diagnose the same failed gate after
+                    # its original deadline, before fixture cleanup.
+                    picture_command_failure = {
+                        "click_center_window": list(center),
+                        "expected_notes_pid": notes_pid, "expected_window": wid,
+                    }
+                    try:
+                        picture_command_failure["focused_window_matches"] = xdotool("getwindowfocus") == wid
+                    except Exception as error:
+                        picture_command_failure["focus_error_type"] = type(error).__name__
+                    picture_command_failure["screenshot"] = capture_owned_picker_failure(
+                        wid, notes_pid, pid_for_window, args.evidence.with_suffix(".picture-command.png"))
+                    picture_command_failure["saved_root"] = picker_snapshot(
+                        notes_app, notes_pid, traverse, Atspi)
+                    try:
+                        picture_command_failure["fresh_root"] = picker_snapshot(
+                            app(notes_pid), notes_pid, traverse, Atspi)
+                    except Exception as error:
+                        picture_command_failure["fresh_root_error_type"] = type(error).__name__
+                    raise
                 subprocess.run(["xclip", "-selection", "clipboard", "-in"], input=os.fsencode(picture_path),
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
                 send_key(wid, "ctrl+v", "Return")
@@ -1222,6 +1246,9 @@ def main():
                        **witness_evidence.report()}
             if args.mixed_picture and mixed_stage is not None:
                 failure["mixed_stage"] = mixed_stage
+                if picture_command_failure is not None:
+                    failure["picture_command"] = picture_command_failure
+                    print("PICTURE_COMMAND_FAILURE " + json.dumps(picture_command_failure), flush=True)
                 print("MIXED_PICTURE_FAILURE " + json.dumps({"stage": mixed_stage}), flush=True)
             args.evidence.with_suffix(".failure.json").write_text(json.dumps(failure, indent=2) + "\n")
             witness_evidence.write_failure_image(args.evidence.with_suffix(".failure.png"))

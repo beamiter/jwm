@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from picture_capture_receipt import (
     inspect_picture_launch, source_version, verify_picture_row, quadrant_witness,
-    video_caret_left_count,
+    video_caret_left_count, picker_snapshot, capture_owned_picker_failure,
 )
 
 
@@ -66,6 +66,61 @@ class PictureReceipt(unittest.TestCase):
         self.assertEqual(video_caret_left_count(("note"+link+suffix).encode(),video),2+len(suffix))
         with self.assertRaises(ValueError):
             video_caret_left_count((link+link).encode(),video)
+
+    def test_picker_snapshot_is_bounded_owner_checked_and_redacts_unknown_text(self):
+        from types import SimpleNamespace
+        from enum import Enum, auto
+        Role = Enum("Role", "DIALOG FRAME WINDOW PUSH_BUTTON LIST_ITEM TEXT LABEL")
+        State = Enum("State", "FOCUSED SHOWING SENSITIVE")
+        atspi = SimpleNamespace(Role=Role, StateType=State)
+
+        class Node:
+            def __init__(self, role, label, pid=42):
+                self.role, self.label, self.pid = role, label, pid
+            def get_process_id(self): return self.pid
+            def get_role(self): return self.role
+            def get_name(self): return self.label
+            def get_state_set(self):
+                return SimpleNamespace(contains=lambda value: value in (State.SHOWING, State.FOCUSED))
+
+        root = Node(Role.FRAME, "private note title")
+        chooser = Node(Role.DIALOG, "选择已收录的 Picture 文件")
+        report = picker_snapshot(root,42,lambda _: iter([root,chooser]),atspi)
+        self.assertTrue(report["root_matches"])
+        self.assertEqual(report["nodes"][0]["label"], "other")
+        self.assertEqual(report["nodes"][1]["label"], "picture_picker")
+        self.assertTrue(report["nodes"][1]["showing"])
+        self.assertNotIn("private note title", str(report))
+        wrong = picker_snapshot(root,21,lambda _: self.fail("must not traverse wrong root"),atspi)
+        self.assertFalse(wrong["root_matches"])
+        bounded = picker_snapshot(root,42,lambda _: iter([chooser]*500),atspi)
+        self.assertTrue(bounded["truncated"])
+        self.assertEqual(len(bounded["nodes"]),24)
+
+    def test_failure_screenshot_checks_owner_on_both_sides_and_never_overwrites(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is installed in native marked fixture job")
+        from io import BytesIO
+        stream = BytesIO()
+        Image.new("RGB",(64,32),"red").save(stream,format="PNG")
+        png = stream.getvalue()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/"failure.png"
+            self.assertEqual(capture_owned_picker_failure("123",42,lambda _: 7,path,
+                                                           sample=lambda: self.fail("wrong owner must not capture"))["outcome"],"owner_before")
+            pids = iter([42,7])
+            self.assertEqual(capture_owned_picker_failure("123",42,lambda _: next(pids),path,
+                                                           sample=lambda:png)["outcome"],"owner_after")
+            self.assertFalse(path.exists())
+            result = capture_owned_picker_failure("123",42,lambda _:42,path,sample=lambda:png)
+            self.assertEqual(result["outcome"],"saved")
+            self.assertEqual((result["width"],result["height"]),(64,32))
+            self.assertEqual(path.read_bytes(),png)
+            self.assertEqual(capture_owned_picker_failure("123",42,lambda _:42,path,
+                                                           sample=lambda:png)["outcome"],"unavailable")
+            self.assertEqual(path.read_bytes(),png)
 
     def test_oriented_quadrants_not_mirrored_or_flat(self):
         try:
