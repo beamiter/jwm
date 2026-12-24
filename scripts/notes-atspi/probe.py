@@ -417,6 +417,165 @@ def provisional_search(atspi, current, window, send, transport_error):
             else "notes-verified-open-but-live-preview-not-observed")
 
 
+EMPTY_FILTER_TERM = "jwmemptylistbodyonlymarker"
+EMPTY_BULK_FIRST = "JWM Empty list 0000"
+EMPTY_BULK_SECOND = "JWM Empty list 0001"
+
+
+def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard):
+    """Warm-index clear-filter input to exact (actionable) viewport and open.
+
+    Every sample checks the body-only filter first, then the reordered visible
+    group and exact opened note. The separate stale-row negative is not timed.
+    """
+    roles = atspi.Role
+    fields = {roles.ENTRY, roles.TEXT, roles.DOCUMENT_TEXT}
+    buttons = {roles.PUSH_BUTTON, roles.LIST_ITEM}
+    phase = "预览 · 正在核对…"
+    requested = {
+        SEARCH: fields, INITIAL: buttons, TARGET: buttons,
+        EMPTY_BULK_FIRST: buttons, EMPTY_BULK_SECOND: buttons,
+        phase: {roles.LABEL, roles.STATIC},
+    }
+
+    def tree(check):
+        return conflict_tree_snapshot(current, check, transport_error)
+
+    def require(predicate, message, seconds=10):
+        value = wait(predicate, seconds)
+        if value is None:
+            raise ProbeError(message)
+        return value
+
+    def actionable(node):
+        if node is None or not node.get_state_set().contains(atspi.StateType.SHOWING):
+            return False
+        iface = node.get_action_iface()
+        if iface is None:
+            return False
+        count = iface.get_n_actions()
+        if not 0 <= count <= 16:
+            raise ProbeError("empty-list-invalid-action-count")
+        return sum(iface.get_action_name(i).casefold() in ACTION_NAMES for i in range(count)) == 1
+
+    def editor_matches(title):
+        if not window(title):
+            return False
+        node = tree(lambda root: named(root, EDITOR, fields, fresh=True))
+        return node is not None and node.get_state_set().contains(atspi.StateType.FOCUSED)
+
+    def verify_editor_bytes(path):
+        # AccessKit deliberately does not expose the editor's text interface.
+        # Independently prove exact visible editor content with real keyboard
+        # Copy in this owned X11 session, outside the measured open interval.
+        send("key", "ctrl+a", "ctrl+c")
+        expected = path.read_bytes()
+        require(lambda: clipboard() == expected, "empty-list-opened-editor-bytes-differ",3)
+        send("key", "Right")
+
+    def focused_search(root):
+        node = named(root, SEARCH, fields, fresh=True)
+        return node is not None and node.get_state_set().contains(atspi.StateType.FOCUSED)
+
+    def filtered(root):
+        hits = named_many(root, requested, fresh=True)
+        if (phase not in hits and actionable(hits.get(INITIAL))
+                and all(label not in hits for label in (TARGET, EMPTY_BULK_FIRST, EMPTY_BULK_SECOND))):
+            return hits[INITIAL]
+        return None
+
+    def unfiltered(root):
+        hits = named_many(root, requested, fresh=True)
+        if phase in hits or not actionable(hits.get(TARGET)):
+            return None
+        labels = (INITIAL, TARGET, EMPTY_BULK_FIRST, EMPTY_BULK_SECOND)
+        if not all(actionable(hits.get(label)) for label in labels):
+            return ("first", hits[TARGET])
+        positions = []
+        for label in labels:
+            component = hits[label].get_component_iface()
+            if component is None:
+                return ("first", hits[TARGET])
+            rect = component.get_extents(atspi.CoordType.WINDOW)
+            if rect.width <= 0 or rect.height <= 0:
+                return ("first", hits[TARGET])
+            positions.append(rect.y)
+        if not all(left < right for left,right in zip(positions,positions[1:])):
+            raise ProbeError("empty-list-visible-order-mismatch")
+        return ("final", hits[TARGET])
+
+    # One untimed warm-up plus three measured cycles in this fresh binary/session.
+    for index in range(4):
+        send("key", "ctrl+f")
+        require(lambda: tree(focused_search), "empty-list-filter-not-focused")
+        send("key", "ctrl+a", "BackSpace")
+        send("type", "--", EMPTY_FILTER_TERM)
+        row = require(lambda: tree(filtered), "empty-list-body-only-filter-not-settled", 25)
+        if not window(INITIAL):
+            if not activate(row):
+                raise ProbeError("empty-list-initial-result-no-action")
+            require(lambda: editor_matches(INITIAL), "empty-list-initial-note-not-open")
+            verify_editor_bytes(notebook/"a.txt")
+            send("key", "ctrl+f")
+            require(lambda: tree(focused_search), "empty-list-filter-refocus-failed")
+        require(lambda: tree(filtered), "empty-list-filter-changed-before-clear")
+        started = time.monotonic_ns()
+        send("key", "ctrl+a", "BackSpace")
+        first = None
+        deadline = time.monotonic() + 15
+        settled = None
+        while time.monotonic() < deadline:
+            observed = tree(unfiltered)
+            now = time.monotonic_ns()
+            if observed is not None:
+                if first is None:
+                    first = now
+                if observed[0] == "final":
+                    settled = (now, observed[1])
+                    break
+            time.sleep(.005)
+        if settled is None or first is None:
+            raise ProbeError("empty-list-final-actionable-ordered-rows-not-observed")
+        open_started = time.monotonic_ns()
+        if not activate(settled[1]):
+            raise ProbeError("empty-list-target-action-rejected")
+        require(lambda: editor_matches(TARGET), "empty-list-target-not-open")
+        opened = time.monotonic_ns()
+        verify_editor_bytes(notebook/"z.txt")
+        if index:
+            samples.append({"clear_to_first_actionable_ms":(first-started)/1e6,
+                            "clear_to_final_visible_ms":(settled[0]-started)/1e6,
+                            "activate_to_focused_editor_ms":(opened-open_started)/1e6})
+    # A same-byte, same-name replacement must not be opened through the old
+    # row. Capture the actionable node first, then replace its original inode.
+    stale = require(lambda: tree(lambda root: (
+        node if actionable(node := named(root, INITIAL, buttons, fresh=True)) else None
+    )), "empty-list-stale-control-not-observed")
+    source = notebook / "a.txt"
+    old = notebook.parent.parent / "held-original-a.txt"
+    original = source.read_bytes()
+    source.rename(old)
+    source.write_bytes(original)
+    if source.stat().st_ino == old.stat().st_ino:
+        raise ProbeError("empty-list-replacement-control-did-not-change-inode")
+    rejected = False
+    try:
+        rejected = not activate(stale)
+    except transport_error as error:
+        if not retired_atspi_node(error):
+            raise
+        rejected = True
+    if not rejected:
+        # The exact product returns an error dialog for a replaced indexed row.
+        # It may also retire the action after a concurrent refresh; require
+        # explicit evidence rather than counting a silent lack of activation.
+        require(lambda: tree(lambda root: named(root,"备忘录对话框",{roles.DIALOG},fresh=True)),
+                "empty-list-stale-action-not-explicitly-rejected",5)
+    if not window(TARGET) or source.read_bytes() != original or old.read_bytes() != original:
+        raise ProbeError("empty-list-stale-activation-changed-editor-or-source")
+    return "notes-empty-filter-actionable-order-and-replacement-observed"
+
+
 def wait_for_preview_sample(get):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -503,7 +662,7 @@ def conflict_controls(atspi, current, window, send, source):
 
 
 def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
-                 provisional_error=None, gap_error=None):
+                 provisional_error=None, gap_error=None, empty_error=None, samples=None):
     env = dict(os.environ)
     launched = []
     with tempfile.TemporaryDirectory(prefix="jwm-notes-atspi-") as t:
@@ -530,6 +689,19 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 path = n / f"bulk-{index:05}.txt"
                 path.write_text(f"Owned background note {index}\n", encoding="utf8")
                 os.utime(path, (1699000000, 1699000000))
+        if empty_error is not None:
+            # 2,048 private notes with the same long bodies used in the
+            # query-stage benchmark, deterministic title order and timestamps.
+            body = "Long notebook paragraph, punctuation, 中文 and repeated words.\n" * 1024
+            (n / "a.txt").write_text(INITIAL+"\n"+EMPTY_FILTER_TERM+"\n"+body,encoding="utf8")
+            (n / "z.txt").write_text(TARGET+"\nunique open target\n"+body,encoding="utf8")
+            os.utime(n / "a.txt",(1700010000,1700010000))
+            os.utime(n / "z.txt",(1700009000,1700009000))
+            for index in range(2046):
+                path = n / f"bulk-{index:04}.txt"
+                path.write_text(f"JWM Empty list {index:04}\n{body}",encoding="utf8")
+                timestamp = 1699000000-index
+                os.utime(path,(timestamp,timestamp))
         original = {path.name: path.read_bytes() for path in n.glob("*.txt")}
         for name in ("home", "config", "cache", "state", "run"):
             (temp / name).mkdir(mode=0o700)
@@ -577,6 +749,8 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 if actual.returncode or actual.stdout.rstrip("\n") != title + " — JWM 备忘录":
                     return False
                 if not refocused and title == initial_title:
+                    if empty_error is not None and xdo("windowraise", wid, env=env).returncode:
+                        raise ProbeError("empty-list-foreground-raise-failed")
                     if xdo("windowfocus", "--sync", wid, env=env).returncode:
                         raise ProbeError("x11-focus-request-failed")
                     refocused = True
@@ -602,10 +776,16 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 check = lambda *a: conflict_controls(*a, send, source)
             elif provisional_error is not None:
                 check = lambda *a: provisional_search(*a, send, provisional_error)
+            elif empty_error is not None:
+                def clipboard():
+                    result = subprocess.run(["xclip","-selection","clipboard","-o"],
+                                            capture_output=True,timeout=3,env=env)
+                    return result.stdout if result.returncode == 0 else None
+                check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard)
             outcome = evaluate(atspi, control.pid, notes.pid, receipt, window, 7,
                                enable_reader=lambda: set_reader(True), keyboard=check,
                                initial_title=initial_title)
-            if (keyboard or gap_error is not None or provisional_error is not None) and {path.name: path.read_bytes() for path in n.glob("*.txt")} != original:
+            if (keyboard or gap_error is not None or provisional_error is not None or empty_error is not None) and {path.name: path.read_bytes() for path in n.glob("*.txt")} != original:
                 raise ProbeError("keyboard-navigation-modified-notebook")
             return outcome
         finally:
@@ -648,7 +828,8 @@ def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--gtk", type=Path, help=argparse.SUPPRESS)
     args.add_argument("--notes", type=Path)
-    args.add_argument("--expect", choices=("baseline", "working", "keyboard", "conflict", "provisional", "clipped-gap"))
+    args.add_argument("--expect", choices=("baseline", "working", "keyboard", "conflict", "provisional", "clipped-gap", "empty-filter"))
+    args.add_argument("--benchmark-label", choices=("baseline","candidate"))
     opt = args.parse_args()
     if (os.getenv("JWM_ATSPI_ISOLATED") != "1" or not os.getenv("DISPLAY")
             or not os.getenv("DBUS_SESSION_BUS_ADDRESS") or os.getenv("AT_SPI_BUS_ADDRESS")):
@@ -658,6 +839,8 @@ def main():
         return 0
     if not opt.notes or not opt.expect:
         args.error("--notes and --expect are required")
+    if (opt.expect == "empty-filter") != (opt.benchmark_label is not None):
+        args.error("empty-filter requires an explicit baseline/candidate label")
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi, Gio, GLib
@@ -675,6 +858,7 @@ def main():
         if value.get_child_value(0).get_variant().get_boolean() != enabled:
             raise ProbeError("screen-reader-state-not-confirmed")
 
+    samples = []
     try:
         if Atspi.init() != 0:
             raise ProbeError("atspi-init-failed")
@@ -682,14 +866,19 @@ def main():
         outcome = run_isolated(opt.notes.resolve(), Atspi, set_reader,
                                keyboard=opt.expect == "keyboard", conflict=opt.expect == "conflict",
                                provisional_error=GLib.Error if opt.expect == "provisional" else None,
-                               gap_error=GLib.Error if opt.expect == "clipped-gap" else None)
+                               gap_error=GLib.Error if opt.expect == "clipped-gap" else None,
+                               empty_error=GLib.Error if opt.expect == "empty-filter" else None,
+                               samples=samples)
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
         return 2
-    print(json.dumps({"backend": "x11", "outcome": outcome,
-                      "gtk_positive_control": "action-observed", "screen_reader_enabled": True,
-                      "speech": "not-tested"}))
+    result = {"backend": "x11", "outcome": outcome,
+              "gtk_positive_control": "action-observed", "screen_reader_enabled": True,
+              "speech": "not-tested"}
+    if opt.expect == "empty-filter":
+        result.update(variant=opt.benchmark_label, notes=2048, warm_index=True, samples=samples)
+    print(json.dumps(result))
     expected = {
         "baseline": "notes-no-atspi-application-for-pid",
         "working": "notes-named-controls-action-and-focus-observed",
@@ -697,6 +886,7 @@ def main():
         "conflict": "notes-conflict-actions-and-recovered-copy-observed",
         "provisional": "notes-provisional-nonactionable-then-verified-open",
         "clipped-gap": "notes-clipped-gap-preserves-editor-and-visible-rows-open",
+        "empty-filter": "notes-empty-filter-actionable-order-and-replacement-observed",
     }[opt.expect]
     return 0 if outcome == expected else 1
 
