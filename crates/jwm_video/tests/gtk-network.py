@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Exercise explicit network Video entry on a private D-Bus and X11 session."""
 import argparse
+from collections import deque
 import os
 from pathlib import Path
 import subprocess
@@ -47,7 +48,7 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
  log=(root/'video.log').open('w+');process=subprocess.Popen([str(args.binary)],env=env,stdout=log,stderr=log);bus=Gio.bus_get_sync(Gio.BusType.SESSION,None);destination='org.mpris.MediaPlayer2.jwm_video';path='/org/mpris/MediaPlayer2';interface='org.mpris.MediaPlayer2.Player'
  def call(iface,method,parameters=None):return bus.call_sync(destination,path,iface,method,parameters,None,Gio.DBusCallFlags.NONE,3000,None)
  def value(name):return call('org.freedesktop.DBus.Properties','Get',GLib.Variant('(ss)',(interface,name))).get_child_value(0).get_variant().unpack()
- def windows(title):return subprocess.run(['xdotool','search','--onlyvisible','--name',title],capture_output=True,text=True).stdout.split()
+ def windows(title, *, timeout=None):return subprocess.run(['xdotool','search','--onlyvisible','--name',title],capture_output=True,text=True,timeout=timeout).stdout.split()
  def nodes():
   pending=[pyatspi.Registry.getDesktop(0)];found=[]
   while pending and len(found)<2000:
@@ -55,7 +56,7 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
    try:pending.extend(node[i] for i in range(min(node.childCount,100)))
    except Exception:pass
   return [node for node in found if node.get_process_id()==process.pid]
- def wait(predicate, *, stage=None, watched=()):
+ def wait(predicate, *, stage=None, watched=(), samples=None):
   deadline=time.monotonic()+12
   while time.monotonic()<deadline:
    assert process.poll() is None,'Video exited early'
@@ -68,6 +69,9 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
    except GLib.Error:pass
    time.sleep(.02)
   receipt = {'stage': stage, 'controls': {name: [] for name in watched}}
+  if samples is not None:
+   receipt['last_predicate_samples'] = list(samples)
+   receipt['controls_sample'] = 'separate post-timeout tree'
   try:
    observed = nodes()
   except Exception as error:
@@ -81,6 +85,9 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
     receipt['controls'][name].append({'role':node.getRoleName(),'sensitive':state.contains(pyatspi.STATE_SENSITIVE),'showing':state.contains(pyatspi.STATE_SHOWING),'enabled':state.contains(pyatspi.STATE_ENABLED)})
    except Exception:
     receipt['unreadable_nodes'] = receipt.get('unreadable_nodes', 0)+1
+  if samples is not None:
+   try:receipt['post_timeout_window_visible'] = bool(windows('^JWM Video$',timeout=1))
+   except Exception as error:receipt['post_timeout_window_error'] = type(error).__name__
   if stage is not None:
    print('NETWORK_UI_TIMEOUT '+json.dumps(receipt,sort_keys=True),flush=True)
   tail=[]
@@ -89,7 +96,22 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
     if node.name:tail.append((node.getRoleName(),node.name))
    except Exception:pass
   log.flush();log.seek(0);raise AssertionError('Network UI timeout '+str(tail[-25:])+'\n'+log.read())
- def button(name):return next((n for n in nodes() if n.getRoleName()=='push button' and n.name==name),None)
+ def button(name, *, samples=None):
+  if samples is None:return next((n for n in nodes() if n.getRoleName()=='push button' and n.name==name),None)
+  # Observe the exact owned tree and first-match predicate without another
+  # accessibility query on the successful or unsuccessful polling path.
+  started=time.monotonic();sample={}
+  try:
+   observed=nodes();sample['owned_nodes']=len(observed)
+   result=next((n for n in observed if n.getRoleName()=='push button' and n.name==name),None)
+   sample['matched']=result is not None
+   return result
+  except Exception as error:
+   sample['lookup_error']=type(error).__name__
+   raise
+  finally:
+   sample['lookup_ms']=round((time.monotonic()-started)*1000,3)
+   samples.append(sample)
  def click(name):assert wait(lambda:button(name),stage='find control for click',watched=(name,)).queryAction().doAction(0)
  local_controls = ('Enqueue videos…', 'Restore queue', 'Load subtitles…')
  def local_controls_disabled():
@@ -114,7 +136,9 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
     i=y*p.get_rowstride()+x*p.get_n_channels();r,g,b=data[i:i+3];count+=((r>220 and g<30 and b<30)if color=='red'else(b>220 and r<30 and g<30))
   print(f'HTTP_NATIVE_PIXELS {color}={count}',flush=True);return count
  try:
-  wait(lambda:button('Open URL…'));open_dialog(base+'/video.mp4');time.sleep(.2);assert not (root/'requests.jsonl').exists(),'typing caused a fetch';subprocess.run(['xdotool','key','Escape'],check=True);wait(lambda:not windows('^Open network video$'));assert not (root/'requests.jsonl').exists()
+  startup_samples=deque(maxlen=8)
+  wait(lambda:button('Open URL…',samples=startup_samples),stage='initial Open URL readiness',watched=('Open URL…',),samples=startup_samples)
+  open_dialog(base+'/video.mp4');time.sleep(.2);assert not (root/'requests.jsonl').exists(),'typing caused a fetch';subprocess.run(['xdotool','key','Escape'],check=True);wait(lambda:not windows('^Open network video$'));assert not (root/'requests.jsonl').exists()
   open_dialog('file:///etc/passwd');subprocess.run(['xdotool','key','Return'],check=True);wait(lambda:any('Use HTTP(S)' in n.name for n in nodes()));assert not (root/'requests.jsonl').exists();subprocess.run(['xdotool','key','Escape'],check=True)
   open_url(base+'/video.mp4');wait(lambda:value('PlaybackStatus')=='Playing' and value('CanSeek'));assert value('Metadata')['xesam:url']==base+'/video.mp4';call(interface,'Pause');wait(lambda:value('PlaybackStatus')=='Paused');wait(lambda:pixels('red')>20_000)
   wait(local_controls_disabled,stage='local controls disabled during HTTP playback',watched=local_controls)
