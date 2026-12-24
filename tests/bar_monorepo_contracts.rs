@@ -385,7 +385,13 @@ fn rust_wasm_frontends_include_an_executable_trunk_entrypoint() {
 fn release_bundle_and_source_install_include_the_shared_host_and_default_frontend() {
     let root = repository_root();
     let manifest = fs::read_to_string(root.join("packaging/release-manifest.tsv")).unwrap();
-    for name in ["jwm-shell", "relm_bar", "gpui_kit_bar", "xilem_bar"] {
+    for name in [
+        "jwm-shell",
+        "winit_softbuffer_bar",
+        "relm_bar",
+        "gpui_kit_bar",
+        "xilem_bar",
+    ] {
         assert!(
             manifest
                 .lines()
@@ -394,6 +400,8 @@ fn release_bundle_and_source_install_include_the_shared_host_and_default_fronten
         );
     }
     let installer = fs::read_to_string(root.join("scripts/install-jwm.sh")).unwrap();
-    assert!(installer.contains("JWM_BAR_NAME=\"${JWM_BAR_NAME:-relm_bar}\""));
+    assert!(installer.contains("JWM_BAR_NAME=\"${JWM_BAR_NAME:-winit_softbuffer_bar}\""));
     assert!(installer.contains("build_and_install_shell"));
+    let packager = fs::read_to_string(root.join("scripts/package-release.sh")).unwrap();
+    assert!(packager.contains("--bin winit_softbuffer_bar "));
 }

@@ -115,10 +115,10 @@ JWM_CN_MIRROR=1 bash scripts/bootstrap_deps.sh # China: rustup + cargo via rspro
 bash scripts/bootstrap_deps.sh --help       # options include --with-portal, --with-tauri, --cn
 ```
 
-The default [`relm_bar`](bars/README.md#official-bar) requires GTK 4.14 or
-newer and libadwaita development files. Check `pkg-config --modversion gtk4`
-if using an older distro. The source installer checks this prerequisite before
-building Relm; an explicitly selected alternative bar follows its own requirements.
+The default [`winit_softbuffer_bar`](bars/README.md#official-bar) uses
+Winit with Cairo/Pango and Softbuffer software presentation. The optional
+`relm_bar` requires GTK 4.14 or newer and libadwaita development files;
+the source installer checks that prerequisite when Relm is selected.
 The optional
 [`gpui_kit_bar`](bars/gpui_kit_bar/README.md) uses Rust 1.100.
 The installer runs Cargo in the bar directory so rustup selects its toolchain.
@@ -176,7 +176,7 @@ hot-tunable changes that must become valid together; non-hot-tunable values must
 be edited in the configuration file.
 
 The installation helper builds JWM, the Eva voice service, the independent
-`jwm-shell` host, and the selected status bar (`relm_bar` by default,
+`jwm-shell` host, and the selected status bar (`winit_softbuffer_bar` by default,
 use `--bar` to choose another crate under `bars/`), installs
 the session files (Wayland session recommended), and checks both configuration
 templates against their last installed versions. The records are stored beside

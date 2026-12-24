@@ -495,7 +495,7 @@ pub fn get_backend_family() -> BackendFamily {
 
 /// Matches the bar installed by `scripts/install-jwm.sh` when the user
 /// does not select another implementation explicitly.
-pub const STATUS_BAR_NAME: &str = "relm_bar";
+pub const STATUS_BAR_NAME: &str = "winit_softbuffer_bar";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TomlConfig {
@@ -9132,7 +9132,7 @@ mod tests {
     }
 
     #[test]
-    fn built_in_and_installer_status_bars_are_supported_independent_choices() {
+    fn built_in_and_installer_status_bars_share_the_default() {
         let installer = include_str!("../scripts/install-jwm.sh");
         let (_, bars) = installer
             .split_once("ALL_BARS=(")
@@ -9156,19 +9156,29 @@ mod tests {
             .strip_prefix("${JWM_BAR_NAME:-")
             .and_then(|value| value.strip_suffix('}'))
             .unwrap_or(selected);
-        assert_eq!(Config::default().status_bar_name(), "relm_bar");
+        assert_eq!(Config::default().status_bar_name(), "winit_softbuffer_bar");
+        assert_eq!(selected, STATUS_BAR_NAME);
         for bar in [STATUS_BAR_NAME, selected] {
             assert!(supported.contains(&bar), "unsupported default bar: {bar}");
         }
-        // The source installer may choose a different supported bar than
-        // the built-in fallback; its selected name must still be persisted
-        // after configuration generation, rather than silently discarded.
+        // An explicit installer override must still be persisted after
+        // configuration generation, rather than silently discarded.
         assert!(
             installer
                 .lines()
                 .any(|line| line.trim() == r#"sync_selected_bar_config "$JWM_BAR_NAME""#),
             "installer must save its independent bar selection"
         );
+        let explicit = Config::default()
+            .with_validated_value("status_bar.name", &serde_json::json!("relm_bar"))
+            .unwrap();
+        let path = temporary_config_path("explicit-legacy-bar");
+        explicit.save_to_file(&path).unwrap();
+        assert_eq!(
+            Config::load_from_file(&path).unwrap().status_bar_name(),
+            "relm_bar"
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

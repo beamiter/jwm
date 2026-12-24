@@ -8,14 +8,15 @@ configuration, interaction and geometry contract is in
 
 ## Official bar
 
-**[`relm_bar`](relm_bar/)** is the JWM default. It uses Relm4 and shares
-GTK widgets with `gtk_bar` through `xbar_gtk`. Building it requires GTK 4.14
-or newer and libadwaita development files. The independent `jwm-shell`
+**[`winit_softbuffer_bar`](winit_softbuffer_bar/)** is the JWM default.
+It uses Winit, Cairo/Pango and Softbuffer software presentation. The previous
+[`relm_bar`](relm_bar/) remains available; Relm4 builds require GTK 4.14 or newer
+and libadwaita development files. The independent `jwm-shell`
 process owns the shared left, right and bottom panels.
 
 ```bash
 bash scripts/bootstrap_deps.sh
-scripts/install-jwm.sh --bar relm_bar
+scripts/install-jwm.sh --bar winit_softbuffer_bar
 ```
 
 A plain reinstall preserves the existing `status_bar.name`; explicit `--bar`
@@ -375,7 +376,7 @@ materials, native hover/press styling and WebKit rendering still depend on the
 desktop environment. The experimental Iced adapter has no explicit bar keyboard
 traversal, and Xilem's in-window tooltips can clip within a narrow sidebar.
 JWM's native minimized-window previews follow the inward-facing edge placement.
-The default is `relm_bar`.
+The default is `winit_softbuffer_bar`.
 
 Fresh source installs create `~/.config/xbar/config.toml` with
 `ui_theme = "inherit"` only when no conventional config, explicit `XBAR_CONFIG`,

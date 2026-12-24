@@ -18,13 +18,14 @@ For missing Pinyin candidates on Ubuntu 22.04 amd64, see the optional
 | Checksums / provenance | `SHA256SUMS` + `actions/attest` |
 
 Prefer installing the Wayland session (`jwm-wayland.desktop`) and the official
-bar `relm_bar` and the independent `jwm-shell` host. See [hardware-validation](../docs/hardware-validation.md)
+bar `winit_softbuffer_bar` and the independent `jwm-shell` host. See [hardware-validation](../docs/hardware-validation.md)
 before calling a package "stable".
 
-Manifest format 5 requires both `jwm-shell` and `relm_bar` in the versioned
-payload and stable executable map. The installer also accepts formats 1–4.
-The release keeps the defaults from formats 2–4 (`tauri_leptos_bar`,
-`xilem_bar` and `gpui_kit_bar`) available for existing configurations. Upgrade and rollback
+Manifest format 6 requires `jwm-shell`, `winit_softbuffer_bar` and `relm_bar`
+in the versioned payload and stable executable map. The installer also
+accepts formats 1–5. The release keeps the defaults from formats 2–5
+(`tauri_leptos_bar`, `xilem_bar`, `gpui_kit_bar` and `relm_bar`) available
+for existing configurations. Upgrade and rollback
 preserve stable paths. Runtime shell registration checks the IPC version.
 
 The default shared panels auto-hide; Super+Shift+B toggles enabled panels to

@@ -3,7 +3,7 @@
 JWM supervises one `jwm-shell` process per session. Each output has a left
 application/workspace panel, right sound/display panel, and bottom media/window
 Dock. The selected status bar keeps its own toolkit and renders the primary
-bar. The built-in and source-installer default is `relm_bar`.
+bar. The built-in and source-installer default is `winit_softbuffer_bar`.
 
 Click the bottom Dock's media artwork or title to open or raise **JWM Player**.
 With no running media player, its play button also opens JWM Player so you can
@@ -189,7 +189,7 @@ Merge into the existing JWM configuration for the active backend:
 
 ```toml
 [status_bar]
-name = "relm_bar"
+name = "winit_softbuffer_bar"
 
 [desktop_shell]
 enabled = true

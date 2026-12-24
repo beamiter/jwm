@@ -47,7 +47,7 @@ def main():
     evidence_dir = destination.parent / (destination.stem + '-logs')
     evidence_dir.mkdir(exist_ok=True)
     backends = ['xcb', 'x11rb'] if args.backend == 'both' else [args.backend]
-    report = {'format': 2, 'default_frontend': 'relm_bar', 'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(), 'frontends': []}
+    report = {'format': 2, 'default_frontend': 'winit_softbuffer_bar', 'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(), 'frontends': []}
 
     def exercise(item):
         name = item['name']

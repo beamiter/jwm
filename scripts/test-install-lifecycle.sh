@@ -94,8 +94,8 @@ chmod 0751 -- "$DESTDIR/usr/local/bin/jwm"
 # and restore collisions only with explicit --replace.
 LEGACY_MANIFEST="$TMP_ROOT/release-manifest-v1.tsv"
 awk -F '\t' '
-    NR == 1 { sub("format 5", "format 1") }
-    $1 == "built" && ($2 == "jwm-remote" || $2 == "jwm-player" || $2 == "jwm-shell" || $2 == "relm_bar" || $2 == "gpui_kit_bar" || $2 == "xilem_bar" || $2 == "tauri_leptos_bar" || $2 == "jwm-notes" || $2 == "jwm-image-viewer" || $2 == "jwm-files" || $2 == "jwm-contentd") { next }
+    NR == 1 { sub("format 6", "format 1") }
+    $1 == "built" && ($2 == "jwm-remote" || $2 == "jwm-player" || $2 == "jwm-shell" || $2 == "winit_softbuffer_bar" || $2 == "relm_bar" || $2 == "gpui_kit_bar" || $2 == "xilem_bar" || $2 == "tauri_leptos_bar" || $2 == "jwm-notes" || $2 == "jwm-image-viewer" || $2 == "jwm-files" || $2 == "jwm-contentd") { next }
     $2 ~ /^crates\/jwm_apps\/dist\// || $2 ~ /^crates\/jwm_files\// { next }
     $2 == "bridge/dist/jwm-player.desktop" || $2 == "bridge/dist/jwm-video.desktop" || $2 == "scripts/jwm-toggle-sidebar-mode" || $2 == "scripts/jwm-display-preview" { next }
     $2 == "packaging/69-jwm-touchpad-gestures.rules" { next }
@@ -105,39 +105,43 @@ awk -F '\t' '
 BUNDLE_V1=$(make_fake_bundle 1.0.0 release-v1 "$LEGACY_MANIFEST")
 BUNDLE_V2=$(make_fake_bundle 2.0.0 release-v2 "$MANIFEST")
 
-# Format 5 cannot silently omit the shared host or the selected default.
-for missing in jwm-shell relm_bar; do
+# Format 6 cannot silently omit the shared host, current or preceding default.
+for missing in jwm-shell winit_softbuffer_bar relm_bar; do
     reduced="$TMP_ROOT/manifest-missing-$missing.tsv"
     awk -F '\t' -v missing="$missing" '$2 != missing { print }' "$MANIFEST" > "$reduced"
     incomplete=$(make_fake_bundle "4.0.0-missing-$missing" incomplete "$reduced")
     if bash "$incomplete/install-release.sh" install --destdir "$DESTDIR" --replace > "$TMP_ROOT/missing-$missing.log" 2>&1; then
-        fail "format 5 accepted missing required executable: $missing"
+        fail "format 6 accepted missing required executable: $missing"
     fi
     grep -Fq "manifest omits required destination: usr/local/bin/$missing" "$TMP_ROOT/missing-$missing.log" || fail "missing-$missing was rejected for the wrong reason"
 done
 
 # Keep saved bar selections working through upgrade and rollback from each
 # previous release that shipped a default frontend.
-for format in 2 3 4; do
+for format in 2 3 4 5; do
     case "$format" in
         2) previous=tauri_leptos_bar ;;
         3) previous=xilem_bar ;;
         4) previous=gpui_kit_bar ;;
+        5) previous=relm_bar ;;
     esac
     previous_manifest="$TMP_ROOT/release-manifest-v$format.tsv"
     awk -F '\t' -v version="$format" '
-        NR == 1 { sub("format 5", "format " version) }
-        $2 == "relm_bar" || (version < 4 && $2 == "gpui_kit_bar") || (version < 3 && $2 == "xilem_bar") { next }
+        NR == 1 { sub("format 6", "format " version) }
+        $2 == "winit_softbuffer_bar" || (version < 5 && $2 == "relm_bar") || (version < 4 && $2 == "gpui_kit_bar") || (version < 3 && $2 == "xilem_bar") { next }
         { print }
     ' "$MANIFEST" > "$previous_manifest"
     previous_bundle=$(make_fake_bundle "1.$format.0" "legacy-$previous" "$previous_manifest")
     compat_root="$TMP_ROOT/$previous-compat-root"
     bash "$previous_bundle/install-release.sh" install --destdir "$compat_root"
     bash "$BUNDLE_V2/install-release.sh" install --destdir "$compat_root"
-    [[ -x $compat_root/usr/local/bin/relm_bar ]] || fail 'upgrade omitted Relm default'
+    [[ -x $compat_root/usr/local/bin/winit_softbuffer_bar ]] || fail 'upgrade omitted Winit Softbuffer default'
+    [[ -x $compat_root/usr/local/bin/relm_bar ]] || fail 'upgrade omitted previous Relm default'
     [[ -x $compat_root/usr/local/bin/$previous ]] || fail "upgrade broke saved $previous configurations"
     bash "$BUNDLE_V2/install-release.sh" rollback --destdir "$compat_root"
     [[ -x $compat_root/usr/local/bin/$previous ]] || fail "rollback lost legacy default $previous"
+    assert_relative_link "$compat_root/usr/local/bin/winit_softbuffer_bar"
+    [[ ! -e $compat_root/usr/local/bin/winit_softbuffer_bar ]] || fail "rollback activated a bar absent from the old release"
     bash "$BUNDLE_V2/install-release.sh" uninstall --destdir "$compat_root"
 done
 
@@ -350,6 +354,7 @@ for required_path in \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/tao_pixels_bar \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/jwm-shell \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/jwm-toggle-sidebar-mode \
+    payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/winit_softbuffer_bar \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/relm_bar \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/gpui_kit_bar \
     payload/usr/local/lib/jwm/versions/$PACKAGE_VERSION/bin/xilem_bar \
