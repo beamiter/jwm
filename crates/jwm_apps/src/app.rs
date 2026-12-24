@@ -22,6 +22,39 @@ use winit::{
     keyboard::{Key, ModifiersState, NamedKey},
 };
 
+/// Locate the exact range of visible list rows without walking the full
+/// notebook on every paint. Match the existing row rectangle's arithmetic
+/// and half-open clipping tests (including partly visible first/last rows).
+fn notes_visible_row_range(
+    count: usize,
+    body_y: f64,
+    body_height: f64,
+    scroll: f64,
+) -> std::ops::Range<usize> {
+    let top = body_y + 60.;
+    let bottom = body_y + body_height;
+    if !top.is_finite() || !bottom.is_finite() || !scroll.is_finite() {
+        // Preserve the existing clipping predicate for invalid geometry.
+        return 0..count;
+    }
+    fn lower_bound(count: usize, before: impl Fn(usize) -> bool) -> usize {
+        let (mut lo, mut hi) = (0, count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if before(mid) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+    let row_y = |index: usize| top + index as f64 * 48. - scroll;
+    let first = lower_bound(count, |index| row_y(index) + 44. <= top);
+    let end = lower_bound(count, |index| row_y(index) < bottom);
+    first..end.max(first)
+}
+
 pub(crate) enum Document {
     Notes(Box<Notes>),
     Image(Box<Viewer>),
@@ -837,7 +870,10 @@ impl App {
                     } else {
                         &[]
                     };
-                    for (i, (path, title)) in rows.iter().enumerate() {
+                    let visible =
+                        notes_visible_row_range(rows.len(), body.y, body.h, n.list_scroll);
+                    for (offset, (path, title)) in rows[visible.clone()].iter().enumerate() {
+                        let i = visible.start + offset;
                         let rect = Rect::new(
                             8.,
                             body.y + 60. + i as f64 * 48. - n.list_scroll,
@@ -3305,6 +3341,52 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_visible_rows_match_existing_clip_predicate() {
+        let cases = [
+            (0, 0., 800., 0.),
+            (100_000, 17., 800., 0.),
+            (100_000, 17., 800., 44.),
+            (100_000, 17., 800., 44.0000000001),
+            (100_000, 17., 800., 43.9999999999),
+            (100_000, 17., 800., 48.),
+            (100_000, 17., 800., 48. * 99_999.),
+            (100_000, 17., 800., -100.),
+            (100_000, 17., 60., 1.),
+            (100_000, 17., 20., 23.),
+            (20, 0., 800., f64::NAN),
+            (20, 0., 800., f64::INFINITY),
+            (20, f64::INFINITY, 800., 0.),
+            (20, 0., f64::NAN, 0.),
+        ];
+        let verify = |count, body_y, height, scroll| {
+            let visible = |index: usize| {
+                let y = body_y + 60. + index as f64 * 48. - scroll;
+                !(y + 44. <= body_y + 60. || y >= body_y + height)
+            };
+            let expected: Vec<_> = (0..count).filter(|&index| visible(index)).collect();
+            let actual: Vec<_> = notes_visible_row_range(count, body_y, height, scroll)
+                .filter(|&index| visible(index))
+                .collect();
+            assert_eq!(actual, expected);
+        };
+        for (count, body_y, height, scroll) in cases {
+            verify(count, body_y, height, scroll);
+        }
+        let mut seed = 0x57f2_a1b0_c348_0192_u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 32
+        };
+        for _ in 0..512 {
+            let count = (random() % 10_000) as usize;
+            let body_y = (random() % 2000) as f64 / 13. - 100.;
+            let height = (random() % 16000) as f64 / 7.;
+            let scroll = (random() % (count as u64 * 480 + 1)) as f64 / 10. - 50.;
+            verify(count, body_y, height, scroll);
+        }
+    }
 
     #[test]
     fn research_citation_follow_uses_the_caret_and_keeps_the_note_open() {
