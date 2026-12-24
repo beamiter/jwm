@@ -142,7 +142,7 @@ impl<'a> Stage<'a> {
                 residue: Some(name.clone()),
                 target_not_private: false,
             };
-            let wrapper = open_dir(parent, &name).map_err(&after_mkdir)?;
+            let wrapper = open_dir(parent, &name).map_err(after_mkdir)?;
             let stage = Self {
                 parent,
                 wrapper,

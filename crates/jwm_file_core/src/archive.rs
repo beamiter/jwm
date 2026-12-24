@@ -98,29 +98,6 @@ fn sync_archive_directory(parent: &DirectoryHandle) -> io::Result<()> {
     crate::copy::sync_destination_directory(parent)
 }
 
-#[cfg(test)]
-pub(crate) mod archive_sync_probe {
-    use std::{cell::Cell, io};
-    thread_local! { static FAIL: Cell<bool> = const { Cell::new(false) }; }
-    pub(super) fn check() -> io::Result<()> {
-        if FAIL.with(|flag| flag.replace(false)) {
-            return Err(io::Error::other("injected archive namespace sync failure"));
-        }
-        Ok(())
-    }
-    pub(crate) fn with_failure<T>(run: impl FnOnce() -> T) -> T {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                FAIL.with(|flag| flag.set(false));
-            }
-        }
-        FAIL.with(|flag| flag.set(true));
-        let _reset = Reset;
-        run()
-    }
-}
-
 pub const ARCHIVE_PREVIEW_LIMIT: usize = 500;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -609,4 +586,27 @@ fn sync_extracted_tree(
         return Err(io::Error::other("解压目录在同步期间发生变化"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod archive_sync_probe {
+    use std::{cell::Cell, io};
+    thread_local! { static FAIL: Cell<bool> = const { Cell::new(false) }; }
+    pub(super) fn check() -> io::Result<()> {
+        if FAIL.with(|flag| flag.replace(false)) {
+            return Err(io::Error::other("injected archive namespace sync failure"));
+        }
+        Ok(())
+    }
+    pub(crate) fn with_failure<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL.with(|flag| flag.set(false));
+            }
+        }
+        FAIL.with(|flag| flag.set(true));
+        let _reset = Reset;
+        run()
+    }
 }
