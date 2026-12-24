@@ -1789,6 +1789,7 @@ impl SystemUiHitTarget {
 impl SystemUiOverlay {
     /// Keep width and focus stable while the heading changes. Results
     /// have their own width, independent of the full two-column Hub.
+    #[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
     pub(crate) fn panel_identity(&self) -> &str {
         if self.calendar.is_some() {
             return "Calendar";
@@ -1810,6 +1811,7 @@ impl SystemUiOverlay {
         }
     }
 
+    #[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
     pub(crate) fn switcher_geometry(
         &self,
         viewport: [f32; 4],

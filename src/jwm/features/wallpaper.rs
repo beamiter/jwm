@@ -13,23 +13,9 @@ use std::path::{Path, PathBuf};
 
 pub use crate::backend::compositor_common::wallpaper::expand_home;
 
-/// Picker-only identity. Never pass it to an image decoder or store it as a path.
-pub(crate) const ASTRONOMY_CHOICE: &str = "jwm-effect:astronomy";
-pub(crate) const SOLAR_SYSTEM_CHOICE: &str = "jwm-effect:solar-system";
-pub(crate) const SCENE_CHOICES: [(&str, &str, &str); 12] = [
-    (ASTRONOMY_CHOICE, "earth", "Astronomy Earth"),
-    (SOLAR_SYSTEM_CHOICE, "solar-system", "Solar System 3D"),
-    ("jwm-effect:moon", "moon", "Moon"),
-    ("jwm-effect:sun", "sun", "Sun"),
-    ("jwm-effect:mercury", "mercury", "Mercury"),
-    ("jwm-effect:venus", "venus", "Venus"),
-    ("jwm-effect:mars", "mars", "Mars"),
-    ("jwm-effect:jupiter", "jupiter", "Jupiter"),
-    ("jwm-effect:saturn", "saturn", "Saturn"),
-    ("jwm-effect:uranus", "uranus", "Uranus"),
-    ("jwm-effect:neptune", "neptune", "Neptune"),
-    ("jwm-effect:galaxy", "galaxy", "Milky Way panorama"),
-];
+pub(crate) use crate::backend::compositor_common::wallpaper::{
+    ASTRONOMY_CHOICE, SCENE_CHOICES, SOLAR_SYSTEM_CHOICE,
+};
 
 const CONTROL_PREFIX: &str = "jwm-wallpaper:";
 const TARGET_PREFIX: &str = "jwm-wallpaper:target:";

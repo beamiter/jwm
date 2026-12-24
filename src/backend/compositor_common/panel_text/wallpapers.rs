@@ -152,7 +152,7 @@ mod tests {
     fn wallpaper_scene_badges_have_distinct_scaled_ink_and_transparent_corners() {
         for scale in [1., 1.5, 2.] {
             let mut symbols = std::collections::HashSet::new();
-            for (_, scene, _) in crate::jwm::features::wallpaper::SCENE_CHOICES {
+            for (_, scene, _) in crate::backend::compositor_common::wallpaper::SCENE_CHOICES {
                 let (pixels, w, h) = scene_icon(scene, scale);
                 assert_eq!(w, h);
                 assert_eq!(pixels[3], 0);
