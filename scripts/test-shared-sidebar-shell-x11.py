@@ -362,8 +362,14 @@ def main():
             raw = run("xprop", "-id", panel["window"], "-notype", "_JWM_EDGE_CONTROLS")
             return json.loads(json.loads(raw.split("=", 1)[1].strip()))
 
-        def panel_control(role, kind, window=None):
+        def panel_control(role, kind, window=None, *, settled=False):
             panel = next(p for p in state()["host"]["panels"] if p["role"] == role)
+            if settled:
+                # The hit rectangles are logical, while reveal animation
+                # translates the actual pixels and hit test together.
+                ready = run("xprop", "-id", panel["window"], "-notype", "_JWM_EDGE_CONTROLS_READY")
+                if not visible(panel["window"]) or not re.search(r"=\s*1\s*$", ready):
+                    return None
             control = next((control for control in edge_controls(panel)
                             if control["kind"] == kind and (window is None or control.get("id") == window)), None)
             if not control:
@@ -988,7 +994,10 @@ def main():
                     window = next(p["window"] for p in state()["host"]["panels"] if p["role"] == edge)
                     run("xdotool", "mousemove", *sensor)
                     wait_for(lambda: visible(window), edge + " revealed")
-                    target = wait_for(lambda: panel_control(edge, "hide_panel"), edge + " hide button")
+                    target = wait_for(
+                        lambda: panel_control(edge, "hide_panel", settled=True),
+                        edge + " settled hide button",
+                    )
                     run("xdotool", "mousemove", target[0], target[1])
                     run("xdotool", "click", "1")
                     wait_for(lambda: not visible(window), edge + " single click hides", timeout=1)

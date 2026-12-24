@@ -181,6 +181,11 @@ impl EdgeReveal {
         self.visible || self.progress > 0.0 || self.transition.is_some()
     }
 
+    /// Logical control rectangles are physical hit targets only after reveal motion settles.
+    pub fn controls_settled(&self) -> bool {
+        self.visible && self.progress == 1.0 && self.frame.is_none()
+    }
+
     /// Physical content translation inside the panel's stable native surface.
     pub fn offset(&self, edge: BarEdge, placement: BarPlacement) -> (i32, i32) {
         let distance = if edge.is_vertical() {
@@ -210,6 +215,7 @@ impl EdgeReveal {
     pub fn tick_animated(&mut self, now: Instant, motion_ms: u32) -> bool {
         let old_progress = self.progress;
         let was_presented = self.presented();
+        let controls_were_settled = self.controls_settled();
         let changed = self.tick_visibility(now);
         let target = if self.visible { 1.0 } else { 0.0 };
         let reversing = self
@@ -243,7 +249,10 @@ impl EdgeReveal {
             });
             self.frame = Some(now + duration.min(Duration::from_millis(16)));
         }
-        changed || old_progress != self.progress || was_presented != self.presented()
+        changed
+            || old_progress != self.progress
+            || was_presented != self.presented()
+            || controls_were_settled != self.controls_settled()
     }
 
     fn sample_motion(&mut self, now: Instant) {
@@ -366,6 +375,47 @@ mod tests {
             width: 90,
             height: 76,
         }
+    }
+
+    #[test]
+    fn control_rectangles_are_ready_only_on_a_settled_visible_panel() {
+        let cfg = EdgeShellConfig::default();
+        let now = Instant::now();
+        let mut edge = EdgeReveal::new(RevealMode::Hover);
+        assert!(!edge.controls_settled());
+        edge.enter(now, &cfg);
+        let reveal_at = now + Duration::from_millis(cfg.reveal_delay_ms);
+        assert!(edge.tick_animated(reveal_at, 160));
+        assert!(edge.visible() && edge.presented());
+        assert!(!edge.controls_settled());
+        assert!(edge.tick_animated(reveal_at + Duration::from_millis(80), 160));
+        assert_ne!(edge.offset(BarEdge::Left, placement()), (0, 0));
+        assert!(!edge.controls_settled());
+        assert!(edge.tick_animated(reveal_at + Duration::from_millis(160), 160));
+        assert_eq!(edge.offset(BarEdge::Left, placement()), (0, 0));
+        assert!(edge.controls_settled());
+        edge.dismiss();
+        assert!(!edge.controls_settled());
+        edge.set_mode(RevealMode::Always, false);
+        assert!(edge.controls_settled());
+        edge.set_mode(RevealMode::Disabled, false);
+        assert!(!edge.controls_settled());
+    }
+
+    #[test]
+    fn last_frame_publishes_settled_controls_even_after_progress_rounds_to_one() {
+        let cfg = immediate_config();
+        let now = Instant::now();
+        let mut edge = EdgeReveal::new(RevealMode::Hover);
+        edge.enter(now, &cfg);
+        assert!(edge.tick_animated(now, 160));
+        let end = now + Duration::from_millis(160);
+        assert!(edge.tick_animated(end - Duration::from_nanos(1), 160));
+        assert_eq!(edge.offset(BarEdge::Left, placement()), (0, 0));
+        assert!(!edge.controls_settled());
+        assert!(edge.tick_animated(end, 160));
+        assert!(edge.controls_settled());
+        assert!(!edge.tick_animated(end + Duration::from_millis(16), 160));
     }
 
     #[test]

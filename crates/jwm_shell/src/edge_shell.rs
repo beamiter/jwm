@@ -383,6 +383,32 @@ pub(crate) struct X11Buffer {
     slide: Option<u32>,
     width: u32,
     height: u32,
+    controls_ready: Option<bool>,
+    controls_ready_atom: u32,
+}
+
+impl X11Buffer {
+    // Diagnostic rectangles remain in logical panel coordinates. Advertise
+    // when the corresponding frame has reached those coordinates, without
+    // changing hit testing or continuously rewriting the property.
+    fn publish_controls_ready(
+        &mut self,
+        conn: &RustConnection,
+        window: u32,
+        ready: bool,
+    ) -> Result<()> {
+        if self.controls_ready != Some(ready) {
+            conn.change_property32(
+                PropMode::REPLACE,
+                window,
+                self.controls_ready_atom,
+                AtomEnum::CARDINAL,
+                &[u32::from(ready)],
+            )?;
+            self.controls_ready = Some(ready);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct Panel {
@@ -1165,6 +1191,9 @@ impl Host {
             {
                 self.pointer = None;
             }
+            if let Some(buffer) = panel.back_buffer.as_mut() {
+                buffer.publish_controls_ready(&self.conn, panel.window, false)?;
+            }
             self.conn.unmap_window(panel.window)?;
         }
         // Mapping is deferred until paint has a complete backing pixmap, so
@@ -1682,8 +1711,17 @@ impl Host {
             panel.window,
             &xproto::ChangeWindowAttributesAux::new().background_pixmap(pixmap),
         )?;
+        let controls_ready = panel.reveal.controls_settled();
+        // Invalidate before mapping a moving surface; publish a positive
+        // witness only after the settled backing frame has been copied.
+        if !controls_ready {
+            buffer.publish_controls_ready(conn, panel.window, false)?;
+        }
         conn.map_window(panel.window)?;
         conn.copy_area(pixmap, panel.window, panel.gc, 0, 0, 0, 0, width, height)?;
+        if controls_ready {
+            buffer.publish_controls_ready(conn, panel.window, true)?;
+        }
         Ok(())
     }
 
@@ -1718,6 +1756,12 @@ impl Host {
                 slide: None,
                 width: p.width,
                 height: p.height,
+                controls_ready: None,
+                controls_ready_atom: self
+                    .conn
+                    .intern_atom(false, b"_JWM_EDGE_CONTROLS_READY")?
+                    .reply()?
+                    .atom,
             });
         }
         let pixmap = panel.back_buffer.as_ref().unwrap().scene;
