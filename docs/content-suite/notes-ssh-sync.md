@@ -2,8 +2,10 @@
 
 The transport-independent planner, lock ordering, and Linux-local directory
 lock are implemented. A Linux helper accepts a versioned framed stdin
-session: v1 is lock-only and v2 adds a bounded read-only inventory. No
-transport client, note-body transfer or synchronized writes are implemented yet.
+session: v1 is lock-only and v2 adds a bounded read-only inventory. The
+transport-independent decoder validates exact v2 frames. No SSH
+transport client, notebook identity provisioning, note-body transfer or
+synchronized writes are implemented yet.
 
 ## First usable version
 
@@ -106,7 +108,14 @@ or extra request is failure; discard incomplete data and do not infer
 deletions. The same 30-second deadline governs scanning and nonblocking
 response writes, and `Q` or EOF releases the lock. The frame is an inventory
 observation, not a committed receipt; no synchronization or write operation
-is provided. Use a non-PTY OpenSSH channel with normal host-key verification.
+is provided. The decoder returns a complete inventory only after checking the
+entire frame, path scope, duplicate/ancestor entries and per-note/aggregate
+limits. An incomplete, invalid or over-limit frame has no inventory value.
+The 64 MiB aggregate cap is intentional in this phase; a larger notebook
+is unknown, never an empty listing. The v2 frame does not authenticate a
+persistent replica ID or notebook root: pair those identities independently
+before a desktop preview can compare absence or acquire both guards. Use a
+non-PTY OpenSSH channel with normal host-key verification.
 
 ## Required acceptance before enabling writes
 

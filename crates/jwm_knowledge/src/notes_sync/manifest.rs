@@ -17,10 +17,9 @@ pub struct ManifestNote {
     pub digest: NoteDigest,
 }
 
-const MAX_DIRECTORY_DEPTH: usize = 16;
-const MAX_ENTRIES: usize = 16_384;
-const MAX_NOTE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_NOTEBOOK_BYTES: u64 = 64 * 1024 * 1024;
+use super::wire::{
+    MAX_DIRECTORY_DEPTH, MAX_ENTRIES, MAX_NOTE_BYTES, MAX_NOTEBOOK_BYTES, supported_note,
+};
 
 fn rejected(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
@@ -97,11 +96,7 @@ impl Inventory {
                     Mode::empty(),
                 )?);
                 self.walk(&child, &path, depth + 1, checkpoint)?;
-            } else if path.extension().is_some_and(|ext| {
-                ["md", "markdown", "txt"]
-                    .iter()
-                    .any(|suffix| ext.eq_ignore_ascii_case(suffix))
-            }) {
+            } else if supported_note(&path) {
                 if !file_type.is_file() {
                     return Err(rejected("notebook member is not a regular file"));
                 }

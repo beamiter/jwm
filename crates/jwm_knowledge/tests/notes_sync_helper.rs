@@ -231,6 +231,15 @@ fn manifest(session: &mut Session) -> Vec<(String, u64, [u8; 32])> {
         ));
     }
     assert!(reader.is_empty());
+    let mut wire = marker.to_vec();
+    wire.extend_from_slice(&(length as u32).to_be_bytes());
+    wire.extend(payload);
+    let decoded = jwm_knowledge::notes_sync::decode_manifest_frame(&wire).unwrap();
+    assert_eq!(decoded.entries().len(), result.len());
+    for (path, size, digest) in &result {
+        assert_eq!(decoded.entries()[path].bytes, *size);
+        assert_eq!(decoded.entries()[path].digest, *digest);
+    }
     result
 }
 
@@ -329,4 +338,43 @@ fn manifest_refuses_entire_inventory_on_unsafe_entry_and_releases_on_eof() {
     drop(session.0.stdin.take());
     assert!(session.0.wait().unwrap().success());
     drop(acquire(&notebook.0).expect("EOF released v2 lock"));
+}
+
+#[test]
+fn aggregate_limit_is_complete_at_boundary_and_no_frame_above_it() {
+    let notebook = Sandbox::new();
+    for i in 0..8 {
+        fs::File::create(notebook.0.join(format!("{i}.md")))
+            .unwrap()
+            .set_len(8 * 1024 * 1024)
+            .unwrap();
+    }
+    let mut session = v2(&notebook.0);
+    session.write(b"M");
+    let complete = manifest(&mut session);
+    assert_eq!(complete.len(), 8);
+    assert_eq!(
+        complete.iter().map(|(_, bytes, _)| bytes).sum::<u64>(),
+        64 * 1024 * 1024
+    );
+    session.write(b"Q");
+    assert!(session.0.wait().unwrap().success());
+    fs::write(notebook.0.join("over.md"), b"x").unwrap();
+    let mut session = v2(&notebook.0);
+    session.write(b"M");
+    let mut wire = Vec::new();
+    session
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_to_end(&mut wire)
+        .unwrap();
+    assert!(wire.is_empty());
+    assert!(!session.0.wait().unwrap().success());
+    assert_eq!(
+        jwm_knowledge::notes_sync::decode_manifest_frame(&wire),
+        Err(jwm_knowledge::notes_sync::ManifestDecodeError::Incomplete)
+    );
+    drop(acquire(&notebook.0).expect("capacity failure releases the notebook lock"));
 }

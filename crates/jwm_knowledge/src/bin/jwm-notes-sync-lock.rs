@@ -1,7 +1,10 @@
 //! Versioned lock and read-only manifest SSH subsystem. No note body transfer or writes.
 #[cfg(target_os = "linux")]
 mod linux {
-    use jwm_knowledge::notes_sync::{ManifestNote, ReplicaLock, ReplicaLockError, read_manifest};
+    use jwm_knowledge::notes_sync::{
+        MAX_MANIFEST_PAYLOAD, MAX_PATH_BYTES, ManifestNote, ReplicaLock, ReplicaLockError,
+        read_manifest,
+    };
     use rustix::fs::{Mode, OFlags, open, openat};
     use std::{
         fs::{File, OpenOptions},
@@ -15,8 +18,6 @@ mod linux {
     };
 
     const MAGIC_PREFIX: &[u8] = b"JWMNS";
-    const MAX_MANIFEST_PAYLOAD: usize = 4 * 1024 * 1024;
-    const MAX_PATH_BYTES: usize = 4096;
     const SESSION_LIMIT: Duration = Duration::from_secs(30);
     const ROOT_FLAGS: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)

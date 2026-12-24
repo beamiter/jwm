@@ -12,6 +12,12 @@ pub use manifest::{ManifestNote, read_manifest};
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use replica_lock::{ReplicaLock, ReplicaLockError};
 
+mod wire;
+pub use wire::{
+    CompleteManifest, MAX_MANIFEST_PAYLOAD, MAX_PATH_BYTES, ManifestDecodeError, ManifestEntry,
+    decode_manifest_frame,
+};
+
 /// SHA-256 of the exact note bytes (including BOM and line endings).
 pub type NoteDigest = [u8; 32];
 /// Persistent ID of a notebook replica, independent of host aliases and paths.
