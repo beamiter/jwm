@@ -58,7 +58,7 @@ impl PinnedSource {
 struct Store {
     root: File,
     directory: File,
-    _lock: File,
+    lock: File,
 }
 impl Store {
     fn open(root: &Path, identity: (u64, u64), create: bool) -> Result<Self, String> {
@@ -87,12 +87,12 @@ impl Store {
             .map_err(|e| e.to_string())?;
         private(&lock.metadata().map_err(|e| e.to_string())?, false)?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("附件存储正在更新，请稍后重试。".into());
+            return Err(attachment_lock_error(std::io::Error::last_os_error()));
         }
         Ok(Self {
             root: opened,
             directory,
-            _lock: lock,
+            lock,
         })
     }
     fn usage(&self) -> Result<(usize, u64), String> {
@@ -134,6 +134,24 @@ impl Store {
         Ok((file, FileVersion::from(&metadata)))
     }
 }
+impl Drop for Store {
+    fn drop(&mut self) {
+        // The owning operation has ended. A concurrent fork may still hold a
+        // duplicate of this open file description until exec or close, so
+        // closing only our descriptor needlessly extends the exclusive lock.
+        // Unlock explicitly here; close remains the fallback on an OS error.
+        unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn attachment_lock_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        "附件存储正在更新，请稍后重试。".into()
+    } else {
+        format!("附件存储锁定失败：{error}")
+    }
+}
+
 fn valid_digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -484,6 +502,70 @@ mod tests {
         assert!(reference(&fixture.0, &nested, "[escape](<../../outside>)", 10).is_none());
         let opened = preview(&fixture.0, fixture.identity(), &digest, "owned".into()).unwrap();
         assert_eq!(opened.body, String::from_utf8(body.to_vec()).unwrap());
+    }
+
+    #[test]
+    fn only_contention_is_reported_as_an_attachment_store_busy() {
+        let busy = attachment_lock_error(std::io::Error::from_raw_os_error(libc::EWOULDBLOCK));
+        assert_eq!(busy, "附件存储正在更新，请稍后重试。");
+        for errno in [libc::EINTR, libc::EBADF, libc::ENOLCK] {
+            let error = std::io::Error::from_raw_os_error(errno);
+            let expected = error.to_string();
+            let message = attachment_lock_error(error);
+            assert_ne!(message, busy);
+            assert!(message.contains(&expected));
+        }
+    }
+
+    #[test]
+    fn ended_store_releases_lock_even_with_inherited_description() {
+        let fixture = Fixture::new();
+        let store = Store::open(&fixture.0, fixture.identity(), true).unwrap();
+        // dup shares the open file description just as a concurrent fork can.
+        // Keep it alive across Store drop; a different open must still exclude
+        // concurrent writers until the owning Store ends.
+        let inherited = store.lock.try_clone().unwrap();
+        let lock = fixture.0.join(DIRECTORY).join(".lock");
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock)
+            .unwrap();
+        assert_eq!(
+            (
+                contender.metadata().unwrap().dev(),
+                contender.metadata().unwrap().ino()
+            ),
+            (
+                inherited.metadata().unwrap().dev(),
+                inherited.metadata().unwrap().ino()
+            )
+        );
+        assert_ne!(
+            unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(store);
+        let reopened = Store::open(&fixture.0, fixture.identity(), false)
+            .expect("ended Store must release its lock despite an inherited descriptor");
+        drop(inherited);
+        assert_ne!(
+            unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(reopened);
+        assert_eq!(
+            unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
     }
 
     #[test]
