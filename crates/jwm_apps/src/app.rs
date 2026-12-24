@@ -55,6 +55,25 @@ fn notes_visible_row_range(
     first..end.max(first)
 }
 
+/// Match the painted Notes list intersection, not the unscrolled row height.
+fn notes_visible_hit_rect(rect: Rect, body: Rect) -> Option<Rect> {
+    let upper = body.y + 60.;
+    let lower = body.y + body.h;
+    // An empty or invalid list viewport cannot own a clickable row.
+    if ![upper, lower, rect.x, rect.y, rect.w, rect.h]
+        .into_iter()
+        .all(f64::is_finite)
+        || lower <= upper
+        || rect.w <= 0.
+        || rect.h <= 0.
+    {
+        return None;
+    }
+    let top = rect.y.max(upper);
+    let bottom = (rect.y + rect.h).min(lower);
+    (bottom > top).then_some(Rect::new(rect.x, top, rect.w, bottom - top))
+}
+
 pub(crate) enum Document {
     Notes(Box<Notes>),
     Image(Box<Viewer>),
@@ -902,14 +921,11 @@ impl App {
                             14.,
                             ui::text_color(),
                         );
-                        if let Some(generation) = generation {
+                        if let Some(generation) = generation
+                            && let Some(hit_rect) = notes_visible_hit_rect(rect, body)
+                        {
                             self.hits.push(Hit {
-                                rect: Rect::new(
-                                    rect.x,
-                                    rect.y.max(body.y + 60.),
-                                    rect.w,
-                                    rect.h.min((body.y + body.h - rect.y).max(0.)),
-                                ),
+                                rect: hit_rect,
                                 action: Action::Note(path.clone(), generation),
                                 label: title.clone(),
                             });
@@ -3341,6 +3357,98 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_clipped_row_hits_match_painted_intersection() {
+        let body = Rect::new(0., 108., 960., 512.);
+        let top = body.y + 60.;
+        for scroll in [0., 1., 20., 36., 43., 44., 48., 95.] {
+            for row in 0..24 {
+                let raw = Rect::new(8., top + row as f64 * 48. - scroll, 220., 44.);
+                let hit = notes_visible_hit_rect(raw, body);
+                for y in (0..1024).map(|i| body.y + i as f64 / 2.) {
+                    let painted = y >= top && y < body.y + body.h && raw.contains(20., y);
+                    assert_eq!(hit.is_some_and(|r| r.contains(20., y)), painted);
+                }
+            }
+        }
+        assert!(
+            notes_visible_hit_rect(
+                Rect::new(8., top, 220., 44.),
+                Rect::new(0., 108., 960., 60.)
+            )
+            .is_none()
+        );
+        assert!(notes_visible_hit_rect(Rect::new(8., f64::NAN, 220., 44.), body).is_none());
+    }
+
+    #[test]
+    fn notes_scrolled_blank_gap_does_not_open_a_note() {
+        let dir =
+            std::env::temp_dir().join(format!("jwm-notes-clipped-hit-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..24 {
+            std::fs::write(dir.join(format!("{i:02}.txt")), format!("Note {i:02}")).unwrap();
+        }
+        let mut app = App::new(true, vec![dir.join("00.txt")]).unwrap();
+        let (first, second) = {
+            let Document::Notes(n) = &mut app.document else {
+                panic!("expected notes");
+            };
+            n.managed = true;
+            n.directory = dir.clone();
+            n.refresh();
+            assert!(n.current_rows().is_some());
+            (n.rows[0].0.clone(), n.rows[1].0.clone())
+        };
+        let original: Vec<_> = (0..24)
+            .map(|i| std::fs::read(dir.join(format!("{i:02}.txt"))).unwrap())
+            .collect();
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 960, 680).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        app.draw(&cr, 960., 680., false);
+        let top = app.body().y + 60.;
+        let click = |app: &mut App, y| {
+            app.motion(20., y);
+            assert!(!app.press(ModifiersState::empty()));
+            app.release();
+        };
+        let assert_open = |app: &App, path: &Path| {
+            let Document::Notes(n) = &app.document else {
+                panic!("expected notes");
+            };
+            assert_eq!(
+                n.document.as_ref().unwrap().file.path().as_deref(),
+                Some(path)
+            );
+        };
+
+        // The initial second row occupies [48, 92). One wheel notch moves
+        // it to [12, 56), leaving only [0, 8) of the first row visible.
+        click(&mut app, top + 60.);
+        assert_open(&app, &second);
+        app.draw(&cr, 960., 680., false);
+        click(&mut app, top + 46.);
+        assert_open(&app, &second);
+        app.motion(20., top + 60.);
+        app.scroll((0., -1.), ModifiersState::empty());
+        assert!(matches!(&app.document, Document::Notes(n) if n.list_scroll == 36.));
+        app.draw(&cr, 960., 680., false);
+        click(&mut app, top + 10.);
+        assert_open(&app, &second);
+        click(&mut app, top + 4.);
+        assert_open(&app, &first);
+        app.draw(&cr, 960., 680., false);
+        click(&mut app, top + 20.);
+        assert_open(&app, &second);
+        for (i, bytes) in original.iter().enumerate() {
+            assert_eq!(
+                &std::fs::read(dir.join(format!("{i:02}.txt"))).unwrap(),
+                bytes
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn notes_visible_rows_match_existing_clip_predicate() {

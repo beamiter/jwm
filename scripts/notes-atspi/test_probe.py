@@ -221,6 +221,71 @@ class TestProbe(unittest.TestCase):
         with self.assertRaisesRegex(probe.ProbeError, "invalid-node-count"):
             self.run_probe()
 
+class TestClippedGap(unittest.TestCase):
+    def run_fixture(self, old_hit=False, wheel=True, scale=1):
+        title = probe.INITIAL
+        scroll = 0
+        second = "JWM Keys target 00"
+        clock = 0.0
+        clicks = []
+        atspi = SimpleNamespace(Role=Role, CoordType=SimpleNamespace(SCREEN=1))
+
+        def current():
+            nodes = []
+            for i, label in enumerate((probe.INITIAL, second)):
+                node = Node(label, Role.LIST_ITEM)
+                raw_y = 200 + i * 48 - scroll
+                top = max(raw_y, 200)
+                bottom = raw_y + 44
+                rect = SimpleNamespace(x=8, y=top, width=220, height=(bottom-top)*scale)
+                node.get_component_iface = lambda rect=rect: SimpleNamespace(
+                    get_extents=lambda _: rect)
+                nodes.append(node)
+            return Node(children=nodes)
+
+        def send(*argv):
+            nonlocal title, scroll
+            self.assertEqual(argv[0], "mousemove")
+            self.assertEqual(argv[3], "click")
+            y = int(argv[2])
+            clicks.append((y, argv[4]))
+            if argv[4] == "5":
+                if wheel:
+                    scroll += 36
+                return
+            for i, label in reversed(list(enumerate((probe.INITIAL, second)))):
+                raw = 200 + i * 48 - scroll
+                top = max(200, raw)
+                bottom = top + 44 if old_hit else raw + 44
+                if top <= y < bottom:
+                    title = label
+                    break
+
+        def sleep(seconds):
+            nonlocal clock
+            clock += seconds
+
+        from unittest.mock import patch
+        with patch.object(probe.time, "monotonic", lambda: clock), patch.object(probe.time, "sleep", sleep):
+            outcome = probe.clipped_gap(atspi, current, lambda expected: title == expected, send, OSError)
+        self.assertEqual(clicks, [(260, "1"), (260, "5"), (210, "1"), (204, "1"), (220, "1")])
+        return outcome
+
+    def test_fixed_geometry_and_positive_controls(self):
+        self.assertEqual(self.run_fixture(), "notes-clipped-gap-preserves-editor-and-visible-rows-open")
+
+    def test_old_geometry_rejected(self):
+        with self.assertRaisesRegex(probe.ProbeError, "clipped-gap-opened-another-note"):
+            self.run_fixture(old_hit=True)
+
+    def test_unobserved_wheel_rejected(self):
+        with self.assertRaisesRegex(probe.ProbeError, "clipped-gap-wheel-not-observed"):
+            self.run_fixture(wheel=False)
+
+    def test_unexpected_geometry_rejected(self):
+        with self.assertRaisesRegex(probe.ProbeError, "clipped-gap-unexpected-unscrolled-geometry"):
+            self.run_fixture(scale=2)
+
 
 if __name__ == "__main__":
     unittest.main()

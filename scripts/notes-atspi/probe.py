@@ -214,6 +214,66 @@ def keyboard_results(atspi, current, window, send):
     return "notes-keyboard-down-up-escape-reveal-and-enter-observed"
 
 
+def clipped_gap(atspi, current, window, send, transport_error):
+    """Use real XTEST input and exact note identities, not clipped hit height."""
+    buttons = {atspi.Role.PUSH_BUTTON, atspi.Role.LIST_ITEM}
+    second = "JWM Keys target 00"
+
+    def bounds(title):
+        def sample(root):
+            node = named(root, title, buttons, fresh=True)
+            if node is None:
+                return None
+            component = node.get_component_iface()
+            if component is None:
+                raise ProbeError("clipped-gap-component-unavailable")
+            r = component.get_extents(atspi.CoordType.SCREEN)
+            return r.x, r.y, r.width, r.height
+        return conflict_tree_snapshot(current, sample, transport_error)
+
+    first_bounds = wait(lambda: bounds(INITIAL), 5)
+    second_bounds = wait(lambda: bounds(second), 5)
+    if first_bounds is None or second_bounds is None:
+        raise ProbeError("clipped-gap-initial-rows-missing")
+    x, top, width, height = first_bounds
+    if (width < 20 or height != 44
+            or second_bounds != (x, top + 48, width, 44)):
+        raise ProbeError("clipped-gap-unexpected-unscrolled-geometry")
+    # Fixed 1x logical geometry has been checked above. The first row's
+    # *unclipped* start, not its post-scroll accessible height, locates the gap.
+    x += 10
+
+    def click(y):
+        send("mousemove", str(x), str(y), "click", "1")
+
+    click(top + 60)
+    if not wait(lambda: window(second), 5):
+        raise ProbeError("clipped-gap-second-not-opened")
+    if not wait(lambda: bounds(second) == second_bounds, 5):
+        raise ProbeError("clipped-gap-unscrolled-row-moved")
+    send("mousemove", str(x), str(top + 60), "click", "5")
+    moved = (second_bounds[0], top + 12, width, 44)
+    if not wait(lambda: bounds(second) == moved, 5):
+        raise ProbeError("clipped-gap-wheel-not-observed")
+    click(top + 10)
+    # A vacant gap must not activate the old first-row hit. Observe the same
+    # real focused X11 window repeatedly, before the positive click controls.
+    until = time.monotonic() + 0.75
+    while time.monotonic() < until:
+        if not window(second):
+            raise ProbeError("clipped-gap-opened-another-note")
+        time.sleep(0.02)
+    click(top + 4)
+    if not wait(lambda: window(INITIAL), 5):
+        raise ProbeError("clipped-gap-visible-first-not-opened")
+    if not wait(lambda: bounds(second) == moved, 5):
+        raise ProbeError("clipped-gap-row-moved-after-first-open")
+    click(top + 20)
+    if not wait(lambda: window(second), 5):
+        raise ProbeError("clipped-gap-visible-second-not-opened")
+    return "notes-clipped-gap-preserves-editor-and-visible-rows-open"
+
+
 def provisional_search(atspi, current, window, send, transport_error):
     """Check an actual preview and final keyboard-open, not screen pixels."""
     roles = atspi.Role
@@ -361,7 +421,7 @@ def conflict_controls(atspi, current, window, send, source):
 
 
 def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
-                 provisional_error=None):
+                 provisional_error=None, gap_error=None):
     env = dict(os.environ)
     launched = []
     with tempfile.TemporaryDirectory(prefix="jwm-notes-atspi-") as t:
@@ -373,7 +433,7 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
         (n / "z.txt").write_text(TARGET + "\n")
         os.utime(n / "a.txt", (1700010000, 1700010000))
         os.utime(n / "z.txt", (1700000000, 1700000000))
-        if keyboard:
+        if keyboard or gap_error is not None:
             for index in range(24):
                 path = n / f"key-{index:02}.txt"
                 path.write_text(f"JWM Keys target {index:02}\n", encoding="utf8")
@@ -453,6 +513,8 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
             check = None
             if keyboard:
                 check = lambda *a: keyboard_results(*a, send)
+            elif gap_error is not None:
+                check = lambda *a: clipped_gap(*a, send, gap_error)
             elif conflict:
                 check = lambda *a: conflict_controls(*a, send, source)
             elif provisional_error is not None:
@@ -460,7 +522,7 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
             outcome = evaluate(atspi, control.pid, notes.pid, receipt, window, 7,
                                enable_reader=lambda: set_reader(True), keyboard=check,
                                initial_title=initial_title)
-            if (keyboard or provisional_error is not None) and {path.name: path.read_bytes() for path in n.glob("*.txt")} != original:
+            if (keyboard or gap_error is not None or provisional_error is not None) and {path.name: path.read_bytes() for path in n.glob("*.txt")} != original:
                 raise ProbeError("keyboard-navigation-modified-notebook")
             return outcome
         finally:
@@ -503,7 +565,7 @@ def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--gtk", type=Path, help=argparse.SUPPRESS)
     args.add_argument("--notes", type=Path)
-    args.add_argument("--expect", choices=("baseline", "working", "keyboard", "conflict", "provisional"))
+    args.add_argument("--expect", choices=("baseline", "working", "keyboard", "conflict", "provisional", "clipped-gap"))
     opt = args.parse_args()
     if (os.getenv("JWM_ATSPI_ISOLATED") != "1" or not os.getenv("DISPLAY")
             or not os.getenv("DBUS_SESSION_BUS_ADDRESS") or os.getenv("AT_SPI_BUS_ADDRESS")):
@@ -536,7 +598,8 @@ def main():
         Atspi.set_timeout(1500, 3000)
         outcome = run_isolated(opt.notes.resolve(), Atspi, set_reader,
                                keyboard=opt.expect == "keyboard", conflict=opt.expect == "conflict",
-                               provisional_error=GLib.Error if opt.expect == "provisional" else None)
+                               provisional_error=GLib.Error if opt.expect == "provisional" else None,
+                               gap_error=GLib.Error if opt.expect == "clipped-gap" else None)
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
@@ -550,6 +613,7 @@ def main():
         "keyboard": "notes-keyboard-down-up-escape-reveal-and-enter-observed",
         "conflict": "notes-conflict-actions-and-recovered-copy-observed",
         "provisional": "notes-provisional-nonactionable-then-verified-open",
+        "clipped-gap": "notes-clipped-gap-preserves-editor-and-visible-rows-open",
     }[opt.expect]
     return 0 if outcome == expected else 1
 
