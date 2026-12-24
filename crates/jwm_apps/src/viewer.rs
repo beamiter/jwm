@@ -344,11 +344,14 @@ struct DeferredNavigation {
     steps: isize,
 }
 
+pub(crate) type RegionWake = Arc<dyn Fn() + Send + Sync>;
+
 pub(crate) struct Viewer {
     pub paths: Arc<[PathBuf]>,
     pub index: usize,
     pub image: Option<ImageSurface>,
     regions: Option<tiles::Tiles>,
+    region_wake: Option<RegionWake>,
     pub fit: bool,
     /// Manual zoom in backing pixels per source pixel.
     pub zoom: f64,
@@ -386,6 +389,7 @@ impl Viewer {
             index: 0,
             image: None,
             regions: None,
+            region_wake: None,
             fit: true,
             zoom: 1.,
             device_scale: 1.,
@@ -417,6 +421,12 @@ impl Viewer {
         };
         this.open(paths);
         this
+    }
+    pub(crate) fn set_region_wake(&mut self, wake: RegionWake) {
+        self.region_wake = Some(wake.clone());
+        if let Some(regions) = &mut self.regions {
+            regions.set_wake(Some(wake));
+        }
     }
     pub fn open(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
@@ -778,7 +788,11 @@ impl Viewer {
         {
             Ok((image, version)) => {
                 self.image = Some(image);
-                self.regions = region.map(|source| tiles::Tiles::new(*source));
+                self.regions = region.map(|source| {
+                    let mut tiles = tiles::Tiles::new(*source);
+                    tiles.set_wake(self.region_wake.clone());
+                    tiles
+                });
                 self.shown_version = version;
                 if let (Some(path), Some(version)) = (self.paths.get(self.index), version) {
                     jwm_content_recent::publish(

@@ -29,6 +29,7 @@ impl Drop for Job {
 pub(super) struct Tiles {
     source: Source,
     credit: ByteBudget,
+    wake: Option<RegionWake>,
     cells: VecDeque<Cell>,
     visible: Vec<Plan>,
     wanted: usize,
@@ -42,6 +43,7 @@ impl Tiles {
         Self {
             source,
             credit: TILE_CREDIT.clone(),
+            wake: None,
             cells: VecDeque::new(),
             visible: Vec::new(),
             wanted: 0,
@@ -50,6 +52,9 @@ impl Tiles {
             last_check: Instant::now(),
             check: None,
         }
+    }
+    pub fn set_wake(&mut self, wake: Option<RegionWake>) {
+        self.wake = wake;
     }
     pub fn extent(&self) -> (u32, u32) {
         (self.source.header.width, self.source.header.height)
@@ -122,6 +127,7 @@ impl Tiles {
         let source = self.source.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
+        let wake = self.wake.clone();
         let (tx, rx) = mpsc::channel();
         match std::thread::Builder::new()
             .name("viewer-region".into())
@@ -134,7 +140,7 @@ impl Tiles {
                         verify_image_source(&source.file, &source.path, source.version)?;
                         Ok(image)
                     });
-                let _ = tx.send(result);
+                publish_region_result(tx, result, &flag, wake);
             }) {
             Ok(_) => {
                 self.job = Some(Job {
@@ -323,9 +329,120 @@ impl Tiles {
     }
 }
 
+// Notify only after publication, never on a dropped receiver. The UI still
+// owns admission and source identity, and the regular timer remains a fallback.
+fn publish_region_result<T>(
+    sender: mpsc::Sender<T>,
+    result: T,
+    cancelled: &AtomicBool,
+    wake: Option<RegionWake>,
+) {
+    if sender.send(result).is_ok()
+        && !cancelled.load(Ordering::Relaxed)
+        && let Some(wake) = wake
+    {
+        wake();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn region_completion_wakes_only_after_live_publication() {
+        let cancelled = AtomicBool::new(false);
+        let (events, received) = mpsc::channel();
+        let wake: RegionWake = Arc::new(move || {
+            let _ = events.send(());
+        });
+
+        let (sender, result) = mpsc::channel();
+        publish_region_result(sender, 7, &cancelled, Some(wake.clone()));
+        assert_eq!(received.try_recv(), Ok(()));
+        assert_eq!(result.try_recv(), Ok(7));
+
+        let (sender, result) = mpsc::channel();
+        drop(result);
+        publish_region_result(sender, 8, &cancelled, Some(wake.clone()));
+        assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        let (sender, result) = mpsc::channel();
+        cancelled.store(true, Ordering::Relaxed);
+        publish_region_result(sender, 9, &cancelled, Some(wake.clone()));
+        assert_eq!(result.try_recv(), Ok(9));
+        assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        // No callback: the periodic polling path still owns the result.
+        let (sender, result) = mpsc::channel();
+        cancelled.store(false, Ordering::Relaxed);
+        publish_region_result(sender, 10, &cancelled, None);
+        assert_eq!(result.try_recv(), Ok(10));
+        assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn independent_region_viewports_continue_on_completion_events() {
+        let root = std::env::temp_dir().join(format!("jwm-region-wake-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let (events, received) = mpsc::channel();
+        let key = |x| Plan {
+            x,
+            y: 0,
+            width: 1,
+            height: 1,
+            step: 1,
+        };
+        let consumer = |id: usize, red: u8| {
+            let path = root.join(id.to_string()).with_extension("ppm");
+            let mut bytes = b"P6\n3 1\n255\n".to_vec();
+            bytes.extend_from_slice(&[red, 21, 31, red + 1, 22, 32, red + 2, 23, 33]);
+            fs::write(&path, bytes).unwrap();
+            let (file, version) = open_image_file(&path).unwrap();
+            let header = region::Header::probe(&file).unwrap().unwrap();
+            let mut tiles = Tiles::new(Source {
+                file: Arc::new(file),
+                path,
+                version,
+                header,
+            });
+            tiles.credit = ByteBudget::new(1024 * 1024);
+            tiles.visible = vec![key(0), key(2)];
+            let events = events.clone();
+            tiles.set_wake(Some(Arc::new(move || {
+                let _ = events.send(id);
+            })));
+            tiles
+        };
+        let mut views = [consumer(0, 10), consumer(1, 40)];
+        for tiles in &mut views {
+            tiles.start();
+        }
+        let mut accepted = [0usize; 2];
+        // No periodic polling before a completion: one published tile
+        // wakes only its owning view, whose poll launches the next one.
+        for _ in 0..4 {
+            let id = received.recv_timeout(Duration::from_secs(2)).unwrap();
+            let tiles = &mut views[id];
+            assert!(tiles.poll(), "wake preceded publication");
+            let index = accepted[id];
+            assert_eq!(tiles.cells.len(), index + 1);
+            let cell = tiles.cells.back_mut().unwrap();
+            let x = if index == 0 { 0 } else { 2 };
+            assert_eq!(cell.key, key(x));
+            let offset = (x - cell.extent.x) as usize * 4;
+            let red = if id == 0 { 10 } else { 40 };
+            let expected = u32::from_be_bytes([255, red + x as u8, 21 + x as u8, 31 + x as u8]);
+            let pixels = cell.image.data().unwrap();
+            assert_eq!(&pixels[offset..offset + 4], &expected.to_ne_bytes());
+            accepted[id] += 1;
+        }
+        assert_eq!(accepted, [2, 2]);
+        assert!(views.iter().all(|v| v.job.is_none() && v.error.is_none()));
+        assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(views);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn first_native_tile_is_the_visible_center_not_file_origin() {
         let path =

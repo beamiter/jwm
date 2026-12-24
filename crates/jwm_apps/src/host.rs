@@ -32,6 +32,7 @@ use winit::{
 
 enum UserEvent {
     NotesSearchReady(WindowId),
+    ImageRegionReady(WindowId),
     ExcerptLaunchFailed(WindowId),
     #[cfg(feature = "accessibility")]
     Accessibility(accesskit_winit::Event),
@@ -448,6 +449,12 @@ impl Host {
         app.set_search_wake(std::sync::Arc::new(move || {
             let _ = proxy.send_event(UserEvent::NotesSearchReady(id));
         }));
+        if let crate::app::Document::Image(viewer) = &mut app.document {
+            let proxy = self.proxy.clone();
+            viewer.set_region_wake(std::sync::Arc::new(move || {
+                let _ = proxy.send_event(UserEvent::ImageRegionReady(id));
+            }));
+        }
         #[cfg(feature = "accessibility")]
         let accessibility = Some({
             let adapter = accesskit_winit::Adapter::with_event_loop_proxy(
@@ -595,6 +602,13 @@ impl ApplicationHandler<UserEvent> for Host {
                     native.app.apply_knowledge_clipboard(&mut self.clipboard);
                     native.window.set_title(&native.app.title());
                     native.window.request_redraw();
+                }
+            }
+            UserEvent::ImageRegionReady(id) => {
+                if let Some(native) = self.windows.get_mut(&id)
+                    && matches!(&native.app.document, crate::app::Document::Image(_))
+                {
+                    native.poll_app(&mut self.clipboard);
                 }
             }
             UserEvent::ExcerptLaunchFailed(id) => {
@@ -775,15 +789,7 @@ impl ApplicationHandler<UserEvent> for Host {
         }
         let mut loading = false;
         for native in self.windows.values_mut() {
-            let ime_target = native.app.ime_target();
-            if native.app.tick() {
-                // The timer may consume a copy result before its wake event.
-                // Publish the staged link on either polling path.
-                native.app.apply_knowledge_clipboard(&mut self.clipboard);
-                native.sync_ime_target(ime_target);
-                native.window.set_title(&native.app.title());
-                native.window.request_redraw();
-            }
+            native.poll_app(&mut self.clipboard);
             loading |= native.app.loading();
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(
@@ -792,6 +798,18 @@ impl ApplicationHandler<UserEvent> for Host {
     }
 }
 impl NativeWindow {
+    fn poll_app(&mut self, clipboard: &mut Option<arboard::Clipboard>) {
+        let ime_target = self.app.ime_target();
+        if self.app.tick() {
+            // The timer may consume a copy result before its wake event.
+            // Publish the staged link on either polling path.
+            self.app.apply_knowledge_clipboard(clipboard);
+            self.sync_ime_target(ime_target);
+            self.window.set_title(&self.app.title());
+            self.window.request_redraw();
+        }
+    }
+
     fn sync_ime_target(&mut self, ime_target: u8) {
         if self.app.ime_target() != ime_target {
             // Internal focus changes must end the old composition before a
