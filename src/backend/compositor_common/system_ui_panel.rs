@@ -54,7 +54,9 @@ pub(crate) fn query_clear_rect(field: Rect) -> Option<Rect> {
 /// section is absent.
 pub(crate) type Size = (f32, f32);
 
-use crate::backend::api::PreviewAction;
+use crate::backend::api::{
+    PreviewAction, PromptAction, SystemUiButton, SystemUiButtonState, SystemUiOverlay,
+};
 use crate::backend::compositor_common::ui_theme;
 
 /// Padding between the card edge and its contents.
@@ -1141,7 +1143,7 @@ pub(crate) struct HitGeometry {
     side_preview: Option<Rect>,
     query_field: Option<Rect>,
     query_clear: bool,
-    preview_buttons: Option<PreviewButtons>,
+    footer_buttons: Option<FooterButtons>,
     clipboard_buttons: Option<ClipboardButtons>,
     search_tabs: Option<scopes::PlacedTabs>,
     quiet_bar: Option<notices::QuietBar>,
@@ -1172,6 +1174,7 @@ pub(crate) enum Hit {
     QueryClear,
     SnapRatio(u8),
     PreviewAction(PreviewAction),
+    Prompt(PromptAction),
     Notice(notices::NoticeButton),
     /// The windowed-list scroll track; `t` is 0..=1 along its height.
     Scrollbar(f32),
@@ -1221,7 +1224,7 @@ impl HitGeometry {
             side_preview: None,
             query_field: contents.query_field,
             query_clear: false,
-            preview_buttons: None,
+            footer_buttons: None,
             clipboard_buttons: None,
             search_tabs: None,
             quiet_bar: None,
@@ -1240,8 +1243,8 @@ impl HitGeometry {
     }
 
     #[must_use]
-    pub(crate) fn with_preview_buttons(mut self, buttons: Option<PreviewButtons>) -> Self {
-        self.preview_buttons = buttons;
+    pub(crate) fn with_footer_buttons(mut self, buttons: Option<FooterButtons>) -> Self {
+        self.footer_buttons = buttons;
         self
     }
 
@@ -1273,7 +1276,8 @@ impl HitGeometry {
     }
 
     pub(crate) fn has_preview_buttons(self) -> bool {
-        self.preview_buttons.is_some()
+        self.footer_buttons
+            .is_some_and(|buttons| buttons.kind == FooterKind::Preview)
     }
 
     /// Attach the side preview's painted frame as a dead zone. Called with
@@ -1389,10 +1393,10 @@ impl HitGeometry {
         {
             return Hit::CopyClipboard(buttons.id, action);
         }
-        if let Some(buttons) = self.preview_buttons
-            && let Some(action) = buttons.hit(x, y)
+        if let Some(buttons) = self.footer_buttons
+            && let Some(hit) = buttons.hit(x, y)
         {
-            return Hit::PreviewAction(action);
+            return hit;
         }
         if self.query_clear
             && self
@@ -1478,66 +1482,141 @@ fn contains(rect: Rect, x: f32, y: f32) -> bool {
 /// Fixed decisions share the footer band with the ordinary keyboard hint.
 /// Each rectangle is used for both painting and pointer dispatch. The band
 /// never participates in row selection or fractional list scrolling.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PreviewButtons {
-    pub(crate) rects: [Rect; 3],
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FooterKind {
+    None,
+    Preview,
+    Prompt,
 }
 
-impl PreviewButtons {
+impl FooterKind {
     pub(crate) const GAP: f32 = xbar_core::components::CONTROL_GAP;
-    pub(crate) const ACTIONS: [PreviewAction; 3] = PreviewAction::ALL;
 
-    pub(crate) fn size(labels: [Size; 3]) -> Option<Size> {
-        if labels
-            .iter()
-            .any(|&(w, h)| !(w > 0. && h > 0. && w.is_finite() && h.is_finite()))
+    pub(crate) fn for_overlay(overlay: &SystemUiOverlay) -> Self {
+        if overlay.locked {
+            Self::None
+        } else if overlay.password_prompt.is_some() {
+            Self::Prompt
+        } else if overlay.preview_actions {
+            Self::Preview
+        } else {
+            Self::None
+        }
+    }
+
+    pub(crate) fn count(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Preview => PreviewAction::ALL.len(),
+            Self::Prompt => 2,
+        }
+    }
+
+    pub(crate) fn size(self, labels: [Size; 3]) -> Option<Size> {
+        let labels = &labels[..self.count()];
+        if labels.is_empty()
+            || labels
+                .iter()
+                .any(|&(w, h)| !(w > 0. && h > 0. && w.is_finite() && h.is_finite()))
         {
             return None;
         }
         let w = labels.iter().map(|s| s.0).fold(0.0, f32::max);
         let h = labels.iter().map(|s| s.1).fold(0.0, f32::max);
+        let n = labels.len() as f32;
         Some((
-            (3.0 * (w + 16.0) + 2.0 * Self::GAP).max(480.0),
+            (n * (w + 16.0) + (n - 1.) * Self::GAP).max(n * 160.0),
             (h + 14.).max(34.),
         ))
     }
 
-    pub(crate) fn layout(card: Rect, layout: &PanelContents, labels: [Size; 3]) -> Option<Self> {
-        let (_, height) = Self::size(labels)?;
+    pub(crate) fn layout(
+        self,
+        card: Rect,
+        layout: &PanelContents,
+        labels: [Size; 3],
+    ) -> Option<FooterButtons> {
+        let (_, height) = self.size(labels)?;
         let [left, top] = layout.hint?;
         let pad = left - card[0];
-        let width = (card[2] - 2.0 * pad - 2.0 * Self::GAP) / 3.0;
-        // During the opening spring a missing or clipped label never
-        // leaves a live, invisible Save target behind.
+        let n = self.count() as f32;
+        let width = (card[2] - 2.0 * pad - (n - 1.) * Self::GAP) / n;
+        // A missing or clipped label must never leave a live target behind.
         if !width.is_finite()
             || width < 40.0
             || top + height > card[1] + card[3]
-            || labels.iter().any(|s| s.0 + 6.0 > width)
+            || labels[..self.count()].iter().any(|s| s.0 + 6.0 > width)
         {
             return None;
         }
-        Some(Self {
+        Some(FooterButtons {
+            kind: self,
             rects: std::array::from_fn(|i| {
                 [left + i as f32 * (width + Self::GAP), top, width, height]
             }),
         })
     }
+}
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FooterButtons {
+    kind: FooterKind,
+    pub(crate) rects: [Rect; 3],
+}
+
+impl FooterButtons {
     pub(crate) fn positions(self, labels: [Size; 3]) -> [Option<(f32, f32)>; 3] {
         std::array::from_fn(|i| {
             let [x, y, w, h] = self.rects[i];
-            Some((
-                (x + (w - labels[i].0) * 0.5).round(),
-                (y + (h - labels[i].1) * 0.5).round(),
-            ))
+            (i < self.kind.count()).then(|| {
+                (
+                    (x + (w - labels[i].0) * 0.5).round(),
+                    (y + (h - labels[i].1) * 0.5).round(),
+                )
+            })
         })
     }
 
-    fn hit(self, x: f32, y: f32) -> Option<PreviewAction> {
+    fn targets(self) -> impl Iterator<Item = (Rect, Hit)> {
         self.rects
-            .iter()
-            .position(|&rect| contains(rect, x, y))
-            .map(|i| Self::ACTIONS[i])
+            .into_iter()
+            .take(self.kind.count())
+            .enumerate()
+            .map(move |(i, rect)| {
+                let hit = match self.kind {
+                    FooterKind::Preview => Hit::PreviewAction(PreviewAction::ALL[i]),
+                    FooterKind::Prompt => {
+                        Hit::Prompt([PromptAction::Cancel, PromptAction::Submit][i])
+                    }
+                    FooterKind::None => unreachable!(),
+                };
+                (rect, hit)
+            })
+    }
+
+    pub(crate) fn controls(
+        self,
+        style: &ControlStyle<'_>,
+        state: SystemUiButtonState,
+    ) -> impl Iterator<Item = Control> {
+        self.targets().map(move |(rect, hit)| match hit {
+            Hit::PreviewAction(action) => style.preview_button(
+                rect,
+                action,
+                state.interaction(SystemUiButton::Preview(action)),
+            ),
+            Hit::Prompt(action) => style.choice_button(
+                rect,
+                action == PromptAction::Submit,
+                state.interaction(SystemUiButton::Prompt(action)),
+            ),
+            _ => unreachable!(),
+        })
+    }
+
+    fn hit(self, x: f32, y: f32) -> Option<Hit> {
+        self.targets()
+            .find_map(|(rect, hit)| contains(rect, x, y).then_some(hit))
     }
 }
 
@@ -3261,7 +3340,7 @@ mod query_clear_tests {
             side_preview: None,
             query_field: Some([10.0, 10.0, 180.0, 32.0]),
             query_clear: false,
-            preview_buttons: None,
+            footer_buttons: None,
             clipboard_buttons: None,
             search_tabs: None,
             quiet_bar: None,
@@ -3295,7 +3374,7 @@ mod preview_button_tests {
     #[test]
     fn preview_actions_are_fixed_across_fractional_scroll_and_use_painted_bounds() {
         let labels = [(94., 22.), (100., 22.), (120., 22.)];
-        let footer = PreviewButtons::size(labels).unwrap();
+        let footer = FooterKind::Preview.size(labels).unwrap();
         let raw = SectionSizes {
             title: (130., 22.),
             query: (240., 24.),
@@ -3323,19 +3402,19 @@ mod preview_button_tests {
                 }),
                 Some(view),
             );
-            let buttons = PreviewButtons::layout(card, &layout, labels).unwrap();
+            let buttons = FooterKind::Preview.layout(card, &layout, labels).unwrap();
             if let Some(previous) = previous {
                 assert_eq!(buttons, previous);
             }
             previous = Some(buttons);
             let bare = HitGeometry::new(card, &layout, 6);
             assert!(!bare.has_preview_buttons());
-            let geometry = bare.with_preview_buttons(Some(buttons));
+            let geometry = bare.with_footer_buttons(Some(buttons));
             assert!(geometry.has_preview_buttons());
-            assert!(!geometry.with_preview_buttons(None).has_preview_buttons());
+            assert!(!geometry.with_footer_buttons(None).has_preview_buttons());
             let track = layout.scroll_track.unwrap();
             assert!(track[1] + track[3] < buttons.rects[0][1]);
-            for (rect, action) in buttons.rects.into_iter().zip(PreviewButtons::ACTIONS) {
+            for (rect, action) in buttons.rects.into_iter().zip(PreviewAction::ALL) {
                 let [x, y, w, h] = rect;
                 assert_eq!(
                     geometry.hit_test((x + w / 2.).into(), (y + h / 2.).into()),
@@ -3357,9 +3436,21 @@ mod preview_button_tests {
             ..Default::default()
         };
         let labels = [(62., 18.); 3];
-        assert!(PreviewButtons::layout([0., 0., 480., 120.], &layout, labels).is_none());
-        assert!(PreviewButtons::layout([0., 0., 140., 160.], &layout, labels).is_none());
-        assert!(PreviewButtons::size([(0., 0.), labels[1], labels[2]]).is_none());
+        assert!(
+            FooterKind::Preview
+                .layout([0., 0., 480., 120.], &layout, labels)
+                .is_none()
+        );
+        assert!(
+            FooterKind::Preview
+                .layout([0., 0., 140., 160.], &layout, labels)
+                .is_none()
+        );
+        assert!(
+            FooterKind::Preview
+                .size([(0., 0.), labels[1], labels[2]])
+                .is_none()
+        );
         let geometry = HitGeometry::new([0., 0., 480., 160.], &layout, 0);
         assert_eq!(geometry.hit_test(430., 120.), Hit::Panel);
     }
@@ -3397,7 +3488,7 @@ mod button_feedback_tests {
             assert_eq!(active.radius, inactive.radius);
             assert!(inactive.fill[3] > 0.0 && inactive.fill[3] < active.fill[3]);
             assert!(inactive.stroke.unwrap()[3] < active.stroke.unwrap()[3]);
-            for action in PreviewButtons::ACTIONS {
+            for action in PreviewAction::ALL {
                 for interaction in [Rest, Hover, Press] {
                     assert_eq!(style.preview_button(rect, action, interaction).rect, rect);
                 }
@@ -3419,7 +3510,7 @@ mod button_feedback_tests {
                 opacity: 0.7,
             };
             let rect = [-100.0, 20.0, 130.0, 36.0];
-            for action in PreviewButtons::ACTIONS {
+            for action in PreviewAction::ALL {
                 let rest = style.preview_button(rect, action, Rest);
                 let hover = style.preview_button(rect, action, Hover);
                 let press = style.preview_button(rect, action, Press);

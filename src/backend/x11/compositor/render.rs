@@ -3175,7 +3175,8 @@ impl<C: CompositorConnection> Compositor<C> {
         let picker = panel_text::PickerLabels::new(&dims);
         let detail_sizes = panel_text::Detail::sizes(&dims);
         let button_sizes = std::array::from_fn(|i| dims(panel_text::BUTTON_START + i));
-        let footer = panel::PreviewButtons::size(button_sizes).unwrap_or_else(|| dims(3));
+        let footer_kind = panel::FooterKind::for_overlay(overlay);
+        let footer = footer_kind.size(button_sizes).unwrap_or_else(|| dims(3));
 
         let ui = ui_theme::palette();
         let solid =
@@ -3424,8 +3425,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 opacity: content_a,
             };
             let field = panel_text::SearchField::new(&layout, overlay, &style, query, trailing);
-            let buttons =
-                panel::PreviewButtons::layout([x, y, panel_w, panel_h], &layout, button_sizes);
+            let buttons = footer_kind.layout([x, y, panel_w, panel_h], &layout, button_sizes);
             if let Some((month, origin)) = overlay.calendar.zip(layout.items) {
                 for control in month.controls(origin, &style, self.system_ui_buttons) {
                     self.paint_panel_control(control);
@@ -3543,19 +3543,8 @@ impl<C: CompositorConnection> Compositor<C> {
             }
             self.sysui_apply_list_clip(None, highlight_scissor, highlight_scissor_enabled);
             if let Some(buttons) = buttons {
-                for (rect, action) in buttons
-                    .rects
-                    .into_iter()
-                    .zip(panel::PreviewButtons::ACTIONS)
-                {
-                    self.paint_panel_control(
-                        style.preview_button(
-                            rect,
-                            action,
-                            self.system_ui_buttons
-                                .interaction(crate::backend::api::SystemUiButton::Preview(action)),
-                        ),
-                    );
+                for control in buttons.controls(&style, self.system_ui_buttons) {
+                    self.paint_panel_control(control);
                 }
                 if let Some(action) = overlay.preview_focus {
                     let ring = style.preview_focus(buttons.rects[action.index()]);
@@ -3809,7 +3798,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     .with_quiet_bar(quiet_bar)
                     .with_calendar(overlay.calendar, &layout)
                     .with_query_clear(field.clear)
-                    .with_preview_buttons(buttons)
+                    .with_footer_buttons(buttons)
                     .with_side_preview(preview_frame),
             );
 

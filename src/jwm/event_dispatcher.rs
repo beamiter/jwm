@@ -802,7 +802,18 @@ impl WMController for Jwm {
                 let end = backend.compositor_system_ui_hit_test(x, y).button();
                 backend.compositor_set_system_ui_buttons(Default::default());
                 if end == Some(origin) {
+                    use crate::backend::api::PromptAction;
                     match origin {
+                        SystemUiButton::Prompt(PromptAction::Submit) => {
+                            if self.features.system_ui.is_prompting_wifi_passphrase() {
+                                self.join_selected_wifi(backend);
+                            }
+                        }
+                        SystemUiButton::Prompt(PromptAction::Cancel) => {
+                            if self.features.system_ui.cancel_wifi_passphrase() {
+                                self.sync_system_ui(backend);
+                            }
+                        }
                         SystemUiButton::CopyClipboard(id, format) => {
                             self.copy_clipboard_variant(backend, id, format)
                         }
@@ -817,7 +828,11 @@ impl WMController for Jwm {
                             self.clear_system_ui_query();
                             self.sync_system_ui(backend);
                         }
-                        SystemUiButton::QueryClear => {}
+                        SystemUiButton::QueryClear => {
+                            if self.features.system_ui.clear_wifi_passphrase() {
+                                self.sync_system_ui(backend);
+                            }
+                        }
                         SystemUiButton::SearchScope(SearchScope::Launcher(scope)) => {
                             self.select_launcher_scope(backend, scope)
                         }
@@ -2230,6 +2245,7 @@ impl Jwm {
                     | SystemUiHitTarget::CopyClipboard(..)
                     | SystemUiHitTarget::Notice(_)
                     | SystemUiHitTarget::Calendar(_)
+                    | SystemUiHitTarget::Prompt(_)
                     | SystemUiHitTarget::PreviewAction(_)
                     | SystemUiHitTarget::SearchScope(_)
                     | SystemUiHitTarget::QueryClear => {
@@ -6175,6 +6191,70 @@ mod tests {
             rssi: None,
             battery: None,
         }
+    }
+
+    #[test]
+    fn wifi_password_pointer_uses_the_pressed_action_and_only_submits_on_release() {
+        use crate::backend::api::PromptAction::{Cancel, Submit};
+        use crate::jwm::features::SystemUiState;
+
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features.system_ui = SystemUiState::wifi_picker("");
+        jwm.features
+            .system_ui
+            .set_wifi_networks(&[wifi_row("Alpha"), wifi_row("Beta")]);
+        let click = |jwm: &mut Jwm, backend: &mut RenderSpyBackend, hit| {
+            backend.system_ui_hit = hit;
+            capture_press(jwm, backend, 20., 20.);
+            capture_release(jwm, backend, 20., 20.);
+        };
+        click(&mut jwm, &mut backend, SystemUiHitTarget::Item(1, 0.));
+        let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+        assert!(overlay.title.contains("Beta") && overlay.password_prompt.is_some());
+        assert_eq!(overlay.query.as_deref(), Some(""));
+        assert!(overlay.query_prompt.is_none() && overlay.scroll.is_none());
+        assert!(jwm.features.wifi_connect.is_none());
+        jwm.features.system_ui.push_char('x');
+        click(&mut jwm, &mut backend, SystemUiHitTarget::QueryClear);
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("")
+        );
+        click(&mut jwm, &mut backend, SystemUiHitTarget::Prompt(Submit));
+        assert!(jwm.features.wifi_connect.is_none());
+        jwm.features.system_ui.push_char('x');
+        backend.system_ui_hit = SystemUiHitTarget::Prompt(Submit);
+        capture_press(&mut jwm, &mut backend, 20., 20.);
+        backend.system_ui_hit = SystemUiHitTarget::Prompt(Cancel);
+        capture_release(&mut jwm, &mut backend, 50., 20.);
+        assert!(jwm.features.wifi_connect.is_none());
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("•")
+        );
+        click(&mut jwm, &mut backend, SystemUiHitTarget::Prompt(Cancel));
+        assert_eq!(
+            jwm.features.system_ui.selected_wifi(),
+            Some(("Beta".into(), true))
+        );
+        assert!(!jwm.features.system_ui.is_prompting());
+        click(&mut jwm, &mut backend, SystemUiHitTarget::Item(1, 0.));
+        for ch in "fixture-pass".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        backend.system_ui_hit = SystemUiHitTarget::Prompt(Submit);
+        capture_press(&mut jwm, &mut backend, 20., 20.);
+        assert!(jwm.features.wifi_connect.is_none());
+        capture_release(&mut jwm, &mut backend, 20., 20.);
+        assert!(jwm.features.wifi_connect.is_some());
+        assert!(!jwm.features.system_ui.is_prompting());
+        assert!(
+            !jwm.features
+                .system_ui
+                .overlay_text()
+                .contains("fixture-pass")
+        );
     }
 
     #[test]

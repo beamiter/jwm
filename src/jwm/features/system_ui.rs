@@ -154,7 +154,7 @@ pub struct LaunchChoice {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OverlayParts {
     pub title: String,
-    /// Search-field content; `Some` renders a query bar with a caret.
+    /// Display text for the field. A password contributes only its mask.
     pub query: Option<String>,
     pub items: Vec<String>,
     /// Raster icon paths resolved for `items`, one slot per row. `Some` only
@@ -453,7 +453,7 @@ pub enum SystemUiState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptKind {
     /// Wi-Fi passphrase; masked while typing.
-    Passphrase(String),
+    Passphrase(ZeroizingPassword),
     /// Pairing PIN (or numeric passkey); masked while typing. `device` names
     /// the target so the line still says what is being paired.
     Pin { typed: String, device: String },
@@ -491,7 +491,8 @@ impl PromptKind {
     /// The editable secret buffer, for the prompts that have one.
     fn secret(&mut self) -> Option<&mut String> {
         match self {
-            Self::Passphrase(typed) | Self::Pin { typed, .. } => Some(typed),
+            Self::Passphrase(typed) => Some(&mut typed.0),
+            Self::Pin { typed, .. } => Some(typed),
             Self::Confirm { .. }
             | Self::Display { .. }
             | Self::Authorize { .. }
@@ -511,7 +512,7 @@ impl PromptKind {
     /// passkey/code a prompt *displays* are not secret and stay.
     fn redacted_clone(&self) -> Self {
         match self {
-            Self::Passphrase(_) => Self::Passphrase(String::new()),
+            Self::Passphrase(_) => Self::Passphrase(Default::default()),
             Self::Pin { device, .. } => Self::Pin {
                 typed: String::new(),
                 device: device.clone(),
@@ -615,7 +616,8 @@ impl ListKind {
             Self::LiveActivities { .. } => "Live activities",
             Self::Notifications(_) | Self::NotificationSearch(_) => "!  NOTIFICATIONS",
             Self::Clipboard => "\u{f0ea}  Clipboard",
-            Self::Wifi => "\u{f1eb}  WI-FI",
+            Self::Wifi if wifi_icons_available() => "\u{f1eb}  WI-FI",
+            Self::Wifi => "WI-FI",
             Self::Bluetooth => "\u{f293}  BLUETOOTH",
             Self::Wallpaper { .. } => "\u{f03e}  WALLPAPER",
             Self::Theme => "THEME",
@@ -642,7 +644,7 @@ impl ListKind {
     fn hint(self, prompt: Option<&PromptKind>) -> &'static str {
         if let Some(prompt) = prompt {
             return match prompt {
-                PromptKind::Passphrase(_) => "Enter  join    Esc  cancel",
+                PromptKind::Passphrase(_) => "Enter  connect    Esc  cancel",
                 PromptKind::Pin { .. } => "Enter  submit    Esc  cancel pairing",
                 // `n` and `Esc` are not the same key: `n` answers this one
                 // request, `Esc` ends the session. For an inbound window that
@@ -674,7 +676,7 @@ impl ListKind {
                 "Ctrl+Tab filter   Ctrl+P pin   Enter copy   Ctrl+Shift+Del keep pins   Del forget   Ctrl+Del clear all"
             }
             Self::Wifi => {
-                "Click/Enter  join    \u{f062}/\u{f063}  select    d / middle-click  forget    Esc  close"
+                "Click/Enter  join    ↑/↓  select    r  rescan    d / middle-click  forget    Esc  close"
             }
             Self::Bluetooth => {
                 "Enter  connect/pair    s  scan    a  accept incoming    r  refresh    d / middle-click  forget    Esc"
@@ -1217,6 +1219,31 @@ impl ControlEntry {
             label: String::new(),
         }
     }
+}
+
+/// Private-use codepoints in a fallback font may be unrelated symbols.
+/// Only use the icon row when the configured font supplies its decorations.
+fn wifi_icons_available() -> bool {
+    let cfg = crate::config::CONFIG.load();
+    ['\u{f1eb}', '\u{f012}', '\u{f023}', '\u{f00c}']
+        .into_iter()
+        .all(|ch| {
+            crate::backend::compositor_font::configured_ui_font_covers(cfg.system_ui_font(), ch)
+        })
+}
+
+fn wifi_picker_row(network: &super::WifiNetwork, icons: bool) -> String {
+    if icons {
+        return super::connectivity::picker_row(network);
+    }
+    let ssid = super::connectivity::display_ssid(&network.ssid);
+    let security = if network.is_open() { "Open" } else { "Secured" };
+    let connected = if network.in_use {
+        "  ·  Connected"
+    } else {
+        ""
+    };
+    format!("{ssid}  ·  {}%  ·  {security}{connected}", network.signal)
 }
 
 /// Name the network a passphrase is being asked for.
@@ -3446,11 +3473,12 @@ impl SystemUiState {
         if self.is_prompting_wifi_passphrase() {
             return;
         }
+        let icons = wifi_icons_available();
         let rows = networks
             .iter()
             .map(|network| ListRow {
                 key: network.ssid.clone(),
-                text: crate::jwm::features::connectivity::picker_row(network),
+                text: wifi_picker_row(network, icons),
                 data: RowData::Wifi {
                     secured: !network.is_open(),
                     armed: false,
@@ -3480,14 +3508,17 @@ impl SystemUiState {
     /// Start prompting for the selected network's passphrase.
     pub fn prompt_wifi_passphrase(&mut self) {
         if let Self::ListPanel {
-            kind,
-            prompt,
+            kind: ListKind::Wifi,
+            prompt: prompt @ None,
+            rows,
+            selected,
             message,
             ..
         } = self
-            && *kind == ListKind::Wifi
+            && *selected < rows.len()
         {
-            *prompt = Some(PromptKind::Passphrase(String::new()));
+            disarm_list_rows(rows);
+            *prompt = Some(PromptKind::Passphrase(Default::default()));
             message.clear();
         }
     }
@@ -3497,6 +3528,7 @@ impl SystemUiState {
         matches!(
             self,
             Self::ListPanel {
+                kind: ListKind::Wifi,
                 prompt: Some(PromptKind::Passphrase(_)),
                 ..
             }
@@ -3516,6 +3548,37 @@ impl SystemUiState {
             )
     }
 
+    /// Validate before moving the secret to the worker. An invalid answer
+    /// keeps the field active even if a failed join has created a profile.
+    pub(crate) fn validate_wifi_passphrase(&mut self) -> bool {
+        if let Self::ListPanel {
+            prompt: Some(PromptKind::Passphrase(typed)),
+            message,
+            ..
+        } = self
+            && let Err(reason) = super::connectivity::check_passphrase(&typed.0)
+        {
+            *message = reason;
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn clear_wifi_passphrase(&mut self) -> bool {
+        let Self::ListPanel {
+            kind: ListKind::Wifi,
+            prompt: Some(PromptKind::Passphrase(typed)),
+            message,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        wipe_secret(&mut typed.0);
+        message.clear();
+        true
+    }
+
     /// Take the typed passphrase, clearing the prompt. The caller owns the
     /// only copy afterwards and is responsible for wiping it.
     pub fn take_wifi_passphrase(&mut self) -> Option<String> {
@@ -3523,7 +3586,7 @@ impl SystemUiState {
             return None;
         };
         match prompt.take() {
-            Some(PromptKind::Passphrase(passphrase)) => Some(passphrase),
+            Some(PromptKind::Passphrase(mut passphrase)) => Some(std::mem::take(&mut passphrase.0)),
             // Not ours (a pairing prompt): put it back untouched.
             other => {
                 *prompt = other;
@@ -3534,16 +3597,17 @@ impl SystemUiState {
 
     /// Abandon the passphrase prompt, wiping what was typed.
     pub fn cancel_wifi_passphrase(&mut self) -> bool {
-        let Self::ListPanel { prompt, .. } = self else {
+        let Self::ListPanel {
+            kind: ListKind::Wifi,
+            prompt: prompt @ Some(PromptKind::Passphrase(_)),
+            message,
+            ..
+        } = self
+        else {
             return false;
         };
-        if !matches!(prompt, Some(PromptKind::Passphrase(_))) {
-            return false;
-        }
-        let Some(mut taken) = prompt.take() else {
-            return false;
-        };
-        taken.wipe();
+        *prompt = None;
+        message.clear();
         true
     }
 
@@ -5607,6 +5671,9 @@ impl SystemUiState {
     }
 
     pub fn move_selection(&mut self, delta: isize) {
+        if self.is_prompting_wifi_passphrase() {
+            return;
+        }
         self.resume_keyboard_viewport();
         if let Self::Launcher {
             matches, selected, ..
@@ -5854,6 +5921,9 @@ impl SystemUiState {
     /// whose arrows mean something else (calendar) or which do not carry a
     /// selection.
     pub fn jump_selection(&mut self, to_end: bool) -> bool {
+        if self.is_prompting_wifi_passphrase() {
+            return false;
+        }
         self.resume_keyboard_viewport();
         let edge = |len: usize| if to_end { len.saturating_sub(1) } else { 0 };
         match self {
@@ -6036,6 +6106,9 @@ impl SystemUiState {
     /// intentionally wraps for fast repeated use; Page Up/Down should instead
     /// make the first and last rows reliably reachable.
     pub fn page_selection(&mut self, direction: isize) -> bool {
+        if self.is_prompting_wifi_passphrase() {
+            return false;
+        }
         self.resume_keyboard_viewport();
         fn stepped(index: usize, len: usize, rows: usize, direction: isize) -> usize {
             if direction < 0 {
@@ -6866,6 +6939,20 @@ impl SystemUiState {
                 empty,
                 ..
             } => {
+                // A password owns the card, including on a short output with
+                // a long scan. The original rows stay in the picker for Esc.
+                if let Some(PromptKind::Passphrase(typed)) = prompt {
+                    let subject = passphrase_prompt_subject(
+                        rows.get(*selected).map(|row| row.key.as_str()),
+                    );
+                    return OverlayParts {
+                        title: format!("Join Wi-Fi  ·  {subject}"),
+                        query: Some("•".repeat(typed.0.chars().count())),
+                        items: if message.is_empty() { Vec::new() } else { vec![message.clone()] },
+                        hint: kind.hint(prompt.as_ref()).into(),
+                        ..Default::default()
+                    };
+                }
                 // One renderer for the notification center and the three
                 // pickers: a scrolling window over the rows, then the status
                 // line or the masked prompt underneath.
@@ -6943,18 +7030,7 @@ impl SystemUiState {
                         icons.push(None);
                     }
                     match prompt {
-                        PromptKind::Passphrase(typed) => {
-                            // Name the network: the selection highlight is
-                            // dropped while prompting, so the row alone would
-                            // not say which passphrase is being asked for.
-                            let subject = passphrase_prompt_subject(
-                                rows.get(*selected).map(|row| row.key.as_str()),
-                            );
-                            items.push(format!(
-                                "\u{f084}  Passphrase for {subject}  {}",
-                                "*".repeat(typed.chars().count())
-                            ));
-                        }
+                        PromptKind::Passphrase(_) => unreachable!("password owns the card"),
                         PromptKind::Pin { typed, device } => {
                             items.push(format!(
                                 "\u{f084}  PIN for {device}  {}",
@@ -7200,7 +7276,12 @@ impl SystemUiState {
         if !parts.title.is_empty() || !parts.items.is_empty() {
             let mut out = format!("{}\n\n", parts.title);
             if let Some(query) = &parts.query {
-                let _ = writeln!(out, "\u{f002}  {query}_\n");
+                let label = if self.is_prompting_wifi_passphrase() {
+                    "Password"
+                } else {
+                    "\u{f002}"
+                };
+                let _ = writeln!(out, "{label}  {query}_\n");
             }
             for (row, item) in parts.items.iter().enumerate() {
                 let marker = if parts.selected == Some(row) {
@@ -8168,11 +8249,25 @@ impl AuthAttempt {
     }
 }
 
-/// A password on its way to and through the PAM worker. Overwriting on
+/// Passwords held by a prompt or on their way to a worker. Overwriting on
 /// drop keeps every exit — success, failure, a panicking worker, or a
 /// spawn the OS refused dropping the unrun closure — on the zeroization
 /// discipline the old inline path and [`SystemUiState::cancel`] keep.
-struct ZeroizingPassword(String);
+#[derive(Default, PartialEq, Eq)]
+pub struct ZeroizingPassword(pub(super) String);
+
+impl std::fmt::Debug for ZeroizingPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl Clone for ZeroizingPassword {
+    fn clone(&self) -> Self {
+        // Cloning panel state must never duplicate a password.
+        Self::default()
+    }
+}
 
 impl ZeroizingPassword {
     fn authenticate(&self) -> bool {
@@ -9289,6 +9384,21 @@ mod tests {
     }
 
     #[test]
+    fn wifi_text_fallback_keeps_security_and_connection_visible_without_icon_fonts() {
+        let mut network = wifi("Cafe\u{1b}", false);
+        network.in_use = true;
+        assert_eq!(
+            wifi_picker_row(&network, false),
+            format!("Cafe  ·  {}%  ·  Secured  ·  Connected", network.signal)
+        );
+        assert_eq!(
+            wifi_picker_row(&network, true),
+            crate::jwm::features::connectivity::picker_row(&network)
+        );
+        assert!(wifi_picker_row(&wifi("Guest", true), false).ends_with("Open"));
+    }
+
+    #[test]
     fn a_late_wifi_scan_cannot_retarget_an_open_passphrase() {
         let mut panel = SystemUiState::wifi_picker("");
         panel.set_wifi_networks(&[wifi("Alpha", false)]);
@@ -9300,14 +9410,7 @@ mod tests {
         panel.set_wifi_networks(&[wifi("Beta", false)]);
         assert_eq!(panel.selected_wifi(), Some(("Alpha".into(), true)));
         assert!(panel.is_prompting_wifi_passphrase());
-        assert!(
-            panel
-                .overlay_parts()
-                .items
-                .last()
-                .unwrap()
-                .contains("Alpha")
-        );
+        assert!(panel.overlay_parts().title.contains("Alpha"));
         assert_eq!(
             panel.take_wifi_passphrase().as_deref(),
             Some("dummy-secret")
@@ -9330,13 +9433,16 @@ mod tests {
         let parts = panel.overlay_parts();
 
         assert!(parts.selected.is_none(), "no row highlight while prompting");
-        let prompt = parts.items.last().expect("prompt row");
-        assert!(prompt.contains("Alpha"), "the prompt names the network");
-        assert!(prompt.contains("**"));
         assert!(
-            !prompt.contains('x') && !prompt.contains('q'),
-            "the passphrase itself is never drawn"
+            parts.title.contains("Alpha"),
+            "the prompt names the network"
         );
+        assert_eq!(parts.query.as_deref(), Some("••"));
+        assert!(parts.items.is_empty() && parts.scroll.is_none());
+        assert!(panel.search_query().is_none() && panel.search_prompt().is_none());
+        assert!(!panel.overlay_text().contains("xq"));
+        assert!(!format!("{panel:?}").contains("xq"));
+        assert_eq!(panel.clone().take_wifi_passphrase().as_deref(), Some(""));
 
         assert_eq!(panel.take_wifi_passphrase().as_deref(), Some("xq"));
     }
@@ -9354,16 +9460,13 @@ mod tests {
         panel.prompt_wifi_passphrase();
 
         let parts = panel.overlay_parts();
-        let prompt = parts.items.last().expect("prompt row");
+        let prompt = &parts.title;
         assert!(
             prompt.contains("Cafe[31mWiFi"),
             "the prompt still names the network: {prompt}"
         );
         assert!(
-            !parts
-                .items
-                .iter()
-                .any(|item| item.chars().any(char::is_control)),
+            !prompt.chars().any(char::is_control),
             "an access point's control bytes reached the screen: {parts:?}"
         );
         assert_eq!(
@@ -9850,7 +9953,7 @@ mod tests {
 
         // A prompt owns every line of the panel, the strip's included.
         if let SystemUiState::ListPanel { prompt, .. } = &mut panel {
-            *prompt = Some(PromptKind::Passphrase(String::new()));
+            *prompt = Some(PromptKind::Passphrase(Default::default()));
         }
         assert_eq!(panel.notification_strip_visible_row(), None);
         if let SystemUiState::ListPanel { prompt, .. } = &mut panel {

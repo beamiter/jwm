@@ -1972,12 +1972,36 @@ impl Jwm {
         let Some(scan) = crate::jwm::features::connectivity::start_scan() else {
             return Err("no NetworkManager to scan with (nmcli not available)".into());
         };
-        self.prepare_system_ui(backend, "the Wi-Fi picker", SystemUiPointerGrab::Buttons)?;
-        self.features.wifi_scan = Some(self.track_background_job(scan));
-        self.features.system_ui =
-            crate::jwm::features::SystemUiState::wifi_picker("Scanning\u{2026}");
-        self.sync_system_ui(backend);
+        self.prepare_system_ui(
+            backend,
+            "the Wi-Fi picker",
+            SystemUiPointerGrab::ButtonsAndMotion,
+        )?;
+        self.show_wifi_picker(backend, scan, false);
         Ok(())
+    }
+
+    /// Hub and shortcut share one picker. A previous picker can close and
+    /// reopen before the next frame polls its worker, even on the same SSID.
+    pub(crate) fn show_wifi_picker(
+        &mut self,
+        backend: &mut dyn Backend,
+        scan: super::connectivity::BackgroundJob<Vec<super::WifiNetwork>>,
+        return_to_hub: bool,
+    ) {
+        self.features.wifi_connect = None;
+        self.system_ui_query_replace = false;
+        self.features.system_ui_return_to_hub = return_to_hub;
+        self.features.system_ui = SystemUiState::wifi_picker("Scanning…");
+        if scan.started() {
+            self.features.wifi_scan = Some(self.track_background_job(scan));
+        } else {
+            self.features.wifi_scan = None;
+            self.features
+                .system_ui
+                .set_wifi_message("Could not scan. Press r to retry.");
+        }
+        self.sync_system_ui(backend);
     }
 
     /// Open the wallpaper picker on the configured (or inferred) directory.
@@ -3123,8 +3147,11 @@ impl Jwm {
                     return;
                 }
                 Err(error) => {
-                    log::warn!("Wi-Fi: {error}");
-                    self.features.system_ui.set_wifi_message(error);
+                    log::warn!("Wi-Fi: {}", error.message);
+                    if self.features.system_ui.selected_wifi() == Some((error.ssid, true)) {
+                        self.features.system_ui.prompt_wifi_passphrase();
+                    }
+                    self.features.system_ui.set_wifi_message(error.message);
                     changed = true;
                 }
             }
@@ -3152,10 +3179,9 @@ impl Jwm {
         has_saved_profile: impl FnOnce(&str) -> bool,
         start: impl FnOnce(
             &str,
-            &crate::jwm::features::connectivity::ConnectPlan,
+            &super::connectivity::ConnectPlan,
             Option<String>,
-        )
-            -> crate::jwm::features::connectivity::BackgroundJob<Result<String, String>>,
+        ) -> super::connectivity::WifiJoinJob,
     ) {
         use crate::jwm::features::connectivity::{self, ConnectPlan};
 
@@ -3170,7 +3196,11 @@ impl Jwm {
         {
             return;
         }
-        let mut passphrase = self.features.system_ui.take_wifi_passphrase();
+        if !self.features.system_ui.validate_wifi_passphrase() {
+            self.sync_system_ui(backend);
+            return;
+        }
+        let passphrase = self.features.system_ui.take_wifi_passphrase();
 
         // `plan_connect` only needs to know whether the network is secured.
         let network = connectivity::WifiNetwork {
@@ -3183,10 +3213,11 @@ impl Jwm {
             },
             in_use: false,
         };
-        let saved = has_saved_profile(&ssid);
+        let saved = passphrase.is_none() && has_saved_profile(&ssid);
         let plan = connectivity::plan_connect(&network, saved, passphrase.as_deref());
 
         if plan == ConnectPlan::NeedsPassphrase {
+            self.cancel_pointer_scroll(backend);
             self.features.system_ui.prompt_wifi_passphrase();
             self.sync_system_ui(backend);
             return;
@@ -3198,11 +3229,17 @@ impl Jwm {
             "Connecting to {}\u{2026}",
             connectivity::display_ssid(&ssid)
         ));
-        let job = start(&ssid, &plan, passphrase.clone());
-        self.features.wifi_connect = Some(self.track_background_job(job));
-        if let Some(secret) = passphrase.as_mut() {
-            // The worker owns its own copy; wipe ours rather than dropping it.
-            unsafe { secret.as_bytes_mut().fill(0) };
+        let job = start(&ssid, &plan, passphrase);
+        if job.started() {
+            self.features.wifi_connect = Some(self.track_background_job(job));
+        } else {
+            self.features.wifi_connect = None;
+            if secured {
+                self.features.system_ui.prompt_wifi_passphrase();
+            }
+            self.features
+                .system_ui
+                .set_wifi_message("Could not start connection. Try again.");
         }
         self.sync_system_ui(backend);
     }
@@ -9677,12 +9714,114 @@ pub(crate) mod keyboard_grab_tests {
     }
 
     #[test]
+    fn wifi_reopen_does_not_adopt_the_previous_pickers_failure() {
+        use crate::jwm::features::connectivity::{BackgroundJob, WifiJoinError, parse_networks};
+        let mut backend = GrabSpyBackend::new();
+        let mut jwm = jwm(&mut backend);
+        jwm.features.wifi_connect = Some(BackgroundJob::completed_for_test(Err(WifiJoinError {
+            ssid: "Studio".into(),
+            message: "Stale failure".into(),
+        })));
+        let scan = BackgroundJob::completed_for_test(parse_networks(":Studio:80:WPA2\n"));
+        jwm.show_wifi_picker(&mut backend, scan, true);
+        jwm.poll_wifi_jobs(&mut backend);
+        assert_eq!(
+            jwm.features.system_ui.selected_wifi(),
+            Some(("Studio".into(), true))
+        );
+        assert!(!jwm.features.system_ui.is_prompting());
+        assert!(
+            !jwm.features
+                .system_ui
+                .overlay_text()
+                .contains("Stale failure")
+        );
+    }
+
+    #[test]
+    fn wifi_failed_join_retries_the_same_secured_network_even_if_a_profile_was_saved() {
+        use crate::jwm::features::connectivity::{
+            BackgroundJob, ConnectPlan, WifiJoinError, parse_networks,
+        };
+        let mut backend = GrabSpyBackend::new();
+        let mut jwm = jwm(&mut backend);
+        wifi_panel(&mut jwm);
+        jwm.features
+            .system_ui
+            .set_wifi_networks(&parse_networks(":Studio:98:WPA2\n:Office:90:WPA2\n"));
+        let failed = || {
+            BackgroundJob::completed_for_test(Err(WifiJoinError {
+                ssid: "Studio".into(),
+                message: "Connection failed".into(),
+            }))
+        };
+        jwm.join_selected_wifi_with(
+            &mut backend,
+            |_| false,
+            |_, _, _| panic!("a new network requires a password"),
+        );
+        for ch in "wrong-value".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        jwm.join_selected_wifi_with(
+            &mut backend,
+            |_| false,
+            |ssid, plan, secret| {
+                assert_eq!(ssid, "Studio");
+                assert_eq!(*plan, ConnectPlan::WithPassphrase);
+                assert_eq!(secret.as_deref(), Some("wrong-value"));
+                failed()
+            },
+        );
+        assert!(!jwm.features.system_ui.is_prompting());
+        jwm.poll_wifi_jobs(&mut backend);
+        let parts = jwm.features.system_ui.overlay_parts();
+        assert_eq!(parts.query.as_deref(), Some(""));
+        assert_eq!(parts.items, ["Connection failed"]);
+        jwm.join_selected_wifi_with(
+            &mut backend,
+            |_| true,
+            |_, _, _| panic!("an empty retry cannot reuse a saved profile"),
+        );
+        for ch in "second-value".chars() {
+            jwm.features.system_ui.push_char(ch);
+        }
+        jwm.join_selected_wifi_with(
+            &mut backend,
+            |_| true,
+            |ssid, plan, secret| {
+                assert_eq!(ssid, "Studio");
+                assert_eq!(*plan, ConnectPlan::WithPassphrase);
+                assert_eq!(secret.as_deref(), Some("second-value"));
+                failed()
+            },
+        );
+        jwm.features.system_ui.move_selection(1);
+        jwm.poll_wifi_jobs(&mut backend);
+        assert!(
+            !jwm.features.system_ui.is_prompting(),
+            "a late failure must not prompt for Office"
+        );
+        jwm.join_selected_wifi_with(
+            &mut backend,
+            |_| true,
+            |ssid, plan, secret| {
+                assert_eq!(*plan, ConnectPlan::UseSaved);
+                assert!(secret.is_none());
+                BackgroundJob::completed_for_test(Ok(ssid.to_string()))
+            },
+        );
+        jwm.poll_wifi_jobs(&mut backend);
+        assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
     fn repeated_wifi_join_keeps_the_original_worker_even_after_selection_moves() {
         use crate::jwm::features::connectivity::{ConnectPlan, job_in_flight};
         let mut backend = GrabSpyBackend::new();
         let mut jwm = jwm(&mut backend);
         wifi_panel(&mut jwm);
-        let (job, _release) = held_job(Ok::<_, String>("Cafe".to_owned()));
+        let (job, _release) = held_job(Ok("Cafe".to_owned()));
         jwm.join_selected_wifi_with(
             &mut backend,
             |_| false,
@@ -9731,7 +9870,7 @@ pub(crate) mod keyboard_grab_tests {
         let mut jwm = jwm(&mut backend);
         wifi_panel(&mut jwm);
         jwm.features.wifi_connect = Some(BackgroundJob::refused());
-        let (job, _release) = held_job(Ok::<_, String>("Cafe".to_owned()));
+        let (job, _release) = held_job(Ok("Cafe".to_owned()));
         jwm.join_selected_wifi_with(&mut backend, |_| false, |_, _, _| job);
         assert!(job_in_flight(jwm.features.wifi_connect.as_ref()));
     }

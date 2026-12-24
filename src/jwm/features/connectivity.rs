@@ -1753,23 +1753,33 @@ pub fn start_scan() -> Option<BackgroundJob<Vec<WifiNetwork>>> {
     }))
 }
 
+/// The picker can move or rescan while a join runs. Only offer a password
+/// retry for the network whose connection actually failed.
+#[derive(Debug)]
+pub struct WifiJoinError {
+    pub ssid: String,
+    pub message: String,
+}
+
+pub type WifiJoinJob = BackgroundJob<Result<String, WifiJoinError>>;
+
 /// Join a network on a worker thread, reporting what happened.
 ///
 /// The passphrase is moved into the thread, reaches nmcli on its stdin rather
 /// than its argv (see `connect_args`), and is wiped there; it is never stored
 /// in the panel once this is called.
 #[must_use]
-pub fn start_connect(
-    ssid: &str,
-    plan: &ConnectPlan,
-    passphrase: Option<String>,
-) -> BackgroundJob<Result<String, String>> {
+pub fn start_connect(ssid: &str, plan: &ConnectPlan, passphrase: Option<String>) -> WifiJoinJob {
     let ssid = ssid.to_string();
     let plan = plan.clone();
+    // Arm the wipe before spawning, including when the OS refuses the thread.
+    let secret = super::system_ui::ZeroizingPassword(passphrase.unwrap_or_default());
     BackgroundJob::spawn(move || {
-        let secret = passphrase.unwrap_or_default();
-        let result = join_network(NMCLI, &ssid, &plan, &secret).map(|()| ssid);
-        wipe_secret(secret);
+        let result = match join_network(NMCLI, &ssid, &plan, &secret.0) {
+            Ok(()) => Ok(ssid),
+            Err(message) => Err(WifiJoinError { ssid, message }),
+        };
+        drop(secret);
         // A join can create a profile (a first connect saves one) and a
         // failed one can leave one behind; the next Enter must see which.
         refresh_saved_profiles();
@@ -1811,12 +1821,12 @@ const MAX_WIFI_PASSPHRASE_BYTES: usize = 1024;
 /// erases — rather than as text. No Wi-Fi passphrase contains one (WPA's are
 /// printable ASCII), so such input is refused with a reason rather than
 /// handed over altered.
-fn check_passphrase(passphrase: &str) -> Result<(), String> {
+pub(super) fn check_passphrase(passphrase: &str) -> Result<(), String> {
     if passphrase.is_empty() {
-        return Err("no passphrase was entered".to_string());
+        return Err("Enter a password to connect.".to_string());
     }
     if passphrase.len() > MAX_WIFI_PASSPHRASE_BYTES {
-        return Err("the passphrase is too long".to_string());
+        return Err("The password is too long.".to_string());
     }
     if passphrase.chars().any(char::is_control) {
         return Err("the passphrase contains a control character".to_string());
@@ -1853,9 +1863,15 @@ fn join_network(
     };
     match output {
         Ok(output) if output.status.success() => Ok(()),
-        Ok(output) => Err(summarize_nmcli_error(&String::from_utf8_lossy(
-            &output.stderr,
-        ))),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Never display or log an echoed answer, even truncated.
+            if !secret.is_empty() && stderr.contains(secret) {
+                Err("Connection failed. Check the password and try again.".into())
+            } else {
+                Err(summarize_nmcli_error(&stderr))
+            }
+        }
         Err(error) => Err(format!("could not run nmcli: {error}")),
     }
 }
@@ -1891,14 +1907,6 @@ fn output_with_secret_line(
         CONNECTIVITY_ACTION_TIMEOUT,
         MAX_CONNECTIVITY_OUTPUT_BYTES,
     )
-}
-
-/// Overwrite a secret before its allocation is freed.
-fn wipe_secret(secret: String) {
-    let mut bytes = secret.into_bytes();
-    bytes.fill(0);
-    // Keep the overwrite from being dropped as a dead store ahead of the free.
-    std::hint::black_box(&bytes);
 }
 
 /// Condense nmcli's stderr into one line the panel can show.
@@ -2739,6 +2747,18 @@ mod tests {
             );
             assert_eq!(args.last(), Some(&"Home"), "{plan:?} names the network");
         }
+    }
+
+    #[test]
+    fn wifi_password_echo_never_reaches_the_picker_error() {
+        let fake = [
+            "sh",
+            "-c",
+            r#"IFS= read -r line; echo "Error: rejected $line" >&2; exit 4"#,
+            "nmcli",
+        ];
+        let result = join_network(&fake, "Cafe", &ConnectPlan::WithPassphrase, "fixture-value");
+        assert!(!result.unwrap_err().contains("fixture-value"));
     }
 
     /// nmcli reads the passphrase through readline, where a control character

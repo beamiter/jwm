@@ -10124,7 +10124,7 @@ fn wayland_appearance_actions_have_visible_labels_and_retire_their_targets() {
                 dims(1).1,
             ),
             items: dims(2),
-            hint: panel::PreviewButtons::size(labels).unwrap(),
+            hint: panel::FooterKind::Preview.size(labels).unwrap(),
             row_icons: 0.0,
         };
         let (width, height) = panel::target_size(&sizes, W as f32 / SCALE, 0.);

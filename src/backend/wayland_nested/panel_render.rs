@@ -736,6 +736,7 @@ impl Painter<'_> {
         }
         let dims = |slot| dimensions(self.labels, slot, self.scale);
         let picker = panel_text::PickerLabels::new(&dims);
+        let footer_kind = panel::FooterKind::for_overlay(overlay);
         let buttons = std::array::from_fn(|i| dims(panel_text::BUTTON_START + i));
         let query = dims(1);
         let trailing = dims(panel_text::TRAILING);
@@ -752,7 +753,7 @@ impl Painter<'_> {
             } else {
                 0.
             },
-            hint: panel::PreviewButtons::size(buttons).unwrap_or_else(|| dims(3)),
+            hint: footer_kind.size(buttons).unwrap_or_else(|| dims(3)),
         };
         let panes = panel::PickerPanes::new(overlay, viewport);
         let visible =
@@ -818,7 +819,7 @@ impl Painter<'_> {
             let layout = panes.layout(card, &sizes, overlay, overlay.selected);
             let field =
                 panel_text::SearchField::new(&layout, overlay, &self.style, query, trailing);
-            let footer = panel::PreviewButtons::layout(card, &layout, buttons);
+            let footer = footer_kind.layout(card, &layout, buttons);
             let labels = picker.layout(&layout, card, &sizes, overlay);
             let image = panel_text::selected_image(
                 overlay,
@@ -864,7 +865,7 @@ impl Painter<'_> {
                     .with_quiet_bar(quiet_bar)
                     .with_calendar(overlay.calendar, &layout)
                     .with_query_clear(field.clear)
-                    .with_preview_buttons(footer)
+                    .with_footer_buttons(footer)
                     .with_side_preview(side),
             );
             preview = overlay.launcher_preview().zip(detail.window);
@@ -949,7 +950,7 @@ impl Painter<'_> {
         card: Rect,
         layout: &panel::PanelContents,
         field: panel_text::SearchField,
-        footer: Option<panel::PreviewButtons>,
+        footer: Option<panel::FooterButtons>,
         hover: Option<Rect>,
     ) {
         let ui = self.ui;
@@ -1005,12 +1006,8 @@ impl Painter<'_> {
             );
         }
         if let Some(footer) = footer {
-            for (rect, action) in footer.rects.into_iter().zip(panel::PreviewButtons::ACTIONS) {
-                c.control(style.preview_button(
-                    rect,
-                    action,
-                    buttons.interaction(SystemUiButton::Preview(action)),
-                ));
+            for control in footer.controls(style, buttons) {
+                c.control(control);
             }
             if let Some(action) = overlay.preview_focus {
                 let ring = style.preview_focus(footer.rects[action.index()]);

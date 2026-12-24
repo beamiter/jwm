@@ -1396,6 +1396,14 @@ impl Jwm {
                     .or(clipboard_detail),
                 query: parts.query,
                 query_prompt: self.features.system_ui.search_prompt(),
+                password_prompt: self
+                    .features
+                    .system_ui
+                    .is_prompting_wifi_passphrase()
+                    .then_some(crate::backend::api::PasswordPrompt {
+                        placeholder: "Enter Wi-Fi password",
+                        submit: "Connect",
+                    }),
                 preview_actions,
                 preview_focus: self.features.system_ui.preview_focus(),
                 items: parts.items,
@@ -2172,13 +2180,7 @@ impl Jwm {
                     {
                         NetworkRowAction::OpenPicker => {
                             if let Some(scan) = connectivity::start_scan() {
-                                self.features.wifi_scan = Some(self.track_background_job(scan));
-                                self.features.system_ui_return_to_hub = true;
-                                self.features.system_ui =
-                                    crate::jwm::features::SystemUiState::wifi_picker(
-                                        "Scanning\u{2026}",
-                                    );
-                                self.sync_system_ui(backend);
+                                self.show_wifi_picker(backend, scan, true);
                                 return;
                             }
                         }
@@ -2949,7 +2951,7 @@ impl Jwm {
     fn handle_wifi_picker_key(&mut self, backend: &mut dyn Backend, keysym: u32, mods: Mods) {
         let prompting = self.features.system_ui.is_prompting_wifi_passphrase();
 
-        if keysym == keys::KEY_Return {
+        if matches!(keysym, keys::KEY_Return | keys::KEY_KP_Enter) {
             self.join_selected_wifi(backend);
             return;
         }
@@ -2963,7 +2965,12 @@ impl Jwm {
             self.request_wifi_rescan_with(crate::jwm::features::connectivity::start_scan);
         } else if !prompting && keysym == keys::KEY_d {
             self.forget_selected_wifi();
-        } else if prompting && let Some(ch) = Self::system_ui_char(keysym, mods) {
+        } else if prompting && keysym == keys::KEY_u && (mods - Mods::CAPS) == Mods::CONTROL {
+            self.features.system_ui.clear_wifi_passphrase();
+        } else if prompting
+            && !mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)
+            && let Some(ch) = Self::system_ui_char(keysym, mods)
+        {
             self.features.system_ui.push_char(ch);
         }
         self.sync_system_ui(backend);
@@ -4042,13 +4049,8 @@ impl Jwm {
             self.reset_system_ui_buttons(backend);
             let locked = self.features.system_ui.is_locked();
             // `clean_mask` strips Mods::CAPS from `clean_state`, which keeps
-            // caps lock out of every binding and type-to-filter — but the
-            // lock screen's password field is the one place the modifier
-            // must change the character a key produces. `char_mods` restores
-            // the live reading for that single consumer (the `system_ui_char`
-            // call that feeds the field at the bottom of this branch); every
-            // other caller keeps `clean_state`, and `clean_mask` is
-            // untouched.
+            // Caps Lock out of bindings and type-to-filter. Password fields
+            // restore it for text input only.
             let mut char_mods = clean_state;
             if locked {
                 // The lock holds the keyboard grab, so every key event doubles
@@ -4649,7 +4651,13 @@ impl Jwm {
                 return Ok(());
             }
             if self.features.system_ui.is_wifi_picker() {
-                self.handle_wifi_picker_key(backend, keysym, clean_state);
+                if repeat && matches!(keysym, keys::KEY_Return | keys::KEY_KP_Enter) {
+                    return Ok(());
+                }
+                if self.features.system_ui.is_prompting_wifi_passphrase() {
+                    char_mods |= backend.key_ops().clean_mods(state_bits) & Mods::CAPS;
+                }
+                self.handle_wifi_picker_key(backend, keysym, char_mods);
                 return Ok(());
             }
             if self.features.system_ui.is_bluetooth_picker() {
@@ -14508,6 +14516,69 @@ mod tests {
                 .iter()
                 .any(|row| row.contains("nmcli is not available"))
         );
+    }
+
+    #[test]
+    fn wifi_password_keyboard_owns_shortcuts_and_cancels_back_to_the_selection() {
+        use crate::jwm::features::{SystemUiState, connectivity};
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.features.system_ui = SystemUiState::wifi_picker("");
+        jwm.features
+            .system_ui
+            .set_wifi_networks(&connectivity::parse_networks(
+                ":Guest:95:\n:Studio:90:WPA2\n",
+            ));
+        jwm.features.system_ui_return_to_hub = true;
+        let mut press = |jwm: &mut Jwm, key, mods, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, mods, repeat);
+        };
+        let none = Mods::empty();
+        press(&mut jwm, keys::KEY_Down, none, false);
+        press(&mut jwm, keys::KEY_KP_Enter, none, false);
+        assert!(jwm.features.system_ui.is_prompting_wifi_passphrase());
+        press(&mut jwm, keys::KEY_KP_Enter, none, true);
+        assert!(jwm.features.system_ui.overlay_parts().items.is_empty());
+        press(&mut jwm, keys::KEY_Return, none, false);
+        assert!(jwm.features.system_ui.is_prompting_wifi_passphrase());
+        assert!(!jwm.features.system_ui.overlay_parts().items.is_empty());
+        assert!(jwm.features.wifi_connect.is_none());
+        press(&mut jwm, keys::KEY_x, none, false);
+        press(&mut jwm, keys::KEY_u, Mods::CONTROL, false);
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("")
+        );
+        for (key, mods) in [
+            (keys::KEY_r, none),
+            (keys::KEY_d, Mods::CAPS),
+            (keys::KEY_2, Mods::SHIFT),
+            (keys::KEY_space, none),
+            (keys::KEY_v, Mods::CONTROL),
+            (keys::KEY_x, none),
+            (keys::KEY_BackSpace, none),
+            (keys::KEY_Home, none),
+            (keys::KEY_Up, none),
+        ] {
+            press(&mut jwm, key, mods, false);
+        }
+        assert!(jwm.features.wifi_scan.is_none() && jwm.features.wifi_forget.is_none());
+        let parts = jwm.features.system_ui.overlay_parts();
+        assert_eq!(parts.query.as_deref(), Some("••••"));
+        assert!(parts.items.is_empty());
+        assert_eq!(
+            jwm.features.system_ui.take_wifi_passphrase().as_deref(),
+            Some("rD@ ")
+        );
+        press(&mut jwm, keys::KEY_Return, none, false);
+        press(&mut jwm, keys::KEY_x, none, false);
+        press(&mut jwm, keys::KEY_Escape, none, false);
+        assert_eq!(
+            jwm.features.system_ui.selected_wifi(),
+            Some(("Studio".into(), true))
+        );
+        assert!(!jwm.features.system_ui.is_prompting());
+        assert_eq!(jwm.features.system_ui.overlay_parts().query, None);
+        assert!(jwm.features.system_ui_return_to_hub);
     }
 
     #[test]

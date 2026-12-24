@@ -1499,10 +1499,12 @@ pub struct WallpaperRow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SystemUiOverlay {
     pub title: String,
-    /// Search-field content; `Some` renders a query bar with a caret.
+    /// Display text for the input field. Passwords arrive already masked.
     pub query: Option<String>,
     /// A writable search field. Suppressed for secrets and confirmation prompts.
     pub query_prompt: Option<&'static str>,
+    /// A masked editor with fixed Cancel and Submit actions, separate from search.
+    pub password_prompt: Option<PasswordPrompt>,
     /// A live, owned settings preview can be committed independently of its list.
     pub preview_actions: bool,
     /// Keyboard focus in the fixed footer. The result cursor is kept separately.
@@ -1675,6 +1677,18 @@ impl PreviewAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasswordPrompt {
+    pub placeholder: &'static str,
+    pub submit: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptAction {
+    Cancel,
+    Submit,
+}
+
 pub use crate::backend::compositor_common::system_ui_panel::calendar::{
     CalendarAction, CalendarGrid,
 };
@@ -1693,6 +1707,7 @@ pub enum SystemUiButton {
     SnapRatio(u8),
     Notice(NoticeButton),
     QueryClear,
+    Prompt(PromptAction),
     Preview(PreviewAction),
 }
 
@@ -1748,6 +1763,7 @@ pub enum SystemUiHitTarget {
     Query,
     /// Clear the search while retaining the active panel and keyboard focus.
     QueryClear,
+    Prompt(PromptAction),
     PreviewAction(PreviewAction),
     Notice(NoticeButton),
     /// The windowed-list scroll track. `t` is `0.0..=1.0` along its height.
@@ -1759,6 +1775,7 @@ impl SystemUiHitTarget {
         match self {
             Self::SnapRatio(ratio) => Some(SystemUiButton::SnapRatio(ratio)),
             Self::QueryClear => Some(SystemUiButton::QueryClear),
+            Self::Prompt(action) => Some(SystemUiButton::Prompt(action)),
             Self::SearchScope(scope) => Some(SystemUiButton::SearchScope(scope)),
             Self::Calendar(action) => Some(SystemUiButton::Calendar(action)),
             Self::Notice(button) => Some(SystemUiButton::Notice(button)),

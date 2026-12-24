@@ -1,4 +1,4 @@
-//! Font-independent search affordance beside a tail-fitted single-line query.
+//! Font-independent search and lock icons beside tail-fitted single-line input.
 use super::{Bitmap, font};
 
 const MAX_WIDTH: u32 = 4096;
@@ -67,6 +67,18 @@ pub(super) fn raster(
     max_width: u32,
     ink: [u8; 4],
 ) -> Bitmap {
+    field(query, description, size, scale, max_width, ink, false)
+}
+
+pub(super) fn field(
+    query: &str,
+    description: &str,
+    size: f32,
+    scale: f32,
+    max_width: u32,
+    ink: [u8; 4],
+    password: bool,
+) -> Bitmap {
     let size = pixel_size(size);
     let scale = if scale.is_finite() {
         scale.clamp(1.0, 4.0)
@@ -113,11 +125,23 @@ pub(super) fn raster(
         for x in 0..offset.min(width) {
             let px = (x as f32 + 0.5) / scale;
             let py = (y as f32 + 0.5) / scale;
-            let ring = ((px - cx).hypot(py - cy) - radius).abs();
-            let t = (((px - a[0]) * v[0] + (py - a[1]) * v[1]) / length2).clamp(0.0, 1.0);
-            let handle = (px - a[0] - t * v[0]).hypot(py - a[1] - t * v[1]);
-            // One device pixel of antialiasing around the union of the strokes.
-            let coverage = ((stroke * 0.5 - ring.min(handle)) * scale + 0.5).clamp(0.0, 1.0);
+            // Signed distance in logical pixels. The lock and magnifier share
+            // the same advance, so the placeholder and caret stay aligned.
+            let distance = if password {
+                let dx = (px - diameter * 0.5).abs();
+                let dy = py - cy;
+                let shackle = (dx.hypot((dy + diameter * 0.15).min(0.)) - diameter * 0.23).abs()
+                    - stroke * 0.5;
+                let body =
+                    (dx - diameter * 0.39).max((dy - diameter * 0.27).abs() - diameter * 0.30);
+                if dy < 0. { shackle.min(body) } else { body }
+            } else {
+                let ring = ((px - cx).hypot(py - cy) - radius).abs();
+                let t = (((px - a[0]) * v[0] + (py - a[1]) * v[1]) / length2).clamp(0.0, 1.0);
+                let handle = (px - a[0] - t * v[0]).hypot(py - a[1] - t * v[1]);
+                ring.min(handle) - stroke * 0.5
+            };
+            let coverage = (0.5 - distance * scale).clamp(0.0, 1.0);
             if coverage > 0.0 {
                 let at = ((y * width + x) * 4) as usize;
                 pixels[at..at + 3].copy_from_slice(&ink[..3]);

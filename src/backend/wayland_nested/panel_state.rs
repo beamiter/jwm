@@ -117,6 +117,7 @@ impl PanelState {
             Hit::Query => SystemUiHitTarget::Query,
             Hit::SnapRatio(ratio) => SystemUiHitTarget::SnapRatio(ratio),
             Hit::QueryClear => SystemUiHitTarget::QueryClear,
+            Hit::Prompt(action) => SystemUiHitTarget::Prompt(action),
             Hit::Calendar(action) => SystemUiHitTarget::Calendar(action),
             Hit::SearchScope(scope) => SystemUiHitTarget::SearchScope(scope),
             Hit::PreviewAction(action) => SystemUiHitTarget::PreviewAction(action),

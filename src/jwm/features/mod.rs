@@ -199,7 +199,7 @@ pub struct FeatureStates {
     /// Scan running for an open Wi-Fi picker, if any.
     pub wifi_scan: Option<connectivity::BackgroundJob<Vec<WifiNetwork>>>,
     /// Connection attempt running for an open Wi-Fi picker, if any.
-    pub wifi_connect: Option<connectivity::BackgroundJob<Result<String, String>>>,
+    pub wifi_connect: Option<connectivity::WifiJoinJob>,
     /// Profile delete running from the Wi-Fi picker, if any. A delete is not
     /// a join — no picker close, no join log — so it cannot ride
     /// `wifi_connect`; the frame tick's connectivity poll adopts the outcome

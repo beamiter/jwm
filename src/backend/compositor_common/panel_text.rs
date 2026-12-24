@@ -29,9 +29,16 @@ const DETAIL_START: usize = ROW_LABELS + 2;
 pub(crate) const SLOTS: usize = DETAIL_START + detail::SLOTS;
 type Bitmap = (Vec<u8>, u32, u32);
 
+fn field_prompt(overlay: &SystemUiOverlay) -> Option<&'static str> {
+    overlay
+        .password_prompt
+        .map(|p| p.placeholder)
+        .or(overlay.query_prompt)
+}
+
 fn has_clear(overlay: &SystemUiOverlay) -> bool {
     !overlay.locked
-        && overlay.query_prompt.is_some()
+        && field_prompt(overlay).is_some()
         && overlay.query.as_deref().is_some_and(|q| !q.is_empty())
 }
 
@@ -47,7 +54,7 @@ pub(crate) fn field_width(overlay: &SystemUiOverlay, query: f32, trailing: f32) 
     };
     // Keep a stable field when the same input changes providers (for
     // example search -> calculator). The panel still caps this to the output.
-    let minimum = if overlay.query_prompt.is_some() {
+    let minimum = if field_prompt(overlay).is_some() {
         400.0
     } else {
         0.0
@@ -115,7 +122,7 @@ impl SearchField {
         let clear = has_clear(overlay);
         let trailing_pos = trailing_position(layout, query, trailing, clear);
         let editable = !overlay.locked
-            && overlay.query_prompt.is_some()
+            && field_prompt(overlay).is_some()
             && overlay.preview_focus.is_none()
             && (!overlay.control_center || overlay.hub_search_active);
         let now_ms = std::time::SystemTime::now()
@@ -175,7 +182,7 @@ fn row_pitch(overlay: &SystemUiOverlay, height: f32, size: f32, ui: &ui_theme::U
     let available = panel::ListBands {
         title: !overlay.title.is_empty(),
         query: overlay.query.is_some(),
-        preview_actions: overlay.preview_actions,
+        preview_actions: overlay.preview_actions || overlay.password_prompt.is_some(),
         hint: !overlay.hint.is_empty(),
     }
     .available_height(height, size, ui);
@@ -209,6 +216,7 @@ pub(crate) fn invalidations(
                 || old.title != new.title
                 || old.query != new.query
                 || old.query_prompt != new.query_prompt
+                || old.password_prompt != new.password_prompt
                 || old.picker != new.picker
                 || old.search_tabs != new.search_tabs
                 || old.quiet_bar != new.quiet_bar
@@ -400,7 +408,7 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         .filter(|_| overlay.tags_grid.is_none());
     let trailing = if query.as_deref() == Some("")
         && !overlay.locked
-        && let Some(prompt) = overlay.query_prompt
+        && let Some(prompt) = field_prompt(overlay)
     {
         let used = search::icon_slot(query_size, query_width);
         fit(prompt, size, query_width.saturating_sub(used + 6))
@@ -498,15 +506,28 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     };
     // The footer uses a full-text fallback on extremely narrow displays.
     // Never abbreviate a destructive decision to an ambiguous ellipsis.
-    let labels = [
-        ("Revert  Esc", "Revert"),
-        ("Keep session", "Keep"),
-        ("Save all  Ctrl+S", "Save"),
-    ];
-    let available = content_width.saturating_sub(2 * panel::PreviewButtons::GAP as u32) / 3;
+    let footer = panel::FooterKind::for_overlay(overlay);
+    let submit;
+    let labels = if let Some(prompt) = overlay.password_prompt {
+        submit = format!("{}  Enter", prompt.submit);
+        [
+            ("Cancel  Esc", "Cancel"),
+            (submit.as_str(), prompt.submit),
+            ("", ""),
+        ]
+    } else {
+        [
+            ("Revert  Esc", "Revert"),
+            ("Keep session", "Keep"),
+            ("Save all  Ctrl+S", "Save"),
+        ]
+    };
+    let count = footer.count().max(1) as u32;
+    let available =
+        content_width.saturating_sub((count - 1) * panel::FooterKind::GAP as u32) / count;
     let budget = available.saturating_sub(18);
     let buttons = labels.map(|(long, short)| {
-        let label = if !overlay.preview_actions || !card {
+        let label = if footer == panel::FooterKind::None || !card || long.is_empty() {
             ""
         } else if font::measure_ui_text_width(long, &description, hint_size) <= budget {
             long
@@ -551,6 +572,7 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         fit(&overlay.hint, hint_size, content_width)
     };
     let has_query = query.is_some();
+    let password = overlay.password_prompt.is_some();
     [
         (title, title_size, ui.panel_title_ink, 0.0),
         (query.unwrap_or_default(), query_size, ui.query_ink, 0.0),
@@ -571,7 +593,7 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         {
             bitmap
         } else if slot == 1 && has_query {
-            search::raster(&text, &description, px, scale, query_width, ink)
+            search::field(&text, &description, px, scale, query_width, ink, password)
         } else if slot == TRAILING && clear {
             clear_icon(ink, scale)
         } else if text.is_empty() {
@@ -702,6 +724,89 @@ mod tests {
         assert_eq!(row_pitch(&overlay, 520.0, 18.0, ui), compact);
         overlay.locked = true;
         assert_eq!(row_pitch(&overlay, 900.0, 18.0, ui), 0.0);
+    }
+
+    #[test]
+    fn password_field_and_two_actions_share_their_painted_hit_map() {
+        use crate::backend::api::{PasswordPrompt, PromptAction};
+        use panel::{FooterKind, Hit, HitGeometry};
+        let style = panel::ControlStyle {
+            ui: ui_theme::palette(),
+            accent: [0.1, 0.4, 0.9, 1.0],
+            opacity: 1.,
+        };
+        for (width, scale) in [(320., 1.), (540., 1.5), (800., 2.)] {
+            for text in ["", "••••••••"] {
+                let mut overlay = SystemUiOverlay {
+                    title: "Join Wi-Fi  ·  Studio".into(),
+                    password_prompt: Some(PasswordPrompt {
+                        placeholder: "Enter Wi-Fi password",
+                        submit: "Connect",
+                    }),
+                    query: Some(text.into()),
+                    hint: "Enter connect    Esc cancel".into(),
+                    ..Default::default()
+                };
+                let sections: Vec<_> =
+                    rasterize(&overlay, [0., 0., width, 360.], scale, None, |_| false).collect();
+                let dims = |i: usize| (sections[i].1 as f32 / scale, sections[i].2 as f32 / scale);
+                let labels = std::array::from_fn(|i| dims(BUTTON_START + i));
+                let footer = FooterKind::for_overlay(&overlay);
+                assert_eq!(footer, FooterKind::Prompt);
+                assert_eq!(labels[2], (0., 0.));
+                let sizes = panel::SectionSizes {
+                    title: dims(0),
+                    query: (
+                        field_width(&overlay, dims(1).0, dims(TRAILING).0),
+                        dims(1).1,
+                    ),
+                    items: dims(2),
+                    hint: footer.size(labels).unwrap(),
+                    row_icons: 0.,
+                };
+                let (w, h) = panel::target_size(&sizes, width, 0.);
+                let card = [0., 0., w, h];
+                let layout = panel::contents(card, &sizes, 0, None, None);
+                let field = SearchField::new(&layout, &overlay, &style, dims(1), dims(TRAILING));
+                assert!(field.blink && field.trailing_pos.is_some());
+                assert_eq!(field.clear, !text.is_empty());
+                let buttons = footer.layout(card, &layout, labels).unwrap();
+                assert!(buttons.positions(labels)[2].is_none());
+                let hits = HitGeometry::new(card, &layout, 0)
+                    .with_footer_buttons(Some(buttons))
+                    .with_query_clear(field.clear);
+                assert!(!hits.has_preview_buttons());
+                let [x, y, w, h] = panel::query_clear_rect(layout.query_field.unwrap()).unwrap();
+                assert_eq!(
+                    hits.hit_test((x + w / 2.).into(), (y + h / 2.).into()),
+                    if text.is_empty() {
+                        Hit::Query
+                    } else {
+                        Hit::QueryClear
+                    }
+                );
+                let controls: Vec<_> = buttons.controls(&style, Default::default()).collect();
+                assert_eq!(controls.len(), 2);
+                for (control, action) in controls
+                    .iter()
+                    .zip([PromptAction::Cancel, PromptAction::Submit])
+                {
+                    let [x, y, w, h] = control.rect;
+                    assert_eq!(
+                        hits.hit_test((x + w / 2.).into(), (y + h / 2.).into()),
+                        Hit::Prompt(action)
+                    );
+                    assert_eq!(
+                        hits.hit_test((x + w).into(), (y + h / 2.).into()),
+                        Hit::Panel
+                    );
+                }
+                let previous = overlay.clone();
+                overlay.password_prompt = None;
+                assert!(invalidations(Some(&previous), Some(&overlay), false).0);
+                assert_eq!(FooterKind::for_overlay(&overlay), FooterKind::None);
+            }
+        }
     }
 
     #[test]

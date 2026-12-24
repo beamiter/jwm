@@ -385,14 +385,14 @@ takes the state back, and later presses keep the old error path.
 
 `Alt+F12` (`wifi_picker`), or `Enter` on the Network row, lists the networks
 in range: signal glyph, SSID, a lock for secured networks, a check mark on the
-one in use, and the strength as a percentage. Access points are collapsed to
-one row per SSID, keeping the strongest reading, and hidden networks are
-dropped — there is nothing to select.
+one in use, and the strength as a percentage. When the configured font lacks
+the icons, rows show `Secured`, `Open` and `Connected` as text. Each SSID
+appears once, with its strongest signal reading. Hidden networks are omitted.
 
 | Key | Action |
 | --- | --- |
 | `Up` / `Down` | move the selection |
-| `Enter` | join, prompting for a passphrase when one is needed |
+| Click a network or press `Enter` | join, prompting for a password when needed |
 | `r` | rescan |
 | `d` / middle click | forget the highlighted network's saved profile — arms on the first press, deletes on the second |
 | `Esc` or `Alt+F12` | close — or, while prompting, `Esc` cancels the prompt and keeps the list |
@@ -430,22 +430,28 @@ decides from that inventory, so it never waits on NetworkManager either.
 
 ### Passphrases
 
-A network NetworkManager already has a profile for is brought up directly —
-no prompt. An open network joins directly. Only a secured, unknown network
-prompts, and the prompt names the network it is asking about. What is typed
-is masked, is never written to disk by JWM, and is wiped from the panel when
-the prompt is cancelled, when the picker closes, and once it has been handed
-to the worker thread.
+Open networks and saved profiles connect directly. Selecting a new secured
+network opens a focused password field with the network name above it.
+Type the password, then click **Connect** or press `Enter` (including keypad
+Enter). Use `Backspace` to correct a character or `Ctrl+U` or the clear
+button to start over. **Cancel**, `Esc` and clicking outside the card return
+to the same network in the list.
+
+The field shows one dot per character. JWM never writes the password to
+disk. Cancelling or closing the picker wipes the password. Submitting it
+moves the password to the connection worker, which wipes it after use.
 
 The passphrase reaches nmcli on its standard input
 (`nmcli --ask device wifi connect <ssid>`), never on its command line, where
 `ps` and `/proc/<pid>/cmdline` would show it to every local user. nmcli reads
 that answer through readline, which treats control characters as editing
 keys, so a passphrase containing one (or an empty or oversized one) is
-refused with the reason on the status line instead of being sent mangled.
+refused with a message below the field.
 
-A failed join leaves the picker open with nmcli's reason on one line, so a
-mistyped passphrase can be retried without rescanning.
+If a secured connection fails while the same network is still selected,
+the empty password field reopens with the error. You can retry without
+rescanning, even if NetworkManager created a profile during the failed
+attempt. A failure never opens a password prompt for a different network.
 
 ## Bluetooth picker
 
