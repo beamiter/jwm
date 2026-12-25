@@ -42,10 +42,16 @@ buffer or presentation callback for a skipped update. Replaying a deferred
 frame cannot dirty another head. New scene damage takes precedence.
 
 Session lock, recording, capture readback, the managed color path, HDR,
-pending color transitions, uncertain output state and recovery restore the
-shared barrier. Powered-off heads do not drive the clock. Page-flip events
-wake the loop, with a watchdog for missing events. A dirty frame that failed
-to queue can retry on a timer derived from the active mode.
+pending color or VRR transitions, uncertain state and recovery restore the
+shared barrier. Page-flip events wake the loop, with a watchdog for missing
+events. A dirty frame that failed to queue can retry on a timer derived
+from the active mode.
+
+A confirmed DPMS power change keeps the layout and updates the compositor
+clock. With 240 Hz and 60 Hz panels, powering off the 240 Hz panel drops
+the HUD target and default blur budget to 60 Hz. Waking it restores 240 Hz.
+A head disabled through wlr-output-management must first be enabled through
+that protocol. A power-on request alone cannot rejoin it to the desktop.
 
 Check `redraw_deferred`, `coalesced_redraws` and `resumed_redraws` under each
 presentation timing output. The first is a pending flag. The other two count
@@ -58,7 +64,16 @@ judge smoothness and to detect starvation of the slower output.
 These are separate observations.
 
 1. A fullscreen window covers a particular output. This can request VRR
-   independently of the cursor and independently of tearing.
+   independently of the cursor and independently of tearing. A VRR change
+   takes one full synchronous submission, which can still use a direct
+   primary. A matching page flip triggers readback of `VRR_ENABLED`. Check
+   the per-head `outputs[].vrr.current_enabled` field when moving a game
+   between a fixed-rate panel and a VRR panel. The HUD shows whether any
+   active head has VRR enabled. A missing property read preserves the
+   previous observation until another verified flip. A VRR change and an
+   [HDR transition](../hdr.md) can share one submission. If the driver
+   rejects it, JWM attempts to restore the last observed VRR setting
+   before retrying the colour change.
 2. Direct scanout needs the committed opaque surface to match the output,
    including its origin, size and transform. An unresolved resize, an
    overlapping foreground window, effects, chrome, a visible pointer or
@@ -153,7 +168,7 @@ one output. A refusal followed by a normal flip never satisfies that check.
 | `async_flip_disabled` | User opt-in is off. |
 | `submission_cannot_request_async_flip` or `driver_cannot_flip_async` | Legacy submission or missing atomic driver capability. |
 | `no_client_asked_to_tear` or `no_matching_primary` | No committed hint on the covering client, or no matching primary after plane assignment. |
-| `composited_frame_required`, `color_delivery_retry_pending`, `modeset_commit_pending`, `plane_state_changed` | This frame needs a normal submission. |
+| `composited_frame_required`, `color_delivery_retry_pending`, `vrr_change_pending`, `modeset_commit_pending`, `plane_state_changed` | This frame needs a normal submission. |
 | `frame_not_submitted` or `submission_deferred` | No accepted immediate async request for this frame. |
 | `async_flip_rejected` | Check `async_fallbacks` and `last_async_errno`. A successful normal retry counts as synchronous. |
 | `async_completion_timeout` | The watchdog recovered a missing or ambiguous completion. Stay synchronous until mode change or reinitialization. |

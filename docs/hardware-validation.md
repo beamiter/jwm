@@ -59,6 +59,37 @@ Run on `wayland-udev` unless a row says otherwise. Mark Pass / Fail / Skip.
 | 21 | Fullscreen async requests, sync fallback, visible cursor and popup transitions | | |
 | 22 | Client pointer shape, custom surface with hotspot offset, hidden cursor, lock and WM grabs | | |
 
+For row 6, note the original VT. Press physical Ctrl+Alt+F1 through F12
+to select a different available VT, release the keys there, then return.
+Repeat with a popup open, while locked, and with a held key, button or
+touch contact. The switch must not deliver the function key to a client.
+Verify that the lock still protects the desktop, the next key has no stale
+modifiers or repeat, and a new drag or touch works on its first attempt.
+
+While away, unplug one monitor and reconnect it to a different port if
+available. Verify that layout, DPMS and VRR requests cannot change the
+other VT. A gamma client can update or drop its ramp while away. Check the
+latest ramp after neutral color reset on return. Confirm that every live
+head presents a fresh frame and reports the current mode. For a delayed
+device handoff check the logs for independent retries. The input retry
+backs off from 250 ms to 8 s. Recovery of the original DRM master continues
+every 15 s once its initial retry budget is exhausted.
+
+For row 10, move a fullscreen client between outputs. Compare each head's
+`outputs[].vrr.current_enabled` in `jwm-tool wayland-status --json` with
+the CRTC's `VRR_ENABLED` after a matching flip. Check that a powered-off
+head and a suspended VT cannot keep VRR active in the HUD. On a suitable
+[HDR display](hdr.md), request HDR on one output and keep another in SDR.
+Compare `color_delivery.outputs[].last_success` with the display signal
+before and after switching VT. Check that a replacement panel starts in SDR.
+Record a missing VRR or HDR capability as skipped for that part of the test.
+
+For the output power check, turn off a secondary displaying a test pattern.
+Lock the session on the primary, then wake the secondary. On atomic KMS
+verify that the first visible frame shows the lock screen or shield.
+Check for any flash of the old pattern. Repeat with both the built-in lock
+and an external session locker. Confirm that the primary keeps presenting.
+
 For rows 20–22 follow [frame pacing and presentation](wayland/frame-pacing.md).
 Record `jwm-tool perf kms --seconds 30` for the same outputs and modes and
 keep local `jwm-tool wayland-status --json` snapshots to investigate blockers.

@@ -43,7 +43,7 @@ impl VirtualKeyboardDelivery {
             .collect()
     }
 
-    fn reset_after_lock(&mut self, epoch: u64) {
+    pub(super) fn reset_for_epoch(&mut self, epoch: u64) {
         self.lock_epoch = epoch;
         self.held.clear();
         self.xkb.update_mask(0, 0, 0, 0, 0, 0);
@@ -137,7 +137,7 @@ impl VirtualKeyboardHandler for JwmWaylandState {
         // input continues through route_locked_keyboard_input.
         if self.session_locked {
             if let Some(delivery) = self.virtual_keyboards.get_mut(&device) {
-                delivery.reset_after_lock(self.session_lock_epoch);
+                delivery.reset_for_epoch(self.session_lock_epoch);
             }
             return;
         }
@@ -209,7 +209,7 @@ impl VirtualKeyboardHandler for JwmWaylandState {
             }
         }
         if delivery.lock_epoch != self.session_lock_epoch {
-            delivery.reset_after_lock(self.session_lock_epoch);
+            delivery.reset_for_epoch(self.session_lock_epoch);
         }
         match event {
             InputEvent::Keyboard { event } => {

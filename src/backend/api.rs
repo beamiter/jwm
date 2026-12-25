@@ -203,7 +203,7 @@ impl CompositorRect {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputIdentity {
     pub connector: String,
     pub vendor: Option<String>,

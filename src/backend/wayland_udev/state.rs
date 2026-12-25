@@ -2291,6 +2291,52 @@ impl JwmWaylandState {
         }
     }
 
+    /// Leave ends client-side repeats without sending synthetic releases to
+    /// a different owner. Enter includes only keys still held by other sources.
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn reset_vt_keyboard_delivery(&mut self, physical_released: bool) {
+        self.recent_popup_keys.entries.clear();
+        let mut virtual_held = false;
+        for delivery in self.virtual_keyboards.values_mut() {
+            virtual_held |= delivery.has_held();
+            delivery.reset_for_epoch(self.session_lock_epoch);
+        }
+        if !physical_released && !virtual_held {
+            return;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let original = keyboard.current_focus();
+        let mut restore = original.clone();
+        if let Some(mut grab) = self.active_popup_grab.take() {
+            let owned_focus = keyboard.has_grab(grab.serial()) && grab.current_grab() == original;
+            let root = grab.ungrab(PopupUngrabStrategy::All);
+            if owned_focus {
+                restore = self.popup_grab_prev_kbd_focus.take().or(root);
+            }
+        }
+        // A late popup_destroyed must not restore a previous owner.
+        self.popup_grab_toplevel = None;
+        self.popup_grab_prev_kbd_focus = None;
+        self.set_keyboard_focus(None, SCOUNTER.next_serial());
+        // XWayland grabs can ignore an unfocus request. Only revoke a grab
+        // that kept its old recipient, never one that handed off to a new one.
+        if original.is_some() && keyboard.current_focus() == original && keyboard.is_grabbed() {
+            keyboard.unset_grab(self);
+            if keyboard.current_focus() == original {
+                self.set_keyboard_focus(None, SCOUNTER.next_serial());
+            }
+        }
+        if keyboard.current_focus().is_none()
+            && !crate::backend::wayland_udev::viewer_handoff::quarantined(self)
+            && let Some(surface) = restore.filter(|surface| surface.is_alive())
+        {
+            // set_keyboard_focus also revalidates the lock owner.
+            self.set_keyboard_focus(Some(surface), SCOUNTER.next_serial());
+        }
+    }
+
     /// A pointer hit may be a subsurface. Keyboard interactivity belongs
     /// to the layer root, and a layer never replaces the active toplevel.
     /// Only a click can grant on-demand keyboard focus.

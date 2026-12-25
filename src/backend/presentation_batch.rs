@@ -60,6 +60,13 @@ impl<F> PresentationBatch<F> {
         self.callbacks.len()
     }
 
+    /// Hardware state can be read back even on DRM devices with realtime
+    /// timestamps, once the caller has checked the queue boundary in that
+    /// clock domain. Client feedback still requires a monotonic timestamp.
+    pub(super) fn matches_submission(&self, evidence: Completion) -> bool {
+        !evidence.uncertain && evidence.submission == self.submission
+    }
+
     /// Consumes the batch once. Invalid evidence discards, never defers/requeues.
     /// `present` receives the verified monotonic timestamp; refresh/flags/output
     /// still require truthful backend metadata. In particular, a successful
@@ -72,8 +79,7 @@ impl<F> PresentationBatch<F> {
         let Some(time) = evidence.monotonic_time else {
             return BatchOutcome::default();
         };
-        if evidence.uncertain || evidence.submission != self.submission || time < self.queued_after
-        {
+        if !self.matches_submission(evidence) || time < self.queued_after {
             return BatchOutcome::default();
         }
         // A scene change invalidates all callbacks and the current client
@@ -192,6 +198,25 @@ mod tests {
             assert_eq!(*log.borrow(), [(1, false)]);
         }
     }
+    #[test]
+    fn realtime_vrr_readback_still_requires_the_exact_frame() {
+        let log = Log::default();
+        let frame = batch(&log);
+        let mut realtime = Completion {
+            monotonic_time: None,
+            ..evidence()
+        };
+        assert!(frame.matches_submission(realtime));
+        realtime.submission.serial += 1;
+        assert!(!frame.matches_submission(realtime));
+        realtime.submission = ID;
+        realtime.uncertain = true;
+        assert!(!frame.matches_submission(realtime));
+        realtime.uncertain = false;
+        assert_eq!(frame.complete(realtime, present), BatchOutcome::default());
+        assert_eq!(*log.borrow(), [(1, false)]);
+    }
+
     #[test]
     fn missing_old_or_uncertain_timestamp_discards() {
         for completion in [

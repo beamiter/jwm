@@ -44,11 +44,25 @@ when KMS is rebuilt. A matching connector name on another GPU does not
 inherit those settings.
 
 On a connector change, JWM probes the active DRM device with its existing
-master file descriptor. It reserves CRTCs for surviving displays before
-allocating new ones. A compatible panel keeps its Wayland output object,
-current mode, scale, transform and color state. A changed set is packed from
-left to right using the actual selected widths. If the set is unchanged, a
-reprobe leaves custom positions alone.
+master file descriptor. It reserves usable CRTCs for surviving displays.
+For the remaining connectors JWM considers every available encoder and can
+move a new assignment to a different CRTC to make room for a more
+constrained connector. A compatible live panel keeps its Wayland output
+object, current mode, scale, transform and color state.
+
+During one DRM session JWM remembers the eight most recent non-overlapping
+multi-display layouts. A returning set restores positions and the reconnected
+display's scale when the connector identities, physical dimensions and mode
+sizes match. The reconnected panel starts in its preferred mode. The history
+never requests a modeset or restores power or color properties. An edit to
+the relative positions of surviving displays takes precedence. A different
+panel that reports identical identity fields and dimensions on the same port
+cannot be distinguished.
+
+For a new arrangement JWM shifts the surviving heads together to remove
+unused space above and to the left. It appends new displays to the right.
+If the result overlaps or exceeds the framebuffer limit, JWM packs the
+displays into rows. An unchanged set keeps its custom positions.
 
 An unplug withdraws that output and its pending capture sessions. A new
 output must initialize its scanout and neutral color state before it enters
@@ -70,6 +84,12 @@ when the display stops participating and a new enter when their content is
 shown there again. If the pointer was on a disabled or unplugged monitor,
 JWM moves it to the nearest point on a remaining display, even before the
 next physical input event.
+
+A power-management request cannot turn a soft-disabled display back on.
+Use output management to re-enable it. On atomic KMS JWM detaches retained
+planes before waking a dark display, so the first newly committed frame can
+show a lock screen even if the session locked while the display was dark.
+Legacy KMS has no equivalent plane reset in this path.
 
 Native applications using `wp_fractional_scale_v1` receive the scale of
 the enabled monitor containing their window center. JWM updates the
@@ -123,9 +143,9 @@ the low-level transaction itself does not display confirmation UI.
 ## Workarounds
 
 1. Prefer layouts that keep the same bounding box.
-2. For a true size change: restart the session, or trigger a full KMS reinit
-   (e.g. seat/VT cycle that rebuilds outputs), then re-apply the layout.
-3. Tools like kanshi that expand the envelope need that restart/reinit step.
+2. For a size change, enable the transactional option in a test session
+   before applying the layout with the panel or an output manager such as
+   kanshi. A VT round trip normally retains the existing KMS outputs.
 
 Tracked as gap 6 in [sota-gap-queue](sota-gap-queue.md). The staged
 candidate covers resource preparation and publication; hardware stress and

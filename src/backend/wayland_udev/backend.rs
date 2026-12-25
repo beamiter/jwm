@@ -15,6 +15,8 @@ mod kms;
 mod pointer_input;
 #[path = "surface_texture.rs"]
 mod surface_texture;
+#[path = "vt.rs"]
+mod vt;
 use self::kms::KmsState;
 
 use super::compositor::{CompositorOutputTextureOwnership, WaylandCompositor};
@@ -892,6 +894,8 @@ struct SharedState {
     keysym_table: Vec<crate::backend::common_define::KeySym>,
     /// xkb keycodes that were intercepted on press and should be intercepted on release.
     suppressed_keycodes: HashSet<u8>,
+    vt_keys: HashSet<u8>,
+    vt_handoff: vt::Handoff,
 
     repeat: Option<RepeatState>,
     repeat_generation: u64,
@@ -946,6 +950,8 @@ impl Default for SharedState {
             active_key_grabs: None,
             keysym_table: vec![0; 256],
             suppressed_keycodes: HashSet::new(),
+            vt_keys: HashSet::new(),
+            vt_handoff: vt::Handoff::default(),
 
             repeat: None,
             repeat_generation: 0,
@@ -1577,6 +1583,26 @@ struct CompositorDesiredState {
 }
 
 impl CompositorDesiredState {
+    fn monitor_refresh_rates(
+        &self,
+        shared: &SharedState,
+        power: &super::output_power::OutputPowerState,
+    ) -> Vec<(u32, u32)> {
+        use crate::backend::compositor_common::frame_clock::refresh_millihz_to_hz;
+        self.monitors
+            .iter()
+            .map(|&(id, x, y, _, _, _)| {
+                let hz = shared
+                    .enabled_outputs()
+                    .filter(|output| output.x == x && output.y == y && !power.is_off(&output.name))
+                    .map(|output| refresh_millihz_to_hz(output.refresh_rate))
+                    .max()
+                    .unwrap_or(0);
+                (id, hz)
+            })
+            .collect()
+    }
+
     fn set_system_ui(&mut self, overlay: Option<SystemUiOverlay>) {
         self.system_ui = overlay;
         self.system_ui_needs_frame = self.builtin_session_locked();
@@ -1765,6 +1791,8 @@ pub struct UdevBackend {
 
     shared: Arc<Mutex<SharedState>>,
     session: LibSeatSession,
+    libinput_context: Libinput,
+    input_resume: vt::InputResume,
     input_devices: Rc<RefCell<super::input_config::InputDevices>>,
 
     kms: Option<Rc<RefCell<KmsState>>>,
@@ -1823,10 +1851,6 @@ pub struct UdevBackend {
     /// idle session (the common case: no notification on screen) skip the
     /// lock entirely instead of publishing an empty list every frame.
     toast_rects_published: bool,
-    /// When the VRR metric was last read back from KMS. The read clones the
-    /// presentation statuses, and a HUD row repainted at frame rate cannot
-    /// tell a quarter-second-old answer from a fresh one.
-    last_output_vrr_poll: Instant,
 }
 
 // NOTE: smithay state + calloop handle types are not thread-safe.
@@ -2078,21 +2102,10 @@ impl UdevBackend {
     }
 
     fn desired_monitor_refresh_rates(&self) -> Vec<(u32, u32)> {
-        use crate::backend::compositor_common::frame_clock::refresh_millihz_to_hz;
-        let shared = self.shared.lock_safe();
+        // The confirmed DPMS snapshot is also available while the renderer
+        // holds a mutable borrow of KMS during compositor reconstruction.
         self.compositor_desired
-            .monitors
-            .iter()
-            .map(|&(id, x, y, _, _, _)| {
-                let hz = shared
-                    .enabled_outputs()
-                    .filter(|output| output.x == x && output.y == y)
-                    .map(|output| refresh_millihz_to_hz(output.refresh_rate))
-                    .max()
-                    .unwrap_or(0);
-                (id, hz)
-            })
-            .collect()
+            .monitor_refresh_rates(&self.shared.lock_safe(), &self.state.output_power)
     }
 
     fn replay_compositor_desired_state(&mut self) {
@@ -2444,6 +2457,9 @@ impl UdevBackend {
         &mut self,
         changes: Vec<OutputConfigChange>,
     ) -> Result<(), BackendError> {
+        if !self.kms_session_active() {
+            return Err(BackendError::Unsupported("KMS session is suspended"));
+        }
         let mut all_ok = true;
         self.output_management_tx_seq = self.output_management_tx_seq.saturating_add(1);
         let tx_id = self.output_management_tx_seq;
@@ -2797,19 +2813,13 @@ impl UdevBackend {
     /// and `get_metrics().vrr_active` report the programmed state instead of
     /// the focused window's class.
     fn refresh_output_vrr_metric(&mut self) {
-        const POLL_INTERVAL: Duration = Duration::from_millis(250);
-        if self.compositor.is_none() || self.kms.is_none() {
-            return;
-        }
-        let now = Instant::now();
-        if now.duration_since(self.last_output_vrr_poll) < POLL_INTERVAL {
-            return;
-        }
-        self.last_output_vrr_poll = now;
-        let active = self
-            .kms
-            .as_ref()
-            .is_some_and(|kms| any_output_vrr_active(kms.borrow().presentation_vrr_states()));
+        // No polling timer or compositor dependency. The last flip before
+        // idle may be the only wakeup after a transition.
+        let active = self.kms.as_ref().is_some_and(|kms| {
+            let kms = kms.borrow();
+            kms.publish_adaptive_sync(&self.state);
+            any_output_vrr_active(kms.presentation_vrr_states(&self.state))
+        });
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.set_output_vrr_active(active);
         }
@@ -2947,6 +2957,11 @@ impl UdevBackend {
         let changed = scan.publish(&self.shared, &self.pending_events, Some(disabled));
         if topology_changed || changed || (resuming && result.is_ok()) {
             self.notify_connector_change(true);
+        } else if !disabled.is_empty() {
+            // Disabled heads are absent from output_changes. Keep their
+            // probe data current for the next enable without publishing an
+            // image description or requesting HDR on a dark connector.
+            attach_edid_caps_to_outputs(&current, &self.shared.lock_safe().outputs, None);
         }
         result
             .map(|_| ())
@@ -2974,15 +2989,44 @@ impl UdevBackend {
             .push_back(BackendEvent::ScreenLayoutChanged);
     }
 
-    fn maybe_reinit_kms(&mut self) {
-        self.release_retired_kms_devices();
-        if std::mem::take(&mut self.shared.lock_safe().kms_pause_pending) {
+    fn kms_session_active(&self) -> bool {
+        self.shared.lock_safe().session_active
+            && !self
+                .kms
+                .as_ref()
+                .is_some_and(|kms| kms.borrow().session_suspended())
+    }
+
+    fn suspend_pending_kms(&mut self) {
+        let paused = std::mem::take(&mut self.shared.lock_safe().kms_pause_pending);
+        if paused {
+            self.input_resume.suspend(Instant::now());
+            self.kms_reinit_retry.reset();
             self.deferred_fbo_presentation = None;
             if let Some(kms) = &self.kms {
                 kms.borrow_mut()
                     .suspend_session(self.state.color_manager.as_ref());
             }
         }
+    }
+
+    fn resume_input_if_due(&mut self) {
+        let active = self.shared.lock_safe().session_active;
+        if self.input_resume.retry(active, Instant::now(), || {
+            if let Err(error) = self.libinput_context.resume() {
+                log::warn!("[udev] libinput resume failed, retrying: {error:?}");
+                return false;
+            }
+            true
+        }) {
+            let mut devices = self.input_devices.borrow_mut();
+            devices.set_active(true);
+            devices.apply_config(crate::config::CONFIG.load().input());
+        }
+    }
+
+    fn maybe_reinit_kms(&mut self) {
+        self.release_retired_kms_devices();
         if !self.shared.lock_safe().session_active {
             return;
         }
@@ -3005,7 +3049,11 @@ impl UdevBackend {
             match self.reprobe_connectors(master_removed) {
                 Ok(()) => self.kms_reinit_retry.reset(),
                 Err(error) => {
-                    if let Some(delay) = self.kms_reinit_retry.on_failure() {
+                    let resuming = self
+                        .kms
+                        .as_ref()
+                        .is_some_and(|kms| kms.borrow().session_suspended());
+                    if let Some(delay) = self.kms_reinit_retry.on_probe_failure(resuming) {
                         log::warn!(
                             "[udev] connector refresh failed, retrying in {delay:?}: {error}"
                         );
@@ -3637,9 +3685,19 @@ impl UdevBackend {
             // a client would hold a press that never ends.
             let mut toast_swallowed_buttons: HashSet<u32> = HashSet::new();
             let input_devices_for_events = input_devices.clone();
+            let mut vt_session = session.clone();
             event_loop
                 .handle()
                 .insert_source(libinput_backend, move |event, _, state| {
+                    // A pause can race already-readable physical events. Still
+                    // retire removed devices, but never feed stale input.
+                    let device_event = matches!(&event, InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. });
+                    if !device_event {
+                        let s = shared.lock_safe();
+                        if !s.session_active || s.kms_pause_pending {
+                            return;
+                        }
+                    }
                     crate::backend::wayland_udev::remote_keyboard::revoke(state, crate::backend::wayland_udev::remote_keyboard::LOCAL);
                     reconcile_touch_routes(state, &shared);
                     let (gesture_modal, wm_swipe_allowed, session_active) = {
@@ -3649,9 +3707,10 @@ impl UdevBackend {
                         s.session_active)
                     };
                     if gesture_modal && !wm_swipe_allowed { cancel_native_swipe(state); }
-                    // Notify idle tracker on any input activity
-                    state.idle_notifier_state.notify_activity(&state.seat);
-                    state.last_input = std::time::Instant::now();
+                    if !device_event {
+                        state.idle_notifier_state.notify_activity(&state.seat);
+                        state.last_input = std::time::Instant::now();
+                    }
                     if matches!(&event, InputEvent::PointerMotion { .. }
                         | InputEvent::PointerMotionAbsolute { .. }
                         | InputEvent::PointerButton { .. }
@@ -3715,9 +3774,20 @@ impl UdevBackend {
                             let time = InputEventExt::time(&event);
                             let keycode = event.key_code();
                             let state_key = event.state();
+                            if !vt::physical_transition(state_key, event.seat_key_count()) {
+                                return;
+                            }
                             let serial = SCOUNTER.next_serial();
                             let pressed = matches!(state_key, smithay::backend::input::KeyState::Pressed);
                             let session_locked = state.session_locked;
+                            if vt::route_key(state, &shared, keycode, state_key, |number| {
+                                match vt_session.change_vt(number) {
+                                    Ok(()) => shared.lock_safe().vt_handoff.requested(Instant::now()),
+                                    Err(error) => log::warn!("[udev] failed to switch to VT {number}: {error}"),
+                                }
+                            }) {
+                                return;
+                            }
                             if state.route_locked_keyboard_input(keycode, state_key, serial, time) {
                                 let mut s = shared.lock_safe();
                                 s.suppressed_keycodes.clear();
@@ -4332,35 +4402,17 @@ impl UdevBackend {
             let shared = shared.clone();
             let pending_events = pending_events.clone();
             let seat_name = seat_name.clone();
-            let mut notifier_libinput_context = libinput_context.clone();
+            let notifier_libinput_context = libinput_context.clone();
             let input_devices_for_session = input_devices.clone();
             event_loop
                 .handle()
                 .insert_source(notifier, move |event, &mut (), state| match event {
                     SessionEvent::PauseSession => {
-                        state.pending_pointer_dispatch = None;
                         // Queue-bound presentation proof cannot survive VT ABA.
                         state.invalidate_presentation_generation();
                         crate::backend::wayland_udev::image_copy_capture::set_toplevel_capture_block(state,crate::backend::wayland_udev::image_copy_capture::CAPTURE_BLOCK_INACTIVE,true);
-                        cancel_native_swipe(state);
-                        state.gesture_swipe_device = None;
                         input_devices_for_session.borrow_mut().set_active(false);
-                        cancel_key_repeat_timer(&state.loop_handle, &shared);
-                        {
-                            let mut shared = shared.lock_safe();
-                            shared.session_active = false;
-                            shared.kms_pause_pending = true;
-                        }
-                        crate::backend::wayland_scroll::set_mode(
-                            state,
-                            crate::backend::scroll::ScrollMode::Suspended,
-                        );
-                        reconcile_button_routes(state, &shared);
-                        // Suspend drops devices without matching physical ups.
-                        shared.lock_safe().button_routes.buttons.clear();
-                        pending_events
-                            .lock_safe()
-                            .retain(|event| !matches!(event, BackendEvent::KeyPress { .. }));
+                        vt::pause_input(state, &shared);
                         notifier_libinput_context.suspend();
                         pending_events
                             .lock_safe()
@@ -4368,13 +4420,8 @@ impl UdevBackend {
                     }
                     SessionEvent::ActivateSession => {
                         shared.lock_safe().session_active = true;
-                        if let Err(e) = notifier_libinput_context.resume() {
-                            log::warn!("[udev] libinput resume after VT-switch failed: {e:?}");
-                        } else {
-                            let mut devices = input_devices_for_session.borrow_mut();
-                            devices.set_active(true);
-                            devices.apply_config(crate::config::CONFIG.load().input());
-                        }
+                        // Resume from the outer loop, after any pending pause
+                        // has been applied even in a single calloop dispatch.
                         refresh_preferred_device_id(&shared, &seat_name);
                         pending_events
                             .lock_safe()
@@ -4474,6 +4521,8 @@ impl UdevBackend {
 
             shared,
             session,
+            libinput_context,
+            input_resume: vt::InputResume::default(),
             input_devices,
 
             kms,
@@ -4512,7 +4561,6 @@ impl UdevBackend {
             minimized_capture_attempts: MinimizedCaptureAttemptGate::default(),
             minimized_capture_frame: 0,
             toast_rects_published: false,
-            last_output_vrr_poll: Instant::now(),
         })
     }
 }
@@ -4780,10 +4828,15 @@ impl BackendDiagnostics for UdevBackend {
 
     fn compositor_get_metrics(&self) -> Option<crate::backend::api::CompositorMetrics> {
         let mut metrics = self.compositor.as_ref()?.get_metrics();
-        let confirmed = self
-            .kms
+        // IPC can run during a VT change before the loop publishes the
+        // latest HUD snapshot. Sample both metrics from that same KMS state.
+        let kms = self.kms.as_ref().map(|kms| kms.borrow());
+        metrics.vrr_active = kms
             .as_ref()
-            .map(|kms| kms.borrow().confirmed_scanout())
+            .is_some_and(|kms| any_output_vrr_active(kms.presentation_vrr_states(&self.state)));
+        let confirmed = kms
+            .as_ref()
+            .map(|kms| kms.confirmed_scanout())
             .unwrap_or_default();
         metrics.direct_scanout_active = confirmed.active;
         metrics.direct_scanout_count = confirmed.count;
@@ -4937,7 +4990,7 @@ impl BackendDiagnostics for UdevBackend {
     ) -> Vec<crate::backend::api::PresentationOutputStatus> {
         self.kms
             .as_ref()
-            .map(|kms| kms.borrow().presentation_output_statuses())
+            .map(|kms| kms.borrow().presentation_output_statuses(&self.state))
             .unwrap_or_default()
     }
 
@@ -6193,7 +6246,7 @@ impl DisplayControl for UdevBackend {
     ) -> Option<crate::backend::api::VrrCapabilities> {
         let kms = self.kms.as_ref()?;
         let index = self.kms_output_index(output)?;
-        kms.borrow_mut().query_vrr_for_output(index)
+        kms.borrow().query_vrr_for_output(index, &self.state)
     }
     fn query_kms_color_pipeline_caps(
         &self,
@@ -6204,6 +6257,9 @@ impl DisplayControl for UdevBackend {
         kms.borrow_mut().query_color_pipeline_caps_for_output(index)
     }
     fn set_vrr_enabled(&mut self, output: OutputId, enabled: bool) -> Result<(), BackendError> {
+        if !self.kms_session_active() {
+            return Err(BackendError::Unsupported("KMS session is suspended"));
+        }
         let kms = self
             .kms
             .as_ref()
@@ -7800,6 +7856,8 @@ impl Backend for UdevBackend {
         }
 
         loop {
+            // Apply revocation before draining queued output/gamma requests.
+            self.suspend_pending_kms();
             let mut handled_any = false;
             loop {
                 let next = { self.pending_events.lock_safe().pop_front() };
@@ -7839,6 +7897,9 @@ impl Backend for UdevBackend {
                             && let Some(output) = request.output.upgrade()
                         {
                             let result = (|| {
+                                if !self.kms_session_active() {
+                                    return Err("KMS session is suspended".to_string());
+                                }
                                 let kms = self.kms.as_ref().ok_or("KMS is unavailable")?;
                                 let mut kms = kms.borrow_mut();
                                 let idx = kms
@@ -7847,25 +7908,33 @@ impl Backend for UdevBackend {
                                 let before = kms
                                     .output_power_is_on(idx)
                                     .ok_or("output does not support DPMS")?;
-                                if before != on {
-                                    kms.set_dpms_for_output(
-                                        idx,
-                                        on,
-                                        self.state.color_manager.as_ref(),
-                                    )?;
-                                }
-                                Ok::<_, String>(before != on)
+                                super::output_power::apply_mode_change(
+                                    before,
+                                    on,
+                                    self.state.soft_disabled_outputs.contains(output_name),
+                                    || {
+                                        kms.set_dpms_for_output(
+                                            idx,
+                                            on,
+                                            self.state.color_manager.as_ref(),
+                                        )
+                                    },
+                                )
                             })();
                             match result {
                                 Ok(changed) => {
-                                    if changed {
-                                        // A queued proof from before the power
-                                        // transition cannot describe the new state.
-                                        self.state.invalidate_presentation_generation();
-                                        self.state.needs_redraw = true;
-                                    }
                                     if self.state.output_power.confirm(&output, on) {
                                         self.request_flush();
+                                    }
+                                    if changed {
+                                        // DPMS leaves the layout intact, so no
+                                        // monitor change will refresh this clock.
+                                        let rates = self.desired_monitor_refresh_rates();
+                                        if let Some(compositor) = self.compositor.as_mut() {
+                                            compositor.apply_per_monitor_refresh_rates(&rates);
+                                        }
+                                        self.state.invalidate_presentation_generation();
+                                        self.state.needs_redraw = true;
                                     }
                                 }
                                 Err(error) => {
@@ -7938,6 +8007,7 @@ impl Backend for UdevBackend {
             }
 
             self.reconcile_session_active();
+            self.resume_input_if_due();
             self.maybe_reinit_kms();
 
             // Last, once policy placed this turn's windows and any KMS
@@ -8276,7 +8346,13 @@ impl Backend for UdevBackend {
                 handler_wakeup,
                 compositor_wakeup,
                 frame_watchdog_wakeup,
-            );
+            )
+            .into_iter()
+            .chain(
+                self.input_resume
+                    .wakeup(self.shared.lock_safe().session_active, Instant::now()),
+            )
+            .min();
             // Policy may have opened (and even closed) a modal while handling
             // queued input. Flush cancellation before blocking for new input.
             reconcile_touch_routes(&mut self.state, &self.shared);
@@ -8288,9 +8364,9 @@ impl Backend for UdevBackend {
                     || shared.screenshot_grab_active
                     || shared.scroll_capture_active
                     || shared.button_routes.shortcut.is_some()
-                    || !shared.session_active
+                    || !session_active
             };
-            let capture_inactive = !self.shared.lock_safe().session_active;
+            let capture_inactive = !session_active;
             crate::backend::wayland_udev::image_copy_capture::set_toplevel_capture_block(
                 &mut self.state,
                 crate::backend::wayland_udev::image_copy_capture::CAPTURE_BLOCK_INACTIVE,
@@ -8300,11 +8376,27 @@ impl Backend for UdevBackend {
                 .dispatch(timeout, &mut *self.state)
                 .map_err(|e| BackendError::Other(Box::new(e)))?;
 
+            // libseat can revoke DRM master as soon as change_vt returns,
+            // before the pause reaches calloop. Keep serving event sources
+            // during that handoff instead of starting a frame or modeset.
+            loop {
+                let wait = self.shared.lock_safe().vt_handoff.next_wait();
+                let Some(wait) = wait else { break };
+                self.event_loop
+                    .dispatch(Some(wait), &mut *self.state)
+                    .map_err(|e| BackendError::Other(Box::new(e)))?;
+                if wait.is_zero() {
+                    break;
+                }
+            }
+
             // Tag switches, minimizing and monitor locks move windows on and
             // off the outputs without touching their idle inhibitors.
             self.state.sync_idle_inhibited();
 
-            if let Some(location) = self.state.pending_pointer_warp.take() {
+            if let Some(location) = self.state.pending_pointer_warp.take()
+                && self.shared.lock_safe().session_active
+            {
                 let location = {
                     let shared = self.shared.lock_safe();
                     let (x, y) = project_pointer_to_outputs(
@@ -8479,6 +8571,15 @@ struct KmsReinitRetry {
 impl KmsReinitRetry {
     const MAX_RETRIES: u32 = 6;
     const FIRST_DELAY: Duration = Duration::from_millis(250);
+
+    // A suspended master may have no other wakeup. Keep retrying slowly
+    // after the normal budget, without restarting the fast retry sequence.
+    fn on_probe_failure(&mut self, resuming: bool) -> Option<Duration> {
+        if resuming && self.failures >= Self::MAX_RETRIES {
+            return Some(Duration::from_secs(15));
+        }
+        self.on_failure()
+    }
 
     /// Record a failed attempt and return the delay before the next one, or
     /// `None` once the budget is spent. The count then starts over, so the
@@ -9123,7 +9224,7 @@ mod udev_backend_selection_tests {
             "system_ui_grab_active",
             "screenshot_grab_active",
             "scroll_capture_active",
-            "!shared.session_active",
+            "!session_active",
         ] {
             assert!(mirrored.contains(flag), "missing {flag}");
         }
@@ -9142,12 +9243,10 @@ mod udev_backend_selection_tests {
         assert!(production.contains("cancel_key_repeat_timer(&state.loop_handle"));
         assert!(production.contains("let locked = overlay.as_ref().is_some_and"));
         assert!(
-            production
-                .matches("retain(|event| !matches!(event, BackendEvent::KeyPress")
-                .count()
-                >= 2,
-            "built-in lock and VT pause must purge queued repeat presses"
+            production.contains("retain(|event| !matches!(event, BackendEvent::KeyPress"),
+            "built-in lock must purge queued repeat presses"
         );
+        // VT queue purging is exercised against a live seat in vt::tests.
 
         let state_production = crate::backend::wayland::state::production_state_source();
         assert!(state_production.contains("session_lock_epoch = self.session_lock_epoch"));
@@ -9516,7 +9615,7 @@ mod udev_backend_selection_tests {
                 .expect("metric feed body terminator missing");
         let body = &source[start..end];
         let reader = format!(
-            "{}(kms.borrow().{}())",
+            "{}(kms.{}(&self.state))",
             "any_output_vrr_active", "presentation_vrr_states"
         );
         assert!(
@@ -9671,6 +9770,52 @@ mod udev_backend_selection_tests {
             replaced_panels(&old, &probed),
             HashSet::from(["DP-1".to_owned()])
         );
+    }
+
+    #[test]
+    fn reprobed_hdr_metadata_changes_the_profile_without_replacing_the_panel() {
+        use crate::backend::wayland_udev::color_management::{
+            output_edid_hdr_capabilities, output_hdr_metadata_active,
+        };
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::test_output as wl_output;
+
+        let mut panel = test_output(OutputId(1), "DP-1");
+        panel.hdr_capable = true;
+        panel.hdr_metadata = Some(crate::backend::edid::EdidHdrCapabilities {
+            max_luminance_nits: 1000.0,
+            min_luminance_nits: 0.005,
+            max_frame_average_nits: 400.0,
+            supports_bt2020: true,
+            supports_pq: true,
+            supports_hlg: false,
+        });
+        let old = [panel.clone()];
+        panel.hdr_metadata.as_mut().unwrap().max_frame_average_nits = 565.0;
+        let mut probed = [panel];
+        let enabled = HashSet::new();
+        let disabled = HashSet::from(["DP-1".to_owned()]);
+        assert!(replaced_panels(&old, &probed).is_empty());
+        assert!(matches!(
+            output_changes(&old, &enabled, &probed, &enabled).as_slice(),
+            [BackendEvent::OutputChanged(_)]
+        ));
+        assert!(output_changes(&old, &disabled, &probed, &disabled).is_empty());
+
+        let outputs = [wl_output("DP-1")];
+        attach_edid_caps_to_outputs(&outputs, &old, None);
+        attach_edid_caps_to_outputs(&outputs, &probed, None);
+        assert_eq!(
+            output_edid_hdr_capabilities(&outputs[0])
+                .unwrap()
+                .max_frame_average_nits,
+            565.0
+        );
+        assert!(!output_hdr_metadata_active(&outputs[0]));
+        probed[0].hdr_metadata = None;
+        probed[0].hdr_capable = false;
+        assert!(replaced_panels(&old, &probed).is_empty());
+        attach_edid_caps_to_outputs(&outputs, &probed, None);
+        assert!(output_edid_hdr_capabilities(&outputs[0]).is_none());
     }
 
     #[test]
@@ -10306,6 +10451,47 @@ mod udev_backend_selection_tests {
         );
         s.disabled_outputs = disabled_after;
         events
+    }
+
+    #[test]
+    fn dpms_refresh_tracks_lit_heads_even_without_a_layout_change() {
+        use crate::backend::compositor_common::frame_clock::FrameClock;
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::test_output as wl_output;
+        use crate::backend::wayland_udev::output_power::OutputPowerState;
+
+        let shared = two_head_shared();
+        let mut shared = shared.lock_safe();
+        shared.outputs[0].refresh_rate = 239_997;
+        shared.outputs[1].refresh_rate = 59_940;
+        let desired = CompositorDesiredState {
+            monitors: vec![(1, 0, 0, 1920, 1080, 0), (2, 1920, 0, 1920, 1080, 0)],
+            ..Default::default()
+        };
+        let fast = wl_output("DP-1");
+        let slow = wl_output("DP-2");
+        let mut power = OutputPowerState::default();
+        power.sync([(fast.clone(), true), (slow.clone(), true)]);
+        let budget = |power: &OutputPowerState| {
+            let rates = desired.monitor_refresh_rates(&shared, power);
+            FrameClock::from_rates(rates.into_iter().map(|(_, hz)| hz)).hz
+        };
+        assert_eq!(budget(&power), 240);
+        power.confirm(&fast, false);
+        assert_eq!(budget(&power), 60);
+        power.confirm(&slow, false);
+        assert_eq!(budget(&power), 60);
+        assert_eq!(
+            desired.monitor_refresh_rates(&shared, &power),
+            [(1, 0), (2, 0)]
+        );
+        power.confirm(&fast, true);
+        assert_eq!(budget(&power), 240);
+
+        // Mirrored heads share an origin. A dark fast panel cannot mask
+        // the slower, still visible one. Missing DPMS support counts as lit.
+        shared.outputs[1].x = 0;
+        power.sync([(fast, false)]);
+        assert_eq!(desired.monitor_refresh_rates(&shared, &power)[0], (1, 60));
     }
 
     #[test]
@@ -11153,12 +11339,10 @@ fn replaced_panels(previous: &[OutputInfo], current: &[OutputInfo]) -> HashSet<S
         .iter()
         .filter(|new| {
             previous.iter().any(|old| {
-                old.id == new.id
-                    && (!output_identity_equivalent(&old.identity, &new.identity)
-                        || !hdr_metadata_equivalent(
-                            old.hdr_metadata.as_ref(),
-                            new.hdr_metadata.as_ref(),
-                        ))
+                // A change to HDR metadata alone is an OutputChanged event.
+                // Keep its CRTC and queued frame so the next eligible frame
+                // can reassert or withdraw the existing HDR request in place.
+                old.id == new.id && !output_identity_equivalent(&old.identity, &new.identity)
             })
         })
         .map(|new| new.name.clone())
@@ -11375,12 +11559,9 @@ fn attach_edid_caps_to_outputs(
             out,
             info.hdr_metadata.clone(),
         );
-        // The caps are one of the two inputs to the advertised image
-        // description; a hotplug that replaces the panel behind a live HDR
-        // signal changes it. `on_output_description_changed` compares against
-        // what the output is already advertising, so the common case — an
-        // sRGB output whose caps were re-attached unchanged — costs one
-        // comparison and emits nothing.
+        // Seed the description of a new output. A surviving output keeps
+        // advertising the profile of its last confirmed framebuffer until
+        // the new signal actually presents.
         if let Some(color_manager) = color_manager {
             color_manager.on_output_description_changed(out);
         }
@@ -11749,6 +11930,59 @@ mod viewer_handoff_key_route_tests {
             &self.start
         }
         fn unset(&mut self, _state: &mut JwmWaylandState) {}
+    }
+
+    #[test]
+    fn vt_pause_ends_repeat_even_when_a_grab_refuses_unfocus() {
+        let mut f = Fixture::new();
+        f.key(30, true);
+        assert_eq!(f.viewer_keys(), vec![(30, 1)]);
+        let keyboard = f.server.state.seat.get_keyboard().unwrap();
+        let viewer = f.server.state.surface_for_window(f.viewer.window).unwrap();
+        let local = f.server.state.surface_for_window(f.local.window).unwrap();
+        keyboard.set_grab(
+            &mut f.server.state,
+            RefuseUnfocusGrab {
+                start: smithay::input::keyboard::GrabStartData {
+                    focus: Some(viewer),
+                },
+            },
+            SCOUNTER.next_serial(),
+        );
+        vt::pause_input(
+            &mut f.server.state,
+            &Arc::new(Mutex::new(SharedState::default())),
+        );
+        sync(&mut f.server);
+        assert!(!keyboard.is_grabbed());
+        assert!(keyboard.current_focus().is_none());
+        assert!(!viewer_handoff::quarantined(&f.server.state));
+        f.server
+            .state
+            .set_keyboard_focus(Some(local), SCOUNTER.next_serial());
+        sync(&mut f.server);
+        let viewer_events = f.viewer.client.events();
+        assert!(
+            viewer_events
+                .iter()
+                .any(|e| e.sender == f.keyboard && e.opcode == 2)
+        );
+        assert!(
+            !viewer_events
+                .iter()
+                .any(|e| e.sender == f.keyboard && e.opcode == 3)
+        );
+        let local_events = f.local.client.events();
+        assert!(
+            local_events
+                .iter()
+                .any(|e| e.sender == f.local_keyboard && e.opcode == 1 && e.args[2] == 0)
+        );
+        assert!(
+            !local_events
+                .iter()
+                .any(|e| e.sender == f.local_keyboard && e.opcode == 3)
+        );
     }
 
     #[test]

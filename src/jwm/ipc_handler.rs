@@ -1046,32 +1046,28 @@ fn color_surface_summary_json(
     })
 }
 
-/// Whether a `color_delivery` snapshot records a presentation that carried HDR
-/// metadata — on one named output, or on any of them when `output` is `None`.
-///
-/// The paths here must match `api::ColorDeliveryStatus`'s serialization
-/// exactly: the per-output field is `output_name`, not `name`. A wrong path
-/// does not fail, it silently answers false forever, which would leave every
-/// HDR report reading as SDR on a display that had successfully switched.
-/// `presented_with_hdr_reads_the_real_serialized_shape` pins it against a
-/// value produced by serde rather than one written by hand.
-fn presented_with_hdr(color_delivery: Option<&serde_json::Value>, output: Option<&str>) -> bool {
-    color_delivery
-        .and_then(|delivery| delivery.get("outputs"))
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|outputs| {
-            outputs.iter().any(|entry| {
-                let named = output.is_none_or(|name| {
-                    entry.get("output_name").and_then(serde_json::Value::as_str) == Some(name)
-                });
-                named
-                    && entry
-                        .get("last_success")
-                        .and_then(|success| success.get("hdr_metadata_active"))
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-            })
+/// A capability probe can advance before its framebuffer. Keep the selected
+/// profile and the aggregate signal tied to the same participating output.
+fn presented_hdr_frame<'a>(
+    color_delivery: Option<&'a serde_json::Value>,
+    output: Option<&str>,
+) -> Option<&'a serde_json::Value> {
+    color_delivery?
+        .get("outputs")?
+        .as_array()?
+        .iter()
+        .filter(|entry| {
+            entry.get("participating").and_then(|v| v.as_bool()) == Some(true)
+                && output.is_none_or(|name| {
+                    entry.get("output_name").and_then(|v| v.as_str()) == Some(name)
+                })
         })
+        .filter_map(|entry| entry.get("last_success"))
+        .find(|success| success.get("hdr_metadata_active").and_then(|v| v.as_bool()) == Some(true))
+}
+
+fn presented_with_hdr(color_delivery: Option<&serde_json::Value>, output: Option<&str>) -> bool {
+    presented_hdr_frame(color_delivery, output).is_some()
 }
 
 fn color_session_policy_json(
@@ -1255,7 +1251,6 @@ fn color_session_policy_json(
             "non_d65_chromatic_adaptation_unavailable",
             "hardware_lut_route_clips_hdr_headroom",
             "hdr_signalling_requires_software_per_output_delivery_route",
-            "framebuffer_and_color_properties_paired_by_ordering_not_one_ioctl",
             "direct_scanout_blocked_while_scene_linear_active"
         ],
     })
@@ -1266,13 +1261,11 @@ fn output_color_policy_json(
     kms_color: Option<&serde_json::Value>,
     render_path_enabled: bool,
     advanced_enabled: bool,
-    delivery_observation_available: bool,
-    // Whether this output's last successful presentation carried HDR
-    // metadata. The runtime profile is what the display is actually being
-    // told, so it follows the observation and never the configuration.
-    hdr_signalled: bool,
+    color_delivery: Option<&serde_json::Value>,
 ) -> serde_json::Value {
-    use crate::backend::color_policy::{params_from_edid, srgb_params};
+    use crate::backend::color_policy::{
+        PRIMARIES_NAMED_BT2020, TF_HLG, TF_ST2084_PQ, params_from_edid, srgb_params,
+    };
 
     let capability_source = if !advanced_enabled {
         "srgb_safe_default"
@@ -1290,23 +1283,22 @@ fn output_color_policy_json(
     } else {
         srgb_params()
     };
-    // Was a literal `srgb_params()`, which kept reporting sRGB even on an
-    // output that had successfully switched — making the per-output profile
-    // useless for verifying an enable. It now mirrors `params_for_output`:
-    // the EDID-derived profile exactly while HDR is signalled, sRGB
-    // otherwise.
-    // Signalling HDR requires the advanced gate (the enable policy refuses
-    // otherwise), so this combination is unreachable in practice — but the
-    // two halves of the report must agree even then.
-    let runtime_hdr_profile = advanced_enabled && hdr_signalled;
-    let runtime_params = if runtime_hdr_profile {
-        output
-            .hdr_metadata
-            .as_ref()
-            .map(params_from_edid)
-            .unwrap_or_else(srgb_params)
+    // The connector supports only these two HDR transfers in BT.2020.
+    // Derive both the named and raw IPC fields from the confirmed frame,
+    // even if a subsequent EDID probe has already removed HDR capability.
+    let presented_tf = presented_hdr_frame(color_delivery, Some(&output.name))
+        .filter(|frame| advanced_enabled && frame["target_primaries"] == "bt2020")
+        .and_then(|frame| match frame["target_transfer_function"].as_str()? {
+            "st2084_pq" => Some(TF_ST2084_PQ),
+            "hlg" => Some(TF_HLG),
+            _ => None,
+        });
+    let runtime_hdr_profile = presented_tf.is_some();
+    let (selected_tf, selected_primaries) = if let Some(tf) = presented_tf {
+        (Some(tf), Some(PRIMARIES_NAMED_BT2020))
     } else {
-        srgb_params()
+        let sdr = srgb_params();
+        (sdr.tf_named, sdr.primaries_named)
     };
     let kms_ctm = kms_color
         .and_then(|c| c.get("ctm_supported"))
@@ -1329,10 +1321,10 @@ fn output_color_policy_json(
             "runtime_srgb_fail_closed"
         },
         "capability_source": capability_source,
-        "selected_transfer_function": color_transfer_name(runtime_params.tf_named),
-        "selected_transfer_function_raw": runtime_params.tf_named,
-        "selected_primaries": color_primaries_name(runtime_params.primaries_named),
-        "selected_primaries_raw": runtime_params.primaries_named,
+        "selected_transfer_function": color_transfer_name(selected_tf),
+        "selected_transfer_function_raw": selected_tf,
+        "selected_primaries": color_primaries_name(selected_primaries),
+        "selected_primaries_raw": selected_primaries,
         "capability_transfer_function": color_transfer_name(capability_params.tf_named),
         "capability_transfer_function_raw": capability_params.tf_named,
         "capability_primaries": color_primaries_name(capability_params.primaries_named),
@@ -1346,7 +1338,7 @@ fn output_color_policy_json(
         "shader_fallback_required": shader_fallback_required,
         "shader_fallback_semantics": "static_non_srgb_profile_hint_not_active_route",
         "selected_profile_semantics": "last_successful_presentation_output_target",
-        "delivery_route_observation": if delivery_observation_available {
+        "delivery_route_observation": if color_delivery.is_some() {
             "see_color_delivery_last_success"
         } else {
             "unavailable_on_backend"
@@ -3721,14 +3713,12 @@ impl Jwm {
                         "ctm_supported": c.ctm_supported,
                     })
                 });
-                let hdr_signalled = presented_with_hdr(color_delivery.as_ref(), Some(&o.name));
                 let color_policy = output_color_policy_json(
                     o,
                     kms_color.as_ref(),
                     color_render_path_enabled,
                     color_advanced_enabled,
-                    color_delivery.is_some(),
-                    hdr_signalled,
+                    color_delivery.as_ref(),
                 );
                 let hdr_metadata = o.hdr_metadata.as_ref().map(|m| {
                     serde_json::json!({
@@ -7983,8 +7973,7 @@ mod tests {
             None,
             true,
             false,
-            true,
-            false,
+            Some(&serde_json::json!({})),
         );
 
         assert_eq!(value["policy_source"], "runtime_srgb_fail_closed");
@@ -8007,8 +7996,7 @@ mod tests {
             None,
             true,
             true,
-            true,
-            false,
+            Some(&serde_json::json!({})),
         );
 
         // Capable but not signalled: the runtime profile is what the display
@@ -8129,8 +8117,19 @@ mod tests {
         // The runtime profile used to be a literal sRGB, so an output that
         // had successfully switched still reported sRGB — which made the
         // per-output policy useless for verifying an enable.
-        let signalled =
-            output_color_policy_json(&output(Some(hdr.clone())), None, true, true, true, true);
+        let mut delivery = serde_json::json!({"outputs": [{
+            "output_name": "HDMI-A-1",
+            "participating": true,
+            "last_success": {
+                "hdr_metadata_active": true,
+                "target_transfer_function": "st2084_pq",
+                "target_primaries": "bt2020"
+            }
+        }]});
+        let policy = |output: &OutputInfo, advanced, delivery: &serde_json::Value| {
+            output_color_policy_json(output, None, true, advanced, Some(delivery))
+        };
+        let signalled = policy(&output(Some(hdr.clone())), true, &delivery);
         assert_eq!(
             signalled["policy_source"],
             "runtime_edid_hdr_profile_signalled"
@@ -8145,9 +8144,29 @@ mod tests {
         // With advanced colour management off the output is advertised as
         // exact sRGB to clients, so it must report sRGB whatever the last
         // frame did — the two must not disagree.
-        let gated = output_color_policy_json(&output(Some(hdr)), None, true, false, true, true);
+        let gated = policy(&output(Some(hdr.clone())), false, &delivery);
         assert_eq!(gated["policy_source"], "runtime_srgb_fail_closed");
         assert_eq!(gated["selected_transfer_function"], "srgb");
+
+        let reprobed = output(Some(EdidHdrCapabilities {
+            supports_pq: false,
+            supports_hlg: true,
+            ..hdr
+        }));
+        let pending = policy(&reprobed, true, &delivery);
+        assert_eq!(pending["capability_transfer_function"], "hlg");
+        assert_eq!(pending["selected_transfer_function"], "st2084_pq");
+        assert_eq!(pending["selected_transfer_function_raw"], 11);
+        delivery["outputs"][0]["last_success"]["target_transfer_function"] = "hlg".into();
+        let withdrawing = policy(&output(None), true, &delivery);
+        assert_eq!(withdrawing["selected_transfer_function"], "hlg");
+        assert_eq!(withdrawing["selected_transfer_function_raw"], 13);
+        assert_eq!(withdrawing["selected_primaries_raw"], 6);
+
+        delivery["outputs"][0]["participating"] = false.into();
+        let inactive = policy(&reprobed, true, &delivery);
+        assert_eq!(inactive["selected_transfer_function"], "srgb");
+        assert!(!presented_with_hdr(Some(&delivery), None));
     }
 
     #[test]
@@ -8290,7 +8309,6 @@ mod tests {
                 "non_d65_chromatic_adaptation_unavailable",
                 "hardware_lut_route_clips_hdr_headroom",
                 "hdr_signalling_requires_software_per_output_delivery_route",
-                "framebuffer_and_color_properties_paired_by_ordering_not_one_ioctl",
                 "direct_scanout_blocked_while_scene_linear_active"
             ])
         );
@@ -8310,7 +8328,7 @@ mod tests {
             unavailable["fallback_policy"]["route_observation"],
             "unavailable_on_backend"
         );
-        let output_unavailable = output_color_policy_json(&hdr, None, true, true, false, false);
+        let output_unavailable = output_color_policy_json(&hdr, None, true, true, None);
         assert_eq!(
             output_unavailable["delivery_route_observation"],
             "unavailable_on_backend"

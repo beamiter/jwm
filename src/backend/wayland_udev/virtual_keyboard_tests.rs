@@ -287,6 +287,46 @@ mod virtual_keyboard_regressions {
         assert_eq!(app.keys(), [(32, 1), (32, 0)]);
     }
 
+    #[cfg(feature = "backend-wayland-udev")]
+    #[test]
+    fn vt_pause_ends_virtual_only_repeat_and_forgets_old_modifiers_and_releases() {
+        let mut server = Server::new();
+        let mut app = App::new(&mut server);
+        app.focus(&mut server);
+        let mut ime = App::new(&mut server);
+        let vk = virtual_keyboard(&mut server, &mut ime.client, ime.seat);
+        ime.client.request(vk, 2, &[1, 0, 0, 0]);
+        key(&mut ime.client, vk, 30, true);
+        server.roundtrip();
+        assert_eq!(app.keys(), [(30, 1)]);
+        server.state.reset_vt_keyboard_delivery(false);
+        server.roundtrip();
+        let events = app.client.events();
+        assert!(
+            events
+                .iter()
+                .any(|(id, op, _)| *id == app.keyboard && *op == 2)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(id, op, args)| { *id == app.keyboard && *op == 1 && args[2] == 0 })
+        );
+        key(&mut ime.client, vk, 30, false);
+        key(&mut ime.client, vk, 31, true);
+        server.roundtrip();
+        let events = app.client.events();
+        let keys: Vec<_> = events
+            .iter()
+            .filter(|(id, op, _)| *id == app.keyboard && *op == 3)
+            .map(|(_, _, args)| (args[2], args[3]))
+            .collect();
+        assert_eq!(keys, [(31, 1)]);
+        assert!(events.iter().any(|(id, op, args)| {
+            *id == app.keyboard && *op == 4 && args[1..] == [0, 0, 0, 0]
+        }));
+    }
+
     #[test]
     fn virtual_keyboard_follows_focus_not_the_pointer_over_a_lock_shade() {
         use crate::backend::api::{Geometry, MonitorShade};

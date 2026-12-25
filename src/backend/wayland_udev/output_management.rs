@@ -64,7 +64,10 @@ pub(crate) fn update_adaptive_sync(output: &Output, enabled: bool) -> bool {
     output
         .user_data()
         .get::<OutputAdaptiveSync>()
-        .is_some_and(|sync| sync.enabled.swap(enabled, Ordering::AcqRel) != enabled)
+        .is_some_and(|sync| {
+            sync.enabled.load(Ordering::Acquire) != enabled
+                && sync.enabled.swap(enabled, Ordering::AcqRel) != enabled
+        })
 }
 
 fn send_adaptive_sync(head: &ZwlrOutputHeadV1, enabled: bool) {
@@ -839,7 +842,7 @@ fn mode_is_change(current: Option<smithay::output::Mode>, requested: (i32, i32, 
     }
 }
 
-fn output_extent_is_supported(position: (i32, i32), mode_size: (i32, i32)) -> bool {
+pub(crate) fn output_extent_is_supported(position: (i32, i32), mode_size: (i32, i32)) -> bool {
     const MAX_FRAMEBUFFER_EXTENT: i32 = 32_768;
     let (x, y) = position;
     let (width, height) = mode_size;

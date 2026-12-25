@@ -40,7 +40,7 @@ use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const COLOR_MANAGER_VERSION: u32 = 1;
@@ -59,26 +59,43 @@ const COLOR_MANAGER_VERSION: u32 = 1;
 /// anchor live in `color_pipeline`.
 pub(crate) const SDR_REFERENCE_WHITE_NITS: f32 = 203.0;
 
+/// Snapshot of the last presented connector signal. The probed EDID can
+/// change while a framebuffer for an earlier signal is still in flight.
 #[derive(Debug, Default)]
-struct OutputHdrMetadataState {
-    active: AtomicBool,
-}
+struct PresentedHdrProfile(Mutex<Option<EdidHdrCapabilities>>);
 
-#[cfg_attr(not(feature = "backend-wayland-udev"), allow(dead_code))]
-pub(crate) fn set_output_hdr_metadata_active(output: &Output, active: bool) {
+fn presented_hdr_profile(output: &Output) -> Option<EdidHdrCapabilities> {
     output
         .user_data()
-        .insert_if_missing_threadsafe::<OutputHdrMetadataState, _>(OutputHdrMetadataState::default);
-    if let Some(state) = output.user_data().get::<OutputHdrMetadataState>() {
-        state.active.store(active, Ordering::Release);
+        .get::<PresentedHdrProfile>()
+        .and_then(|state| state.0.lock_safe().clone())
+}
+
+#[cfg(feature = "backend-wayland-udev")]
+pub(crate) fn publish_output_hdr_profile(
+    output: &Output,
+    caps: Option<&EdidHdrCapabilities>,
+) -> bool {
+    let state = output
+        .user_data()
+        .get_or_insert_threadsafe::<PresentedHdrProfile, _>(PresentedHdrProfile::default);
+    let mut presented = state.0.lock_safe();
+    let changed = match (presented.as_ref(), caps) {
+        (Some(previous), Some(next)) => {
+            !same_output_description(&params_from_edid(previous), &params_from_edid(next))
+        }
+        (None, None) => false,
+        _ => true,
+    };
+    if changed {
+        *presented = caps.cloned();
     }
+    changed
 }
 
+#[cfg(feature = "backend-wayland-udev")]
 pub(crate) fn output_hdr_metadata_active(output: &Output) -> bool {
-    output
-        .user_data()
-        .get::<OutputHdrMetadataState>()
-        .is_some_and(|state| state.active.load(Ordering::Acquire))
+    presented_hdr_profile(output).is_some()
 }
 
 #[derive(Debug, Clone)]
@@ -389,7 +406,7 @@ impl ColorManagerState {
         }
         let new_params = params_for_output(output);
         if let Some((_, last_params)) = &bucket.last_preferred {
-            if params_match(last_params, &new_params) {
+            if same_output_description(last_params, &new_params) {
                 return;
             }
         }
@@ -433,7 +450,7 @@ impl ColorManagerState {
                     continue;
                 }
                 if let Some((_, last_params)) = &bucket.last_preferred
-                    && params_match(last_params, &new_params)
+                    && same_output_description(last_params, &new_params)
                 {
                     continue;
                 }
@@ -544,7 +561,7 @@ impl ColorManagerState {
             if let Some((_, last)) = &bucket.last_preferred
                 && remaining
                     .clone()
-                    .any(|(_, params)| params_match(last, params))
+                    .any(|(_, params)| same_output_description(last, params))
             {
                 return;
             }
@@ -573,9 +590,8 @@ impl ColorManagerState {
 /// about, and telling a new panel the old panel's peak luminance and
 /// primaries is exactly the class of error the HDR queue exists to prevent.
 // Only the DRM/KMS backend reads an EDID; the nested backend has no
-// connector to read one from, so it never produces caps to store — but it
-// still *reads* the slot through `params_for_output`, which is why only the
-// setter is gated.
+// connector to read one from. This slot is distinct from the presented
+// profile, so reprobes alone never change a client-visible description.
 #[cfg(feature = "backend-wayland-udev")]
 pub(crate) fn store_edid_hdr_capabilities(output: &Output, caps: Option<EdidHdrCapabilities>) {
     let slot = output
@@ -589,12 +605,19 @@ pub(crate) fn store_edid_hdr_capabilities(output: &Output, caps: Option<EdidHdrC
 /// Read back what [`store_edid_hdr_capabilities`] stored. `None` when the
 /// output has no EDID HDR block — either because the panel advertises none,
 /// or because a hotplug replaced a panel that did with one that does not.
+#[cfg(feature = "backend-wayland-udev")]
 #[must_use]
 pub(crate) fn output_edid_hdr_capabilities(output: &Output) -> Option<EdidHdrCapabilities> {
     output
         .user_data()
         .get::<std::sync::Mutex<Option<EdidHdrCapabilities>>>()
         .and_then(|slot| slot.lock_safe().clone())
+}
+
+// Mastering metadata can change even while the rendering transform stays
+// the same. An output description exposes these fields over the wire.
+fn same_output_description(a: &ParametricParams, b: &ParametricParams) -> bool {
+    params_match(a, b) && a.min_lum == b.min_lum && a.max_fall == b.max_fall
 }
 
 /// Whether an output's advertised image description actually moved, and is
@@ -612,7 +635,7 @@ pub(crate) fn output_description_change_is_visible(
     previously_advertised: Option<&ParametricParams>,
     now: &ParametricParams,
 ) -> bool {
-    !previously_advertised.is_some_and(|previous| params_match(previous, now))
+    !previously_advertised.is_some_and(|previous| same_output_description(previous, now))
 }
 
 fn params_for_output_policy(
@@ -638,21 +661,22 @@ fn params_for_presented_output_policy(
 }
 
 pub(crate) fn params_for_output(output: &Output) -> ParametricParams {
+    let presented = presented_hdr_profile(output);
     params_for_presented_output_policy(
         advanced_color_management_enabled(),
-        output_hdr_metadata_active(output),
-        output_edid_hdr_capabilities(output).as_ref(),
+        presented.is_some(),
+        presented.as_ref(),
     )
 }
 
 /// Private render target for a queued color transition. Protocol descriptions
 /// continue to use `params_for_output` until its matching frame is presented.
-#[cfg_attr(not(feature = "backend-wayland-udev"), allow(dead_code))]
-pub(crate) fn params_for_output_target(output: &Output, hdr: bool) -> ParametricParams {
+#[cfg(feature = "backend-wayland-udev")]
+pub(crate) fn params_for_output_target(profile: Option<&EdidHdrCapabilities>) -> ParametricParams {
     params_for_output_policy(
         advanced_color_management_enabled(),
-        hdr,
-        output_edid_hdr_capabilities(output).as_ref(),
+        profile.is_some(),
+        profile,
     )
 }
 
@@ -1744,6 +1768,96 @@ mod tests {
             Some(color_policy::PRIMARIES_NAMED_BT2020)
         );
     }
+    #[cfg(feature = "backend-wayland-udev")]
+    #[test]
+    fn edid_reprobes_cannot_relabel_queued_frames_or_another_output() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::test_output;
+
+        let left = test_output("DP-1");
+        let right = test_output("DP-2");
+        let queued = EdidHdrCapabilities {
+            max_luminance_nits: 1000.0,
+            min_luminance_nits: 0.005,
+            max_frame_average_nits: 400.0,
+            supports_bt2020: true,
+            supports_pq: true,
+            supports_hlg: true,
+        };
+        let mut next = queued.clone();
+        next.supports_pq = false;
+        next.max_luminance_nits = 700.0;
+        store_edid_hdr_capabilities(&left, Some(next.clone()));
+        assert_eq!(
+            params_for_output(&left).tf_named,
+            Some(color_policy::TF_SRGB)
+        );
+        assert!(publish_output_hdr_profile(&right, Some(&next)));
+        assert!(publish_output_hdr_profile(&left, Some(&queued)));
+        assert_eq!(
+            params_for_output(&left).tf_named,
+            Some(color_policy::TF_ST2084_PQ)
+        );
+        assert_eq!(params_for_output(&left).max_lum, Some(1000));
+        assert_eq!(
+            params_for_output(&right).tf_named,
+            Some(color_policy::TF_HLG)
+        );
+        assert_eq!(params_for_output(&right).max_lum, Some(700));
+
+        store_edid_hdr_capabilities(&left, None);
+        assert_eq!(params_for_output(&left).max_lum, Some(1000));
+        assert!(publish_output_hdr_profile(&left, Some(&next)));
+        assert_eq!(params_for_output(&left).max_lum, Some(700));
+        assert!(!publish_output_hdr_profile(&left, Some(&next)));
+        assert!(publish_output_hdr_profile(&left, None));
+        assert_eq!(
+            params_for_output(&left).tf_named,
+            Some(color_policy::TF_SRGB)
+        );
+        assert_eq!(params_for_output(&right).max_lum, Some(700));
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    #[test]
+    fn mastering_only_updates_refresh_feedback_exactly_once() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::test_output;
+
+        let cm = ColorManagerState::new();
+        let output = test_output("DP-1");
+        let surface = ObjectId::null();
+        cm.feedback
+            .lock_safe()
+            .insert(surface.clone(), FeedbackBucket::default());
+        let mut caps = EdidHdrCapabilities {
+            max_luminance_nits: 1000.0,
+            min_luminance_nits: 0.005,
+            max_frame_average_nits: 400.0,
+            supports_bt2020: true,
+            supports_pq: true,
+            supports_hlg: false,
+        };
+        assert!(publish_output_hdr_profile(&output, Some(&caps)));
+        cm.on_surface_enters_output(&surface, &output);
+        cm.on_output_description_changed(&output);
+        let initial = cm.current_preferred(&surface).unwrap().0;
+
+        caps.max_frame_average_nits = 300.0;
+        assert!(publish_output_hdr_profile(&output, Some(&caps)));
+        cm.on_output_description_changed(&output);
+        let (changed, params) = cm.current_preferred(&surface).unwrap();
+        assert_ne!(initial, changed);
+        assert_eq!(params.max_fall, Some(300));
+        cm.on_output_description_changed(&output);
+        assert_eq!(cm.current_preferred(&surface).unwrap().0, changed);
+
+        caps.min_luminance_nits = 0.01;
+        assert!(publish_output_hdr_profile(&output, Some(&caps)));
+        cm.on_output_description_changed(&output);
+        let (updated, params) = cm.current_preferred(&surface).unwrap();
+        assert_ne!(updated, changed);
+        assert_eq!(params.min_lum, Some(100));
+    }
+
     #[test]
     fn losing_an_hdr_output_restores_the_remaining_sdr_preference_immediately() {
         use crate::backend::wayland_udev::image_copy_capture::wire_test_client::test_output;

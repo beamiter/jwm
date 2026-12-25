@@ -242,39 +242,37 @@ they do depends on the backend:
 
 - **Wayland DRM/KMS:** a per-output presentation policy runs once per frame.
   `VRR_ENABLED` is asserted while a mapped fullscreen window *covers that
-  output* and cleared otherwise; VRR on a static desktop makes some panels
-  flicker, so it follows the content. It follows only the content: a cursor
-  moving over the game, an overlay, or a colour-delivery retry do not change
-  it, because each change costs a mode-size test buffer and a test commit and
-  is a visible refresh renegotiation on many panels.
+  output*. A session lock or a monitor lock suspends automatic VRR on
+  the affected heads. After unlock JWM follows the fullscreen client again.
+  Pointer movement, an ordinary overlay or a color delivery retry leave
+  the decision unchanged. Each transition needs a test buffer and commit
+  and can cause visible flicker on some panels.
 
-  It is programmed through Smithay's own `use_vrr`, only on connectors that
-  report VRR can change without a modeset, and only when the value differs
-  from the last one attempted — a driver that refuses a value is not asked
-  again until the wanted value changes. A toggle Smithay could satisfy only
-  through its modeset fallback is undone again and VRR control is withdrawn
-  from that output for the rest of the session: the probe said no modeset was
-  needed, the commit said otherwise, and a full modesetting commit per
-  fullscreen window is worse than no VRR at all. `get_wayland_status` reports
-  each output's capability under `outputs[].vrr`: `supported` comes from the
-  same probe that decides whether VRR is programmed at all, so it never
-  claims support the policy would then decline to use, and `current_enabled`
-  is the CRTC's `VRR_ENABLED` value. What `render_decisions.vrr` reports as
-  VRR-active is what the last `use_vrr` actually took rather than what it was
-  asked for.
+  JWM stages a change through Smithay's `use_vrr` on connectors that can
+  switch without a modeset. The driver first tests the change. If it needs
+  a modeset, JWM restores the previous value and withdraws VRR control on
+  that head. If the real framebuffer commit is rejected, JWM attempts to
+  restore the last confirmed value before retrying the frame. A rejected
+  setting is retried only when the request, mode or output lifetime changes.
 
-  VRR is not switched by hand over IPC: no command toggles or forces it, and
-  the only controls are `vrr_enabled` and the fullscreen content rule above.
-  The backend does keep a per-output override that the policy reads, so a
-  future control can latch a request instead of programming the hardware
-  directly (the next rendered frame would otherwise recompute VRR from content
-  and undo it), but nothing exposes it yet.
+  `get_wayland_status` reports `outputs[].vrr.supported` using the same
+  capability check. After a change, JWM waits for a matching page flip on
+  that output and reads back the CRTC's `VRR_ENABLED` property. This value
+  drives `current_enabled`, `render_decisions.vrr`, the HUD and the
+  wlr-output-management adaptive sync state. A missing read keeps the last
+  observation until another flip. Powered-off and disabled heads and an
+  inactive VT never count as active. The value reports the programmed
+  setting. Actual panel refresh intervals can still vary.
 
-  (Before this, VRR was written straight onto the CRTC property at output
-  init and by the backend's enable path, and never survived: Smithay
-  re-asserts its own cached VRR value in every atomic request it builds, so
-  the enable was undone by the very next page flip while the call reported
-  success.)
+  Use `vrr_enabled` to enable the fullscreen policy. The status fields
+  `min_refresh_hz` and `max_refresh_hz` reflect the configured FPS bounds.
+  They do not measure the panel's refresh range. Neither the class list
+  nor these bounds determines whether a fullscreen window requests VRR.
+
+  JWM exposes no manual IPC toggle. wlr-output-management reports the
+  applied adaptive sync state. A layout client should leave adaptive sync
+  unset. JWM accepts an explicit disabled value only as a no-op on a
+  confirmed fixed-rate connector. An explicit enable fails validation.
 
   `wayland_enable_tearing_control` (default true) publishes
   `wp_tearing_control_manager_v1`. Its double-buffered hints take effect on

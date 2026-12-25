@@ -148,6 +148,12 @@ pub fn params_from_edid(caps: &EdidHdrCapabilities) -> ParametricParams {
 
         // Surface-as-display: max_cll matches the display's peak.
         p.max_cll = Some(max_lum);
+        // CTA-861.3 uses zero for unknown MaxFALL. Omit an unknown value
+        // and mirror the connector's MaxCLL clamp on malformed EDIDs.
+        let max_fall = (caps.max_frame_average_nits.round() as u32).min(max_lum);
+        if max_fall > 0 {
+            p.max_fall = Some(max_fall);
+        }
     }
 
     p
@@ -199,6 +205,16 @@ mod tests {
         assert_eq!(p.mastering_primaries, Some(PRIMARIES_BT2020));
         assert_eq!(p.mastering_max_lum, Some(1000));
         assert_eq!(p.max_cll, Some(1000));
+    }
+
+    #[test]
+    fn edid_frame_average_is_omitted_if_unknown_and_bounded_by_the_peak() {
+        let mut panel = caps(true, false, true, 600.0, 0.05);
+        assert_eq!(params_from_edid(&panel).max_fall, None);
+        panel.max_frame_average_nits = 406.6;
+        assert_eq!(params_from_edid(&panel).max_fall, Some(407));
+        panel.max_frame_average_nits = 800.0;
+        assert_eq!(params_from_edid(&panel).max_fall, Some(600));
     }
 
     #[test]

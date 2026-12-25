@@ -23,6 +23,7 @@ pub struct OutputPowerData {
 }
 
 struct OutputPower {
+    name: String,
     on: bool,
     controls: Vec<Weak<ZwlrOutputPowerV1>>,
 }
@@ -41,7 +42,34 @@ pub(crate) struct OutputPowerState {
     pub(crate) pending: VecDeque<OutputPowerRequest>,
 }
 
+/// Check the live layout when consuming the queued request. A head can
+/// have been disabled after the client asked for power and before dispatch.
+/// Only output-management can bring that head back into the desktop.
+pub(crate) fn apply_mode_change(
+    before: bool,
+    on: bool,
+    disabled: bool,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    if on && disabled {
+        return Err("output is disabled by output management".into());
+    }
+    if before == on {
+        return Ok(false);
+    }
+    write()?;
+    Ok(true)
+}
+
 impl OutputPowerState {
+    /// The last confirmed power modes, including changes without a watcher.
+    /// Heads without a DPMS property never enter this table.
+    pub(crate) fn is_off(&self, name: &str) -> bool {
+        self.outputs
+            .values()
+            .any(|power| !power.on && power.name == name)
+    }
+
     pub(crate) fn sync(&mut self, modes: impl IntoIterator<Item = (Output, bool)>) -> bool {
         #[allow(
             clippy::mutable_key_type,
@@ -65,9 +93,11 @@ impl OutputPowerState {
             true
         });
         self.outputs.extend(modes.into_iter().map(|(output, on)| {
+            let name = output.name();
             (
                 output,
                 OutputPower {
+                    name,
                     on,
                     controls: Vec::new(),
                 },
@@ -449,6 +479,50 @@ mod tests {
             control_events(&mut watcher, watcher_control),
             [(MODE_EVENT, vec![0])]
         );
+    }
+
+    #[test]
+    fn queued_power_on_cannot_reenable_a_disabled_head() {
+        let mut server = Server::new();
+        let display = server.display.handle();
+        init_output_power_management(&display);
+        let head = test_output("DP-1");
+        let other = test_output("DP-2");
+        let _global = head.create_global::<JwmWaylandState>(&display);
+        server.state.outputs.extend([head.clone(), other.clone()]);
+        server
+            .state
+            .output_power
+            .sync([(head.clone(), false), (other, true)]);
+        let mut client = server.connect();
+        let manager = client.bind("zwlr_output_power_manager_v1", 1);
+        let output = client.bind("wl_output", 4);
+        let control = client.new_id();
+        client.request(manager, GET_OUTPUT_POWER, &[control, output]);
+        client.request(control, SET_MODE, &[1]);
+        server.roundtrip();
+        assert_eq!(
+            control_events(&mut client, control),
+            [(MODE_EVENT, vec![0])]
+        );
+
+        // A layout Apply wins even when the power request is already queued.
+        server.state.soft_disabled_outputs.insert(head.name());
+        let [(name, on)] = power_sets(&server).try_into().unwrap();
+        let request = server.state.output_power.pending.pop_front().unwrap();
+        let disabled = server.state.soft_disabled_outputs.contains(&name);
+        let changed = super::apply_mode_change(false, on, disabled, || panic!("unexpected write"));
+        assert!(changed.is_err());
+        assert!(server.state.output_power.fail(request));
+        server.roundtrip();
+        assert_eq!(
+            control_events(&mut client, control),
+            [(FAILED_EVENT, vec![])]
+        );
+        assert!(server.state.output_power.is_off("DP-1"));
+        assert!(!server.state.output_power.is_off("DP-2"));
+        assert!(!super::apply_mode_change(false, false, disabled, || panic!()).unwrap());
+        assert!(super::apply_mode_change(false, true, false, || Ok(())).unwrap());
     }
 
     #[test]

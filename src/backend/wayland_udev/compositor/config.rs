@@ -683,6 +683,13 @@ impl WaylandCompositor {
         self.system_ui.is_some()
     }
 
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn has_session_lock_ui(&self) -> bool {
+        self.system_ui
+            .as_deref()
+            .is_some_and(|ui| ui.locked && !ui.monitor_lock)
+    }
+
     /// Whether the window open/close animation drives window alpha, i.e. the
     /// fade machinery must run for it even when standalone `fading` is off.
     pub(crate) fn window_animation_uses_fade(&self) -> bool {

@@ -3,7 +3,7 @@
 JWM's Wayland/KMS backend composites in a normalized linear-sRGB working
 space and converts to each output's own profile at the end of the frame. HDR
 signalling — telling a display, through the kernel's `Colorspace` and
-`HDR_OUTPUT_METADATA` connector properties, that it is receiving PQ/BT.2020 —
+`HDR_OUTPUT_METADATA` connector properties, that it is receiving PQ or HLG in BT.2020 —
 is the last step of that pipeline and the one with the sharpest failure mode:
 signalling HDR over a frame the compositor encoded as sRGB is a whole-screen
 colorimetric error, not a subtle one.
@@ -28,10 +28,11 @@ cannot fix — an SDR panel, an incomplete scanout chain, a switch that is off.
 A refusal that is merely momentary (a toast on screen right now) does not
 fail the request; the latch is exactly what carries it across.
 
-The signal follows the *content* profile too: `advanced_color_management` must
-be on, because with it off clients are told the output is exact sRGB, and
-signalling HDR while advertising sRGB is the same lie in the other direction.
-It is gated by `JWM_COLOR_MANAGEMENT_ADVANCED=1`.
+Start the compositor with `JWM_COLOR_MANAGEMENT_ADVANCED=1`. Enable
+`kms_color_pipeline_offload` and the scene-linear render path in the
+configuration. These settings allow JWM to honour an explicit request.
+An EDID probe alone never enables HDR. The separate `hdr_enabled` setting
+controls post-processing.
 
 ## Why it might not be on
 
@@ -49,7 +50,7 @@ could ever honour, answer `Ok` to `set_hdr_metadata`, and count towards
 | --- | --- |
 | `scanout_chain_*` | The 10-bit format / plane / CRTC-stage / connector-property chain is incomplete. Five variants name which link; a sixth, `scanout_chain_cross_device`, exists for a multi-GPU delivery path that does not exist yet and is never reported today. |
 | `edid_lacks_hdr_profile` | The panel's EDID advertises neither PQ nor HLG, so there is no CTA-861.3 blob that would describe it. |
-| `connector_commit_rejected` | The driver refused the last signalling commit. Nothing changed on the hardware, so no frame is held; the request is dropped instead of retried, and a fresh `set_hdr_metadata … enabled: true` is the one way to ask again. Only an answer the driver actually gave counts: a commit that never reached one — `EACCES` because DRM master is held elsewhere across a VT switch, `EBUSY` racing a modeset, a device on its way out — leaves the request standing, and the next frame that owns the device asks again. |
+| `connector_commit_rejected` | The driver rejected the HDR assertion. JWM drops the request and needs a fresh enable to retry. A temporary loss of DRM master or a busy CRTC leaves the request pending. If a combined VRR and colour change fails, JWM first tries to restore the previous VRR setting and retry the colour change. |
 | `advanced_color_management_disabled` | Clients are being told this output is exact sRGB. |
 | `color_pipeline_offload_disabled` | `kms_color_pipeline_offload` or the scene-linear render path is off. |
 | `software_region_topology_unsupported` | Some participating output is scaled, rotated, or placed at a negative origin. The single global framebuffer has no per-output scale or transform stage, so the region planner rejects the *whole* layout — and with it the software route HDR needs. Set **every participating output**, including SDR neighbors, to scale `1.0`, normal transform and non-negative layout coordinates. Equal fractional scales are not enough. Then request HDR again: fixing the layout does not re-arm an intent dropped by the permanent refusal. |
@@ -103,17 +104,23 @@ rendered framebuffer: FB_ID, CRTC stages, Colorspace and HDR_OUTPUT_METADATA
 share one TEST_ONLY request and the identical real atomic request. A failed
 probe or real submission retains the previous framebuffer/color pairing.
 
-Each exact queued framebuffer's accepted, timestamped vblank publishes its
-observed output description. A newer desired generation does not suppress the
-older framebuffer that actually reached scanout, and the observation never
-overwrites the newer target. Its retry remains armed until that target presents.
-Staging preserves the previous confirmed presentation and queue identity. Surfaces already on the output then receive
-`wp_color_management_surface_feedback_v1.preferred_changed`, and bound output
-objects receive `image_description_changed`. Disabling the advanced policy
-changes the desired next frame; the confirmed HDR description persists until
-the matching SDR withdrawal presents. Replaced blob IDs stay owned through
-pending/cancelled frames and are released only after the newest desired generation presents;
-the current/retired/new allocation budget is 64 IDs per output.
+Each output keeps the effective HDR profile with its framebuffer. When only
+the EDID's HDR capabilities change, JWM keeps the existing output, its pending
+frame and the user's request. A change to PQ/HLG, mastering luminance or
+MaxFALL stages fresh connector metadata even while HDR stays enabled.
+If the EDID omits peak luminance, the connector and client description share
+the configured `hdr_peak_nits` rounded to whole nits. An unspecified MaxFALL
+remains unknown. If staging a replacement fails, JWM stages an SDR withdrawal
+and holds presentation if it cannot safely withdraw the old signal.
+
+The flip must match the output generation and queued submission, with a
+timestamp at or after queueing. Its framebuffer determines which profile
+clients see, even if a newer target is pending. Surfaces on that output
+receive `wp_color_management_surface_feedback_v1.preferred_changed` when their
+preference changes. Bound output objects receive `image_description_changed`.
+A later target stays pending until its own flip. Replaced blob IDs remain
+owned until that latest generation presents, with a budget of 64 IDs per
+output across current, retired and newly allocated blobs.
 
 A permanent refusal drops the request instead of paying for an HDR software
 route that cannot be delivered. Transient DRM ownership/resource errors retain
@@ -123,11 +130,12 @@ complete desired state, so no differently encoded framebuffer is presented
 under inherited HDR properties. DPMS writes remain ordered before dark-output
 teardown; a failed blank never strips the visible framebuffer's color chain.
 
-A latched request also survives a rebuild of the KMS state. A VT switch back
-and every connector hotplug construct fresh outputs; the request and any
-latched VRR override (backend-internal; no IPC command sets it yet) are
-carried across by output name, and a name that is gone says so in the log
-rather than vanishing.
+On a VT switch JWM suspends submissions and clears its active HDR claim.
+When the session returns, it resets inherited colour properties and checks
+the saved request against the current panel and frame. Surviving heads
+retain their requests during connector hotplug. A full KMS rebuild can
+restore HDR and VRR requests only for outputs with the same identifier and
+panel identity. A different monitor on a reused connector starts in SDR.
 
 ## What the reports mean
 
@@ -136,11 +144,11 @@ jwm-tool msg get_hdr_status
 jwm-tool wayland-status --json | jq '.color_delivery, .render_decisions.hdr'
 ```
 
-Everything HDR-related is reported from the *last successful presentation* —
-a page-flip or vblank that actually landed — never from configuration and
-never from an attempt. A failed commit does not overwrite the previous
-success; a DPMS or disable/enable cycle invalidates the old evidence rather
-than carrying it forward, and reports `null` until a replacement frame lands.
+Use `color_delivery.outputs[].last_success` to verify presentation. The
+latest EDID describes capabilities and can change before the next frame.
+A failed commit preserves the previous success on a live head. During a VT
+pause, DPMS off or soft disable, `participating` is false and `last_success`
+is null. A reactivated output needs a fresh confirmed frame.
 
 - `color_management.session_policy.hdr_active` — whether any output presented
   with HDR metadata.
@@ -151,9 +159,11 @@ than carrying it forward, and reports `null` until a replacement frame lands.
   would hide the feature on the hardware that supports it. An empty
   `hdr_enable_refusals` array means the backend has no gate of its own (X11,
   headless), which is **not** an availability claim.
-- Per-output `color_policy.selected_transfer_function` / `selected_primaries`
-  — the profile the display is being told *now*. Signalled outputs report
-  their EDID-derived profile; everything else reports sRGB.
+- Per-output `color_policy.selected_transfer_function` and
+  `selected_primaries` use the confirmed HDR frame on an active output,
+  with sRGB as the safe default. The `capability_*` fields reflect the
+  latest probe when advanced colour management is enabled. For example,
+  a PQ frame can still be visible while the next target is HLG.
 - `colorspace_signal` — `bt2020_rgb` while signalling, `default_sdr`
   otherwise. Both properties move in one request, so these cannot disagree.
 
@@ -169,8 +179,11 @@ than carrying it forward, and reports `null` until a replacement frame lands.
   request association and failure boundaries; surfaceless GLES pixel tests
   establish the software color/capture behavior. They do not certify a panel's
   interpretation of CTA-861.3 metadata or driver support for a physical chain.
-- **Asynchronous tearing remains unsupported.** The maintained extension adds
-  frame-bound color properties, not PAGE_FLIP_ASYNC.
+- The [optional asynchronous flip path](wayland/frame-pacing.md) requires
+  a stable direct primary. HDR frames use synchronous composition.
+- The software encoder uses the standard 10,000 cd/m² PQ scale. A change
+  to the peak in the static metadata does not recalibrate the tone curve
+  for that individual panel.
 - The local-only capture cues use an FP16 scratch copy and a second output
   delivery after capture. This preserves capture exclusion and keeps the
   persistent linear scene clean, at the cost of one extra copy/conversion on
@@ -185,14 +198,15 @@ than carrying it forward, and reports `null` until a replacement frame lands.
 ## Where it lives
 
 - `src/backend/udev_kms.rs` — `hdr_enable_refusal` (the policy),
-  `hdr_signalling_action` and `hdr_withdrawal_reaches_connector` (the control
+  `hdr_profile_action` and `hdr_withdrawal_reaches_connector` (the control
   loop), `hdr_scanout_chain_gap` (the 10-bit chain),
   `set_hdr_metadata_for_output` (staging), `frame_color_properties` (frame snapshot),
   `on_vblank` (confirmed publication),
   `carry_latched_intents` (surviving a rebuild).
 - `src/backend/wayland_udev/color_management.rs` —
-  `ColorManagerState::on_output_description_changed`, the client half of an
-  assert or withdrawal.
+  `publish_output_hdr_profile` and
+  `ColorManagerState::on_output_description_changed` publish the confirmed
+  profile to clients.
 - `src/backend/hdr_metadata.rs` — the CTA-861.3 static metadata blob.
 - `src/backend/edid.rs`, `src/backend/color_policy.rs` — EDID HDR capabilities
   and the image description they imply.
