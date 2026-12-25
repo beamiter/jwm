@@ -1078,3 +1078,147 @@ fn v4_rejects_same_name_replacement_root_even_with_copied_identity() {
     assert_eq!(fs::read(parent.0.join("old/a.md")).unwrap(), b"same");
     assert_eq!(fs::read(root.join("a.md")).unwrap(), b"same");
 }
+
+#[test]
+fn v4_revalidates_once_under_lock_after_verified_body() {
+    let root = Sandbox::new();
+    let identity = provision(&root.0, 1, 2);
+    let bytes = b"\xef\xbb\xbfexact\r\n";
+    fs::write(root.0.join("a.md"), bytes).unwrap();
+    let mut early = start_v4(&root.0, identity);
+    early.write(b"V");
+    assert_no_body(early);
+    let mut legacy = hello_v3(&root.0, identity);
+    legacy.write(b"LM");
+    assert_eq!(legacy.receive(), b'L');
+    manifest(&mut legacy);
+    legacy.write(b"V");
+    assert_no_body(legacy);
+
+    let mut session = start_v4(&root.0, identity);
+    session.write(b"M");
+    manifest(&mut session);
+    session.write(&body_request("a.md", bytes));
+    let mut frame = vec![0; 5 + bytes.len()];
+    session
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut frame)
+        .unwrap();
+    assert_eq!(&frame[5..], bytes);
+    session.write(b"V");
+    assert_eq!(session.receive(), b'V');
+    assert!(matches!(acquire(&root.0), Err(b'B')));
+    session.write(b"V");
+    assert_no_body(session);
+    drop(acquire(&root.0).unwrap());
+    assert_eq!(fs::read(root.0.join("a.md")).unwrap(), bytes);
+}
+
+#[test]
+fn publication_callback_requires_fresh_witness_not_matching_replacement_bytes() {
+    use jwm_knowledge::notes_sync::{
+        LocalRootWitness, ManifestEntry, NewNoteOutcome, NewNoteTarget, ReplicaIdentity,
+        ReplicaLock, decode_note_body, import_new_note,
+    };
+    use sha2::{Digest, Sha256};
+    use std::io;
+    for case in [
+        "unchanged",
+        "replace",
+        "disconnect",
+        "identity",
+        "late-create",
+    ] {
+        let destination = Sandbox::new();
+        let source = Sandbox::new();
+        let id = provision(&destination.0, 1, 2);
+        let remote = provision(&source.0, 3, 4);
+        let root = fs::File::open(&destination.0).unwrap();
+        // The smaller replica ID is always locked first.
+        let lock = ReplicaLock::try_acquire(&root).unwrap();
+        let name = "a.md";
+        let bytes = b"\xef\xbb\xbfsource\r\n";
+        fs::write(source.0.join(name), bytes).unwrap();
+        let mut session = start_v4(&source.0, remote);
+        session.write(b"M");
+        manifest(&mut session);
+        session.write(&body_request(name, bytes));
+        let mut frame = vec![0; 5 + bytes.len()];
+        session
+            .0
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut frame)
+            .unwrap();
+        let expected = ManifestEntry {
+            bytes: bytes.len() as u64,
+            digest: Sha256::digest(bytes).into(),
+        };
+        let body = decode_note_body(&frame, &expected).unwrap();
+        let target = NewNoteTarget {
+            path: &destination.0,
+            witness: LocalRootWitness::from_file(&root).unwrap(),
+            identity: ReplicaIdentity::decode(&id).unwrap(),
+            lock: &lock,
+        };
+        let result = import_new_note(target, name, &expected, body, || {
+            // The actual destination implementation has staged and synced
+            // its anonymous file when this callback is invoked.
+            assert!(!destination.0.join(name).exists());
+            match case {
+                "replace" => {
+                    fs::rename(source.0.join(name), source.0.join("old.md"))?;
+                    fs::write(source.0.join(name), bytes)?;
+                }
+                "disconnect" => {
+                    session.0.kill()?;
+                    session.0.wait()?;
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                "identity" => {
+                    provision(&source.0, 3, 5);
+                }
+                "late-create" => {
+                    fs::write(destination.0.join(name), b"external")?;
+                }
+                _ => {}
+            }
+            session.write(b"V");
+            let mut proof = [0; 1];
+            session.0.stdout.as_mut().unwrap().read_exact(&mut proof)?;
+            if proof != [b'V'] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        });
+        match case {
+            "unchanged" => {
+                assert_eq!(result.unwrap(), NewNoteOutcome::Published);
+                assert_eq!(fs::read(destination.0.join(name)).unwrap(), bytes);
+                session.write(b"Q");
+                assert!(session.0.wait().unwrap().success());
+            }
+            "late-create" => {
+                assert!(matches!(
+                    result,
+                    Err(jwm_knowledge::notes_sync::NewNoteError::Conflict)
+                ));
+                assert_eq!(fs::read(destination.0.join(name)).unwrap(), b"external");
+                session.write(b"Q");
+                assert!(session.0.wait().unwrap().success());
+            }
+            _ => {
+                assert!(result.is_err(), "{case}");
+                assert!(!destination.0.join(name).exists(), "{case}");
+                assert_eq!(fs::read_dir(&destination.0).unwrap().count(), 1);
+                assert!(!session.0.wait().unwrap().success());
+            }
+        }
+        assert_eq!(fs::read(source.0.join(name)).unwrap(), bytes);
+        drop(acquire(&source.0).unwrap());
+    }
+}

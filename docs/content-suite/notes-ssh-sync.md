@@ -322,9 +322,21 @@ requests outside the manifest or repeated body requests fail closed.
 The existing absolute 30-second session deadline also applies to the
 body write; a blocked reader cannot extend the lock indefinitely.
 
+After the complete body, a client may send one parameterless `V` to verify
+the source immediately before an explicitly selected local publication.
+The helper retains the exact readable descriptor, file version and locked
+root witness from the body read. It rereads at most the offered size plus
+one byte, checks the digest, name, single-link file version and root/replica
+binding before responding with one `V` byte. A different inode with the same
+bytes, changed metadata/content, disconnect, expired session, premature or
+repeated `V` is not a successful witness. It emits no additional note content,
+path or inode information. No other v4 endpoint is introduced.
+
 This is a one-note read boundary, not a write, acknowledgement or common
 base. The future apply coordinator must verify both identities/locks and
-repeat the source/draft eligibility check at publication. A readable
+use this fresh source witness plus draft eligibility in the final callback.
+This is only a point-in-time observation: an external editor may still
+change the source after the response; it cannot provide cross-host atomicity. A readable
 notebook does not imply support for safe anonymous publication on the
 destination filesystem. No fallback may overwrite or expose partial writes.
 

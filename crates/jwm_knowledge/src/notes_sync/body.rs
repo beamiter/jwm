@@ -1,6 +1,6 @@
 //! Read one offered note without publishing or acknowledging any write.
 use super::{
-    ManifestEntry, ReplicaLock,
+    LocalRootWitness, ManifestEntry, ReplicaLock,
     wire::{MAX_NOTE_BYTES, valid_leaf},
 };
 use jwm_content_core::FileVersion;
@@ -9,7 +9,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Read},
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt},
+    },
 };
 
 fn invalid() -> io::Error {
@@ -39,6 +42,79 @@ pub fn decode_note_body<'a>(frame: &'a [u8], expected: &ManifestEntry) -> io::Re
     Ok(body)
 }
 
+fn pin(root: &File, name: &str) -> io::Result<File> {
+    Ok(File::from(openat(
+        root,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?))
+}
+
+/// A private, session-bound witness of the exact inode/version that supplied
+/// the body. Keep its readable descriptor alive to prevent inode reuse.
+/// Never serialize local inode metadata or reopen a different file as success.
+pub struct OfferedNoteWitness {
+    root: LocalRootWitness,
+    name: String,
+    expected: ManifestEntry,
+    version: FileVersion,
+    file: File,
+}
+
+impl OfferedNoteWitness {
+    fn check_named(&self, root: &File, lock: &ReplicaLock) -> io::Result<()> {
+        if LocalRootWitness::from_file(root)? != self.root || !lock.matches_root(root)? {
+            return Err(invalid());
+        }
+        for metadata in [self.file.metadata()?, pin(root, &self.name)?.metadata()?] {
+            if !metadata.is_file()
+                || metadata.nlink() != 1
+                || FileVersion::from(&metadata) != self.version
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    /// Fresh exact read using the *same* descriptor/version. A replacement
+    /// with identical content is rejected. A successful observation does
+    /// not prevent an external edit after this check.
+    pub fn revalidate(
+        &self,
+        root: &File,
+        lock: &ReplicaLock,
+        mut checkpoint: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        checkpoint()?;
+        self.check_named(root, lock)?;
+        let mut hash = Sha256::new();
+        let mut count = 0;
+        let mut buffer = [0; 32 * 1024];
+        loop {
+            checkpoint()?;
+            let limit = (self.expected.bytes + 1 - count).min(buffer.len() as u64) as usize;
+            if limit == 0 {
+                return Err(invalid());
+            }
+            let n = self.file.read_at(&mut buffer[..limit], count)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+            count += n as u64;
+        }
+        if count != self.expected.bytes
+            || <super::NoteDigest>::from(hash.finalize()) != self.expected.digest
+        {
+            return Err(invalid());
+        }
+        checkpoint()?;
+        self.check_named(root, lock)
+    }
+}
+
 /// Read only a top-level offered visible note under the matching root lock.
 /// The caller must reauthorize the configured root and replica before and
 /// after this read. Exact content agreement is not proof of a common base.
@@ -48,20 +124,12 @@ pub fn read_offered_note(
     name: &str,
     expected: &ManifestEntry,
     mut checkpoint: impl FnMut() -> io::Result<()>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, OfferedNoteWitness)> {
     if !valid_leaf(name) || expected.bytes > MAX_NOTE_BYTES || !lock.matches_root(root)? {
         return Err(invalid());
     }
-    let pin = || -> io::Result<File> {
-        Ok(File::from(openat(
-            root,
-            name,
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?))
-    };
     checkpoint()?;
-    let pinned = pin()?;
+    let pinned = pin(root, name)?;
     let metadata = pinned.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() != expected.bytes {
         return Err(invalid());
@@ -87,12 +155,19 @@ pub fn read_offered_note(
     checkpoint()?;
     decode_note_body(&frame, expected)?;
     if FileVersion::from(&file.metadata()?) != version
-        || FileVersion::from(&pin()?.metadata()?) != version
+        || FileVersion::from(&pin(root, name)?.metadata()?) != version
         || !lock.matches_root(root)?
     {
         return Err(invalid());
     }
-    Ok(frame)
+    let witness = OfferedNoteWitness {
+        root: LocalRootWitness::from_file(root)?,
+        name: name.to_owned(),
+        expected: expected.clone(),
+        version,
+        file,
+    };
+    Ok((frame, witness))
 }
 
 #[cfg(test)]
@@ -135,8 +210,13 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        let frame = read_offered_note(&root, &lock, "a.md", &expected, || Ok(())).unwrap();
+        let (frame, witness) =
+            read_offered_note(&root, &lock, "a.md", &expected, || Ok(())).unwrap();
         assert_eq!(decode_note_body(&frame, &expected).unwrap(), bytes);
+        witness.revalidate(&root, &lock, || Ok(())).unwrap();
+        fs::rename(&path, fixture.0.join("after.md")).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(witness.revalidate(&root, &lock, || Ok(())).is_err());
         assert!(
             read_offered_note(&root, &lock, "a.md", &expected, || Err(
                 io::ErrorKind::Interrupted.into()

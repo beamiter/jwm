@@ -241,6 +241,7 @@ mod linux {
         let mut manifest_sent = false;
         let mut offer = None;
         let mut body_sent = false;
+        let mut body_witness: Option<jwm_knowledge::notes_sync::OfferedNoteWitness> = None;
         loop {
             match next_byte()? {
                 None | Some(b'Q') => return Ok(()),
@@ -285,11 +286,23 @@ mod linux {
                         return Err(invalid());
                     }
                     verify_binding()?;
-                    let frame = read_offered_note(root, &lock, &name, &expected, &mut checkpoint)?;
+                    let (frame, witness) =
+                        read_offered_note(root, &lock, &name, &expected, &mut checkpoint)?;
                     checkpoint()?;
                     verify_binding()?;
                     send_manifest(&frame)?;
                     body_sent = true;
+                    body_witness = Some(witness);
+                }
+                Some(b'V') if version == 4 && body_witness.is_some() => {
+                    // One fresh verification of the exact source already
+                    // transmitted; no path, second body or writable command.
+                    let witness = body_witness.take().expect("checked witness");
+                    verify_binding()?;
+                    witness.revalidate(root, &lock, &mut checkpoint)?;
+                    checkpoint()?;
+                    verify_binding()?;
+                    send_manifest(b"V")?;
                 }
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             }

@@ -19,7 +19,7 @@ pub use root::{LocalRootWitness, open_notebook_root};
 #[cfg(all(target_os = "linux", feature = "local"))]
 mod body;
 #[cfg(all(target_os = "linux", feature = "local"))]
-pub use body::{decode_note_body, read_offered_note};
+pub use body::{OfferedNoteWitness, decode_note_body, read_offered_note};
 
 #[cfg(all(target_os = "linux", feature = "local"))]
 mod import;
