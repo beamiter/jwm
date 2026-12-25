@@ -91,6 +91,9 @@ pub(super) struct VrrApplyRecord {
     applied: bool,
     /// Value to restore if the pending synchronous submission is rejected.
     change_from: Option<bool>,
+    /// Smithay still holds the refused bit if testing its replacement
+    /// failed. Keep this separate from a new policy change or an armed flip.
+    pending_rollback: Option<bool>,
     /// VRR_ENABLED sent with the last accepted atomic request. A driver
     /// can leave a different value programmed after an HDR transition.
     submitted: bool,
@@ -143,7 +146,7 @@ impl VrrApplyRecord {
     /// A cached bit that differs from the last observation may change
     /// the CRTC on a natural flip. Do not schedule a frame for it.
     pub(super) fn requires_sync_submission(&self) -> bool {
-        self.needs_frame() || self.submitted != self.applied
+        self.needs_frame() || self.pending_rollback.is_some() || self.submitted != self.applied
     }
 
     /// An output-management echo can only preserve an explicit override
@@ -184,6 +187,7 @@ impl VrrApplyRecord {
         if requested != *current || self.rejected || mismatch {
             self.attempt = None;
             self.rejected = false;
+            self.pending_rollback = None;
             *current = requested;
         }
         Ok(())
@@ -230,6 +234,7 @@ impl VrrApplyRecord {
         self.attempt = Some(want);
         self.rejected = staged_from.is_none();
         if let Some(previous) = staged_from {
+            self.pending_rollback = None;
             // A completed read outranks a disagreeing cache. If the last
             // read was missed and this reverses the pending bit, restore
             // the previous bit on rejection without reporting it as seen.
@@ -249,6 +254,7 @@ impl VrrApplyRecord {
     pub(super) fn new_mode(&mut self) {
         self.attempt = None;
         self.rejected = false;
+        self.pending_rollback = None;
         self.verify = true;
     }
 
@@ -274,6 +280,16 @@ impl VrrApplyRecord {
         Some(previous)
     }
 
+    /// A failed TEST_ONLY restore leaves the next submission ambiguous.
+    /// Only the output's existing retry deadline may retry the restore.
+    pub(super) fn pending_rollback(&self) -> Option<bool> {
+        self.pending_rollback
+    }
+
+    pub(super) fn rollback_staged(&mut self, previous: bool, staged: bool) {
+        self.pending_rollback = (!staged).then_some(previous);
+    }
+
     /// Even an ordinary atomic page flip reasserts Smithay's cached VRR bit.
     /// After a mismatch, the next accepted request may change VRR again.
     /// Sample the cache on transitions only. Once the readback agrees, the
@@ -284,6 +300,13 @@ impl VrrApplyRecord {
         if self.verify || self.submitted != self.applied {
             self.submitted = cached();
             self.verify |= self.submitted != self.applied;
+        }
+        // A blocked rollback must not hold up an otherwise valid frame.
+        // The driver may have accepted the original target on this retry.
+        // In that case, defer the verdict to the matching flip's readback.
+        if self.pending_rollback.take().is_some() && self.attempt == Some(self.submitted) {
+            self.rejected = false;
+            self.verify = true;
         }
     }
 
@@ -620,6 +643,85 @@ mod tests {
             assert_eq!(vrr.confirmed_override(policy, true, true), policy);
             assert!(!vrr.needs_frame());
         }
+    }
+
+    #[test]
+    fn blocked_rollback_stays_local_until_the_replacement_is_staged() {
+        for target in [false, true] {
+            for reassert in [false, true] {
+                let mut vrr = VrrApplyRecord::new(!target);
+                vrr.record(target, Some(!target));
+                if reassert {
+                    vrr.committed(true, || target);
+                    vrr.presented(true, || Some(!target));
+                }
+                assert_eq!(vrr.queue_rejected(true), Some(!target));
+                vrr.rollback_staged(!target, false);
+                for definitive in [false, true, true] {
+                    // No immediate retest or self-scheduled frame. An actual
+                    // retry can still deliver the scene synchronously.
+                    assert_eq!(vrr.queue_rejected(definitive), None);
+                    assert_eq!(vrr.pending_rollback(), Some(!target));
+                    assert!(vrr.requires_sync_submission());
+                    assert!(!vrr.needs_frame() && !vrr.should_attempt(target));
+                }
+                vrr.rollback_staged(!target, true);
+                assert_eq!(vrr.pending_rollback(), None);
+                assert!(!vrr.confirmed_fixed() && !vrr.confirmed_adaptive());
+                vrr.committed(false, || !target);
+                vrr.presented(true, || Some(!target));
+                assert_eq!(vrr.confirmed_fixed(), target);
+                assert_eq!(vrr.confirmed_adaptive(), !target);
+                assert_eq!(
+                    vrr.control_status(Some(target), true, true).state,
+                    VrrControlState::Rejected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_original_value_after_blocked_rollback_needs_a_matching_readback() {
+        for observed in [false, true] {
+            let mut vrr = VrrApplyRecord::new(false);
+            vrr.record(true, Some(false));
+            assert_eq!(vrr.queue_rejected(true), Some(false));
+            vrr.rollback_staged(false, false);
+            vrr.committed(false, || true);
+            assert_eq!(vrr.pending_rollback(), None);
+            vrr.presented(false, || panic!("stale replacement"));
+            assert_eq!(
+                vrr.control_status(Some(true), true, true).state,
+                VrrControlState::AwaitingReadback
+            );
+            vrr.presented(true, || Some(observed));
+            assert_eq!(
+                vrr.control_status(Some(true), true, true).state,
+                if observed {
+                    VrrControlState::Confirmed
+                } else {
+                    VrrControlState::Mismatch
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_mode_or_explicit_policy_supersedes_a_blocked_rollback() {
+        let mut vrr = VrrApplyRecord::new(false);
+        vrr.record(true, Some(false));
+        assert_eq!(vrr.queue_rejected(true), Some(false));
+        vrr.rollback_staged(false, false);
+        for mode in [VrrMode::Auto, VrrMode::On, VrrMode::Off] {
+            let mut next = vrr;
+            let mut requested = Some(true);
+            next.request(&mut requested, mode, true).unwrap();
+            assert_eq!(next.pending_rollback(), None);
+            assert!(next.should_attempt(true) && next.should_attempt(false));
+        }
+        vrr.new_mode();
+        assert_eq!(vrr.pending_rollback(), None);
+        assert!(vrr.should_attempt(true));
     }
 
     #[test]

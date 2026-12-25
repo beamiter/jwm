@@ -57,6 +57,10 @@ flip leaves the period unknown. The scheduler's retry interval never
 substitutes for missing mode information. Ordinary and resize-related
 `wl_surface.frame` callbacks use the same monotonic millisecond clock,
 including when outputs finish in a different order from submission.
+Each submitted output remembers the last pending frame callback for each
+surface. A late flip can complete only requests through that callback.
+Once another head has completed it, the old flip leaves newer requests
+alone, even if the client has reused the callback's protocol ID.
 
 A fullscreen client can bypass the desktop on its first frame. If the
 compositor already holds the client's feedback but has no record of
@@ -146,7 +150,10 @@ property read.
 
 While the cached bit differs, JWM uses synchronous flips. If the driver
 refuses a flip that would reassert the requested bit, JWM tries the last
-verified CRTC value once. That refusal alone cannot invalidate an already
+verified CRTC value. If even the rollback test fails, JWM retries that
+test once per output retry deadline and still attempts the scene. The
+driver may accept the original setting on a later submission. JWM checks
+the value on the matching flip. A pending rollback cannot invalidate a
 working PRIME import, producer fence or HDR setup. A busy CRTC retains
 the request. After a rollback, reissue the VRR command to try again.
 
@@ -222,6 +229,12 @@ own release point until its last reader retires. If event registration
 fails, JWM keeps the transaction blocked and polls the acquire point with
 backoff. A lost flip keeps both buffers pinned until replacement or reset.
 See [output diagnostics](../output-layout.md) for the synchronization values.
+
+A refresh-only switch on an idle secondary clears the old direct scanout
+observation. If a confirmed fullscreen client was scanning out before
+the switch, the first verified composited repaint can trigger one fresh
+eligibility check. A static client need not submit another buffer for this
+check. A resolution change or another unverified replacement cancels it.
 
 On first map, the compositor may have reserved presentation feedback
 before a fullscreen client takes over the primary plane. The direct flip

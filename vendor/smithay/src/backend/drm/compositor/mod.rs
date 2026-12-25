@@ -568,6 +568,8 @@ impl<B: Buffer, F: Framebuffer> Clone for PlaneState<B, F> {
 #[derive(Debug)]
 struct FrameState<B: Buffer, F: Framebuffer> {
     planes: SmallVec<[(plane::Handle, PlaneState<B, F>); 10]>,
+    // Exported on the producer DRM device, scoped to this primary attachment.
+    client_fence: Option<OwnedFd>,
 }
 
 impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
@@ -644,7 +646,10 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                 .map(|info| (info.handle, PlaneState::default())),
         );
 
-        FrameState { planes: tmp }
+        FrameState {
+            planes: tmp,
+            client_fence: None,
+        }
     }
 }
 
@@ -798,6 +803,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
             }
         }
 
+        let client_fence = self.client_fence.as_ref().map(AsFd::as_fd);
         self.planes
             .iter_mut()
             .filter(move |(handle, state)| {
@@ -835,11 +841,14 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                     transform: config.properties.transform,
                     damage_clips: config.damage_clips.as_ref().map(|d| d.blob()),
                     fb: *config.buffer.as_ref(),
-                    fence: config
-                        .sync
-                        .as_ref()
-                        .filter(|_| supports_fencing)
-                        .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd())),
+                    fence: match client_fence {
+                        Some(fd) if *handle == surface.plane() => Some(fd),
+                        _ => config
+                            .sync
+                            .as_ref()
+                            .filter(|_| supports_fencing)
+                            .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd())),
+                    },
                 }),
             })
     }
@@ -1012,6 +1021,77 @@ enum PreparedFrameKind {
     Partial,
 }
 
+struct InputFences {
+    supports_fencing: bool,
+    supports_client_fencing: bool,
+    signaled_fence: Option<Arc<OwnedFd>>,
+}
+
+impl InputFences {
+    fn probe(surface: &DrmSurface) -> Result<Self, DrmError> {
+        let driver = surface.get_driver().map_err(|source| {
+            DrmError::Access(AccessError {
+                errmsg: "Failed to query drm driver",
+                dev: surface.dev_path(),
+                source,
+            })
+        })?;
+        // https://github.com/NVIDIA/open-gpu-kernel-modules/issues/622
+        let is_nvidia = driver.name().to_string_lossy().to_lowercase().contains("nvidia")
+            || driver
+                .description()
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("nvidia");
+
+        // Only the producer needs a syncobj for the client's sync_file.
+        // Keep the existing swapchain and synthetic fence requirements.
+        let supports_client_fencing = !surface.is_legacy()
+            && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3))
+            && plane_has_property(surface, surface.plane(), "IN_FENCE_FD")?;
+        let supports_fencing = supports_client_fencing
+            && surface
+                .get_driver_capability(DriverCapability::SyncObj)
+                .map(|val| val != 0)
+                .map_err(|source| {
+                    DrmError::Access(AccessError {
+                        errmsg: "Failed to query driver capability",
+                        dev: surface.dev_path(),
+                        source,
+                    })
+                })?;
+        let signaled_fence = if supports_fencing {
+            let result = surface.create_syncobj(true).and_then(|syncobj| {
+                let fd = surface.syncobj_to_fd(syncobj, true);
+                let _ = surface.destroy_syncobj(syncobj);
+                fd
+            });
+            result
+                .inspect_err(|err| warn!(?err, "failed to create signaled fence"))
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
+        Ok(Self {
+            supports_fencing,
+            supports_client_fencing,
+            signaled_fence,
+        })
+    }
+}
+
+fn input_fence_refused(error: &DrmError) -> bool {
+    match error {
+        DrmError::TestFailed(_) => true,
+        DrmError::Access(err) => matches!(
+            err.source.raw_os_error(),
+            Some(libc::EINVAL | libc::ERANGE | libc::ENOSPC | libc::EOPNOTSUPP)
+        ),
+        _ => false,
+    }
+}
+
 fn frame_color_properties_fit(kind: PreparedFrameKind, empty: bool, has_properties: bool) -> bool {
     !empty && (!has_properties || kind == PreparedFrameKind::Full)
 }
@@ -1088,6 +1168,7 @@ where
     primary_plane_element_id: Id,
     primary_plane_damage_bag: DamageBag<i32, BufferCoords>,
     supports_fencing: bool,
+    supports_client_fencing: bool,
     reset_pending: bool,
     signaled_fence: Option<Arc<OwnedFd>>,
 
@@ -1156,24 +1237,6 @@ where
         cursor_size: Size<u32, BufferCoords>,
         gbm: Option<GbmDevice<G>>,
     ) -> FrameResult<Self, A, F> {
-        let signaled_fence = match surface.create_syncobj(true) {
-            Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
-                Ok(signaled_fence) => {
-                    let _ = surface.destroy_syncobj(signaled_syncobj);
-                    Some(Arc::new(signaled_fence))
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "failed to export signaled syncobj");
-                    let _ = surface.destroy_syncobj(signaled_syncobj);
-                    None
-                }
-            },
-            Err(err) => {
-                tracing::warn!(?err, "failed to create signaled syncobj");
-                None
-            }
-        };
-
         let span = info_span!(
             parent: None,
             "drm_compositor",
@@ -1202,37 +1265,13 @@ where
             .overlay
             .sort_by_key(|p| std::cmp::Reverse(p.zpos.unwrap_or_default()));
 
-        let driver = surface.get_driver().map_err(|err| {
-            FrameError::DrmError(DrmError::Access(AccessError {
-                errmsg: "Failed to query drm driver",
-                dev: surface.dev_path(),
-                source: err,
-            }))
-        })?;
-        // `IN_FENCE_FD` makes commit fail on Nvidia driver
-        // https://github.com/NVIDIA/open-gpu-kernel-modules/issues/622
-        let is_nvidia = driver.name().to_string_lossy().to_lowercase().contains("nvidia")
-            || driver
-                .description()
-                .to_string_lossy()
-                .to_lowercase()
-                .contains("nvidia");
-
         let cursor_size = Size::from((cursor_size.w as i32, cursor_size.h as i32));
         let damage_tracker = OutputDamageTracker::from_mode_source(output_mode_source.clone());
-        let supports_fencing = !surface.is_legacy()
-            && surface
-                .get_driver_capability(DriverCapability::SyncObj)
-                .map(|val| val != 0)
-                .map_err(|err| {
-                    FrameError::DrmError(DrmError::Access(AccessError {
-                        errmsg: "Failed to query driver capability",
-                        dev: surface.dev_path(),
-                        source: err,
-                    }))
-                })?
-            && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
-            && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
+        let InputFences {
+            supports_fencing,
+            supports_client_fencing,
+            signaled_fence,
+        } = InputFences::probe(&surface)?;
 
         let mut framebuffer_exporter = framebuffer_exporter;
         let mut fallback = framebuffer_exporter.swapchain_fallback();
@@ -1312,6 +1351,7 @@ where
                         opaque_regions: Vec::new(),
                         element_opaque_regions_workhouse: Vec::new(),
                         supports_fencing,
+                        supports_client_fencing,
                         debug_flags: DebugFlags::empty(),
                         span,
                     };
@@ -1357,24 +1397,6 @@ where
         cursor_size: Size<u32, BufferCoords>,
         gbm: Option<GbmDevice<G>>,
     ) -> FrameResult<Self, A, F> {
-        let signaled_fence = match surface.create_syncobj(true) {
-            Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
-                Ok(signaled_fence) => {
-                    let _ = surface.destroy_syncobj(signaled_syncobj);
-                    Some(Arc::new(signaled_fence))
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "failed to export signaled syncobj");
-                    let _ = surface.destroy_syncobj(signaled_syncobj);
-                    None
-                }
-            },
-            Err(err) => {
-                tracing::warn!(?err, "failed to create signaled syncobj");
-                None
-            }
-        };
-
         let span = info_span!(
             parent: None,
             "drm_compositor",
@@ -1401,37 +1423,13 @@ where
             .overlay
             .sort_by_key(|p| std::cmp::Reverse(p.zpos.unwrap_or_default()));
 
-        let driver = surface.get_driver().map_err(|err| {
-            FrameError::DrmError(DrmError::Access(AccessError {
-                errmsg: "Failed to query drm driver",
-                dev: surface.dev_path(),
-                source: err,
-            }))
-        })?;
-        // `IN_FENCE_FD` makes commit fail on Nvidia driver
-        // https://github.com/NVIDIA/open-gpu-kernel-modules/issues/622
-        let is_nvidia = driver.name().to_string_lossy().to_lowercase().contains("nvidia")
-            || driver
-                .description()
-                .to_string_lossy()
-                .to_lowercase()
-                .contains("nvidia");
-
         let cursor_size = Size::from((cursor_size.w as i32, cursor_size.h as i32));
         let damage_tracker = OutputDamageTracker::from_mode_source(output_mode_source.clone());
-        let supports_fencing = !surface.is_legacy()
-            && surface
-                .get_driver_capability(DriverCapability::SyncObj)
-                .map(|val| val != 0)
-                .map_err(|err| {
-                    FrameError::DrmError(DrmError::Access(AccessError {
-                        errmsg: "Failed to query driver capability",
-                        dev: surface.dev_path(),
-                        source: err,
-                    }))
-                })?
-            && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
-            && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
+        let InputFences {
+            supports_fencing,
+            supports_client_fencing,
+            signaled_fence,
+        } = InputFences::probe(&surface)?;
 
         let (swapchain, is_opaque) = Self::test_format(
             &surface,
@@ -1495,6 +1493,7 @@ where
             opaque_regions: Vec::new(),
             element_opaque_regions_workhouse: Vec::new(),
             supports_fencing,
+            supports_client_fencing,
             debug_flags: DebugFlags::empty(),
             span,
         };
@@ -2541,6 +2540,31 @@ where
         self.queue_frame_with_properties(user_data, Vec::new())
     }
 
+    /// Prefer the explicit acquire fence of the prepared Wayland primary
+    /// over a synthetic signaled fence. This is for a lone imported primary
+    /// whose acquire blocker has already completed. It does not replace the
+    /// blocker or permit sampling an unready client buffer.
+    pub fn prepare_client_fence(&mut self) {
+        use crate::backend::renderer::sync::Fence as _;
+
+        let primary = self.surface.plane();
+        if self.supports_client_fencing
+            && let Some(next) = self.next_frame.as_mut()
+            && next
+                .frame
+                .planes
+                .iter()
+                .all(|(p, state)| *p == primary || state.config.is_none())
+            && let Some(state) = next.frame.plane_state(primary)
+            && !state.skip
+            && let Some(ScanoutBuffer::Wayland(buffer)) = state.buffer().map(|b| &b.buffer)
+            && let Some(point) = buffer.acquire_point()
+            && point.is_signaled()
+        {
+            next.frame.client_fence = point.export_sync_file().ok();
+        }
+    }
+
     /// Queue color properties owned by this exact prepared framebuffer. They
     /// travel with the queued frame even when another frame is pending, and
     /// are discarded together on replacement or failure.
@@ -2653,17 +2677,9 @@ where
         // frame retry path. A rejected input fence must not strand a CRTC
         // before its first flip. Only retry a lone swapchain primary, with
         // the same storage and a completed rendering sync point.
-        let refused = match &flip {
-            Err(DrmError::TestFailed(_)) => true,
-            Err(DrmError::Access(err)) => matches!(
-                err.source.raw_os_error(),
-                Some(libc::EINVAL | libc::ERANGE | libc::ENOSPC | libc::EOPNOTSUPP)
-            ),
-            _ => false,
-        };
         let primary = self.surface.plane();
         if self.supports_fencing
-            && refused
+            && flip.as_ref().is_err_and(input_fence_refused)
             && prepared_frame
                 .frame
                 .planes
@@ -2726,35 +2742,44 @@ where
         // still uses NONBLOCK, while commit() waits for the modeset to finish.
         let needs_commit = !properties.is_empty() || self.surface.commit_pending();
         let blocking_atomic = needs_commit && !self.surface.is_legacy();
-        let flip = if !properties.is_empty() {
-            self.surface
-                .commit_with_properties(
-                    prepared_frame
-                        .frame
-                        .build_planes(&self.surface, self.supports_fencing, false),
-                    true,
-                    &properties,
+        let submit = |frame: &mut CompositorFrameState<A, F>| {
+            if !properties.is_empty() {
+                self.surface
+                    .commit_with_properties(
+                        frame.build_planes(&self.surface, self.supports_fencing, false),
+                        true,
+                        &properties,
+                    )
+                    .map(|_| FrameSubmission::Synchronous)
+            } else if needs_commit {
+                frame
+                    .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
+                    .map(|_| FrameSubmission::Synchronous)
+            } else {
+                let try_async = prefer_async
+                    && allow_partial_update
+                    && !self.reset_pending
+                    && frame.async_replacement(&self.current_frame, self.surface.plane());
+                frame.page_flip(
+                    &self.surface,
+                    self.supports_fencing,
+                    allow_partial_update,
+                    try_async,
                 )
-                .map(|_| FrameSubmission::Synchronous)
-        } else if needs_commit {
-            prepared_frame
-                .frame
-                .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
-                .map(|_| FrameSubmission::Synchronous)
-        } else {
-            let try_async = prefer_async
-                && allow_partial_update
-                && !self.reset_pending
-                && prepared_frame
-                    .frame
-                    .async_replacement(&self.current_frame, self.surface.plane());
-            prepared_frame.frame.page_flip(
-                &self.surface,
-                self.supports_fencing,
-                allow_partial_update,
-                try_async,
-            )
+            }
         };
+        let mut flip = submit(&mut prepared_frame.frame);
+        // No ioctl succeeded yet. Keep the same framebuffer, properties
+        // and feedback. A completed acquire permits one retry with the
+        // original sync policy before handle_flip blacklists the element.
+        if flip.as_ref().is_err_and(input_fence_refused) && prepared_frame.frame.client_fence.take().is_some()
+        {
+            flip = submit(&mut prepared_frame.frame);
+            if flip.is_ok() {
+                self.supports_client_fencing = false;
+                warn!("CRTC {:?} refused the client acquire fence", self.crtc());
+            }
+        }
 
         let res = self.handle_flip(&prepared_frame, flip);
 
@@ -3026,6 +3051,12 @@ where
             (ScanoutBuffer::Swapchain(_), DrmFramebuffer::Exporter(fb)) => Some(fb),
             _ => None,
         }
+    }
+
+    /// Whether the current frame was accepted with the primary client's
+    /// own acquire sync_file. Excludes synthetic fences and queued frames.
+    pub fn current_client_fence(&self) -> bool {
+        self.current_frame.client_fence.is_some()
     }
 
     /// Return the active primary plane's Wayland framebuffer. Never include

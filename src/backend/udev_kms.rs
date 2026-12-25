@@ -13,7 +13,7 @@ mod kms_pacing;
 pub(super) use kms_pacing::{AnimationClock, Pacing};
 #[path = "kms_scanout.rs"]
 mod kms_scanout;
-use kms_scanout::{ScanoutAllocator, ScanoutExporter};
+use kms_scanout::{PrimeSync, ScanoutAllocator, ScanoutExporter};
 #[path = "kms_vrr.rs"]
 mod kms_vrr;
 use kms_vrr::{VrrApplyRecord, VrrCapability, VrrProbe};
@@ -65,7 +65,7 @@ use smithay::backend::session::Session;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::desktop::layer_map_for_output;
 use smithay::desktop::space::SurfaceTree;
-use smithay::desktop::utils::send_frames_surface_tree;
+use smithay::desktop::utils::send_frames_surface_tree_with_limit;
 use smithay::output::{Mode as WlMode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::channel::Sender;
 use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
@@ -350,6 +350,7 @@ struct KmsOutputState {
 
     send_frame_callbacks: bool,
     frame_callback_roots: Vec<WlSurface>,
+    frame_callback_cutoff: FrameCallbackCutoff,
     frame_callback_throttle: Option<std::time::Duration>,
     frame_callback_visible: HashSet<wayland_server::Weak<WlSurface>>,
 
@@ -585,9 +586,18 @@ impl KmsOutputState {
     /// the rollback fails, this refusal alone cannot implicate PRIME or HDR.
     fn rollback_rejected_vrr(&mut self, definitive: bool) -> bool {
         let Some(previous) = self.vrr.queue_rejected(definitive) else {
-            return false;
+            // A failed rollback test leaves the same refused bit in the
+            // next queue. It still cannot establish a storage/color fault.
+            return definitive && self.vrr.pending_rollback().is_some();
         };
-        match self.drm_output.with_compositor(|c| c.use_vrr(previous)) {
+        self.stage_vrr_rollback(previous);
+        true
+    }
+
+    fn stage_vrr_rollback(&mut self, previous: bool) {
+        let result = self.drm_output.with_compositor(|c| c.use_vrr(previous));
+        self.vrr.rollback_staged(previous, result.is_ok());
+        match result {
             Ok(()) => {
                 log::warn!(
                     "[kms] rejected VRR change on {}, restored {previous}",
@@ -601,7 +611,6 @@ impl KmsOutputState {
                 );
             }
         }
-        true
     }
 
     fn vrr_committed(&mut self, reprogrammed: bool) {
@@ -656,6 +665,14 @@ impl KmsOutputState {
     /// Re-derive the frame-callback throttle and the refresh interval after
     /// the CRTC switched to `mode`.
     fn adopt_mode_timing(&mut self, mode: WlMode) {
+        // use_mode changed the pending DRM mode. The old wl_output mode
+        // remains published until configure_output changes it below.
+        let recheck_direct = self.cross_device
+            && !self.dpms_off
+            && !self.frame_pending
+            && self.stable_sdr()
+            && refresh_only_change(self.output.current_mode(), mode);
+        self.drm_mode_uncertain = false;
         let (throttle, refresh_interval) = refresh_timing_for_mode(mode);
         self.frame_callback_throttle = throttle;
         self.refresh_interval = refresh_interval;
@@ -672,7 +689,7 @@ impl KmsOutputState {
         self.redraw.retry = Default::default();
         self.desktop_damage.invalidate();
         self.scanout = None;
-        self.confirmed_scanout.invalidate();
+        self.confirmed_scanout.modeset(recheck_direct);
         self.decision = Default::default();
     }
 
@@ -697,7 +714,9 @@ impl KmsOutputState {
             .and_then(|frame| frame.scanout_window);
         self.color_delivery_observation_uncertain = true;
         self.presentation_uncertain = true;
-        self.invalidate_unobserved_frame(timed_out_window);
+        self.confirmed_scanout
+            .invalidate_for_recovery(timed_out_window);
+        self.invalidate_unobserved_frame();
     }
 
     /// Some drivers deliver the last pre-enable vblank during a modeset.
@@ -735,27 +754,34 @@ impl KmsOutputState {
         }) {
             return false;
         }
-        self.invalidate_unobserved_frame(None);
+        self.confirmed_scanout.retire_blocking();
+        self.invalidate_unobserved_frame();
         // Static and direct-primary scenes also need a real replacement.
         self.drm_output.prepare_color_transition();
         true
     }
 
-    fn invalidate_unobserved_frame(&mut self, timed_out_window: Option<u64>) {
+    fn invalidate_unobserved_frame(&mut self) {
         self.redraw.deferred = false;
         self.desktop_damage.invalidate();
         self.scanout = None;
-        self.confirmed_scanout
-            .invalidate_for_recovery(timed_out_window);
         self.decision = Default::default();
         self.storage_confirmed = false;
         self.frame_pending = false;
         self.frame_pending_since = None;
         self.frame_pending_boundary = None;
         self.presentation_submission = None;
+        self.clear_frame_callbacks();
         self.frame_pending_lock_epoch = None;
         self.color_delivery_retry_required = true;
         self.color_delivery.invalidate();
+    }
+
+    fn clear_frame_callbacks(&mut self) {
+        self.send_frame_callbacks = false;
+        self.frame_callback_roots.clear();
+        self.frame_callback_visible.clear();
+        self.frame_callback_cutoff.last.clear();
     }
 }
 
@@ -885,6 +911,12 @@ fn plan_output_configuration_replay<'a>(
             (replay != OutputConfigurationReplay::default()).then_some((*name, replay))
         })
         .collect()
+}
+
+fn refresh_only_change(previous: Option<WlMode>, mode: WlMode) -> bool {
+    previous.is_some_and(|old| {
+        old.size == mode.size && old.refresh > 0 && mode.refresh > 0 && old.refresh != mode.refresh
+    })
 }
 
 /// Frame-callback throttle and presentation refresh interval for one mode.
@@ -2813,7 +2845,7 @@ struct QueuedFrameData {
     /// Actual client plane assignment for this specific framebuffer.
     scanout_window: Option<u64>,
     scanout_fallback: Option<&'static str>,
-    scanout_sync: Option<&'static str>,
+    scanout_sync: Option<PrimeSync>,
     presentation: Option<PresentationBatch<PresentationFeedbackCallback>>,
     presentation_generation: Option<u64>,
     color_transaction: Option<FrameColorTransaction>,
@@ -3326,7 +3358,7 @@ fn imported_primary_format(
     elements: &[KmsRenderElement],
     surface: &WlSurface,
     node: Option<DrmNode>,
-) -> Option<(Fourcc, &'static str)> {
+) -> Option<(Fourcc, PrimeSync)> {
     use smithay::backend::allocator::Buffer as _;
     let node = node?;
     let id = Id::from_wayland_resource(surface);
@@ -3339,9 +3371,9 @@ fn imported_primary_format(
         dmabuf.set_node(node);
     }
     let sync = if buffer.acquire_point().is_some() {
-        "client_acquire"
+        PrimeSync::ClientAcquire
     } else {
-        "client_implicit"
+        PrimeSync::ClientImplicit
     };
     (dmabuf.node() == Some(node)).then(|| (dmabuf.format().code, sync))
 }
@@ -4266,6 +4298,71 @@ fn take_rendered_presentation_callbacks(
     sampled
 }
 
+/// A surface may span outputs with independent flip timelines. Leave callbacks
+/// in its committed state so any eligible head can complete them, but remember
+/// the last request seen by each submission. A count alone would let a late
+/// flip consume a newer commit after another head already drained the old one.
+#[derive(Default)]
+struct FrameCallbackCutoff {
+    last: std::collections::HashMap<
+        wayland_server::backend::ObjectId,
+        wayland_server::backend::ObjectId,
+    >,
+}
+
+impl FrameCallbackCutoff {
+    fn capture(&mut self, roots: &[WlSurface]) {
+        use smithay::wayland::compositor::SurfaceAttributes;
+
+        self.last.clear();
+        for root in roots {
+            with_surface_tree_downward(
+                root,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |surface, states, _| {
+                    let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                    if let Some(callback) = attrs.current().frame_callbacks.last() {
+                        self.last.insert(surface.id(), callback.id());
+                    }
+                },
+                |_, _, _| true,
+            );
+        }
+    }
+
+    fn send(
+        &self,
+        root: &WlSurface,
+        output: &Output,
+        now: std::time::Duration,
+        throttle: Option<std::time::Duration>,
+        visible: impl Fn(&WlSurface) -> bool,
+    ) {
+        if !root.is_alive() || self.last.is_empty() {
+            return;
+        }
+        send_frames_surface_tree_with_limit(
+            root,
+            output,
+            now,
+            throttle,
+            |surface, _| visible(surface).then(|| output.clone()),
+            |surface, callbacks| {
+                // Full ObjectId includes the client and object generation, so
+                // recycling the protocol number cannot resurrect this cutoff.
+                let Some(last) = self.last.get(&surface.id()) else {
+                    return 0;
+                };
+                callbacks
+                    .iter()
+                    .rposition(|callback| callback.id() == *last)
+                    .map_or(0, |index| index + 1)
+            },
+        );
+    }
+}
+
 impl KmsState {
     fn presenting_pixel_domains<'a>(
         &'a self,
@@ -4413,6 +4510,9 @@ impl KmsState {
         )]
         let visible = &out.frame_callback_visible;
         for root in &out.frame_callback_roots {
+            if !root.is_alive() {
+                continue;
+            }
             let mut root_tree_visible = visible.contains(&root.downgrade());
             if !root_tree_visible {
                 with_surface_tree_downward(
@@ -4434,20 +4534,13 @@ impl KmsState {
             // wp-fifo/wp-commit-timing are intentionally advertised in
             // unmanaged mode; that mode installs no Smithay barriers to
             // signal here. Frame callbacks remain tied to the real vblank.
-            send_frames_surface_tree(root, &output, now, throttle, |surface, _states| {
-                if (surface.id() == root.id() && root_tree_visible)
-                    || visible.contains(&surface.downgrade())
-                {
-                    Some(output.clone())
-                } else {
-                    None
-                }
-            });
+            out.frame_callback_cutoff
+                .send(root, output, now, throttle, |surface| {
+                    (surface == root && root_tree_visible) || visible.contains(&surface.downgrade())
+                });
         }
 
-        out.send_frame_callbacks = false;
-        out.frame_callback_roots.clear();
-        out.frame_callback_visible.clear();
+        out.clear_frame_callbacks();
 
         // Frame callbacks are Wayland events; flush them promptly.
         if !flush_pending.swap(true, Ordering::SeqCst) {
@@ -4789,6 +4882,16 @@ impl KmsState {
         for out in &mut self.outputs {
             if out.redraw.retry.take_ready(now, lock_epoch) && Self::output_participates(out, state)
             {
+                // Retry a failed VRR restore at most once per local backoff.
+                // Still try the actual frame if the test fails again.
+                if !self.session_suspended
+                    && self.retry_drm_at.is_none()
+                    && !out.drm_mode_uncertain
+                    && !out.frame_pending
+                    && let Some(previous) = out.vrr.pending_rollback()
+                {
+                    out.stage_vrr_rollback(previous);
+                }
                 self.needs_render = true;
             }
             if out.dpms_off || !out.frame_pending {
@@ -8175,7 +8278,6 @@ impl KmsState {
                 if let Some(prev) = prev_drm_mode {
                     match apply_mode(prev) {
                         Ok(()) => {
-                            self.outputs[idx].drm_mode_uncertain = false;
                             self.outputs[idx].adopt_mode_timing(WlMode::from(prev));
                             log::warn!(
                                 "{}: '{name}': modeset failed, rolled back to previous mode ({primary_err})",
@@ -8204,7 +8306,6 @@ impl KmsState {
                 }
                 return Err(primary_err);
             }
-            self.outputs[idx].drm_mode_uncertain = false;
             self.outputs[idx].mode_size = (m.size().0 as i32, m.size().1 as i32);
             self.outputs[idx].adopt_mode_timing(WlMode::from(m));
         }
@@ -10469,6 +10570,7 @@ impl KmsState {
                 frame_pending_lock_epoch: None,
                 send_frame_callbacks: false,
                 frame_callback_roots: Vec::new(),
+                frame_callback_cutoff: FrameCallbackCutoff::default(),
                 frame_callback_throttle: p.frame_callback_throttle,
                 frame_callback_visible: HashSet::new(),
                 surfaces_on_output: HashSet::new(),
@@ -10557,9 +10659,7 @@ impl KmsState {
             out.confirmed_scanout.invalidate();
             out.decision = Default::default();
             out.color_delivery.invalidate();
-            out.send_frame_callbacks = false;
-            out.frame_callback_roots.clear();
-            out.frame_callback_visible.clear();
+            out.clear_frame_callbacks();
             out.desktop_damage.invalidate();
         }
     }
@@ -12380,6 +12480,7 @@ impl KmsState {
                                 .push((out.output_name.clone(), state.session_lock_epoch));
                         }
                         out.send_frame_callbacks = true;
+                        out.frame_callback_cutoff.capture(&frame_roots);
                         out.frame_callback_roots = frame_roots;
                         out.frame_callback_visible = visible_surfaces;
                         Self::deliver_frame_callbacks(out, &flush_tx, &flush_pending);
@@ -12471,6 +12572,19 @@ impl KmsState {
                             }
                         });
 
+                    let scanout_sync = if !out.cross_device {
+                        None
+                    } else if client_direct_scanout {
+                        approved_primary.map(|(_, sync)| sync)
+                    } else if fenced_swapchain {
+                        Some(PrimeSync::RenderFence)
+                    } else {
+                        Some(PrimeSync::RenderComplete)
+                    };
+                    if scanout_sync == Some(PrimeSync::ClientAcquire) {
+                        out.drm_output.with_compositor(|c| c.prepare_client_fence());
+                    }
+
                     // Sample only after color, companion and plane preparation.
                     // Failed queues discard the callbacks with this framebuffer.
                     let queue_boundary = FrameQueueBoundary::now();
@@ -12489,15 +12603,7 @@ impl KmsState {
                             .filter(|_| client_direct_scanout)
                             .map(|id| id.raw()),
                         scanout_fallback,
-                        scanout_sync: if !out.cross_device {
-                            None
-                        } else if client_direct_scanout {
-                            approved_primary.map(|(_, sync)| sync)
-                        } else if fenced_swapchain {
-                            Some("in_fence_fd")
-                        } else {
-                            Some("render_complete")
-                        },
+                        scanout_sync,
                         presentation: Some(presentation),
                         presentation_generation: state.presentation_generation,
                         color_transaction: Some(FrameColorTransaction {
@@ -12653,6 +12759,7 @@ impl KmsState {
                             out.frame_pending_lock_epoch =
                                 state.session_locked.then_some(state.session_lock_epoch);
                             out.send_frame_callbacks = true;
+                            out.frame_callback_cutoff.capture(&frame_roots);
                             out.frame_callback_roots = frame_roots;
                             out.frame_callback_visible = visible_surfaces;
                         }
@@ -12864,8 +12971,12 @@ impl KmsState {
             out.storage_confirmed = hardware_frame_matched;
             out.scanout_sync = submitted_frame
                 .as_ref()
-                .filter(|_| hardware_frame_matched)
-                .and_then(|frame| frame.scanout_sync);
+                .and_then(|frame| frame.scanout_sync)
+                .and_then(|sync| {
+                    sync.confirmed(hardware_frame_matched, || {
+                        out.drm_output.with_compositor(|c| c.current_client_fence())
+                    })
+                });
             // The first SDR flip can establish this output's storage or
             // finish moving the desktop off the CRTC pair. Re-run the
             // compositor's color policy, not just the KMS blit of the old
@@ -15161,6 +15272,26 @@ mod compositor_texture_ownership_tests {
         assert!(vrr.confirmed_fixed());
         vrr.new_mode();
         assert!(!vrr.confirmed_fixed());
+    }
+
+    #[test]
+    fn refresh_only_change_excludes_rollback_resize_and_unknown_rates() {
+        use super::refresh_only_change;
+        use smithay::output::Mode;
+
+        let mode = |w, refresh| Mode {
+            size: (w, 1080).into(),
+            refresh,
+        };
+        let previous = mode(1920, 60_000);
+        let high = mode(1920, 240_000);
+        assert!(refresh_only_change(Some(previous), high));
+        assert!(refresh_only_change(Some(high), previous));
+        assert!(!refresh_only_change(None, high));
+        assert!(!refresh_only_change(Some(previous), previous));
+        assert!(!refresh_only_change(Some(previous), mode(2560, 144_000)));
+        assert!(!refresh_only_change(Some(previous), mode(1920, 0)));
+        assert!(!refresh_only_change(Some(mode(1920, 0)), high));
     }
 
     #[test]
@@ -18631,4 +18762,130 @@ pub(crate) fn physical_cursor_element_for_test(
     element: MemoryRenderBufferRenderElement<GlesRenderer>,
 ) -> KmsRenderElement {
     KmsRenderElement::PhysicalMemory(PhysicalRenderElement(element))
+}
+
+#[cfg(test)]
+mod frame_callback_cutoff_tests {
+    use super::{FrameCallbackCutoff, WlSurface};
+    use crate::backend::wayland_udev::image_copy_capture::{
+        authority_tests::App,
+        wire_test_client::{Server, test_output},
+    };
+    use std::time::Duration;
+
+    struct Scene {
+        server: Server,
+        app: App,
+        root: WlSurface,
+        requested: Vec<u32>,
+    }
+
+    impl Scene {
+        fn new() -> Self {
+            let mut server = Server::new();
+            let app = App::new(&mut server);
+            let root = server.state.surface_for_window(app.window).unwrap();
+            Self {
+                server,
+                app,
+                root,
+                requested: Vec::new(),
+            }
+        }
+
+        fn request(&mut self) -> u32 {
+            let id = self.app.client.new_id();
+            self.request_id(id);
+            id
+        }
+
+        fn request_id(&mut self, id: u32) {
+            self.requested.push(id);
+            self.app.client.request(self.app.surface, 3, &[id]); // frame
+            self.app.client.request(self.app.surface, 6, &[]); // commit without new damage
+            self.server.roundtrip();
+        }
+
+        fn sample(&self) -> FrameCallbackCutoff {
+            let mut cutoff = FrameCallbackCutoff::default();
+            cutoff.capture(std::slice::from_ref(&self.root));
+            cutoff
+        }
+
+        fn deliver(&mut self, cutoff: &FrameCallbackCutoff, millis: u64) -> Vec<(u32, u32)> {
+            cutoff.send(
+                &self.root,
+                &test_output("WIRE"),
+                Duration::from_millis(millis),
+                None,
+                |_| true,
+            );
+            self.server.roundtrip();
+            self.app
+                .client
+                .events()
+                .into_iter()
+                .filter_map(|event| {
+                    assert_ne!((event.sender, event.opcode), (1, 0), "wl_display.error");
+                    (self.requested.contains(&event.sender) && event.opcode == 0)
+                        .then(|| (event.sender, event.args[0]))
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn slow_flip_cannot_consume_a_fast_heads_recycled_callback_id() {
+        let mut scene = Scene::new();
+        let first = scene.request();
+        let slow = scene.sample();
+        let fast = scene.sample();
+        assert_eq!(scene.deliver(&fast, 4), [(first, 4)]);
+
+        // The wire id is reusable once the fast output has sent done and
+        // wl_display.delete_id. It now names a different callback.
+        scene.request_id(first);
+        let next = scene.sample();
+        assert!(scene.deliver(&slow, 16).is_empty());
+        assert_eq!(scene.deliver(&next, 20), [(first, 20)]);
+    }
+
+    #[test]
+    fn overlapping_submissions_send_only_their_remaining_prefix() {
+        let mut scene = Scene::new();
+        let empty = scene.sample();
+        let first = scene.request();
+        let fast = scene.sample();
+        let second = scene.request();
+        let slow = scene.sample();
+        let third = scene.request();
+        assert!(scene.deliver(&empty, 2).is_empty());
+        assert_eq!(scene.deliver(&fast, 4), [(first, 4)]);
+        assert_eq!(scene.deliver(&slow, 16), [(second, 16)]);
+        let next = scene.sample();
+        assert_eq!(scene.deliver(&next, 20), [(third, 20)]);
+    }
+
+    #[test]
+    fn cancelled_frame_leaves_requests_for_an_undamaged_retry() {
+        let mut scene = Scene::new();
+        let first = scene.request();
+        drop(scene.sample());
+        let second = scene.request();
+        let retry = scene.sample();
+        assert_eq!(scene.deliver(&retry, 32), [(first, 32), (second, 32)]);
+        assert!(scene.deliver(&retry, 48).is_empty());
+    }
+
+    #[test]
+    fn destroyed_surface_ignores_pending_flip() {
+        let mut scene = Scene::new();
+        scene.request();
+        let queued = scene.sample();
+        for object in [scene.app.toplevel, scene.app.xdg, scene.app.surface] {
+            scene.app.client.request(object, 0, &[]);
+        }
+        scene.server.roundtrip();
+        assert!(scene.deliver(&queued, 16).is_empty());
+    }
 }

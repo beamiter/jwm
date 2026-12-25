@@ -92,7 +92,17 @@ synchronization used by that submission.
 | `render_complete` | Rendering finished before submission |
 | `cpu_copy` | A synchronized copy finished on the receiving GPU's storage |
 | `client_implicit` | Every plane of the direct client's DMA-BUF was readable |
-| `client_acquire` | The explicit acquire point of this client attachment had signaled |
+| `client_acquire` | The explicit acquire point signaled before submission |
+| `client_in_fence_fd` | KMS also accepted the sync file exported from this attachment's acquire point |
+
+For explicit client synchronization, JWM waits for the acquire point
+before sampling the image or assigning it to a plane. On an eligible
+secondary primary plane, JWM exports that point on the render card and
+passes it to the receiving card through `IN_FENCE_FD`. The receiving card
+can accept a sync file even when it cannot create syncobjs. If the driver
+refuses the fence, JWM retries the same frame once with its original
+synchronization. A successful retry disables client fence export on that
+CRTC and leaves the compositor's render fences alone.
 
 A `prime` row can describe the desktop or a fullscreen client. Check
 `direct_scanout.kms_outputs[].active` on the same output and look for

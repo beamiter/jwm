@@ -40,6 +40,32 @@ pub(super) const COLOR_FORMATS: [Fourcc; 4] = [
     Fourcc::Xrgb8888,
 ];
 
+/// Synchronization established before queueing a PRIME framebuffer.
+/// Only the matching flip can confirm KMS accepted the client's sync_file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrimeSync {
+    RenderComplete,
+    RenderFence,
+    ClientImplicit,
+    ClientAcquire,
+}
+
+impl PrimeSync {
+    pub(super) fn confirmed(
+        self,
+        matched: bool,
+        client_fence: impl FnOnce() -> bool,
+    ) -> Option<&'static str> {
+        matched.then(|| match self {
+            Self::RenderComplete => "render_complete",
+            Self::RenderFence => "in_fence_fd",
+            Self::ClientImplicit => "client_implicit",
+            Self::ClientAcquire if client_fence() => "client_in_fence_fd",
+            Self::ClientAcquire => "client_acquire",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RenderRecovery {
     RetryOutput,
@@ -404,6 +430,37 @@ fn copy_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prime_sync_only_reports_a_client_fence_on_its_own_completed_flip() {
+        for (sync, label) in [
+            (PrimeSync::RenderComplete, "render_complete"),
+            (PrimeSync::RenderFence, "in_fence_fd"),
+            (PrimeSync::ClientImplicit, "client_implicit"),
+            (PrimeSync::ClientAcquire, "client_acquire"),
+        ] {
+            assert_eq!(sync.confirmed(false, || panic!("unmatched frame")), None);
+            assert_eq!(sync.confirmed(true, || false), Some(label));
+            if sync != PrimeSync::ClientAcquire {
+                assert_eq!(
+                    sync.confirmed(true, || panic!("unrelated fence")),
+                    Some(label)
+                );
+            }
+        }
+        // A retry without the fence must not inherit the last attachment's result.
+        for accepted in [true, false, true] {
+            let label = if accepted {
+                "client_in_fence_fd"
+            } else {
+                "client_acquire"
+            };
+            assert_eq!(
+                PrimeSync::ClientAcquire.confirmed(true, || accepted),
+                Some(label)
+            );
+        }
+    }
 
     #[test]
     fn render_errors_isolate_swapchain_failures_but_preserve_drm_recovery() {

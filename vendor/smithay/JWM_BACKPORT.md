@@ -15,8 +15,18 @@ acquire and release points, including when an earlier attachment remains
 on a plane. Switching to implicit synchronization clears the new
 attachment's points without signaling an in-use predecessor.
 
-The DRM compositor exposes
-the current client framebuffer separately from swapchain storage.
+For an already acquired Wayland primary, `prepare_client_fence` can
+export that attachment's timeline point on the producer and supply it
+to the receiving plane's `IN_FENCE_FD`. The receiving device need not
+support syncobj creation. The export travels with one prepared frame
+and takes precedence over any synthetic fence only on its primary.
+A definitive refusal permits one retry with the original plane state
+and properties. Only a successful retry disables further client exports
+on that compositor. `current_client_fence` distinguishes an accepted
+export from a retry or synthetic fence after the flip.
+
+The DRM compositor exposes the current client framebuffer separately
+from swapchain storage.
 `cancel_for_reset` retains both sides of an unresolved flip to prevent
 early buffer release. A subsequent blocking replacement, confirmed
 post-reset flip or clear retires the extra reference. After a rejected
@@ -34,6 +44,14 @@ was reported for it. The sample must import as a 2D texture and produce a
 complete framebuffer before the format joins the client advertisement.
 This preserves known external-only restrictions and keeps the KMS
 swapchain format selection independent of the client probe.
+
+## Frame callbacks on independently paced heads
+
+`send_frames_surface_tree_with_limit` lets JWM select a prefix of the
+current callbacks while keeping the existing visibility, throttling
+and unmapped-surface checks. `send_frames_surface_tree` continues to
+send all eligible callbacks. See JWM's `frame_callback_cutoff_tests`
+for late flips, protocol ID reuse, retries and surface destruction.
 
 ## Retiring a blocking atomic commit without timing feedback
 

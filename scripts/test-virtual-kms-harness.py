@@ -402,7 +402,8 @@ class RecoveryTests(unittest.TestCase):
         for prime in (True, False):
             self.make_snapshots(multi_gpu=True, prime=prime)
             rows = self.data["post_vt"]["wayland_status"]["presentation_timing"]["outputs"]
-            for i, bad in [(0, "client_implicit"), (1, "client_acquire"), (1, None),
+            for i, bad in [(0, "client_implicit"), (1, "client_acquire"),
+                           (1, "client_in_fence_fd"), (1, None),
                            (1, "cpu_copy" if prime else "render_complete")]:
                 old, rows[i]["scanout_sync"] = rows[i]["scanout_sync"], bad
                 with self.subTest(prime=prime, i=i, bad=bad), self.assertRaisesRegex(

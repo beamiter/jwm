@@ -220,8 +220,17 @@ the secondary with the pointer on the primary.
   Submit alternating patterns and reuse buffers after release. Check
   that the old image stays intact before acquisition, the client cannot
   reuse a buffer still being scanned out, and the other head keeps
-  presenting. Expect `client_implicit` or `client_acquire` respectively
-  after a successful direct flip.
+  presenting. Expect `client_implicit` for implicit synchronization. With
+  explicit synchronization, check for `client_in_fence_fd` when the
+  receiving primary plane accepts an exported acquire fence. Match each
+  exported timeline point to the sync file on that plane's successful
+  commit. A signaled acquire without that handoff reports `client_acquire`.
+  Repeat with the same buffer attached at a new timeline point.
+* Keep a static direct client on the secondary. Switch only that head's
+  refresh rate without changing resolution. Check that the old scanout
+  observation clears and the eligible client returns to direct scanout
+  after a verified repaint without a fresh client commit. Watch for
+  extra redraws once the desktop settles.
 * Move the pointer onto the client, then back without a new client
   commit. Verify composition includes the pointer and direct scanout
   resumes with the same image. An implicit layout must stay composited.
@@ -296,7 +305,9 @@ jwm-tool msg set_hdr_metadata --args '{"output":"DP-1","enabled":false}'
   compare the same CRTC's `VRR_ENABLED` to JWM and wlr-randr. If the
   driver silently clears VRR, check that JWM reports a mismatch. If the
   driver refuses a toggle, verify the HDR metadata and pixel values
-  survive rollback.
+  survive rollback. On a test driver that also refuses the initial
+  rollback test, verify that only the affected CRTC retries. Recheck
+  `VRR_ENABLED` and the 10-bit PRIME path after the next successful flip.
   Record any driver refusal or fallback. Use described PQ or HLG test
   patterns to check highlights and diffuse white. A screenshot uses the
   sRGB capture path. Quantitative luminance or colour accuracy claims

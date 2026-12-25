@@ -42,6 +42,12 @@ impl Decision {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanoutRecheck {
+    RefreshChange,
+    Recovery,
+}
+
 /// Confirmed primary-plane use, independent of the compositor's candidates.
 /// Accumulate only intervals bounded by two reliable DRM observations.
 #[derive(Clone, Copy, Debug, Default)]
@@ -49,7 +55,7 @@ pub(super) struct Scanout {
     last: Option<Duration>,
     window: Option<u64>,
     fallback: Option<&'static str>,
-    recheck_after_recovery: bool,
+    recheck: Option<ScanoutRecheck>,
     sessions: u64,
     elapsed: Duration,
 }
@@ -60,7 +66,30 @@ impl Scanout {
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.invalidate_for_recovery(None);
+        self.window = None;
+        self.last = None;
+        self.fallback = None;
+        self.recheck = None;
+    }
+
+    /// A refresh-only modeset can leave an idle direct client on the
+    /// mandatory composited repaint. Forget all evidence across the switch.
+    pub(super) fn modeset(&mut self, recheck_direct: bool) {
+        let was_direct = self.window.is_some();
+        self.invalidate();
+        if recheck_direct && was_direct {
+            self.recheck = Some(ScanoutRecheck::RefreshChange);
+        }
+    }
+
+    /// Only the matching blocking modeset can pass a request on to the
+    /// replacement frame. A second retirement cannot extend its lifetime.
+    pub(super) fn retire_blocking(&mut self) {
+        let modeset = self.recheck == Some(ScanoutRecheck::RefreshChange);
+        self.invalidate();
+        if modeset {
+            self.recheck = Some(ScanoutRecheck::Recovery);
+        }
     }
 
     /// A timeout in an established direct session can strand a static
@@ -68,10 +97,11 @@ impl Scanout {
     /// replacement of the same confirmed client. If that attempt times out
     /// too, the last confirmed frame is composited and cannot arm another.
     pub(super) fn invalidate_for_recovery(&mut self, timed_out_window: Option<u64>) {
-        self.recheck_after_recovery = timed_out_window.is_some() && timed_out_window == self.window;
-        self.window = None;
-        self.last = None;
-        self.fallback = None;
+        let same_client = timed_out_window.is_some() && timed_out_window == self.window;
+        self.invalidate();
+        if same_client {
+            self.recheck = Some(ScanoutRecheck::Recovery);
+        }
     }
 
     /// Return whether this verified composited frame can trigger a fresh
@@ -101,7 +131,7 @@ impl Scanout {
         self.window = window;
         self.fallback = fallback.filter(|_| window.is_none());
         self.last = Some(time);
-        std::mem::take(&mut self.recheck_after_recovery) && window.is_none()
+        self.recheck.take().is_some() && window.is_none()
     }
 
     pub(super) fn status(
@@ -448,6 +478,53 @@ mod tests {
         a.observe(t(84), None, Some("primary_scanout_failed"));
         assert_eq!(a.status("A", true, "eligible").active, None);
         assert!(a.status("A", true, "eligible").fallback_reason.is_none());
+    }
+
+    #[test]
+    fn only_a_previously_direct_refresh_change_rechecks_once_after_composition() {
+        for retired in [false, true] {
+            for direct in [false, true] {
+                for refresh_change in [false, true] {
+                    let mut head = Scanout::default();
+                    head.observe(Some(START), direct.then_some(5), None);
+                    head.modeset(refresh_change);
+                    if retired {
+                        head.retire_blocking();
+                    }
+                    assert_eq!(head.status("A", false, "modeset").active, None);
+                    assert_eq!(
+                        head.observe(Some(START), None, None),
+                        direct && refresh_change
+                    );
+                    assert!(!head.observe(Some(START), None, None));
+                    head.invalidate_for_recovery(Some(5));
+                    assert!(!head.observe(Some(START), None, None));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn another_modeset_timeout_or_unverified_replacement_cancels_the_recheck() {
+        let mut pending = Scanout::default();
+        pending.observe(Some(START), Some(5), None);
+        pending.modeset(true);
+        pending.retire_blocking();
+        for cancel in [
+            |s: &mut Scanout| s.modeset(true),
+            |s: &mut Scanout| s.retire_blocking(),
+            |s: &mut Scanout| s.invalidate_for_recovery(Some(5)),
+            |s: &mut Scanout| {
+                assert!(!s.observe(None, None, None));
+            },
+            |s: &mut Scanout| {
+                assert!(!s.observe(Some(START), Some(5), None));
+            },
+        ] {
+            let mut head = pending;
+            cancel(&mut head);
+            assert!(!head.observe(Some(START), None, None));
+        }
     }
 
     #[test]

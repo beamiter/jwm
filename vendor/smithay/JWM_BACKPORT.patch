@@ -68,7 +68,7 @@ index c1ffc8d..5dfb277 100644
                      .age
                      .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |age| {
 diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
-index 3f471cf..195a57d 100644
+index 3f471cf..f797fa5 100644
 --- a/src/backend/drm/compositor/mod.rs
 +++ b/src/backend/drm/compositor/mod.rs
 @@ -175,7 +175,7 @@ use crate::{
@@ -80,7 +80,28 @@ index 3f471cf..195a57d 100644
      error::AccessError,
      exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter, gbm::NodeFilter},
      surface::VrrSupport,
-@@ -743,18 +743,38 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+@@ -568,6 +568,8 @@ impl<B: Buffer, F: Framebuffer> Clone for PlaneState<B, F> {
+ #[derive(Debug)]
+ struct FrameState<B: Buffer, F: Framebuffer> {
+     planes: SmallVec<[(plane::Handle, PlaneState<B, F>); 10]>,
++    // Exported on the producer DRM device, scoped to this primary attachment.
++    client_fence: Option<OwnedFd>,
+ }
+ 
+ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+@@ -644,7 +646,10 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+                 .map(|info| (info.handle, PlaneState::default())),
+         );
+ 
+-        FrameState { planes: tmp }
++        FrameState {
++            planes: tmp,
++            client_fence: None,
++        }
+     }
+ }
+ 
+@@ -743,18 +748,38 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
          )
      }
  
@@ -123,15 +144,34 @@ index 3f471cf..195a57d 100644
          )
      }
  
-@@ -818,6 +838,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
-                     fence: config
-                         .sync
-                         .as_ref()
-+                        .filter(|_| supports_fencing)
-                         .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd())),
+@@ -778,6 +803,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+             }
+         }
+ 
++        let client_fence = self.client_fence.as_ref().map(AsFd::as_fd);
+         self.planes
+             .iter_mut()
+             .filter(move |(handle, state)| {
+@@ -815,10 +841,14 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+                     transform: config.properties.transform,
+                     damage_clips: config.damage_clips.as_ref().map(|d| d.blob()),
+                     fb: *config.buffer.as_ref(),
+-                    fence: config
+-                        .sync
+-                        .as_ref()
+-                        .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd())),
++                    fence: match client_fence {
++                        Some(fd) if *handle == surface.plane() => Some(fd),
++                        _ => config
++                            .sync
++                            .as_ref()
++                            .filter(|_| supports_fencing)
++                            .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd())),
++                    },
                  }),
              })
-@@ -944,6 +965,7 @@ impl From<&PlaneInfo> for PlaneAssignment {
+     }
+@@ -944,6 +974,7 @@ impl From<&PlaneInfo> for PlaneAssignment {
  struct PendingFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
      frame: CompositorFrameState<A, F>,
      user_data: U,
@@ -139,7 +179,7 @@ index 3f471cf..195a57d 100644
  }
  
  impl<A, F, U> std::fmt::Debug for PendingFrame<A, F, U>
-@@ -965,6 +987,7 @@ where
+@@ -965,6 +996,7 @@ where
  struct QueuedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
      prepared_frame: PreparedFrame<A, F>,
      user_data: U,
@@ -147,10 +187,81 @@ index 3f471cf..195a57d 100644
  }
  
  impl<A, F, U> std::fmt::Debug for QueuedFrame<A, F, U>
-@@ -989,6 +1012,10 @@ enum PreparedFrameKind {
+@@ -989,6 +1021,81 @@ enum PreparedFrameKind {
      Partial,
  }
  
++struct InputFences {
++    supports_fencing: bool,
++    supports_client_fencing: bool,
++    signaled_fence: Option<Arc<OwnedFd>>,
++}
++
++impl InputFences {
++    fn probe(surface: &DrmSurface) -> Result<Self, DrmError> {
++        let driver = surface.get_driver().map_err(|source| {
++            DrmError::Access(AccessError {
++                errmsg: "Failed to query drm driver",
++                dev: surface.dev_path(),
++                source,
++            })
++        })?;
++        // https://github.com/NVIDIA/open-gpu-kernel-modules/issues/622
++        let is_nvidia = driver.name().to_string_lossy().to_lowercase().contains("nvidia")
++            || driver
++                .description()
++                .to_string_lossy()
++                .to_lowercase()
++                .contains("nvidia");
++
++        // Only the producer needs a syncobj for the client's sync_file.
++        // Keep the existing swapchain and synthetic fence requirements.
++        let supports_client_fencing = !surface.is_legacy()
++            && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3))
++            && plane_has_property(surface, surface.plane(), "IN_FENCE_FD")?;
++        let supports_fencing = supports_client_fencing
++            && surface
++                .get_driver_capability(DriverCapability::SyncObj)
++                .map(|val| val != 0)
++                .map_err(|source| {
++                    DrmError::Access(AccessError {
++                        errmsg: "Failed to query driver capability",
++                        dev: surface.dev_path(),
++                        source,
++                    })
++                })?;
++        let signaled_fence = if supports_fencing {
++            let result = surface.create_syncobj(true).and_then(|syncobj| {
++                let fd = surface.syncobj_to_fd(syncobj, true);
++                let _ = surface.destroy_syncobj(syncobj);
++                fd
++            });
++            result
++                .inspect_err(|err| warn!(?err, "failed to create signaled fence"))
++                .ok()
++                .map(Arc::new)
++        } else {
++            None
++        };
++        Ok(Self {
++            supports_fencing,
++            supports_client_fencing,
++            signaled_fence,
++        })
++    }
++}
++
++fn input_fence_refused(error: &DrmError) -> bool {
++    match error {
++        DrmError::TestFailed(_) => true,
++        DrmError::Access(err) => matches!(
++            err.source.raw_os_error(),
++            Some(libc::EINVAL | libc::ERANGE | libc::ENOSPC | libc::EOPNOTSUPP)
++        ),
++        _ => false,
++    }
++}
++
 +fn frame_color_properties_fit(kind: PreparedFrameKind, empty: bool, has_properties: bool) -> bool {
 +    !empty && (!has_properties || kind == PreparedFrameKind::Full)
 +}
@@ -158,7 +269,15 @@ index 3f471cf..195a57d 100644
  struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> {
      frame: CompositorFrameState<A, F>,
      kind: PreparedFrameKind,
-@@ -1068,6 +1095,8 @@ where
+@@ -1061,6 +1168,7 @@ where
+     primary_plane_element_id: Id,
+     primary_plane_damage_bag: DamageBag<i32, BufferCoords>,
+     supports_fencing: bool,
++    supports_client_fencing: bool,
+     reset_pending: bool,
+     signaled_fence: Option<Arc<OwnedFd>>,
+ 
+@@ -1068,6 +1176,8 @@ where
  
      current_frame: CompositorFrameState<A, F>,
      pending_frame: Option<PendingFrame<A, F, U>>,
@@ -167,11 +286,74 @@ index 3f471cf..195a57d 100644
      queued_frame: Option<QueuedFrame<A, F, U>>,
      next_frame: Option<PreparedFrame<A, F>>,
  
-@@ -1205,7 +1234,22 @@ where
-             && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
-             && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
+@@ -1127,24 +1237,6 @@ where
+         cursor_size: Size<u32, BufferCoords>,
+         gbm: Option<GbmDevice<G>>,
+     ) -> FrameResult<Self, A, F> {
+-        let signaled_fence = match surface.create_syncobj(true) {
+-            Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
+-                Ok(signaled_fence) => {
+-                    let _ = surface.destroy_syncobj(signaled_syncobj);
+-                    Some(Arc::new(signaled_fence))
+-                }
+-                Err(err) => {
+-                    tracing::warn!(?err, "failed to export signaled syncobj");
+-                    let _ = surface.destroy_syncobj(signaled_syncobj);
+-                    None
+-                }
+-            },
+-            Err(err) => {
+-                tracing::warn!(?err, "failed to create signaled syncobj");
+-                None
+-            }
+-        };
+-
+         let span = info_span!(
+             parent: None,
+             "drm_compositor",
+@@ -1173,39 +1265,30 @@ where
+             .overlay
+             .sort_by_key(|p| std::cmp::Reverse(p.zpos.unwrap_or_default()));
  
+-        let driver = surface.get_driver().map_err(|err| {
+-            FrameError::DrmError(DrmError::Access(AccessError {
+-                errmsg: "Failed to query drm driver",
+-                dev: surface.dev_path(),
+-                source: err,
+-            }))
+-        })?;
+-        // `IN_FENCE_FD` makes commit fail on Nvidia driver
+-        // https://github.com/NVIDIA/open-gpu-kernel-modules/issues/622
+-        let is_nvidia = driver.name().to_string_lossy().to_lowercase().contains("nvidia")
+-            || driver
+-                .description()
+-                .to_string_lossy()
+-                .to_lowercase()
+-                .contains("nvidia");
+-
+         let cursor_size = Size::from((cursor_size.w as i32, cursor_size.h as i32));
+         let damage_tracker = OutputDamageTracker::from_mode_source(output_mode_source.clone());
+-        let supports_fencing = !surface.is_legacy()
+-            && surface
+-                .get_driver_capability(DriverCapability::SyncObj)
+-                .map(|val| val != 0)
+-                .map_err(|err| {
+-                    FrameError::DrmError(DrmError::Access(AccessError {
+-                        errmsg: "Failed to query driver capability",
+-                        dev: surface.dev_path(),
+-                        source: err,
+-                    }))
+-                })?
+-            && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
+-            && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
+-
 -        for format in color_formats {
++        let InputFences {
++            supports_fencing,
++            supports_client_fencing,
++            signaled_fence,
++        } = InputFences::probe(&surface)?;
++
 +        let mut framebuffer_exporter = framebuffer_exporter;
 +        let mut fallback = framebuffer_exporter.swapchain_fallback();
 +        let formats = color_formats.into_iter().collect::<Vec<_>>();
@@ -191,7 +373,7 @@ index 3f471cf..195a57d 100644
              debug!("Testing color format: {}", format);
              match Self::find_supported_format(
                  surface.clone(),
-@@ -1251,6 +1295,7 @@ where
+@@ -1251,6 +1334,7 @@ where
                          signaled_fence,
                          current_frame,
                          pending_frame: None,
@@ -199,7 +381,15 @@ index 3f471cf..195a57d 100644
                          queued_frame: None,
                          next_frame: None,
                          swapchain,
-@@ -1280,7 +1325,7 @@ where
+@@ -1267,6 +1351,7 @@ where
+                         opaque_regions: Vec::new(),
+                         element_opaque_regions_workhouse: Vec::new(),
+                         supports_fencing,
++                        supports_client_fencing,
+                         debug_flags: DebugFlags::empty(),
+                         span,
+                     };
+@@ -1280,7 +1365,7 @@ where
                  }
              }
          }
@@ -208,7 +398,75 @@ index 3f471cf..195a57d 100644
      }
  
      /// Initialize a new [`DrmCompositor`] with a pre-selected format.
-@@ -1433,6 +1478,7 @@ where
+@@ -1312,24 +1397,6 @@ where
+         cursor_size: Size<u32, BufferCoords>,
+         gbm: Option<GbmDevice<G>>,
+     ) -> FrameResult<Self, A, F> {
+-        let signaled_fence = match surface.create_syncobj(true) {
+-            Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
+-                Ok(signaled_fence) => {
+-                    let _ = surface.destroy_syncobj(signaled_syncobj);
+-                    Some(Arc::new(signaled_fence))
+-                }
+-                Err(err) => {
+-                    tracing::warn!(?err, "failed to export signaled syncobj");
+-                    let _ = surface.destroy_syncobj(signaled_syncobj);
+-                    None
+-                }
+-            },
+-            Err(err) => {
+-                tracing::warn!(?err, "failed to create signaled syncobj");
+-                None
+-            }
+-        };
+-
+         let span = info_span!(
+             parent: None,
+             "drm_compositor",
+@@ -1356,37 +1423,13 @@ where
+             .overlay
+             .sort_by_key(|p| std::cmp::Reverse(p.zpos.unwrap_or_default()));
+ 
+-        let driver = surface.get_driver().map_err(|err| {
+-            FrameError::DrmError(DrmError::Access(AccessError {
+-                errmsg: "Failed to query drm driver",
+-                dev: surface.dev_path(),
+-                source: err,
+-            }))
+-        })?;
+-        // `IN_FENCE_FD` makes commit fail on Nvidia driver
+-        // https://github.com/NVIDIA/open-gpu-kernel-modules/issues/622
+-        let is_nvidia = driver.name().to_string_lossy().to_lowercase().contains("nvidia")
+-            || driver
+-                .description()
+-                .to_string_lossy()
+-                .to_lowercase()
+-                .contains("nvidia");
+-
+         let cursor_size = Size::from((cursor_size.w as i32, cursor_size.h as i32));
+         let damage_tracker = OutputDamageTracker::from_mode_source(output_mode_source.clone());
+-        let supports_fencing = !surface.is_legacy()
+-            && surface
+-                .get_driver_capability(DriverCapability::SyncObj)
+-                .map(|val| val != 0)
+-                .map_err(|err| {
+-                    FrameError::DrmError(DrmError::Access(AccessError {
+-                        errmsg: "Failed to query driver capability",
+-                        dev: surface.dev_path(),
+-                        source: err,
+-                    }))
+-                })?
+-            && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
+-            && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
++        let InputFences {
++            supports_fencing,
++            supports_client_fencing,
++            signaled_fence,
++        } = InputFences::probe(&surface)?;
+ 
+         let (swapchain, is_opaque) = Self::test_format(
+             &surface,
+@@ -1433,6 +1476,7 @@ where
              signaled_fence,
              current_frame,
              pending_frame: None,
@@ -216,7 +474,15 @@ index 3f471cf..195a57d 100644
              queued_frame: None,
              next_frame: None,
              swapchain,
-@@ -1495,6 +1541,43 @@ where
+@@ -1449,6 +1493,7 @@ where
+             opaque_regions: Vec::new(),
+             element_opaque_regions_workhouse: Vec::new(),
+             supports_fencing,
++            supports_client_fencing,
+             debug_flags: DebugFlags::empty(),
+             span,
+         };
+@@ -1495,6 +1540,43 @@ where
              return Err((allocator, FrameError::NoSupportedPlaneFormat));
          }
  
@@ -260,7 +526,7 @@ index 3f471cf..195a57d 100644
          let mode = drm.pending_mode();
  
          let mut swapchain: Swapchain<A> = Swapchain::new(
-@@ -1518,7 +1601,6 @@ where
+@@ -1518,7 +1600,6 @@ where
              }
          };
  
@@ -268,7 +534,7 @@ index 3f471cf..195a57d 100644
          let fb_buffer = match framebuffer_exporter.add_framebuffer(
              drm.device_fd(),
              ExportBuffer::Allocator(&buffer),
-@@ -1631,38 +1713,28 @@ where
+@@ -1631,38 +1712,28 @@ where
              return Err((allocator, FrameError::NoSupportedRendererFormat));
          }
  
@@ -326,7 +592,7 @@ index 3f471cf..195a57d 100644
  
          let (swapchain, use_opaque) = Self::test_format(
              &drm,
-@@ -2288,6 +2360,21 @@ where
+@@ -2288,6 +2359,21 @@ where
                      let primary_plane_state = next_frame_state.plane_state_mut(self.surface.plane()).unwrap();
                      let config = primary_plane_state.config.as_mut().unwrap();
  
@@ -348,7 +614,7 @@ index 3f471cf..195a57d 100644
                      if !had_direct_scan_out {
                          if let Some(render_damage) = render_output_result.damage {
                              trace!("rendering damage: {:?}", render_damage);
-@@ -2313,7 +2400,7 @@ where
+@@ -2313,7 +2399,7 @@ where
                              )
                              .ok()
                              .flatten();
@@ -357,7 +623,7 @@ index 3f471cf..195a57d 100644
                          } else {
                              trace!("skipping primary plane, no damage");
  
-@@ -2334,7 +2421,7 @@ where
+@@ -2334,7 +2420,7 @@ where
                                  &output_geometry.size.to_logical(1),
                              )]);
  
@@ -366,7 +632,7 @@ index 3f471cf..195a57d 100644
                      }
                  }
                  Err(err) => {
-@@ -2351,10 +2438,22 @@ where
+@@ -2351,10 +2437,22 @@ where
              let _ = renderer.cleanup_texture_cache();
          }
  
@@ -391,7 +657,7 @@ index 3f471cf..195a57d 100644
                  (
                      config.buffer.clone(),
                      config
-@@ -2408,7 +2507,7 @@ where
+@@ -2408,7 +2506,7 @@ where
              cursor_element: cursor_plane_element,
              states: render_element_states,
              primary_plane_element_id: self.primary_plane_element_id.clone(),
@@ -400,11 +666,36 @@ index 3f471cf..195a57d 100644
          };
  
          // We only store the next frame if it actually contains any changes or if a commit is pending
-@@ -2439,6 +2538,34 @@ where
+@@ -2439,6 +2537,59 @@ where
      /// `user_data` can be used to attach some data to a specific buffer and later retrieved with [`DrmCompositor::frame_submitted`]
      #[profiling::function]
      pub fn queue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
 +        self.queue_frame_with_properties(user_data, Vec::new())
++    }
++
++    /// Prefer the explicit acquire fence of the prepared Wayland primary
++    /// over a synthetic signaled fence. This is for a lone imported primary
++    /// whose acquire blocker has already completed. It does not replace the
++    /// blocker or permit sampling an unready client buffer.
++    pub fn prepare_client_fence(&mut self) {
++        use crate::backend::renderer::sync::Fence as _;
++
++        let primary = self.surface.plane();
++        if self.supports_client_fencing
++            && let Some(next) = self.next_frame.as_mut()
++            && next
++                .frame
++                .planes
++                .iter()
++                .all(|(p, state)| *p == primary || state.config.is_none())
++            && let Some(state) = next.frame.plane_state(primary)
++            && !state.skip
++            && let Some(ScanoutBuffer::Wayland(buffer)) = state.buffer().map(|b| &b.buffer)
++            && let Some(point) = buffer.acquire_point()
++            && point.is_signaled()
++        {
++            next.frame.client_fence = point.export_sync_file().ok();
++        }
 +    }
 +
 +    /// Queue color properties owned by this exact prepared framebuffer. They
@@ -435,7 +726,7 @@ index 3f471cf..195a57d 100644
          if !self.surface.is_active() {
              return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
          }
-@@ -2448,6 +2575,15 @@ where
+@@ -2448,6 +2599,15 @@ where
              return Err(FrameErrorType::<A, F>::EmptyFrame);
          }
  
@@ -451,7 +742,7 @@ index 3f471cf..195a57d 100644
          if let Some(plane_state) = prepared_frame.frame.plane_state(self.surface.plane()) {
              if !plane_state.skip {
                  let slot = plane_state.buffer().and_then(|config| match &config.buffer {
-@@ -2464,11 +2600,13 @@ where
+@@ -2464,11 +2624,13 @@ where
          self.queued_frame = Some(QueuedFrame {
              prepared_frame,
              user_data,
@@ -467,7 +758,7 @@ index 3f471cf..195a57d 100644
      }
  
      /// Commits the current frame for scan-out.
-@@ -2507,16 +2645,54 @@ where
+@@ -2507,16 +2669,46 @@ where
              }
          }
  
@@ -480,17 +771,9 @@ index 3f471cf..195a57d 100644
 +        // frame retry path. A rejected input fence must not strand a CRTC
 +        // before its first flip. Only retry a lone swapchain primary, with
 +        // the same storage and a completed rendering sync point.
-+        let refused = match &flip {
-+            Err(DrmError::TestFailed(_)) => true,
-+            Err(DrmError::Access(err)) => matches!(
-+                err.source.raw_os_error(),
-+                Some(libc::EINVAL | libc::ERANGE | libc::ENOSPC | libc::EOPNOTSUPP)
-+            ),
-+            _ => false,
-+        };
 +        let primary = self.surface.plane();
 +        if self.supports_fencing
-+            && refused
++            && flip.as_ref().is_err_and(input_fence_refused)
 +            && prepared_frame
 +                .frame
 +                .planes
@@ -523,7 +806,7 @@ index 3f471cf..195a57d 100644
          }
  
          res
-@@ -2538,21 +2714,46 @@ where
+@@ -2538,22 +2730,56 @@ where
      }
  
      #[profiling::function]
@@ -537,45 +820,59 @@ index 3f471cf..195a57d 100644
  
          let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
 -        let flip = if self.surface.commit_pending() {
+-            prepared_frame
+-                .frame
+-                .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
+-        } else {
+-            prepared_frame
+-                .frame
+-                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
 +        // Synchronous describes tearing policy. A regular atomic page flip
 +        // still uses NONBLOCK, while commit() waits for the modeset to finish.
 +        let needs_commit = !properties.is_empty() || self.surface.commit_pending();
 +        let blocking_atomic = needs_commit && !self.surface.is_legacy();
-+        let flip = if !properties.is_empty() {
-+            self.surface
-+                .commit_with_properties(
-+                    prepared_frame
-+                        .frame
-+                        .build_planes(&self.surface, self.supports_fencing, false),
-+                    true,
-+                    &properties,
++        let submit = |frame: &mut CompositorFrameState<A, F>| {
++            if !properties.is_empty() {
++                self.surface
++                    .commit_with_properties(
++                        frame.build_planes(&self.surface, self.supports_fencing, false),
++                        true,
++                        &properties,
++                    )
++                    .map(|_| FrameSubmission::Synchronous)
++            } else if needs_commit {
++                frame
++                    .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
++                    .map(|_| FrameSubmission::Synchronous)
++            } else {
++                let try_async = prefer_async
++                    && allow_partial_update
++                    && !self.reset_pending
++                    && frame.async_replacement(&self.current_frame, self.surface.plane());
++                frame.page_flip(
++                    &self.surface,
++                    self.supports_fencing,
++                    allow_partial_update,
++                    try_async,
 +                )
-+                .map(|_| FrameSubmission::Synchronous)
-+        } else if needs_commit {
-             prepared_frame
-                 .frame
-                 .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
-+                .map(|_| FrameSubmission::Synchronous)
-         } else {
--            prepared_frame
--                .frame
--                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
-+            let try_async = prefer_async
-+                && allow_partial_update
-+                && !self.reset_pending
-+                && prepared_frame
-+                    .frame
-+                    .async_replacement(&self.current_frame, self.surface.plane());
-+            prepared_frame.frame.page_flip(
-+                &self.surface,
-+                self.supports_fencing,
-+                allow_partial_update,
-+                try_async,
-+            )
++            }
          };
++        let mut flip = submit(&mut prepared_frame.frame);
++        // No ioctl succeeded yet. Keep the same framebuffer, properties
++        // and feedback. A completed acquire permits one retry with the
++        // original sync policy before handle_flip blacklists the element.
++        if flip.as_ref().is_err_and(input_fence_refused) && prepared_frame.frame.client_fence.take().is_some()
++        {
++            flip = submit(&mut prepared_frame.frame);
++            if flip.is_ok() {
++                self.supports_client_fencing = false;
++                warn!("CRTC {:?} refused the client acquire fence", self.crtc());
++            }
++        }
  
          let res = self.handle_flip(&prepared_frame, flip);
-@@ -2561,17 +2762,18 @@ where
+ 
+@@ -2561,17 +2787,18 @@ where
              self.pending_frame = Some(PendingFrame {
                  frame: prepared_frame.frame,
                  user_data,
@@ -597,7 +894,7 @@ index 3f471cf..195a57d 100644
          match flip {
              Ok(_) => {
                  if prepared_frame.kind == PreparedFrameKind::Full {
-@@ -2609,6 +2811,49 @@ where
+@@ -2609,6 +2836,49 @@ where
          flip.map_err(FrameError::DrmError)
      }
  
@@ -647,7 +944,7 @@ index 3f471cf..195a57d 100644
      /// Marks the current frame as submitted.
      ///
      /// *Note*: Needs to be called, after the vblank event of the matching [`DrmDevice`](super::DrmDevice)
-@@ -2616,10 +2861,11 @@ where
+@@ -2616,10 +2886,11 @@ where
      /// Otherwise the underlying swapchain will run out of buffers eventually.
      #[profiling::function]
      pub fn frame_submitted(&mut self) -> FrameResult<Option<U>, A, F> {
@@ -661,7 +958,7 @@ index 3f471cf..195a57d 100644
              }
              Ok(Some(user_data))
          } else {
-@@ -2632,6 +2878,12 @@ where
+@@ -2632,6 +2903,12 @@ where
          self.swapchain.reset_buffers();
      }
  
@@ -674,7 +971,7 @@ index 3f471cf..195a57d 100644
      /// Reset the age for all buffers.
      ///
      /// This can be used to efficiently clear the damage history without having to
-@@ -2766,6 +3018,26 @@ where
+@@ -2766,6 +3043,32 @@ where
          &self.surface
      }
  
@@ -686,6 +983,12 @@ index 3f471cf..195a57d 100644
 +            (ScanoutBuffer::Swapchain(_), DrmFramebuffer::Exporter(fb)) => Some(fb),
 +            _ => None,
 +        }
++    }
++
++    /// Whether the current frame was accepted with the primary client's
++    /// own acquire sync_file. Excludes synthetic fences and queued frames.
++    pub fn current_client_fence(&self) -> bool {
++        self.current_frame.client_fence.is_some()
 +    }
 +
 +    /// Return the active primary plane's Wayland framebuffer. Never include
@@ -701,7 +1004,7 @@ index 3f471cf..195a57d 100644
      /// Get the format of the underlying swapchain
      pub fn format(&self) -> DrmFourcc {
          self.swapchain.format()
-@@ -2776,6 +3048,46 @@ where
+@@ -2776,6 +3079,46 @@ where
          self.swapchain.modifiers()
      }
  
@@ -748,7 +1051,7 @@ index 3f471cf..195a57d 100644
      /// Reset the underlying swapchain and assign a new color format.
      pub fn set_format(
          &mut self,
-@@ -4090,6 +4402,7 @@ where
+@@ -4090,6 +4433,7 @@ where
              .iter_mut()
              .for_each(|(_, state)| *state = Default::default());
          self.pending_frame = None;
@@ -756,7 +1059,7 @@ index 3f471cf..195a57d 100644
          self.queued_frame = None;
          self.next_frame = None;
  
-@@ -4443,3 +4756,23 @@ fn drm_compositor_is_send() {
+@@ -4443,3 +4787,23 @@ fn drm_compositor_is_send() {
      is_send::<DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>>(
      );
  }
@@ -2680,6 +2983,85 @@ index 8a47aaa..a685109 100644
                  channel::Event::Closed => {
                      // Tx is stored inside of Seat, and Rc<Seat> is stored in LibSeatSessionNotifier so this is unreachable
                  }
+diff --git a/src/desktop/wayland/utils.rs b/src/desktop/wayland/utils.rs
+index 40104be..20e1a44 100644
+--- a/src/desktop/wayland/utils.rs
++++ b/src/desktop/wayland/utils.rs
+@@ -18,7 +18,7 @@ use crate::{
+ };
+ use std::{cell::RefCell, sync::Mutex, time::Duration};
+ use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+-use wayland_server::protocol::wl_surface;
++use wayland_server::protocol::{wl_callback, wl_surface};
+ 
+ pub use super::super::space::wayland::output_update;
+ 
+@@ -219,14 +219,39 @@ where
+ /// Surfaces the renderer knows to have no buffer, and their subsurfaces, never receive frame
+ /// callbacks, the same way they are not rendered.
+ pub fn send_frames_surface_tree<T, F>(
++    surface: &wl_surface::WlSurface,
++    output: &Output,
++    time: T,
++    throttle: Option<Duration>,
++    primary_scan_out_output: F,
++) where
++    T: Into<Duration>,
++    F: FnMut(&wl_surface::WlSurface, &SurfaceData) -> Option<Output>,
++{
++    send_frames_surface_tree_with_limit(
++        surface,
++        output,
++        time,
++        throttle,
++        primary_scan_out_output,
++        |_, callbacks| callbacks.len(),
++    );
++}
++
++/// Like [`send_frames_surface_tree`], but only send a prefix of the callbacks
++/// pending on each surface. This lets a compositor completing a queued frame
++/// leave requests from subsequent commits pending for a later frame.
++pub fn send_frames_surface_tree_with_limit<T, F, L>(
+     surface: &wl_surface::WlSurface,
+     output: &Output,
+     time: T,
+     throttle: Option<Duration>,
+     mut primary_scan_out_output: F,
++    mut limit: L,
+ ) where
+     T: Into<Duration>,
+     F: FnMut(&wl_surface::WlSurface, &SurfaceData) -> Option<Output>,
++    L: FnMut(&wl_surface::WlSurface, &[wl_callback::WlCallback]) -> usize,
+ {
+     let time = time.into();
+ 
+@@ -264,17 +289,16 @@ pub fn send_frames_surface_tree<T, F>(
+             let send_frame_callback = on_primary_scanout_output || frame_overdue;
+ 
+             if send_frame_callback {
+-                surface_frame_throttling_state.update_last_sent(time);
+-
+                 // the surface may not have any user_data if it is a subsurface and has not
+                 // yet been committed
+-                for callback in states
+-                    .cached_state
+-                    .get::<SurfaceAttributes>()
+-                    .current()
+-                    .frame_callbacks
+-                    .drain(..)
+-                {
++                let mut cached = states.cached_state.get::<SurfaceAttributes>();
++                let callbacks = &mut cached.current().frame_callbacks;
++                let count = limit(surface, callbacks).min(callbacks.len());
++                if count == 0 && !callbacks.is_empty() {
++                    return;
++                }
++                surface_frame_throttling_state.update_last_sent(time);
++                for callback in callbacks.drain(..count) {
+                     callback.done(time.as_millis() as u32);
+                 }
+             }
 diff --git a/src/input/keyboard/mod.rs b/src/input/keyboard/mod.rs
 index 530bddf..937d713 100644
 --- a/src/input/keyboard/mod.rs

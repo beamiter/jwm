@@ -18,7 +18,7 @@ use crate::{
 };
 use std::{cell::RefCell, sync::Mutex, time::Duration};
 use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
-use wayland_server::protocol::wl_surface;
+use wayland_server::protocol::{wl_callback, wl_surface};
 
 pub use super::super::space::wayland::output_update;
 
@@ -223,10 +223,35 @@ pub fn send_frames_surface_tree<T, F>(
     output: &Output,
     time: T,
     throttle: Option<Duration>,
-    mut primary_scan_out_output: F,
+    primary_scan_out_output: F,
 ) where
     T: Into<Duration>,
     F: FnMut(&wl_surface::WlSurface, &SurfaceData) -> Option<Output>,
+{
+    send_frames_surface_tree_with_limit(
+        surface,
+        output,
+        time,
+        throttle,
+        primary_scan_out_output,
+        |_, callbacks| callbacks.len(),
+    );
+}
+
+/// Like [`send_frames_surface_tree`], but only send a prefix of the callbacks
+/// pending on each surface. This lets a compositor completing a queued frame
+/// leave requests from subsequent commits pending for a later frame.
+pub fn send_frames_surface_tree_with_limit<T, F, L>(
+    surface: &wl_surface::WlSurface,
+    output: &Output,
+    time: T,
+    throttle: Option<Duration>,
+    mut primary_scan_out_output: F,
+    mut limit: L,
+) where
+    T: Into<Duration>,
+    F: FnMut(&wl_surface::WlSurface, &SurfaceData) -> Option<Output>,
+    L: FnMut(&wl_surface::WlSurface, &[wl_callback::WlCallback]) -> usize,
 {
     let time = time.into();
 
@@ -264,17 +289,16 @@ pub fn send_frames_surface_tree<T, F>(
             let send_frame_callback = on_primary_scanout_output || frame_overdue;
 
             if send_frame_callback {
-                surface_frame_throttling_state.update_last_sent(time);
-
                 // the surface may not have any user_data if it is a subsurface and has not
                 // yet been committed
-                for callback in states
-                    .cached_state
-                    .get::<SurfaceAttributes>()
-                    .current()
-                    .frame_callbacks
-                    .drain(..)
-                {
+                let mut cached = states.cached_state.get::<SurfaceAttributes>();
+                let callbacks = &mut cached.current().frame_callbacks;
+                let count = limit(surface, callbacks).min(callbacks.len());
+                if count == 0 && !callbacks.is_empty() {
+                    return;
+                }
+                surface_frame_throttling_state.update_last_sent(time);
+                for callback in callbacks.drain(..count) {
                     callback.done(time.as_millis() as u32);
                 }
             }
