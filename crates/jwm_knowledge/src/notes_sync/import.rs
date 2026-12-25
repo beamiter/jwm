@@ -3,7 +3,7 @@
 use super::{
     LocalRootWitness, ManifestEntry, ReplicaIdentity, ReplicaLock, open_notebook_root,
     read_replica_identity,
-    wire::{MAX_NOTE_BYTES, MAX_PATH_BYTES, supported_note},
+    wire::{MAX_NOTE_BYTES, valid_leaf},
 };
 use jwm_content_core::FileVersion;
 use rustix::{
@@ -41,14 +41,6 @@ impl From<io::Error> for NewNoteError {
     fn from(error: io::Error) -> Self {
         Self::BeforePublication(error)
     }
-}
-
-fn valid_leaf(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_PATH_BYTES
-        && !name.starts_with('.')
-        && !name.contains(['/', '\0'])
-        && supported_note(Path::new(name))
 }
 
 fn authorize(

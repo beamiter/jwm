@@ -893,3 +893,188 @@ fn scoped_preview_refuses_wrong_path_witness_and_replica_before_ssh() {
     assert!(unscoped.stdout.is_empty());
     assert!(String::from_utf8_lossy(&unscoped.stderr).contains("Usage:"));
 }
+
+fn start_v4(root: &Path, identity: [u8; 32]) -> Session {
+    use std::os::unix::fs::MetadataExt;
+    let witness = fs::metadata(root).unwrap();
+    let mut session = Session(
+        Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-lock"))
+            .arg(root)
+            .arg("--expect-root")
+            .arg(witness.dev().to_string())
+            .arg(witness.ino().to_string())
+            .arg("--allow-body-read")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    session.write(b"JWMNS\x04");
+    assert_eq!(session.receive(), b'R');
+    let mut received = [0; 32];
+    session
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut received)
+        .unwrap();
+    assert_eq!(received, identity);
+    session.write(b"L");
+    assert_eq!(session.receive(), b'L');
+    session
+}
+
+fn body_request(name: &str, bytes: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut request = vec![b'N'];
+    request.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    request.extend_from_slice(name.as_bytes());
+    request.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    request.extend_from_slice(&Sha256::digest(bytes));
+    request
+}
+
+fn assert_no_body(mut session: Session) {
+    let mut output = Vec::new();
+    session
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_to_end(&mut output)
+        .unwrap();
+    assert!(output.is_empty());
+    assert!(!session.0.wait().unwrap().success());
+}
+
+#[test]
+fn v4_body_is_opt_in_exact_bounded_and_one_per_locked_offer() {
+    use jwm_knowledge::notes_sync::{ManifestEntry, decode_note_body};
+    use sha2::{Digest, Sha256};
+    let notebook = Sandbox::new();
+    let identity = provision(&notebook.0, 1, 2);
+    let name = "研究.MD";
+    let bytes = b"\xef\xbb\xbfexact\r\n";
+    fs::write(notebook.0.join(name), bytes).unwrap();
+    let mut default = Session::start(&notebook.0);
+    default.write(b"JWMNS\x04");
+    assert_no_body(default);
+    let mut legacy = hello_v3(&notebook.0, identity);
+    legacy.write(b"LM");
+    assert_eq!(legacy.receive(), b'L');
+    manifest(&mut legacy);
+    legacy.write(&body_request(name, bytes));
+    assert_no_body(legacy);
+
+    let mut locked = start_v4(&notebook.0, identity);
+    locked.write(b"M");
+    assert_eq!(manifest(&mut locked).len(), 1);
+    let request = body_request(name, bytes);
+    locked.write(&request);
+    let mut frame = vec![0; 5 + bytes.len()];
+    locked
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut frame)
+        .unwrap();
+    let expected = ManifestEntry {
+        bytes: bytes.len() as u64,
+        digest: Sha256::digest(bytes).into(),
+    };
+    assert_eq!(decode_note_body(&frame, &expected).unwrap(), bytes);
+    for i in 0..frame.len() {
+        assert!(decode_note_body(&frame[..i], &expected).is_err());
+    }
+    let mut trailing = frame.clone();
+    trailing.push(0);
+    assert!(decode_note_body(&trailing, &expected).is_err());
+    frame[5] ^= 1;
+    assert!(decode_note_body(&frame, &expected).is_err());
+    assert!(matches!(acquire(&notebook.0), Err(b'B')));
+    locked.write(&request);
+    assert_no_body(locked);
+    drop(acquire(&notebook.0).unwrap());
+    assert_eq!(fs::read(notebook.0.join(name)).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&notebook.0).unwrap().count(), 2);
+}
+
+#[test]
+fn v4_refuses_out_of_offer_or_changed_source_without_emitting_body() {
+    let notebook = Sandbox::new();
+    let identity = provision(&notebook.0, 1, 2);
+    let note = notebook.0.join("note.md");
+    let bytes = b"exact";
+    fs::write(&note, bytes).unwrap();
+    fs::write(notebook.0.join(".hidden.md"), bytes).unwrap();
+    fs::create_dir(notebook.0.join("nested")).unwrap();
+    fs::write(notebook.0.join("nested/child.md"), bytes).unwrap();
+    let mut unoffered = start_v4(&notebook.0, identity);
+    unoffered.write(&body_request("note.md", bytes));
+    assert_no_body(unoffered);
+    for (name, requested) in [
+        ("../note.md", &bytes[..]),
+        (".hidden.md", &bytes[..]),
+        ("nested/child.md", &bytes[..]),
+        ("note.md", &b"wrong"[..]),
+    ] {
+        let mut session = start_v4(&notebook.0, identity);
+        session.write(b"M");
+        manifest(&mut session);
+        session.write(&body_request(name, requested));
+        assert_no_body(session);
+    }
+    for mode in 0..4 {
+        fs::write(&note, bytes).unwrap();
+        let mut session = start_v4(&notebook.0, identity);
+        session.write(b"M");
+        manifest(&mut session);
+        match mode {
+            0 => fs::write(&note, b"wrong").unwrap(),
+            1 => {
+                fs::remove_file(&note).unwrap();
+                std::os::unix::fs::symlink(".hidden.md", &note).unwrap();
+            }
+            2 => fs::hard_link(&note, notebook.0.join("alias.md")).unwrap(),
+            _ => {
+                provision(&notebook.0, 1, 3);
+            }
+        }
+        session.write(&body_request("note.md", bytes));
+        assert_no_body(session);
+        if mode == 1 {
+            fs::remove_file(&note).unwrap();
+        }
+        if mode == 2 {
+            fs::remove_file(notebook.0.join("alias.md")).unwrap();
+        }
+        if mode == 3 {
+            provision(&notebook.0, 1, 2);
+        }
+    }
+    drop(acquire(&notebook.0).unwrap());
+    assert_eq!(fs::read(notebook.0.join(".hidden.md")).unwrap(), bytes);
+}
+
+#[test]
+fn v4_rejects_same_name_replacement_root_even_with_copied_identity() {
+    let parent = Sandbox::new();
+    let root = parent.0.join("notes");
+    fs::create_dir(&root).unwrap();
+    let identity = provision(&root, 1, 2);
+    fs::write(root.join("a.md"), b"same").unwrap();
+    let mut session = start_v4(&root, identity);
+    session.write(b"M");
+    manifest(&mut session);
+    fs::rename(&root, parent.0.join("old")).unwrap();
+    fs::create_dir(&root).unwrap();
+    provision(&root, 1, 2);
+    fs::write(root.join("a.md"), b"same").unwrap();
+    session.write(&body_request("a.md", b"same"));
+    assert_no_body(session);
+    assert_eq!(fs::read(parent.0.join("old/a.md")).unwrap(), b"same");
+    assert_eq!(fs::read(root.join("a.md")).unwrap(), b"same");
+}

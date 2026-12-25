@@ -300,6 +300,34 @@ External writers can still edit or rename a root after any observation; no
 claim of cross-host atomicity, durable journal, nested-path write support,
 same-UID/root attacker isolation, or physical-device acceptance is made. The product preview remains read-only.
 
+## Explicit read-only body offer (development checkpoint)
+
+The lock helper supports an opt-in v4 protocol only when an operator starts
+it with an absolute provisioned root, `--expect-root DEVICE INODE` and
+`--allow-body-read`. The existing v1–v3 launchers, preview CLI and desktop
+do not enable it. Do not expose this mode to a peer who is only trusted for
+inventory. SSH authentication and a trusted operator-configured root remain
+required; the protocol identity is not an authentication credential.
+
+v4 retains v3's identity hello and lock exchange. After one complete `M`
+inventory, one `N` request may select a top-level visible Markdown/text
+leaf from that exact offer: marker, big-endian u16 UTF-8 path length, path,
+u64 offered byte count and 32-byte offered SHA-256. The successful reply
+is `N`, big-endian u32 length, exact raw bytes (at most 8 MiB). It is
+validated as one whole frame; incomplete, trailing or different bytes are
+not success. The helper pins the single-link regular source with no-follow
+resolution, checks the file version and name again after reading, and
+reauthorizes root and provisioned identity before sending. Same-session
+requests outside the manifest or repeated body requests fail closed.
+The existing absolute 30-second session deadline also applies to the
+body write; a blocked reader cannot extend the lock indefinitely.
+
+This is a one-note read boundary, not a write, acknowledgement or common
+base. The future apply coordinator must verify both identities/locks and
+repeat the source/draft eligibility check at publication. A readable
+notebook does not imply support for safe anonymous publication on the
+destination filesystem. No fallback may overwrite or expose partial writes.
+
 ## Required acceptance before enabling writes
 
 On two independent Linux replicas over real OpenSSH: simultaneous opposite
