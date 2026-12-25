@@ -52,13 +52,18 @@ import lets the secondary card scan out the compositor's DMA-BUF without a
 CPU copy. JWM passes the render fence to KMS where possible and waits for
 the renderer when no usable fence descriptor is available.
 
-If every PRIME configuration fails at setup, JWM tries an 8-bit local
-scanout buffer on that output. Copying the rendered rows consumes CPU and
-memory bandwidth. Other heads on the same card keep their own paths.
-Changing modes rechecks import at the new size before publishing the
-layout. A failed test triggers rollback if the previous mode is available.
-A rendering failure on a running secondary head delays retries for that
-head, starting at 50 ms and increasing to at most 2 seconds.
+If every PRIME configuration fails at setup, JWM tries a 10-bit and then
+an 8-bit scanout-local buffer. It can use a linear GBM buffer or allocate
+a dumb buffer through KMS, including on cards without a GBM driver.
+It waits for rendering to finish and copies each row at its original
+depth. This consumes CPU and memory bandwidth.
+
+A mode change tests PRIME again at the new size and current color depth
+before publishing the layout. If neither path works, JWM tries to restore
+the previous mode. Power-on, VT resume and swapchain export failures can
+also trigger a fresh probe. A failed submission delays retries on that
+head, starting at 50 ms and increasing to at most 2 seconds. Other heads
+keep their own scanout paths and presentation schedules.
 
 In the Wayland status report, each `presentation_timing.outputs[]` entry
 lists `render_device` and `scanout_device`. For a confirmed compositor
@@ -73,8 +78,8 @@ framebuffer it also reports the following fields.
 Direct client scanout and asynchronous page flips remain restricted to
 eligible outputs on the render card. The compositor storage fields are
 absent during direct client scanout and while the current framebuffer
-is unconfirmed, including after a VT handoff or power change. A 10-bit
-PRIME framebuffer is one prerequisite for [secondary HDR](hdr.md#hdr-on-a-secondary-gpu).
+is unconfirmed, including after a VT handoff or power change. A confirmed
+10-bit import or completed 10-bit copy is one prerequisite for [secondary HDR](hdr.md#hdr-on-a-secondary-gpu).
 Use per-output completion counters and color delivery to check presentation.
 
 Where available, Wayland clients receive the panel's EDID manufacturer,

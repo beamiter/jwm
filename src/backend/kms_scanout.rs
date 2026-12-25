@@ -1,9 +1,8 @@
 //! Each secondary CRTC negotiates its own swapchain. Try PRIME without
 //! allocating or mapping storage on the scanout GPU. Only a rejected
-//! configuration may use scanout-local, 8-bit CPU copies.
+//! configuration may use a scanout-local, same-depth copy.
 use super::{DrmDeviceFd, Fourcc, GbmBufferFlags, GbmDevice, NodeFilter};
 use crate::backend::api::ScanoutBufferPath;
-use crate::sync_ext::MutexExt;
 use smithay::backend::{
     allocator::{
         Allocator, Buffer, Format, Modifier, dmabuf::AsDmabuf, format::get_opaque, gbm::GbmBuffer,
@@ -11,16 +10,19 @@ use smithay::backend::{
     drm::{
         Framebuffer,
         exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter},
-        gbm::{GbmFramebuffer, framebuffer_from_bo},
+        gbm::GbmFramebuffer,
     },
     renderer::sync::SyncPoint,
 };
 use smithay::reexports::drm::control::framebuffer;
-use std::{io, sync::Mutex};
+use std::io;
 
 #[path = "kms_prime.rs"]
 mod prime;
-use prime::PrimeFramebuffer;
+use prime::RegisteredFramebuffer;
+#[path = "kms_copy.rs"]
+mod copy;
+use copy::CopyFramebuffer;
 
 pub(super) const COLOR_FORMATS: [Fourcc; 4] = [
     Fourcc::Argb2101010,
@@ -78,12 +80,18 @@ impl Allocator for ScanoutAllocator {
                 _ => {}
             }
         }
-        let bo = gbm.create_buffer_object(
-            width,
-            height,
-            code,
-            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT | GbmBufferFlags::LINEAR,
-        )?;
+        // The render GPU need not be able to scan out its own linear
+        // buffer. Only the destination CRTC is going to display it.
+        let flags = GbmBufferFlags::RENDERING | GbmBufferFlags::LINEAR;
+        let bo = gbm
+            .create_buffer_object(width, height, code, flags | GbmBufferFlags::SCANOUT)
+            .or_else(|_| gbm.create_buffer_object(width, height, code, flags))?;
+        if !matches!(bo.modifier(), Modifier::Linear | Modifier::Invalid) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GBM returned a non-linear layout for a linear PRIME buffer",
+            ));
+        }
         Ok(GbmBuffer::from_bo(bo, true))
     }
 }
@@ -107,7 +115,7 @@ fn secondary_layouts(mut layouts: Vec<Modifier>, copy: bool) -> Vec<Vec<Modifier
 pub(super) enum ScanoutExporter {
     Local(GbmFramebufferExporter<DrmDeviceFd>),
     Prime(Option<GbmDevice<DrmDeviceFd>>),
-    Copy(GbmDevice<DrmDeviceFd>),
+    Copy(Option<GbmDevice<DrmDeviceFd>>),
 }
 
 impl ScanoutExporter {
@@ -119,23 +127,28 @@ impl ScanoutExporter {
 #[derive(Debug)]
 pub(super) enum ScanoutFramebuffer {
     Local(GbmFramebuffer),
-    Prime(PrimeFramebuffer),
-    Copy {
-        // Release the framebuffer before dropping its backing storage.
-        fb: GbmFramebuffer,
-        local: Mutex<GbmBuffer>,
-    },
+    Prime(RegisteredFramebuffer),
+    Copy(Box<CopyFramebuffer>),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Storage {
     pub(super) path: ScanoutBufferPath,
     pub(super) format: Format,
+    pub(super) copy_complete: bool,
 }
 
 impl Storage {
-    pub(super) fn verified_prime_10bit(self, allocated: Fourcc) -> bool {
-        self.path == ScanoutBufferPath::Prime
+    pub(super) fn verified_10bit(self, allocated: Fourcc) -> bool {
+        let proven = match self.path {
+            ScanoutBufferPath::Prime => true,
+            ScanoutBufferPath::CpuCopy => {
+                self.copy_complete
+                    && matches!(self.format.modifier, Modifier::Linear | Modifier::Invalid)
+            }
+            ScanoutBufferPath::Local => false,
+        };
+        proven
             && matches!(allocated, Fourcc::Argb2101010 | Fourcc::Xrgb2101010)
             && (self.format.code == allocated || get_opaque(allocated) == Some(self.format.code))
     }
@@ -154,11 +167,12 @@ impl ScanoutFramebuffer {
         let path = match self {
             Self::Local(_) => ScanoutBufferPath::Local,
             Self::Prime(_) => ScanoutBufferPath::Prime,
-            Self::Copy { .. } => ScanoutBufferPath::CpuCopy,
+            Self::Copy(_) => ScanoutBufferPath::CpuCopy,
         };
         Storage {
             path,
             format: self.format(),
+            copy_complete: matches!(self,Self::Copy(copy) if copy.complete()),
         }
     }
 }
@@ -166,7 +180,8 @@ impl ScanoutFramebuffer {
 impl AsRef<framebuffer::Handle> for ScanoutFramebuffer {
     fn as_ref(&self) -> &framebuffer::Handle {
         match self {
-            Self::Local(fb) | Self::Copy { fb, .. } => fb.as_ref(),
+            Self::Local(fb) => fb.as_ref(),
+            Self::Copy(copy) => &copy.fb.handle,
             Self::Prime(fb) => &fb.handle,
         }
     }
@@ -175,7 +190,8 @@ impl AsRef<framebuffer::Handle> for ScanoutFramebuffer {
 impl Framebuffer for ScanoutFramebuffer {
     fn format(&self) -> Format {
         match self {
-            Self::Local(fb) | Self::Copy { fb, .. } => fb.format(),
+            Self::Local(fb) => fb.format(),
+            Self::Copy(copy) => copy.fb.format,
             Self::Prime(fb) => fb.format,
         }
     }
@@ -202,7 +218,7 @@ impl ExportFramebuffer<GbmBuffer> for ScanoutExporter {
 
     fn swapchain_fallback(&self) -> Option<Self> {
         match self {
-            Self::Prime(Some(gbm)) => Some(Self::Copy(gbm.clone())),
+            Self::Prime(gbm) => Some(Self::Copy(gbm.clone())),
             _ => None,
         }
     }
@@ -225,7 +241,7 @@ impl ExportFramebuffer<GbmBuffer> for ScanoutExporter {
                     return Ok(None);
                 };
                 let image = source.export().map_err(io::Error::other)?;
-                return PrimeFramebuffer::new(drm, &image, use_opaque)
+                return RegisteredFramebuffer::import(drm, &image, use_opaque)
                     .map(|fb| Some(ScanoutFramebuffer::Prime(fb)));
             }
             Self::Copy(gbm) => gbm,
@@ -233,22 +249,14 @@ impl ExportFramebuffer<GbmBuffer> for ScanoutExporter {
         let ExportBuffer::Allocator(source) = buffer else {
             return Ok(None);
         };
-        let format = source.format().code;
-        if !matches!(format, Fourcc::Argb8888 | Fourcc::Xrgb8888) {
+        let format = source.format();
+        if !COLOR_FORMATS.contains(&format.code)
+            || !matches!(format.modifier, Modifier::Linear | Modifier::Invalid)
+        {
             return Ok(None);
         }
-        let bo = gbm.create_buffer_object(
-            source.width(),
-            source.height(),
-            format,
-            GbmBufferFlags::SCANOUT | GbmBufferFlags::LINEAR,
-        )?;
-        let local = GbmBuffer::from_bo(bo, true);
-        let fb = framebuffer_from_bo(drm, &local, use_opaque).map_err(io::Error::other)?;
-        Ok(Some(ScanoutFramebuffer::Copy {
-            fb,
-            local: Mutex::new(local),
-        }))
+        CopyFramebuffer::new(drm, gbm.as_ref(), source, use_opaque)
+            .map(|copy| Some(ScanoutFramebuffer::Copy(Box::new(copy))))
     }
 
     fn finish_frame(
@@ -257,27 +265,25 @@ impl ExportFramebuffer<GbmBuffer> for ScanoutExporter {
         fb: &Self::Framebuffer,
         sync: &SyncPoint,
     ) -> io::Result<()> {
-        let ScanoutFramebuffer::Copy { local, .. } = fb else {
-            return Ok(());
-        };
-        // Map only after the producer fence. GBM handles cache maintenance
-        // and gives the two mappings independent pitches.
-        sync.wait().map_err(io::Error::other)?;
-        let (w, h) = (source.width(), source.height());
-        source.map(0, 0, w, h, |src| {
-            local.lock_safe().map_mut(0, 0, w, h, |dst| {
-                let stride = dst.stride() as usize;
-                copy_rows(
-                    src.buffer(),
-                    src.stride() as usize,
-                    dst.buffer_mut(),
-                    stride,
-                    w as usize,
-                    h as usize,
-                )
-            })?
-        })?
+        match fb {
+            ScanoutFramebuffer::Copy(copy) => copy.finish(source, sync),
+            _ => Ok(()),
+        }
     }
+}
+
+fn check_mapping(len: usize, pitch: usize, width: usize, height: usize) -> io::Result<usize> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid cross-device scanout mapping",
+        )
+    };
+    let bytes = width.checked_mul(4).ok_or_else(invalid)?;
+    if bytes == 0 || height == 0 || pitch < bytes || len / pitch < height {
+        return Err(invalid());
+    }
+    Ok(bytes)
 }
 
 fn copy_rows(
@@ -288,22 +294,8 @@ fn copy_rows(
     width: usize,
     height: usize,
 ) -> io::Result<()> {
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid cross-device scanout mapping",
-        )
-    };
-    let bytes = width.checked_mul(4).ok_or_else(invalid)?;
-    if bytes == 0
-        || height == 0
-        || src_pitch < bytes
-        || dst_pitch < bytes
-        || src.len() / src_pitch < height
-        || dst.len() / dst_pitch < height
-    {
-        return Err(invalid());
-    }
+    let bytes = check_mapping(src.len(), src_pitch, width, height)?;
+    check_mapping(dst.len(), dst_pitch, width, height)?;
     for (from, to) in src
         .chunks_exact(src_pitch)
         .zip(dst.chunks_exact_mut(dst_pitch))
@@ -343,6 +335,7 @@ mod tests {
         use ScanoutBufferPath::{CpuCopy, Local, Prime};
         let storage = |path, code| Storage {
             path,
+            copy_complete: false,
             format: Format {
                 code,
                 modifier: Modifier::Linear,
@@ -351,18 +344,46 @@ mod tests {
         let opaque = storage(Prime, Xrgb2101010);
         assert_eq!(opaque.fourcc(), "XR30");
         assert_eq!(opaque.modifier(), Some(0));
-        assert!(opaque.verified_prime_10bit(Argb2101010));
-        assert!(opaque.verified_prime_10bit(Xrgb2101010));
-        assert!(!opaque.verified_prime_10bit(Xrgb8888));
-        assert!(!storage(Prime, Xrgb8888).verified_prime_10bit(Xrgb8888));
-        assert!(!storage(Prime, Xbgr2101010).verified_prime_10bit(Argb2101010));
+        assert!(opaque.verified_10bit(Argb2101010));
+        assert!(opaque.verified_10bit(Xrgb2101010));
+        assert!(!opaque.verified_10bit(Xrgb8888));
+        assert!(!storage(Prime, Xrgb8888).verified_10bit(Xrgb8888));
+        assert!(!storage(Prime, Xbgr2101010).verified_10bit(Argb2101010));
         for path in [Local, CpuCopy] {
-            assert!(!storage(path, Xrgb2101010).verified_prime_10bit(Xrgb2101010));
+            assert!(!storage(path, Xrgb2101010).verified_10bit(Xrgb2101010));
         }
+        let mut copy = storage(CpuCopy, Xrgb2101010);
+        copy.copy_complete = true;
+        assert!(copy.verified_10bit(Argb2101010));
+        assert!(!copy.verified_10bit(Xrgb8888));
+        copy.format.modifier = Modifier::Generic_16_16_tile;
+        assert!(!copy.verified_10bit(Argb2101010));
         let mut implicit = storage(Prime, Argb2101010);
         implicit.format.modifier = Modifier::Invalid;
-        assert!(implicit.verified_prime_10bit(Argb2101010));
+        assert!(implicit.verified_10bit(Argb2101010));
         assert_eq!(implicit.modifier(), None);
+    }
+
+    #[test]
+    fn kms_only_devices_still_offer_a_bounded_copy_fallback() {
+        let preferred = ScanoutExporter::Prime(None);
+        let fallback = preferred.swapchain_fallback().unwrap();
+        assert!(matches!(fallback, ScanoutExporter::Copy(None)));
+        assert!(fallback.swapchain_fallback().is_none());
+    }
+
+    #[test]
+    fn ten_bit_copy_preserves_every_channel_and_alpha_bit() {
+        let pixels = (0..1024u32)
+            .flat_map(|v| {
+                ((v % 4) << 30 | v << 20 | (1023 - v) << 10 | ((v * 17) & 1023)).to_le_bytes()
+            })
+            .collect::<Vec<_>>();
+        let mut dst = vec![0x55; 2176 * 2];
+        copy_rows(&pixels, 2048, &mut dst, 2176, 512, 2).unwrap();
+        assert_eq!(&dst[..2048], &pixels[..2048]);
+        assert_eq!(&dst[2176..2176 + 2048], &pixels[2048..]);
+        assert_eq!(&dst[2048..2176], &[0x55; 128]);
     }
 
     #[test]

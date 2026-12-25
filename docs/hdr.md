@@ -49,7 +49,7 @@ could ever honour, answer `Ok` to `set_hdr_metadata`, and count towards
 
 | Reason | Meaning |
 | --- | --- |
-| `scanout_chain_*` | A secondary output needs a verified PRIME import of the render card's 10-bit image. Without that evidence it reports `scanout_chain_cross_device`. On both cards JWM then checks framebuffer depth, primary plane format, CRTC colour stages, BT.2020 connector colour space and HDR metadata support in that order. The first missing link determines the reason. |
+| `scanout_chain_*` | A secondary output needs a verified 10-bit PRIME import or a completed copy preserving all 10 bits per colour channel. Without that evidence it reports `scanout_chain_cross_device`. On both cards JWM then checks framebuffer depth, primary plane format, CRTC colour stages, BT.2020 connector colour space and HDR metadata support in that order. The first missing link determines the reason. |
 | `edid_lacks_hdr_profile` | The panel's EDID advertises neither PQ nor HLG, so there is no CTA-861.3 blob that would describe it. |
 | `connector_commit_rejected` | The driver rejected the HDR assertion. JWM drops the request and needs a fresh enable to retry. A temporary loss of DRM master or a busy CRTC leaves the request pending. If a combined VRR and colour change fails, JWM first tries to restore the previous VRR setting and retry the colour change. |
 | `advanced_color_management_disabled` | Clients are being told this output is exact sRGB. |
@@ -72,21 +72,23 @@ jwm-tool wayland-status --json | jq '.wayland_status.color_management.session_po
 
 Use the exact output name from `jwm-tool wayland-status --json`, including
 the card prefix. Check the output's `scanout_buffer_path` under
-`wayland_status.presentation_timing.outputs`. A `prime` path can also carry
-8-bit SDR. JWM requires evidence for the 10-bit framebuffer on that
+`wayland_status.presentation_timing.outputs`. Both `prime` and `cpu_copy`
+can carry 8-bit SDR. JWM requires evidence for the 10-bit framebuffer on that
 specific CRTC, even if a different output on the card already uses HDR.
 When the primary plane takes an opaque XRGB view of an ARGB allocation,
 JWM checks the framebuffer format that the plane actually receives.
 
-The `cpu_copy` fallback carries 8-bit SDR only. JWM repeats the storage
-and signal checks before staging HDR metadata. If the output falls back,
-it can still withdraw an earlier signal. Confirm a successful transition
-in the output's latest colour delivery after a new frame presents.
+On the `cpu_copy` path the receiving framebuffer must have a linear or
+implicit modifier. The copy must finish with all packed pixel words intact
+and the channel order preserved. An allocated buffer alone proves nothing.
+JWM checks storage and signalling again before staging HDR metadata.
+Use `scanout_fourcc` to distinguish XR30 or AR30 from XR24 or AR24, then
+confirm HDR in the output's latest colour delivery after a new frame presents.
 
-Waking a display can clear the current framebuffer. An existing HDR
-request on a 10-bit secondary output survives that gap. The first new
-frame uses SDR. Once that frame presents, JWM schedules a redraw to
-recheck its PRIME import and the rest of the chain. A fresh enable
+Waking a display, switching VTs or changing mode can invalidate the current
+framebuffer. An existing HDR request on a 10-bit secondary output survives
+that gap. The first new frame uses SDR. Once that frame presents, JWM
+rechecks the transfer path and the rest of the chain. A fresh enable
 command during the gap still receives `scanout_chain_cross_device`.
 An 8-bit fallback or incompatible framebuffer clears the request.
 
@@ -108,6 +110,13 @@ the whole delivery group (the pair is all-or-nothing). That is the visible
 cost of enabling HDR — and it is not optional, because the hardware pair is
 preferred wherever the CRTC has the stages, so without the steering an enable
 would be refused forever on exactly the hardware capable of HDR.
+
+On an idle desktop the first SDR flip on the software route schedules one
+new composition to check the request. No pointer motion or new client frame
+is needed. If overlapping SDR outputs acquire conflicting tone maps, the
+shared software plan can fail even for a separate HDR display. JWM holds
+the previous frame until it can withdraw the HDR signal with the SDR
+replacement. The request survives and can resume once the regions agree.
 
 `hardware_lut_route_clips_hdr_headroom` therefore stays as a backstop rather
 than the normal answer. Removing the trade-off entirely needs an FP16 scanout

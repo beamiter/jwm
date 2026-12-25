@@ -39,6 +39,32 @@ impl VrrCapability {
         self.probe == VrrProbe::FixedRate
     }
 
+    /// A stale VRR_ENABLED bit can survive a change in connector capability
+    /// (for example, if disabling the old setting failed). Keep the hardware
+    /// observation intact but no longer exempt this CRTC from the fixed group.
+    pub(super) fn adaptive_for_pacing(self, record: &VrrApplyRecord) -> bool {
+        self.supported() && record.confirmed_adaptive()
+    }
+
+    /// Recheck a previously admitted output-management no-op. Both a lost
+    /// capability and a changed policy can leave the published bit unchanged.
+    pub(super) fn accepts_echo(
+        self,
+        expected: bool,
+        observed: Option<bool>,
+        confirmed_override: Option<bool>,
+        keeps_mode: bool,
+    ) -> bool {
+        if self.fixed_rate() {
+            !expected && observed != Some(true)
+        } else {
+            self.supported()
+                && keeps_mode
+                && observed == Some(expected)
+                && confirmed_override == Some(expected)
+        }
+    }
+
     pub(super) fn reprobe(&mut self, probe: VrrProbe, smithay_enabled: bool) -> bool {
         if self.probe == probe {
             return false;
@@ -245,6 +271,42 @@ impl VrrApplyRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_enabled_bit_after_a_failed_withdrawal_cannot_split_fixed_heads() {
+        let mut record = VrrApplyRecord::new(true);
+        let mut capability = VrrCapability::new(VrrProbe::Switchable);
+        assert!(!capability.adaptive_for_pacing(&record));
+        record.presented(true, || Some(true));
+        assert!(capability.adaptive_for_pacing(&record));
+        for probe in [VrrProbe::FixedRate, VrrProbe::Unknown] {
+            assert!(capability.reprobe(probe, true));
+            record.new_mode();
+            record.record(false, None);
+            record.presented(true, || Some(true));
+            assert_eq!(record.observed(true, true, true), Some(true));
+            assert!(!capability.adaptive_for_pacing(&record));
+        }
+    }
+
+    #[test]
+    fn output_management_rechecks_capability_even_when_the_published_bit_did_not_change() {
+        let mut capability = VrrCapability::new(VrrProbe::FixedRate);
+        assert!(capability.accepts_echo(false, Some(false), None, false));
+        assert!(capability.accepts_echo(false, None, None, true));
+        assert!(!capability.accepts_echo(false, Some(true), None, true));
+        assert!(!capability.accepts_echo(true, Some(true), Some(true), true));
+        capability.reprobe(VrrProbe::Unknown, false);
+        assert!(!capability.accepts_echo(false, Some(false), None, true));
+        capability.reprobe(VrrProbe::Switchable, false);
+        assert!(!capability.accepts_echo(false, Some(false), None, true));
+        for value in [false, true] {
+            assert!(capability.accepts_echo(value, Some(value), Some(value), true));
+            assert!(!capability.accepts_echo(value, Some(value), Some(value), false));
+            assert!(!capability.accepts_echo(value, None, Some(value), true));
+            assert!(!capability.accepts_echo(value, Some(!value), Some(value), true));
+        }
+    }
 
     #[test]
     fn losing_support_only_allows_withdrawing_smithays_retained_vrr_bit() {

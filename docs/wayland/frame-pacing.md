@@ -36,15 +36,17 @@ JWM renders a shared desktop. With the default barrier it waits for every
 pending head. On a stable SDR desktop with mixed refresh enabled, available
 fast heads may advance while a slower head has a pending flip. Each busy
 fixed or unverified head must have a period more than 5% longer than the
-fastest ready head. This keeps 59.94 and 60 Hz fixed modes together. After
-a matching flip and CRTC read confirm VRR, a busy adaptive head no longer
-blocks ready outputs based on its nominal rate. For example, a nominal
+fastest ready head. This keeps 59.94 and 60 Hz fixed modes together. A busy
+adaptive head can run independently of its nominal rate when the connector
+probe supports VRR and a matching flip and CRTC read confirm it is enabled.
+If the panel withdraws VRR support, a stale enabled bit alone cannot split
+the fixed-rate group. For example, a nominal
 240 Hz panel waiting for a delayed flip can coexist with a 120 Hz desktop
 on the other panel. The loop waits whenever all heads are busy.
 
 Each busy output remembers one dirty bit and consumes the latest scene
-when free. It never holds an additional
-buffer or presentation callback for a skipped update. Replaying a deferred
+when free. It never holds an additional buffer or presentation callback
+for a skipped update. Replaying a deferred
 frame cannot dirty another head. New scene damage takes precedence.
 
 On a synchronous flip with a known fixed rate, the `wp_presentation`
@@ -59,8 +61,8 @@ including when outputs finish in a different order from submission.
 Session lock, recording, capture readback, the managed color path, HDR,
 pending color or VRR transitions, uncertain state and recovery restore the
 shared barrier. Page-flip events wake the loop, with a watchdog for missing
-events. A dirty frame that failed to queue can retry on a timer derived
-from the active mode.
+events. Unqueued animation work uses a timer derived from the active mode.
+An output waiting to retry a failed submission has its own deadline.
 
 A confirmed DPMS power change keeps the layout and updates the compositor
 clock. With 240 Hz and 60 Hz panels, powering off the 240 Hz panel drops
@@ -114,7 +116,10 @@ flip even if the new target matches the last observed value.
 
 During [layout edits](../output-layout.md#fixed-rate-outputs-and-wlr-randr),
 wlr-randr can echo a confirmed explicit override if the head remains in
-the same mode. A layout edit cannot set or clear the override.
+the same mode. Apply rechecks both these echoes and fixed-rate disabled
+echoes. A change in connector capability can invalidate an earlier Test
+even when the advertised bit stays the same. A layout edit cannot set or
+clear the override.
 
 ## Fullscreen and asynchronous flips
 
@@ -238,6 +243,18 @@ For an async-specific rejection (`EINVAL`, `EOPNOTSUPP`, `ERANGE`, `EBUSY`)
 JWM tries the same request once without the async flag. A refusal is remembered
 for this surface until the hint, client or mode changes. Busy refusals expire
 after 250 ms. Other errors and failed retries follow normal recovery.
+
+If the normal queue is busy, interrupted, or refuses the plane or property
+combination, JWM continues submitting to the other outputs. Only the affected
+head waits. Its first retry is due after 50 ms. Repeated failures double the
+delay up to 2 seconds. A successful draw alone cannot clear this delay. The
+CRTC must accept the submission. A new lock-screen epoch can interrupt a wait
+so the first locked frame can be submitted promptly.
+
+A busy queue keeps a staged VRR change pending. A definitive refusal can
+trigger one rollback. Both outcomes require a matching flip and property
+read before JWM confirms the new hardware state. A lost seat or device still
+uses session-wide recovery.
 
 `flips` counters accumulate for the lifetime of the KMS output within a
 session. Power changes advance the output generation and invalidate a

@@ -2478,17 +2478,22 @@ impl UdevBackend {
         let mut output_mutation_attempted = false;
         let mut touched_outputs = Vec::new();
         let mut configuration_before = None;
-        // An IPC command can clear an override without changing the advertised
-        // bit or manager serial. Recheck it before any GL, DPMS or KMS work.
+        // An IPC command or connector reprobe can change eligibility without
+        // changing the advertised bit or manager serial. Recheck every echo.
         if let Some(kms) = &self.kms {
             let kms = kms.borrow();
             for change in &changes {
                 if let Some(value) = change.adaptive_sync
-                    && !kms.matches_vrr_override(&change.name, value, &self.state)
+                    && !kms.accepts_vrr_echo(
+                        &change.name,
+                        value,
+                        change.mode.is_none(),
+                        &self.state,
+                    )
                 {
                     failed_outputs.push(crate::backend::api::OutputManagementFailure {
                         output_name: change.name.clone(),
-                        reason: "adaptive sync override is no longer confirmed".into(),
+                        reason: "adaptive sync is no longer a verified no-op".into(),
                         field: Some("adaptive_sync".into()),
                         drm_property: Some("VRR_ENABLED".into()),
                         requested_value: Some(value.to_string()),

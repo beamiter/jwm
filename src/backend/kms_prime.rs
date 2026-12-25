@@ -1,4 +1,4 @@
-//! Register a render GPU's private swapchain image on a different DRM file.
+//! Register either a private PRIME image or a scanout-local copy with ADDFB2.
 //! Only the allocator exports these images. Client buffers and local GBM
 //! objects can have other GEM handle owners and never enter this path.
 use super::{DrmDeviceFd, Fourcc};
@@ -10,13 +10,13 @@ use smithay::reexports::drm::{
 use std::io;
 
 #[derive(Debug)]
-pub(in super::super) struct PrimeFramebuffer {
-    drm: DrmDeviceFd,
+pub(in super::super) struct RegisteredFramebuffer {
+    pub(super) drm: DrmDeviceFd,
     pub(super) handle: framebuffer::Handle,
     pub(super) format: Format,
 }
 
-impl Drop for PrimeFramebuffer {
+impl Drop for RegisteredFramebuffer {
     fn drop(&mut self) {
         let _ = self.drm.destroy_framebuffer(self.handle);
     }
@@ -25,14 +25,12 @@ impl Drop for PrimeFramebuffer {
 // PRIME_FD_TO_HANDLE de-duplicates imports on the same DRM file. In
 // particular several planes may refer to the same GEM object. Release
 // each distinct handle once, even on a partial import or failed ADDFB2.
-struct Imported<'a, F: Fn(buffer::Handle)> {
-    image: &'a Dmabuf,
-    format: Format,
+struct Imported<F: Fn(buffer::Handle)> {
     handles: [Option<buffer::Handle>; 4],
     close: F,
 }
 
-impl<F: Fn(buffer::Handle)> Drop for Imported<'_, F> {
+impl<F: Fn(buffer::Handle)> Drop for Imported<F> {
     fn drop(&mut self) {
         for (i, &handle) in self.handles.iter().enumerate() {
             if let Some(handle) = handle
@@ -44,9 +42,19 @@ impl<F: Fn(buffer::Handle)> Drop for Imported<'_, F> {
     }
 }
 
-impl<F: Fn(buffer::Handle)> PlanarBuffer for Imported<'_, F> {
+// ADDFB2 preserves the exact pixel format, including XR30 vs AR30.
+// Legacy ADDFB can infer a different format from depth and bpp alone.
+struct Layout {
+    size: (u32, u32),
+    format: Format,
+    handles: [Option<buffer::Handle>; 4],
+    pitches: [u32; 4],
+    offsets: [u32; 4],
+}
+
+impl PlanarBuffer for Layout {
     fn size(&self) -> (u32, u32) {
-        (self.image.width(), self.image.height())
+        self.size
     }
     fn format(&self) -> Fourcc {
         self.format.code
@@ -55,12 +63,10 @@ impl<F: Fn(buffer::Handle)> PlanarBuffer for Imported<'_, F> {
         (self.format.modifier != Modifier::Invalid).then_some(self.format.modifier)
     }
     fn pitches(&self) -> [u32; 4] {
-        let mut strides = self.image.strides();
-        std::array::from_fn(|_| strides.next().unwrap_or(0))
+        self.pitches
     }
     fn offsets(&self) -> [u32; 4] {
-        let mut offsets = self.image.offsets();
-        std::array::from_fn(|_| offsets.next().unwrap_or(0))
+        self.offsets
     }
     fn handles(&self) -> [Option<buffer::Handle>; 4] {
         self.handles
@@ -72,7 +78,7 @@ fn register<T>(
     opaque: bool,
     mut import: impl FnMut(std::os::fd::BorrowedFd<'_>) -> io::Result<buffer::Handle>,
     close: impl Fn(buffer::Handle),
-    mut add: impl FnMut(&dyn PlanarBuffer, FbCmd2Flags) -> io::Result<T>,
+    add: impl FnMut(&dyn PlanarBuffer, FbCmd2Flags) -> io::Result<T>,
 ) -> io::Result<(T, Format)> {
     if !(1..=4).contains(&image.num_planes()) {
         return Err(io::Error::new(
@@ -80,17 +86,33 @@ fn register<T>(
             "invalid DMA-BUF plane count",
         ));
     }
-    let mut fb = Imported {
-        image,
-        format: image.format(),
+    let mut imported = Imported {
         handles: [None; 4],
         close,
     };
+    for (i, fd) in image.handles().enumerate() {
+        imported.handles[i] = Some(import(fd)?);
+    }
+    let mut strides = image.strides();
+    let mut offsets = image.offsets();
+    let layout = Layout {
+        size: (image.width(), image.height()),
+        format: image.format(),
+        handles: imported.handles,
+        pitches: std::array::from_fn(|_| strides.next().unwrap_or(0)),
+        offsets: std::array::from_fn(|_| offsets.next().unwrap_or(0)),
+    };
+    // Drop the temporary imports only after ADDFB2 has pinned the objects.
+    add_layout(layout, opaque, add)
+}
+
+fn add_layout<T>(
+    mut fb: Layout,
+    opaque: bool,
+    mut add: impl FnMut(&dyn PlanarBuffer, FbCmd2Flags) -> io::Result<T>,
+) -> io::Result<(T, Format)> {
     if opaque && let Some(code) = get_opaque(fb.format.code) {
         fb.format.code = code;
-    }
-    for (i, fd) in image.handles().enumerate() {
-        fb.handles[i] = Some(import(fd)?);
     }
     let handle = if fb.modifier().is_some() {
         match add(&fb, FbCmd2Flags::MODIFIERS) {
@@ -116,8 +138,33 @@ fn register<T>(
     Ok((handle, fb.format))
 }
 
-impl PrimeFramebuffer {
-    pub(super) fn new(drm: &DrmDeviceFd, image: &Dmabuf, opaque: bool) -> io::Result<Self> {
+impl RegisteredFramebuffer {
+    pub(super) fn linear(
+        drm: &DrmDeviceFd,
+        image: &impl buffer::Buffer,
+        opaque: bool,
+    ) -> io::Result<Self> {
+        let layout = Layout {
+            size: image.size(),
+            format: Format {
+                code: image.format(),
+                modifier: Modifier::Linear,
+            },
+            handles: [Some(image.handle()), None, None, None],
+            pitches: [image.pitch(), 0, 0, 0],
+            offsets: [0; 4],
+        };
+        let (handle, format) = add_layout(layout, opaque, |buffer, flags| {
+            drm.add_planar_framebuffer(buffer, flags)
+        })?;
+        Ok(Self {
+            drm: drm.clone(),
+            handle,
+            format,
+        })
+    }
+
+    pub(super) fn import(drm: &DrmDeviceFd, image: &Dmabuf, opaque: bool) -> io::Result<Self> {
         let (handle, format) = register(
             image,
             opaque,

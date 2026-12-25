@@ -2,8 +2,8 @@
 //! only a dirty bit. It never keeps another buffer, client, or callback alive.
 use std::time::{Duration, Instant};
 
-/// A failed secondary render owns no queued frame. Wake it once when the
-/// delay expires, even if no clients or other outputs are producing damage.
+/// A failed render or refused CRTC submission owns no queued frame. Wake it
+/// once after a delay, even if no clients or other heads produce damage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct RenderRetry {
     deadline: Option<Instant>,
@@ -21,6 +21,16 @@ impl RenderRetry {
 
     pub(super) fn waiting(&self) -> bool {
         self.deadline.is_some()
+    }
+
+    /// Successful rendering alone does not end backoff. A real queue must
+    /// succeed before another failure can start again at the shortest delay.
+    pub(super) fn retrying(&self) -> bool {
+        self.failures > 0 && !self.waiting()
+    }
+
+    pub(super) fn submitted(&mut self) {
+        *self = Self::default();
     }
 
     pub(super) fn next_wakeup(&self, now: Instant) -> Option<Duration> {
@@ -118,7 +128,7 @@ impl Pacing {
         pending: bool,
         disjoint: bool,
     ) -> bool {
-        self.can_update && !redraw.deferred && (!pending || disjoint)
+        self.can_update && !redraw.deferred && (disjoint || (!pending && !redraw.retry.waiting()))
     }
 }
 
@@ -216,6 +226,72 @@ mod tests {
             failed.retry.next_wakeup(now),
             Some(Duration::from_millis(50))
         );
+    }
+
+    #[test]
+    fn repeated_queue_failures_do_not_starve_a_fixed_sibling_or_reset_backoff_on_draw() {
+        // A nominal 240 Hz CRTC rejects each submission while the 120 Hz
+        // CRTC completes every sixth slot. The rejected head may come first.
+        for mixed in [false, true] {
+            for failed in [0, 1] {
+                let start = Instant::now();
+                let mut output = [Redraw::default(); 2];
+                let mut pending = false;
+                let mut completions = 0;
+                let mut attempts = Vec::new();
+                for slot in 0..=720 {
+                    let now = start + Duration::from_nanos(slot * 1_000_000_000 / 720);
+                    output[failed].retry.take_ready(now, None);
+                    if pending && slot % 6 == 0 {
+                        pending = false;
+                        completions += 1;
+                    }
+                    let clock = pacing(
+                        (0..2).map(|i| {
+                            if i == failed {
+                                Head {
+                                    adaptive: true,
+                                    retry_waiting: output[i].retry.waiting(),
+                                    ..head(240, false)
+                                }
+                            } else {
+                                head(120, pending)
+                            }
+                        }),
+                        mixed,
+                    );
+                    if !clock.can_update || slot == 720 {
+                        continue;
+                    }
+                    for (i, redraw) in output.iter_mut().enumerate() {
+                        if !redraw.take(true, i != failed && pending) {
+                            continue;
+                        }
+                        if i == failed {
+                            assert_eq!(redraw.retry.retrying(), slot != 0);
+                            attempts.push(slot);
+                            redraw.retry.failed(now, None);
+                            assert!(!clock.permits_primary_repaint(redraw, false, false));
+                            assert!(clock.permits_primary_repaint(redraw, false, true));
+                            continue;
+                        }
+                        assert!(!pending);
+                        pending = true;
+                    }
+                }
+                assert_eq!(attempts, [0, 36, 108, 252, 540]);
+                assert_eq!(completions, 120);
+                // The next attempt succeeds. A later independent failure
+                // starts a new sequence at 50 ms.
+                let retry = &mut output[failed].retry;
+                let now = start + Duration::from_millis(1550);
+                assert!(retry.take_ready(now, None));
+                retry.submitted();
+                assert!(!retry.retrying() && !retry.waiting());
+                retry.failed(now, None);
+                assert_eq!(retry.next_wakeup(now), Some(Duration::from_millis(50)));
+            }
+        }
     }
 
     #[test]

@@ -960,7 +960,7 @@ pub(crate) fn proposed_output_framebuffer_size(
     Ok((width, height))
 }
 
-/// A disabled echo on fixed-rate hardware needs no policy check at Apply.
+/// A fixed-rate head can echo disabled without an explicit override.
 fn adaptive_sync_request_supported(output: &Output, request: Option<bool>) -> bool {
     match request {
         None => true,
@@ -1153,8 +1153,9 @@ fn build_changes(
             position: pending.position,
             transform: pending.transform,
             scale: pending.scale,
-            // Retain the expected no-op so Apply can recheck the override.
-            adaptive_sync: override_echo,
+            // A reprobe or policy change can invalidate the no-op before
+            // Apply even if it did not change the manager's wire serial.
+            adaptive_sync: pending.adaptive_sync,
         });
     }
 
@@ -1177,7 +1178,7 @@ fn build_changes(
     }
 
     // A second entry for the same head must not smuggle in a modeset or
-    // disable after the first entry passed as an unchanged VRR override.
+    // disable after the first entry passed as an adaptive-sync echo.
     for echo in changes.iter().filter(|c| c.adaptive_sync.is_some()) {
         if changes.iter().filter(|c| c.name == echo.name).count() != 1 {
             return Err(OutputConfigValidationError::for_output(
@@ -2298,6 +2299,42 @@ mod tests {
             let reply = client.roundtrip();
             assert_eq!(opcodes(&reply, configuration), vec![response]);
         }
+    }
+
+    #[test]
+    fn fixed_rate_apply_retains_its_echo_across_a_reprobe_with_the_same_wire_serial() {
+        let (mut client, management, manager) = bound_manager(&["WIRE-1"]);
+        let output = client.state.outputs[0].clone();
+        super::init_adaptive_sync(&output, true, false);
+        let initial = client.roundtrip();
+        let head = announced_heads(&initial, manager)[0];
+        let serial = done_serial(&initial, manager).unwrap();
+        let config = client.new_id();
+        let pending = client.new_id();
+        client.request(
+            manager,
+            MANAGER_CREATE_CONFIGURATION,
+            &words(&[config, serial]),
+        );
+        client.request(config, CONFIGURATION_ENABLE_HEAD, &words(&[pending, head]));
+        client.request(pending, CONFIG_HEAD_SET_ADAPTIVE_SYNC, &words(&[0]));
+        client.request(config, CONFIGURATION_APPLY, &[]);
+        assert!(opcodes(&client.roundtrip(), config).is_empty());
+        super::update_fixed_rate_probe(&output, false);
+        assert!(!refresh(&client, &management));
+        let reply = client.state.pending_output_acks.pop_front().unwrap();
+        assert!(!reply.cancel_if_outdated(&mut client.state, "apply"));
+        let event = client.state.pending_events.lock().unwrap().pop_front();
+        let Some(BackendEvent::OutputConfigure { changes }) = event else {
+            panic!("the queued Apply must reach the backend");
+        };
+        assert_eq!(changes[0].adaptive_sync, Some(false));
+        assert!(!adaptive_sync_request_supported(
+            &output,
+            changes[0].adaptive_sync
+        ));
+        reply.complete(false);
+        assert_eq!(opcodes(&client.roundtrip(), config), [CONFIGURATION_FAILED]);
     }
 
     #[test]

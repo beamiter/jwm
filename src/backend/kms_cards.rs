@@ -140,7 +140,7 @@ impl KmsState {
                     .get_driver_capability(DriverCapability::MonotonicTimestamp)
                     .is_ok_and(|value| value != 0);
                 // Direct PRIME import only needs the DRM file. A secondary
-                // GBM driver is optional and enables the local copy fallback.
+                // GBM driver is optional. KMS dumb buffers can also hold a copy.
                 let gbm = GbmDevice::new(fd).ok();
                 let allocator = ScanoutAllocator::Secondary(handle.borrow().gbm.clone());
                 let exporter = ScanoutExporter::Prime(gbm.clone());
