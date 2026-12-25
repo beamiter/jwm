@@ -229,3 +229,98 @@ def capture_owned_picker_failure(window, expected_pid, owner, output, *, sample=
                 "bytes": len(png), "sha256": hashlib.sha256(png).hexdigest()}
     except Exception as error:
         return {"outcome": "unavailable", "error_type": type(error).__name__}
+
+
+def picture_window_snapshot(prior, current, expected_pid, owner, *, runner=subprocess.run):
+    """Failure-only X11 topology. Never select a replacement success target."""
+    import time
+    from restart_handoff_receipt import client_geometry
+
+    deadline = time.monotonic() + 4
+    new = current - prior
+    report = {"prior_count": len(prior), "current_count": len(current),
+              "missing_prior": len(prior - current), "new_count": len(new), "windows": []}
+    for window in sorted(new)[:4]:
+        if not re.fullmatch(r"[0-9]+", window) or time.monotonic() >= deadline:
+            continue
+        row = {"window": int(window)}
+        report["windows"].append(row)
+        try:
+            row["owner_matches"] = owner(window) == expected_pid
+            if not row["owner_matches"]:
+                continue
+            raw = runner(["xwininfo", "-id", window, "-tree", "-stats"], check=True,
+                         capture_output=True, text=True, timeout=1).stdout
+            row["geometry"] = client_geometry(raw)
+            for key, label in (("root", "Root window id"), ("parent", "Parent window id")):
+                matches = re.findall(rf"^\s*{label}:\s+(0x[0-9a-fA-F]+)\b", raw, re.MULTILINE)
+                if len(matches) == 1:
+                    row[key] = int(matches[0], 16)
+            redirects = re.findall(r"^\s*Override Redirect State:\s+(yes|no)\s*$", raw, re.MULTILINE)
+            if len(redirects) == 1:
+                row["override_redirect"] = redirects[0] == "yes"
+            if time.monotonic() >= deadline:
+                continue
+            raw = runner(["xprop", "-id", window, "WM_TRANSIENT_FOR", "_NET_WM_WINDOW_TYPE"],
+                         check=True, capture_output=True, text=True, timeout=1).stdout
+            transient = re.findall(r"^WM_TRANSIENT_FOR\(WINDOW\): window id # (0x[0-9a-fA-F]+)\s*$",
+                                   raw, re.MULTILINE)
+            if len(transient) == 1:
+                row["transient_for"] = int(transient[0], 16)
+            allowed = {"NORMAL", "DIALOG", "UTILITY", "TOOLTIP", "POPUP_MENU", "DROPDOWN_MENU", "MENU", "NOTIFICATION"}
+            types = re.findall(r"_NET_WM_WINDOW_TYPE_([A-Z_]+)", raw)
+            row["types"] = sorted({v if v in allowed else "other" for v in types})
+            row["owner_matches_after"] = owner(window) == expected_pid
+        except Exception as error:
+            row["error_type"] = type(error).__name__
+    return report
+
+
+def picture_accessible_snapshot(app, prior, expected_pid, walk, atspi, picture_path):
+    """Bounded post-timeout receipt of only the fixed expected reader labels."""
+    import time
+
+    report = {"roots": []}
+    deadline = time.monotonic() + 3
+    try:
+        count = app.get_child_count()
+        report["app_children"] = count
+        report["truncated"] = count > 16
+        fresh = []
+        for index in range(min(16, count)):
+            if time.monotonic() >= deadline:
+                report["truncated"] = True
+                break
+            node = app.get_child_at_index(index)
+            if node and node not in prior:
+                fresh.append(node)
+        report["observed_new_accessibles"] = len(fresh)
+        for node in fresh[:4]:
+            if time.monotonic() >= deadline:
+                report["truncated"] = True
+                break
+            row = {"owner_matches": node.get_process_id() == expected_pid,
+                   "labels": {"located": False, "source": False, "region": False},
+                   "image_count": 0, "visited": 0}
+            report["roots"].append(row)
+            if not row["owner_matches"]:
+                continue
+            roles = {atspi.Role.FRAME: "frame", atspi.Role.DIALOG: "dialog", atspi.Role.WINDOW: "window"}
+            row["role"] = roles.get(node.get_role(), "other")
+            for item in walk(node):
+                if row["visited"] >= 512 or time.monotonic() >= deadline:
+                    report["truncated"] = True
+                    break
+                row["visited"] += 1
+                if not item.get_state_set().contains(atspi.StateType.SHOWING):
+                    continue
+                label = item.get_name()
+                row["labels"]["located"] |= label == "已定位图片摘录原文。"
+                row["labels"]["source"] |= label == str(picture_path)
+                row["labels"]["region"] |= label == "图片区域（9, 17）至（26, 49），原图 32 × 64 像素"
+                row["image_count"] += label == "原图"
+        if len(fresh) > 4:
+            report["truncated"] = True
+    except Exception as error:
+        report["error_type"] = type(error).__name__
+    return report

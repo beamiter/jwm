@@ -27,6 +27,7 @@ from video_capture_receipt import captured_note_uri, inspect_capture_launch
 from picture_capture_receipt import (
     inspect_picture_launch, picture_rows, sample_picture, source_version,
     verify_picture_row, video_caret_left_count, picker_snapshot, capture_owned_picker_failure,
+    picture_window_snapshot, picture_accessible_snapshot,
 )
 from video_launch_receipt import (
     PrerollEvidence, inspect_launch, verify_fresh_player, verify_player_state, verify_selected_tracks,
@@ -1238,6 +1239,16 @@ def main():
                     except Exception:
                         nonlocal picture_reopen_failure
                         picture_reopen_failure = {"samples": list(samples)}
+                        # The exact-one-window gate already failed. Observe
+                        # topology only on failure; do not pick a candidate or
+                        # change the original input/polling path.
+                        try:
+                            picture_reopen_failure["x11"] = picture_window_snapshot(
+                                prior, xsearch("--pid", str(files.pid)), files.pid, pid_for_window)
+                        except Exception as error:
+                            picture_reopen_failure["x11_error_type"] = type(error).__name__
+                        picture_reopen_failure["accessibility"] = picture_accessible_snapshot(
+                            files_app, accessible, files.pid, traverse, Atspi, picture_path)
                         raise
 
                 mixed_stage = "picture_first_reopen"

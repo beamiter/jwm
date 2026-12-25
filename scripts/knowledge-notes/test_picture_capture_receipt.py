@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from picture_capture_receipt import (
     inspect_picture_launch, source_version, verify_picture_row, quadrant_witness,
-    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture,
+    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot,
 )
 
 
@@ -196,7 +196,9 @@ class PictureReceipt(unittest.TestCase):
                   traverse=lambda _: iter([Node("private filename"), Node("已定位图片摘录原文。")]),
                   picture_path=Path("/private filename"),
                   Atspi=SimpleNamespace(StateType=SimpleNamespace(SHOWING=1)),
-                  transient=(), until=wait)
+                  transient=(), until=wait,
+                  picture_window_snapshot=lambda *args: {"new_count": 0},
+                  picture_accessible_snapshot=lambda *args: {"observed_new_accessibles": 1})
         exec(compile(ast.fix_missing_locations(factory), str(source), "exec"), ns)
         run, receipt = ns["factory"]()
         with self.assertRaisesRegex(RuntimeError, "original deadline"):
@@ -207,6 +209,65 @@ class PictureReceipt(unittest.TestCase):
         self.assertTrue(all(s["stage"] == "labels" for s in samples))
         self.assertTrue(all(s["labels"] == {"located": True, "source": False, "region": False} for s in samples))
         self.assertNotIn("private filename", str(samples))
+
+    def test_failure_window_topology_only_records_owned_bounded_numeric_fields(self):
+        from types import SimpleNamespace
+        calls = []
+        raw = """xwininfo: Window id: 0x2 "private title"
+  Root window id: 0x1 (the root window)
+  Parent window id: 0x1 (the root window)
+  Absolute upper-left X: 5
+  Absolute upper-left Y: 6
+  Width: 1120
+  Height: 720
+  Map State: IsViewable
+  Override Redirect State: no
+"""
+        def runner(argv, **kwargs):
+            calls.append(argv)
+            return SimpleNamespace(stdout=raw if argv[0] == "xwininfo" else
+                "WM_TRANSIENT_FOR(WINDOW): window id # 0x3\n_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_DIALOG, _NET_WM_WINDOW_TYPE_UNEXPECTED")
+        receipt = picture_window_snapshot({"1"}, {"1", "2", "3", "bad"}, 42,
+                                          lambda window: 42 if window == "2" else 7, runner=runner)
+        self.assertEqual(receipt["new_count"], 3)
+        self.assertEqual(len(calls), 2)
+        good, bad = receipt["windows"]
+        self.assertEqual((good["root"], good["parent"], good["transient_for"]), (1, 1, 3))
+        self.assertEqual(good["types"], ["DIALOG", "other"])
+        self.assertFalse(good["override_redirect"])
+        self.assertEqual(good["geometry"]["width"], 1120)
+        self.assertEqual(bad, {"window": 3, "owner_matches": False})
+        self.assertNotIn("private title", str(receipt))
+
+    def test_failure_accessible_receipt_distinguishes_new_frames_and_popups(self):
+        from types import SimpleNamespace
+        from enum import Enum, auto
+        Role = Enum("Role", "FRAME DIALOG WINDOW")
+        State = Enum("State", "SHOWING")
+        atspi = SimpleNamespace(Role=Role, StateType=State)
+
+        class Node:
+            def __init__(self, label, role=Role.FRAME, pid=42):
+                self.label, self.role, self.pid = label, role, pid
+            def get_process_id(self): return self.pid
+            def get_role(self): return self.role
+            def get_state_set(self): return SimpleNamespace(contains=lambda _: True)
+            def get_name(self): return self.label
+
+        old, new, popup = Node("old"), Node("private note"), Node("popup", Role.DIALOG, 8)
+        nodes = [old, new, popup]
+        app = SimpleNamespace(get_child_count=lambda: len(nodes), get_child_at_index=nodes.__getitem__)
+        def walk(node):
+            self.assertIs(node, new)
+            return iter([Node("已定位图片摘录原文。"), Node("/private path"),
+                         Node("图片区域（9, 17）至（26, 49），原图 32 × 64 像素"), Node("原图")])
+        receipt = picture_accessible_snapshot(app, (old,), 42, walk, atspi, Path("/private path"))
+        self.assertEqual(receipt["observed_new_accessibles"], 2)
+        first, second = receipt["roots"]
+        self.assertTrue(all(first["labels"].values()))
+        self.assertEqual(first["image_count"], 1)
+        self.assertFalse(second["owner_matches"])
+        self.assertNotIn("/private path", str(receipt))
 
     def test_oriented_quadrants_not_mirrored_or_flat(self):
         try:
