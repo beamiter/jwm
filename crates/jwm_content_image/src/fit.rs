@@ -68,6 +68,21 @@ fn resample<const OPAQUE: bool>(
     if (width, height) == (image.width, image.height) {
         return Ok(image);
     }
+    // Exact integer reductions have no fractional edge weights. Accumulate
+    // one equal-weight source rectangle per output pixel instead of computing
+    // the same horizontal and vertical weights for every sample.
+    if image.width.is_multiple_of(width) && image.height.is_multiple_of(height) {
+        return resample_integral::<OPAQUE>(image, width, height, cancel);
+    }
+    resample_weighted::<OPAQUE>(image, width, height, cancel)
+}
+
+fn resample_weighted<const OPAQUE: bool>(
+    image: ImagePreview,
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
     // Every row uses the same source intervals. Keep this scratch bounded to
     // four u32s per destination column, not one table per destination pixel.
     let columns: Vec<_> = (0..width)
@@ -132,6 +147,58 @@ fn resample<const OPAQUE: bool>(
     })
 }
 
+fn resample_integral<const OPAQUE: bool>(
+    image: ImagePreview,
+    width: u32,
+    height: u32,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ImagePreview, ImageDecodeError> {
+    let x_scale = image.width / width;
+    let y_scale = image.height / height;
+    let area = u64::from(x_scale) * u64::from(y_scale);
+    let stride = image.width as usize * 4;
+    let span = x_scale as usize * 4;
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        ensure_active(cancel)?;
+        for x in 0..width {
+            let mut alpha = 0_u64;
+            let mut rgb = [0_u64; 3];
+            for sy in y * y_scale..(y + 1) * y_scale {
+                if y_scale >= 32 && sy % 32 == 0 {
+                    ensure_active(cancel)?;
+                }
+                let start = sy as usize * stride + x as usize * span;
+                for pixel in image.rgba[start..start + span].chunks_exact(4) {
+                    let a = if OPAQUE { 1 } else { u64::from(pixel[3]) };
+                    if !OPAQUE {
+                        alpha += a;
+                    }
+                    rgb[0] += a * u64::from(pixel[0]);
+                    rgb[1] += a * u64::from(pixel[1]);
+                    rgb[2] += a * u64::from(pixel[2]);
+                }
+            }
+            if OPAQUE {
+                alpha = area;
+            }
+            for sum in rgb {
+                rgba.push((sum + alpha / 2).checked_div(alpha).unwrap_or(0) as u8);
+            }
+            rgba.push(if OPAQUE {
+                255
+            } else {
+                ((alpha + area / 2) / area) as u8
+            });
+        }
+    }
+    Ok(ImagePreview {
+        width,
+        height,
+        rgba,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +234,195 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn integer_reduction_preserves_weighted_pixels_and_cancellation() {
+        use std::cell::Cell;
+        let cancel = || false;
+        for width in 1..=7 {
+            for height in 1..=5 {
+                for sx in [1, 2, 3, 4, 8] {
+                    for sy in [1, 2, 3, 4, 8, 33] {
+                        let (w, h) = (width * sx, height * sy);
+                        for opaque in [false, true] {
+                            let make = || ImagePreview {
+                                width: w,
+                                height: h,
+                                rgba: (0..w * h)
+                                    .flat_map(|p| {
+                                        [
+                                            (p * 31) as u8,
+                                            (p * 97 + 71) as u8,
+                                            (p * 17 + 11) as u8,
+                                            if opaque { 255 } else { (p * 13) as u8 },
+                                        ]
+                                    })
+                                    .collect(),
+                            };
+                            let (actual, expected) = if opaque {
+                                (
+                                    resample_integral::<true>(make(), width, height, &cancel),
+                                    resample_weighted::<true>(make(), width, height, &cancel),
+                                )
+                            } else {
+                                (
+                                    resample_integral::<false>(make(), width, height, &cancel),
+                                    resample_weighted::<false>(make(), width, height, &cancel),
+                                )
+                            };
+                            assert_eq!(actual, expected, "{w}x{h} -> {width}x{height}");
+                        }
+                    }
+                }
+            }
+        }
+        let make = || ImagePreview {
+            width: 8,
+            height: 128,
+            rgba: vec![255; 8 * 128 * 4],
+        };
+        for stop_at in 1..=12 {
+            let candidate_calls = Cell::new(0);
+            let reference_calls = Cell::new(0);
+            let stop = |calls: &Cell<usize>| {
+                calls.set(calls.get() + 1);
+                calls.get() >= stop_at
+            };
+            assert_eq!(
+                resample_integral::<false>(make(), 2, 2, &|| stop(&candidate_calls)),
+                resample_weighted::<false>(make(), 2, 2, &|| stop(&reference_calls))
+            );
+            assert_eq!(candidate_calls.get(), reference_calls.get());
+        }
+    }
+
+    #[test]
+    #[ignore = "paired CPU resampling measurement; not display latency"]
+    fn compare_integer_fit_paths() {
+        use std::time::Instant;
+        for (width, height) in [(800, 600), (400, 300), (800, 599)] {
+            for opaque in [true, false] {
+                let source = ImagePreview {
+                    width: 3200,
+                    height: 2400,
+                    rgba: (0..3200_u32 * 2400)
+                        .flat_map(|p| {
+                            [
+                                (p * 31) as u8,
+                                (p * 97 + 71) as u8,
+                                (p * 17 + 11) as u8,
+                                if opaque { 255 } else { (p * 13) as u8 },
+                            ]
+                        })
+                        .collect(),
+                };
+                let make = || ImagePreview {
+                    width: source.width,
+                    height: source.height,
+                    rgba: source.rgba.clone(),
+                };
+                let reference = if opaque {
+                    resample_weighted::<true>(make(), width, height, &|| false)
+                } else {
+                    resample_weighted::<false>(make(), width, height, &|| false)
+                }
+                .unwrap();
+                let mut samples = [Vec::new(), Vec::new()];
+                for trial in 0..24 {
+                    for variant in if trial % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        let image = make();
+                        let start = Instant::now();
+                        let result = match (variant, opaque) {
+                            (0, true) => resample_weighted::<true>(image, width, height, &|| false),
+                            (0, false) => {
+                                resample_weighted::<false>(image, width, height, &|| false)
+                            }
+                            (1, true) => fit_opaque_image(image, width, height, &|| false),
+                            (1, false) => fit_image(image, width, height, &|| false),
+                            _ => unreachable!(),
+                        }
+                        .unwrap();
+                        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                        assert_eq!(result, reference);
+                        if trial >= 4 {
+                            samples[variant].push(elapsed);
+                        }
+                    }
+                }
+                for values in &mut samples {
+                    values.sort_by(f64::total_cmp);
+                }
+                eprintln!(
+                    "3200x2400 to {width}x{height}, opaque={opaque}: P50 {:.3} -> {:.3}ms, P95 {:.3} -> {:.3}ms",
+                    samples[0][9], samples[1][9], samples[0][18], samples[1][18]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired real PNG decode and fit, not display latency"]
+    fn compare_png_preview_entry_point() {
+        use crate::{Consumer, PreviewFormat, decode_png, decode_preview_image};
+        use std::time::Instant;
+        let (w, h) = (3200_u32, 2400_u32);
+        let samples: Vec<u8> = (0..w * h)
+            .flat_map(|p| {
+                [
+                    (p * 31) as u8,
+                    (p * 97 + 71) as u8,
+                    (p * 17 + 11) as u8,
+                    (p * 13) as u8,
+                ]
+            })
+            .collect();
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, w, h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&samples)
+                .unwrap();
+        }
+        drop(samples);
+        let width = 800;
+        let height = 600;
+        let size = PreviewSize::Fit { width, height };
+        let baseline = || {
+            let original = decode_png(&bytes, Consumer::Preview, &|| false).unwrap();
+            resample_weighted::<false>(original, width, height, &|| false).unwrap()
+        };
+        let reference = baseline();
+        let mut times = [Vec::new(), Vec::new()];
+        for trial in 0..24 {
+            for variant in if trial % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = Instant::now();
+                let result = if variant == 0 {
+                    baseline()
+                } else {
+                    let preview =
+                        decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false).unwrap();
+                    assert_eq!((preview.source_width, preview.source_height), (w, h));
+                    preview.image
+                };
+                let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                assert_eq!(result, reference);
+                if trial >= 4 {
+                    times[variant].push(elapsed);
+                }
+            }
+        }
+        for values in &mut times {
+            values.sort_by(f64::total_cmp);
+        }
+        eprintln!(
+            "real PNG decode + fit 3200x2400 -> 800x600: P50 {:.3} -> {:.3}ms, P95 {:.3} -> {:.3}ms",
+            times[0][9], times[1][9], times[0][18], times[1][18]
+        );
     }
 
     #[test]
