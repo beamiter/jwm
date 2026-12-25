@@ -26,6 +26,45 @@ fn frame_callback_timestamp(time: Duration) -> u32 {
     time.as_millis() as u32
 }
 
+/// A timer is only a request to assemble an idle frame. Smithay retains
+/// ownership of the callbacks, including while another CRTC has them queued.
+#[derive(Default)]
+pub(crate) struct IdleFrameCallbacks {
+    // The nested backends share this state, but have their own frame loops.
+    pub(crate) enabled: bool,
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) builtin_locked: bool,
+    pub(crate) pending: HashMap<ObjectId, IdleFrameRequest>,
+}
+
+#[cfg_attr(not(feature = "backend-wayland-udev"), allow(dead_code))]
+pub(crate) struct IdleFrameRequest {
+    pub(crate) surface: Weak<WlSurface>,
+    pub(crate) since: Instant,
+    pub(crate) last: Weak<WlCallback>,
+}
+
+impl IdleFrameCallbacks {
+    fn arm(&mut self, surface: &WlSurface, last: Weak<WlCallback>) {
+        // A burst on this surface shares one deadline. A previous callback
+        // already sent by a different head must not backdate the next one.
+        if let Some(request) = self.pending.get_mut(&surface.id())
+            && request.last.is_alive()
+        {
+            request.last = last;
+            return;
+        }
+        self.pending.insert(
+            surface.id(),
+            IdleFrameRequest {
+                surface: surface.downgrade(),
+                since: Instant::now(),
+                last,
+            },
+        );
+    }
+}
+
 fn popup_key_delivery_candidate(known: bool, forwarded: bool, pressed: bool, locked: bool) -> bool {
     known && forwarded && pressed && !locked
 }
@@ -100,10 +139,11 @@ use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::calloop::channel::Sender;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
+use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
-use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
+use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource, Weak};
 use smithay::utils::{
     Logical, Point, Rectangle, Serial, SERIAL_COUNTER as SCOUNTER,
 };
@@ -406,8 +446,8 @@ pub struct JwmWaylandState {
     /// its shared input state, which drives WM hit testing and cursor rendering.
     pub pending_pointer_warp: Option<Point<f64, Logical>>,
     pub needs_redraw: bool,
-    /// First undamaged frame request still needing a KMS assembly pass.
-    pub(crate) frame_callback_since: Option<Instant>,
+    /// Undamaged frame requests still needing a KMS assembly pass.
+    pub(crate) idle_frame_callbacks: IdleFrameCallbacks,
     /// Only a matched DRM completion can arm this hint. Keep root-buffer
     /// damage separate so it can never erase concurrent scene damage.
     pub(crate) scanout_hint: Option<u64>,
@@ -4576,7 +4616,7 @@ impl JwmWaylandState {
                 pointer_image: smithay::input::pointer::CursorImageStatus::default_named(),
                 pending_pointer_warp: None,
                 needs_redraw: true,
-                frame_callback_since: None,
+                idle_frame_callbacks: IdleFrameCallbacks::default(),
                 scanout_hint: None,
                 scanout_repaint: None,
                 dnd_icon: None,
@@ -4867,7 +4907,8 @@ impl JwmWaylandState {
             surface,
             (),
             |_, _, _| TraversalAction::DoChildren(()),
-            |_surface, states, _| {
+            |surface, states, _| {
+                self.idle_frame_callbacks.pending.remove(&surface.id());
                 let mut cached = states.cached_state.get::<SurfaceAttributes>();
                 for callback in cached.current().frame_callbacks.drain(..) {
                     callback.done(now);
@@ -4941,7 +4982,7 @@ impl JwmWaylandState {
             crate::backend::wayland_udev::image_copy_capture::CAPTURE_BLOCK_MONITOR_LOCK,
             !shades.is_empty(),
         );
-        self.monitor_shades = shades
+        let next: Vec<_> = shades
             .iter()
             .filter(|shade| shade.width > 0 && shade.height > 0)
             .map(|shade| {
@@ -4951,6 +4992,10 @@ impl JwmWaylandState {
                 )
             })
             .collect();
+        if next != self.monitor_shades {
+            self.monitor_shades = next;
+            self.invalidate_presentation_generation();
+        }
         if self.session_locked || !self.point_in_monitor_shade(self.pointer_location) {
             return;
         }
@@ -4999,6 +5044,35 @@ impl JwmWaylandState {
                     .iter()
                     .any(|shade| shade.contains_rect(part))
             })
+    }
+
+    /// Output membership includes clients behind opaque shields. Park their
+    /// idle timers without consuming callbacks. Unlock forces a fresh frame.
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn idle_callback_allowed(
+        &self,
+        surface: &Weak<WlSurface>,
+        output_name: &str,
+        output: Rectangle<i32, Logical>,
+    ) -> bool {
+        if self.session_locked {
+            // The external locker is above the shield and may animate.
+            let Some(lock) = self.lock_surfaces.get(output_name).filter(|l| l.alive()) else {
+                return false;
+            };
+            let Ok(mut root) = surface.upgrade() else {
+                return false;
+            };
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            return lock.wl_surface() == &root;
+        }
+        !self.idle_frame_callbacks.builtin_locked
+            && !self
+                .monitor_shades
+                .iter()
+                .any(|shade| shade.contains_rect(output))
     }
 
     #[cfg(feature = "backend-wayland-udev")]
@@ -5779,27 +5853,31 @@ impl CompositorHandler for JwmWaylandState {
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
-        // Per-surface pre-commit hook for wp-linux-drm-syncobj-v1 explicit
-        // sync. Without this the smithay protocol module accepts acquire/
-        // release points but never actually waits on the acquire fence, so a
-        // commit could be applied before the client's GPU writes are visible.
-        // The hook reads DrmSyncobjCachedState.pending().acquire_point on
-        // every commit, builds a (Blocker, EventSource) pair, registers the
-        // source with calloop, and parks the commit on the blocker — calloop
-        // releases it the instant the kernel signals the syncobj eventfd.
+        // Only this transaction waits for its producer. A materialized
+        // sync_file can also travel to KMS with this exact attachment.
         smithay::wayland::compositor::add_pre_commit_hook::<JwmWaylandState, _>(
             surface,
             |state, _dh, surface| {
                 if state.drm_syncobj_state.is_none() {
                     return;
                 }
-                let acquire_point = with_states(surface, |states| {
+                let pending = with_states(surface, |states| {
+                    use smithay::backend::renderer::sync::Fence;
                     let mut cached = states
                         .cached_state
                         .get::<smithay::wayland::drm_syncobj::DrmSyncobjCachedState>();
-                    cached.pending().acquire_point.clone()
+                    let point = cached.pending().acquire_point.as_mut()?;
+                    // Completed points need no eventfd or extra dispatch.
+                    // Other blockers still order this surface's transactions.
+                    if point.is_signaled() {
+                        return None;
+                    }
+                    let source = point.generate_acquire_blocker();
+                    Some((point.clone(), source))
                 });
-                let Some(acquire) = acquire_point else { return };
+                let Some((acquire, source)) = pending else {
+                    return;
+                };
                 // An explicit producer need not install an implicit fence.
                 // Keep its transaction ordered even if the eventfd cannot
                 // be registered. Removing the transaction could let a later
@@ -5843,7 +5921,7 @@ impl CompositorHandler for JwmWaylandState {
                         log::warn!("[drm_syncobj] no timer, keeping the acquire blocker");
                     }
                 };
-                let (blocker, source) = match acquire.generate_blocker() {
+                let (blocker, source) = match source {
                     Ok(pair) => pair,
                     Err(err) => {
                         log::warn!("[drm_syncobj] polling after generate_blocker failed: {err}");
@@ -5939,7 +6017,7 @@ impl CompositorHandler for JwmWaylandState {
             None,
         }
 
-        let (buf_state, has_damage, has_buffer_delta, callbacks_pending) =
+        let (buf_state, has_damage, has_buffer_delta, idle_callback) =
             with_states(surface, |states| {
                 let mut cached = states.cached_state.get::<SurfaceAttributes>();
                 let current = cached.current();
@@ -5961,7 +6039,15 @@ impl CompositorHandler for JwmWaylandState {
                     buf_state,
                     has_damage,
                     has_buffer_delta,
-                    !current.frame_callbacks.is_empty(),
+                    if self.idle_frame_callbacks.enabled
+                        && matches!(buf_state, BufferState::None)
+                        && !has_damage
+                        && !has_buffer_delta
+                    {
+                        current.frame_callbacks.last().map(Resource::downgrade)
+                    } else {
+                        None
+                    },
                 )
             });
 
@@ -6130,16 +6216,17 @@ impl CompositorHandler for JwmWaylandState {
             self.scanout_repaint = win;
         } else if !matches!(buf_state, BufferState::None) || has_damage || has_buffer_delta {
             self.needs_redraw = true;
-        } else if callbacks_pending
-            && self.frame_callback_since.is_none()
+        }
+        if let Some(last) = idle_callback
             && smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
                 s.view().is_some()
             })
             .unwrap_or(false)
         {
-            // A flip already queued cannot deliver this request. Preserve the
-            // first deadline across bursts, even if no other damage arrives.
-            self.frame_callback_since = Some(Instant::now());
+            self.idle_frame_callbacks.arm(surface, last);
+        } else if !self.idle_frame_callbacks.pending.is_empty() {
+            // A buffer or damage commit has its own submission path.
+            self.idle_frame_callbacks.pending.remove(&surface.id());
         }
 
         if win.is_some_and(|window| self.layer_surfaces.contains_key(&window)) {
@@ -6164,6 +6251,7 @@ impl CompositorHandler for JwmWaylandState {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.idle_frame_callbacks.pending.remove(&surface.id());
         self.forget_idle_inhibiting_surface(&surface.id());
         use smithay::input::pointer::CursorImageStatus;
         if matches!(&self.pointer_image, CursorImageStatus::Surface(cursor) if cursor == surface) {
@@ -10560,13 +10648,19 @@ mod protocol_hardening_tests {
         assert!(state.idle_notifier_state.is_inhibited());
 
         let shade = MonitorShade::new(1, 0, 0, 1920, 1080).expect("shade");
+        let before = state.presentation_generation;
         state.set_monitor_shades(&[shade]);
+        let shaded = state.presentation_generation;
+        assert_ne!(before, shaded);
+        state.set_monitor_shades(&[shade]);
+        assert_eq!(shaded, state.presentation_generation);
         state.sync_idle_inhibited();
         assert!(
             !state.idle_notifier_state.is_inhibited(),
             "behind a locked monitor's shade"
         );
         state.set_monitor_shades(&[]);
+        assert_ne!(shaded, state.presentation_generation);
 
         state.set_manager_window_mapped(window, false);
         state.sync_idle_inhibited();
@@ -11064,6 +11158,59 @@ mod protocol_hardening_tests {
             keyboard.current_focus().is_none(),
             "ordinary focus callbacks cannot enter a locked seat"
         );
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    #[test]
+    fn idle_callbacks_follow_the_lock_tree_and_resume_after_unlock() {
+        let mut server = Server::new();
+        let output = test_output("LOCK-1");
+        output.create_global::<JwmWaylandState>(&server.display.handle());
+        server.state.outputs = vec![output];
+        let (_app, app, _) = input_test_client(&mut server);
+        let (mut locker, root, _) = input_test_client(&mut server);
+        let rect = Rectangle::from_size((64, 48).into());
+        let allowed = |s: &Server, surface: &WlSurface, name| {
+            s.state
+                .idle_callback_allowed(&surface.downgrade(), name, rect)
+        };
+        let manager = locker.bind("ext_session_lock_manager_v1", 1);
+        let output = locker.bind("wl_output", 4);
+        let lock = request_lock(&mut server, &mut locker, manager);
+        assert!(!allowed(&server, &app, "LOCK-1"));
+        let role = locker.new_id();
+        locker.request(
+            lock,
+            GET_LOCK_SURFACE,
+            &[role, root.id().protocol_id(), output],
+        );
+        let compositor = locker.bind("wl_compositor", 6);
+        let subcompositor = locker.bind("wl_subcompositor", 1);
+        let child = locker.new_id();
+        let sub = locker.new_id();
+        locker.request(compositor, 0, &[child]);
+        locker.request(subcompositor, 1, &[sub, child, root.id().protocol_id()]);
+        server.roundtrip();
+        let child = locker.surface(&server, child);
+        assert!(allowed(&server, &root, "LOCK-1"));
+        assert!(allowed(&server, &child, "LOCK-1"));
+        assert!(!allowed(&server, &child, "LOCK-2"));
+        assert!(!allowed(&server, &app, "LOCK-1"));
+        let epoch = server.state.session_lock_epoch;
+        server.state.note_locked_frame_presented("LOCK-1", epoch);
+        locker.request(lock, UNLOCK_AND_DESTROY, &[]);
+        server.roundtrip();
+        assert!(allowed(&server, &app, "LOCK-1"));
+
+        server.state.idle_frame_callbacks.builtin_locked = true;
+        assert!(!allowed(&server, &app, "LOCK-1"));
+        server.state.idle_frame_callbacks.builtin_locked = false;
+        server.state.monitor_shades = vec![Rectangle::from_size((63, 48).into())];
+        assert!(allowed(&server, &app, "LOCK-1"));
+        server.state.monitor_shades = vec![rect];
+        assert!(!allowed(&server, &app, "LOCK-1"));
+        server.state.monitor_shades.clear();
+        assert!(allowed(&server, &app, "LOCK-1"));
     }
 
     #[test]

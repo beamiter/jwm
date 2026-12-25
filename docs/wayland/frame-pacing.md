@@ -33,9 +33,11 @@ The native mode scan and output-management updates preserve the exact
 millihertz used by the KMS scheduler. Only compositor policy rounds to Hz.
 
 JWM renders a shared desktop. With the default barrier it waits for every
-pending head. On a stable SDR desktop with mixed refresh enabled, available
-fast heads may advance while a slower head has a pending flip. Each busy
-fixed or unverified head must have a period more than 5% longer than the
+pending page flip. A secondary waiting on its producer has yet to submit
+a flip and can wait independently. On a stable SDR desktop with mixed
+refresh enabled, available fast heads may advance while a slower head has
+a pending flip. Each fixed or unverified head with a pending flip must
+have a period more than 5% longer than the
 fastest ready head. This keeps 59.94 and 60 Hz fixed modes together. A busy
 adaptive head can run independently of its nominal rate when the connector
 probe supports VRR and a matching flip and CRTC read confirm it is enabled.
@@ -45,9 +47,9 @@ the fixed-rate group. For example, a nominal
 on the other panel. The loop waits whenever all heads are busy.
 
 Each busy output remembers one dirty bit and consumes the latest scene
-when free. It never holds an additional buffer or presentation callback
-for a skipped update. Replaying a deferred
-frame cannot dirty another head. New scene damage takes precedence.
+when free. A skipped update adds no buffer or presentation callback to
+an outstanding flip or prepared PRIME frame. Replaying a deferred frame
+leaves the other heads alone. New scene damage takes precedence.
 
 On a synchronous flip with a known fixed rate, the `wp_presentation`
 feedback carries the submitting output's period in nanoseconds. A 74.993 Hz
@@ -63,13 +65,35 @@ Once another head has completed it, the old flip leaves newer requests
 alone, even if the client has reused the callback's protocol ID.
 
 On an otherwise idle desktop, a mapped surface can commit a frame request
-without attaching a buffer or reporting damage. JWM schedules one pass at
-the current retry interval. More requests share that deadline. A regular
-redraw can collect the requests earlier, while a suspended session or a
-busy group of outputs waits for presentation to resume. This bounds idle
-callback traffic even when the next pass needs no new framebuffer.
-A callback pass can reuse an unchanged desktop texture. A static head
-may still need a flip when its buffer age requires repainting old damage.
+without attaching a buffer or reporting damage. The first such request
+starts a timer for that surface. Later requests on the same surface share
+its deadline. JWM uses one period of the fastest ready output showing
+the surface. A window confined to a 60 Hz monitor therefore waits about
+16.67 ms even when another monitor runs at 240 Hz. A window spanning both
+can use the 240 Hz output after about 4.17 ms. A late wakeup selects one
+output and skips missed periods.
+
+JWM checks output membership and the current mode again before assembly.
+Busy outputs wait for their flip, producer fence or retry. If the session
+is suspended or no active output shows the surface, the timer stays parked.
+The built-in session lock and a full monitor shade also park idle timers
+for covered clients. During an external session lock, only that output's
+lock surface and its subsurfaces can wake it for an idle callback.
+A real submission can collect requests earlier. An empty frame checks
+each surface's deadline separately. An idle callback alone leaves unrelated
+heads untouched and can reuse the desktop texture on the selected head.
+That head may still need a flip to repaint old damage due to buffer age.
+
+To test this, put a static client on the slower monitor. After the first
+presentation, request `wl_surface.frame` and commit again from each
+`done` handler without attaching buffers or adding damage. Enable
+`RUST_LOG=info,jwm::kms::presentation=trace` at startup and check
+`output` and `idle_callback_period_ns` in the log. Compare the two
+outputs' queued and completed flip counts before and after the sequence
+with `jwm-tool wayland-status --json`. The faster monitor should stay
+idle. Dispatch and client scheduling can increase the observed interval.
+The `kms_pacing` and `frame_callback_cutoff_tests` unit tests also cover
+late wakeups, overlapping heads, independent clients and recycled IDs.
 
 A fullscreen client can bypass the desktop on its first frame. If the
 compositor already holds the client's feedback but has no record of
@@ -190,8 +214,10 @@ These are separate observations.
    between a fixed-rate panel and a VRR panel. The HUD shows whether any
    active head has VRR enabled. A missing property read preserves the
    previous observation until another verified flip. A VRR change and an
-   [HDR transition](../hdr.md) can share one submission. If the driver
-   rejects it, JWM attempts to restore the prior VRR setting before retrying
+   [HDR transition](../hdr.md) can share one submission. On a PRIME head
+   with an unverified native render fence, JWM can retry after rendering
+   completes to isolate a fence refusal. If the driver rejects the property
+   change, JWM attempts to restore the prior VRR setting before retrying
    the colour change. A known hardware reading takes precedence over a
    conflicting cached value.
 2. Direct scanout needs the committed opaque surface to match the output,
@@ -225,12 +251,18 @@ These are separate observations.
    clients have no single aggregate window id.
 
 A secondary GPU can scan out the same opaque fullscreen DMA-BUF when
-the head is in stable SDR, the buffer has an explicit layout and matches
-the mode size, and the receiving GBM device and KMS plane accept it.
+the buffer has an explicit layout, matches the mode size and passes
+both receiving GBM and KMS plane checks. This works in stable SDR or
+for an [exact XR30 PQ match](../hdr.md#fullscreen-pq-direct-scanout-on-a-secondary-gpu)
+on a head already presenting HDR. VRR can remain enabled once its state
+is confirmed. For PQ scanout, a pending colour or VRR transition requires
+composition.
 With `JWM_DMABUF=1`, the renderer can verify an unreported linear RGB
 layout using an actual EGL image and complete 2D framebuffer. An explicit
-external-only restriction still wins. An implicit layout, a pending writer
-on any plane or an unsignaled acquire point prevents cross-device scanout.
+external-only restriction still wins. An implicit layout prevents
+cross-device scanout. With implicit synchronization, all planes must be
+free of pending writes. With explicit synchronization, the attachment's
+acquire point must have signaled.
 The synchronization check applies to each attachment, including a reused
 buffer. Set `JWM_EXPLICIT_SYNC=1` to enable the explicit synchronization
 protocol on a supported render device. Each explicit attachment keeps its
@@ -238,6 +270,16 @@ own release point until its last reader retires. If event registration
 fails, JWM keeps the transaction blocked and polls the acquire point with
 backoff. A lost flip keeps both buffers pinned until replacement or reset.
 See [output diagnostics](../output-layout.md) for the synchronization values.
+
+For composited PRIME frames, an ordinary nonblocking atomic flip can
+carry an unfinished native render fence. If the receiving plane lacks
+that capability, rejected it earlier, or needs a blocking commit, JWM
+retains one prepared frame on that output. It checks readiness without
+blocking the event loop, starting after 250 µs and backing off to 2 ms.
+While waiting, timing diagnostics report `redraw_deferred`. The 10-second
+producer limit is separate from the page-flip watchdog, which starts only
+on submission. Changes to the seat, lock, output or colour state can
+cancel the prepared frame. A CPU copy still requires a completed source.
 
 A refresh-only switch on an idle secondary clears the old direct scanout
 observation. If a confirmed fullscreen client was scanning out before

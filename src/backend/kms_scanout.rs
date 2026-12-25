@@ -24,7 +24,7 @@ use std::io;
 
 #[path = "kms_client.rs"]
 mod client;
-pub(super) use client::{client_blocker, probe_client_formats};
+pub(super) use client::{client_blocker, matching_pq_peak, probe_client_formats};
 
 #[path = "kms_prime.rs"]
 mod prime;

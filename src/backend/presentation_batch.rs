@@ -56,6 +56,12 @@ impl<F> PresentationBatch<F> {
         }
     }
 
+    /// The producer may finish several event-loop turns after rendering.
+    /// A flip predating the actual queue can never confirm this frame.
+    pub(super) fn mark_queued(&mut self, time: Duration) {
+        self.queued_after = self.queued_after.max(time);
+    }
+
     pub(super) fn submission(&self) -> Submission {
         self.submission
     }
@@ -151,6 +157,19 @@ mod tests {
         assert!(outcome.scene_confirmed);
         assert_eq!(outcome.matched_flip, Some((ID, Duration::from_secs(2))));
         assert_eq!(*log.borrow(), [(1, true)]);
+    }
+    #[test]
+    fn producer_wait_is_outside_the_queue_to_flip_interval() {
+        let log = Log::default();
+        let mut pending = batch(&log);
+        pending.mark_queued(Duration::from_secs(3));
+        // Even if the original render predates it, a delayed vblank from
+        // another buffer cannot complete the prepared frame.
+        assert!(!pending.complete(evidence(), present).scene_confirmed);
+        let mut next = batch(&log);
+        next.mark_queued(Duration::from_secs(2));
+        assert!(next.complete(evidence(), present).scene_confirmed);
+        assert_eq!(*log.borrow(), [(1, false), (1, true)]);
     }
     #[test]
     fn a_later_scene_change_cannot_erase_a_measured_flip_or_revive_a_client() {

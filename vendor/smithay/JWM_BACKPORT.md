@@ -15,10 +15,17 @@ acquire and release points, including when an earlier attachment remains
 on a plane. Switching to implicit synchronization clears the new
 attachment's points without signaling an in-use predecessor.
 
-For an already acquired Wayland primary, `prepare_client_fence` can
-export that attachment's timeline point on the producer and supply it
-to the receiving plane's `IN_FENCE_FD`. The receiving device need not
-support syncobj creation. The export travels with one prepared frame
+Where the acquire point already has a submitted fence,
+`generate_acquire_blocker` can monitor an exported sync file directly.
+For a future point or unavailable export it uses the timeline eventfd.
+After acquisition, `prepare_client_fence` reuses that file or exports
+the point on demand for the receiving primary's `IN_FENCE_FD`. Neither
+a native render fence nor a client sync file requires syncobj creation
+on the receiver. Only the optional synthetic fence needs it. The primary
+swapchain export decision made in `render_frame` is final for that frame.
+When export fails, the compositor can wait for completion without a later
+`build_planes` call silently attaching another fence.
+The client export travels with one prepared frame
 and takes precedence over any synthetic fence only on its primary.
 A definitive refusal permits one retry with the original plane state
 and properties. Only a successful retry disables further client exports
@@ -186,7 +193,11 @@ with Xvfb and Xwayland installed.
 
 The libseat notifier drains seat events from a dispatch before returning
 to the compositor. The separate channel still handles events queued outside
-that dispatch. For [seatd-managed files](https://raw.githubusercontent.com/kennylevinsen/seatd/master/seatd/seat.c),
+that dispatch. `poll_pause_pending` can dispatch with zero timeout before
+a KMS submission. A pending disable remains visible until its notification
+is consumed, including when an enable follows in the same batch.
+`discard_prepared_frame` drops an unsubmitted frame without disturbing
+an outstanding page flip. For [seatd-managed files](https://raw.githubusercontent.com/kennylevinsen/seatd/master/seatd/seat.c),
 `DrmDevice::pause_after_master_revocation` marks the device inactive after
 the seat controller has revoked master. A second drop on that file can
 return [EINVAL](https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/drm_auth.c).

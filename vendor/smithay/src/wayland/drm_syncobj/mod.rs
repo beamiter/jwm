@@ -441,6 +441,7 @@ where
                         .timeline
                         .clone(),
                     point: ((point_hi as u64) << 32) + (point_lo as u64),
+                    acquire_file: None,
                 };
                 with_states(&surface, |states| {
                     let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
@@ -468,6 +469,7 @@ where
                         .timeline
                         .clone(),
                     point: ((point_hi as u64) << 32) + (point_lo as u64),
+                    acquire_file: None,
                 };
                 with_states(&surface, |states| {
                     let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();

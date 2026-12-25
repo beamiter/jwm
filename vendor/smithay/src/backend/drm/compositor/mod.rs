@@ -569,7 +569,7 @@ impl<B: Buffer, F: Framebuffer> Clone for PlaneState<B, F> {
 struct FrameState<B: Buffer, F: Framebuffer> {
     planes: SmallVec<[(plane::Handle, PlaneState<B, F>); 10]>,
     // Exported on the producer DRM device, scoped to this primary attachment.
-    client_fence: Option<OwnedFd>,
+    client_fence: Option<Arc<OwnedFd>>,
 }
 
 impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
@@ -790,11 +790,14 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         supports_fencing: bool,
         allow_partial_update: bool,
     ) -> impl IntoIterator<Item = super::PlaneState<'a>> {
-        for (_, state) in self.planes.iter_mut().filter(|(_, state)| !state.skip) {
+        for (handle, state) in self.planes.iter_mut().filter(|(_, state)| !state.skip) {
             if let Some(config) = state.config.as_mut() {
-                // Try to extract a native fence out of the supplied sync point if any
-                // If the sync point has no native fence or the surface does not support
-                // fencing force a wait
+                // render_frame has already made the export decision for this
+                // swapchain. Retrying here after reporting needs_sync would
+                // silently attach a different fence to a CPU-waited frame.
+                if *handle == surface.plane() && matches!(config.buffer.buffer, ScanoutBuffer::Swapchain(_)) {
+                    continue;
+                }
                 if let Some((sync, fence)) = config.sync.as_mut() {
                     if supports_fencing && fence.is_none() {
                         *fence = sync.export().map(Arc::new);
@@ -1044,23 +1047,18 @@ impl InputFences {
                 .to_lowercase()
                 .contains("nvidia");
 
-        // Only the producer needs a syncobj for the client's sync_file.
-        // Keep the existing swapchain and synthetic fence requirements.
+        // Both the renderer and a client export sync_files on the producer.
+        // Importing one into IN_FENCE_FD does not create a receiver syncobj.
+        // Only the optional synthetic fence needs that extra capability.
         let supports_client_fencing = !surface.is_legacy()
             && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3))
             && plane_has_property(surface, surface.plane(), "IN_FENCE_FD")?;
-        let supports_fencing = supports_client_fencing
+        let supports_fencing = supports_client_fencing;
+        let can_synthesize = supports_fencing
             && surface
                 .get_driver_capability(DriverCapability::SyncObj)
-                .map(|val| val != 0)
-                .map_err(|source| {
-                    DrmError::Access(AccessError {
-                        errmsg: "Failed to query driver capability",
-                        dev: surface.dev_path(),
-                        source,
-                    })
-                })?;
-        let signaled_fence = if supports_fencing {
+                .is_ok_and(|val| val != 0);
+        let signaled_fence = if can_synthesize {
             let result = surface.create_syncobj(true).and_then(|syncobj| {
                 let fd = surface.syncobj_to_fd(syncobj, true);
                 let _ = surface.destroy_syncobj(syncobj);
@@ -2561,7 +2559,7 @@ where
             && let Some(point) = buffer.acquire_point()
             && point.is_signaled()
         {
-            next.frame.client_fence = point.export_sync_file().ok();
+            next.frame.client_fence = point.acquire_sync_file().ok();
         }
     }
 
@@ -2834,6 +2832,13 @@ where
         };
 
         flip.map_err(FrameError::DrmError)
+    }
+
+    /// Release only the result of `render_frame` that has not been queued.
+    /// Seat revocation can arrive during rendering. The kernel has no
+    /// reference to this new frame, unlike the current and pending frames.
+    pub fn discard_prepared_frame(&mut self) {
+        self.next_frame = None;
     }
 
     /// Discard the pending feedback while keeping the current and pending

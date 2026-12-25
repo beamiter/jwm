@@ -1,5 +1,6 @@
 use super::*;
 use crate::backend::compositor_common::attention::attention_signal_active;
+use crate::backend::wayland_udev::color_pipeline::ColorTransform;
 
 fn inactive_window_styling_requires_composition(opacity: f32, dim: f32) -> bool {
     const EPSILON: f32 = 0.0001;
@@ -137,7 +138,19 @@ impl WaylandCompositor {
         output: CompositorRect,
         candidate: Option<u64>,
     ) -> Option<&'static str> {
-        if let Some(reason) = self.direct_scanout_block_reason(output, candidate, self.prev_focused)
+        self.output_scanout_with_profile(output, candidate, None)
+    }
+
+    /// KMS can supply the exact inverse of an already output-encoded PQ
+    /// surface. All other draw, visibility and style checks still apply.
+    pub(crate) fn output_scanout_with_profile(
+        &self,
+        output: CompositorRect,
+        candidate: Option<u64>,
+        passthrough: Option<ColorTransform>,
+    ) -> Option<&'static str> {
+        if let Some(reason) =
+            self.scanout_effect_block_reason(output, candidate, self.prev_focused, passthrough)
         {
             return Some(reason);
         }
@@ -191,6 +204,16 @@ impl WaylandCompositor {
         candidate: Option<u64>,
         focused: Option<u64>,
     ) -> Option<&'static str> {
+        self.scanout_effect_block_reason(output_rect_global_physical, candidate, focused, None)
+    }
+
+    fn scanout_effect_block_reason(
+        &self,
+        output_rect_global_physical: CompositorRect,
+        candidate: Option<u64>,
+        focused: Option<u64>,
+        passthrough: Option<ColorTransform>,
+    ) -> Option<&'static str> {
         const EPSILON: f32 = 0.0001;
 
         // Privacy and consent cues come first: this is the one predicate the
@@ -227,19 +250,39 @@ impl WaylandCompositor {
         {
             return Some("desktop visual layer requires composition");
         }
-        // A scene-linear frame is not scanout-ready until either the shader
-        // has applied its per-output gamut/OETF plan or KMS owns the matching
-        // CTM+LUT pair. Directly presenting a client buffer would bypass the
-        // software delivery stage, or feed encoded pixels into linear-light
-        // hardware properties. A future profile-aware scanout path may relax
-        // this only after proving the buffer and CRTC domains match.
-        if self.scene_linear_color_path_active() {
+        // Only an output-matched client can replace both the input
+        // transform and software output pass. A stale or absent transform
+        // means this desktop did not draw the proven surface profile.
+        if let Some(expected) = passthrough {
+            if !self.scene_linear_color_path_active()
+                || candidate
+                    .and_then(|id| self.windows.get(&id))
+                    .and_then(|window| window.color_transform)
+                    != Some(expected)
+            {
+                return Some("fullscreen color plan does not match output");
+            }
+        } else if self.scene_linear_color_path_active() {
             return Some("scene-linear output conversion requires composition");
         }
-        // The compositor texture currently carries internalized KMS external
-        // elements (cursor, drag icon, layer trees). A direct scanout would
-        // drop them from the visible frame entirely.
-        if self.external_elements_drawn {
+        // Internalized elements are already in the retained FBO. A cursor
+        // on a different head must not obscure a matching PQ primary, but
+        // even one overlapping pixel (including a cursor edge) must block.
+        if self.external_elements_drawn
+            && (passthrough.is_none()
+                || self.external_elements_prev_rects.is_empty()
+                || self
+                    .external_elements_prev_rects
+                    .iter()
+                    .any(|&[x, y, w, h]| {
+                        w <= 0
+                            || h <= 0
+                            || compositor_rects_overlap(
+                                CompositorRect::new(x as f32, y as f32, w as f32, h as f32),
+                                output_rect_global_physical,
+                            )
+                    }))
+        {
             return Some("internalized KMS external elements require composition");
         }
         if self.postprocess_active {
@@ -248,7 +291,7 @@ impl WaylandCompositor {
         if super::config::final_brightness_is_active(self.brightness) {
             return Some("final brightness multiply requires composition");
         }
-        if self.any_color_transform_active {
+        if self.any_color_transform_active && passthrough.is_none() {
             return Some("surface color transform requires composition");
         }
         let fullscreen = if let Some(id) = candidate {
@@ -883,13 +926,13 @@ mod tests {
 
     #[test]
     fn the_scanout_gate_feeds_every_privacy_cue_from_live_state() {
-        // `direct_scanout_block_reason` is the only compositor predicate the
+        // `scanout_effect_block_reason` is the shared compositor predicate the
         // KMS zero-copy gate consults besides system UI and recording, so the
         // shade, the MIC chip and the capture hint must reach it here or a
         // lone fullscreen client is scanned out straight over them.
         let compact: String = body_of(
             include_str!("damage.rs"),
-            &format!("pub(crate) fn {}(", "direct_scanout_block_reason"),
+            &format!("fn {}(", "scanout_effect_block_reason"),
         )
         .chars()
         .filter(|character| !character.is_whitespace())
@@ -1021,10 +1064,7 @@ mod tests {
         // the composited overlay, so a fullscreen client below it can never
         // take over the CRTC while it shows.
         let source = include_str!("damage.rs");
-        let body = body_of(
-            source,
-            &format!("pub(crate) fn {}(", "direct_scanout_block_reason"),
-        );
+        let body = body_of(source, &format!("fn {}(", "scanout_effect_block_reason"));
         let any_card = format!("!self.{}.is_empty()", "toast_stack");
         assert!(
             body.contains(&any_card),
@@ -1094,10 +1134,7 @@ mod tests {
         // the composited overlay, so a fullscreen client below it can never
         // take over the CRTC while it shows.
         let source = include_str!("damage.rs");
-        let body = body_of(
-            source,
-            &format!("pub(crate) fn {}(", "direct_scanout_block_reason"),
-        );
+        let body = body_of(source, &format!("fn {}(", "scanout_effect_block_reason"));
         let any_card = format!("!self.{}.is_empty()", "osd_slot");
         assert!(
             body.contains(&any_card),

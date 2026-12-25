@@ -110,6 +110,8 @@ impl DrmTimeline {
 pub struct DrmSyncPoint {
     pub(super) timeline: DrmTimeline,
     pub(super) point: u64,
+    // Only set on the particular acquisition registered with calloop.
+    pub(super) acquire_file: Option<Arc<OwnedFd>>,
 }
 
 impl DrmSyncPoint {
@@ -242,7 +244,36 @@ impl DrmSyncPoint {
     /// This will fail if `drmSyncobjEventfd` isn't supported by the device. See
     /// [`supports_syncobj_eventfd`](super::supports_syncobj_eventfd).
     pub fn generate_blocker(&self) -> io::Result<(DrmSyncPointBlocker, DrmSyncPointSource)> {
-        let fd = self.eventfd()?;
+        Ok(Self::blocker_for(self.eventfd()?))
+    }
+
+    /// Watch a materialized acquire fence directly, retaining the same file
+    /// for a later primary-plane submission. A future timeline point has no
+    /// file to poll yet. In that case use the timeline's eventfd as usual.
+    pub fn generate_acquire_blocker(&mut self) -> io::Result<(DrmSyncPointBlocker, DrmSyncPointSource)> {
+        // A transfer can wait for a producer that has not even submitted
+        // its fence yet. Never try it before querying the last submission.
+        let submitted = {
+            let ctx = self.timeline.0.dev_ctx.lock().unwrap();
+            let mut points = [0];
+            ctx.device.upgrade().is_some_and(|device| {
+                device.syncobj_timeline_query(&[ctx.syncobj], &mut points, true).is_ok()
+                    && points[0] >= self.point
+            })
+        };
+        if submitted && let Ok(fd) = self.export_sync_file() {
+            let file = Arc::new(fd);
+            self.acquire_file = Some(file.clone());
+            return Ok(Self::blocker_for(file));
+        }
+        self.generate_blocker()
+    }
+
+    pub(crate) fn acquire_sync_file(&self) -> io::Result<Arc<OwnedFd>> {
+        self.acquire_file.clone().map_or_else(|| self.export_sync_file().map(Arc::new), Ok)
+    }
+
+    fn blocker_for(fd: Arc<OwnedFd>) -> (DrmSyncPointBlocker, DrmSyncPointSource) {
         let signal = Arc::new(AtomicBool::new(false));
         let blocker = DrmSyncPointBlocker {
             signal: signal.clone(),
@@ -251,7 +282,7 @@ impl DrmSyncPoint {
             source: Generic::new(fd, Interest::READ, Mode::Level),
             signal,
         };
-        Ok((blocker, source))
+        (blocker, source)
     }
 }
 

@@ -1979,10 +1979,22 @@ mod tests {
             "the MIC chip must come from the shared predicate, not a second arm"
         );
 
-        // And that predicate carries the chip, from live state.
-        let gate = compact(body_of(
+        // Diagnostics and both KMS routes share the same live cues.
+        let diagnostic_gate = compact(body_of(
             include_str!("damage.rs"),
             &format!("pub(crate) fn {}(", "direct_scanout_block_reason"),
+        ));
+        let output_gate = compact(body_of(
+            include_str!("damage.rs"),
+            &format!("pub(crate) fn {}(", "output_scanout_with_profile"),
+        ));
+        let shared_gate = "scanout_effect_block_reason";
+        for route in [diagnostic_gate, output_gate] {
+            assert!(route.contains(&format!("self.{shared_gate}(")));
+        }
+        let gate = compact(body_of(
+            include_str!("damage.rs"),
+            &format!("fn {shared_gate}("),
         ));
         assert!(gate.contains(&format!("self.{},", "mic_indicator_active")));
         let cues = compact(body_of(

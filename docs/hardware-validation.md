@@ -226,6 +226,23 @@ the secondary with the pointer on the primary.
   exported timeline point to the sync file on that plane's successful
   commit. A signaled acquire without that handoff reports `client_acquire`.
   Repeat with the same buffer attached at a new timeline point.
+* Test both a future timeline point and an already submitted unsignaled
+  point. Trace the timeline eventfd for the former. For the latter, match
+  the early sync file export to event-loop registration and the receiving
+  plane's input fence. Check that the client transaction remains blocked
+  until the signal. Delay a composited PRIME frame on a receiving plane
+  without native fence support. Verify the other head still repaints and
+  that callbacks for the delayed head wait for the matching completion.
+* Disable the seat externally with `chvt` during a long render and again
+  during a deferred submission. Check the master and libseat event order.
+  A pending disable should cancel the prepared frame. Record any EACCES
+  without a pending disable separately. Restore the original VT and
+  check that both heads present fresh buffers before reporting recovery.
+* On a secondary already presenting HDR with VRR enabled, repeat the inode
+  and feedback checks with the [matching PQ profile](hdr.md#fullscreen-pq-direct-scanout-on-a-secondary-gpu).
+  Remove the description, then restore it. Verify the intervening frame
+  uses composition and check the active metadata, VRR and pixel codes at
+  each transition.
 * Keep a static direct client on the secondary. Switch only that head's
   refresh rate without changing resolution. Check that the old scanout
   observation clears and the eligible client returns to direct scanout

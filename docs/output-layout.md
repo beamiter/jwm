@@ -54,8 +54,9 @@ the renderer when no usable fence descriptor is available. If a driver
 refuses a PRIME frame with a native input fence, JWM can retry that head
 with a render wait before counting storage failures. A previously working
 fence keeps precedence when a color or VRR change was also requested.
-Waiting is local to the affected compositor, but a blocking renderer wait
-can still delay the event loop.
+In the ordinary secondary repaint loop, each head can wait on its
+producer without blocking input or other heads. Initialization, recovery
+and the separate CPU copy path can still require blocking work.
 
 If every PRIME configuration fails at setup, JWM tries a 10-bit and then
 an 8-bit scanout-local buffer. It can use a linear GBM buffer or allocate
@@ -95,19 +96,22 @@ synchronization used by that submission.
 | `client_acquire` | The explicit acquire point signaled before submission |
 | `client_in_fence_fd` | KMS also accepted the sync file exported from this attachment's acquire point |
 
-For explicit client synchronization, JWM waits for the acquire point
-before sampling the image or assigning it to a plane. On an eligible
-secondary primary plane, JWM exports that point on the render card and
-passes it to the receiving card through `IN_FENCE_FD`. The receiving card
-can accept a sync file even when it cannot create syncobjs. If the driver
+For explicit client synchronization, JWM waits asynchronously for the
+acquire point before sampling an image or assigning it to a plane. If the
+producer has submitted the fence, JWM can export the sync file early and
+monitor it in the event loop. An eligible secondary plane then receives
+that same file through `IN_FENCE_FD`. A future point uses a timeline
+eventfd until it signals. The receiving card can accept native client
+and renderer fences even when it cannot create syncobjs. If the driver
 refuses the fence, JWM retries the same frame once with its original
 synchronization. A successful retry disables client fence export on that
 CRTC and leaves the compositor's render fences alone.
 
 A `prime` row can describe the desktop or a fullscreen client. Check
 `direct_scanout.kms_outputs[].active` on the same output and look for
-the client synchronization value. A client buffer cannot certify the
-compositor's [10-bit HDR path](hdr.md#hdr-on-a-secondary-gpu). The buffer
+the client synchronization value. A client buffer cannot establish the
+compositor's [10-bit HDR path](hdr.md#hdr-on-a-secondary-gpu). Once HDR
+is confirmed, a matching fullscreen PQ client can maintain it. The buffer
 fields are absent on a local client primary and while the framebuffer is
 unconfirmed, including after VT handoff or a power change. Async flips
 stay restricted to the render card.

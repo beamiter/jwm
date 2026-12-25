@@ -5,7 +5,7 @@
 
 use libseat::{Seat, SeatEvent};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     os::unix::io::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::Path,
@@ -31,7 +31,38 @@ use tracing::{debug, info_span, instrument};
 struct LibSeatSessionImpl {
     seat: RefCell<Seat>,
     active: Arc<AtomicBool>,
+    pauses: Rc<PendingPauses>,
     devices: RefCell<HashMap<RawFd, libseat::Device>>,
+}
+
+// Count undelivered Disable events, not changes to the last active bit.
+// Even Disable + Enable in one dispatch invalidates a prepared frame.
+#[derive(Debug, Default)]
+struct PendingPauses(Cell<usize>);
+
+impl PendingPauses {
+    fn enqueue(&self, tx: &channel::Sender<SeatEvent>, event: SeatEvent) {
+        if let SeatEvent::Disable = event {
+            self.0.set(self.0.get() + 1);
+        }
+        tx.send(event).unwrap();
+    }
+
+    fn delivered(&self) {
+        self.0.set(self.0.get() - 1);
+    }
+
+    fn initially_active(&self, rx: &Channel<SeatEvent>) -> bool {
+        // Never consume a Disable here: the notifier must acknowledge it.
+        self.0.get() == 0 && matches!(rx.try_recv(), Ok(SeatEvent::Enable))
+    }
+
+    fn check(&self, dispatch: impl FnOnce()) -> bool {
+        if self.0.get() == 0 {
+            dispatch();
+        }
+        self.0.get() != 0
+    }
 }
 
 impl Drop for LibSeatSessionImpl {
@@ -63,17 +94,13 @@ impl LibSeatSession {
         let span = info_span!("backend_session", "type" = "libseat");
         let _guard = span.enter();
         let (tx, rx) = calloop::channel::channel();
+        let pauses = Rc::new(PendingPauses::default());
 
         let seat = {
-            Seat::open(move |_seat, event| match event {
-                SeatEvent::Enable => {
-                    debug!("Enable callback called");
-                    tx.send(event).unwrap();
-                }
-                SeatEvent::Disable => {
-                    debug!("Disable callback called");
-                    tx.send(event).unwrap();
-                }
+            let pauses = pauses.clone();
+            Seat::open(move |_seat, event| {
+                debug!(?event, "Seat callback called");
+                pauses.enqueue(&tx, event);
             })
         };
 
@@ -84,11 +111,12 @@ impl LibSeatSession {
             // In some cases enable_seat event is available right after startup
             // so, we can dispatch it
             seat.dispatch(0).unwrap();
-            let active = matches!(rx.try_recv(), Ok(SeatEvent::Enable));
+            let active = pauses.initially_active(&rx);
 
             let internal = Rc::new(LibSeatSessionImpl {
                 seat: RefCell::new(seat),
                 active: Arc::new(AtomicBool::new(active)),
+                pauses,
                 devices: RefCell::new(HashMap::new()),
             });
 
@@ -108,6 +136,22 @@ impl LibSeatSession {
             (session, notifier)
         })
         .map_err(|err| Error::FailedToOpenSession(Errno::from_raw_os_error(err.into())))
+    }
+
+    /// Check for a seat revocation that arrived during rendering. Dispatch
+    /// without blocking, leaving acknowledgements and ordered session changes
+    /// to the notifier. Its channel wakes calloop even if the fd is now empty.
+    /// Only an actual Disable vetoes a submission. A seat error by itself
+    /// must not conceal a DRM error or permanently stop presentation.
+    pub fn poll_pause_pending(&self) -> bool {
+        let Some(internal) = self.internal.upgrade() else {
+            return false;
+        };
+        internal.pauses.check(|| {
+            if let Err(err) = internal.seat.borrow_mut().dispatch(0) {
+                tracing::warn!(?err, "failed to check for a pending seat revocation");
+            }
+        })
     }
 }
 
@@ -218,6 +262,7 @@ impl EventSource for LibSeatSessionNotifier {
                 callback(SessionEvent::ActivateSession, &mut ());
             }
             SeatEvent::Disable => {
+                internal.pauses.delivered();
                 internal.active.store(false, Ordering::SeqCst);
                 // Pause even when acknowledging the handoff fails. The
                 // device can already have been revoked by the seat manager.
@@ -325,5 +370,60 @@ impl AsErrno for Error {
             | &Self::FailedToChangeVt(errno) => Some(errno.raw_os_error()),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_queued_disable_blocks_submission() {
+        let pauses = PendingPauses::default();
+        let (tx, rx) = channel::channel();
+        // Same VT, a failed request or an unrelated wakeup is no veto.
+        assert!(!pauses.check(|| {}));
+        assert!(!pauses.check(|| pauses.enqueue(&tx, SeatEvent::Enable)));
+        assert!(pauses.initially_active(&rx));
+        pauses.enqueue(&tx, SeatEvent::Disable);
+        assert!(!pauses.initially_active(&rx));
+        assert!(pauses.check(|| panic!("a known pause needs no more dispatch")));
+        assert!(matches!(rx.try_recv(), Ok(SeatEvent::Disable)));
+        pauses.delivered();
+        assert!(!pauses.check(|| {}));
+    }
+
+    #[test]
+    fn polling_during_render_preserves_order_and_wakes_the_notifier() {
+        use std::time::Duration;
+
+        let (tx, rx) = channel::channel();
+        let pauses = PendingPauses::default();
+        let mut event_loop = calloop::EventLoop::<Vec<SeatEvent>>::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(rx, |event, _, seen| {
+                if let channel::Event::Msg(event) = event {
+                    seen.push(event);
+                }
+            })
+            .unwrap();
+        // An external VT switch and return during one render still veto
+        // that frame. The seat fd itself need not become readable again.
+        assert!(pauses.check(|| {
+            pauses.enqueue(&tx, SeatEvent::Disable);
+            pauses.enqueue(&tx, SeatEvent::Enable);
+            pauses.enqueue(&tx, SeatEvent::Disable);
+        }));
+        let mut seen = Vec::new();
+        event_loop.dispatch(Duration::ZERO, &mut seen).unwrap();
+        assert!(matches!(
+            seen.as_slice(),
+            [SeatEvent::Disable, SeatEvent::Enable, SeatEvent::Disable]
+        ));
+        pauses.delivered();
+        assert!(pauses.check(|| {}));
+        pauses.delivered();
+        assert!(!pauses.check(|| {}));
     }
 }

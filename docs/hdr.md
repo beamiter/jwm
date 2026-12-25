@@ -75,10 +75,10 @@ the card prefix. Check the output's `scanout_buffer_path` under
 `wayland_status.presentation_timing.outputs`. Both `prime` and `cpu_copy`
 can carry 8-bit SDR. JWM requires evidence for the 10-bit framebuffer on that
 specific CRTC, even if a different output on the card already uses HDR.
-The evidence must come from the compositor swapchain. A directly scanned
-client on a secondary GPU must return to composition to establish the
-10-bit storage used by the color pipeline. After an HDR property change,
-check the new VRR readback on that same CRTC as well.
+The first proof comes from the compositor swapchain. An SDR client on a
+secondary GPU must return to composition to establish 10-bit storage.
+After an HDR property change, check the new VRR readback on that same
+CRTC as well.
 When the primary plane takes an opaque XRGB view of an ARGB allocation,
 JWM checks the framebuffer format that the plane actually receives.
 
@@ -96,6 +96,35 @@ rechecks the transfer path and the rest of the chain. A fresh enable
 command during the gap still receives `scanout_chain_cross_device`.
 An 8-bit fallback or incompatible framebuffer clears the request.
 
+### Fullscreen PQ direct scanout on a secondary GPU
+
+Start the compositor with `JWM_DMABUF=1` and enable the colour management
+protocol with `JWM_ENABLE_COLOR_MANAGEMENT=1` or
+`behavior.wayland_enable_color_management`. Once HDR is presenting,
+a native Wayland client can attach the output's
+current image description to its surface with perceptual intent. Commit
+the description together with an opaque, unscaled, uncropped XR30
+DMA-BUF covering that output. An AR30 client must declare the entire
+surface opaque and the receiving GPU must register an XR30 framebuffer.
+Enable both `fullscreen_unredirect` and `direct_scanout_enabled`.
+The submitted profile must match
+PQ, BT.2020, reference white, luminance range, mastering display and
+content limits. An XR30 pixel format alone cannot establish any of these.
+
+JWM limits this path to a single visible fullscreen root on one head.
+Only that head can use the matched profile's declared peak for the
+software delivery plan. A cursor crossing the head, a privacy indicator,
+dimming, capture, unresolved VRR changes or a required colour conversion
+keeps the output on the compositor path. A refused primary plane also
+requires a composited frame before another attempt.
+
+Check `wayland_status.color_delivery.outputs[].last_success` on the
+secondary output. A presented client frame reports `direct_scanout`,
+`client_buffer`, `st2084_pq`, `bt2020` and active HDR metadata.
+The corresponding timing entry should show `prime` and `XR30`.
+Removing the image description returns the surface to composition.
+Check `outputs[].vrr` for confirmed Adaptive Sync on the same output.
+
 ### An HDR request steers the delivery route
 
 When every participating CRTC owns the gamut matrix and OETF (the
@@ -108,8 +137,9 @@ tone-map can be baked into it.
 
 The software route applies the OETF in the encode shader *before* that write,
 so PQ-encoded values land inside [0,1] with their headroom intact. HDR
-therefore requires `software_per_output_regions`, and a request steers the
-route: while any participating output has one, the CRTC pair is suppressed for
+therefore requires a valid `software_per_output_regions` plan, even when
+a matching PQ client can supply the encoded pixels directly. While any
+participating output has an HDR request, the CRTC pair is suppressed for
 the whole delivery group (the pair is all-or-nothing). That is the visible
 cost of enabling HDR — and it is not optional, because the hardware pair is
 preferred wherever the CRTC has the stages, so without the steering an enable
@@ -251,10 +281,12 @@ is null. A reactivated output needs a fresh confirmed frame.
   a nonzero layout origin. It exercises all 1024 codes per RGB channel.
   It does not exercise kernel PRIME import or connector signalling.
 - The [optional asynchronous flip path](wayland/frame-pacing.md) requires
-  a stable direct primary. HDR frames use synchronous composition.
+  a stable direct primary. Secondary HDR uses synchronized flips, including
+  direct client frames.
 - The source peak is estimated from the transfer functions of visible
-  windows on each output. JWM does not measure individual pixel peaks,
-  ambient light or the display's own dynamic tone mapping. These curves
+  windows on each output. For a single matching fullscreen PQ source,
+  JWM can use the profile's declared MaxCLL. JWM does not measure
+  individual pixel peaks, ambient light or the display's own dynamic tone mapping. These curves
   cannot replace calibration of a physical display.
 - The local-only capture cues use an FP16 scratch copy and a second output
   delivery after capture. This preserves capture exclusion and keeps the
@@ -262,8 +294,9 @@ is null. A reactivated output needs a fresh confirmed frame.
   frames showing those cues.
 - Non-D65 white points are Bradford-adapted, but there is no full chromatic
   adaptation transform selection.
-- Direct scanout stays blocked while the scene-linear path is active, so an
-  HDR client's buffer is composited rather than scanned out directly.
+- The scene-linear path requires composition except for the
+  [matching fullscreen PQ case](#fullscreen-pq-direct-scanout-on-a-secondary-gpu)
+  on a secondary GPU.
 - The frame-tail verdict is frame-global: a cursor that fails to import on
   one output demotes the frame, and therefore every output's HDR signal.
 

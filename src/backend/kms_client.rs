@@ -2,9 +2,12 @@
 //! Framebuffer caching is per wl_buffer, synchronization is per attachment.
 use super::super::GlesRenderer;
 use super::{COLOR_FORMATS, DrmDeviceFd, GbmBufferFlags, GbmDevice};
+use crate::backend::color_policy::{
+    PRIMARIES_BT2020, PRIMARIES_NAMED_BT2020, ParametricParams, TF_ST2084_PQ,
+};
 use smithay::backend::{
     allocator::{
-        Buffer, Format, Modifier,
+        Buffer, Format, Fourcc, Modifier,
         dmabuf::{AsDmabuf, Dmabuf, DmabufFlags},
         format::get_opaque,
         gbm::GbmBuffer,
@@ -95,10 +98,49 @@ pub(super) fn can_register(image: &Dmabuf) -> bool {
 }
 
 pub(super) fn layout_preserved(client: Format, imported: Format, opaque: bool) -> bool {
+    // Smithay requests the opaque view for the primary plane. An AR30
+    // source can only count as XR30 if the registered DRM framebuffer
+    // actually dropped alpha, including when serving a cached wl_buffer.
+    if client.code == Fourcc::Argb2101010 && (!opaque || imported.code != Fourcc::Xrgb2101010) {
+        return false;
+    }
     (client.code == imported.code || (opaque && get_opaque(client.code) == Some(imported.code)))
         && client.modifier != Modifier::Invalid
         && (client.modifier == imported.modifier
             || (client.modifier == Modifier::Linear && imported.modifier == Modifier::Invalid))
+}
+
+/// An output description can itself be attached to a surface. Require
+/// agreement on the entire signal, including the declared content bound.
+/// A transfer-function match alone would skip tone mapping and gamut work.
+pub(in super::super) fn matching_pq_peak(
+    source: &ParametricParams,
+    target: &ParametricParams,
+) -> Option<f32> {
+    let peak = target.max_lum?;
+    if !(203..=10_000).contains(&peak)
+        || target.reference_lum != Some(203)
+        || target.max_cll != Some(peak)
+        || target.mastering_max_lum != Some(peak)
+        || target.mastering_min_lum != target.min_lum
+        || target.min_lum.is_none_or(|min| min >= 203 * 10_000)
+        || target.mastering_primaries != Some(PRIMARIES_BT2020)
+        || target.primaries_named != Some(PRIMARIES_NAMED_BT2020)
+        || target.primaries != Some(PRIMARIES_BT2020)
+        || target.tf_named != Some(TF_ST2084_PQ)
+        || target.tf_power.is_some()
+    {
+        return None;
+    }
+    // A parametric creator supplies named *or* explicit primaries. The
+    // compositor's own output description carries both. Reject conflicts.
+    let mut canonical = source.clone();
+    match (source.primaries_named, source.primaries) {
+        (Some(PRIMARIES_NAMED_BT2020), None) => canonical.primaries = target.primaries,
+        (None, Some(PRIMARIES_BT2020)) => canonical.primaries_named = target.primaries_named,
+        _ => {}
+    }
+    (&canonical == target).then_some(peak as f32)
 }
 
 /// POLLIN means all previous writes to that DMA-BUF have finished.
@@ -145,7 +187,6 @@ pub(in super::super) fn client_blocker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smithay::backend::allocator::Fourcc;
     use std::{
         fs::File,
         io::Write,
@@ -162,6 +203,46 @@ mod tests {
             assert!(builder.add_plane(fd, 0, stride));
         }
         builder.build().unwrap()
+    }
+
+    #[test]
+    fn pq_primary_requires_the_complete_output_profile() {
+        use crate::backend::{color_policy, edid::EdidHdrCapabilities};
+        let target = color_policy::params_from_edid(&EdidHdrCapabilities {
+            supports_pq: true,
+            supports_bt2020: true,
+            max_luminance_nits: 800.0,
+            min_luminance_nits: 0.01,
+            max_frame_average_nits: 400.0,
+            supports_hlg: false,
+        });
+        assert_eq!(matching_pq_peak(&target, &target), Some(800.0));
+        let mut source = target.clone();
+        source.primaries = None;
+        assert_eq!(matching_pq_peak(&source, &target), Some(800.0));
+        source = target.clone();
+        source.primaries_named = None;
+        assert_eq!(matching_pq_peak(&source, &target), Some(800.0));
+        for bad in [color_policy::srgb_params(), ParametricParams::default()] {
+            assert_eq!(matching_pq_peak(&bad, &target), None);
+            assert_eq!(matching_pq_peak(&bad, &bad), None);
+        }
+        let reject = |mutate: fn(&mut ParametricParams)| {
+            let mut changed = target.clone();
+            mutate(&mut changed);
+            assert_eq!(matching_pq_peak(&changed, &target), None);
+        };
+        reject(|p| p.tf_named = Some(color_policy::TF_HLG));
+        reject(|p| p.tf_power = Some(22_000));
+        reject(|p| p.primaries = Some(color_policy::PRIMARIES_BT709));
+        reject(|p| p.primaries_named = Some(color_policy::PRIMARIES_NAMED_SRGB));
+        reject(|p| p.max_cll = None);
+        reject(|p| p.max_lum = Some(1_000));
+        reject(|p| p.max_fall = Some(600));
+        reject(|p| p.reference_lum = Some(80));
+        reject(|p| p.mastering_primaries = None);
+        reject(|p| p.mastering_max_lum = Some(1_000));
+        reject(|p| p.mastering_min_lum = Some(0));
     }
 
     #[test]
@@ -199,6 +280,10 @@ mod tests {
             ..input
         };
         assert!(layout_preserved(input, opaque, true));
+        assert!(layout_preserved(opaque, opaque, true));
+        assert!(!layout_preserved(input, input, true));
+        assert!(!layout_preserved(input, input, false));
+        assert!(!layout_preserved(opaque, input, true));
         assert!(!layout_preserved(input, opaque, false));
         assert!(!layout_preserved(
             input,

@@ -137,25 +137,27 @@ impl Default for Pacing {
     }
 }
 
-impl Pacing {
-    /// A callback without new pixels may complete on an empty frame.
-    /// Wait a period before waking an idle desktop so a client requesting
-    /// another callback from done cannot turn dispatch into a busy loop.
-    pub(crate) fn callback_wakeup(
-        self,
-        active: bool,
-        since: Option<Instant>,
-        now: Instant,
-    ) -> Option<Duration> {
-        if !active || !self.can_update {
-            return None;
-        }
-        Some(
-            self.retry
-                .saturating_sub(now.saturating_duration_since(since?)),
-        )
-    }
+/// Only heads that can currently show this surface compete for its idle
+/// callback. Choose by period before subtracting elapsed time, so waking
+/// late still picks one fastest head. Real submissions have their own clock.
+pub(super) fn callback_target(
+    since: Instant,
+    now: Instant,
+    visible_ready: impl Iterator<Item = (usize, Duration)>,
+) -> Option<(usize, Duration)> {
+    let (index, period) = visible_ready.min_by_key(|&(_, period)| period)?;
+    Some((index, callback_delay(since, now, period)))
+}
 
+pub(super) fn callback_delay(since: Instant, now: Instant, period: Duration) -> Duration {
+    // Keep the complete period even on <20 Hz heads. Pacing.retry has a
+    // 50 ms ceiling because it serves a different purpose.
+    period
+        .max(Duration::from_millis(1))
+        .saturating_sub(now.saturating_duration_since(since))
+}
+
+impl Pacing {
     /// A disjoint busy head is already presenting its own framebuffer.
     /// A deferred head still needs the desktop texture, which becomes
     /// stale as soon as a client advances through direct scanout.
@@ -252,32 +254,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn undamaged_callbacks_wait_for_a_period_and_a_presentable_head() {
+    fn undamaged_callbacks_only_follow_their_visible_ready_heads() {
         let start = Instant::now();
-        for retry in [
-            Duration::from_nanos(4_166_666),
-            Duration::from_nanos(16_666_666),
-        ] {
-            let mut pace = Pacing {
-                retry,
-                ..Pacing::default()
-            };
-            let due = start + retry;
-            assert_eq!(pace.callback_wakeup(true, None, due), None);
-            assert_eq!(pace.callback_wakeup(true, Some(start), start), Some(retry));
-            assert_eq!(
-                pace.callback_wakeup(true, Some(start), due - Duration::from_nanos(1)),
-                Some(Duration::from_nanos(1))
-            );
-            assert_eq!(pace.callback_wakeup(false, Some(start), due), None);
-            assert_eq!(
-                pace.callback_wakeup(true, Some(start), due),
-                Some(Duration::ZERO)
-            );
-            pace.can_update = false;
-            pace.can_resume = true;
-            assert_eq!(pace.callback_wakeup(true, Some(start), due + retry), None);
-        }
+        let slow = head(60, false).period;
+        let fast = head(240, false).period;
+        let spanning = [(0, slow), (1, fast), (2, fast)];
+        let target =
+            |at, heads: &[(usize, Duration)]| callback_target(start, at, heads.iter().copied());
+        assert_eq!(target(start + fast, &[]), None);
+        assert_eq!(target(start + fast, &spanning[..1]), Some((0, slow - fast)));
+        assert_eq!(target(start + fast, &spanning), Some((1, Duration::ZERO)));
+        assert_eq!(target(start + slow, &spanning), Some((1, Duration::ZERO)));
+        assert_eq!(
+            target(start + slow, &spanning[..1]),
+            Some((0, Duration::ZERO))
+        );
+        let ns = Duration::from_nanos(1);
+        assert_eq!(target(start + fast - ns, &spanning), Some((1, ns)));
+        assert_eq!(
+            callback_delay(start, start, head(10, false).period),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            callback_delay(start, start, Duration::ZERO),
+            Duration::from_millis(1)
+        );
     }
 
     fn head(hz: u64, pending: bool) -> Head {

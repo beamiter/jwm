@@ -1420,6 +1420,69 @@ mod native {
 }
 
 #[test]
+fn fullscreen_pq_scanout_requires_the_drawn_profile_and_unobscured_head() {
+    use crate::backend::{
+        api::CompositorRect, color_policy, edid::EdidHdrCapabilities,
+        wayland_udev::color_pipeline::ColorTransform,
+    };
+
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = ffi::Gles2::load_with(|symbol| egl::get_proc_address(symbol) as *const c_void);
+    unsafe {
+        let mut comp = WaylandCompositor::new(&gl, 64, 48, false).unwrap();
+        plain(&mut comp);
+        comp.focus_highlight_enabled = false;
+        comp.inactive_opacity = 1.0;
+        let texture = create_element_texture(&gl, 32, 48, &[255, 0, 0, 255].repeat(32 * 48));
+        insert_opaque_test_window(&mut comp, 7, texture, 32, 48);
+        comp.set_window_fullscreen(7, true);
+        let output = CompositorRect::new(0.0, 0.0, 32.0, 48.0);
+        assert!(draw(&mut comp, &gl, &[(7, 0, 0, 32, 48)]));
+
+        let pq = ColorTransform::build_to_linear_srgb(&color_policy::params_from_edid(
+            &EdidHdrCapabilities {
+                supports_pq: true,
+                supports_hlg: false,
+                supports_bt2020: true,
+                max_luminance_nits: 800.0,
+                min_luminance_nits: 0.01,
+                max_frame_average_nits: 400.0,
+            },
+        ));
+        let gate =
+            |comp: &WaylandCompositor| comp.output_scanout_with_profile(output, Some(7), Some(pq));
+        let saved = (comp.scene_linear_requested, comp.linear_fbo);
+        // Only the policy reads this GL name. Restore it before teardown.
+        comp.scene_linear_requested = true;
+        comp.linear_fbo = comp.output_fbo;
+        assert!(gate(&comp).is_some());
+        let sdr = ColorTransform::build_to_linear_srgb(&color_policy::srgb_params());
+        comp.set_window_color_transform(7, Some(sdr));
+        assert!(gate(&comp).is_some());
+        comp.set_window_color_transform(7, Some(pq));
+        assert!(comp.output_scanout_block_reason(output, Some(7)).is_some());
+        assert_eq!(gate(&comp), None);
+        comp.external_elements_drawn = true;
+        assert!(gate(&comp).is_some());
+        comp.external_elements_prev_rects.push([32, 0, 8, 8]);
+        assert_eq!(gate(&comp), None);
+        comp.external_elements_prev_rects[0][0] = 31;
+        assert!(gate(&comp).is_some());
+        comp.external_elements_drawn = false;
+        comp.brightness = 0.75;
+        assert!(gate(&comp).is_some());
+        comp.brightness = 1.0;
+        comp.mic_indicator_active = true;
+        assert_eq!(gate(&comp), Some("mic indicator requires composition"));
+        (comp.scene_linear_requested, comp.linear_fbo) = saved;
+        comp.release_gpu_resources(&gl, CompositorOutputTextureOwnership::RawCompositor);
+        gl.DeleteTextures(1, &texture);
+    }
+}
+
+#[test]
 fn fullscreen_scanout_respects_real_occlusion_restack_and_pending_import() {
     use crate::backend::api::CompositorRect;
 

@@ -1609,9 +1609,13 @@ impl CompositorDesiredState {
             .collect()
     }
 
-    fn set_system_ui(&mut self, overlay: Option<SystemUiOverlay>) {
+    /// Report lock transitions even when another head completes the shield
+    /// before a deferred frame gets its next readiness check.
+    fn set_system_ui(&mut self, overlay: Option<SystemUiOverlay>) -> bool {
+        let was_locked = self.builtin_session_locked();
         self.system_ui = overlay;
         self.system_ui_needs_frame = self.builtin_session_locked();
+        was_locked != self.system_ui_needs_frame
     }
 
     fn begin_rebuild(&mut self, compositor_present: bool) -> bool {
@@ -3081,6 +3085,17 @@ impl UdevBackend {
         if !self.shared.lock_safe().session_active {
             return;
         }
+        // A second VT switch may already have revoked the seat after
+        // ActivateSession. Leave probe and removal requests intact until
+        // the notifier delivers the new pause and subsequent activation.
+        if self
+            .kms
+            .as_ref()
+            .is_some_and(|kms| kms.borrow().session_suspended())
+            && self.session.poll_pause_pending()
+        {
+            return;
+        }
 
         let removed = std::mem::take(&mut self.shared.lock_safe().removed_drm_devices);
         let master_removed = !removed.is_empty()
@@ -3511,6 +3526,7 @@ impl UdevBackend {
             );
         }
         let mut state = Box::new(wayland_state);
+        state.idle_frame_callbacks.enabled = true;
 
         // ---- Start XWayland ----
         // This spawns the Xwayland binary.  When it becomes ready (writes to
@@ -5591,7 +5607,11 @@ impl CompositorWorkspaceEffects for UdevBackend {
     }
 
     fn compositor_set_system_ui(&mut self, overlay: Option<SystemUiOverlay>) {
-        self.compositor_desired.set_system_ui(overlay.clone());
+        if self.compositor_desired.set_system_ui(overlay.clone()) {
+            self.state.idle_frame_callbacks.builtin_locked =
+                self.compositor_desired.builtin_session_locked();
+            self.state.invalidate_presentation_generation();
+        }
         let locked = overlay.as_ref().is_some_and(|overlay| overlay.locked);
         crate::backend::wayland_udev::image_copy_capture::set_toplevel_capture_block(
             &mut self.state,
@@ -7664,6 +7684,10 @@ impl Backend for UdevBackend {
                     linear_tail_safe,
                     scene_linear_color_path,
                     &output_source_peaks,
+                    match full_scene.as_slice() {
+                        [(id, ..)] if cm_render_gate => Some(WindowId::from_raw(*id)),
+                        _ => None,
+                    },
                 );
                 // The blocker list and the per-class IPC diagnostics derive
                 // from the same plan instance that gates the KMS assembly; the
@@ -8156,6 +8180,12 @@ impl Backend for UdevBackend {
                 if session_active {
                     kms.retry_drm_access();
                 }
+                kms.resume_prime(
+                    &self.state,
+                    session_active,
+                    self.compositor_desired
+                        .needs_lock_shield(self.compositor.is_some()),
+                );
                 kms.recover_stale_frames(&self.state);
                 // Routed screenshots must terminate even while session/DPMS/
                 // frame-pending gates prevent all rendering.
@@ -8206,11 +8236,11 @@ impl Backend for UdevBackend {
                 }
             }
 
-            let callbacks_due = pacing.callback_wakeup(
-                session_active,
-                self.state.frame_callback_since,
-                frame_started,
-            ) == Some(Duration::ZERO);
+            let callbacks_due = self.kms.as_ref().is_some_and(|kms| {
+                kms.borrow()
+                    .callback_wakeup(can_present, &self.state, frame_started)
+                    == Some(Duration::ZERO)
+            });
 
             if can_present
                 && self
@@ -8345,14 +8375,6 @@ impl Backend for UdevBackend {
                 }
                 if !interrupted && (can_present || (resume_only && !self.state.needs_redraw)) {
                     let callback_refresh = callbacks_due && can_present;
-                    if can_present
-                        && primary_repaint.is_none()
-                        && (callback_refresh || kms.borrow().needs_render)
-                    {
-                        // A full assembly also captures undamaged callbacks.
-                        // A busy head retains its own deferred redraw.
-                        self.state.frame_callback_since = None;
-                    }
                     if primary_repaint.is_some()
                         && let Some(compositor) = self.compositor.as_mut()
                     {
@@ -8361,7 +8383,7 @@ impl Backend for UdevBackend {
                     // Input policy can change the cursor during handler.update.
                     let cursor_override = self.shared.lock_safe().cursor_override();
                     kms.borrow_mut().render_if_needed(
-                        &*self.state,
+                        &mut self.state,
                         cursor_override,
                         std::mem::take(&mut self.cursor_motion),
                         callback_refresh,
@@ -8474,11 +8496,7 @@ impl Backend for UdevBackend {
                 [
                     kms.next_frame_watchdog_wakeup(),
                     kms.next_routed_screenshot_wakeup(),
-                    pacing.callback_wakeup(
-                        session_active,
-                        self.state.frame_callback_since,
-                        Instant::now(),
-                    ),
+                    kms.callback_wakeup(can_present, &self.state, Instant::now()),
                     deferred_wakeup,
                 ]
                 .into_iter()
@@ -8851,6 +8869,17 @@ mod udev_backend_selection_tests {
                 title: "Lock snapshot".into(),
                 ..Default::default()
             }
+        }
+
+        #[test]
+        fn deferred_frames_expire_on_lock_changes_even_after_shield_completion() {
+            let mut desired = CompositorDesiredState::default();
+            assert!(desired.set_system_ui(Some(locked())));
+            desired.frame_completed();
+            assert!(!desired.needs_lock_shield(true));
+            assert!(!desired.set_system_ui(Some(locked())));
+            assert!(desired.set_system_ui(None));
+            assert!(!desired.set_system_ui(None));
         }
 
         #[test]

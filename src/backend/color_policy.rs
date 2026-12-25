@@ -54,7 +54,7 @@ pub fn advanced_color_management_enabled() -> bool {
 
 /// Accumulated parametric properties (collected by a creator object before
 /// `create`, then frozen into an ImageDescription).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParametricParams {
     pub tf_named: Option<u32>,
     pub tf_power: Option<u32>,

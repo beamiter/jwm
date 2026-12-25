@@ -322,6 +322,17 @@ impl ColorManagerState {
         changed
     }
 
+    /// KMS must validate the description of the actual primary surface,
+    /// including commits which did not attach a new wl_buffer.
+    #[cfg(feature = "backend-wayland-udev")]
+    pub(crate) fn committed_surface_params(&self, surface: &ObjectId) -> Option<ParametricParams> {
+        self.surface_descriptions
+            .lock_safe()
+            .get(surface)?
+            .current()
+            .map(|record| record.params.clone())
+    }
+
     /// Snapshot the surface→committed-params map in one lock acquisition. The
     /// returned map is decoupled from the live state and safe to consult
     /// across many surfaces without re-locking per-surface (used by the
@@ -931,7 +942,7 @@ impl Dispatch<WpColorManagementSurfaceV1, SurfaceCmData> for JwmWaylandState {
     fn request(
         state: &mut Self,
         _client: &Client,
-        _resource: &WpColorManagementSurfaceV1,
+        resource: &WpColorManagementSurfaceV1,
         request: wp_color_management_surface_v1::Request,
         data: &SurfaceCmData,
         _dh: &DisplayHandle,
@@ -958,8 +969,15 @@ impl Dispatch<WpColorManagementSurfaceV1, SurfaceCmData> for JwmWaylandState {
             }
             wp_color_management_surface_v1::Request::SetImageDescription {
                 image_description,
-                render_intent: _,
+                render_intent,
             } => {
+                if u32::from(render_intent) != RenderIntent::Perceptual as u32 {
+                    resource.post_error(
+                        wp_color_management_surface_v1::Error::RenderIntent,
+                        "unsupported color rendering intent",
+                    );
+                    return;
+                }
                 // Pull the ready snapshot (id + params) out of the protocol
                 // object so the render path doesn't need to chase the
                 // wp_image_description_v1 resource later. The description is
@@ -978,7 +996,16 @@ impl Dispatch<WpColorManagementSurfaceV1, SurfaceCmData> for JwmWaylandState {
                         }
                         ImageDescriptionState::Failed => None,
                     });
-                if let (Some(record), Some(cm)) = (snapshot, state.color_manager.as_ref()) {
+                let Some(record) = snapshot else {
+                    // Ignoring an invalid replacement could leave the old
+                    // HDR description attached to unrelated surface pixels.
+                    resource.post_error(
+                        wp_color_management_surface_v1::Error::ImageDescription,
+                        "surface image description is not ready",
+                    );
+                    return;
+                };
+                if let Some(cm) = state.color_manager.as_ref() {
                     cm.stage_surface_description(data.surface.id(), record);
                 }
             }
@@ -1555,6 +1582,26 @@ mod tests {
         assert!(!latch.commit());
         assert!(latch.current().is_none());
         assert!(latch.is_idle());
+    }
+
+    #[cfg(feature = "backend-wayland-udev")]
+    #[test]
+    fn primary_plane_reads_only_the_committed_image_description() {
+        let cm = ColorManagerState::new();
+        let surface = ObjectId::null();
+        cm.stage_surface_description(surface.clone(), record(1));
+        assert!(cm.committed_surface_params(&surface).is_none());
+        cm.commit_surface_description(&surface);
+        let first = color_policy::srgb_params();
+        let mut next = record(2);
+        next.params.tf_named = Some(color_policy::TF_ST2084_PQ);
+        cm.stage_surface_description(surface.clone(), next.clone());
+        assert_eq!(cm.committed_surface_params(&surface), Some(first));
+        cm.commit_surface_description(&surface);
+        cm.stage_surface_description_removal(&surface);
+        assert_eq!(cm.committed_surface_params(&surface), Some(next.params));
+        cm.commit_surface_description(&surface);
+        assert!(cm.committed_surface_params(&surface).is_none());
     }
 
     #[test]

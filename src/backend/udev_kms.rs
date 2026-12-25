@@ -4,6 +4,8 @@ use crate::backend::wayland_udev::{capture_popup_snapshot, xwayland_feedback::XW
 #[path = "kms_cards.rs"]
 mod kms_cards;
 use kms_cards::{Card, Cards};
+#[path = "kms_fence.rs"]
+mod kms_fence;
 #[path = "kms_flip.rs"]
 mod kms_flip;
 #[path = "kms_layout.rs"]
@@ -288,6 +290,31 @@ impl DesktopDamage {
     }
 }
 
+struct PrimeWait {
+    producer: kms_fence::Producer,
+    packet: FramePacket,
+    lock: (bool, u64, bool),
+    vrr: VrrApplyRecord,
+    rect: ((i32, i32), (i32, i32)),
+}
+
+type FeedbackRect = (i32, i32, u32, u32);
+
+/// Everything sampled while assembling one output. Only a successful
+/// queue can acknowledge these recipients or start the page-flip clock.
+struct FramePacket {
+    data: QueuedFrameData,
+    properties: Vec<smithay::backend::drm::FrameProperty>,
+    request: Result<(), PresentationBlocker>,
+    hinted_surface: Option<Id>,
+    output_rect: Rectangle<i32, smithay::utils::Logical>,
+    ime_regions: Vec<crate::backend::wayland::ime::ImePointerRegion>,
+    x11_frames: Vec<crate::backend::x11_frame_sync::Frame>,
+    primary_repaint: bool,
+    direct_feedback_count: usize,
+    compositor_feedback_debug: Option<(usize, FeedbackRect, FeedbackRect, usize)>,
+}
+
 struct KmsOutputState {
     card: u64,
     cross_device: bool,
@@ -309,6 +336,8 @@ struct KmsOutputState {
     drm_output: DrmOutput<ScanoutAllocator, ScanoutExporter, QueuedFrameData, DrmDeviceFd>,
 
     frame_pending: bool,
+    // Smithay retains next_frame. This has no KMS event or flip timestamp yet.
+    prime_wait: Option<Box<PrimeWait>>,
     redraw: kms_pacing::Redraw,
     /// Smithay keeps a damage history per CRTC, including when a slower
     /// output defers a desktop draw or replays only the cursor.
@@ -467,6 +496,9 @@ struct KmsOutputState {
     /// the next frame's HDR reconciliation, which runs before this frame's
     /// route is known.
     last_software_region_planned: bool,
+    /// Sole scene root whose declared PQ content bound was used by this
+    /// output's software region. Recheck its live attachment at submission.
+    pq_primary: Option<WindowId>,
     last_hardware_pair_active: bool,
     /// The first SDR frame on a newly available software route must wake
     /// the compositor once, even if no client produces further damage.
@@ -522,7 +554,12 @@ impl KmsOutputState {
     /// from the preferred exporter lets one recovered output leave CPU copy
     /// without disturbing the other CRTCs or changing their color depth.
     fn reprobe_secondary_storage(&mut self) {
-        if !self.cross_device || self.dpms_off || self.drm_mode_uncertain || self.frame_pending {
+        if !self.cross_device
+            || self.dpms_off
+            || self.drm_mode_uncertain
+            || self.frame_pending
+            || self.prime_wait.is_some()
+        {
             return;
         }
         match self.drm_output.retest_swapchain() {
@@ -631,7 +668,7 @@ impl KmsOutputState {
     /// check before staging a blob. Its opaque format can differ from the
     /// allocator's format, and another CRTC can use a different import path.
     fn hdr_chain_gap(&self) -> Option<HdrScanoutChainGap> {
-        let storage = self.committed_storage();
+        let storage = self.hdr_storage_proof();
         hdr_scanout_chain_gap(
             hdr_storage(self.cross_device, self.swapchain_fourcc, storage) == HdrStorage::Verified,
             storage.map_or(self.swapchain_fourcc, |fb| fb.format.code),
@@ -640,31 +677,125 @@ impl KmsOutputState {
         )
     }
 
+    /// An SDR client cannot establish HDR support. Once HDR has actually
+    /// presented, a confirmed XR30 client can maintain the existing signal
+    /// while the swapchain is off the primary plane.
+    fn hdr_storage_proof(&self) -> Option<kms_scanout::Storage> {
+        self.committed_storage().or_else(|| {
+            if !self.cross_device
+                || !self.storage_confirmed
+                || self.dpms_off
+                || self.drm_mode_uncertain
+                || self.presentation_uncertain
+                || self.confirmed_scanout.window().is_none()
+                || self.installed_hdr_metadata_blob.is_none()
+                || !self
+                    .color_delivery
+                    .last_success
+                    .as_ref()
+                    .is_some_and(|last| {
+                        let p = &last.presentation;
+                        p.route == "direct_scanout"
+                            && p.hdr_metadata_active
+                            && p.target_transfer_function == "st2084_pq"
+                            && p.target_primaries == "bt2020"
+                    })
+            {
+                return None;
+            }
+            self.drm_output.with_compositor(|c| {
+                c.current_client_framebuffer()
+                    .map(|fb| fb.storage())
+                    .filter(|fb| fb.format.code == Fourcc::Xrgb2101010)
+            })
+        })
+    }
+
     /// Only a previously accepted request can wait for a first SDR flip.
     fn awaiting_hdr_storage(&self) -> bool {
         self.hdr_requested
             && self.cross_device
-            && hdr_storage(true, self.swapchain_fourcc, self.committed_storage())
+            && hdr_storage(true, self.swapchain_fourcc, self.hdr_storage_proof())
                 == HdrStorage::AwaitingFrame
+    }
+
+    fn stable_color(&self) -> bool {
+        !self.drm_mode_uncertain
+            && !self.presentation_uncertain
+            && !self.color_delivery_observation_uncertain
+            && !self.color_delivery_retry_required
+            && !self.last_hardware_pair_active
+            && self.desired_color_generation == self.applied_color_generation
+            && self.frame_pending_lock_epoch.is_none()
     }
 
     /// Scheduling shortcuts must not cross a mode, color or lock boundary.
     fn stable_sdr(&self) -> bool {
-        !self.drm_mode_uncertain
+        self.stable_color()
             && !self.vrr.needs_frame()
-            && !self.presentation_uncertain
-            && !self.color_delivery_observation_uncertain
-            && !self.color_delivery_retry_required
             && !self.hdr_requested
-            && !self.last_hardware_pair_active
             && self.installed_hdr_metadata_blob.is_none()
-            && self.desired_color_generation == self.applied_color_generation
-            && self.frame_pending_lock_epoch.is_none()
+    }
+
+    fn matching_pq_source(
+        &self,
+        state: &crate::backend::wayland::state::JwmWaylandState,
+        win: WindowId,
+    ) -> Option<(crate::backend::color_policy::ParametricParams, f32)> {
+        use crate::backend::wayland_udev::color_management::{
+            params_for_output, params_for_output_target,
+        };
+
+        if !self.cross_device
+            || !self.hdr_requested
+            || !self.stable_color()
+            || self.recheck_hdr_after_flip
+            || self.hdr_connector_commit_rejected
+            || self.scanout_color_commit_rejected
+            || self.installed_gamma_lut.is_some()
+            || self.installed_ctm.is_some()
+            || self.legacy_gamma_override
+            || self.client_gamma_pending
+            || !self.last_software_region_planned
+            || !state.toplevels.contains_key(&win)
+            || state.window_is_fullscreen.get(&win) != Some(&true)
+            || !self.staged_hdr_caps()?.supports_bt2020
+            || self.hdr_chain_gap().is_some()
+        {
+            return None;
+        }
+        let surface = state.surface_for_window(win)?;
+        let source = state
+            .color_manager
+            .as_ref()?
+            .committed_surface_params(&surface.id())?;
+        let target = params_for_output_target(self.staged_hdr_caps());
+        if target != params_for_output(&self.output)
+            || output_color_target(&target) != (self.output_tf, self.output_ctm)
+        {
+            return None;
+        }
+        let peak = kms_scanout::matching_pq_peak(&source, &target)?;
+        Some((source, peak))
+    }
+
+    fn vrr_ready_for_primary(&self, configured: bool) -> bool {
+        if self.vrr.requires_sync_submission() {
+            return false;
+        }
+        if self.vrr_property.is_none() {
+            return self.vrr_capability.fixed_rate();
+        }
+        let expected = self.vrr_override.unwrap_or(configured);
+        self.vrr
+            .confirmed_override(Some(expected), self.vrr_capability.supported(), true)
+            .is_some()
     }
 
     /// Re-derive the frame-callback throttle and the refresh interval after
     /// the CRTC switched to `mode`.
     fn adopt_mode_timing(&mut self, mode: WlMode) {
+        self.discard_prime_wait();
         // use_mode changed the pending DRM mode. The old wl_output mode
         // remains published until configure_output changes it below.
         let recheck_direct = self.cross_device
@@ -777,11 +908,36 @@ impl KmsOutputState {
         self.color_delivery.invalidate();
     }
 
+    fn discard_prime_wait(&mut self) {
+        if self.prime_wait.take().is_some() {
+            self.drm_output
+                .with_compositor(|c| c.discard_prepared_frame());
+            self.drm_output.reset_buffers();
+            self.desktop_damage.invalidate();
+            self.clear_frame_callbacks();
+        }
+    }
+
     fn clear_frame_callbacks(&mut self) {
         self.send_frame_callbacks = false;
         self.frame_callback_roots.clear();
         self.frame_callback_visible.clear();
         self.frame_callback_cutoff.last.clear();
+    }
+
+    /// Rendering or a producer wait can outlast our ownership of the seat.
+    /// Leave the current and pending buffers to normal VT retirement.
+    fn discard_if_revoked(&mut self, session: &LibSeatSession) -> bool {
+        if !session.poll_pause_pending() {
+            return false;
+        }
+        self.drm_output
+            .with_compositor(|c| c.discard_prepared_frame());
+        log::debug!(
+            "[kms] {}: discarded prepared frame before pending seat pause",
+            self.output_name
+        );
+        true
     }
 }
 
@@ -3319,6 +3475,12 @@ fn primary_format_compatible(client: Fourcc, swapchain: Fourcc) -> bool {
     matches!(depth, Some(8 | 10)) && depth == scanout_format_channel_bits(swapchain)
 }
 
+/// The whole root must be declared opaque. For AR30 this is only the
+/// client-side check. The secondary exporter also requires an XR30 FB.
+fn pq_primary_source_format(code: Fourcc) -> bool {
+    matches!(code, Fourcc::Xrgb2101010 | Fourcc::Argb2101010)
+}
+
 fn frame_flags_for_color_delivery(
     color_delivery_retry_required: bool,
     manual_surface_path: bool,
@@ -3489,11 +3651,14 @@ fn committed_primary_blocker(
     win: WindowId,
     output: &KmsOutputState,
     node: Option<DrmNode>,
+    matching_pq: bool,
 ) -> Option<&'static str> {
     use smithay::backend::allocator::Buffer as _;
     const GEOMETRY: Option<&str> = Some("committed opaque surface does not match output");
-    if output.cross_device && (!output.stable_sdr() || output.redraw.retry.retrying()) {
-        return Some("secondary scanout needs stable SDR and a healthy queue");
+    if output.cross_device
+        && ((!matching_pq && !output.stable_sdr()) || output.redraw.retry.retrying())
+    {
+        return Some("secondary scanout needs stable color and a healthy queue");
     }
     let Some(node) = node else {
         return Some("scanout device is unknown");
@@ -3542,6 +3707,16 @@ fn committed_primary_blocker(
         else {
             return Some("fullscreen surface has no DMA-BUF");
         };
+        if matching_pq
+            && (!pq_primary_source_format(dmabuf.format().code)
+                || data.buffer_transform() != Transform::Normal
+                || data.buffer_scale() != 1
+                || data
+                    .view()
+                    .is_none_or(|view| view.src != Rectangle::from_size(size.to_f64())))
+        {
+            return Some("HDR scanout requires an opaque, unscaled XR30 or AR30 root");
+        }
         if output.cross_device
             && let Some(reason) = kms_scanout::client_blocker(buffer, dmabuf, output.mode_size)
         {
@@ -3712,6 +3887,7 @@ pub(super) struct PrimaryRepaint {
 }
 
 pub(super) struct KmsState {
+    seat_session: LibSeatSession,
     session_started_ns: u64,
     session_suspended: bool,
     retry_drm_at: Option<std::time::Instant>,
@@ -4331,6 +4507,43 @@ impl FrameCallbackCutoff {
         }
     }
 
+    /// Only the exact sampled request retires its timer. A producer wait or
+    /// another head's flip can span a newer undamaged commit on this surface.
+    fn retire_idle(&self, idle: &mut crate::backend::wayland::state::IdleFrameCallbacks) {
+        if idle.pending.is_empty() {
+            return;
+        }
+        for (surface, last) in &self.last {
+            if idle
+                .pending
+                .get(surface)
+                .is_some_and(|r| r.last.id() == *last)
+            {
+                idle.pending.remove(surface);
+            }
+        }
+    }
+
+    /// An empty assembly is not a real flip. Work for another client on
+    /// this output must not pull a newer callback ahead of its own period.
+    fn capture_empty(
+        &mut self,
+        roots: &[WlSurface],
+        idle: &mut crate::backend::wayland::state::IdleFrameCallbacks,
+        now: std::time::Instant,
+        period: std::time::Duration,
+    ) {
+        self.capture(roots);
+        if !idle.pending.is_empty() {
+            self.last.retain(|surface, _| {
+                idle.pending
+                    .get(surface)
+                    .is_none_or(|r| kms_pacing::callback_delay(r.since, now, period).is_zero())
+            });
+            self.retire_idle(idle);
+        }
+    }
+
     fn send(
         &self,
         root: &WlSurface,
@@ -4679,11 +4892,13 @@ impl KmsState {
         let mut target = None;
         for head in &self.outputs {
             let coverage = output_coverage(*geometry, head.origin, head.mode_size);
-            if !pacing.permits_primary_repaint(
-                &head.redraw,
-                head.frame_pending,
-                coverage == OutputCoverage::Disjoint,
-            ) {
+            if head.prime_wait.is_some()
+                || !pacing.permits_primary_repaint(
+                    &head.redraw,
+                    head.frame_pending,
+                    coverage == OutputCoverage::Disjoint,
+                )
+            {
                 return None;
             }
             match coverage {
@@ -4691,8 +4906,14 @@ impl KmsState {
                 OutputCoverage::Covers
                     if target.is_none()
                         && head.confirmed_scanout.window() == Some(window.raw())
-                        && committed_primary_blocker(state, window, head, self.scanout_node)
-                            .is_none() =>
+                        && committed_primary_blocker(
+                            state,
+                            window,
+                            head,
+                            self.scanout_node,
+                            false,
+                        )
+                        .is_none() =>
                 {
                     target = Some(PrimaryRepaint {
                         window,
@@ -4731,6 +4952,7 @@ impl KmsState {
         let Some(out) = self.outputs.get_mut(output_idx) else {
             return;
         };
+        out.discard_prime_wait();
         out.color_delivery.invalidate();
         if !out.dpms_off {
             if out.frame_pending {
@@ -4744,6 +4966,56 @@ impl KmsState {
 
     pub(super) fn any_frame_pending(&self) -> bool {
         self.outputs.iter().any(|o| !o.dpms_off && o.frame_pending)
+    }
+
+    /// Recompute from current enter/leave membership, including after
+    /// hotplug, a mode switch or a late flip. Walk only surfaces requesting
+    /// an idle callback, never the full scene on every input event.
+    fn callback_targets<'a>(
+        &'a self,
+        state: &'a crate::backend::wayland::state::JwmWaylandState,
+        now: std::time::Instant,
+    ) -> impl Iterator<Item = (usize, std::time::Duration)> + 'a {
+        state
+            .idle_frame_callbacks
+            .pending
+            .values()
+            .filter_map(move |request| {
+                let ready = self.outputs.iter().enumerate().filter_map(|(index, out)| {
+                    (!out.frame_pending
+                        && out.prime_wait.is_none()
+                        && !out.redraw.retry.waiting()
+                        && !out.presentation_uncertain
+                        && Self::output_participates(out, state)
+                        && out.surfaces_on_output.contains(&request.surface)
+                        && state.idle_callback_allowed(
+                            &request.surface,
+                            &out.output_name,
+                            Rectangle::new(out.origin.into(), out.mode_size.into()),
+                        ))
+                    .then_some((index, out.refresh_interval))
+                });
+                let target = kms_pacing::callback_target(request.since, now, ready)?;
+                // A bare commit can still see a callback owned by an in-flight
+                // flip. If it finished first, never rearm a zero-delay wakeup.
+                (!target.1.is_zero() || request.last.is_alive()).then_some(target)
+            })
+    }
+
+    pub(super) fn callback_wakeup(
+        &self,
+        can_present: bool,
+        state: &crate::backend::wayland::state::JwmWaylandState,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        // Pending real work has its own pacing and retry deadlines, even
+        // if an assembly failed before it could sample the callbacks.
+        if !can_present || self.color_pipeline_delivery_blocked || self.needs_render {
+            return None;
+        }
+        self.callback_targets(state, now)
+            .map(|(_, delay)| delay)
+            .min()
     }
 
     /// Re-evaluate after queuing as well as before updating. A queued
@@ -4788,7 +5060,7 @@ impl KmsState {
                 deferred: out.redraw.deferred,
                 stable: out.stable_sdr(),
                 adaptive: out.vrr_capability.adaptive_for_pacing(&out.vrr),
-                retry_waiting: out.redraw.retry.waiting(),
+                retry_waiting: out.redraw.retry.waiting() || out.prime_wait.is_some(),
             });
         let mut pacing = kms_pacing::pacing(heads, allow_mixed);
         // Never replay a previous scene after a new client commit, damage
@@ -4862,6 +5134,11 @@ impl KmsState {
                     .iter()
                     .filter_map(|out| out.redraw.retry.next_wakeup(now)),
             )
+            .chain(self.outputs.iter().filter_map(|out| {
+                out.prime_wait
+                    .as_ref()
+                    .map(|wait| wait.producer.wakeup(now))
+            }))
             .min()
     }
 
@@ -4953,6 +5230,7 @@ impl KmsState {
             out.presentation_output_generation == route.generation
                 && !out.presentation_uncertain
                 && !out.frame_pending
+                && out.prime_wait.is_none()
                 && !out.redraw.retry.waiting()
         })
     }
@@ -5001,6 +5279,7 @@ impl KmsState {
         let mut recovered = false;
         for out in &mut self.outputs {
             if out.frame_pending
+                || out.prime_wait.is_some()
                 || !out.presentation_uncertain
                 || out.drm_mode_uncertain
                 || !Self::output_participates(out, state)
@@ -5009,7 +5288,7 @@ impl KmsState {
             }
             self.needs_render = true;
             out.drm_output.prepare_color_transition();
-            let result = (|| -> Result<(), String> {
+            let result = (|| -> Result<bool, String> {
                 let frame = out
                     .drm_output
                     .render_frame::<_, KmsRenderElement>(
@@ -5030,12 +5309,17 @@ impl KmsState {
                         .wait()
                         .map_err(|error| format!("wait for recovery frame: {error:?}"))?;
                 }
+                if out.discard_if_revoked(&self.seat_session) {
+                    return Ok(false);
+                }
                 out.drm_output
                     .commit_frame()
+                    .map(|()| true)
                     .map_err(|error| format!("commit recovery frame: {error:?}"))
             })();
             match result {
-                Ok(()) => {
+                Ok(false) => break,
+                Ok(true) => {
                     out.presentation_uncertain = false;
                     // The barrier has no event. Recheck the CRTC on the
                     // replacement scene's first matching flip.
@@ -6225,6 +6509,7 @@ impl KmsState {
         &self,
         output_idx: usize,
         direct_scanout: bool,
+        direct_pq: bool,
     ) -> Option<ColorDeliveryPlan> {
         let output = self.outputs.get(output_idx)?;
         let hdr_metadata_active = output.installed_hdr_metadata_blob.is_some();
@@ -6233,8 +6518,18 @@ impl KmsState {
                 policy_sequence: self.color_delivery_policy_sequence,
                 route: "direct_scanout".into(),
                 working_space: "client_buffer".into(),
-                target_transfer_function: "source_buffer_unknown".into(),
-                target_primaries: "source_buffer_unknown".into(),
+                target_transfer_function: if direct_pq {
+                    "st2084_pq"
+                } else {
+                    "source_buffer_unknown"
+                }
+                .into(),
+                target_primaries: if direct_pq {
+                    "bt2020"
+                } else {
+                    "source_buffer_unknown"
+                }
+                .into(),
                 hdr_metadata_active,
                 // `set_hdr_metadata_for_output` commits Colorspace and
                 // HDR_OUTPUT_METADATA in one request, and the chain gate
@@ -6782,6 +7077,9 @@ impl KmsState {
                 // cannot describe the first frame after re-enable. Keep the
                 // aggregate unknown until that frame reaches vblank.
                 self.invalidate_color_delivery_after_hardware_change(output_idx);
+            }
+            if !on {
+                self.outputs[output_idx].discard_prime_wait();
             }
             if !on && self.outputs[output_idx].frame_pending {
                 // A powered-down connector may never emit the vblank for an
@@ -7479,6 +7777,7 @@ impl KmsState {
         linear_tail_safe: bool,
         scene_linear_active: bool,
         source_peaks: &std::collections::HashMap<String, f32>,
+        sole_window: Option<WindowId>,
     ) -> ColorPipelineDecision {
         use crate::backend::wayland_udev::color_pipeline::TransferKind;
 
@@ -7501,6 +7800,8 @@ impl KmsState {
         let output_targets_ready = hdr_metadata_ready && self.refresh_output_color_targets();
 
         let behavior = crate::config::CONFIG.load();
+        let direct_enabled =
+            behavior.behavior().direct_scanout_enabled && behavior.behavior().fullscreen_unredirect;
         let mut gate_on = behavior.behavior().kms_color_pipeline_offload
             && crate::config::scene_linear_render_path_requested(
                 behavior.behavior().color_management_render_path,
@@ -7533,7 +7834,17 @@ impl KmsState {
             gate_on = false;
         }
 
-        let region_candidates: Vec<OutputColorRegionCandidate> = self
+        // PQ's code range extends to 10,000 nits. Only an explicitly
+        // output-matched fullscreen root can narrow that bound, on its own
+        // head only. A second visible source keeps the ordinary aggregate.
+        let pq_primary = sole_window.filter(|_| {
+            gate_on
+                && scene_linear_active
+                && output_targets_ready
+                && direct_enabled
+                && !self.capture_readback_pending()
+        });
+        let mut region_candidates: Vec<OutputColorRegionCandidate> = self
             .outputs
             .iter()
             .enumerate()
@@ -7552,6 +7863,25 @@ impl KmsState {
                     .unwrap_or(1.0),
             })
             .collect();
+        let mut pq_output = None;
+        if let Some(win) = pq_primary
+            && let Some(geometry) = state.window_geometry.get(&win)
+        {
+            let mut heads = self.outputs.iter().enumerate().filter(|(index, head)| {
+                participating[*index]
+                    && output_coverage(*geometry, head.origin, head.mode_size)
+                        != OutputCoverage::Disjoint
+            });
+            if let Some((index, head)) = heads.next()
+                && heads.next().is_none()
+                && let Some((_, peak)) = head.matching_pq_source(state, win)
+                && committed_primary_blocker(state, win, head, self.scanout_node, true).is_none()
+            {
+                region_candidates[index].source_peak_working =
+                    crate::backend::wayland_udev::color_pipeline::nits_to_working_linear(peak);
+                pq_output = Some(index);
+            }
+        }
         let software_regions = plan_software_color_regions(&region_candidates);
 
         let uniform_tf: Option<TransferKind> = {
@@ -7726,6 +8056,7 @@ impl KmsState {
             output.recheck_hdr_after_flip = action == HdrRouteAction::RecheckAfterSdr;
             output.last_hardware_pair_active = hardware_pair_active && participating[i];
             output.last_software_region_planned = covered[i];
+            output.pq_primary = pq_primary.filter(|_| pq_output == Some(i) && covered[i]);
         }
 
         self.finish_color_pipeline_decision(decision, &participating)
@@ -9913,7 +10244,7 @@ impl KmsState {
                         send_frame_callbacks: o.send_frame_callbacks,
                         coalesced_redraws: o.redraw.coalesced,
                         resumed_redraws: o.redraw.resumed,
-                        redraw_deferred: o.redraw.deferred,
+                        redraw_deferred: o.redraw.deferred || o.prime_wait.is_some(),
                         cursor_reuses: o.redraw.cursor_reuses,
                         direct_repaints: o.redraw.direct_repaints,
                         flips: Some(o.flips.snapshot()),
@@ -9986,6 +10317,7 @@ impl KmsState {
             .map_err(KmsInitError::DeviceOpen)?;
         let device = DeviceFd::from(fd);
         let result = Self::on_device(
+            session.clone(),
             DrmDeviceFd::new(device.clone()),
             dev_path,
             dev_id,
@@ -10007,6 +10339,7 @@ impl KmsState {
 
     /// Build the KMS state on an already opened DRM device.
     fn on_device(
+        seat_session: LibSeatSession,
         fd: DrmDeviceFd,
         dev_path: &Path,
         dev_id: u64,
@@ -10112,6 +10445,7 @@ impl KmsState {
 
         crate::backend::compositor_common::companion_scene::presentation_route(Vec::new(), false);
         let handle: KmsHandle = Rc::new(RefCell::new(KmsState {
+            seat_session,
             session_started_ns: monotonic_ns(),
             session_suspended: false,
             retry_drm_at: None,
@@ -10551,6 +10885,7 @@ impl KmsState {
                 _wl_output_global: wl_output_global,
                 drm_output,
                 frame_pending: false,
+                prime_wait: None,
                 redraw: kms_pacing::Redraw::default(),
                 desktop_damage: DesktopDamage::default(),
                 scanout: None,
@@ -10602,6 +10937,7 @@ impl KmsState {
                 vrr_override: None,
                 hdr_requested: false,
                 last_software_region_planned: false,
+                pq_primary: None,
                 last_hardware_pair_active: false,
                 recheck_hdr_after_flip: false,
                 dpms_off: false,
@@ -10620,6 +10956,9 @@ impl KmsState {
     }
 
     fn invalidate_output_set(&mut self) {
+        for out in &mut self.outputs {
+            out.discard_prime_wait();
+        }
         self.fbo_presentation = None;
         self.direct_presentation_waiting.clear();
         self.presented_locked_frames.clear();
@@ -10722,7 +11061,10 @@ impl KmsState {
         let Some(deadline) = self.retry_drm_at else {
             return;
         };
-        if self.session_suspended || std::time::Instant::now() < deadline {
+        if self.session_suspended
+            || std::time::Instant::now() < deadline
+            || self.seat_session.poll_pause_pending()
+        {
             return;
         }
         self.retry_drm_at = None;
@@ -10955,7 +11297,7 @@ impl KmsState {
 
     pub(super) fn render_if_needed(
         &mut self,
-        state: &crate::backend::wayland::state::JwmWaylandState,
+        state: &mut crate::backend::wayland::state::JwmWaylandState,
         cursor_override: Option<StdCursorKind>,
         cursor_motion: bool,
         callback_refresh: bool,
@@ -10988,7 +11330,10 @@ impl KmsState {
             desktop_changed || callback_refresh || cursor_motion || primary_repaint.is_some();
         let ready_deferred = || {
             self.outputs.iter().any(|out| {
-                out.redraw.deferred && !out.frame_pending && Self::output_participates(out, state)
+                out.redraw.deferred
+                    && !out.frame_pending
+                    && out.prime_wait.is_none()
+                    && Self::output_participates(out, state)
             })
         };
         if self.color_pipeline_delivery_blocked || (!fresh && !ready_deferred()) {
@@ -11124,15 +11469,27 @@ impl KmsState {
                 continue;
             };
             let cursor_visible = external_output.shows(ExternalElementClass::Cursor);
+            let callback_refresh = callback_refresh
+                && self
+                    .callback_targets(state, frame_started)
+                    .any(|(target, delay)| target == out_idx && delay.is_zero());
             let head = &mut self.outputs[out_idx];
             let changed = desktop_changed
                 || callback_refresh
                 || primary_repaint.is_some()
                 || (cursor_motion && head.desktop_damage.cursor_damage(cursor_visible));
-            if !head.redraw.take(changed, head.frame_pending) {
+            if !head
+                .redraw
+                .take(changed, head.frame_pending || head.prime_wait.is_some())
+            {
                 // Nothing about this output changed; repeat last frame's
                 // verdict rather than dropping it out of the report.
                 continue;
+            }
+            if callback_refresh {
+                log::trace!(target: "jwm::kms::presentation",
+                    "output={} idle_callback_period_ns={}",
+                    head.output_name, head.refresh_interval.as_nanos());
             }
             if self.outputs[out_idx].presentation_uncertain {
                 // Recovery must not consume or display any fresh client
@@ -11466,11 +11823,29 @@ impl KmsState {
             let recording_requires_composition = compositor
                 .as_ref()
                 .is_some_and(|c| c.recording_requires_composition());
+            let pq_transform = covering_window
+                .filter(|&win| {
+                    out.pq_primary == Some(win)
+                        && compositor.is_some()
+                        && out.vrr_ready_for_primary(vrr_configured)
+                })
+                .and_then(|win| out.matching_pq_source(state, win))
+                .map(|(params, _)| {
+                    crate::backend::wayland_udev::color_pipeline::ColorTransform::build_to_linear_srgb(
+                        &params,
+                    )
+                });
             let compositor_effect_reason = compositor.as_ref().and_then(|c| {
-                c.output_scanout_block_reason(
-                    output_rect_global_physical,
-                    Some(covering_window?.raw()),
-                )
+                let candidate = Some(covering_window?.raw());
+                if pq_transform.is_some() {
+                    c.output_scanout_with_profile(
+                        output_rect_global_physical,
+                        candidate,
+                        pq_transform,
+                    )
+                } else {
+                    c.output_scanout_block_reason(output_rect_global_physical, candidate)
+                }
             });
             let (direct_scanout_policy_eligible, direct_scanout_policy_reason) =
                 if lock_covers_output || out.drm_mode_uncertain {
@@ -11484,7 +11859,8 @@ impl KmsState {
                     (false, "JWM system UI requires composition")
                 } else if out.cross_device
                     && (self.capture_readback_pending()
-                        || compositor.is_some_and(|c| c.scene_linear_color_path_active()))
+                        || (pq_transform.is_none()
+                            && compositor.is_some_and(|c| c.scene_linear_color_path_active())))
                 {
                     (
                         false,
@@ -11527,7 +11903,13 @@ impl KmsState {
                 } else if !state.popups.is_empty() || !im_popups.is_empty() {
                     (false, "popup requires composition")
                 } else if let Some(reason) = covering_window.and_then(|win| {
-                    committed_primary_blocker(state, win, &self.outputs[out_idx], self.scanout_node)
+                    committed_primary_blocker(
+                        state,
+                        win,
+                        &self.outputs[out_idx],
+                        self.scanout_node,
+                        pq_transform.is_some(),
+                    )
                 }) {
                     (false, reason)
                 } else {
@@ -12269,21 +12651,15 @@ impl KmsState {
                 frame_flags,
             ) {
                 Ok(res) => {
-                    // Smithay cannot attach a native fence on every driver.
-                    // Never submit an unfinished swapchain buffer in that case.
-                    if !res.is_empty
+                    // A secondary must never stall the render thread on an
+                    // EGL client wait. The producer is probed after assembly.
+                    if !out.cross_device
+                        && !res.is_empty
                         && res.needs_sync()
                         && let PrimaryPlaneElement::Swapchain(primary) = &res.primary_element
                         && let Err(error) = primary.sync.wait()
                     {
                         log::warn!("{}: {error:?}", renderer_ctx("wait for DRM frame"));
-                        if out.cross_device {
-                            out.defer_output_retry(
-                                state.session_locked.then_some(state.session_lock_epoch),
-                                false,
-                            );
-                            continue;
-                        }
                         out.drm_output.reset_buffers();
                         any_failed = true;
                         continue;
@@ -12291,6 +12667,38 @@ impl KmsState {
                     let fenced_swapchain = out.cross_device
                         && !res.needs_sync()
                         && matches!(res.primary_element, PrimaryPlaneElement::Swapchain(_));
+                    let client_direct_scanout = client_direct_scanout_presented(
+                        direct_scanout_eligible && approved_primary.is_some(),
+                        matches!(
+                            &res.primary_element,
+                            PrimaryPlaneElement::Element(element)
+                                if matches!(element, KmsRenderElement::Surface(_) | KmsRenderElement::PhysicalSurface(_))
+                                    && covering_surface.as_ref().is_some_and(|surface| element.id() == &Id::from_wayland_resource(surface))
+                                    && res.cursor_element.is_none()
+                                    && res.overlay_elements.is_empty()
+                                    && exclusive_zero_copy(&res.states, element.id())
+                        ),
+                    );
+                    if direct_scanout_eligible
+                        && pq_transform.is_some()
+                        && !res.is_empty
+                        && (!client_direct_scanout
+                            || !approved_primary
+                                .is_some_and(|(code, _)| pq_primary_source_format(code)))
+                    {
+                        // Smithay may have rendered the raw surfaces into
+                        // a swapchain after its plane test failed. That is
+                        // not our color-managed desktop. Never queue it or
+                        // consume feedback for it. The next render discards
+                        // this prepared frame and forces the real FBO route.
+                        out.scanout = Some((false, "HDR client plane refused"));
+                        out.color_delivery_retry_required = true;
+                        out.desktop_damage.invalidate();
+                        out.redraw.deferred = true;
+                        out.drm_output.prepare_color_transition();
+                        any_failed = true;
+                        continue;
+                    }
                     // Render and callback extraction occur without dispatching
                     // another client commit. Direct surfaces use actual element
                     // states; the narrow FBO route consumes only the earlier
@@ -12341,18 +12749,6 @@ impl KmsState {
                         },
                     );
                     callbacks.append(&mut waited_callbacks);
-                    let client_direct_scanout = client_direct_scanout_presented(
-                        direct_scanout_eligible && approved_primary.is_some(),
-                        matches!(
-                            &res.primary_element,
-                            PrimaryPlaneElement::Element(element)
-                                if matches!(element, KmsRenderElement::Surface(_) | KmsRenderElement::PhysicalSurface(_))
-                                    && covering_surface.as_ref().is_some_and(|surface| element.id() == &Id::from_wayland_resource(surface))
-                                    && res.cursor_element.is_none()
-                                    && res.overlay_elements.is_empty()
-                                    && exclusive_zero_copy(&res.states, element.id())
-                        ),
-                    );
                     let scanout_fallback = (direct_scanout_eligible && !client_direct_scanout)
                         .then(|| {
                             primary_fallback_reason(
@@ -12465,6 +12861,12 @@ impl KmsState {
                         callbacks
                             .into_iter()
                             .for_each(PresentationFeedbackCallback::discarded);
+                        if out.discard_if_revoked(&self.seat_session) {
+                            // An empty frame must not acknowledge a lock or
+                            // deliver idle frame requests across revocation.
+                            self.needs_render = true;
+                            return;
+                        }
                         if out.redraw.retry.retrying() {
                             // A retry has not succeeded until the CRTC accepts
                             // a new frame. Do not acknowledge an empty lock frame.
@@ -12484,7 +12886,12 @@ impl KmsState {
                                 .push((out.output_name.clone(), state.session_lock_epoch));
                         }
                         out.send_frame_callbacks = true;
-                        out.frame_callback_cutoff.capture(&frame_roots);
+                        out.frame_callback_cutoff.capture_empty(
+                            &frame_roots,
+                            &mut state.idle_frame_callbacks,
+                            frame_started,
+                            out.refresh_interval,
+                        );
                         out.frame_callback_roots = frame_roots;
                         out.frame_callback_visible = visible_surfaces;
                         Self::deliver_frame_callbacks(out, &flush_tx, &flush_pending);
@@ -12529,8 +12936,11 @@ impl KmsState {
                     // always discarded; on an empty frame, both. The render
                     // result borrows only `elements`, so the output borrow
                     // can be dropped and re-taken around the lookup.
-                    let color_delivery =
-                        self.color_delivery_plan_for_output(out_idx, client_direct_scanout);
+                    let color_delivery = self.color_delivery_plan_for_output(
+                        out_idx,
+                        client_direct_scanout,
+                        client_direct_scanout && pq_transform.is_some(),
+                    );
                     let properties = match self.frame_color_properties(out_idx) {
                         Ok(properties) => properties,
                         Err(error) => {
@@ -12589,16 +12999,15 @@ impl KmsState {
                         out.drm_output.with_compositor(|c| c.prepare_client_fence());
                     }
 
-                    // Sample only after color, companion and plane preparation.
-                    // Failed queues discard the callbacks with this framebuffer.
-                    let queue_boundary = FrameQueueBoundary::now();
+                    // Bind the attachment and frame callback cutoff before any
+                    // deferred wait. A later client commit belongs to a later frame.
                     let submission = Submission {
                         output_generation: out.presentation_output_generation,
                         serial: next_presentation_identity(),
                     };
                     let presentation = PresentationBatch::new(
                         submission,
-                        queue_boundary.monotonic,
+                        std::time::Duration::ZERO,
                         callbacks,
                         PresentationFeedbackCallback::discarded,
                     );
@@ -12617,156 +13026,53 @@ impl KmsState {
                         color_delivery,
                         companion,
                     };
-                    let color_commit = !properties.is_empty();
-                    let result = if request.is_ok() {
-                        out.drm_output.queue_frame_prefer_async(frame_data)
-                    } else {
-                        out.drm_output
-                            .queue_frame_with_properties(frame_data, properties)
-                            .map(|()| FrameSubmission::Synchronous)
+                    out.frame_callback_cutoff.capture(&frame_roots);
+                    out.frame_callback_cutoff
+                        .retire_idle(&mut state.idle_frame_callbacks);
+                    out.frame_callback_roots = frame_roots;
+                    out.frame_callback_visible = visible_surfaces;
+                    let packet = FramePacket {
+                        data: frame_data,
+                        properties,
+                        request,
+                        hinted_surface,
+                        output_rect: output_rect_global,
+                        ime_regions,
+                        x11_frames,
+                        primary_repaint: primary_repaint.is_some(),
+                        direct_feedback_count,
+                        compositor_feedback_debug,
                     };
-                    match result {
-                        Err(err) => {
-                            out.flips.queue_failed();
-                            let (driver_rejected, local_retry) = match &err {
-                                smithay::backend::drm::compositor::FrameError::DrmError(
-                                    smithay::backend::drm::DrmError::TestFailed(_),
-                                ) => (true, true),
-                                smithay::backend::drm::compositor::FrameError::DrmError(
-                                    smithay::backend::drm::DrmError::Access(access),
-                                ) => {
-                                    let errno = access.source.raw_os_error();
-                                    (
-                                        color_commit_verdict_from_errno(errno)
-                                            == ColorCommitVerdict::DriverRefused,
-                                        queue_retry_is_local(errno),
-                                    )
-                                }
-                                smithay::backend::drm::compositor::FrameError::EmptyFrame => {
-                                    (false, true)
-                                }
-                                _ => (false, false),
-                            };
-                            // Retry one rejected native producer fence with a
-                            // render wait before blaming PRIME storage or
-                            // combined color/VRR properties. Other heads keep
-                            // their own synchronization and deadlines.
-                            if driver_rejected
-                                && local_retry
-                                && fenced_swapchain
-                                && !(out.scanout_sync == Some("in_fence_fd")
-                                    && (color_commit || out.vrr.requires_sync_submission()))
-                            {
-                                out.drm_output.with_compositor(|c| c.require_render_wait());
-                                out.defer_output_retry(
-                                    state.session_locked.then_some(state.session_lock_epoch),
-                                    false,
-                                );
-                                log::warn!(
-                                    "[kms] {}: retrying PRIME after waiting for the producer",
-                                    out.output_name
-                                );
-                                continue;
-                            }
-                            let vrr_rejected = out.rollback_rejected_vrr(driver_rejected);
-                            if driver_rejected
-                                && !vrr_rejected
-                                && out.desired_color_generation != out.applied_color_generation
-                            {
-                                out.scanout_color_commit_rejected = true;
-                                if out.installed_hdr_metadata_blob.is_some() {
-                                    out.hdr_connector_commit_rejected = true;
-                                }
-                            }
-                            log::warn!(
-                                "{} on {}: {err:?}",
-                                renderer_ctx("queue DRM frame"),
-                                out.output_name
-                            );
-                            if local_retry {
-                                // A rejected VRR or colour transition is not
-                                // evidence against the underlying import.
-                                let storage_refused = driver_rejected
-                                    && !client_direct_scanout
-                                    && !vrr_rejected
-                                    && out.desired_color_generation == out.applied_color_generation;
-                                out.defer_output_retry(
-                                    state.session_locked.then_some(state.session_lock_epoch),
-                                    storage_refused,
-                                );
-                                continue;
-                            }
-
-                            any_failed = true;
-                            self.retry_drm_at = Some(
-                                std::time::Instant::now() + std::time::Duration::from_millis(250),
-                            );
-                            break;
-                        }
-                        Ok(outcome) => {
-                            out.redraw.retry.submitted();
-                            out.vrr_committed(color_commit);
-                            state.submit_ime_regions(output_rect_global, ime_regions);
-                            if let Some(feedback) = x11_feedback {
-                                feedback.queued(x11_frames, queue_boundary.monotonic);
-                            }
-                            if primary_repaint.is_some() && client_direct_scanout {
-                                out.redraw.direct_repaints =
-                                    out.redraw.direct_repaints.saturating_add(1);
-                            }
-                            let now = std::time::Instant::now();
-                            let blocker = out.flips.queued(
-                                submission,
-                                queue_boundary.monotonic,
-                                outcome,
-                                request,
-                                hinted_surface.as_ref(),
-                                now,
-                            );
-                            out.decision.blocker = blocker;
-                            debug_assert_eq!(
-                                blocker.is_none(),
-                                outcome == FrameSubmission::AsyncAccepted
-                            );
-                            if let FrameSubmission::AsyncFallback(errno) = outcome {
-                                log::debug!(
-                                    "[kms] {} async flip refused (errno {errno}), queued synchronously",
-                                    out.output_name
-                                );
-                            }
-                            if direct_feedback_count != 0 {
-                                log::debug!(target: "jwm::kms::presentation",
-                                "output={} submission={} direct_feedback_callbacks={direct_feedback_count}",
-                                out.output_name, submission.serial);
-                            }
-                            if let Some((count, visible_rect, local_rect, overlapping)) =
-                                compositor_feedback_debug
-                            {
-                                log::debug!(target: "jwm::kms::presentation",
-                                "output={} submission={} compositor_feedback_callbacks={count} visible_rect={visible_rect:?} overlapping_cursor_elements={overlapping} output_visible_rect={local_rect:?}",
-                                out.output_name, submission.serial);
-                            }
-                            out.frame_pending = true;
-                            out.frame_pending_since = Some(now);
-                            out.frame_pending_boundary = Some(FrameQueueBoundary {
-                                refresh: presentation_refresh(
-                                    out.frame_callback_throttle,
-                                    outcome,
-                                    !out.drm_mode_uncertain
-                                        && ((out.vrr_capability.fixed_rate()
-                                            && out.vrr_property.is_none())
-                                            || out.vrr.confirmed_fixed()),
-                                ),
-                                ..queue_boundary
-                            });
-                            out.presentation_submission = Some(submission);
-                            out.frame_pending_lock_epoch =
-                                state.session_locked.then_some(state.session_lock_epoch);
-                            out.send_frame_callbacks = true;
-                            out.frame_callback_cutoff.capture(&frame_roots);
-                            out.frame_callback_roots = frame_roots;
-                            out.frame_callback_visible = visible_surfaces;
-                        }
+                    if out.cross_device
+                        && let PrimaryPlaneElement::Swapchain(primary) = &res.primary_element
+                        && kms_fence::requires_probe(
+                            fenced_swapchain,
+                            !packet.properties.is_empty()
+                                || out
+                                    .drm_output
+                                    .with_compositor(|c| c.surface().commit_pending()),
+                            &primary.sync,
+                        )
+                    {
+                        out.prime_wait = Some(Box::new(PrimeWait {
+                            producer: kms_fence::Producer::new(
+                                primary.sync.clone(),
+                                std::time::Instant::now(),
+                                kms_fence::RENDER_TIMEOUT,
+                            ),
+                            packet,
+                            lock: (
+                                state.session_locked,
+                                state.session_lock_epoch,
+                                builtin_session_lock_shield,
+                            ),
+                            vrr: out.vrr,
+                            rect: (out.origin, out.mode_size),
+                        }));
+                        continue;
+                    }
+                    if !self.submit_frame(out_idx, state, packet) {
+                        return;
                     }
                 }
                 Err(err) => {
@@ -12815,6 +13121,254 @@ impl KmsState {
         if !self.flush_pending.swap(true, Ordering::SeqCst) {
             let _ = self.flush_tx.send(());
         }
+    }
+
+    /// The seat, CRTC or lock may have changed while the producer was busy.
+    /// A rejected wait owns no flip and must never retire another frame.
+    pub(super) fn resume_prime(
+        &mut self,
+        state: &crate::backend::wayland::state::JwmWaylandState,
+        active: bool,
+        shield: bool,
+    ) {
+        let now = std::time::Instant::now();
+        for index in 0..self.outputs.len() {
+            let out = &mut self.outputs[index];
+            let Some(wait) = &out.prime_wait else {
+                continue;
+            };
+            let data = &wait.packet.data;
+            if !active
+                || self.session_suspended
+                || self.retry_drm_at.is_some()
+                || self.color_pipeline_delivery_blocked
+                || !Self::output_participates(out, state)
+                || out.drm_mode_uncertain
+                || (out.origin, out.mode_size) != wait.rect
+                || out.vrr != wait.vrr
+                || wait.lock != (state.session_locked, state.session_lock_epoch, shield)
+                || data.presentation_generation.is_none()
+                || data.presentation_generation != state.presentation_generation
+                || data.presentation.as_ref().is_none_or(|batch| {
+                    batch.submission().output_generation != out.presentation_output_generation
+                })
+                || data.color_transaction.as_ref().is_none_or(|transaction| {
+                    !transaction.fulfills_desired(out.desired_color_generation)
+                })
+            {
+                out.discard_prime_wait();
+                state.request_client_flush();
+                self.needs_render = true;
+                continue;
+            }
+            let progress = out.prime_wait.as_mut().unwrap().producer.poll(now);
+            // The event loop flushes after dispatch. Dropping the batch below
+            // can emit discarded even if no subsequent repaint is scheduled.
+            if progress != kms_fence::Progress::Waiting {
+                state.request_client_flush();
+            }
+            match progress {
+                kms_fence::Progress::Waiting => {}
+                kms_fence::Progress::Expired => {
+                    log::warn!(
+                        "[kms] {}: render fence timed out before submission",
+                        out.output_name
+                    );
+                    out.discard_prime_wait();
+                    out.defer_output_retry(
+                        state.session_locked.then_some(state.session_lock_epoch),
+                        false,
+                    );
+                }
+                kms_fence::Progress::Ready => {
+                    let wait = out.prime_wait.take().unwrap();
+                    if !self.submit_frame(index, state, wait.packet) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return false if this dispatch must stop submitting on all heads.
+    fn submit_frame(
+        &mut self,
+        index: usize,
+        state: &crate::backend::wayland::state::JwmWaylandState,
+        packet: FramePacket,
+    ) -> bool {
+        let out = &mut self.outputs[index];
+        // A seat disable can arrive during rendering or a producer wait.
+        if out.discard_if_revoked(&self.seat_session) {
+            out.clear_frame_callbacks();
+            self.needs_render = true;
+            return false;
+        }
+        let FramePacket {
+            data: mut frame_data,
+            properties,
+            request,
+            hinted_surface,
+            output_rect: output_rect_global,
+            ime_regions,
+            x11_frames,
+            primary_repaint,
+            direct_feedback_count,
+            compositor_feedback_debug,
+        } = packet;
+        let client_direct_scanout = frame_data.scanout_window.is_some();
+        let fenced_swapchain = frame_data.scanout_sync == Some(PrimeSync::RenderFence);
+        // This timestamp excludes producer latency and is sampled only
+        // after color, companion, plane and seat checks have all completed.
+        let queue_boundary = FrameQueueBoundary::now();
+        let batch = frame_data.presentation.as_mut().expect("prepared feedback");
+        batch.mark_queued(queue_boundary.monotonic);
+        let submission = batch.submission();
+        let color_commit = !properties.is_empty();
+        let result = if request.is_ok() {
+            out.drm_output.queue_frame_prefer_async(frame_data)
+        } else {
+            out.drm_output
+                .queue_frame_with_properties(frame_data, properties)
+                .map(|()| FrameSubmission::Synchronous)
+        };
+        match result {
+            Err(err) => {
+                out.clear_frame_callbacks();
+                out.flips.queue_failed();
+                let (driver_rejected, local_retry) = match &err {
+                    smithay::backend::drm::compositor::FrameError::DrmError(
+                        smithay::backend::drm::DrmError::TestFailed(_),
+                    ) => (true, true),
+                    smithay::backend::drm::compositor::FrameError::DrmError(
+                        smithay::backend::drm::DrmError::Access(access),
+                    ) => {
+                        let errno = access.source.raw_os_error();
+                        (
+                            color_commit_verdict_from_errno(errno)
+                                == ColorCommitVerdict::DriverRefused,
+                            queue_retry_is_local(errno),
+                        )
+                    }
+                    smithay::backend::drm::compositor::FrameError::EmptyFrame => (false, true),
+                    _ => (false, false),
+                };
+                // Retry one rejected native producer fence with a
+                // render wait before blaming PRIME storage or
+                // combined color/VRR properties. Other heads keep
+                // their own synchronization and deadlines.
+                if driver_rejected
+                    && local_retry
+                    && fenced_swapchain
+                    && !(out.scanout_sync == Some("in_fence_fd")
+                        && (color_commit || out.vrr.requires_sync_submission()))
+                {
+                    out.drm_output.with_compositor(|c| c.require_render_wait());
+                    out.defer_output_retry(
+                        state.session_locked.then_some(state.session_lock_epoch),
+                        false,
+                    );
+                    log::warn!(
+                        "[kms] {}: retrying PRIME after waiting for the producer",
+                        out.output_name
+                    );
+                    return true;
+                }
+                let vrr_rejected = out.rollback_rejected_vrr(driver_rejected);
+                if driver_rejected
+                    && !vrr_rejected
+                    && out.desired_color_generation != out.applied_color_generation
+                {
+                    out.scanout_color_commit_rejected = true;
+                    if out.installed_hdr_metadata_blob.is_some() {
+                        out.hdr_connector_commit_rejected = true;
+                    }
+                }
+                log::warn!(
+                    "{} on {}: {err:?}",
+                    renderer_ctx("queue DRM frame"),
+                    out.output_name
+                );
+                if local_retry {
+                    // A rejected VRR or colour transition is not
+                    // evidence against the underlying import.
+                    let storage_refused = driver_rejected
+                        && !client_direct_scanout
+                        && !vrr_rejected
+                        && out.desired_color_generation == out.applied_color_generation;
+                    out.defer_output_retry(
+                        state.session_locked.then_some(state.session_lock_epoch),
+                        storage_refused,
+                    );
+                    return true;
+                }
+
+                self.needs_render = true;
+                self.retry_drm_at =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+                return false;
+            }
+            Ok(outcome) => {
+                out.redraw.retry.submitted();
+                let hdr_plane_changed = out.installed_hdr_metadata_blob.is_some()
+                    && out.cross_device
+                    && client_direct_scanout != out.confirmed_scanout.window().is_some();
+                out.vrr_committed(color_commit || hdr_plane_changed);
+                state.submit_ime_regions(output_rect_global, ime_regions);
+                if let Some(feedback) = &state.x11_feedback {
+                    feedback.queued(x11_frames, queue_boundary.monotonic);
+                }
+                if primary_repaint && client_direct_scanout {
+                    out.redraw.direct_repaints = out.redraw.direct_repaints.saturating_add(1);
+                }
+                let now = std::time::Instant::now();
+                let blocker = out.flips.queued(
+                    submission,
+                    queue_boundary.monotonic,
+                    outcome,
+                    request,
+                    hinted_surface.as_ref(),
+                    now,
+                );
+                out.decision.blocker = blocker;
+                debug_assert_eq!(blocker.is_none(), outcome == FrameSubmission::AsyncAccepted);
+                if let FrameSubmission::AsyncFallback(errno) = outcome {
+                    log::debug!(
+                        "[kms] {} async flip refused (errno {errno}), queued synchronously",
+                        out.output_name
+                    );
+                }
+                if direct_feedback_count != 0 {
+                    log::debug!(target: "jwm::kms::presentation",
+                    "output={} submission={} direct_feedback_callbacks={direct_feedback_count}",
+                    out.output_name, submission.serial);
+                }
+                if let Some((count, visible_rect, local_rect, overlapping)) =
+                    compositor_feedback_debug
+                {
+                    log::debug!(target: "jwm::kms::presentation",
+                    "output={} submission={} compositor_feedback_callbacks={count} visible_rect={visible_rect:?} overlapping_cursor_elements={overlapping} output_visible_rect={local_rect:?}",
+                    out.output_name, submission.serial);
+                }
+                out.frame_pending = true;
+                out.frame_pending_since = Some(now);
+                out.frame_pending_boundary = Some(FrameQueueBoundary {
+                    refresh: presentation_refresh(
+                        out.frame_callback_throttle,
+                        outcome,
+                        !out.drm_mode_uncertain
+                            && ((out.vrr_capability.fixed_rate() && out.vrr_property.is_none())
+                                || out.vrr.confirmed_fixed()),
+                    ),
+                    ..queue_boundary
+                });
+                out.presentation_submission = Some(submission);
+                out.frame_pending_lock_epoch =
+                    state.session_locked.then_some(state.session_lock_epoch);
+                out.send_frame_callbacks = true;
+            }
+        }
+        true
     }
 
     pub(super) fn on_vblank(
@@ -17535,6 +18089,23 @@ mod compositor_texture_ownership_tests {
     }
 
     #[test]
+    fn pq_sources_require_the_xr30_channel_order_and_depth() {
+        for code in [Fourcc::Argb2101010, Fourcc::Xrgb2101010] {
+            assert!(super::pq_primary_source_format(code));
+        }
+        for code in [
+            Fourcc::Argb8888,
+            Fourcc::Xrgb8888,
+            Fourcc::Abgr2101010,
+            Fourcc::Xbgr2101010,
+            Fourcc::Xbgr16161616f,
+            Fourcc::Nv12,
+        ] {
+            assert!(!super::pq_primary_source_format(code));
+        }
+    }
+
+    #[test]
     fn scanout_format_bit_depth_classifies_known_layouts() {
         assert_eq!(scanout_format_channel_bits(Fourcc::Argb8888), Some(8));
         assert_eq!(scanout_format_channel_bits(Fourcc::Xbgr8888), Some(8));
@@ -18299,7 +18870,7 @@ mod frame_color_transaction_tests {
             .split_once("// Re-borrow for render_frame + queue_frame.")
             .unwrap()
             .1
-            .split_once("// ── ext-image-copy-capture")
+            .split_once("pub(super) fn on_vblank(")
             .unwrap()
             .0;
         assert!(
@@ -18775,7 +19346,8 @@ mod frame_callback_cutoff_tests {
         authority_tests::App,
         wire_test_client::{Server, test_output},
     };
-    use std::time::Duration;
+    use smithay::reexports::wayland_server::Resource;
+    use std::time::{Duration, Instant};
 
     struct Scene {
         server: Server,
@@ -18787,6 +19359,7 @@ mod frame_callback_cutoff_tests {
     impl Scene {
         fn new() -> Self {
             let mut server = Server::new();
+            server.state.idle_frame_callbacks.enabled = true;
             let app = App::new(&mut server);
             let root = server.state.surface_for_window(app.window).unwrap();
             Self {
@@ -18813,6 +19386,21 @@ mod frame_callback_cutoff_tests {
         fn sample(&self) -> FrameCallbackCutoff {
             let mut cutoff = FrameCallbackCutoff::default();
             cutoff.capture(std::slice::from_ref(&self.root));
+            cutoff
+        }
+
+        fn since(&self) -> Instant {
+            self.server.state.idle_frame_callbacks.pending[&self.root.id()].since
+        }
+
+        fn empty(&mut self, now: Instant, period: Duration) -> FrameCallbackCutoff {
+            let mut cutoff = FrameCallbackCutoff::default();
+            cutoff.capture_empty(
+                std::slice::from_ref(&self.root),
+                &mut self.server.state.idle_frame_callbacks,
+                now,
+                period,
+            );
             cutoff
         }
 
@@ -18843,19 +19431,84 @@ mod frame_callback_cutoff_tests {
         let mut scene = Scene::new();
         let queued = scene.sample();
         scene.server.state.needs_redraw = false;
-        assert!(scene.server.state.frame_callback_since.is_none());
+        assert!(scene.server.state.idle_frame_callbacks.pending.is_empty());
         let first = scene.request();
-        let armed = scene
-            .server
-            .state
-            .frame_callback_since
-            .expect("mapped callback");
+        let armed = scene.since();
         let second = scene.request();
-        assert_eq!(scene.server.state.frame_callback_since, Some(armed));
+        assert_eq!(scene.since(), armed);
         assert!(!scene.server.state.needs_redraw);
         assert!(scene.deliver(&queued, 4).is_empty());
-        let replay = scene.sample();
+        let period = Duration::from_millis(8);
+        let early = scene.empty(armed + period - Duration::from_nanos(1), period);
+        assert!(scene.deliver(&early, 7).is_empty());
+        assert_eq!(scene.since(), armed);
+        let replay = scene.empty(armed + period, period);
         assert_eq!(scene.deliver(&replay, 8), [(first, 8), (second, 8)]);
+        assert!(scene.server.state.idle_frame_callbacks.pending.is_empty());
+    }
+
+    #[test]
+    fn empty_frame_only_retires_due_clients_even_with_matching_wire_ids() {
+        let mut scene = Scene::new();
+        let mut other = App::new(&mut scene.server);
+        let other_root = scene.server.state.surface_for_window(other.window).unwrap();
+        let first = scene.request();
+        let second = other.client.new_id();
+        assert_eq!(first, second, "independent clients reuse protocol numbers");
+        other.client.request(other.surface, 3, &[second]);
+        other.client.request(other.surface, 6, &[]);
+        scene.server.roundtrip();
+
+        let start = scene.since();
+        let period = Duration::from_nanos(16_666_666);
+        let later = start + Duration::from_millis(4);
+        let idle = &mut scene.server.state.idle_frame_callbacks;
+        assert_eq!(idle.pending.len(), 2);
+        idle.pending.get_mut(&other_root.id()).unwrap().since = later;
+        let mut cutoff = FrameCallbackCutoff::default();
+        let roots = [scene.root.clone(), other_root.clone()];
+        cutoff.capture_empty(&roots, idle, start + period, period);
+        assert!(cutoff.last.contains_key(&scene.root.id()));
+        assert!(!cutoff.last.contains_key(&other_root.id()));
+        assert_eq!(idle.pending.len(), 1);
+        assert_eq!(idle.pending[&other_root.id()].since, later);
+        assert_eq!(scene.deliver(&cutoff, 17), [(first, 17)]);
+        let idle = &mut scene.server.state.idle_frame_callbacks;
+        cutoff.capture_empty(&roots, idle, later + period, period);
+        assert!(idle.pending.is_empty());
+        cutoff.send(
+            &other_root,
+            &test_output("SLOW"),
+            Duration::from_millis(21),
+            None,
+            |_| true,
+        );
+        scene.server.roundtrip();
+        let done: Vec<_> = other
+            .client
+            .events()
+            .into_iter()
+            .filter(|event| event.sender == second && event.opcode == 0)
+            .map(|event| event.args[0])
+            .collect();
+        assert_eq!(done, [21]);
+    }
+
+    #[test]
+    fn an_older_snapshot_cannot_cancel_a_late_idle_request() {
+        let mut scene = Scene::new();
+        let first = scene.request();
+        let queued = scene.sample();
+        queued.retire_idle(&mut scene.server.state.idle_frame_callbacks);
+        assert!(scene.server.state.idle_frame_callbacks.pending.is_empty());
+        let second = scene.request();
+        let armed = scene.since();
+        queued.retire_idle(&mut scene.server.state.idle_frame_callbacks);
+        assert_eq!(scene.since(), armed);
+        assert_eq!(scene.deliver(&queued, 4), [(first, 4)]);
+        let period = Duration::from_millis(16);
+        let retry = scene.empty(armed + period, period);
+        assert_eq!(scene.deliver(&retry, 20), [(second, 20)]);
     }
 
     #[test]
@@ -18910,6 +19563,7 @@ mod frame_callback_cutoff_tests {
             scene.app.client.request(object, 0, &[]);
         }
         scene.server.roundtrip();
+        assert!(scene.server.state.idle_frame_callbacks.pending.is_empty());
         assert!(scene.deliver(&queued, 16).is_empty());
     }
 }
