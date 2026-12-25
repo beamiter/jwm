@@ -37,3 +37,7 @@ url = { version = "=2.5.9", optional = true }
 [[bin]]
 name = "jwm-notes-sync-lock"
 required-features = ["local"]
+
+[[bin]]
+name = "jwm-notes-sync-preview"
+required-features = ["local"]

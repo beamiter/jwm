@@ -174,6 +174,58 @@ or the existing helper deadline. No progress or common receipt is saved.
 The desktop still needs trusted connection setup and UI integration; no
 publication or deletion command is available.
 
+## Explicit SSH preview command
+
+Build both binaries with the same source revision and feature:
+
+```sh
+cargo build --locked --manifest-path crates/jwm_knowledge/Cargo.toml \
+  --features local --bins
+```
+
+Install or place `jwm-notes-sync-lock` beside `jwm-notes-sync-preview`
+on the initiating machine, and independently install the lock helper at
+the specified absolute remote path. Provision the two notebook identities
+and a trusted SSH host key out of band. The client does not create
+identities, discover or accept new host keys, or edit SSH configuration.
+Use an explicit key usable without an interactive passphrase prompt, and
+a dedicated known-hosts file containing the independently verified host
+key for the intended host and port. The remote command requires a
+POSIX-compatible login shell.
+
+The pair configuration is a local JSON file of at most 16 KiB; replace
+every example value with independently verified values. The identity
+strings are the exact 32-byte provisioned tokens encoded as 64 hex digits
+(the two values below are placeholders, not production identities):
+
+```json
+{
+  "local_root": "/home/alice/Notes",
+  "local_identity": "0101010101010101010101010101010102020202020202020202020202020202",
+  "peer_identity": "0303030303030303030303030303030304040404040404040404040404040404",
+  "peer_host": "notes.example.org",
+  "peer_user": "alice",
+  "peer_port": 22,
+  "peer_root": "/home/alice/Notes",
+  "peer_helper": "/usr/local/bin/jwm-notes-sync-lock",
+  "known_hosts": "/home/alice/.ssh/notes_known_hosts",
+  "identity_file": "/home/alice/.ssh/notes_key"
+}
+```
+
+Run `jwm-notes-sync-preview /absolute/path/to/pair.json`. It uses
+noninteractive OpenSSH with strict host-key checking, no agent,
+multiplexing, forwarding, user SSH configuration or PTY; local credential
+file paths must be absolute literal paths without spaces or expansion
+tokens. The same 30-second ceiling covers startup, both identity checks,
+both locks, both inventories and normal closure. A failed session emits
+no comparison on stdout. On success stdout contains one JSON object:
+`{"preview_only":true,"entries":[{"path":"example.md","kind":"different"}]}`.
+The other kinds are `identical`, `local-only`, `peer-only`, and
+`path-conflict`. The paths are advisory observations, not write authority.
+There is no desktop entry, automatic pairing, note body transfer, write,
+delete, or durable common receipt yet.
+
 ## Required acceptance before enabling writes
 
 On two independent Linux replicas over real OpenSSH: simultaneous opposite
