@@ -6189,6 +6189,11 @@ impl Jwm {
             }
             expose_plan::ExposeAction::Exit { focus } => {
                 let focus = focus.and_then(|window| self.live_expose_client(window));
+                if let Some(key) = focus
+                    && !self.expose_search_accepts_action(backend, key)
+                {
+                    return Ok(());
+                }
                 self.features.expose_active = false;
                 self.features.expose_client_keys.clear();
                 backend.compositor_set_expose_search(None);

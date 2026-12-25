@@ -19,6 +19,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::window_query::{WindowField, WindowTerm, window_terms};
 use crate::backend::api::LauncherScope;
 use crate::backend::compositor_common::row_icons::WINDOW_ROW_GLYPH;
 use crate::core::models::{ClientKey, MonitorKey};
@@ -935,81 +936,80 @@ fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<Calculati
     (QueryMode::Search(trimmed.to_lowercase()), None)
 }
 
-/// A restriction applies only to its own field. A title containing the
-/// browser name must not be enough to satisfy a class filter.
+/// Text conditions share the overview's language. Only the launcher has
+/// the tag, monitor and visibility snapshot needed for the other filters.
 enum WindowFilter<'a> {
-    Title(&'a str),
-    Class(&'a str),
-    Instance(&'a str),
-    Tag(u32),
-    Screen(i32),
+    Text(WindowTerm<'a>),
+    Tag { bit: u32, required: bool },
+    Screen { number: i32, required: bool },
     OnSelectedScreen(bool),
     Visible(bool),
-    Minimized,
-    Sticky,
-    Invalid,
+    Minimized(bool),
+    Sticky(bool),
 }
 
 impl<'a> WindowFilter<'a> {
-    fn parse(term: &'a str) -> Option<Self> {
-        let (key, value) = term.split_once([':', '：'])?;
+    fn parse(term: WindowTerm<'a>) -> Option<Self> {
+        let required = !term.excluded;
         let number = || {
-            if value.bytes().all(|b| b.is_ascii_digit()) {
-                value.parse::<u32>().ok()
+            if term.value.bytes().all(|b| b.is_ascii_digit()) {
+                term.value.parse::<u32>().ok()
             } else {
                 None
             }
         };
-        Some(match key {
-            "title" | "标题" => Self::Title(value),
-            "class" | "类名" => Self::Class(value),
-            "instance" | "实例" => Self::Instance(value),
-            "tag" | "标签" | "工作区" => match number() {
-                Some(n @ 1..=31) => Self::Tag(1 << (n - 1)),
-                _ => Self::Invalid,
+        // Validate before applying a negation. A partial "-is:" or a typo
+        // such as "-tag:0" must never turn every window into a target.
+        Some(match term.field {
+            Some(WindowField::Tag) => {
+                let n = number().filter(|n| (1..=31).contains(n))?;
+                Self::Tag {
+                    bit: 1 << (n - 1),
+                    required,
+                }
+            }
+            Some(WindowField::Screen) => match term.value {
+                "current" | "当前" => Self::OnSelectedScreen(required),
+                "other" | "其他" => Self::OnSelectedScreen(!required),
+                _ => Self::Screen {
+                    number: i32::try_from(number()?).ok()?,
+                    required,
+                },
             },
-            "screen" | "屏幕" => match value {
-                "current" | "当前" => Self::OnSelectedScreen(true),
-                "other" | "其他" => Self::OnSelectedScreen(false),
-                _ => number()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .map_or(Self::Invalid, Self::Screen),
+            Some(WindowField::State) => match term.value {
+                "visible" | "可见" => Self::Visible(required),
+                "hidden" | "隐藏" => Self::Visible(!required),
+                "minimized" | "minimised" | "最小化" => Self::Minimized(required),
+                "sticky" | "粘滞" | "黏滞" => Self::Sticky(required),
+                _ => return None,
             },
-            "is" | "状态" => match value {
-                "visible" | "可见" => Self::Visible(true),
-                "hidden" | "隐藏" => Self::Visible(false),
-                "minimized" | "minimised" | "最小化" => Self::Minimized,
-                "sticky" | "粘滞" | "黏滞" => Self::Sticky,
-                _ => Self::Invalid,
-            },
-            _ => return None,
+            _ => Self::Text(term),
         })
     }
 }
 
-/// Parse explicit window filters once, before the MRU cutoff. Preserve
-/// spacing (and thus phrase ranking) when there are no field filters.
-fn window_filters(needle: &str) -> (std::borrow::Cow<'_, str>, Vec<WindowFilter<'_>>) {
-    let mut filters = Vec::new();
-    if !needle.contains([':', '：']) {
-        return (needle.into(), filters);
+/// Keep ordinary words in the ranker. A quoted phrase or exclusion is a
+/// constraint and cannot be satisfied by a fuzzy match.
+fn window_filters(needle: &str) -> Option<(std::borrow::Cow<'_, str>, Vec<WindowFilter<'_>>)> {
+    let terms = window_terms(needle)?;
+    let is_filter = |term: &WindowTerm<'_>| term.field.is_some() || term.excluded || term.quoted;
+    if !terms.iter().any(is_filter) {
+        // Preserve the original spacing for phrase ranking.
+        return Some((needle.into(), Vec::new()));
     }
+    let mut filters = Vec::new();
     let mut text = String::new();
-    for term in needle.split_whitespace() {
-        if let Some(filter) = WindowFilter::parse(term) {
-            filters.push(filter);
+    for term in terms {
+        if is_filter(&term) {
+            filters.push(WindowFilter::parse(term)?);
         } else {
             if !text.is_empty() {
                 text.push(' ');
             }
-            text.push_str(term);
+            text.push_str(term.value);
         }
     }
-    if filters.is_empty() {
-        (needle.into(), filters)
-    } else {
-        (text.into(), filters)
-    }
+    Some((text.into(), filters))
 }
 
 /// Preserve the original phrase and subsequence ordering. Matching all
@@ -1111,16 +1111,13 @@ impl<'a> SearchQuery<'a> {
             })
         };
         if !filters.iter().all(|filter| match *filter {
-            WindowFilter::Title(s) => !s.is_empty() && fields()[0].contains(s),
-            WindowFilter::Class(s) => !s.is_empty() && fields()[1].contains(s),
-            WindowFilter::Instance(s) => !s.is_empty() && fields()[2].contains(s),
-            WindowFilter::Tag(bit) => entry.tag_mask & bit != 0,
-            WindowFilter::Screen(n) => entry.monitor == n,
+            WindowFilter::Text(term) => term.matches_text(fields()),
+            WindowFilter::Tag { bit, required } => (entry.tag_mask & bit != 0) == required,
+            WindowFilter::Screen { number, required } => (entry.monitor == number) == required,
             WindowFilter::OnSelectedScreen(here) => entry.on_selected_monitor == here,
             WindowFilter::Visible(visible) => entry.visible == visible,
-            WindowFilter::Minimized => entry.minimized,
-            WindowFilter::Sticky => entry.tag.is_none() && entry.tag_mask != 0,
-            WindowFilter::Invalid => false,
+            WindowFilter::Minimized(minimized) => entry.minimized == minimized,
+            WindowFilter::Sticky(sticky) => (entry.tag.is_none() && entry.tag_mask != 0) == sticky,
         }) {
             return None;
         }
@@ -1210,7 +1207,10 @@ pub(super) fn rank_rows_with_controls(
     };
 
     let (text, filters) = if matches!(mode, QueryMode::Windows(_)) {
-        window_filters(needle)
+        let Some(parsed) = window_filters(needle) else {
+            return Vec::new();
+        };
+        parsed
     } else {
         (needle.into(), Vec::new())
     };
@@ -2702,6 +2702,41 @@ mod tests {
     }
 
     #[test]
+    fn quoted_window_terms_and_exclusions_refine_ranked_search() {
+        use LauncherRow::Window;
+        let windows = [
+            window(1, "Build report — draft", "Editor"),
+            window(2, "Build report", "Editor"),
+            window(3, "Build annual report", "Editor"),
+            window(4, "Build", "Report"),
+            window(5, "Build report", "Report Viewer"),
+        ];
+        let results = |q| rank_rows(&parse_query(q), &[], &windows);
+        assert_eq!(results(r#"/"Build Report" -draft"#), [Window(1), Window(4)]);
+        assert_eq!(
+            results("窗口：标题：“BUILD REPORT” －类名：viewer -draft"),
+            [Window(1)]
+        );
+        assert_eq!(
+            results(r#"windows: edtr -"report — draft" -annual"#),
+            [Window(1)]
+        );
+        // A literal exclusion never discards a scattered fuzzy match.
+        assert_eq!(results(r#"/class:"Report Viewer" -bldrpt"#), [Window(4)]);
+        for query in [
+            r#"/"Build report"#,
+            "/-title:",
+            "/-is:typo",
+            "/-tag:0",
+            "/-screen:-1",
+            "/-screen:2147483648",
+            r#"/-instance:"""#,
+        ] {
+            assert!(results(query).is_empty(), "{query}");
+        }
+    }
+
+    #[test]
     fn window_location_filters_match_all_tags_and_the_reveal_screen() {
         let windows = [
             WindowEntry {
@@ -2744,6 +2779,11 @@ mod tests {
         assert_eq!(results("/is:hidden"), [Window(1), Window(3)]);
         assert_eq!(results("/screen:current is:hidden"), [Window(3)]);
         assert_eq!(results("/screen:0 is:sticky"), [Window(2)]);
+        assert_eq!(results("/is:hidden -is:minimized"), [Window(3)]);
+        assert_eq!(results("/-tag:3"), [Window(3)]);
+        assert_eq!(results("/-screen:current"), [Window(1)]);
+        assert_eq!(results("/-screen:4 -is:hidden -is:sticky"), [Window(0)]);
+        assert_eq!(results("窗口：-屏幕：其他 -状态：可见"), [Window(3)]);
         assert_eq!(results("窗口:屏幕:当前 标签:3 标题:Work"), [Window(0)]);
         for q in [
             "/tag:0",
@@ -2761,7 +2801,11 @@ mod tests {
 
     #[test]
     fn window_location_shortcuts_are_literal_outside_window_search() {
-        let windows = [window(1, "screen:4", "Editor")];
+        let windows = [window(1, "screen:4 -draft", "Editor")];
+        for mode in [parse_query("-draft"), QueryMode::Restore("-draft".into())] {
+            assert_eq!(rank_rows(&mode, &[], &windows), [LauncherRow::Window(0)]);
+        }
+        assert!(rank_rows(&parse_query("/-draft"), &[], &windows).is_empty());
         assert!(rank_rows(&parse_query("/screen:4"), &[], &windows).is_empty());
         for mode in [
             parse_query("screen:4"),
@@ -2778,6 +2822,13 @@ mod tests {
             window(2, "https://jwm", "browser"),
             window(3, "jwm", "Browser"),
         ]);
+        assert_eq!(
+            rank_rows(&parse_query("/-class:editor"), &[], &windows),
+            [
+                LauncherRow::Window(MAX_RESULTS),
+                LauncherRow::Window(MAX_RESULTS + 1)
+            ]
+        );
         assert_eq!(
             rank_rows(&parse_query("/CLASS:browser"), &[], &windows),
             [

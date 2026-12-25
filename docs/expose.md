@@ -23,6 +23,12 @@ and instance name. Matching ignores case and accepts several words, with
 each word matching somewhere in those fields. The header shows the number
 of matches and the total remaining windows in that opening set.
 
+For example, type `title:"Sales Report" -instance:personal` to find the
+report in a work window. Quotes keep the words together. A minus sign
+excludes any window matching the term. The [window switcher](window-switcher.md#find-a-window-while-switching)
+and [workspace grid](tags-overview.md#find-a-workspace) share the same
+`title:`, `class:` and `instance:` filters.
+
 Click the search field, press `/`, or press `Ctrl+F` to begin with an empty
 query. These entry actions also let you search for a name starting with
 `m`, since `M` keeps its workspace-move shortcut while the query is empty

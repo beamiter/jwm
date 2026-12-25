@@ -70,7 +70,7 @@ not a new tiling paradigm and not a feature-count race.
 | --- | --- |
 | [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and type `ctrl+alt+v`, `alt record` or `剪贴板`. |
 | [Pin a favorite app](docs/launcher.md#pin-an-application) | In **Alt+R**, highlight an application and press **Ctrl+P** or right-click it. From All, press **Ctrl+Shift+Tab** for Pinned. |
-| [Filter open windows](docs/window-switcher.md#find-a-window-while-switching) | Hold **Alt** after **Alt+Tab** and type a title or app name. Release **Alt** to switch. With no matches, focus stays put. |
+| [Filter open windows](docs/window-switcher.md#find-a-window-while-switching) | Hold **Alt** after **Alt+Tab** and type `"sales report" -draft`. Release **Alt** to switch. With no matches, focus stays put. |
 | [Join lines or remove indentation](docs/clipboard.md#join-lines-or-remove-shared-indentation) | In **Ctrl+Alt+V**, choose multiline text. **F1** joins lines, **F2** removes shared indentation when available and **Enter** copies the original. |
 | [Copy a clean link](docs/clipboard.md#copy-a-clean-link-or-host) | Select a web link in **Ctrl+Alt+V**. **F1** removes recognized tracking fields when available. **F2** copies the host. **Enter** keeps the original. |
 | [Browse wallpapers](docs/wallpaper.md#browse-by-category) | Open **Ctrl+Alt+W** and press **Ctrl+Tab** for Images, then again for Scenes. Type to filter the current category. |
@@ -78,7 +78,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Copy a color](docs/clipboard.md#copy-a-color-in-another-format) | In **Ctrl+Alt+V**, select a color and use **F1** for HEX, **F2** for RGB or **F3** for HSL. **Enter** keeps the original text. |
 | [Compare appearance settings](docs/ui-theme.md#appearance-settings) | Press **Alt+F10**, then **T**. Use **Ctrl+Tab** to switch categories and **Space** to preview a choice. |
 | [Go to a setting](docs/launcher.md#find-a-control) | In **Alt+R**, search for `settings: bar size` and press **Enter**. Use the arrow keys to adjust it or **Esc** to return to your search. |
-| [Find a workspace](docs/tags-overview.md#find-a-workspace) | Open **Alt+O**, type a window title or app name, then press **Tab** to compare matches and **Enter** to switch. |
+| [Find a workspace](docs/tags-overview.md#find-a-workspace) | Open **Alt+O**, type `title:"sales report" -draft` and press **Tab** to compare matches. **Enter** opens the workspace. **Ctrl+Enter** restores and focuses its first match. |
 | [Pause alerts for a meeting](docs/notifications.md#do-not-disturb) | In **Alt+F11**, press **F2** for 30 minutes of quiet. Press **Q** in the same panel to end it early. |
 | [Copy a date](docs/calendar.md) | Press **Alt+F9**, select a day or use **Shift** with the arrow keys, then press **Enter** to copy it in ISO format. |
 | [Find a control](docs/control-center.md#finding-controls) | Press **Alt+F10**, then **Ctrl+F**. Type `dnd` or `勿扰` and press **Enter** to toggle Do Not Disturb. |

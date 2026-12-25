@@ -6592,7 +6592,7 @@ impl SystemUiState {
                     } else if !overview.has_workspace_match() {
                         "Esc  clear search    Backspace  edit"
                     } else {
-                        "Tab  next    Esc  clear search    Enter  open    Shift+Tab  previous"
+                        "Tab  next    Ctrl+Enter  focus window    Enter  open workspace    Esc  clear"
                     }
                 } else if overview.has_keyboard_source() {
                     "Tab  occupied    Esc  close    /  search    Enter  open    Shift+Enter  move window"
@@ -6794,7 +6794,7 @@ impl SystemUiState {
                         if self.launcher_shortcuts_enabled() {
                             "Enter or Ctrl+1–9 focus   Ctrl+Tab scope   title: class: instance: tag: screen: is:".into()
                         } else {
-                            "Ctrl+Tab scope   title: class: instance: tag: screen: is:   Esc close".into()
+                            r#"Try "exact phrase" or class:editor -draft   Ctrl+U clear   Ctrl+Tab scope"#.into()
                         }
                     } else if self.selected_launcher_control().is_some() {
                         "Enter or Ctrl+1–9 show in Control Center   Ctrl+Tab scope   Esc close".into()
@@ -14012,6 +14012,31 @@ Keywords=action-only;
         }
         assert!(state.computed_result().is_none());
         assert!(state.selected_launch().is_none());
+    }
+
+    #[test]
+    fn launcher_window_phrases_and_exclusions_never_arm_a_stale_row() {
+        let mut first = test_window("Build report", "Editor");
+        let mut second = test_window("Build report", "Browser");
+        second.id = 75;
+        let mut state = launcher_with_windows(&[], &[first.clone(), second], "");
+        for ch in r#"/title:"Build report"#.chars() {
+            state.push_char(ch);
+        }
+        assert!(state.overlay_parts().hint.contains("-draft"));
+        assert_eq!(state.selected_window(), None);
+        assert_eq!(state.select_launcher_shortcut(0), None);
+        assert_eq!(state.visible_row_target(0), None);
+        for ch in r#"" -draft"#.chars() {
+            state.push_char(ch);
+        }
+        assert_eq!(state.selected_window(), Some(first.id));
+        first.title.push_str(" — Draft");
+        assert!(state.update_launcher_window(0, first));
+        assert_eq!(state.overlay_parts().items.len(), 1);
+        assert_eq!(state.selected_window(), None);
+        state.move_selection(1);
+        assert_eq!(state.selected_window(), Some(75));
     }
 
     #[test]

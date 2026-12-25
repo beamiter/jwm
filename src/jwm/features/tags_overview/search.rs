@@ -1,8 +1,8 @@
 //! Keep every workspace in its original position. The query belongs to the
 //! open overview and only counts and application labels reach the cells.
-use super::{Backend, CONFIG, Jwm, MonitorKey, TagsOverviewState};
+use super::{Backend, CONFIG, ClientKey, Jwm, MonitorKey, TagsOverviewState, commit_mask};
 use crate::backend::common_define::{Mods, keys};
-use crate::jwm::features::{expose_search, switcher, system_ui};
+use crate::jwm::features::{switcher, system_ui, window_query};
 
 #[derive(Clone, Debug)]
 pub(super) struct Search {
@@ -44,9 +44,11 @@ impl TagsOverviewState {
     }
 
     pub(in crate::jwm::features) fn has_workspace_match(&self) -> bool {
-        self.cells
-            .get(self.selected)
-            .is_some_and(|cell| cell.summary.matches.is_some_and(|n| n > 0))
+        self.workspace_match().is_some()
+    }
+
+    fn workspace_match(&self) -> Option<ClientKey> {
+        self.first_matches.get(self.selected).copied().flatten()
     }
 
     fn restore_selection(&mut self, search: &Search) {
@@ -94,6 +96,43 @@ impl Jwm {
         false
     }
 
+    /// Ctrl+Enter follows the first match represented by the cell's label.
+    /// A new match on the *same* workspace also needs a fresh confirmation.
+    pub(crate) fn focus_workspace_match(
+        &mut self,
+        backend: &mut dyn Backend,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(key) = self
+            .features
+            .system_ui
+            .tags_overview()
+            .and_then(TagsOverviewState::workspace_match)
+        else {
+            return Ok(());
+        };
+        if self.state.sel_mon.is_none() || !self.workspace_search_ready(backend) {
+            return Ok(());
+        }
+        let Some(grid) = self.features.system_ui.tags_overview() else {
+            return Ok(());
+        };
+        if grid.workspace_match() != Some(key) {
+            self.sync_system_ui(backend);
+            return Ok(());
+        }
+        let Some(&(monitor, tag)) = grid.targets.get(grid.selected) else {
+            return Ok(());
+        };
+        let Some(mask) = commit_mask(tag, CONFIG.load().tags_length()) else {
+            return Ok(());
+        };
+        if self.reveal_client(backend, key, Some(mask))? {
+            self.close_system_ui(backend);
+            self.broadcast_monitor_bar_ipc(backend, monitor);
+        }
+        Ok(())
+    }
+
     /// Recheck only clients belonging to the unlocked snapshot. Minimized
     /// windows are searchable even though there is no outline to hit.
     pub(super) fn refresh_workspace_search(&self, grid: &mut TagsOverviewState, search: &Search) {
@@ -104,10 +143,14 @@ impl Jwm {
         }
         let config = CONFIG.load();
         let mask = config.tagmask();
-        for ((monitor, _), cells) in grid
+        let query = query.to_lowercase();
+        let filter = window_query::TextFilter::parse(&query);
+        grid.first_matches = vec![None; grid.cells.len()];
+        for (((monitor, _), cells), first_matches) in grid
             .output_geometry
             .iter()
             .zip(grid.cells.chunks_mut(config.tags_length()))
+            .zip(grid.first_matches.chunks_mut(config.tags_length()))
         {
             for cell in cells.iter_mut() {
                 cell.summary.matches = Some(0);
@@ -126,16 +169,18 @@ impl Jwm {
                     || client.state.is_swallowed
                     || client.mon != Some(*monitor)
                     || grid.client_keys.get(&client.win.raw()) != Some(&key)
-                    || !expose_search::matches(query, &client.name, &client.class, &client.instance)
+                    || !filter.matches(&client.name, &client.class, &client.instance)
                 {
                     continue;
                 }
-                for cell in cells
+                for (cell, first) in cells
                     .iter_mut()
-                    .filter(|cell| tags & (1 << cell.tag_index) != 0)
+                    .zip(first_matches.iter_mut())
+                    .filter(|(cell, _)| tags & (1 << cell.tag_index) != 0)
                 {
                     let summary = &mut cell.summary;
                     if summary.matches == Some(0) {
+                        *first = Some(key);
                         let app = switcher::card_application_label(&client.class, &client.instance);
                         summary.application = (!app.is_empty()).then(|| app.into());
                     }

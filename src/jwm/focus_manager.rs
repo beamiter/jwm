@@ -460,11 +460,36 @@ impl Jwm {
         backend: &mut dyn Backend,
         win: WindowId,
     ) -> Result<bool, Box<dyn std::error::Error>> {
-        self.trace_terminal_focus("reveal-begin", Some(win), 0);
         let Some(client_key) = self.wintoclient(win) else {
             log::debug!("[reveal_and_focus] window {win:?} is gone");
             return Ok(false);
         };
+        self.reveal_client(backend, client_key, None)
+    }
+
+    /// Workspace search names an exact tag even when a client belongs to
+    /// several. Navigate inside the restore transaction so failure restores
+    /// the original view and focus. Ordinary activation infers the tag.
+    pub(super) fn reveal_client(
+        &mut self,
+        backend: &mut dyn Backend,
+        client_key: ClientKey,
+        workspace: Option<u32>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let Some(client) = self.state.clients.get(client_key) else {
+            return Ok(false);
+        };
+        let win = client.win;
+        if let Some(mask) = workspace
+            && (!mask.is_power_of_two()
+                || client.state.tags & mask & CONFIG.load().tagmask() == 0
+                || client.state.is_sticky
+                || client.state.is_swallowed
+                || self.wintoclient(win) != Some(client_key))
+        {
+            return Ok(false);
+        }
+        self.trace_terminal_focus("reveal-begin", Some(win), 0);
         // Reject shell activation before restoring it or navigating tags:
         // focus() would fall back to an application after those side effects.
         if !self.is_application_focus_eligible(client_key) {
@@ -478,7 +503,11 @@ impl Jwm {
         // Dock. Give both a concrete placement first, while a minimized client
         // is still hidden, so the shared restore transition remains the only
         // path that exposes it.
-        self.prepare_scratchpad_reveal_placement(backend, client_key)?;
+        // A workspace match already has a placement. Do not pull a minimized
+        // scratchpad from that workspace onto the currently selected output.
+        if workspace.is_none() {
+            self.prepare_scratchpad_reveal_placement(backend, client_key)?;
+        }
 
         // A client behind a monitor-lock shade cannot be revealed: the
         // selection never moves onto a locked monitor, so the monitor switch
@@ -545,7 +574,7 @@ impl Jwm {
             }
         }
 
-        if let Some(target) = self.tags_to_reveal(client_key) {
+        if let Some(target) = workspace.or_else(|| self.tags_to_reveal(client_key)) {
             self.view(backend, &WMArgEnum::UInt(target))?;
         }
 
@@ -1898,6 +1927,27 @@ mod scratchpad_reveal_tests {
                 .lock(locked_num, (1200, 0, 1200, 900))
         );
         (jwm, source, locked, current, target, target_window)
+    }
+
+    #[test]
+    fn workspace_search_validates_membership_and_rolls_back_a_failed_restore() {
+        let (mut jwm, source, target, current, client, win) =
+            jwm_with_a_client_behind_a_monitor_lock(2 | 8, true);
+        jwm.features
+            .monitor_lock
+            .unlock(jwm.state.monitors[target].num);
+        let mut backend = ScratchpadBackend::new();
+        for mask in [0, 1, 2 | 8] {
+            assert!(!jwm.reveal_client(&mut backend, client, Some(mask)).unwrap());
+        }
+        assert!(backend.focused.is_empty());
+        backend.fail_focus_for = Some(win);
+        assert!(jwm.reveal_client(&mut backend, client, Some(8)).is_err());
+        assert_eq!(jwm.state.sel_mon, Some(source));
+        assert_eq!(jwm.get_selected_client_key(), Some(current));
+        assert_eq!(jwm.state.monitors[target].get_active_tags(), 1);
+        assert_eq!(jwm.state.clients[client].state.tags, 2 | 8);
+        assert!(jwm.state.clients[client].state.is_hidden);
     }
 
     #[test]

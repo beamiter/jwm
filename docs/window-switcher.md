@@ -93,11 +93,23 @@ keeps its existing layout action.
 ## Find a window while switching
 
 Hold **Alt** after pressing **Alt+Tab** and start typing a title or app
-name. Press `/` first to start with a number or punctuation. For example,
+name. Press `/` first to start with a number. For example,
 type `editor notes` to find a document called *Notes* in *Editor*. Each
 word can match a different part of the title, class, app ID or instance.
 Matching ignores case. The same search works in **App Windows** while
 you hold **Super**.
+
+Type `"sales report" -draft` to keep the words together in one field
+and skip drafts. Use `title:`, `class:` or `instance:` to check only
+that field. For example, `class:editor -title:notes` excludes notes
+from editor windows. Chinese forms work too, such as `标题：“工作报告” -草稿`.
+Start directly with a quote or minus sign. Until a quote is closed or
+a missing field value is supplied, releasing the modifier cancels the
+switch. If a window stops matching before you release the modifier,
+focus stays put. Edit the query to refresh the results.
+
+The [launcher's Windows scope](launcher.md#narrow-a-window-search) also
+supports workspace, display and state filters.
 
 The header shows your query and the number of matches. On longer lists
 the counter shows the visible range within the matches. The switcher keeps

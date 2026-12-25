@@ -69,6 +69,9 @@ monorepo use independent Semantic Versions.
 
 ### Window navigation and workspaces
 
+- Press **Ctrl+Enter** while searching in **Alt+O** to focus the first
+  matching window on the highlighted workspace, even if minimized.
+  Plain **Enter** still opens the workspace without restoring windows.
 - Type a window title or application name in **Alt+O** to highlight
   workspaces where it appears. **Tab** cycles through matches. **Esc**
   restores the previous selection without changing your workspace.
@@ -172,6 +175,10 @@ monorepo use independent Semantic Versions.
 
 ### Launcher and shell search
 
+- Try `title:"sales report" -draft` in **Alt+Tab**, **Alt+E**, **Alt+O**
+  or the Windows scope of **Alt+R**. Quotes match a phrase within a
+  single field. A minus sign excludes a term or field, including launcher
+  filters such as `-is:minimized`.
 - Pin an application with **Ctrl+P** or a right-click in **Alt+R**.
   Reopen the launcher to see pinned apps first, or search with `pinned:`.
 - Hold **Alt** after **Alt+Tab** and type to find windows by title or app.
