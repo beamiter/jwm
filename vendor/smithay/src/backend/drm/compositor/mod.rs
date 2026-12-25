@@ -2313,6 +2313,21 @@ where
                     let primary_plane_state = next_frame_state.plane_state_mut(self.surface.plane()).unwrap();
                     let config = primary_plane_state.config.as_mut().unwrap();
 
+                    if render_output_result.damage.is_some() {
+                        if let (ScanoutBuffer::Swapchain(slot), DrmFramebuffer::Exporter(fb)) =
+                            (&config.buffer.buffer, &*config.buffer.fb.0)
+                        {
+                            if let Err(err) = self.framebuffer_exporter.finish_frame(
+                                slot,
+                                fb,
+                                &render_output_result.sync,
+                            ) {
+                                self.swapchain.reset_buffers();
+                                return Err(FrameError::FramebufferExport(err).into());
+                            }
+                        }
+                    }
+
                     if !had_direct_scan_out {
                         if let Some(render_damage) = render_output_result.damage {
                             trace!("rendering damage: {:?}", render_damage);

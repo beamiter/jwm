@@ -9,7 +9,10 @@ use std::{
 #[cfg(feature = "wayland_frontend")]
 use wayland_server::protocol::wl_buffer::WlBuffer;
 
-use crate::backend::{allocator::Buffer, renderer::element::UnderlyingStorage};
+use crate::backend::{
+    allocator::Buffer,
+    renderer::{element::UnderlyingStorage, sync::SyncPoint},
+};
 
 use super::{DrmDeviceFd, Framebuffer};
 
@@ -59,6 +62,18 @@ where
         use_opaque: bool,
     ) -> Result<Option<Self::Framebuffer>, Self::Error>;
 
+    /// Finish a damaged swapchain image before it can be submitted.
+    /// Exporters that scan out the original storage need no extra work.
+    /// A separate scanout allocation must wait for `sync` before reading.
+    fn finish_frame(
+        &self,
+        _buffer: &B,
+        _framebuffer: &Self::Framebuffer,
+        _sync: &SyncPoint,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Test if the provided buffer is eligible for adding a framebuffer
     fn can_add_framebuffer(&self, buffer: &ExportBuffer<'_, B>) -> bool;
 }
@@ -80,6 +95,16 @@ where
     ) -> Result<Option<Self::Framebuffer>, Self::Error> {
         let guard = self.lock().unwrap();
         guard.add_framebuffer(drm, buffer, use_opaque)
+    }
+
+    #[inline]
+    fn finish_frame(
+        &self,
+        buffer: &B,
+        framebuffer: &Self::Framebuffer,
+        sync: &SyncPoint,
+    ) -> Result<(), Self::Error> {
+        self.lock().unwrap().finish_frame(buffer, framebuffer, sync)
     }
 
     #[inline]
@@ -105,6 +130,16 @@ where
         use_opaque: bool,
     ) -> Result<Option<Self::Framebuffer>, Self::Error> {
         self.borrow().add_framebuffer(drm, buffer, use_opaque)
+    }
+
+    #[inline]
+    fn finish_frame(
+        &self,
+        buffer: &B,
+        framebuffer: &Self::Framebuffer,
+        sync: &SyncPoint,
+    ) -> Result<(), Self::Error> {
+        self.borrow().finish_frame(buffer, framebuffer, sync)
     }
 
     #[inline]

@@ -6,6 +6,23 @@ License: MIT, preserved in LICENSE.txt. Package version is unchanged. This tree 
 
 `JWM_BACKPORT.patch` is the complete difference from the base revision (`git diff d33a9c98..` of the vendored tree, excluding these two notes). Applying it to a pristine checkout of the base reproduces this directory.
 
+## Local cross-device framebuffer completion hook (2026-12-25)
+
+`ExportFramebuffer::finish_frame` runs after rendering a damaged primary
+swapchain image and before submitting its associated DRM framebuffer. It
+receives that slot's buffer, the exact exported framebuffer and the render
+fence. The default implementation succeeds without extra work. The shared
+exporter wrappers forward the hook to their underlying exporter. An export
+failure resets the swapchain buffers and aborts the frame.
+
+JWM uses this hook when a secondary GPU cannot import a render GPU's
+linear DMA-BUF through PRIME. Its exporter waits for the producer fence
+before copying the rendered rows into that framebuffer's local scanout
+storage. Directly imported storage needs no copy. The
+[two-GPU virtual KMS test](../../docs/wayland/virtual-kms.md#two-virtual-gpus)
+checks the two devices' pixels, mode changes, VT recovery and independent
+page-flip counters.
+
 ## Local libinput readiness fix (2026-12-24)
 
 The calloop source checks for queued libinput events before sleeping.
