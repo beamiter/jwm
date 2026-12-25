@@ -7,7 +7,6 @@ use std::path::PathBuf;
 pub(super) struct Card {
     pub(super) path: PathBuf,
     pub(super) manager: KmsOutputManager,
-    pub(super) exporter: ScanoutExporter,
     pub(super) token: Option<RegistrationToken>,
     pub(super) monotonic: bool,
 }
@@ -128,7 +127,6 @@ impl KmsState {
                 }
             };
             let opened = (|| -> Result<_, KmsInitError> {
-                use smithay::backend::allocator::Modifier;
                 use smithay::reexports::drm::{Device as _, DriverCapability};
                 let fd = DrmDeviceFd::new(fd.clone());
                 let (drm, notifier) =
@@ -141,36 +139,31 @@ impl KmsState {
                 let monotonic = drm
                     .get_driver_capability(DriverCapability::MonotonicTimestamp)
                     .is_ok_and(|value| value != 0);
-                // Render into a local linear buffer. The scanout GPU imports
-                // the foreign DMA-BUF through its GBM framebuffer exporter.
-                let gbm = GbmDevice::new(fd).map_err(KmsInitError::GbmInit)?;
-                let allocator = GbmAllocator::new(
-                    handle.borrow().gbm.clone(),
-                    GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT | GbmBufferFlags::LINEAR,
-                );
-                let exporter = ScanoutExporter::secondary(gbm.clone());
+                // Direct PRIME import only needs the DRM file. A secondary
+                // GBM driver is optional and enables the local copy fallback.
+                let gbm = GbmDevice::new(fd).ok();
+                let allocator = ScanoutAllocator::Secondary(handle.borrow().gbm.clone());
+                let exporter = ScanoutExporter::Prime(gbm.clone());
                 let formats: FormatSet = handle
                     .borrow()
                     .renderer
                     .egl_context()
                     .dmabuf_render_formats()
                     .iter()
-                    .filter(|f| matches!(f.modifier, Modifier::Linear | Modifier::Invalid))
                     .copied()
                     .collect();
                 let manager = DrmOutputManager::new(
                     drm,
                     allocator,
-                    exporter.clone(),
-                    Some(gbm),
-                    [Fourcc::Argb8888, Fourcc::Xrgb8888].into_iter(),
+                    exporter,
+                    gbm,
+                    kms_scanout::COLOR_FORMATS.into_iter(),
                     formats,
                 );
                 let token = register(handle, id, notifier, event_loop)?;
                 Ok((
                     Card {
                         manager,
-                        exporter,
                         path: path.clone(),
                         token: Some(token),
                         monotonic,

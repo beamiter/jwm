@@ -47,6 +47,7 @@ static SERIAL_COUNTER: AtomicU32 = AtomicU32::new(1);
 struct OutputAdaptiveSync {
     fixed_rate: AtomicBool,
     enabled: AtomicBool,
+    override_confirmed: AtomicBool,
 }
 
 #[cfg(any(test, feature = "backend-wayland-udev"))]
@@ -56,6 +57,7 @@ pub(crate) fn init_adaptive_sync(output: &Output, fixed_rate: bool, enabled: boo
         .insert_if_missing_threadsafe(|| OutputAdaptiveSync {
             fixed_rate: AtomicBool::new(fixed_rate),
             enabled: AtomicBool::new(enabled),
+            override_confirmed: AtomicBool::new(false),
         });
 }
 
@@ -65,15 +67,23 @@ pub(crate) fn init_adaptive_sync(output: &Output, fixed_rate: bool, enabled: boo
 pub(crate) fn update_fixed_rate_probe(output: &Output, fixed_rate: bool) {
     if let Some(sync) = output.user_data().get::<OutputAdaptiveSync>() {
         sync.fixed_rate.store(fixed_rate, Ordering::Release);
+        sync.override_confirmed.store(false, Ordering::Release);
     }
 }
 
 #[cfg(any(test, feature = "backend-wayland-udev"))]
-pub(crate) fn update_adaptive_sync(output: &Output, enabled: bool) -> bool {
+pub(crate) fn update_adaptive_sync(
+    output: &Output,
+    enabled: bool,
+    override_confirmed: bool,
+) -> bool {
     output
         .user_data()
         .get::<OutputAdaptiveSync>()
         .is_some_and(|sync| {
+            // Eligibility can change without any change to the wire value.
+            sync.override_confirmed
+                .store(override_confirmed, Ordering::Release);
             sync.enabled.load(Ordering::Acquire) != enabled
                 && sync.enabled.swap(enabled, Ordering::AcqRel) != enabled
         })
@@ -950,9 +960,7 @@ pub(crate) fn proposed_output_framebuffer_size(
     Ok((width, height))
 }
 
-/// wlr-randr echoes every head's disabled state even for a position-only
-/// operation. Only a verified fixed-rate connector can satisfy that request
-/// without owning a VRR transition or overriding automatic fullscreen policy.
+/// A disabled echo on fixed-rate hardware needs no policy check at Apply.
 fn adaptive_sync_request_supported(output: &Output, request: Option<bool>) -> bool {
     match request {
         None => true,
@@ -964,6 +972,25 @@ fn adaptive_sync_request_supported(output: &Output, request: Option<bool>) -> bo
                 sync.fixed_rate.load(Ordering::Acquire) && !sync.enabled.load(Ordering::Acquire)
             }),
     }
+}
+
+/// wlr-randr v4 sends adaptive sync even on a position-only edit. A
+/// switchable panel may echo an explicit and confirmed setting while keeping
+/// its current mode. An automatic fullscreen decision cannot be pinned here.
+fn echoes_vrr_override(output: &Output, requested: bool, mode: Option<(i32, i32, i32)>) -> bool {
+    output.current_mode().is_some_and(|current| {
+        mode.is_none_or(|(w, h, refresh)| {
+            current.size.w == w
+                && current.size.h == h
+                && (refresh == 0 || current.refresh == refresh)
+        })
+    }) && output
+        .user_data()
+        .get::<OutputAdaptiveSync>()
+        .is_some_and(|sync| {
+            sync.override_confirmed.load(Ordering::Acquire)
+                && sync.enabled.load(Ordering::Acquire) == requested
+        })
 }
 
 /// Validate the pending configuration against live outputs and lower it into a
@@ -1066,12 +1093,14 @@ fn build_changes(
             }
         }
 
-        if !adaptive_sync_request_supported(output, pending.adaptive_sync) {
-            let requested = if pending.adaptive_sync == Some(true) {
-                "enabled"
-            } else {
-                "disabled"
-            };
+        let override_echo = pending
+            .adaptive_sync
+            .filter(|&value| !adaptive_sync_request_supported(output, Some(value)));
+        if let Some(value) = override_echo
+            && (state.soft_disabled_outputs.contains(&name)
+                || !echoes_vrr_override(output, value, requested_mode))
+        {
+            let requested = if value { "enabled" } else { "disabled" };
             return Err(OutputConfigValidationError::field(
                 &name,
                 "adaptive_sync",
@@ -1120,12 +1149,12 @@ fn build_changes(
             // With the gate closed, the only accepted mode is an echo
             // of the current one. KMS treats every Some as a modeset
             // request, so leave the hardware mode untouched on Apply.
-            mode: requested_mode.filter(|_| allow_modeset),
+            mode: requested_mode.filter(|_| allow_modeset && override_echo.is_none()),
             position: pending.position,
             transform: pending.transform,
             scale: pending.scale,
-            // A permitted explicit value was a verified no-op above.
-            adaptive_sync: None,
+            // Retain the expected no-op so Apply can recheck the override.
+            adaptive_sync: override_echo,
         });
     }
 
@@ -1145,6 +1174,17 @@ fn build_changes(
             scale: None,
             adaptive_sync: None,
         });
+    }
+
+    // A second entry for the same head must not smuggle in a modeset or
+    // disable after the first entry passed as an unchanged VRR override.
+    for echo in changes.iter().filter(|c| c.adaptive_sync.is_some()) {
+        if changes.iter().filter(|c| c.name == echo.name).count() != 1 {
+            return Err(OutputConfigValidationError::for_output(
+                &echo.name,
+                "duplicate head in adaptive sync configuration",
+            ));
+        }
     }
 
     if !output_config_leaves_enabled_output(
@@ -2208,9 +2248,17 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(sync_values(&initial), vec![1]);
-        assert!(!super::update_adaptive_sync(&client.state.outputs[0], true));
+        assert!(!super::update_adaptive_sync(
+            &client.state.outputs[0],
+            true,
+            false
+        ));
         assert!(!refresh(&client, &management));
-        assert!(super::update_adaptive_sync(&client.state.outputs[0], false));
+        assert!(super::update_adaptive_sync(
+            &client.state.outputs[0],
+            false,
+            false
+        ));
         assert!(refresh(&client, &management));
         let changed = client.roundtrip();
         assert_eq!(sync_values(&changed), vec![0]);
@@ -2222,7 +2270,7 @@ mod tests {
     }
 
     #[test]
-    fn wlr_randr_v4_can_echo_disabled_on_fixed_rate_outputs_only() {
+    fn wlr_randr_v4_requires_fixed_rate_for_disabled_echo_without_override() {
         for (fixed_rate, requested, response) in [
             (true, 0, CONFIGURATION_SUCCEEDED),
             (true, 1, CONFIGURATION_FAILED),
@@ -2253,6 +2301,80 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_override_echo_is_checked_in_test_and_carried_to_apply() {
+        for enabled in [false, true] {
+            let (mut client, _management, manager) = bound_manager(&["WIRE-1"]);
+            let output = client.state.outputs[0].clone();
+            super::init_adaptive_sync(&output, false, enabled);
+            let initial = client.roundtrip();
+            let head = announced_heads(&initial, manager)[0];
+            let serial = done_serial(&initial, manager).unwrap();
+            assert!(!super::update_adaptive_sync(&output, enabled, true));
+            for (value, refresh, valid) in [
+                (enabled, 60_000, true),
+                (!enabled, 60_000, false),
+                (enabled, 59_940, false),
+            ] {
+                for action in [CONFIGURATION_TEST, CONFIGURATION_APPLY] {
+                    let config = client.new_id();
+                    let pending = client.new_id();
+                    client.request(
+                        manager,
+                        MANAGER_CREATE_CONFIGURATION,
+                        &words(&[config, serial]),
+                    );
+                    client.request(config, CONFIGURATION_ENABLE_HEAD, &words(&[pending, head]));
+                    client.request(
+                        pending,
+                        CONFIG_HEAD_SET_CUSTOM_MODE,
+                        &words(&[1920, 1080, refresh]),
+                    );
+                    client.request(pending, CONFIG_HEAD_SET_SCALE, &words(&[320]));
+                    client.request(
+                        pending,
+                        CONFIG_HEAD_SET_ADAPTIVE_SYNC,
+                        &words(&[value as u32]),
+                    );
+                    client.request(config, action, &[]);
+                    let reply = client.roundtrip();
+                    if valid && action == CONFIGURATION_APPLY {
+                        assert!(opcodes(&reply, config).is_empty());
+                        let event = client.state.pending_events.lock().unwrap().pop_front();
+                        let Some(BackendEvent::OutputConfigure { changes }) = event else {
+                            panic!("missing checked override");
+                        };
+                        assert_eq!(changes[0].adaptive_sync, Some(value));
+                        assert_eq!(changes[0].mode, None);
+                        assert_eq!(changes[0].scale, Some(1.25));
+                        client
+                            .state
+                            .pending_output_acks
+                            .pop_front()
+                            .unwrap()
+                            .complete(true);
+                        assert_eq!(
+                            opcodes(&client.roundtrip(), config),
+                            [CONFIGURATION_SUCCEEDED]
+                        );
+                    } else {
+                        let expected = if valid {
+                            CONFIGURATION_SUCCEEDED
+                        } else {
+                            CONFIGURATION_FAILED
+                        };
+                        assert_eq!(opcodes(&reply, config), [expected]);
+                    }
+                    assert!(client.state.pending_events.lock().unwrap().is_empty());
+                    assert!(client.state.pending_output_acks.is_empty());
+                }
+            }
+            // Auto can inherit the same value without a wire event.
+            assert!(!super::update_adaptive_sync(&output, enabled, false));
+            assert!(!super::echoes_vrr_override(&output, enabled, None));
+        }
+    }
+
+    #[test]
     fn a_retained_head_rechecks_fixed_rate_without_fabricating_a_flip() {
         let output = test_output("DP-1");
         super::init_adaptive_sync(&output, true, false);
@@ -2260,16 +2382,16 @@ mod tests {
         super::update_fixed_rate_probe(&output, false);
         assert!(!adaptive_sync_request_supported(&output, Some(false)));
         assert!(!HeadSnapshot::capture(&output, false).adaptive_sync);
-        assert!(super::update_adaptive_sync(&output, true));
+        assert!(super::update_adaptive_sync(&output, true, false));
         super::update_fixed_rate_probe(&output, true);
         assert!(HeadSnapshot::capture(&output, false).adaptive_sync);
         assert!(!adaptive_sync_request_supported(&output, Some(false)));
-        assert!(super::update_adaptive_sync(&output, false));
+        assert!(super::update_adaptive_sync(&output, false, false));
         assert!(adaptive_sync_request_supported(&output, Some(false)));
     }
 
     #[test]
-    fn adaptive_sync_only_allows_a_proven_fixed_rate_echo() {
+    fn only_fixed_rate_echoes_can_skip_override_validation() {
         for (fixed_rate, enabled) in [(true, false), (true, true), (false, true), (false, false)] {
             let output = test_output("DP-1");
             assert!(adaptive_sync_request_supported(&output, None));

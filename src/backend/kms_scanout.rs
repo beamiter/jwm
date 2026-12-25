@@ -1,10 +1,13 @@
-//! A swapchain image belongs to the render GPU. Prefer PRIME import on a
-//! second card. If it cannot import the image, pair this specific slot with
-//! a scanout-local buffer that lives until its framebuffer is released.
+//! Each secondary CRTC negotiates its own swapchain. Try PRIME without
+//! allocating or mapping storage on the scanout GPU. Only a rejected
+//! configuration may use scanout-local, 8-bit CPU copies.
 use super::{DrmDeviceFd, Fourcc, GbmBufferFlags, GbmDevice, NodeFilter};
+use crate::backend::api::ScanoutBufferPath;
 use crate::sync_ext::MutexExt;
 use smithay::backend::{
-    allocator::{Buffer, Format, gbm::GbmBuffer},
+    allocator::{
+        Allocator, Buffer, Format, Modifier, dmabuf::AsDmabuf, format::get_opaque, gbm::GbmBuffer,
+    },
     drm::{
         Framebuffer,
         exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter},
@@ -13,59 +16,168 @@ use smithay::backend::{
     renderer::sync::SyncPoint,
 };
 use smithay::reexports::drm::control::framebuffer;
-use std::{cell::Cell, io, rc::Rc, sync::Mutex};
+use std::{io, sync::Mutex};
+
+#[path = "kms_prime.rs"]
+mod prime;
+use prime::PrimeFramebuffer;
+
+pub(super) const COLOR_FORMATS: [Fourcc; 4] = [
+    Fourcc::Argb2101010,
+    Fourcc::Xrgb2101010,
+    Fourcc::Argb8888,
+    Fourcc::Xrgb8888,
+];
 
 #[derive(Debug, Clone)]
-pub(super) struct ScanoutExporter {
-    direct: GbmFramebufferExporter<DrmDeviceFd>,
-    secondary: Option<GbmDevice<DrmDeviceFd>>,
-    copying: Rc<Cell<bool>>,
+pub(super) enum ScanoutAllocator {
+    Local(super::GbmAllocator<DrmDeviceFd>),
+    Secondary(GbmDevice<DrmDeviceFd>),
+}
+
+impl Allocator for ScanoutAllocator {
+    type Buffer = GbmBuffer;
+    type Error = io::Error;
+
+    fn create_buffer(
+        &mut self,
+        width: u32,
+        height: u32,
+        code: Fourcc,
+        modifiers: &[Modifier],
+    ) -> io::Result<GbmBuffer> {
+        let gbm = match self {
+            Self::Local(allocator) => {
+                return allocator.create_buffer(width, height, code, modifiers);
+            }
+            Self::Secondary(gbm) => gbm,
+        };
+        // Pin every slot to the layout that passed this CRTC's KMS test.
+        // Never let an implicit driver choice create a foreign tiled image.
+        let &[modifier] = modifiers else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected one PRIME layout",
+            ));
+        };
+        if modifier != Modifier::Invalid {
+            match gbm.create_buffer_object_with_modifiers(
+                width,
+                height,
+                code,
+                std::iter::once(modifier),
+            ) {
+                Ok(bo) if bo.modifier() == modifier => return Ok(GbmBuffer::from_bo(bo, false)),
+                Err(err) if modifier != Modifier::Linear => return Err(err),
+                Ok(_) if modifier != Modifier::Linear => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "GBM ignored the requested PRIME layout",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let bo = gbm.create_buffer_object(
+            width,
+            height,
+            code,
+            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT | GbmBufferFlags::LINEAR,
+        )?;
+        Ok(GbmBuffer::from_bo(bo, true))
+    }
+}
+
+// The intersection advertised by EGL and KMS does not guarantee PRIME
+// import or a successful plane test. Try every explicit layout before
+// falling back to forced-linear storage for the same color depth.
+fn secondary_layouts(mut layouts: Vec<Modifier>, copy: bool) -> Vec<Vec<Modifier>> {
+    if copy {
+        layouts.retain(|m| matches!(m, Modifier::Linear | Modifier::Invalid));
+    }
+    layouts.sort_by_key(|m| match m {
+        Modifier::Invalid => 2,
+        Modifier::Linear => 1,
+        _ => 0,
+    });
+    layouts.into_iter().map(|layout| vec![layout]).collect()
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum ScanoutExporter {
+    Local(GbmFramebufferExporter<DrmDeviceFd>),
+    Prime(Option<GbmDevice<DrmDeviceFd>>),
+    Copy(GbmDevice<DrmDeviceFd>),
 }
 
 impl ScanoutExporter {
-    pub(super) fn path(&self) -> crate::backend::api::ScanoutBufferPath {
-        use crate::backend::api::ScanoutBufferPath;
-        if self.secondary.is_none() {
-            ScanoutBufferPath::Local
-        } else if self.copying.get() {
-            ScanoutBufferPath::CpuCopy
-        } else {
-            ScanoutBufferPath::Prime
-        }
-    }
-
     pub(super) fn local(gbm: GbmDevice<DrmDeviceFd>, filter: NodeFilter) -> Self {
-        Self {
-            direct: GbmFramebufferExporter::new(gbm, filter),
-            secondary: None,
-            copying: Rc::default(),
-        }
-    }
-
-    pub(super) fn secondary(gbm: GbmDevice<DrmDeviceFd>) -> Self {
-        Self {
-            secondary: Some(gbm.clone()),
-            ..Self::local(gbm, NodeFilter::None)
-        }
+        Self::Local(GbmFramebufferExporter::new(gbm, filter))
     }
 }
 
 #[derive(Debug)]
-pub(super) struct ScanoutFramebuffer {
-    // DRM must release the framebuffer before dropping its backing storage.
-    fb: GbmFramebuffer,
-    local: Option<Mutex<GbmBuffer>>,
+pub(super) enum ScanoutFramebuffer {
+    Local(GbmFramebuffer),
+    Prime(PrimeFramebuffer),
+    Copy {
+        // Release the framebuffer before dropping its backing storage.
+        fb: GbmFramebuffer,
+        local: Mutex<GbmBuffer>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Storage {
+    pub(super) path: ScanoutBufferPath,
+    pub(super) format: Format,
+}
+
+impl Storage {
+    pub(super) fn verified_prime_10bit(self, allocated: Fourcc) -> bool {
+        self.path == ScanoutBufferPath::Prime
+            && matches!(allocated, Fourcc::Argb2101010 | Fourcc::Xrgb2101010)
+            && (self.format.code == allocated || get_opaque(allocated) == Some(self.format.code))
+    }
+
+    pub(super) fn fourcc(self) -> String {
+        String::from_utf8_lossy(&(self.format.code as u32).to_le_bytes()).into_owned()
+    }
+
+    pub(super) fn modifier(self) -> Option<u64> {
+        (self.format.modifier != Modifier::Invalid).then(|| self.format.modifier.into())
+    }
+}
+
+impl ScanoutFramebuffer {
+    pub(super) fn storage(&self) -> Storage {
+        let path = match self {
+            Self::Local(_) => ScanoutBufferPath::Local,
+            Self::Prime(_) => ScanoutBufferPath::Prime,
+            Self::Copy { .. } => ScanoutBufferPath::CpuCopy,
+        };
+        Storage {
+            path,
+            format: self.format(),
+        }
+    }
 }
 
 impl AsRef<framebuffer::Handle> for ScanoutFramebuffer {
     fn as_ref(&self) -> &framebuffer::Handle {
-        self.fb.as_ref()
+        match self {
+            Self::Local(fb) | Self::Copy { fb, .. } => fb.as_ref(),
+            Self::Prime(fb) => &fb.handle,
+        }
     }
 }
 
 impl Framebuffer for ScanoutFramebuffer {
     fn format(&self) -> Format {
-        self.fb.format()
+        match self {
+            Self::Local(fb) | Self::Copy { fb, .. } => fb.format(),
+            Self::Prime(fb) => fb.format,
+        }
     }
 }
 
@@ -74,7 +186,25 @@ impl ExportFramebuffer<GbmBuffer> for ScanoutExporter {
     type Error = io::Error;
 
     fn can_add_framebuffer(&self, buffer: &ExportBuffer<'_, GbmBuffer>) -> bool {
-        self.direct.can_add_framebuffer(buffer)
+        match self {
+            Self::Local(exporter) => exporter.can_add_framebuffer(buffer),
+            _ => matches!(buffer, ExportBuffer::Allocator(_)),
+        }
+    }
+
+    fn swapchain_modifier_sets(&self, layouts: Vec<Modifier>) -> Vec<Vec<Modifier>> {
+        match self {
+            Self::Local(_) => vec![layouts],
+            Self::Prime(_) => secondary_layouts(layouts, false),
+            Self::Copy(_) => secondary_layouts(layouts, true),
+        }
+    }
+
+    fn swapchain_fallback(&self) -> Option<Self> {
+        match self {
+            Self::Prime(Some(gbm)) => Some(Self::Copy(gbm.clone())),
+            _ => None,
+        }
     }
 
     fn add_framebuffer(
@@ -83,29 +213,29 @@ impl ExportFramebuffer<GbmBuffer> for ScanoutExporter {
         buffer: ExportBuffer<'_, GbmBuffer>,
         use_opaque: bool,
     ) -> io::Result<Option<Self::Framebuffer>> {
-        let direct = |buffer| {
-            self.direct
-                .add_framebuffer(drm, buffer, use_opaque)
-                .map(|fb| fb.map(|fb| ScanoutFramebuffer { fb, local: None }))
-                .map_err(io::Error::other)
+        let gbm = match self {
+            Self::Local(exporter) => {
+                return exporter
+                    .add_framebuffer(drm, buffer, use_opaque)
+                    .map(|fb| fb.map(ScanoutFramebuffer::Local))
+                    .map_err(io::Error::other);
+            }
+            Self::Prime(_) => {
+                let ExportBuffer::Allocator(source) = buffer else {
+                    return Ok(None);
+                };
+                let image = source.export().map_err(io::Error::other)?;
+                return PrimeFramebuffer::new(drm, &image, use_opaque)
+                    .map(|fb| Some(ScanoutFramebuffer::Prime(fb)));
+            }
+            Self::Copy(gbm) => gbm,
         };
-        let (Some(gbm), ExportBuffer::Allocator(source)) = (&self.secondary, &buffer) else {
-            return direct(buffer);
+        let ExportBuffer::Allocator(source) = buffer else {
+            return Ok(None);
         };
         let format = source.format().code;
         if !matches!(format, Fourcc::Argb8888 | Fourcc::Xrgb8888) {
-            return direct(buffer);
-        }
-        if !self.copying.get() {
-            match direct(ExportBuffer::Allocator(source)) {
-                Ok(fb) => return Ok(fb),
-                Err(error) => {
-                    log::info!(
-                        "[kms] secondary PRIME import failed, copying into local scanout buffers: {error}"
-                    );
-                    self.copying.set(true);
-                }
-            }
+            return Ok(None);
         }
         let bo = gbm.create_buffer_object(
             source.width(),
@@ -115,9 +245,9 @@ impl ExportFramebuffer<GbmBuffer> for ScanoutExporter {
         )?;
         let local = GbmBuffer::from_bo(bo, true);
         let fb = framebuffer_from_bo(drm, &local, use_opaque).map_err(io::Error::other)?;
-        Ok(Some(ScanoutFramebuffer {
+        Ok(Some(ScanoutFramebuffer::Copy {
             fb,
-            local: Some(Mutex::new(local)),
+            local: Mutex::new(local),
         }))
     }
 
@@ -127,7 +257,7 @@ impl ExportFramebuffer<GbmBuffer> for ScanoutExporter {
         fb: &Self::Framebuffer,
         sync: &SyncPoint,
     ) -> io::Result<()> {
-        let Some(local) = &fb.local else {
+        let ScanoutFramebuffer::Copy { local, .. } = fb else {
             return Ok(());
         };
         // Map only after the producer fence. GBM handles cache maintenance
@@ -186,7 +316,54 @@ fn copy_rows(
 
 #[cfg(test)]
 mod tests {
-    use super::copy_rows;
+    use super::*;
+
+    #[test]
+    fn explicit_prime_layouts_get_independent_trials_before_linear_and_copy() {
+        use Modifier::{Generic_16_16_tile, Invalid, Linear};
+        let shared = vec![Invalid, Linear, Generic_16_16_tile];
+        assert_eq!(
+            secondary_layouts(shared.clone(), false),
+            [vec![Generic_16_16_tile], vec![Linear], vec![Invalid]]
+        );
+        assert_eq!(
+            secondary_layouts(shared, true),
+            [vec![Linear], vec![Invalid]]
+        );
+        assert!(secondary_layouts(vec![Generic_16_16_tile], true).is_empty());
+        assert_eq!(
+            &COLOR_FORMATS[..2],
+            &[Fourcc::Argb2101010, Fourcc::Xrgb2101010]
+        );
+    }
+
+    #[test]
+    fn hdr_proof_tracks_the_committed_prime_format_and_channel_order() {
+        use Fourcc::{Argb2101010, Xbgr2101010, Xrgb8888, Xrgb2101010};
+        use ScanoutBufferPath::{CpuCopy, Local, Prime};
+        let storage = |path, code| Storage {
+            path,
+            format: Format {
+                code,
+                modifier: Modifier::Linear,
+            },
+        };
+        let opaque = storage(Prime, Xrgb2101010);
+        assert_eq!(opaque.fourcc(), "XR30");
+        assert_eq!(opaque.modifier(), Some(0));
+        assert!(opaque.verified_prime_10bit(Argb2101010));
+        assert!(opaque.verified_prime_10bit(Xrgb2101010));
+        assert!(!opaque.verified_prime_10bit(Xrgb8888));
+        assert!(!storage(Prime, Xrgb8888).verified_prime_10bit(Xrgb8888));
+        assert!(!storage(Prime, Xbgr2101010).verified_prime_10bit(Argb2101010));
+        for path in [Local, CpuCopy] {
+            assert!(!storage(path, Xrgb2101010).verified_prime_10bit(Xrgb2101010));
+        }
+        let mut implicit = storage(Prime, Argb2101010);
+        implicit.format.modifier = Modifier::Invalid;
+        assert!(implicit.verified_prime_10bit(Argb2101010));
+        assert_eq!(implicit.modifier(), None);
+    }
 
     #[test]
     fn scanout_copy_respects_both_pitches_and_ignores_padding() {

@@ -564,7 +564,7 @@ pub struct DirectScanoutStatus {
     pub kms_outputs: Vec<DirectScanoutOutputStatus>,
 }
 
-/// Allocation strategy for new compositor buffers on this DRM card.
+/// Storage of the output's current compositor framebuffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanoutBufferPath {
@@ -582,6 +582,12 @@ pub struct PresentationTimingOutputStatus {
     pub scanout_device: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanout_buffer_path: Option<ScanoutBufferPath>,
+    /// DRM fourcc on the primary plane, including any opaque substitution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanout_fourcc: Option<String>,
+    /// Explicit DRM framebuffer modifier. Implicit layouts omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanout_modifier: Option<u64>,
     /// Changes on topology replacement, including reuse of a connector name.
     #[serde(default)]
     pub output_generation: u64,

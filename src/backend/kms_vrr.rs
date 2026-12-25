@@ -63,8 +63,11 @@ pub(super) struct VrrApplyRecord {
     attempt: Option<bool>,
     rejected: bool,
     applied: bool,
-    /// A real framebuffer is still needed, even on a static desktop.
-    pub(super) changing: bool,
+    /// Value to restore if the pending synchronous submission is rejected.
+    change_from: Option<bool>,
+    /// One extra synchronous submission on a quiet desktop after a missed
+    /// read. A permanently unreadable property must not drive a repaint loop.
+    retry_readback: bool,
     /// Read back after a mode change, failed read or ownership change
     /// without repeatedly forcing repaints.
     verify: bool,
@@ -92,7 +95,31 @@ impl VrrApplyRecord {
 
     /// Only a confirmed "off" can justify a fixed wp_presentation period.
     pub(super) fn confirmed_fixed(&self) -> bool {
-        !self.applied && !self.changing && !self.verify
+        !self.applied && !self.verify
+    }
+
+    /// A nominal refresh period is not a deadline on an adaptive head.
+    pub(super) fn confirmed_adaptive(&self) -> bool {
+        self.applied && !self.verify
+    }
+
+    pub(super) fn needs_frame(&self) -> bool {
+        self.change_from.is_some() || self.retry_readback
+    }
+
+    /// An output-management echo can only preserve an explicit override
+    /// already observed on this CRTC, never freeze an automatic decision.
+    pub(super) fn confirmed_override(
+        &self,
+        requested: Option<bool>,
+        supported: bool,
+        active: bool,
+    ) -> Option<bool> {
+        requested.filter(|&value| {
+            self.applied == value
+                && self.control_status(requested, supported, active).state
+                    == VrrControlState::Confirmed
+        })
     }
 
     /// The render loop owns the DRM transaction. A new policy can arrive
@@ -108,6 +135,11 @@ impl VrrApplyRecord {
         // Still let the user remove an override carried into that state.
         if !supported && (requested.is_some() || current.is_none()) {
             return Err("VRR is unsupported on this output, or cannot change without a modeset");
+        }
+        // Reissuing a command can also recover an exhausted readback retry
+        // without another TEST_ONLY submission for the same staged value.
+        if supported && self.verify && self.change_from.is_none() {
+            self.retry_readback = true;
         }
         let mismatch = !self.verify && self.attempt.is_some_and(|want| want != self.applied);
         if requested != *current || self.rejected || mismatch {
@@ -132,7 +164,7 @@ impl VrrApplyRecord {
             VrrControlState::AwaitingFrame
         } else if self.rejected {
             VrrControlState::Rejected
-        } else if self.changing {
+        } else if self.change_from.is_some() {
             VrrControlState::AwaitingFlip
         } else if self.verify {
             VrrControlState::AwaitingReadback
@@ -152,12 +184,24 @@ impl VrrApplyRecord {
         self.attempt != Some(want)
     }
 
-    pub(super) fn record(&mut self, want: bool, staged: bool) {
+    /// On success, pass the value Smithay held immediately before use_vrr.
+    /// A previous flip may have succeeded without a readable property. In
+    /// that case reverting to the last *observed* value is a real change.
+    pub(super) fn record(&mut self, want: bool, staged_from: Option<bool>) {
         self.attempt = Some(want);
-        self.rejected = !staged;
-        if staged {
-            self.changing = want != self.applied;
-            self.verify |= self.changing;
+        self.rejected = staged_from.is_none();
+        if let Some(previous) = staged_from {
+            // A completed read outranks a disagreeing cache. If the last
+            // read was missed and this reverses the pending bit, restore
+            // the previous bit on rejection without reporting it as seen.
+            let rollback = if self.verify && previous != want {
+                previous
+            } else {
+                self.applied
+            };
+            self.change_from = (previous != want || self.applied != want).then_some(rollback);
+            self.verify |= self.change_from.is_some();
+            self.retry_readback &= self.change_from.is_none();
         }
     }
 
@@ -173,24 +217,27 @@ impl VrrApplyRecord {
     /// CRTC or lost DRM master says nothing about driver support. Keep the
     /// failed attempt latched so the next identical frame does not retry it.
     pub(super) fn queue_rejected(&mut self, definitive: bool) -> Option<bool> {
-        if !definitive || !self.changing {
+        if !definitive {
             return None;
         }
-        self.changing = false;
+        let previous = self.change_from.take()?;
         self.rejected = true;
-        Some(self.applied)
+        Some(previous)
     }
 
-    /// A missing read retains the last observation and retries on the next
-    /// natural flip. Steady-state frames never need a property ioctl.
+    /// Only a missed read on a real change warrants an extra frame. Further
+    /// misses wait for natural flips. Steady-state frames avoid the ioctl.
     pub(super) fn presented(&mut self, matched: bool, read: impl FnOnce() -> Option<bool>) {
         if !matched || !self.verify {
             return;
         }
-        self.changing = false;
+        let changed = self.change_from.take().is_some();
+        self.retry_readback = false;
         if let Some(value) = read() {
             self.applied = value;
             self.verify = false;
+        } else {
+            self.retry_readback = changed;
         }
     }
 }
@@ -259,7 +306,7 @@ mod tests {
         assert_eq!(status.mode, VrrMode::On);
         assert_eq!(status.state, AwaitingFrame);
         assert_eq!(status.target_enabled, None);
-        vrr.record(true, true);
+        vrr.record(true, Some(false));
         assert_eq!(
             vrr.control_status(requested, true, true).state,
             AwaitingFlip
@@ -275,7 +322,7 @@ mod tests {
         assert_eq!(status.mode, VrrMode::Auto);
         assert_eq!(status.state, AwaitingFrame);
         assert!(vrr.should_attempt(false));
-        vrr.record(false, true);
+        vrr.record(false, Some(true));
         vrr.presented(true, || None);
         assert!(vrr.applied);
         assert_eq!(
@@ -298,21 +345,21 @@ mod tests {
             assert!(vrr.should_attempt(false));
         };
         retry(&mut vrr, &mut requested);
-        vrr.record(false, false);
+        vrr.record(false, None);
         assert!(!vrr.should_attempt(false));
         assert_eq!(vrr.control_status(requested, true, true).state, Rejected);
         retry(&mut vrr, &mut requested);
-        vrr.record(false, true);
+        vrr.record(false, Some(true));
         assert_eq!(vrr.queue_rejected(true), Some(true));
         assert_eq!(vrr.control_status(requested, true, true).state, Rejected);
         retry(&mut vrr, &mut requested);
-        vrr.record(false, true);
+        vrr.record(false, Some(true));
         vrr.request(&mut requested, VrrMode::Off, true).unwrap();
         assert!(!vrr.should_attempt(false));
         vrr.presented(true, || Some(true));
         assert_eq!(vrr.control_status(requested, true, true).state, Mismatch);
         retry(&mut vrr, &mut requested);
-        vrr.record(false, true);
+        vrr.record(false, Some(true));
         vrr.presented(true, || Some(false));
         assert_eq!(vrr.control_status(requested, true, true).state, Confirmed);
         vrr.request(&mut requested, VrrMode::Off, true).unwrap();
@@ -328,7 +375,7 @@ mod tests {
             assert_eq!(requested, None);
         }
         vrr.request(&mut requested, VrrMode::On, true).unwrap();
-        vrr.record(true, false);
+        vrr.record(true, None);
         assert!(vrr.request(&mut requested, VrrMode::Off, false).is_err());
         assert_eq!(requested, Some(true));
         assert_eq!(
@@ -344,15 +391,15 @@ mod tests {
     fn vrr_staging_and_stale_completions_never_announce_a_change() {
         for original in [false, true] {
             let mut status = VrrApplyRecord::new(original);
-            status.record(!original, true);
+            status.record(!original, Some(original));
             assert_eq!(status.applied, original);
-            assert!(status.changing);
+            assert!(status.needs_frame());
             status.presented(false, || panic!("stale, canceled or mismatched frame"));
             assert_eq!(status.applied, original);
-            assert!(status.changing);
+            assert!(status.needs_frame());
             status.presented(true, || Some(!original));
             assert_eq!(status.applied, !original);
-            assert!(!status.changing);
+            assert!(!status.needs_frame());
             status.presented(true, || panic!("no property query per frame"));
         }
     }
@@ -360,11 +407,11 @@ mod tests {
     #[test]
     fn vrr_test_success_does_not_override_real_driver_refusal() {
         let mut status = VrrApplyRecord::default();
-        status.record(true, true);
+        status.record(true, Some(false));
         assert_eq!(status.queue_rejected(false), None, "transient failure");
-        assert!(status.changing);
+        assert!(status.needs_frame());
         assert_eq!(status.queue_rejected(true), Some(false));
-        assert!(!status.changing);
+        assert!(!status.needs_frame());
         assert!(!status.should_attempt(true));
         assert_eq!(status.queue_rejected(true), None, "one rollback only");
         status.presented(true, || Some(false));
@@ -377,13 +424,13 @@ mod tests {
     fn vrr_change_on_one_output_never_promotes_another() {
         let mut fast = VrrApplyRecord::new(false);
         let mut slow = VrrApplyRecord::new(true);
-        fast.record(true, true);
-        slow.record(false, true);
+        fast.record(true, Some(false));
+        slow.record(false, Some(true));
         fast.presented(true, || Some(true));
         assert!(fast.applied);
-        assert!(slow.applied && slow.changing);
+        assert!(slow.applied && slow.needs_frame());
         slow.presented(true, || None);
-        assert!(slow.applied && !slow.changing);
+        assert!(slow.applied && slow.needs_frame());
         slow.presented(true, || Some(false));
         assert!(!slow.applied && fast.applied);
     }
@@ -391,14 +438,98 @@ mod tests {
     #[test]
     fn vrr_readback_wins_on_resume_even_if_smithay_cached_the_same_value() {
         let mut status = VrrApplyRecord::new(false);
-        status.record(false, true);
-        assert!(!status.changing);
+        status.record(false, Some(false));
+        assert!(!status.needs_frame());
         status.presented(true, || Some(true));
         assert!(status.applied);
         status = VrrApplyRecord::new(false);
         assert!(!status.applied && status.should_attempt(false));
-        status.record(false, true);
+        status.record(false, Some(false));
         status.presented(true, || Some(false));
         assert!(!status.applied);
+    }
+
+    #[test]
+    fn one_synchronous_retry_after_missed_readback_then_wait_for_a_flip_or_request() {
+        for old in [true, false] {
+            let mut vrr = VrrApplyRecord::new(old);
+            vrr.presented(true, || Some(old));
+            assert_eq!(vrr.confirmed_adaptive(), old);
+            assert_eq!(vrr.confirmed_fixed(), !old);
+            let mut requested = Some(!old);
+            vrr.record(!old, Some(old));
+            vrr.presented(true, || None);
+            assert!(vrr.needs_frame());
+            assert!(!vrr.confirmed_adaptive() && !vrr.confirmed_fixed());
+            assert_eq!(
+                vrr.control_status(requested, true, true).state,
+                VrrControlState::AwaitingReadback
+            );
+            vrr.presented(false, || panic!("other output or stale frame"));
+            assert!(vrr.needs_frame());
+            for _ in 0..3 {
+                vrr.presented(true, || None);
+                assert!(!vrr.needs_frame());
+                assert_eq!(vrr.applied, old);
+            }
+            let mode = VrrMode::from_override(requested);
+            vrr.request(&mut requested, mode, true).unwrap();
+            assert!(!vrr.should_attempt(!old));
+            assert!(vrr.needs_frame());
+            vrr.presented(true, || Some(!old));
+            assert!(!vrr.needs_frame());
+            assert_eq!(vrr.confirmed_adaptive(), !old);
+            assert_eq!(vrr.confirmed_fixed(), old);
+        }
+    }
+
+    #[test]
+    fn reversing_an_unobserved_flip_requires_a_commit_and_preserves_the_rollback_value() {
+        for old in [true, false] {
+            for read in [None, Some(old)] {
+                let mut vrr = VrrApplyRecord::new(old);
+                vrr.record(!old, Some(old));
+                vrr.presented(true, || read);
+                assert_eq!(vrr.applied, old);
+                vrr.record(old, Some(!old));
+                assert!(vrr.needs_frame());
+                assert_eq!(
+                    vrr.control_status(Some(old), true, true).state,
+                    VrrControlState::AwaitingFlip
+                );
+                let mut rejected = vrr;
+                assert_eq!(rejected.queue_rejected(true), Some(read.unwrap_or(!old)));
+                assert_eq!(rejected.applied, old);
+                assert_eq!(rejected.queue_rejected(true), None);
+                assert!(!rejected.needs_frame());
+                vrr.presented(true, || Some(old));
+                assert_eq!(
+                    vrr.control_status(Some(old), true, true).state,
+                    VrrControlState::Confirmed
+                );
+                assert!(!vrr.needs_frame());
+            }
+        }
+    }
+
+    #[test]
+    fn only_confirmed_active_overrides_can_be_echoed() {
+        for value in [true, false] {
+            let mut vrr = VrrApplyRecord::new(!value);
+            let mut policy = Some(value);
+            let echo = |vrr: &VrrApplyRecord| vrr.confirmed_override(Some(value), true, true);
+            assert_eq!(echo(&vrr), None);
+            vrr.record(value, Some(!value));
+            assert_eq!(echo(&vrr), None);
+            vrr.presented(true, || None);
+            assert_eq!(echo(&vrr), None);
+            vrr.presented(true, || Some(value));
+            assert_eq!(echo(&vrr), Some(value));
+            assert_eq!(vrr.confirmed_override(None, true, true), None);
+            assert_eq!(vrr.confirmed_override(policy, true, false), None);
+            assert_eq!(vrr.confirmed_override(policy, false, true), None);
+            vrr.request(&mut policy, VrrMode::Auto, true).unwrap();
+            assert_eq!(echo(&vrr), None);
+        }
     }
 }

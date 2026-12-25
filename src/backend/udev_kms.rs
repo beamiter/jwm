@@ -13,7 +13,7 @@ mod kms_pacing;
 pub(super) use kms_pacing::Pacing;
 #[path = "kms_scanout.rs"]
 mod kms_scanout;
-use kms_scanout::ScanoutExporter;
+use kms_scanout::{ScanoutAllocator, ScanoutExporter};
 #[path = "kms_vrr.rs"]
 mod kms_vrr;
 use kms_vrr::{VrrApplyRecord, VrrCapability, VrrProbe};
@@ -306,7 +306,7 @@ struct KmsOutputState {
     /// Held only for its `Drop`: withdrawing this output's `wl_output`
     /// global together with the output state that advertises it.
     _wl_output_global: OutputGlobal<crate::backend::wayland::state::JwmWaylandState>,
-    drm_output: DrmOutput<GbmAllocator<DrmDeviceFd>, ScanoutExporter, QueuedFrameData, DrmDeviceFd>,
+    drm_output: DrmOutput<ScanoutAllocator, ScanoutExporter, QueuedFrameData, DrmDeviceFd>,
 
     frame_pending: bool,
     redraw: kms_pacing::Redraw,
@@ -316,6 +316,9 @@ struct KmsOutputState {
     /// Keep a skipped output's decision without allocating a row per frame.
     scanout: Option<(bool, &'static str)>,
     confirmed_scanout: kms_flip::Scanout,
+    /// Smithay also advances current_frame when retiring a canceled flip.
+    /// Only a synchronous commit or this head's matching event is evidence.
+    storage_confirmed: bool,
     decision: kms_flip::Decision,
     frame_pending_boundary: Option<FrameQueueBoundary>,
     presentation_output_generation: u64,
@@ -479,6 +482,28 @@ fn classify_vrr_probe(
 }
 
 impl KmsOutputState {
+    fn defer_secondary_render(&mut self, lock_epoch: Option<u64>) {
+        // A failed import, draw or fence wait says nothing about sibling
+        // CRTCs or ownership of the card. Rebuild only this head's buffers.
+        self.drm_output.reset_buffers();
+        self.desktop_damage.invalidate();
+        self.redraw
+            .retry
+            .failed(std::time::Instant::now(), lock_epoch);
+    }
+
+    fn committed_storage(&self) -> Option<kms_scanout::Storage> {
+        if !self.storage_confirmed
+            || self.dpms_off
+            || self.drm_mode_uncertain
+            || self.presentation_uncertain
+        {
+            return None;
+        }
+        self.drm_output
+            .with_compositor(|c| c.current_swapchain_framebuffer().map(|fb| fb.storage()))
+    }
+
     /// Changing Adaptive Sync in the panel's OSD can leave its identity,
     /// modes, connector and CRTC unchanged. A fresh connector probe must
     /// update policy without inventing a new observed VRR_ENABLED value.
@@ -542,10 +567,31 @@ impl KmsOutputState {
             .map(|(_, profile)| &profile.caps)
     }
 
+    /// Use this CRTC's tested framebuffer for both the policy and the final
+    /// check before staging a blob. Its opaque format can differ from the
+    /// allocator's format, and another CRTC can use a different import path.
+    fn hdr_chain_gap(&self) -> Option<HdrScanoutChainGap> {
+        let storage = self.committed_storage();
+        hdr_scanout_chain_gap(
+            hdr_storage(self.cross_device, self.swapchain_fourcc, storage) == HdrStorage::Verified,
+            storage.map_or(self.swapchain_fourcc, |fb| fb.format.code),
+            &self.primary_plane_formats,
+            &self.color_property_handles,
+        )
+    }
+
+    /// Only a previously accepted request can wait for a first SDR flip.
+    fn awaiting_prime_hdr_frame(&self) -> bool {
+        self.hdr_requested
+            && self.cross_device
+            && hdr_storage(true, self.swapchain_fourcc, self.committed_storage())
+                == HdrStorage::AwaitingFrame
+    }
+
     /// Scheduling shortcuts must not cross a mode, color or lock boundary.
     fn stable_sdr(&self) -> bool {
         !self.drm_mode_uncertain
-            && !self.vrr.changing
+            && !self.vrr.needs_frame()
             && !self.presentation_uncertain
             && !self.color_delivery_observation_uncertain
             && !self.color_delivery_retry_required
@@ -565,9 +611,14 @@ impl KmsOutputState {
         if let Some(boundary) = &mut self.frame_pending_boundary {
             boundary.refresh = Refresh::Unknown;
         }
+        // use_mode can leave the old framebuffer and a flip for the
+        // previous mode alive. Neither proves import at the new size.
+        self.storage_confirmed = false;
+        self.color_delivery_observation_uncertain |= self.frame_pending;
         self.flips.modeset();
         self.vrr.new_mode();
         self.redraw.deferred = false;
+        self.redraw.retry = Default::default();
         self.desktop_damage.invalidate();
         self.scanout = None;
         self.confirmed_scanout.invalidate();
@@ -584,6 +635,7 @@ impl KmsOutputState {
         // Take and drop Smithay's queue userdata, which owns the exact
         // callbacks from the canceled frame.
         let _ = self.drm_output.frame_submitted();
+        self.storage_confirmed = false;
         self.frame_pending = false;
         self.frame_pending_since = None;
         self.frame_pending_boundary = None;
@@ -1401,8 +1453,8 @@ fn scanout_format_channel_bits(fourcc: Fourcc) -> Option<u32> {
 /// diagnosable reason; the first gap in a stable precedence order is reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HdrScanoutChainGap {
-    /// A secondary DRM card owns this output. Its DMA-BUF composition
-    /// path currently supports 8-bit SDR delivery only.
+    /// The secondary card has no verified PRIME import of the render
+    /// GPU's 10-bit image. This includes the 8-bit CPU copy fallback.
     CrossDevice,
     /// The framebuffer queued for scanout is not a 10-bit (or higher) format.
     FramebufferBitDepth,
@@ -1432,17 +1484,41 @@ impl HdrScanoutChainGap {
     }
 }
 
+/// Clearing planes on wake removes the framebuffer that proved PRIME.
+/// Until a replacement presents, keep an existing intent but refuse both
+/// new assertions and new commands. A known 8-bit path can never qualify.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HdrStorage {
+    Verified,
+    AwaitingFrame,
+    Unsupported,
+}
+
+fn hdr_storage(
+    cross_device: bool,
+    allocated: Fourcc,
+    storage: Option<kms_scanout::Storage>,
+) -> HdrStorage {
+    if !cross_device || storage.is_some_and(|fb| fb.verified_prime_10bit(allocated)) {
+        HdrStorage::Verified
+    } else if storage.is_none() && matches!(allocated, Fourcc::Argb2101010 | Fourcc::Xrgb2101010) {
+        HdrStorage::AwaitingFrame
+    } else {
+        HdrStorage::Unsupported
+    }
+}
+
 /// Validate the complete 10-bit format/plane/connector chain for HDR scanout.
-/// `same_device` means the render GPU also drives this output. Reject a
-/// cross-device route first, even if the scanout card has HDR properties.
+/// `storage_verified` requires local scanout or a verified, zero-copy
+/// 10-bit PRIME path on this output. Card-wide PRIME support is insufficient.
 /// Any gap keeps this output in SDR and prevents an active HDR claim.
 fn hdr_scanout_chain_gap(
-    same_device: bool,
+    storage_verified: bool,
     framebuffer_fourcc: Fourcc,
     primary_plane_formats: &[u32],
     handles: &ScanoutColorPropertyHandles,
 ) -> Option<HdrScanoutChainGap> {
-    if !same_device {
+    if !storage_verified {
         return Some(HdrScanoutChainGap::CrossDevice);
     }
     let deep_enough =
@@ -3393,7 +3469,7 @@ pub(super) fn carry_latched_intents<'a>(
 }
 
 type KmsOutputManager =
-    DrmOutputManager<GbmAllocator<DrmDeviceFd>, ScanoutExporter, QueuedFrameData, DrmDeviceFd>;
+    DrmOutputManager<ScanoutAllocator, ScanoutExporter, QueuedFrameData, DrmDeviceFd>;
 
 struct PendingOutputInit {
     card: u64,
@@ -4429,6 +4505,8 @@ impl KmsState {
                 pending: out.frame_pending,
                 deferred: out.redraw.deferred,
                 stable: out.stable_sdr(),
+                adaptive: out.vrr.confirmed_adaptive(),
+                retry_waiting: out.redraw.retry.waiting(),
             });
         let mut pacing = kms_pacing::pacing(heads, allow_mixed);
         // Never replay a previous scene after a new client commit, damage
@@ -4473,8 +4551,8 @@ impl KmsState {
             .any(|output| output.output_name == output_name && !output.dpms_off)
     }
 
-    /// Wake the outer loop to retire an overdue flip or a presentation
-    /// callback that is still waiting for a window to fit on one output.
+    /// Wake the outer loop for a secondary render retry, an overdue flip
+    /// or a presentation callback waiting for a window to fit on one output.
     /// These deadlines remain active without new animation or client work.
     pub(super) fn next_frame_watchdog_wakeup(&self) -> Option<std::time::Duration> {
         let now = std::time::Instant::now();
@@ -4497,6 +4575,11 @@ impl KmsState {
                 self.retry_drm_at
                     .map(|at| at.saturating_duration_since(now)),
             )
+            .chain(
+                self.outputs
+                    .iter()
+                    .filter_map(|out| out.redraw.retry.next_wakeup(now)),
+            )
             .min()
     }
 
@@ -4514,7 +4597,12 @@ impl KmsState {
         self.direct_presentation_waiting
             .retain(|wait| wait.expires > now && wait.live(state));
 
+        let lock_epoch = state.session_locked.then_some(state.session_lock_epoch);
         for out in &mut self.outputs {
+            if out.redraw.retry.take_ready(now, lock_epoch) && Self::output_participates(out, state)
+            {
+                self.needs_render = true;
+            }
             if out.dpms_off || !out.frame_pending {
                 continue;
             }
@@ -4635,6 +4723,7 @@ impl KmsState {
             match result {
                 Ok(()) => {
                     out.presentation_uncertain = false;
+                    out.storage_confirmed = true;
                     out.color_delivery_observation_uncertain = false;
                     // The black frame establishes ordering; the normal
                     // software scene and color state still need a new flip.
@@ -6086,8 +6175,8 @@ impl KmsState {
     /// Pass `Some(profile)` (including CTA-861.3 HDR Static Metadata) to put the
     /// display into HDR mode, or `None` to revert to SDR (blob_id = 0,
     /// Colorspace = Default). Enabling is fail-closed on the complete scanout
-    /// chain. Rendering and scanout must share a DRM device. The primary
-    /// plane must accept the 10-bit-or-deeper swapchain framebuffer. The
+    /// chain. A secondary card must import the render GPU's 10-bit image
+    /// through PRIME. The primary plane must accept the framebuffer. The
     /// output also needs the CRTC GAMMA_LUT/CTM stages and both
     /// connector signalling properties. Any gap keeps software SDR delivery
     /// and never claims hardware HDR active. (The compositor-level gate in
@@ -6104,34 +6193,21 @@ impl KmsState {
         color_manager: Option<&crate::backend::wayland_udev::color_management::ColorManagerState>,
     ) -> Result<(), ColorCommitError> {
         let blob = profile.as_ref().map(|profile| &profile.blob);
-        let (conn_handle, _smithay_output, handles, swapchain_fourcc, plane_formats) = self
+        let output = self
             .outputs
             .get(output_idx)
-            .map(|output| {
-                (
-                    output.connector,
-                    output.output.clone(),
-                    output.color_property_handles,
-                    output.swapchain_fourcc,
-                    output.primary_plane_formats.clone(),
-                )
-            })
             .ok_or_else(|| ColorCommitError::refused("output index out of range"))?;
 
+        // Withdrawing a previous assertion must still work after a fallback.
         if blob.is_some()
-            && let Some(gap) = hdr_scanout_chain_gap(
-                !self.outputs[output_idx].cross_device,
-                swapchain_fourcc,
-                &plane_formats,
-                &handles,
-            )
+            && let Some(gap) = output.hdr_chain_gap()
         {
             return Err(ColorCommitError::refused(format!(
                 "HDR scanout chain incomplete ({gap:?}); keeping software SDR delivery"
             )));
         }
 
-        let output = &self.outputs[output_idx];
+        let handles = output.color_property_handles;
         let current = usize::from(output.installed_gamma_lut.is_some())
             + usize::from(output.installed_ctm.is_some())
             + usize::from(output.installed_hdr_metadata_blob.is_some());
@@ -6171,8 +6247,8 @@ impl KmsState {
             0
         };
         let plan = [AtomicColorOutputPlan {
-            crtc: u32::from(self.outputs[output_idx].crtc),
-            connector: u32::from(conn_handle),
+            crtc: u32::from(output.crtc),
+            connector: u32::from(output.connector),
             handles,
             target: ScanoutColorTarget {
                 // CRTC stages are owned by `apply_scanout_color_goals` and
@@ -6356,6 +6432,8 @@ impl KmsState {
             let participation_changed = out.dpms_off == on;
             out.dpms_off = !on;
             if participation_changed {
+                out.storage_confirmed = false;
+                out.redraw.retry = Default::default();
                 out.vrr = VrrApplyRecord::new(false);
                 out.scanout = None;
                 out.confirmed_scanout.invalidate();
@@ -6771,6 +6849,8 @@ impl KmsState {
             if let Some(refusal) = refusal
                 && self.outputs[index].hdr_requested
                 && hdr_enable_refusal_is_permanent(refusal)
+                && !(refusal == HdrEnableRefusal::ScanoutChain(HdrScanoutChainGap::CrossDevice)
+                    && self.outputs[index].awaiting_prime_hdr_frame())
             {
                 log::info!(
                     "[kms-cm] dropping the HDR request on {}: {}",
@@ -6883,12 +6963,7 @@ impl KmsState {
             );
         drop(behavior);
         Some(HdrEnableEvidence {
-            chain_gap: hdr_scanout_chain_gap(
-                !output.cross_device,
-                output.swapchain_fourcc,
-                &output.primary_plane_formats,
-                &output.color_property_handles,
-            ),
+            chain_gap: output.hdr_chain_gap(),
             edid_supports_hdr:
                 crate::backend::wayland_udev::color_management::output_edid_hdr_capabilities(
                     &output.output,
@@ -7048,7 +7123,7 @@ impl KmsState {
         // Recorded either way: a driver that refuses this value will refuse
         // it again, and a per-frame retry is a per-frame allocation.
         if let Some(output) = self.outputs.get_mut(index) {
-            output.vrr.record(want, staged);
+            output.vrr.record(want, staged.then_some(previous));
             output.vrr_capability.attempted(needs_modeset);
         }
         true
@@ -7844,22 +7919,29 @@ impl KmsState {
         if let Some(m) = drm_mode {
             let elements: DrmOutputRenderElements<GlesRenderer, SolidColorRenderElement> =
                 DrmOutputRenderElements::default();
-            if let Err(e) = self.outputs[idx]
-                .drm_output
-                .use_mode(m, &mut self.renderer, &elements)
-            {
+            // The driver's mode probe can succeed with a local dumb
+            // buffer even if the new stride cannot be imported via PRIME.
+            // Test the real exporter before publishing geometry to clients.
+            let mut apply_mode = |mode| {
+                let out = &mut self.outputs[idx];
+                out.drm_output
+                    .use_mode(mode, &mut self.renderer, &elements)
+                    .map_err(|err| format!("{err:?}"))?;
+                if out.cross_device {
+                    out.drm_output
+                        .retest_swapchain()
+                        .map_err(|err| format!("scanout allocation: {err:?}"))?;
+                }
+                Ok::<_, String>(())
+            };
+            if let Err(e) = apply_mode(m) {
                 // Best-effort rollback to the previous mode so the output is not
                 // left in an undefined state. If rollback also fails, the output
                 // may be black; the user will need to physically replug or
                 // re-trigger DPMS via output-power-management.
-                let mut primary_err = format!("DRM use_mode failed: {e:?}");
+                let mut primary_err = format!("DRM use_mode failed: {e}");
                 if let Some(prev) = prev_drm_mode {
-                    let rollback: DrmOutputRenderElements<GlesRenderer, SolidColorRenderElement> =
-                        DrmOutputRenderElements::default();
-                    match self.outputs[idx]
-                        .drm_output
-                        .use_mode(prev, &mut self.renderer, &rollback)
-                    {
+                    match apply_mode(prev) {
                         Ok(()) => {
                             self.outputs[idx].drm_mode_uncertain = false;
                             self.outputs[idx].adopt_mode_timing(WlMode::from(prev));
@@ -9203,6 +9285,29 @@ impl KmsState {
         self.observed_vrr(out, state).unwrap_or(false)
     }
 
+    fn confirmed_vrr_override(
+        &self,
+        out: &KmsOutputState,
+        state: &crate::backend::wayland::state::JwmWaylandState,
+    ) -> Option<bool> {
+        out.vrr.confirmed_override(
+            out.vrr_override,
+            out.vrr_property.is_some() && out.vrr_capability.supported(),
+            self.observed_vrr(out, state).is_some(),
+        )
+    }
+
+    pub(super) fn matches_vrr_override(
+        &self,
+        name: &str,
+        expected: bool,
+        state: &crate::backend::wayland::state::JwmWaylandState,
+    ) -> bool {
+        self.output_index_by_name(name)
+            .and_then(|index| self.confirmed_vrr_override(&self.outputs[index], state))
+            == Some(expected)
+    }
+
     /// Publish one consistent snapshot after dispatching flips, DPMS and
     /// session events. Visit every head, even after the first active one.
     pub(super) fn publish_adaptive_sync(
@@ -9214,6 +9319,7 @@ impl KmsState {
             changed |= crate::backend::wayland_udev::output_management::update_adaptive_sync(
                 &out.output,
                 self.effective_vrr(out, state),
+                self.confirmed_vrr_override(out, state).is_some(),
             );
         }
         if changed
@@ -9411,6 +9517,7 @@ impl KmsState {
                 .map(|o| {
                     let watchdog = frame_watchdog_timeout(o.refresh_interval);
                     let card = &self.cards.by_id[&o.card];
+                    let storage = o.committed_storage();
                     crate::backend::api::PresentationTimingOutputStatus {
                         output_name: o.output_name.clone(),
                         render_device: Some(
@@ -9420,7 +9527,9 @@ impl KmsState {
                                 .to_string(),
                         ),
                         scanout_device: Some(card.path.display().to_string()),
-                        scanout_buffer_path: Some(card.exporter.path()),
+                        scanout_buffer_path: storage.map(|fb| fb.path),
+                        scanout_fourcc: storage.map(kms_scanout::Storage::fourcc),
+                        scanout_modifier: storage.and_then(kms_scanout::Storage::modifier),
                         output_generation: o.presentation_output_generation,
                         refresh_interval_ms: o.refresh_interval.as_secs_f64() * 1000.0,
                         last_vblank_monotonic_ms: o
@@ -9549,10 +9658,10 @@ impl KmsState {
             .map_err(KmsInitError::EglInit)?;
         let mut renderer = unsafe { GlesRenderer::new(context).map_err(KmsInitError::GlesInit)? };
 
-        let allocator = GbmAllocator::new(
+        let allocator = ScanoutAllocator::Local(GbmAllocator::new(
             gbm.clone(),
             GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
-        );
+        ));
         let scanout_node = DrmNode::from_file(&fd).ok();
         let exporter = ScanoutExporter::local(gbm.clone(), NodeFilter::from(scanout_node));
 
@@ -9563,20 +9672,12 @@ impl KmsState {
             .copied()
             .collect();
 
-        // Try 10-bit first (for HDR), then fall back to 8-bit.
-        let color_formats = [
-            Fourcc::Argb2101010,
-            Fourcc::Xrgb2101010,
-            Fourcc::Argb8888,
-            Fourcc::Xrgb8888,
-        ];
-
         let mut drm_output_manager = DrmOutputManager::new(
             drm,
             allocator,
-            exporter.clone(),
+            exporter,
             Some(gbm.clone()),
-            color_formats.into_iter(),
+            kms_scanout::COLOR_FORMATS.into_iter(),
             render_formats,
         );
 
@@ -9658,7 +9759,6 @@ impl KmsState {
                     dev_id,
                     Card {
                         manager: drm_output_manager,
-                        exporter,
                         path: dev_path.to_path_buf(),
                         token: None,
                         monotonic: driver_supports_monotonic_timestamp,
@@ -10086,6 +10186,8 @@ impl KmsState {
                 desktop_damage: DesktopDamage::default(),
                 scanout: None,
                 confirmed_scanout: Default::default(),
+                // initialize_output synchronously committed the first image.
+                storage_confirmed: true,
                 decision: Default::default(),
                 frame_pending_boundary: None,
                 presentation_output_generation: next_presentation_identity(),
@@ -10177,6 +10279,8 @@ impl KmsState {
             self.drop_hdr_claim(index, color_manager);
             let out = &mut self.outputs[index];
             out.vrr = VrrApplyRecord::new(false);
+            out.redraw.retry = Default::default();
+            out.storage_confirmed = false;
             if out.frame_pending {
                 out.cancel_pending_frame(false);
             }
@@ -10216,6 +10320,7 @@ impl KmsState {
             // reset_state disabled the old planes synchronously. The next
             // frame must reprogram the mode, full plane state and color.
             out.drm_output.prepare_color_transition();
+            out.storage_confirmed = false;
             out.presentation_output_generation = next_presentation_identity();
             out.presentation_uncertain = false;
             out.color_delivery_observation_uncertain = false;
@@ -11700,7 +11805,8 @@ impl KmsState {
             let flush_pending = self.flush_pending.clone();
             let out = &mut self.outputs[out_idx];
 
-            if out.desired_color_generation != out.applied_color_generation || out.vrr.changing {
+            if out.desired_color_generation != out.applied_color_generation || out.vrr.needs_frame()
+            {
                 // Force full plane state even on an unchanged desktop.
                 // This preserves direct-primary eligibility while avoiding
                 // an empty or async frame for a CRTC property transition.
@@ -11760,15 +11866,22 @@ impl KmsState {
                     // Smithay cannot attach a native fence on every driver.
                     // Never submit an unfinished swapchain buffer in that case.
                     if !res.is_empty
-                        && (out.cross_device || res.needs_sync())
+                        && res.needs_sync()
                         && let PrimaryPlaneElement::Swapchain(primary) = &res.primary_element
                         && let Err(error) = primary.sync.wait()
                     {
                         log::warn!("{}: {error:?}", renderer_ctx("wait for DRM frame"));
+                        if out.cross_device {
+                            out.defer_secondary_render(
+                                state.session_locked.then_some(state.session_lock_epoch),
+                            );
+                            continue;
+                        }
                         out.drm_output.reset_buffers();
                         any_failed = true;
                         continue;
                     }
+                    out.redraw.retry = Default::default();
                     // Render and callback extraction occur without dispatching
                     // another client commit. Direct surfaces use actual element
                     // states; the narrow FBO route consumes only the earlier
@@ -11929,7 +12042,7 @@ impl KmsState {
                         callbacks
                             .into_iter()
                             .for_each(PresentationFeedbackCallback::discarded);
-                        if out.color_delivery_retry_required || out.vrr.changing {
+                        if out.color_delivery_retry_required || out.vrr.needs_frame() {
                             // Keep the outer render wakeup armed and try again
                             // after resetting damage/buffer history.
                             out.drm_output.reset_buffers();
@@ -12025,7 +12138,7 @@ impl KmsState {
                                 || out.desired_color_generation != out.applied_color_generation
                             {
                                 Err(PresentationBlocker::ColorDeliveryRetryPending)
-                            } else if out.vrr.changing {
+                            } else if out.vrr.needs_frame() {
                                 Err(PresentationBlocker::VrrChangePending)
                             } else {
                                 Ok(())
@@ -12163,18 +12276,18 @@ impl KmsState {
                     }
                 }
                 Err(err) => {
-                    any_failed = true;
                     log::warn!(
                         "{} on {}: {err:?}",
                         renderer_ctx("render DRM frame"),
                         out.output_name
                     );
                     if out.cross_device {
-                        // A foreign buffer can become unimportable after a
-                        // mode change. Keep the render GPU and siblings live.
-                        self.cards.failed.insert(out.card);
+                        out.defer_secondary_render(
+                            state.session_locked.then_some(state.session_lock_epoch),
+                        );
                         continue;
                     }
+                    any_failed = true;
                     self.retry_drm_at =
                         Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
                     break;
@@ -12255,6 +12368,7 @@ impl KmsState {
         let (submitted_color_delivery, retry_color_delivery_observation) = {
             let out = &mut self.outputs[output_idx];
             let uncertain = out.color_delivery_observation_uncertain;
+            let awaiting_prime = out.awaiting_prime_hdr_frame();
             let mut submitted_frame = match out.drm_output.frame_submitted() {
                 Ok(frame) => frame,
                 Err(err) => {
@@ -12321,6 +12435,7 @@ impl KmsState {
                         .position(|handle| *handle == property)
                         .map(|index| values[index] != 0)
                 });
+                self.needs_render |= hardware_frame_matched && out.vrr.needs_frame();
             }
             let fallback = submitted_frame
                 .as_ref()
@@ -12330,6 +12445,13 @@ impl KmsState {
                 window,
                 fallback,
             );
+            out.storage_confirmed = hardware_frame_matched;
+            // The first SDR flip after a clear establishes this output's
+            // storage. Re-evaluate the old request once, even on an idle
+            // desktop. A subsequent flip already has a current framebuffer.
+            if awaiting_prime && hardware_frame_matched && out.committed_storage().is_some() {
+                self.needs_render = true;
+            }
             // Keep HDR publication, blob retirement and delivery diagnostics
             // tied to the same output lifetime and submission as VRR. The
             // client's scene may already have advanced past that framebuffer.
@@ -13637,7 +13759,7 @@ mod compositor_texture_ownership_tests {
         // and runs test commits — but `applied` must not move: reading the
         // attempt as the outcome made `vrr.active` say true for the rest of
         // the session while `VRR_ENABLED` stayed 0.
-        record.record(true, false);
+        record.record(true, None);
         assert_eq!(record.observed(true, true, true), Some(false));
         assert!(
             !record.should_attempt(true),
@@ -13648,7 +13770,7 @@ mod compositor_texture_ownership_tests {
 
         // A successful test still needs a real flip and readback.
         let mut ok = VrrApplyRecord::default();
-        ok.record(true, true);
+        ok.record(true, Some(false));
         assert_eq!(ok.observed(true, true, true), Some(false));
         ok.presented(true, || Some(true));
         assert_eq!(ok.observed(true, true, true), Some(true));
@@ -13656,7 +13778,7 @@ mod compositor_texture_ownership_tests {
 
         // And a later failure leaves the last successful value standing,
         // because that is what the hardware still holds.
-        ok.record(false, false);
+        ok.record(false, None);
         assert_eq!(ok.observed(true, true, true), Some(true));
     }
 
@@ -14546,13 +14668,13 @@ mod compositor_texture_ownership_tests {
         assert!(!vrr.confirmed_fixed());
         vrr.presented(true, || Some(false));
         assert!(vrr.confirmed_fixed());
-        vrr.record(true, true);
+        vrr.record(true, Some(false));
         assert!(!vrr.confirmed_fixed());
         vrr.presented(true, || None);
         assert!(!vrr.confirmed_fixed());
         vrr.presented(true, || Some(true));
         assert!(!vrr.confirmed_fixed());
-        vrr.record(false, true);
+        vrr.record(false, Some(true));
         vrr.presented(false, || Some(false));
         assert!(!vrr.confirmed_fixed());
         vrr.presented(true, || Some(false));
@@ -16719,14 +16841,108 @@ mod compositor_texture_ownership_tests {
     }
 
     #[test]
+    fn a_cleared_prime_head_waits_for_a_new_10bit_frame_without_asserting_hdr() {
+        use super::{HdrStorage, hdr_storage, kms_scanout::Storage};
+        use crate::backend::api::ScanoutBufferPath;
+        use smithay::backend::allocator::{Format, Modifier};
+
+        let allocated = Fourcc::Argb2101010;
+        let opaque = Fourcc::Xrgb2101010;
+        let fb = |path, code| {
+            Some(Storage {
+                path,
+                format: Format {
+                    code,
+                    modifier: Modifier::Linear,
+                },
+            })
+        };
+        let prime = fb(ScanoutBufferPath::Prime, opaque);
+        let before = hdr_storage(true, allocated, prime);
+        let cleared = hdr_storage(true, allocated, None);
+        let resumed = hdr_storage(true, allocated, prime);
+        assert_eq!(before, HdrStorage::Verified);
+        assert_eq!(cleared, HdrStorage::AwaitingFrame);
+        assert_eq!(resumed, HdrStorage::Verified);
+        let check = |state| {
+            hdr_scanout_chain_gap(
+                state == HdrStorage::Verified,
+                opaque,
+                &[opaque as u32],
+                &full_chain_handles(),
+            )
+        };
+        assert_eq!(check(cleared), Some(HdrScanoutChainGap::CrossDevice));
+        assert_eq!(check(resumed), None);
+
+        // Neither an 8-bit swapchain nor a known incompatible framebuffer
+        // can hold an intent while waiting for the next flip.
+        assert_eq!(
+            hdr_storage(true, Fourcc::Xrgb8888, None),
+            HdrStorage::Unsupported
+        );
+        for incompatible in [
+            fb(ScanoutBufferPath::Prime, Fourcc::Xrgb8888),
+            fb(ScanoutBufferPath::CpuCopy, opaque),
+            fb(ScanoutBufferPath::Local, opaque),
+        ] {
+            assert_eq!(
+                hdr_storage(true, allocated, incompatible),
+                HdrStorage::Unsupported
+            );
+        }
+    }
+
+    #[test]
+    fn hdr_requires_proven_storage_on_each_head_even_with_identical_10bit_planes() {
+        use super::HdrEnableRefusal;
+
+        let code = Fourcc::Xrgb2101010;
+        let handles = full_chain_handles();
+        let check = |verified, framebuffer, handles: &ScanoutColorPropertyHandles| {
+            let chain_gap = hdr_scanout_chain_gap(verified, framebuffer, &[code as u32], handles);
+            hdr_enable_refusal(&HdrEnableEvidence {
+                chain_gap,
+                ..hdr_ready()
+            })
+        };
+
+        // A successful 10-bit import on the first CRTC proves nothing about a
+        // second one on the same card, or a replacement after hotplug.
+        assert_eq!(check(true, code, &handles), None);
+        for framebuffer in [code, Fourcc::Xrgb8888] {
+            let refusal = check(false, framebuffer, &handles).unwrap();
+            assert_eq!(refusal.wire_name(), "scanout_chain_cross_device");
+            assert!(super::hdr_enable_refusal_is_permanent(refusal));
+        }
+        // Re-proving PRIME still leaves the actual FB and connector gates.
+        assert_eq!(
+            check(true, Fourcc::Xrgb8888, &handles),
+            Some(HdrEnableRefusal::ScanoutChain(
+                HdrScanoutChainGap::FramebufferBitDepth
+            ))
+        );
+        let missing = ScanoutColorPropertyHandles {
+            hdr_output_metadata: None,
+            ..handles
+        };
+        assert_eq!(
+            check(true, code, &missing),
+            Some(HdrEnableRefusal::ScanoutChain(
+                HdrScanoutChainGap::ConnectorHdrMetadataMissing
+            ))
+        );
+    }
+
+    #[test]
     fn hdr_scanout_chain_reports_each_gap_fail_closed() {
         let formats = [Fourcc::Xrgb2101010 as u32];
         let handles = full_chain_handles();
-        let gap = |same_device,
+        let gap = |storage_verified,
                    fourcc: Fourcc,
                    formats: &[u32],
                    handles: &ScanoutColorPropertyHandles| {
-            hdr_scanout_chain_gap(same_device, fourcc, formats, handles)
+            hdr_scanout_chain_gap(storage_verified, fourcc, formats, handles)
         };
 
         assert_eq!(
@@ -16745,7 +16961,7 @@ mod compositor_texture_ownership_tests {
         assert_eq!(
             gap(true, Fourcc::Abgr2101010, &formats, &handles),
             Some(HdrScanoutChainGap::PlaneFormatUnsupported),
-            "the exact swapchain format must be scanout-capable"
+            "the actual framebuffer format must be scanout-capable"
         );
         assert_eq!(
             gap(
@@ -17613,6 +17829,57 @@ mod desktop_damage_tests {
         assert!(!reused);
         assert_ne!(resumed, second);
         assert_ne!(resumed, updated);
+    }
+
+    #[test]
+    fn hdr_desktop_slice_preserves_all_1024_codes_on_the_second_head() {
+        use smithay::backend::renderer::gles::Capability;
+
+        let Some(mut gl) = HeadlessSmithayGles::new() else {
+            return;
+        };
+        let renderer = &mut gl.renderer;
+        if !renderer.capabilities().contains(&Capability::_10Bit) {
+            return;
+        }
+
+        // Exercise the actual Smithay draw between JWM's RGB10_A2 output FBO
+        // and the scanout image. The left head is black. Each channel on the
+        // right traverses all ten bits in a different order. With GL's packed
+        // 2_10_10_10_REV layout red occupies the least significant ten bits.
+        let size = (1024, 1);
+        let codes = (0..1024u32)
+            .flat_map(|r| {
+                let g = 1023 - r;
+                let b = (r * 511) & 1023;
+                (r | (g << 10) | (b << 20) | (3 << 30)).to_ne_bytes()
+            })
+            .collect::<Vec<_>>();
+        let mut desktop = (3u32 << 30).to_ne_bytes().repeat(1024);
+        desktop.extend_from_slice(&codes);
+        let format = Fourcc::Abgr2101010;
+        let texture = renderer
+            .import_memory(&desktop, format, (2048, 1).into(), false)
+            .unwrap();
+        let element = KmsState::compositor_frame_element(renderer, texture, (1024, 0), Id::new());
+        let mut buffer: GlesRenderbuffer =
+            Offscreen::create_buffer(renderer, format, size.into()).unwrap();
+        let mut target = renderer.bind(&mut buffer).unwrap();
+        OutputDamageTracker::new(size, 1.0, Transform::Normal)
+            .render_output(renderer, &mut target, 0, &[element], Color32F::BLACK)
+            .unwrap();
+        let map = renderer
+            .copy_framebuffer(&target, Rectangle::from_size(size.into()), format)
+            .unwrap();
+        let pixels = renderer.map_texture(&map).unwrap();
+        assert_eq!(pixels.len(), codes.len());
+        for (x, (pixel, code)) in pixels
+            .chunks_exact(4)
+            .zip(codes.chunks_exact(4))
+            .enumerate()
+        {
+            assert_eq!(pixel, code, "second head pixel {x}");
+        }
     }
 
     #[test]

@@ -2478,11 +2478,33 @@ impl UdevBackend {
         let mut output_mutation_attempted = false;
         let mut touched_outputs = Vec::new();
         let mut configuration_before = None;
+        // An IPC command can clear an override without changing the advertised
+        // bit or manager serial. Recheck it before any GL, DPMS or KMS work.
+        if let Some(kms) = &self.kms {
+            let kms = kms.borrow();
+            for change in &changes {
+                if let Some(value) = change.adaptive_sync
+                    && !kms.matches_vrr_override(&change.name, value, &self.state)
+                {
+                    failed_outputs.push(crate::backend::api::OutputManagementFailure {
+                        output_name: change.name.clone(),
+                        reason: "adaptive sync override is no longer confirmed".into(),
+                        field: Some("adaptive_sync".into()),
+                        drm_property: Some("VRR_ENABLED".into()),
+                        requested_value: Some(value.to_string()),
+                    });
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
         // Prepare the complete GL chain before the first DRM or
         // advertised-state mutation. The existing explicit
         // modeset opt-in gates physical envelope changes too.
         let mut planned_framebuffer_size = None;
-        if let (Some(compositor), Some(kms)) = (self.compositor.as_mut(), self.kms.as_ref()) {
+        if all_ok
+            && let (Some(compositor), Some(kms)) = (self.compositor.as_mut(), self.kms.as_ref())
+        {
             let preflight = {
                 let kms = kms.borrow();
                 let current_size = kms.total_screen_size();

@@ -1,6 +1,48 @@
 //! Shared desktop frames and per-output backpressure. A slower CRTC retains
 //! only a dirty bit. It never keeps another buffer, client, or callback alive.
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// A failed secondary render owns no queued frame. Wake it once when the
+/// delay expires, even if no clients or other outputs are producing damage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RenderRetry {
+    deadline: Option<Instant>,
+    failures: u8,
+    lock_epoch: Option<u64>,
+}
+
+impl RenderRetry {
+    pub(super) fn failed(&mut self, now: Instant, lock_epoch: Option<u64>) {
+        let delay = Duration::from_millis(50 << self.failures).min(Duration::from_secs(2));
+        self.failures = (self.failures + 1).min(6);
+        self.deadline = Some(now + delay);
+        self.lock_epoch = lock_epoch;
+    }
+
+    pub(super) fn waiting(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    pub(super) fn next_wakeup(&self, now: Instant) -> Option<Duration> {
+        self.deadline.map(|at| at.saturating_duration_since(now))
+    }
+
+    pub(super) fn take_ready(&mut self, now: Instant, lock_epoch: Option<u64>) -> bool {
+        let Some(deadline) = self.deadline else {
+            return false;
+        };
+        // Never postpone the first locked frame behind an unlocked retry.
+        // Repeated failures within the same lock retain normal backoff.
+        if lock_epoch != self.lock_epoch {
+            *self = Self::default();
+        } else if now >= deadline {
+            self.deadline = None;
+        } else {
+            return false;
+        }
+        true
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Redraw {
@@ -9,12 +51,16 @@ pub(super) struct Redraw {
     pub(super) resumed: u64,
     pub(super) cursor_reuses: u64,
     pub(super) direct_repaints: u64,
+    pub(super) retry: RenderRetry,
 }
 
 impl Redraw {
     /// A replay of an old desktop frame cannot dirty another head. Otherwise
     /// staggered completions would perpetually wake each other on an idle WM.
     pub(super) fn take(&mut self, fresh: bool, busy: bool) -> bool {
+        if self.retry.waiting() {
+            return false;
+        }
         if busy {
             if fresh {
                 if self.deferred {
@@ -38,6 +84,9 @@ pub(super) struct Head {
     pub(super) pending: bool,
     pub(super) deferred: bool,
     pub(super) stable: bool,
+    /// Confirmed by reading this CRTC after its matching flip.
+    pub(super) adaptive: bool,
+    pub(super) retry_waiting: bool,
 }
 
 /// Only the fastest group drives the shared desktop clock. A free slower
@@ -74,25 +123,41 @@ impl Pacing {
 }
 
 pub(super) fn pacing(heads: impl Iterator<Item = Head>, allow_mixed: bool) -> Pacing {
-    let mut fastest = None;
+    let mut fastest_ready = None;
     let mut fastest_busy = None;
+    let mut fixed_busy = None;
+    let mut waiting = false;
     let mut can_resume = false;
     let mut independent = allow_mixed;
     for head in heads {
         independent &= head.stable;
-        fastest = Some(fastest.unwrap_or(head.period).min(head.period));
+        if head.retry_waiting {
+            waiting = true;
+            continue;
+        }
         if head.pending {
             fastest_busy = Some(fastest_busy.unwrap_or(head.period).min(head.period));
+            if !head.adaptive {
+                fixed_busy = Some(fixed_busy.unwrap_or(head.period).min(head.period));
+            }
         } else {
+            fastest_ready = Some(fastest_ready.unwrap_or(head.period).min(head.period));
             can_resume |= head.deferred;
         }
     }
-    let Some(period) = fastest else {
-        return Pacing::default();
+    let Some(period) = fastest_ready.or(fastest_busy) else {
+        return Pacing {
+            can_update: !waiting,
+            ..Pacing::default()
+        };
     };
-    // Do not split effectively identical modes (e.g. 59.94 and 60 Hz).
+    // The nominal maximum of a busy VRR head says nothing about when its
+    // flip will arrive. Keep the 5% grouping for fixed or unverified heads
+    // (e.g. 59.94 and 60 Hz), and never advance when every head is busy.
     // Only the retry timer is clamped. A real flip always wakes the loop.
-    let mixed = independent && fastest_busy.is_some_and(|busy| busy > period + period / 20);
+    let mixed = independent
+        && fastest_ready.is_some()
+        && fixed_busy.is_none_or(|busy| busy > period + period / 20);
     Pacing {
         can_update: fastest_busy.is_none() || mixed,
         can_resume: independent && can_resume,
@@ -110,7 +175,115 @@ mod tests {
             pending,
             deferred: false,
             stable: true,
+            adaptive: false,
+            retry_waiting: false,
         }
+    }
+
+    #[test]
+    fn secondary_render_errors_back_off_per_head_and_consume_each_wakeup_once() {
+        let mut now = Instant::now();
+        let mut failed = Redraw::default();
+        let mut healthy = Redraw::default();
+        for ms in [50, 100, 200, 400, 800, 1600, 2000, 2000, 2000] {
+            failed.retry.failed(now, None);
+            let delay = Duration::from_millis(ms);
+            assert_eq!(failed.retry.next_wakeup(now), Some(delay));
+            let waiting = Head {
+                retry_waiting: failed.retry.waiting(),
+                ..head(240, false)
+            };
+            for mixed in [true, false] {
+                let ready = head(120, false);
+                let clock = pacing([waiting, ready].into_iter(), mixed);
+                assert!(clock.can_update);
+                assert_eq!(clock.retry, ready.period);
+                assert!(!pacing([waiting].into_iter(), mixed).can_update);
+                assert!(!pacing([waiting, head(120, true)].into_iter(), mixed).can_update);
+            }
+            assert!(healthy.take(true, false));
+            assert!(!failed.take(true, false));
+            now += delay;
+            assert!(!failed.retry.take_ready(now - Duration::from_nanos(1), None));
+            assert!(failed.retry.take_ready(now, None));
+            assert_eq!(failed.retry.next_wakeup(now), None);
+            assert!(!failed.retry.take_ready(now, None));
+            assert!(failed.take(true, false));
+        }
+        failed.retry = RenderRetry::default();
+        failed.retry.failed(now, None);
+        assert_eq!(
+            failed.retry.next_wakeup(now),
+            Some(Duration::from_millis(50))
+        );
+    }
+
+    #[test]
+    fn a_new_lock_epoch_preempts_a_render_retry_but_cannot_spin_within_that_epoch() {
+        let now = Instant::now();
+        let mut retry = RenderRetry::default();
+        retry.failed(now, None);
+        assert!(retry.take_ready(now, Some(7)));
+        retry.failed(now, Some(7));
+        assert!(!retry.take_ready(now, Some(7)));
+        assert!(retry.take_ready(now, Some(8)));
+        retry.failed(now, Some(8));
+        assert!(retry.take_ready(now, None));
+        assert!(!retry.waiting());
+    }
+
+    #[test]
+    fn pending_adaptive_heads_cannot_impose_their_nominal_rate_on_ready_outputs() {
+        let vrr = Head {
+            adaptive: true,
+            ..head(240, true)
+        };
+        let ready = head(120, false);
+        for pair in [[vrr, ready], [ready, vrr]] {
+            let clock = pacing(pair.into_iter(), true);
+            assert!(clock.can_update);
+            assert_eq!(clock.retry, ready.period);
+            assert!(!pacing(pair.into_iter(), false).can_update);
+        }
+        let unstable = Head {
+            stable: false,
+            ..vrr
+        };
+        for pair in [
+            [vrr, vrr],
+            [vrr, head(120, true)],
+            [unstable, ready],
+            [head(240, true), ready],
+        ] {
+            assert!(!pacing(pair.into_iter(), true).can_update);
+        }
+        assert!(!pacing([vrr].into_iter(), true).can_update);
+        assert!(!pacing([vrr, ready, head(119, true)].into_iter(), true).can_update);
+        assert!(pacing([vrr, ready, head(60, true)].into_iter(), true).can_update);
+    }
+
+    #[test]
+    fn delayed_vrr_flips_coalesce_without_starving_a_fixed_monitor() {
+        // The 240 Hz panel completes at 24 Hz while the other runs at 120 Hz.
+        let mut adaptive = Redraw::default();
+        let mut frames = Vec::new();
+        for tick in 1..=120 {
+            let busy = tick % 5 != 0;
+            let vrr = Head {
+                adaptive: true,
+                deferred: adaptive.deferred,
+                ..head(240, busy)
+            };
+            let clock = pacing([vrr, head(120, false)].into_iter(), true);
+            assert!(clock.can_update);
+            if adaptive.take(clock.can_update, busy) {
+                frames.push(tick);
+            }
+        }
+        assert_eq!(frames, (5..=120).step_by(5).collect::<Vec<_>>());
+        assert_eq!(adaptive.resumed, 24);
+        assert_eq!(adaptive.coalesced, 72);
+        assert!(!adaptive.deferred);
     }
 
     #[test]
