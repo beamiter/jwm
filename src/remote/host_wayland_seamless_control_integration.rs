@@ -470,11 +470,16 @@ fn disconnect_cleanup_probe(held_key: bool) {
     };
     release.0.take().unwrap().send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !h.client.as_ref().unwrap().is_finished() || !h.host.as_ref().unwrap().is_finished() {
+    // A worker can exit after flushing the destroy request. The native
+    // compositor still needs to dispatch it and release any held keys.
+    while !h.client.as_ref().unwrap().is_finished()
+        || !h.host.as_ref().unwrap().is_finished()
+        || remote_control::active(&h.native.state)
+    {
         h.tick(&mut gl, false);
         assert!(
             Instant::now() < deadline,
-            "released cleanup workers did not finish"
+            "disconnect workers or native control cleanup did not finish"
         );
         thread::sleep(Duration::from_millis(1));
     }
