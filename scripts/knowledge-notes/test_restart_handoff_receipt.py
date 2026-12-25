@@ -83,3 +83,22 @@ class PointerGeometryTests(unittest.TestCase):
         got = geometry_receipt("32", (10, 20), {}, runner=Mock(
             side_effect=subprocess.TimeoutExpired(["xwininfo"], 3)))
         self.assertEqual(got, {"pointer": {}, "error_type": "TimeoutExpired"})
+
+    def test_root_query_refuses_wrong_target_point_or_changed_stack(self):
+        from restart_handoff_receipt import verify_root_hit
+        root = {"child": 32, "root_point": [403, 299], "client_point": [403, 299]}
+        child = {"child": 0, "root_point": [403, 299], "client_point": [353, 279]}
+        for samples, ok in [
+            ([root, child, root], True),
+            ([dict(root, child=33)], False),
+            ([None], False),
+            ([root, dict(child, client_point=[354, 279]), root], False),
+            ([root, child, dict(root, child=33)], False),
+            ([root, child, dict(root, root_point=[404, 299])], False),
+            ([root, None, root], False),
+        ]:
+            receipt = {}
+            iterator = iter(samples)
+            self.assertEqual(verify_root_hit(lambda _: next(iterator), 1, 32,
+                                             (353, 279), receipt), ok)
+            self.assertTrue("root_hit" in receipt)

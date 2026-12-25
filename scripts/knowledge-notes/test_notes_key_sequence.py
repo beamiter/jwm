@@ -64,3 +64,30 @@ class SequenceTests(unittest.TestCase):
                     click_owned_center("20",(480,220),42,lambda _:42,driver=driver)
                 self.assertNotIn(("click","1"),calls)
             self.assertEqual(calls.count(("mousemove","--window","20","480","220")),1)
+
+    def test_zero_requires_independent_server_witness_and_nonzero_mismatch_never_uses_it(self):
+        from notes_key_sequence import click_owned_center
+        for target, verified, expected_click in [
+            ("0", True, True), ("0", False, False), ("21", True, False),
+        ]:
+            calls = []
+            witnesses = []
+            def driver(*args):
+                calls.append(args)
+                if args == ("getwindowfocus",):
+                    return "20"
+                if args == ("getmouselocation", "--shell"):
+                    return f"X=353\nY=279\nSCREEN=0\nWINDOW={target}"
+            def root_witness(window, center):
+                witnesses.append((window, center))
+                return verified
+            if expected_click:
+                click_owned_center("20", (353, 279), 42, lambda _: 42,
+                                   driver=driver, root_witness=root_witness)
+                self.assertEqual(calls.count(("click", "1")), 1)
+            else:
+                with self.assertRaises(RuntimeError):
+                    click_owned_center("20", (353, 279), 42, lambda _: 42,
+                                       driver=driver, root_witness=root_witness)
+                self.assertNotIn(("click", "1"), calls)
+            self.assertEqual(len(witnesses), int(target == "0"))

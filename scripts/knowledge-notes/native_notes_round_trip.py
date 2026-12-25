@@ -18,7 +18,7 @@ import sys
 import time
 
 from editor_window_receipt import reader_receipt
-from restart_handoff_receipt import snapshot as restart_snapshot, geometry_receipt, pointer_sample
+from restart_handoff_receipt import snapshot as restart_snapshot, geometry_receipt, pointer_sample, root_pointer_witness
 from notes_key_sequence import (
     SaveObservation, follow_citation, persist_before_follow, send_key, xdotool,
     raise_owned_window, click_owned_center,
@@ -1097,8 +1097,12 @@ def main():
                                             Atspi, stable_observations, action_index, transient,
                                             expected_body=saved.decode('utf-8'))
                 try:
+                    def verify_root_hit(window, point):
+                        result = root_pointer_witness(window, point, pointer)
+                        pointer["independent_target_matches"] = result
+                        return result
                     click_owned_center(xwindow, center, files.pid, pid_for_window,
-                                       driver=restart_click_driver)
+                                       driver=restart_click_driver, root_witness=verify_root_hit)
                     activate(until("same note edit action in original Files window", lambda: named(
                         traverse(original_editor_route), "在 Notes 中编辑", Atspi,
                         {roles.PUSH_BUTTON}, require_action=True), transient))
@@ -1123,6 +1127,8 @@ def main():
                     except Exception as error:
                         restart_handoff_failure["fresh_error_type"] = type(error).__name__
                     raise
+                restart_handoff_failure = {"pointer": pointer, "initial_selection": initial_pointer,
+                                           "scoped_edit_accepted": True}
                 wid, notes_pid = until("fresh scoped Notes process for the mixed saved draft", observed_editor)
                 if notes_pid == old_notes_pid or note.read_bytes() != saved:
                     raise RuntimeError("restart did not preserve the saved mixed note")
@@ -1173,6 +1179,7 @@ def main():
                 mixed_receipt = {
                     "capture": picture_launch, "capture_pixels": capture_pixels,
                     "uri": picture_uri, "anchor": picture_anchor, "restarted_notes_pid": notes_pid,
+                    "restart_handoff": restart_handoff_failure,
                     "first_picture": follow_picture(),
                 }
 

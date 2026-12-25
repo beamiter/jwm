@@ -38,7 +38,7 @@ def raise_owned_window(window, expected_pid, owner, *, driver=xdotool):
         raise RuntimeError("foreground window does not match the selected process")
 
 
-def click_owned_center(window, center, expected_pid, owner, *, driver=xdotool):
+def click_owned_center(window, center, expected_pid, owner, *, driver=xdotool, root_witness=None):
     """Deliver exactly one physical click, only to the foreground fixture."""
     if owner(window) != expected_pid or driver("getwindowfocus") != window:
         raise RuntimeError("owned window lost focus before pointer move")
@@ -48,7 +48,11 @@ def click_owned_center(window, center, expected_pid, owner, *, driver=xdotool):
     if len(values) != 1 or not values[0].isdigit() or not window.isdigit():
         raise RuntimeError("pointer target could not be witnessed")
     if int(values[0]) != int(window):
-        raise RuntimeError(f"pointer target {values[0]} is not the expected window {window}")
+        # A client-window resolver can return None (0) on a server with no
+        # window manager. Only the real root child and exact client point
+        # can independently establish delivery; never infer it from focus.
+        if int(values[0]) != 0 or root_witness is None or not root_witness(window, center):
+            raise RuntimeError(f"pointer target {values[0]} is not the expected window {window}")
     if owner(window) != expected_pid or driver("getwindowfocus") != window:
         raise RuntimeError("owned window changed after pointer move")
     driver("click", "1")

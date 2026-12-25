@@ -140,3 +140,62 @@ def geometry_receipt(window, center, pointer, *, runner=subprocess.run):
         if "x" in pointer and "y" in pointer:
             result["pointer_matches_translated_center"] = (pointer["x"], pointer["y"]) == (x, y)
     return result
+
+
+def root_pointer_witness(window, center, receipt):
+    """Independent server hit test for the harness's private, unmanaged X11."""
+    import ctypes as c
+    import os
+
+    if os.environ.get("JWM_EDITOR_PRIVATE_X11") != "1":
+        return False
+    try:
+        x = c.CDLL("libX11.so.6")
+        ptr, wid, integer = c.c_void_p, c.c_ulong, c.c_int
+        x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
+        x.XDefaultRootWindow.argtypes, x.XDefaultRootWindow.restype = [ptr], wid
+        x.XCloseDisplay.argtypes, x.XCloseDisplay.restype = [ptr], integer
+        x.XQueryPointer.argtypes = [
+            ptr, wid, c.POINTER(wid), c.POINTER(wid),
+            c.POINTER(integer), c.POINTER(integer), c.POINTER(integer),
+            c.POINTER(integer), c.POINTER(c.c_uint),
+        ]
+        x.XQueryPointer.restype = integer
+        display = x.XOpenDisplay(None)
+        if not display:
+            return False
+        try:
+            root = x.XDefaultRootWindow(display)
+
+            def query(target):
+                r, child = wid(), wid()
+                rx, ry, cx, cy = integer(), integer(), integer(), integer()
+                mask = c.c_uint()
+                same_screen = x.XQueryPointer(
+                    display, target, c.byref(r), c.byref(child), c.byref(rx),
+                    c.byref(ry), c.byref(cx), c.byref(cy), c.byref(mask))
+                if not same_screen or r.value != root:
+                    return None
+                return {"child": child.value, "root_point": [rx.value, ry.value],
+                        "client_point": [cx.value, cy.value]}
+
+            return verify_root_hit(query, root, int(window), center, receipt)
+        finally:
+            x.XCloseDisplay(display)
+    except (OSError, ValueError) as error:
+        receipt["root_witness_error"] = type(error).__name__
+        return False
+
+
+def verify_root_hit(query, root, window, center, receipt):
+    hit = query(root)
+    receipt["root_hit"] = hit
+    if hit is None or hit["child"] != window:
+        return False
+    client = query(window)
+    receipt["client_hit"] = client
+    # Recheck root ownership after the client-relative query.
+    after = query(root)
+    receipt["root_hit_after"] = after
+    return (client is not None and client["client_point"] == list(center)
+            and client["root_point"] == hit["root_point"] and after == hit)
