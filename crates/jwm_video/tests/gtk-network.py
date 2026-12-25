@@ -50,13 +50,25 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
  def call(iface,method,parameters=None):return bus.call_sync(destination,path,iface,method,parameters,None,Gio.DBusCallFlags.NONE,3000,None)
  def value(name):return call('org.freedesktop.DBus.Properties','Get',GLib.Variant('(ss)',(interface,name))).get_child_value(0).get_variant().unpack()
  def windows(title, *, timeout=None):return subprocess.run(['xdotool','search','--onlyvisible','--name',title],capture_output=True,text=True,timeout=timeout).stdout.split()
- def nodes():
-  pending=[pyatspi.Registry.getDesktop(0)];found=[]
+ def nodes(*, locations=None):
+  # Keep the same DFS, child/PID calls and partial-child exception behavior.
+  # When requested, retain only bounded structural ordinals from that walk.
+  # These are locations within a sample, never persistent proxy identities.
+  pending=[(pyatspi.Registry.getDesktop(0),0,(),None)];found=[]
   while pending and len(found)<2000:
-   node=pending.pop();found.append(node)
-   try:pending.extend(node[i] for i in range(min(node.childCount,100)))
+   node,depth,ordinals,parent_visit=pending.pop();visit=len(found)
+   found.append((node,depth,ordinals,parent_visit))
+   try:
+    pending.extend((node[i],depth+1,(ordinals+(i,)) if len(ordinals)<8 else ordinals[:2]+ordinals[-5:]+(i,),visit)
+                   for i in range(min(node.childCount,100)))
    except Exception:pass
-  return [node for node in found if node.get_process_id()==process.pid]
+  owned=[]
+  for node,depth,ordinals,parent_visit in found:
+   if node.get_process_id()!=process.pid:continue
+   owned.append(node)
+   if locations is not None:
+    locations.append({'depth':depth,'ordinals':ordinals,'parent_visit':parent_visit,'ordinals_truncated':depth>8})
+  return owned
  def wait(predicate, *, stage=None, watched=(), samples=None, context=None):
   deadline=time.monotonic()+12
   while time.monotonic()<deadline:
@@ -114,10 +126,10 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
   if samples is None:return next((n for n in nodes() if n.getRoleName()=='push button' and n.name==name),None)
   # Observe the exact owned tree and first-match predicate without another
   # accessibility query on the successful or unsuccessful polling path.
-  started=time.monotonic();sample={}
+  started=time.monotonic();sample={};locations=[]
   try:
    sample['phase']='tree'
-   observed=nodes();sample['owned_nodes']=len(observed)
+   observed=nodes(locations=locations);sample['owned_nodes']=len(observed)
    sample['tree_ms']=round((time.monotonic()-started)*1000,3)
    for index,node in enumerate(observed):
     sample['node_index']=index;sample['phase']='role'
@@ -130,6 +142,9 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
    return None
   except Exception as error:
    lookup_failure(sample,error)
+   if sample['phase'] in ('role','name'):
+    index=sample['node_index']
+    if index<len(locations):sample['node_location']=locations[index]
    raise
   finally:
    sample['lookup_ms']=round((time.monotonic()-started)*1000,3)

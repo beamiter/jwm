@@ -94,8 +94,10 @@ class OpenLookupTests(unittest.TestCase):
         first = Node("push button", "Cancel network video")
         nodes = [Node("label", "Cancel network video"), first,
                  Node("push button", "Cancel network video")]
-        def owned_tree():
+        def owned_tree(*, locations=None):
             calls.append("tree")
+            if locations is not None:
+                locations.extend({"depth": 2, "ordinals": (0, i)} for i in range(len(nodes)))
             return nodes
 
         clock = iter([1.0, 5.2, 5.4])
@@ -110,6 +112,102 @@ class OpenLookupTests(unittest.TestCase):
         self.assertEqual(samples[0]["tree_ms"], 4200.0)
         self.assertEqual(samples[0]["lookup_ms"], 4400.0)
         self.assertEqual(samples[0]["owned_nodes"], 3)
+
+    def test_structural_walk_preserves_original_calls_order_and_partial_children(self):
+        functions, _ = functions_and_body()
+        calls = []
+
+        class Node:
+            def __init__(self, tag, pid, children=(), fail=None):
+                self.tag, self.pid, self.children, self.fail = tag, pid, children, fail
+            @property
+            def childCount(self):
+                calls.append(("count", self.tag))
+                return len(self.children)
+            def __getitem__(self, index):
+                calls.append(("child", self.tag, index))
+                if index == self.fail:
+                    raise RuntimeError("private proxy failure")
+                return self.children[index]
+            def get_process_id(self):
+                calls.append(("pid", self.tag))
+                return self.pid
+
+        foreign = Node("foreign", 4)
+        kept = Node("kept", 7)
+        omitted = Node("omitted", 7)
+        frame = Node("frame", 7, (kept, omitted), fail=1)
+        root = Node("root", 0, (foreign, frame))
+        namespace = dict(pyatspi=SimpleNamespace(Registry=SimpleNamespace(getDesktop=lambda _: root)),
+                         process=SimpleNamespace(pid=7))
+        exec(compile(ast.Module(body=[functions["nodes"]], type_ignores=[]),
+                     str(SOURCE), "exec"), namespace)
+        locations = []
+        self.assertEqual(namespace["nodes"](locations=locations), [frame, kept])
+        self.assertEqual(locations, [
+            {"depth":1, "ordinals":(1,), "parent_visit":0, "ordinals_truncated":False},
+            {"depth":2, "ordinals":(1,0), "parent_visit":1, "ordinals_truncated":False},
+        ])
+        self.assertEqual(calls, [
+            ("count","root"),("child","root",0),("child","root",1),
+            ("count","frame"),("child","frame",0),("child","frame",1),
+            ("count","kept"),("count","foreign"),("pid","root"),("pid","frame"),
+            ("pid","kept"),("pid","foreign"),
+        ])
+
+    def test_structural_location_is_bounded_at_deep_nodes(self):
+        functions, _ = functions_and_body()
+        class Node:
+            def __init__(self, child=None):
+                self.child = child
+            @property
+            def childCount(self):
+                return int(self.child is not None)
+            def __getitem__(self, index):
+                assert index == 0
+                return self.child
+            def get_process_id(self):
+                return 7
+
+        root = Node()
+        for _ in range(40):
+            root = Node(root)
+        namespace = dict(pyatspi=SimpleNamespace(Registry=SimpleNamespace(getDesktop=lambda _: root)),
+                         process=SimpleNamespace(pid=7))
+        exec(compile(ast.Module(body=[functions["nodes"]], type_ignores=[]),
+                     str(SOURCE), "exec"), namespace)
+        locations = []
+        self.assertEqual(len(namespace["nodes"](locations=locations)), 41)
+        self.assertEqual(locations[-1], {"depth": 40, "ordinals": (0,)*8,
+                                         "parent_visit": 39, "ordinals_truncated": True})
+        self.assertFalse(locations[8]["ordinals_truncated"])
+        self.assertTrue(locations[9]["ordinals_truncated"])
+
+    def test_role_failure_records_location_without_querying_later_target(self):
+        functions, _ = functions_and_body()
+        calls = []
+        class Node:
+            def getRoleName(self):
+                calls.append("role")
+                raise RuntimeError("private error text")
+        def owned_tree(*, locations):
+            calls.append("tree")
+            locations.extend([{"depth": 3, "ordinals": (1, 0, 45)}, {"depth": 2}])
+            return [Node(), object()]
+        def lookup_failure(sample, error):
+            sample["lookup_error"] = type(error).__name__
+        clock = iter([1.0, 2.0, 3.0])
+        namespace = dict(nodes=owned_tree, time=SimpleNamespace(monotonic=lambda: next(clock)),
+                         lookup_failure=lookup_failure)
+        exec(compile(ast.Module(body=[functions["button"]], type_ignores=[]),
+                     str(SOURCE), "exec"), namespace)
+        samples = deque(maxlen=8)
+        with self.assertRaises(RuntimeError):
+            namespace["button"]("Open URL…", samples=samples)
+        self.assertEqual(calls, ["tree", "role"])
+        self.assertEqual(samples[0]["phase"], "role")
+        self.assertEqual(samples[0]["node_location"], {"depth": 3, "ordinals": (1, 0, 45)})
+        self.assertNotIn("private error text", str(samples))
 
     def test_cancel_lookup_retains_original_action_and_full_latency_gate(self):
         _, body = functions_and_body()
