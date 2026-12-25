@@ -237,6 +237,14 @@ no comparison on stdout. On success stdout contains one JSON object:
 `{"preview_only":true,"entries":[{"path":"example.md","kind":"different"}]}`.
 The other kinds are `identical`, `local-only`, `peer-only`, and
 `path-conflict`. The paths are advisory observations, not write authority.
+For a caller already holding a local notebook, add
+`--expect-local-root <absolute-root> <device> <inode>` after the pair JSON
+path. The values must be observations from the caller's opened directory.
+The pair path must match, and the local helper independently checks the
+same directory identity on the descriptor it opens and reauthorizes.
+A copied replica token in a replacement directory cannot satisfy the old
+witness. This is a local scope check, not a substitute for SSH authentication,
+replica identity verification, or authorization to write.
 There is no desktop entry, automatic pairing, note body transfer, write,
 delete, or durable common receipt yet.
 

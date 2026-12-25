@@ -748,3 +748,125 @@ assert i.read(1)==b'Q'
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
+
+#[test]
+fn expected_local_root_rejects_a_copied_identity_after_directory_replacement() {
+    use jwm_knowledge::notes_sync::{LocalRootWitness, open_notebook_root};
+
+    let fixture = Sandbox::new();
+    let root = fixture.0.join("notebook");
+    fs::create_dir(&root).unwrap();
+    let token = [[1_u8; 16], [2_u8; 16]].concat();
+    fs::write(root.join(".jwm-notes-replica"), &token).unwrap();
+    fs::write(root.join("研究.md"), b"original\r\n").unwrap();
+    let pinned = open_notebook_root(&root, None).unwrap();
+    let witness = LocalRootWitness::from_file(&pinned).unwrap();
+    let (device, inode) = witness.parts();
+
+    let run = |path: &Path, dev: u64, ino: u64| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-lock"))
+            .arg(path)
+            .args(["--expect-root", &dev.to_string(), &ino.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"JWMNS\x03LQ").ok();
+        child.wait_with_output().unwrap()
+    };
+    let valid = run(&root, device, inode);
+    assert!(valid.status.success());
+    let expected = [b"R".as_slice(), &token, b"L"].concat();
+    assert_eq!(valid.stdout, expected);
+    // The same absolute path and copied 32-byte replica token must not
+    // satisfy a caller holding the original directory observation.
+    let old = fixture.0.join("old");
+    fs::rename(&root, &old).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join(".jwm-notes-replica"), &token).unwrap();
+    fs::write(root.join("研究.md"), b"clone").unwrap();
+    let replacement = run(&root, device, inode);
+    assert!(!replacement.status.success());
+    assert!(replacement.stdout.is_empty());
+    let alias = fixture.0.join("alias");
+    std::os::unix::fs::symlink(&old, &alias).unwrap();
+    let symlink = run(&alias, device, inode);
+    assert!(!symlink.status.success());
+    assert!(symlink.stdout.is_empty());
+    let original = run(&old, device, inode);
+    assert!(original.status.success());
+    assert_eq!(original.stdout, expected);
+    assert_eq!(fs::read(old.join("研究.md")).unwrap(), b"original\r\n");
+    assert_eq!(fs::read(root.join("研究.md")).unwrap(), b"clone");
+}
+
+#[test]
+fn scoped_preview_refuses_wrong_path_witness_and_replica_before_ssh() {
+    use jwm_knowledge::notes_sync::{LocalRootWitness, open_notebook_root};
+
+    let fixture = Sandbox::new();
+    let root = fixture.0.join("notebook");
+    fs::create_dir(&root).unwrap();
+    let token = [[1_u8; 16], [2_u8; 16]].concat();
+    fs::write(root.join(".jwm-notes-replica"), &token).unwrap();
+    let (dev, ino) = LocalRootWitness::from_file(&open_notebook_root(&root, None).unwrap())
+        .unwrap()
+        .parts();
+    let config = fixture.0.join("pair.json");
+    // Invalid SSH arguments would fail after the scope checks. These error
+    // messages must prove path/witness/replica rejection happened first.
+    let pair = serde_json::json!({
+        "local_root": root,
+        "local_identity": "01".repeat(16) + &"02".repeat(16),
+        "peer_identity": "03".repeat(16) + &"04".repeat(16),
+        "peer_host": "-invalid",
+        "peer_user": "fixture",
+        "peer_port": 22,
+        "peer_root": "/peer",
+        "peer_helper": "/bin/peer-helper",
+        "known_hosts": "/tmp/known",
+        "identity_file": "/tmp/key",
+    });
+    fs::write(&config, serde_json::to_vec(&pair).unwrap()).unwrap();
+    let run = |path: &Path, device: u64, inode: u64| {
+        Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-preview"))
+            .arg(&config)
+            .arg("--expect-local-root")
+            .arg(path)
+            .args([device.to_string(), inode.to_string()])
+            .output()
+            .unwrap()
+    };
+    for (output, detail) in [
+        (
+            run(&fixture.0, dev, ino),
+            "does not select the current notebook",
+        ),
+        (
+            run(&root, dev, ino ^ 1),
+            "Current notebook directory changed",
+        ),
+    ] {
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(detail));
+    }
+    fs::write(
+        root.join(".jwm-notes-replica"),
+        [[5_u8; 16], [6_u8; 16]].concat(),
+    )
+    .unwrap();
+    let wrong = run(&root, dev, ino);
+    assert!(!wrong.status.success());
+    assert!(wrong.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr)
+            .contains("Current notebook replica identity changed")
+    );
+    fs::write(root.join(".jwm-notes-replica"), token).unwrap();
+    let scope_valid = run(&root, dev, ino);
+    assert!(!scope_valid.status.success());
+    assert!(scope_valid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&scope_valid.stderr).contains("Invalid explicit SSH host"));
+}

@@ -2,10 +2,9 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use jwm_knowledge::notes_sync::{
-        MAX_MANIFEST_PAYLOAD, MAX_PATH_BYTES, ManifestNote, ReplicaLock, ReplicaLockError,
-        read_manifest, read_replica_identity,
+        LocalRootWitness, MAX_MANIFEST_PAYLOAD, MAX_PATH_BYTES, ManifestNote, ReplicaLock,
+        ReplicaLockError, open_notebook_root, read_manifest, read_replica_identity,
     };
-    use rustix::fs::{Mode, OFlags, open, openat};
     use std::{
         fs::{File, OpenOptions},
         io::{self, Read, Write},
@@ -13,46 +12,12 @@ mod linux {
             fd::{AsRawFd, RawFd},
             unix::fs::{FileTypeExt, OpenOptionsExt},
         },
-        path::{Component, Path},
+        path::Path,
         time::{Duration, Instant},
     };
 
     const MAGIC_PREFIX: &[u8] = b"JWMNS";
     const SESSION_LIMIT: Duration = Duration::from_secs(30);
-    const ROOT_FLAGS: OFlags = OFlags::RDONLY
-        .union(OFlags::DIRECTORY)
-        .union(OFlags::NOFOLLOW)
-        .union(OFlags::CLOEXEC);
-
-    fn open_root(path: &Path) -> io::Result<File> {
-        let mut parts = path.components();
-        if parts.next() != Some(Component::RootDir) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "absolute notebook path required",
-            ));
-        }
-        let mut root = File::from(open("/", ROOT_FLAGS, Mode::empty())?);
-        let mut depth = 0;
-        for part in parts {
-            let Component::Normal(name) = part else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid notebook path",
-                ));
-            };
-            root = File::from(openat(&root, name, ROOT_FLAGS, Mode::empty())?);
-            depth += 1;
-        }
-        if depth == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a notebook cannot be the filesystem root",
-            ));
-        }
-        Ok(root)
-    }
-
     fn read_byte(input: &mut (impl Read + AsRawFd), deadline: Instant) -> io::Result<Option<u8>> {
         fn ready(fd: RawFd, deadline: Instant) -> io::Result<()> {
             loop {
@@ -295,11 +260,20 @@ mod linux {
         let result = (|| -> io::Result<()> {
             let mut args = std::env::args_os().skip(1);
             let root = args.next().ok_or(io::ErrorKind::InvalidInput)?;
-            if args.next().is_some() {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
+            let expected = match args.next() {
+                None => None,
+                Some(flag) if flag == "--expect-root" => {
+                    let device = args.next().ok_or(io::ErrorKind::InvalidInput)?;
+                    let inode = args.next().ok_or(io::ErrorKind::InvalidInput)?;
+                    if args.next().is_some() {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    Some(LocalRootWitness::parse(&device, &inode)?)
+                }
+                Some(_) => return Err(io::ErrorKind::InvalidInput.into()),
+            };
             let path = Path::new(&root);
-            let root = open_root(path)?;
+            let root = open_notebook_root(path, expected)?;
             let deadline = Instant::now() + SESSION_LIMIT;
             // Avoid StdinLock's buffered read, which could make poll miss bytes
             // prefetched into userspace. Read the SSH pipe directly.
@@ -310,7 +284,7 @@ mod linux {
                 || read_byte(&mut input, deadline),
                 io::stdout().lock(),
                 || session_checkpoint(input_fd, deadline),
-                || open_root(path),
+                || open_notebook_root(path, expected),
                 |frame| {
                     // R/L have already been flushed. Open a separate
                     // nonblocking pipe description for the larger v2 reply.

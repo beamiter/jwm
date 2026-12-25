@@ -2,7 +2,8 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use jwm_knowledge::notes_sync::{
-        FirstSyncKind, ReplicaIdentity, preview_child_pair, verify_identity_pair,
+        FirstSyncKind, LocalRootWitness, ReplicaIdentity, open_notebook_root, preview_child_pair,
+        read_replica_identity, verify_identity_pair,
     };
     use serde::Deserialize;
     use std::{
@@ -159,7 +160,8 @@ mod linux {
         serde_json::from_slice(&data).map_err(|_| "Invalid pair configuration")
     }
 
-    fn preview(pair: Pair) -> Result<(), String> {
+    fn preview(pair: Pair, local_scope: Option<(&Path, LocalRootWitness)>) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
         let expected = (
             identity(&pair.local_identity)?,
             identity(&pair.peer_identity)?,
@@ -169,13 +171,33 @@ mod linux {
         if !absolute_member(&pair.local_root) {
             return Err("Local notebook root must be absolute".into());
         }
+        if let Some((path, witness)) = local_scope {
+            if !absolute_member(path) || path != pair.local_root {
+                return Err("Pair configuration does not select the current notebook".into());
+            }
+            // Check before starting either child. The local helper repeats
+            // the same witness on its own pinned descriptor, closing the
+            // gap between this check and its actual lock/inventory open.
+            let opened = open_notebook_root(path, Some(witness))
+                .map_err(|_| "Current notebook directory changed")?;
+            if read_replica_identity(&opened).ok() != Some(expected.0) {
+                return Err("Current notebook replica identity changed".into());
+            }
+        }
         let mut ssh = ssh_command(&pair)?;
         let helper = std::env::current_exe()
             .map_err(|_| "Could not locate local helper")?
             .with_file_name("jwm-notes-sync-lock");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut local = Command::new(helper)
-            .arg(&pair.local_root)
+        if Instant::now() >= deadline {
+            return Err("Pair preview deadline expired during local scope verification".into());
+        }
+        let mut local_command = Command::new(helper);
+        local_command.arg(&pair.local_root);
+        if let Some((_, witness)) = local_scope {
+            let (device, inode) = witness.parts();
+            local_command.args(["--expect-root", &device.to_string(), &inode.to_string()]);
+        }
+        let mut local = local_command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -223,10 +245,31 @@ mod linux {
 
     pub fn run() -> Result<(), String> {
         let mut args = std::env::args_os().skip(1);
-        let Some(config) = args.next().filter(|_| args.next().is_none()) else {
-            return Err("Usage: jwm-notes-sync-preview <pair.json>".into());
+        const USAGE: &str = "Usage: jwm-notes-sync-preview <pair.json> [--expect-local-root <path> <device> <inode>]";
+        let config = args.next().ok_or(USAGE)?;
+        let scope = match args.next() {
+            None => None,
+            Some(flag) if flag == "--expect-local-root" => {
+                let path = args.next().ok_or(USAGE)?;
+                let device = args.next().ok_or(USAGE)?;
+                let inode = args.next().ok_or(USAGE)?;
+                if args.next().is_some() {
+                    return Err(USAGE.into());
+                }
+                Some((
+                    PathBuf::from(path),
+                    LocalRootWitness::parse(&device, &inode)
+                        .map_err(|_| "Invalid current notebook directory witness")?,
+                ))
+            }
+            Some(_) => return Err(USAGE.into()),
         };
-        preview(parse_pair(Path::new(&config))?)
+        preview(
+            parse_pair(Path::new(&config))?,
+            scope
+                .as_ref()
+                .map(|(path, witness)| (path.as_path(), *witness)),
+        )
     }
 
     #[cfg(test)]

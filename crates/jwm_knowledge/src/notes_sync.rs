@@ -8,9 +8,13 @@ mod manifest;
 #[cfg(all(target_os = "linux", feature = "local"))]
 mod replica_lock;
 #[cfg(all(target_os = "linux", feature = "local"))]
+mod root;
+#[cfg(all(target_os = "linux", feature = "local"))]
 pub use manifest::{ManifestNote, read_manifest};
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use replica_lock::{ReplicaLock, ReplicaLockError};
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub use root::{LocalRootWitness, open_notebook_root};
 
 mod identity;
 #[cfg(all(target_os = "linux", feature = "local"))]
