@@ -633,9 +633,17 @@ impl Library {
         if identity(&std::fs::metadata(&root)?) != identity(&root_metadata) {
             return Err("Music root changed during scan; retry".into());
         }
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A fully unchanged scan has nothing to publish. Validate its
+        // original catalog against a single read snapshot instead of
+        // holding the WAL writer lock while comparing every track. Its
+        // result describes that snapshot; all changed or removed tracks
+        // still require the original immediate publication transaction.
+        let unchanged = summary.indexed == 0 && summary.unchanged == original_tracks;
+        let transaction = self.connection.transaction_with_behavior(if unchanged {
+            TransactionBehavior::Deferred
+        } else {
+            TransactionBehavior::Immediate
+        })?;
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
@@ -1463,6 +1471,119 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_scan_validates_without_waiting_for_a_queue_writer() {
+        let fixture =
+            std::env::temp_dir().join(format!("jwm-music-read-scan-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let music = fixture.join("music");
+        std::fs::create_dir(&music).unwrap();
+        let db = fixture.join("catalog.db");
+        let mut scanner = Library::open(&db).unwrap();
+        scanner.add_root(&music).unwrap();
+        let track = music.join("Stable.wav");
+        std::fs::write(&track, b"synthetic stable").unwrap();
+        let cancelled = AtomicBool::new(false);
+        let extract = |path: &Path, _: &std::fs::File, _: &AtomicBool| -> Result<Track> {
+            Ok(Track {
+                path: path.to_string_lossy().into_owned(),
+                title: "Stable".into(),
+                artist: String::new(),
+                album: String::new(),
+                duration_seconds: Some(20.0),
+            })
+        };
+        scanner
+            .scan_with_probe(&music, &cancelled, || Ok(()), extract)
+            .unwrap();
+        let mut foreground = Library::open(&db).unwrap();
+        let queue_id = foreground.enqueue(&track).unwrap();
+        let opened = foreground.open_queued_session(Some(queue_id)).unwrap();
+        let before = foreground.search("Stable", 10).unwrap();
+        scanner.connection.busy_timeout(Duration::ZERO).unwrap();
+
+        // Genuine second SQLite connection holding the main WAL writer.
+        // Before the change the scanner's BEGIN IMMEDIATE fails with BUSY.
+        let writer = foreground
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        writer.execute("INSERT INTO queue_items(track_id,identity) SELECT id,identity FROM tracks WHERE path=?1",
+                       [track.to_str().unwrap()]).unwrap();
+        let second_id = writer.last_insert_rowid();
+        let summary = scanner
+            .scan_with_probe(
+                &music,
+                &cancelled,
+                || Ok(()),
+                |_, _, _| panic!("unchanged track must not be re-extracted"),
+            )
+            .unwrap();
+        assert_eq!(
+            (summary.unchanged, summary.indexed, summary.removed),
+            (1, 0, 0)
+        );
+        assert_eq!(scanner.search("Stable", 10).unwrap(), before);
+        assert_eq!(scanner.queue().unwrap().len(), 1); // uncommitted queue item is invisible
+        // A changed catalog cannot bypass the writer or publish partially.
+        let added = music.join("New.wav");
+        std::fs::write(&added, b"new").unwrap();
+        let error = scanner
+            .scan_with_probe(&music, &cancelled, || Ok(()), extract)
+            .unwrap_err();
+        assert!(matches!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ));
+        assert_eq!(scanner.search("", 10).unwrap(), before);
+        writer.commit().unwrap();
+        let rows = foreground.queue().unwrap();
+        assert_eq!(
+            rows.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [queue_id, second_id]
+        );
+        assert!(rows[0].current && !rows[1].current);
+        assert!(
+            foreground
+                .save_queue_playback(&QueuePlayback {
+                    queue_id,
+                    session_epoch: opened.session_epoch,
+                    position_us: 1_000_000,
+                    state: "Paused".into(),
+                })
+                .unwrap()
+        );
+        let summary = scanner
+            .scan_with_probe(&music, &cancelled, || Ok(()), extract)
+            .unwrap();
+        assert_eq!((summary.unchanged, summary.indexed), (1, 1));
+        assert_eq!(foreground.search("", 10).unwrap().len(), 2);
+        assert_eq!(
+            foreground
+                .queue()
+                .unwrap()
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+            [queue_id, second_id]
+        );
+        assert_eq!(
+            foreground
+                .restore_queue_playback()
+                .unwrap()
+                .unwrap()
+                .0
+                .position_us,
+            1_000_000
+        );
+        drop(opened);
+        drop(foreground);
+        drop(scanner);
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
     fn scan_probes_without_blocking_queue_writes_and_publishes_only_at_end() {
         let fixture = std::env::temp_dir().join(format!("jwm-music-staged-{}", std::process::id()));
         std::fs::create_dir(&fixture).unwrap();
@@ -1936,6 +2057,93 @@ mod publication_comparison_probe {
             c.execute_batch("ROLLBACK TO compare; RELEASE compare")
                 .unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "100K WAL queue latency during unchanged catalog validation; run explicitly"]
+    fn unchanged_scan_queue_latency() {
+        let fixture =
+            std::env::temp_dir().join(format!("jwm-music-read-scan-bench-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let db = fixture.join("catalog.db");
+        let mut scanner = Library::open(&db).unwrap();
+        scanner.connection.execute_batch("INSERT INTO roots VALUES(1,'/music');
+            CREATE TEMP TABLE scan_prior(path TEXT PRIMARY KEY, identity TEXT NOT NULL);
+            WITH RECURSIVE i(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM i WHERE n<100000)
+            INSERT INTO tracks(id,root_id,path,identity,title,artist,album)
+              SELECT n,1,printf('/music/%06d 歌曲.flac',n),printf('identity-%06d',n),'title','artist','album' FROM i;
+            INSERT INTO scan_prior SELECT path,identity FROM tracks WHERE root_id=1;").unwrap();
+        let mut samples = [Vec::new(), Vec::new()];
+        let mut validation = [Vec::new(), Vec::new()];
+        let mut previous_id = 0;
+        for trial in 0..24 {
+            for v in [trial % 2, 1 - trial % 2] {
+                let mut foreground = Library::open(&db).unwrap();
+                foreground
+                    .connection
+                    .busy_timeout(Duration::from_secs(2))
+                    .unwrap();
+                let behavior = if v == 0 {
+                    TransactionBehavior::Immediate
+                } else {
+                    TransactionBehavior::Deferred
+                };
+                let scan = scanner
+                    .connection
+                    .transaction_with_behavior(behavior)
+                    .unwrap();
+                let id: i64 = scan
+                    .query_row("SELECT id FROM roots WHERE path='/music'", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(id, 1);
+                let (start_tx, start_rx) = std::sync::mpsc::sync_channel(0);
+                let (elapsed, id, validation_elapsed) = std::thread::scope(|scope| {
+                    let writer = scope.spawn(move || {
+                        start_tx.send(()).unwrap();
+                        let started = Instant::now();
+                        let tx = foreground.connection.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+                        tx.execute("INSERT INTO queue_items(track_id,identity) SELECT id,identity FROM tracks WHERE id=1", []).unwrap();
+                        let id = tx.last_insert_rowid();
+                        tx.commit().unwrap();
+                        (started.elapsed().as_secs_f64() * 1000., id)
+                    });
+                    start_rx.recv().unwrap();
+                    let started = Instant::now();
+                    assert!(!scan_catalog_changed(&scan, 1).unwrap());
+                    scan.commit().unwrap();
+                    let validation_elapsed = started.elapsed().as_secs_f64() * 1000.;
+                    let (elapsed, id) = writer.join().unwrap();
+                    (elapsed, id, validation_elapsed)
+                });
+                assert!(id > previous_id);
+                previous_id = id;
+                if trial >= 4 {
+                    samples[v].push(elapsed);
+                    validation[v].push(validation_elapsed);
+                }
+            }
+        }
+        let rows = scanner.queue().unwrap();
+        assert_eq!(rows.len(), 48);
+        assert!(
+            rows.iter()
+                .all(|e| e.unchanged && !e.current && e.path == "/music/000001 歌曲.flac")
+        );
+        assert!(rows.windows(2).all(|pair| pair[0].id + 1 == pair[1].id));
+        for (name, values) in [
+            ("queue_write", &mut samples),
+            ("validation", &mut validation),
+        ] {
+            for v in values.iter_mut() {
+                v.sort_by(f64::total_cmp);
+            }
+            eprintln!(
+                "{name} P50 {:.3} -> {:.3}ms, P95 {:.3} -> {:.3}ms",
+                values[0][9], values[1][9], values[0][18], values[1][18]
+            );
+        }
+        drop(scanner);
+        std::fs::remove_dir_all(fixture).unwrap();
     }
 
     #[test]
