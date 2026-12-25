@@ -17,6 +17,9 @@ mod identity;
 pub use identity::read_replica_identity;
 pub use identity::{IdentityError, ReplicaIdentity, verify_identity_pair};
 
+mod preview;
+pub use preview::{FirstSyncEntry, FirstSyncKind, preview_first_sync};
+
 mod wire;
 pub use wire::{
     CompleteManifest, MAX_MANIFEST_PAYLOAD, MAX_PATH_BYTES, ManifestDecodeError, ManifestEntry,

@@ -487,3 +487,85 @@ fn v3_rejects_malformed_alias_and_replaced_notebook() {
     assert_eq!(good.receive(), b'L');
     assert!(good.0.wait().unwrap().success());
 }
+
+#[test]
+fn v3_first_pair_preview_uses_two_real_locked_inventories_without_writes() {
+    use jwm_knowledge::notes_sync::{
+        CompleteManifest, FirstSyncKind, MAX_MANIFEST_PAYLOAD, ReplicaIdentity,
+        decode_manifest_frame, preview_first_sync, verify_identity_pair,
+    };
+
+    fn inventory(session: &mut Session) -> CompleteManifest {
+        session.write(b"M");
+        assert_eq!(session.receive(), b'M');
+        let stdout = session.0.stdout.as_mut().unwrap();
+        let mut len = [0; 4];
+        stdout.read_exact(&mut len).unwrap();
+        let size = u32::from_be_bytes(len) as usize;
+        assert!(size <= MAX_MANIFEST_PAYLOAD);
+        let mut data = vec![0; size];
+        stdout.read_exact(&mut data).unwrap();
+        decode_manifest_frame(&[&b"M"[..], &len, &data].concat()).unwrap()
+    }
+
+    let a = Sandbox::new();
+    let b = Sandbox::new();
+    let id_a = provision(&a.0, 1, 3);
+    let id_b = provision(&b.0, 2, 4);
+    let pair = (
+        ReplicaIdentity::decode(&id_a).unwrap(),
+        ReplicaIdentity::decode(&id_b).unwrap(),
+    );
+    let a_notes = [
+        ("same.md", "研究\r\n"),
+        ("shared.md", "local"),
+        ("only.txt", ""),
+    ];
+    let b_notes = [
+        ("same.md", "研究\r\n"),
+        ("shared.md", "peer"),
+        ("remote.txt", "new"),
+    ];
+    for (root, notes) in [(&a.0, &a_notes[..]), (&b.0, &b_notes[..])] {
+        for (name, body) in notes {
+            fs::write(root.join(name), body.as_bytes()).unwrap();
+        }
+    }
+    let mut local = hello_v3(&a.0, id_a);
+    let mut peer = hello_v3(&b.0, id_b);
+    assert!(verify_identity_pair(pair, pair).is_ok());
+    // Both authenticated identities have been checked before either lock.
+    local.write(b"L");
+    assert_eq!(local.receive(), b'L');
+    peer.write(b"L");
+    assert_eq!(peer.receive(), b'L');
+    assert!(matches!(acquire(&a.0), Err(b'B')));
+    assert!(matches!(acquire(&b.0), Err(b'B')));
+    let a_inventory = inventory(&mut local);
+    let b_inventory = inventory(&mut peer);
+    let preview = preview_first_sync(pair, pair, &a_inventory, &b_inventory).unwrap();
+    assert_eq!(
+        preview
+            .iter()
+            .map(|item| (item.path, item.kind))
+            .collect::<Vec<_>>(),
+        [
+            ("only.txt", FirstSyncKind::LocalOnly),
+            ("remote.txt", FirstSyncKind::PeerOnly),
+            ("same.md", FirstSyncKind::Identical),
+            ("shared.md", FirstSyncKind::Different),
+        ]
+    );
+    for session in [&mut local, &mut peer] {
+        session.write(b"Q");
+        assert!(session.0.wait().unwrap().success());
+    }
+    drop(acquire(&a.0).expect("local released"));
+    drop(acquire(&b.0).expect("peer released"));
+    for (root, notes) in [(&a.0, &a_notes[..]), (&b.0, &b_notes[..])] {
+        assert_eq!(fs::read_dir(root).unwrap().count(), notes.len() + 1);
+        for (name, body) in notes {
+            assert_eq!(fs::read(root.join(name)).unwrap(), body.as_bytes());
+        }
+    }
+}

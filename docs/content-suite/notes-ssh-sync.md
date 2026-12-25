@@ -144,6 +144,19 @@ and operator provisioning remain mandatory. The client pairing validator
 is transport independent, not a desktop transport client. No body transfer,
 write, or sync UI is enabled.
 
+## First-pair comparison (read-only development checkpoint)
+
+The first-pair preview compares two complete, independently identity-checked
+inventories with no presumed common base. In exact sorted path order it labels
+identical notes, local-only and peer-only observations, differing bytes, and
+visible file/directory ancestor conflicts across the two replicas. Differing
+notes are not automatically resolved. An absent note in a manifest is not
+proof that a destination path is free (empty directories and unrelated file
+types are not listed). This preview never authorizes file publication or
+deletion, and is not a durable common receipt. It must be invoked only on
+observations obtained with both authenticated sessions locked; the desktop
+transport client and write operation remain unimplemented.
+
 ## Required acceptance before enabling writes
 
 On two independent Linux replicas over real OpenSSH: simultaneous opposite
