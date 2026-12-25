@@ -88,3 +88,28 @@ attempts: [CI](https://github.com/beamiter/jwm/actions/runs/46807118493),
 [Remote Wayland source safety](https://github.com/beamiter/jwm/actions/runs/46807118489).
 These receipts establish the existing implementation's integration baseline;
 they are not TIFF/JPEG decoder acceptance results.
+
+### TIFF worker protocol (not yet enabled for Viewer navigation)
+
+The existing isolated executable accepts explicit `tiff-probe` and
+`tiff-region x,y,width,height,step` requests on its inherited regular-file
+descriptor. Both use the existing seccomp filter, 256 MiB address-space and
+2-second CPU caps; parent requests use the original 3-second region deadline.
+The fixed 20-byte `TIF1` reply carries validated source and native block
+geometry, never pixels. A region reply is existing native-endian Cairo
+`IMG1` pixels at exactly the requested output geometry, or a bounded error
+(including separate unsupported, bounds, budget and decode errors). A probe
+is not a complete-file integrity check. No extra assessment is needed before
+ordinary decoding because the backend rechecks admission.
+
+Normal image open, thumbnail, crop, and current PPM/BMP navigation are
+unchanged. Do not route TIFF from the UI until verified navigation geometry
+is published separately from fit pixels. The normal 8,003 × 4,001 example's
+1,001 × 501 fit exceeds the backend's 64 MiB native-work budget, while exact
+1:1 edge and center requests remain admissible. The worker regression checks
+these separate results on one pinned descriptor; it is not a GUI navigation
+test. A product route must independently verify descriptor/path FileVersion
+before and after, reserve codec working bytes plus output across all workers,
+retain generation/cancellation and existing resource limits, and provide a
+truthful unavailable or independently validated bounded fit. Do not silently
+substitute a coarsened overview or unbounded full decode.

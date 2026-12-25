@@ -30,6 +30,7 @@ use std::{
 const WORKER_OPTION: &str = "--isolated-image-decode";
 const IMAGE: &[u8; 4] = b"IMG1";
 const METADATA: &[u8; 4] = b"MET1";
+const TIFF_SOURCE: &[u8; 4] = b"TIF1";
 const ERROR: &[u8; 4] = b"ERR1";
 const GRAY: &[u8; 4] = b"RAW1";
 const GRAY_ALPHA: &[u8; 4] = b"RAW2";
@@ -52,11 +53,13 @@ enum Purpose {
     Metadata,
     Crop(CropPlan),
     Region(super::region::Plan),
+    TiffProbe,
+    TiffRegion(super::region::Plan),
 }
 
 impl Purpose {
     fn output_bytes(self, budget: Option<u64>) -> u64 {
-        if let Self::Region(plan) = self {
+        if let Self::Region(plan) | Self::TiffRegion(plan) = self {
             let (w, h) = plan.dimensions();
             return u64::from(w) * u64::from(h) * 4;
         }
@@ -66,6 +69,9 @@ impl Purpose {
         }
         if self == Self::Thumbnail {
             return u64::from(THUMBNAIL_EDGE).pow(2) * 4;
+        }
+        if self == Self::TiffProbe {
+            return 8;
         }
         if self == Self::Metadata {
             return MAX_METADATA_BYTES as u64;
@@ -392,7 +398,9 @@ pub(super) fn decode_for_view(
             }
             prepare_samples(samples)?
         }
-        Frame::Metadata(_) => return Err("图片解码器返回了意外的详细信息。".into()),
+        Frame::Metadata(_) | Frame::TiffSource(_) => {
+            return Err("图片解码器返回了意外的详细信息。".into());
+        }
     };
     Ok((output, version))
 }
@@ -489,7 +497,11 @@ fn decode_isolated_credited(
     let duration = if speculative_budget.is_some()
         || matches!(
             purpose,
-            Purpose::Thumbnail | Purpose::Metadata | Purpose::Region(_)
+            Purpose::Thumbnail
+                | Purpose::Metadata
+                | Purpose::Region(_)
+                | Purpose::TiffProbe
+                | Purpose::TiffRegion(_)
         ) {
         3
     } else {
@@ -521,6 +533,12 @@ fn decode_isolated_credited(
         Purpose::Region(plan) => {
             command.arg("region").arg(plan.argument());
         }
+        Purpose::TiffProbe => {
+            command.arg("tiff-probe");
+        }
+        Purpose::TiffRegion(plan) => {
+            command.arg("tiff-region").arg(plan.argument());
+        }
     }
     let child = command
         .stdin(Stdio::from(clone_source))
@@ -538,6 +556,9 @@ fn decode_isolated_credited(
     if purpose == Purpose::Metadata {
         return read_metadata(&mut output, length).map(Frame::Metadata);
     }
+    if purpose == Purpose::TiffProbe {
+        return read_tiff_source(&mut output, length).map(Frame::TiffSource);
+    }
     let max_pixels = purpose.output_bytes(speculative_budget);
     let sample_limit = if matches!(purpose, Purpose::Crop(_)) {
         MAX_EXPORT_BYTES
@@ -545,6 +566,11 @@ fn decode_isolated_credited(
         MAX_RASTER_BYTES as u64
     };
     let (width, height, layout) = read_header(&mut output, length, max_pixels, sample_limit)?;
+    if let Purpose::TiffRegion(plan) = purpose
+        && ((width, height) != plan.dimensions() || layout.is_some())
+    {
+        return Err("TIFF region reply geometry invalid".into());
+    }
     if let Some(layout) = layout {
         if !matches!(purpose, Purpose::CacheSamples | Purpose::Crop(_)) {
             return Err("图片解码器返回了意外的像素布局。".into());
@@ -582,6 +608,7 @@ enum Frame {
     Cairo(PreparedImage),
     Samples(ImageSamples),
     Metadata(PhotoMetadata),
+    TiffSource(jwm_tiff_region::SourceInfo),
 }
 
 fn output_file() -> io::Result<File> {
@@ -791,6 +818,53 @@ fn read_metadata(output: &mut File, length: u64) -> Result<PhotoMetadata, String
     serde_json::from_slice(&packet).map_err(|_| invalid())
 }
 
+// This fixed packet conveys a validated directory geometry, never a frame.
+// Independently bound all fields received from the isolated parser.
+fn read_tiff_source(output: &mut File, length: u64) -> Result<jwm_tiff_region::SourceInfo, String> {
+    let invalid = || "TIFF source reply invalid".to_owned();
+    let mut header = [0; HEADER_BYTES as usize];
+    output.read_exact(&mut header).map_err(|_| invalid())?;
+    if &header[..4] == ERROR {
+        output.rewind().map_err(|_| invalid())?;
+        return Err(read_header(output, length, 0, 0)
+            .err()
+            .unwrap_or_else(invalid));
+    }
+    if &header[..4] != TIFF_SOURCE || length != HEADER_BYTES + 8 {
+        return Err(invalid());
+    }
+    let mut block = [0; 8];
+    output.read_exact(&mut block).map_err(|_| invalid())?;
+    let info = jwm_tiff_region::SourceInfo {
+        width: u32::from_le_bytes(header[4..8].try_into().unwrap()),
+        height: u32::from_le_bytes(header[8..12].try_into().unwrap()),
+        block_width: u32::from_le_bytes(block[..4].try_into().unwrap()),
+        block_height: u32::from_le_bytes(block[4..].try_into().unwrap()),
+    };
+    if [info.width, info.height, info.block_width, info.block_height]
+        .into_iter()
+        .any(|v| !(1..=65536).contains(&v))
+        || u64::from(info.block_width) * u64::from(info.block_height) * 3 > 8 * 1024 * 1024
+        || u64::from(info.width.div_ceil(info.block_width))
+            * u64::from(info.height.div_ceil(info.block_height))
+            > 65536
+    {
+        return Err(invalid());
+    }
+    Ok(info)
+}
+
+fn tiff_error(error: jwm_tiff_region::Error) -> String {
+    match error {
+        jwm_tiff_region::Error::Unsupported => "TIFF unsupported profile",
+        jwm_tiff_region::Error::Bounds => "TIFF region bounds",
+        jwm_tiff_region::Error::Budget => "TIFF region budget",
+        jwm_tiff_region::Error::Decode => "TIFF region decode failed",
+        jwm_tiff_region::Error::Cancelled => "TIFF region cancelled",
+    }
+    .into()
+}
+
 #[doc(hidden)]
 pub fn decode_worker_entry() -> Option<ExitCode> {
     let mut arguments = std::env::args_os().skip(1);
@@ -815,6 +889,33 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
             return jwm_content_metadata::inspect_image(&source, metadata.len())
                 .map(Frame::Metadata)
                 .map_err(|error| error.to_string());
+        }
+        // Explicit worker protocol only; normal Viewer open is unchanged
+        // until source identity and fit/navigation publication are separated.
+        if purpose == Purpose::TiffProbe {
+            return jwm_tiff_region::probe(&source, metadata.len(), &AtomicBool::new(false))
+                .map(Frame::TiffSource)
+                .map_err(tiff_error);
+        }
+        if let Purpose::TiffRegion(plan) = purpose {
+            let pixels = jwm_tiff_region::read_region(
+                &source,
+                metadata.len(),
+                jwm_tiff_region::Region {
+                    x: plan.x,
+                    y: plan.y,
+                    width: plan.width,
+                    height: plan.height,
+                    step: plan.step,
+                },
+                &AtomicBool::new(false),
+            )
+            .map_err(tiff_error)?;
+            return Ok(Frame::Cairo(prepare_surface_pixels(DecodedImage {
+                width: pixels.width,
+                height: pixels.height,
+                pixels: pixels.rgba,
+            })));
         }
         if let Purpose::Region(plan) = purpose {
             return super::region::read_cairo_with_len(
@@ -996,6 +1097,10 @@ fn parse_args(
         Some(arg) if arg == "cache-samples" && budget.is_none() => Purpose::CacheSamples,
         Some(arg) if arg == "thumbnail" && budget.is_none() => Purpose::Thumbnail,
         Some(arg) if arg == "metadata" && budget.is_none() => Purpose::Metadata,
+        Some(arg) if arg == "tiff-probe" && budget.is_none() => Purpose::TiffProbe,
+        Some(arg) if arg == "tiff-region" && budget.is_none() => {
+            Purpose::TiffRegion(super::region::Plan::parse(args.next()?.to_str()?)?)
+        }
         Some(arg) if arg == "region" && budget.is_none() => {
             Purpose::Region(super::region::Plan::parse(args.next()?.to_str()?)?)
         }
@@ -1024,6 +1129,12 @@ fn write_output(output: &mut impl Write, result: Result<Frame, String>) -> io::R
                 SampleLayout::Rgba => RGBA,
             };
             write_packet(output, tag, samples.width, samples.height, &samples.bytes)
+        }
+        Ok(Frame::TiffSource(info)) => {
+            let mut bytes = [0; 8];
+            bytes[..4].copy_from_slice(&info.block_width.to_le_bytes());
+            bytes[4..].copy_from_slice(&info.block_height.to_le_bytes());
+            write_packet(output, TIFF_SOURCE, info.width, info.height, &bytes)
         }
         Ok(Frame::Metadata(info)) => {
             let bytes = serde_json::to_vec(&info).map_err(io::Error::other)?;
@@ -1081,7 +1192,12 @@ fn restrict_worker(parent: libc::pid_t, budget: Option<u64>, purpose: Purpose) -
     )?;
     lower_limit(
         libc::RLIMIT_AS,
-        if budget.is_some() || matches!(purpose, Purpose::Region(_)) {
+        if budget.is_some()
+            || matches!(
+                purpose,
+                Purpose::Region(_) | Purpose::TiffProbe | Purpose::TiffRegion(_)
+            )
+        {
             256
         } else {
             512
@@ -1093,7 +1209,11 @@ fn restrict_worker(parent: libc::pid_t, budget: Option<u64>, purpose: Purpose) -
         if budget.is_some()
             || matches!(
                 purpose,
-                Purpose::Thumbnail | Purpose::Metadata | Purpose::Region(_)
+                Purpose::Thumbnail
+                    | Purpose::Metadata
+                    | Purpose::Region(_)
+                    | Purpose::TiffProbe
+                    | Purpose::TiffRegion(_)
             )
         {
             2
@@ -1261,6 +1381,38 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn tiff_probe_packet_is_fixed_bounded_and_not_a_decoded_image() {
+        let info = jwm_tiff_region::SourceInfo {
+            width: 8003,
+            height: 4001,
+            block_width: 256,
+            block_height: 256,
+        };
+        let mut output = output_file().unwrap();
+        write_output(&mut output, Ok(Frame::TiffSource(info))).unwrap();
+        output.rewind().unwrap();
+        assert_eq!(read_tiff_source(&mut output, 20).unwrap(), info);
+        output.rewind().unwrap();
+        assert!(read_tiff_source(&mut output, 21).is_err());
+        output.rewind().unwrap();
+        assert!(read_header(&mut output, 20, 64, 64).is_err());
+        for (w, h, bw, bh) in [
+            (0u32, 1u32, 1u32, 1u32),
+            (65537, 1, 1, 1),
+            (65536, 65536, 1, 1),
+            (1, 1, 65536, 65536),
+        ] {
+            let mut output = output_file().unwrap();
+            let mut bytes = [0; 8];
+            bytes[..4].copy_from_slice(&bw.to_le_bytes());
+            bytes[4..].copy_from_slice(&bh.to_le_bytes());
+            write_packet(&mut output, TIFF_SOURCE, w, h, &bytes).unwrap();
+            output.rewind().unwrap();
+            assert!(read_tiff_source(&mut output, 20).is_err());
+        }
     }
 
     #[test]

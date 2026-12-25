@@ -1422,6 +1422,7 @@ dependencies = [
  "jwm_ipc_client",
  "jwm_knowledge",
  "jwm_markdown",
+ "jwm_tiff_region",
  "libc",
  "pango",
  "pangocairo",
@@ -1528,6 +1529,13 @@ name = "jwm_markdown"
 version = "0.1.0"
 dependencies = [
  "pulldown-cmark",
+]
+
+[[package]]
+name = "jwm_tiff_region"
+version = "0.1.0"
+dependencies = [
+ "tiff",
 ]
 
 [[package]]
