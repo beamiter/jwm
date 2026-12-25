@@ -24,7 +24,10 @@ def run(binaries, count):
         # Use the same isolated database path as the actual GTK product.
         state = work / "state"
         directory = state / "jwm/music"
-        directory.mkdir(parents=True)
+        directory.mkdir(mode=0o700, parents=True)
+        metadata = directory.lstat()
+        assert directory.is_dir() and not directory.is_symlink()
+        assert metadata.st_uid == os.geteuid() and metadata.st_mode & 0o777 == 0o700
         root, fixture_db, target = seed(binaries / "jwm-music-library", work, count)
         database = directory / "library.sqlite3"
         with sqlite3.connect(fixture_db) as source, sqlite3.connect(database) as destination:
