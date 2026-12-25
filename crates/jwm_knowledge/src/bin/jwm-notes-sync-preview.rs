@@ -2,8 +2,8 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use jwm_knowledge::notes_sync::{
-        FirstSyncKind, LocalRootWitness, ReplicaIdentity, open_notebook_root, preview_child_pair,
-        read_replica_identity, verify_identity_pair,
+        FirstSyncKind, LocalRootWitness, ReplicaIdentity, encode_preview_summary,
+        open_notebook_root, preview_child_pair, read_replica_identity, verify_identity_pair,
     };
     use serde::Deserialize;
     use std::{
@@ -160,7 +160,11 @@ mod linux {
         serde_json::from_slice(&data).map_err(|_| "Invalid pair configuration")
     }
 
-    fn preview(pair: Pair, local_scope: Option<(&Path, LocalRootWitness)>) -> Result<(), String> {
+    fn preview(
+        pair: Pair,
+        local_scope: Option<(&Path, LocalRootWitness)>,
+        summary: bool,
+    ) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(30);
         let expected = (
             identity(&pair.local_identity)?,
@@ -218,6 +222,13 @@ mod linux {
         };
         let entries = preview_child_pair(local, peer, expected, deadline)
             .map_err(|e| format!("Pair preview rejected: {e:?}"))?;
+        if summary {
+            let bytes = encode_preview_summary(&entries).map_err(|_| "Invalid preview summary")?;
+            return std::io::stdout()
+                .lock()
+                .write_all(&bytes)
+                .map_err(|_| "Could not write preview summary".into());
+        }
         let entries: Vec<_> = entries
             .into_iter()
             .map(|entry| {
@@ -245,16 +256,21 @@ mod linux {
 
     pub fn run() -> Result<(), String> {
         let mut args = std::env::args_os().skip(1);
-        const USAGE: &str = "Usage: jwm-notes-sync-preview <pair.json> [--expect-local-root <path> <device> <inode>]";
+        const USAGE: &str = "Usage: jwm-notes-sync-preview <pair.json> [--expect-local-root <path> <device> <inode> [--summary-json]]";
         let config = args.next().ok_or(USAGE)?;
+        let mut summary = false;
         let scope = match args.next() {
             None => None,
             Some(flag) if flag == "--expect-local-root" => {
                 let path = args.next().ok_or(USAGE)?;
                 let device = args.next().ok_or(USAGE)?;
                 let inode = args.next().ok_or(USAGE)?;
-                if args.next().is_some() {
-                    return Err(USAGE.into());
+                match args.next() {
+                    None => {}
+                    Some(flag) if flag == "--summary-json" && args.next().is_none() => {
+                        summary = true
+                    }
+                    Some(_) => return Err(USAGE.into()),
                 }
                 Some((
                     PathBuf::from(path),
@@ -269,6 +285,7 @@ mod linux {
             scope
                 .as_ref()
                 .map(|(path, witness)| (path.as_path(), *witness)),
+            summary,
         )
     }
 

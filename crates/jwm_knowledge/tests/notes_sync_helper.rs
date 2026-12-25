@@ -869,4 +869,27 @@ fn scoped_preview_refuses_wrong_path_witness_and_replica_before_ssh() {
     assert!(!scope_valid.status.success());
     assert!(scope_valid.stdout.is_empty());
     assert!(String::from_utf8_lossy(&scope_valid.stderr).contains("Invalid explicit SSH host"));
+    // The compact output is only available with an explicit current-root
+    // witness. A scope error must never become a successful empty summary.
+    let summary = Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-preview"))
+        .arg(&config)
+        .arg("--expect-local-root")
+        .arg(&root)
+        .args([dev.to_string(), (ino ^ 1).to_string()])
+        .arg("--summary-json")
+        .output()
+        .unwrap();
+    assert!(!summary.status.success());
+    assert!(summary.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&summary.stderr).contains("Current notebook directory changed")
+    );
+    let unscoped = Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-preview"))
+        .arg(&config)
+        .arg("--summary-json")
+        .output()
+        .unwrap();
+    assert!(!unscoped.status.success());
+    assert!(unscoped.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unscoped.stderr).contains("Usage:"));
 }

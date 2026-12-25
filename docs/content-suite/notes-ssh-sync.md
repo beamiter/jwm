@@ -245,6 +245,17 @@ same directory identity on the descriptor it opens and reauthorizes.
 A copied replica token in a replacement directory cannot satisfy the old
 witness. This is a local scope check, not a substitute for SSH authentication,
 replica identity verification, or authorization to write.
+With the scoped invocation only, append `--summary-json` for a compact
+desktop-oriented result, e.g.
+`{"schema":1,"preview_only":true,"counts":{"identical":1,"local_only":2,"peer_only":3,"different":4,"path_conflict":0}}`.
+This is a single newline-terminated JSON object of at most 512 bytes; it
+contains counts rather than note paths or contents. Both inventories
+must still be complete and both lock sessions must close successfully.
+A future desktop caller must require EOF and successful child exit as well as
+strict schema validation, and discard stale scope results. Counts classify
+observed note paths, not writes or deletes; an empty successful result is
+distinct from a failure or partial result. The original path-level output
+remains available unchanged.
 There is no desktop entry, automatic pairing, note body transfer, write,
 delete, or durable common receipt yet.
 

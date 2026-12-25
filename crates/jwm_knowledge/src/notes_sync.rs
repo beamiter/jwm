@@ -26,6 +26,14 @@ mod pair_transport;
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use pair_transport::{OwnedFirstSyncEntry, PairPreviewError, preview_child_pair};
 
+#[cfg(all(target_os = "linux", feature = "local"))]
+mod summary;
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub use summary::{
+    MAX_PREVIEW_SUMMARY_BYTES, PreviewCounts, PreviewSummaryError, decode_preview_summary,
+    encode_preview_summary,
+};
+
 mod preview;
 pub use preview::{FirstSyncEntry, FirstSyncKind, preview_first_sync};
 
