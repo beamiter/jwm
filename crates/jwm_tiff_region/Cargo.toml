@@ -1,0 +1,12 @@
+[package]
+name = "jwm_tiff_region"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+tiff = { version = "=0.11.3", default-features = false, features = ["deflate", "lzw"] }
