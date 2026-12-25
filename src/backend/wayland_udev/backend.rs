@@ -8206,11 +8206,17 @@ impl Backend for UdevBackend {
                 }
             }
 
+            let callbacks_due = pacing.callback_wakeup(
+                session_active,
+                self.state.frame_callback_since,
+                frame_started,
+            ) == Some(Duration::ZERO);
+
             if can_present
                 && self
                     .kms
                     .as_ref()
-                    .is_some_and(|kms| kms.borrow().needs_desktop_repair())
+                    .is_some_and(|kms| kms.borrow().needs_desktop_repair(callbacks_due))
             {
                 self.state.needs_redraw = true;
             }
@@ -8224,7 +8230,8 @@ impl Backend for UdevBackend {
                         .as_ref()
                         .zip(self.compositor.as_ref())
                         .filter(|_| {
-                            !self.cursor_motion
+                            !callbacks_due
+                                && !self.cursor_motion
                                 && self.deferred_fbo_presentation.is_none()
                                 && self.shared.lock_safe().cursor_override().is_none()
                         })
@@ -8337,6 +8344,15 @@ impl Backend for UdevBackend {
                     self.state.needs_redraw = false;
                 }
                 if !interrupted && (can_present || (resume_only && !self.state.needs_redraw)) {
+                    let callback_refresh = callbacks_due && can_present;
+                    if can_present
+                        && primary_repaint.is_none()
+                        && (callback_refresh || kms.borrow().needs_render)
+                    {
+                        // A full assembly also captures undamaged callbacks.
+                        // A busy head retains its own deferred redraw.
+                        self.state.frame_callback_since = None;
+                    }
                     if primary_repaint.is_some()
                         && let Some(compositor) = self.compositor.as_mut()
                     {
@@ -8348,6 +8364,7 @@ impl Backend for UdevBackend {
                         &*self.state,
                         cursor_override,
                         std::mem::take(&mut self.cursor_motion),
+                        callback_refresh,
                         primary_repaint,
                         self.compositor.as_ref(),
                         &mut self.deferred_fbo_presentation,
@@ -8457,6 +8474,11 @@ impl Backend for UdevBackend {
                 [
                     kms.next_frame_watchdog_wakeup(),
                     kms.next_routed_screenshot_wakeup(),
+                    pacing.callback_wakeup(
+                        session_active,
+                        self.state.frame_callback_since,
+                        Instant::now(),
+                    ),
                     deferred_wakeup,
                 ]
                 .into_iter()

@@ -62,6 +62,15 @@ surface. A late flip can complete only requests through that callback.
 Once another head has completed it, the old flip leaves newer requests
 alone, even if the client has reused the callback's protocol ID.
 
+On an otherwise idle desktop, a mapped surface can commit a frame request
+without attaching a buffer or reporting damage. JWM schedules one pass at
+the current retry interval. More requests share that deadline. A regular
+redraw can collect the requests earlier, while a suspended session or a
+busy group of outputs waits for presentation to resume. This bounds idle
+callback traffic even when the next pass needs no new framebuffer.
+A callback pass can reuse an unchanged desktop texture. A static head
+may still need a flip when its buffer age requires repainting old damage.
+
 A fullscreen client can bypass the desktop on its first frame. If the
 compositor already holds the client's feedback but has no record of
 sampling the surface, a direct primary assignment can claim it for the

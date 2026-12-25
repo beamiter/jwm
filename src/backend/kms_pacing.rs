@@ -138,6 +138,24 @@ impl Default for Pacing {
 }
 
 impl Pacing {
+    /// A callback without new pixels may complete on an empty frame.
+    /// Wait a period before waking an idle desktop so a client requesting
+    /// another callback from done cannot turn dispatch into a busy loop.
+    pub(crate) fn callback_wakeup(
+        self,
+        active: bool,
+        since: Option<Instant>,
+        now: Instant,
+    ) -> Option<Duration> {
+        if !active || !self.can_update {
+            return None;
+        }
+        Some(
+            self.retry
+                .saturating_sub(now.saturating_duration_since(since?)),
+        )
+    }
+
     /// A disjoint busy head is already presenting its own framebuffer.
     /// A deferred head still needs the desktop texture, which becomes
     /// stale as soon as a client advances through direct scanout.
@@ -232,6 +250,35 @@ pub(super) fn pacing(heads: impl Iterator<Item = Head>, allow_mixed: bool) -> Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undamaged_callbacks_wait_for_a_period_and_a_presentable_head() {
+        let start = Instant::now();
+        for retry in [
+            Duration::from_nanos(4_166_666),
+            Duration::from_nanos(16_666_666),
+        ] {
+            let mut pace = Pacing {
+                retry,
+                ..Pacing::default()
+            };
+            let due = start + retry;
+            assert_eq!(pace.callback_wakeup(true, None, due), None);
+            assert_eq!(pace.callback_wakeup(true, Some(start), start), Some(retry));
+            assert_eq!(
+                pace.callback_wakeup(true, Some(start), due - Duration::from_nanos(1)),
+                Some(Duration::from_nanos(1))
+            );
+            assert_eq!(pace.callback_wakeup(false, Some(start), due), None);
+            assert_eq!(
+                pace.callback_wakeup(true, Some(start), due),
+                Some(Duration::ZERO)
+            );
+            pace.can_update = false;
+            pace.can_resume = true;
+            assert_eq!(pace.callback_wakeup(true, Some(start), due + retry), None);
+        }
+    }
 
     fn head(hz: u64, pending: bool) -> Head {
         Head {

@@ -243,8 +243,8 @@ const fn compositor_output_texture_identity_matches(
 }
 
 /// Smithay treats a static texture with a new element id as fully damaged.
-/// Only a cursor-only pass may reuse the id of the last desktop draw. A
-/// normal redraw can change pixels even when GL reuses the same allocation.
+/// Cursor motion and undamaged callbacks can reuse the last desktop id.
+/// A regular redraw can change pixels even if GL reuses the allocation.
 #[derive(Default)]
 struct DesktopDamage {
     last: Option<(u32, u64, Id)>,
@@ -272,11 +272,11 @@ impl DesktopDamage {
         &mut self,
         texture: u32,
         generation: u64,
-        cursor_only: bool,
+        reuse_unchanged: bool,
         cursor_visible: bool,
     ) -> (Id, bool) {
         self.had_cursor = cursor_visible;
-        if cursor_only
+        if reuse_unchanged
             && self.matches(texture, generation)
             && let Some((_, _, id)) = &self.last
         {
@@ -4709,10 +4709,11 @@ impl KmsState {
         self.desktop_stale = false;
     }
 
-    pub(super) fn needs_desktop_repair(&self) -> bool {
+    pub(super) fn needs_desktop_repair(&self, callbacks_due: bool) -> bool {
         // A rejected queue may have withdrawn a color path, or the scene
         // changed while this head was waiting. Re-evaluate on its deadline.
-        (self.desktop_stale && (self.needs_render || self.capture_readback_pending()))
+        (self.desktop_stale
+            && (self.needs_render || callbacks_due || self.capture_readback_pending()))
             || (self.needs_render && self.outputs.iter().any(|out| out.redraw.retry.retrying()))
     }
 
@@ -10957,6 +10958,7 @@ impl KmsState {
         state: &crate::backend::wayland::state::JwmWaylandState,
         cursor_override: Option<StdCursorKind>,
         cursor_motion: bool,
+        callback_refresh: bool,
         primary_repaint: Option<PrimaryRepaint>,
         compositor: Option<&super::super::compositor::WaylandCompositor>,
         deferred_fbo: &mut Option<super::fbo_presentation::Prepared>,
@@ -10979,10 +10981,11 @@ impl KmsState {
         // must be answered even when nothing on screen needs a frame.
         self.fail_unservable_output_captures(&state.soft_disabled_outputs);
         self.poll_routed_screenshots(&state.soft_disabled_outputs);
-        // A client commit, policy damage or retry always replaces the
-        // desktop identity, including when it arrives with pointer motion.
+        // A callback alone needs a new snapshot of the visible surfaces,
+        // but must not invalidate the desktop texture on unrelated heads.
         let desktop_changed = self.needs_render;
-        let fresh = self.needs_render || cursor_motion || primary_repaint.is_some();
+        let fresh =
+            desktop_changed || callback_refresh || cursor_motion || primary_repaint.is_some();
         let ready_deferred = || {
             self.outputs.iter().any(|out| {
                 out.redraw.deferred && !out.frame_pending && Self::output_participates(out, state)
@@ -11123,6 +11126,7 @@ impl KmsState {
             let cursor_visible = external_output.shows(ExternalElementClass::Cursor);
             let head = &mut self.outputs[out_idx];
             let changed = desktop_changed
+                || callback_refresh
                 || primary_repaint.is_some()
                 || (cursor_motion && head.desktop_damage.cursor_damage(cursor_visible));
             if !head.redraw.take(changed, head.frame_pending) {
@@ -11705,7 +11709,7 @@ impl KmsState {
                     !desktop_changed,
                     cursor_visible,
                 );
-                if reused {
+                if reused && (!callback_refresh || cursor_motion) {
                     out.redraw.cursor_reuses = out.redraw.cursor_reuses.saturating_add(1);
                 }
                 elements.push(Self::compositor_frame_element(
@@ -18832,6 +18836,26 @@ mod frame_callback_cutoff_tests {
                 })
                 .collect()
         }
+    }
+
+    #[test]
+    fn a_late_callback_only_commit_arms_a_single_wakeup_on_a_static_surface() {
+        let mut scene = Scene::new();
+        let queued = scene.sample();
+        scene.server.state.needs_redraw = false;
+        assert!(scene.server.state.frame_callback_since.is_none());
+        let first = scene.request();
+        let armed = scene
+            .server
+            .state
+            .frame_callback_since
+            .expect("mapped callback");
+        let second = scene.request();
+        assert_eq!(scene.server.state.frame_callback_since, Some(armed));
+        assert!(!scene.server.state.needs_redraw);
+        assert!(scene.deliver(&queued, 4).is_empty());
+        let replay = scene.sample();
+        assert_eq!(scene.deliver(&replay, 8), [(first, 8), (second, 8)]);
     }
 
     #[test]

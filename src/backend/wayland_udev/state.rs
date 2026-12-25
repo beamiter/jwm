@@ -406,6 +406,8 @@ pub struct JwmWaylandState {
     /// its shared input state, which drives WM hit testing and cursor rendering.
     pub pending_pointer_warp: Option<Point<f64, Logical>>,
     pub needs_redraw: bool,
+    /// First undamaged frame request still needing a KMS assembly pass.
+    pub(crate) frame_callback_since: Option<Instant>,
     /// Only a matched DRM completion can arm this hint. Keep root-buffer
     /// damage separate so it can never erase concurrent scene damage.
     pub(crate) scanout_hint: Option<u64>,
@@ -4574,6 +4576,7 @@ impl JwmWaylandState {
                 pointer_image: smithay::input::pointer::CursorImageStatus::default_named(),
                 pending_pointer_warp: None,
                 needs_redraw: true,
+                frame_callback_since: None,
                 scanout_hint: None,
                 scanout_repaint: None,
                 dnd_icon: None,
@@ -5936,25 +5939,31 @@ impl CompositorHandler for JwmWaylandState {
             None,
         }
 
-        let (buf_state, has_damage, has_buffer_delta) = with_states(surface, |states| {
-            let mut cached = states.cached_state.get::<SurfaceAttributes>();
-            let current = cached.current();
-            let has_damage = !current.damage.is_empty();
-            let has_buffer_delta = current.buffer_delta.is_some();
-            if let Some(delta) = current.buffer_delta
-                && let Some(data) = states
-                    .data_map
-                    .get::<smithay::input::pointer::CursorImageSurfaceData>()
-            {
-                crate::backend::wayland::cursor::offset_hotspot(data, delta);
-            }
-            let buf_state = match &current.buffer {
-                Some(BufferAssignment::NewBuffer(_)) => BufferState::NewBuffer,
-                Some(BufferAssignment::Removed) => BufferState::Removed,
-                None => BufferState::None,
-            };
-            (buf_state, has_damage, has_buffer_delta)
-        });
+        let (buf_state, has_damage, has_buffer_delta, callbacks_pending) =
+            with_states(surface, |states| {
+                let mut cached = states.cached_state.get::<SurfaceAttributes>();
+                let current = cached.current();
+                let has_damage = !current.damage.is_empty();
+                let has_buffer_delta = current.buffer_delta.is_some();
+                if let Some(delta) = current.buffer_delta
+                    && let Some(data) = states
+                        .data_map
+                        .get::<smithay::input::pointer::CursorImageSurfaceData>()
+                {
+                    crate::backend::wayland::cursor::offset_hotspot(data, delta);
+                }
+                let buf_state = match &current.buffer {
+                    Some(BufferAssignment::NewBuffer(_)) => BufferState::NewBuffer,
+                    Some(BufferAssignment::Removed) => BufferState::Removed,
+                    None => BufferState::None,
+                };
+                (
+                    buf_state,
+                    has_damage,
+                    has_buffer_delta,
+                    !current.frame_callbacks.is_empty(),
+                )
+            });
 
         // Keep renderer surface state in sync with wl_surface buffer commits.
         // Without this, WaylandSurfaceRenderElement will often have no view/texture and nothing
@@ -6121,6 +6130,16 @@ impl CompositorHandler for JwmWaylandState {
             self.scanout_repaint = win;
         } else if !matches!(buf_state, BufferState::None) || has_damage || has_buffer_delta {
             self.needs_redraw = true;
+        } else if callbacks_pending
+            && self.frame_callback_since.is_none()
+            && smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
+                s.view().is_some()
+            })
+            .unwrap_or(false)
+        {
+            // A flip already queued cannot deliver this request. Preserve the
+            // first deadline across bursts, even if no other damage arrives.
+            self.frame_callback_since = Some(Instant::now());
         }
 
         if win.is_some_and(|window| self.layer_surfaces.contains_key(&window)) {
