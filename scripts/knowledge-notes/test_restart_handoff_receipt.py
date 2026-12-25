@@ -46,3 +46,40 @@ class RestartReceiptTests(unittest.TestCase):
                 return 7
         self.assertEqual(snapshot(Root(), 42, "n", "p", "p/n", None, None, None, ()),
                          {"result": "wrong-process"})
+
+
+class PointerGeometryTests(unittest.TestCase):
+    def test_pointer_zero_is_recorded_not_inferred_as_owner(self):
+        from restart_handoff_receipt import pointer_sample
+        self.assertEqual(pointer_sample("X=353\nY=279\nSCREEN=0\nWINDOW=0\n"),
+                         {"x": 353, "y": 279, "screen": 0, "window": 0})
+        self.assertEqual(pointer_sample("X=-1\nX=2\nY=7\nWINDOW=bad\nTITLE=private\n"),
+                         {"y": 7})
+
+    def test_translated_center_is_independent_of_owner(self):
+        from restart_handoff_receipt import geometry_receipt
+        from unittest.mock import Mock
+        runner = Mock(return_value=Mock(stdout=(
+            'xwininfo: Window id: 0x20 "private title"\n'
+            '  Absolute upper-left X:  -50\n  Absolute upper-left Y:  20\n'
+            '  Width: 960\n  Height: 680\n  Map State: IsViewable\n')))
+        pointer = {"x": 303, "y": 299, "screen": 0, "window": 0}
+        got = geometry_receipt("32", (353, 279), pointer, runner=runner)
+        self.assertEqual(got["translated_root_center_after_input"], [303, 299])
+        self.assertTrue(got["center_inside_client"])
+        self.assertTrue(got["pointer_matches_translated_center"])
+        self.assertEqual(got["pointer"]["window"], 0)
+        self.assertNotIn("private title", str(got))
+        runner.assert_called_once_with(["xwininfo", "-id", "32"], check=True,
+                                       capture_output=True, text=True, timeout=3)
+        got = geometry_receipt("32", (960, 0), pointer, runner=runner)
+        self.assertFalse(got["center_inside_client"])
+        self.assertFalse(got["pointer_matches_translated_center"])
+
+    def test_geometry_unavailable_is_not_a_failed_input_gate(self):
+        from restart_handoff_receipt import geometry_receipt
+        from unittest.mock import Mock
+        import subprocess
+        got = geometry_receipt("32", (10, 20), {}, runner=Mock(
+            side_effect=subprocess.TimeoutExpired(["xwininfo"], 3)))
+        self.assertEqual(got, {"pointer": {}, "error_type": "TimeoutExpired"})

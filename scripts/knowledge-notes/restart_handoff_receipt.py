@@ -1,5 +1,7 @@
 """Bounded, passive evidence for the original Files → Notes restart gate."""
 from dataclasses import dataclass
+import re
+import subprocess
 
 
 @dataclass(frozen=True)
@@ -90,3 +92,51 @@ def snapshot(root, expected_pid, basename, parent, full_path, atspi, observation
         return {"result": "observed", **summarize(nodes, basename, parent, full_path)}
     except Exception as error:
         return {"result": "unavailable", "error_type": type(error).__name__}
+
+
+def pointer_sample(raw):
+    """Keep only the four integer fields from the existing pointer witness."""
+    values = {}
+    for key in ("X", "Y", "SCREEN", "WINDOW"):
+        matches = re.findall(rf"^{key}=(-?\d+)$", raw, re.MULTILINE)
+        if len(matches) == 1:
+            value = int(matches[0])
+            if key in ("X", "Y") or value >= 0:
+                values[key.lower()] = value
+    return values
+
+
+def client_geometry(raw):
+    """X11 client geometry, not a window title or arbitrary xwininfo output."""
+    result = {}
+    for label, key in (("Absolute upper-left X", "x"), ("Absolute upper-left Y", "y"),
+                       ("Width", "width"), ("Height", "height")):
+        matches = re.findall(rf"^\s*{label}:\s+(-?\d+)\s*$", raw, re.MULTILINE)
+        if len(matches) == 1:
+            result[key] = int(matches[0])
+    states = re.findall(r"^\s*Map State:\s+(IsViewable|IsUnviewable|IsUnMapped)\s*$",
+                        raw, re.MULTILINE)
+    if len(states) == 1:
+        result["map_state"] = states[0]
+    return result
+
+
+def geometry_receipt(window, center, pointer, *, runner=subprocess.run):
+    """Post-input diagnostic only; never grants click authorization."""
+    result = {"pointer": pointer}
+    try:
+        raw = runner(["xwininfo", "-id", window], check=True,
+                     capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        result["error_type"] = type(error).__name__
+        return result
+    client = client_geometry(raw)
+    result["client_after_input"] = client
+    if all(key in client for key in ("x", "y", "width", "height")):
+        x, y = client["x"] + center[0], client["y"] + center[1]
+        result["translated_root_center_after_input"] = [x, y]
+        result["center_inside_client"] = (0 <= center[0] < client["width"]
+                                          and 0 <= center[1] < client["height"])
+        if "x" in pointer and "y" in pointer:
+            result["pointer_matches_translated_center"] = (pointer["x"], pointer["y"]) == (x, y)
+    return result

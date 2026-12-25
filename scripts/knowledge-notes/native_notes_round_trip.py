@@ -18,7 +18,7 @@ import sys
 import time
 
 from editor_window_receipt import reader_receipt
-from restart_handoff_receipt import snapshot as restart_snapshot
+from restart_handoff_receipt import snapshot as restart_snapshot, geometry_receipt, pointer_sample
 from notes_key_sequence import (
     SaveObservation, follow_citation, persist_before_follow, send_key, xdotool,
     raise_owned_window, click_owned_center,
@@ -203,7 +203,7 @@ def pid_for_window(window):
     return int(match[1]) if match else None
 
 
-def control_center(node, atspi):
+def control_center(node, atspi, *, receipt=None):
     component = node.get_component_iface()
     if component is None:
         raise RuntimeError("target has no accessible component")
@@ -211,6 +211,8 @@ def control_center(node, atspi):
     bounds = component.get_extents(atspi.CoordType.WINDOW)
     if bounds.width <= 0 or bounds.height <= 0 or min(bounds.x, bounds.y) < 0:
         raise RuntimeError("control has no visible window bounds")
+    if receipt is not None:
+        receipt["title_bounds_window"] = [bounds.x, bounds.y, bounds.width, bounds.height]
     return bounds.x + bounds.width // 2, bounds.y + bounds.height // 2
 
 
@@ -531,7 +533,19 @@ def main():
                 note.name, str(note.parent), Atspi,
             )
 
-        click(until("exact registered Markdown row", observed_registered_note, transient), Atspi, xwindow)
+        initial_target = until("exact registered Markdown row", observed_registered_note, transient)
+        initial_pointer = {}
+        if args.mixed_picture:
+            initial_center = control_center(initial_target, Atspi, receipt=initial_pointer)
+            initial_pointer["center_window"] = list(initial_center)
+            click_center(xwindow, initial_center)
+            try:
+                initial_sample = pointer_sample(xdotool("getmouselocation", "--shell"))
+                initial_pointer["geometry"] = geometry_receipt(xwindow, initial_center, initial_sample)
+            except (OSError, subprocess.SubprocessError) as error:
+                initial_pointer["error_type"] = type(error).__name__
+        else:
+            click(initial_target, Atspi, xwindow)
         print("Selected the registered Markdown document", flush=True)
         activate(control("在 Notes 中编辑", {roles.PUSH_BUTTON}, require_action=True))
         print("Files accepted the scoped Notes handoff action", flush=True)
@@ -1062,13 +1076,14 @@ def main():
                         files_app.get_child_at_index(i) for i in range(files_app.get_child_count()))
                 until("original Files accessibility window retained", original_route_present, transient)
                 raise_owned_window(xwindow, files.pid, pid_for_window)
+                pointer = {"expected_window": xwindow, "expected_pid": files.pid, "click_sent": False}
                 center = control_center(until("same registered Markdown row in the ORIGINAL Files window",
-                    lambda: observed_registered_note(original_editor_route), transient), Atspi)
-                pointer = {"expected_window": xwindow, "expected_pid": files.pid,
-                           "center_window": list(center), "click_sent": False}
+                    lambda: observed_registered_note(original_editor_route), transient), Atspi, receipt=pointer)
+                pointer["center_window"] = list(center)
                 def restart_click_driver(*argv):
                     result = xdotool(*argv)
                     if argv == ("getmouselocation", "--shell"):
+                        pointer["pointer_after_move"] = pointer_sample(result)
                         targets = [line.partition("=")[2] for line in result.splitlines()
                                    if line.startswith("WINDOW=")]
                         pointer["target_matches"] = (len(targets) == 1 and targets[0].isdigit()
@@ -1090,7 +1105,9 @@ def main():
                 except Exception:
                     # No fallback action or repeated click. Observe selection and reader
                     # state in the original root, then a fresh PID-owned app root.
-                    restart_handoff_failure = {"pointer": pointer,
+                    pointer["geometry_at_failure"] = geometry_receipt(
+                        xwindow, center, pointer.get("pointer_after_move", {}))
+                    restart_handoff_failure = {"pointer": pointer, "initial_selection": initial_pointer,
                                                "original": receipt(original_editor_route)}
                     try:
                         fresh_app = app(files.pid)
