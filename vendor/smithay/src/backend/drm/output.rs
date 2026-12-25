@@ -187,6 +187,9 @@ where
     F: std::error::Error + Send + Sync + 'static,
     R: std::error::Error + Send + Sync + 'static,
 {
+    /// Waiting for the renderer failed before a synchronous modeset.
+    #[error("Could not synchronize the composited modeset frame")]
+    SyncInterrupted,
     /// The specified CRTC is already in use
     #[error("The specified CRTC {0:?} is already in use.")]
     DuplicateCrtc(crtc::Handle),
@@ -765,6 +768,15 @@ where
         self.with_compositor(|compositor| compositor.commit_frame())
     }
 
+    /// Re-test the pending mode with an actual swapchain allocation.
+    /// A surface mode test alone cannot prove cross-device import at a
+    /// new size. Keep the current pixel format across the transition.
+    pub fn retest_swapchain(&self) -> FrameResult<(), A, F> {
+        self.with_compositor(|compositor| {
+            compositor.retest_swapchain(self.allocator.clone(), self.renderer_formats.clone())
+        })
+    }
+
     /// Tries to apply a new [`Mode`] for this `DrmOutput`.
     ///
     /// Fails if the mode is not compatible with the underlying
@@ -931,6 +943,8 @@ where
             }
             Err(err) => return Err(DrmOutputManagerError::Frame(err)),
         };
+    } else {
+        res.map_err(DrmOutputManagerError::Frame)?;
     }
 
     Ok(())
@@ -1042,7 +1056,10 @@ where
             .map_err(DrmOutputManagerError::RenderFrame)?;
         if frame_result.needs_sync() {
             if let PrimaryPlaneElement::Swapchain(primary_swapchain_element) = frame_result.primary_element {
-                let _ = primary_swapchain_element.sync.wait();
+                primary_swapchain_element
+                    .sync
+                    .wait()
+                    .map_err(|_| DrmOutputManagerError::SyncInterrupted)?;
             }
         }
         compositor.commit_frame().map_err(DrmOutputManagerError::Frame)?;

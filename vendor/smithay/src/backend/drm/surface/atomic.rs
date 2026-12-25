@@ -72,6 +72,24 @@ impl PartialEq for State {
     }
 }
 
+// Both flags belong to the same CRTC snapshot. DRM does not prescribe the
+// property order, and either flag can be absent on its own.
+fn crtc_active_and_vrr(
+    properties: impl IntoIterator<Item = (property::Handle, property::RawValue)>,
+    active_prop: Option<&property::Handle>,
+    vrr_prop: Option<&property::Handle>,
+) -> (bool, bool) {
+    let (mut active, mut vrr) = (false, false);
+    for (id, value) in properties {
+        if Some(&id) == active_prop {
+            active = ValueType::Boolean.convert_value(value).as_boolean().unwrap_or(false);
+        } else if Some(&id) == vrr_prop {
+            vrr = ValueType::Boolean.convert_value(value).as_boolean().unwrap_or(false);
+        }
+    }
+    (active, vrr)
+}
+
 impl State {
     fn mode_blob(&self) -> Option<property::Value<'static>> {
         self.blob.as_ref().map(|blob| blob.blob)
@@ -132,32 +150,19 @@ impl State {
         // Get the current active (dpms) state and vrr state of the CRTC
         //
         // Changing a CRTC to active might require a modeset
-        let mut active = None;
-        let mut vrr = None;
-        if let Ok(props) = fd.get_properties(crtc) {
+        let (active, vrr) = if let Ok(props) = fd.get_properties(crtc) {
             let active_prop = prop_mapping.crtcs.get(&crtc).and_then(|m| m.get("ACTIVE"));
             let vrr_prop = prop_mapping.crtcs.get(&crtc).and_then(|m| m.get("VRR_ENABLED"));
-            let (ids, vals) = props.as_props_and_values();
-            for (&id, &val) in ids.iter().zip(vals.iter()) {
-                if Some(&id) == active_prop {
-                    active = property::ValueType::Boolean.convert_value(val).as_boolean();
-                    break;
-                }
-                if Some(&id) == vrr_prop {
-                    vrr = property::ValueType::Boolean.convert_value(val).as_boolean();
-                    break;
-                }
-            }
-        }
+            crtc_active_and_vrr(props, active_prop, vrr_prop)
+        } else {
+            (false, false)
+        };
 
         Ok(State {
-            // If we don't know the active state we just assume off.
-            // This is highly unlikely, but having a false negative should do no harm.
-            active: active.unwrap_or(false),
+            active,
             mode: current_mode,
             blob: None,
-            // If we don't know the VRR state, the driver doesn't support the property
-            vrr: vrr.unwrap_or(false),
+            vrr,
             connectors: current_connectors,
         })
     }
@@ -1718,6 +1723,37 @@ impl<'a> AtomicRequest<'a> {
         }
 
         Ok(req)
+    }
+}
+
+#[cfg(test)]
+mod crtc_readback_tests {
+    use super::crtc_active_and_vrr;
+    use drm::control::{from_u32, property};
+
+    #[test]
+    fn active_and_vrr_are_independent_in_either_property_order() {
+        let active = from_u32::<property::Handle>(1).unwrap();
+        let vrr = from_u32::<property::Handle>(2).unwrap();
+        let other = from_u32::<property::Handle>(3).unwrap();
+        for a in [0, 1] {
+            for v in [0, 1] {
+                let props = [(active, a), (other, 1), (vrr, v)];
+                for list in [props, [props[2], props[1], props[0]]] {
+                    assert_eq!(
+                        crtc_active_and_vrr(list, Some(&active), Some(&vrr)),
+                        (a != 0, v != 0)
+                    );
+                }
+            }
+        }
+        let props = [(active, 1), (vrr, 1)];
+        assert_eq!(crtc_active_and_vrr(props, Some(&active), None), (true, false));
+        assert_eq!(crtc_active_and_vrr(props, None, Some(&vrr)), (false, true));
+        assert_eq!(
+            crtc_active_and_vrr([(other, 1)], Some(&active), Some(&vrr)),
+            (false, false)
+        );
     }
 }
 

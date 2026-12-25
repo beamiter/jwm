@@ -6,6 +6,30 @@ License: MIT, preserved in LICENSE.txt. Package version is unchanged. This tree 
 
 `JWM_BACKPORT.patch` is the complete difference from the base revision (`git diff d33a9c98..` of the vendored tree, excluding these two notes). Applying it to a pristine checkout of the base reproduces this directory.
 
+## Per-output scanout, synchronization and color precision (2026-12-25)
+
+The compositor tests exporter-provided modifier sets and retries once
+with an optional fallback exporter after exhausting the preferred color
+formats. Each output keeps its selected exporter. The default still sends
+all common modifiers to the allocator. The implicit/linear compatibility
+case uses the primary plane's modifier, including opaque equivalents.
+`DrmOutput::retest_swapchain` repeats the allocation, export and plane
+test at the pending mode size without changing color depth. Mode errors
+outside the bandwidth retry path propagate to the caller.
+
+`current_swapchain_framebuffer` exposes only the compositor's current
+primary swapchain framebuffer. JWM additionally tracks successful commits,
+matched events and cancellations. The compositor now retains the actual
+primary fence descriptor before reporting that KMS can synchronize a
+frame. An interrupted wait aborts a blocking setup commit.
+
+Atomic state discovery reads ACTIVE and VRR_ENABLED independently in
+either order. The implicit GLES texture shader samples 10-bit desktop
+images at high precision. Regression checks cover reversed CRTC property
+order, a 1,024-level GLES ramp, and [virtual PRIME scanout](../../docs/wayland/virtual-kms.md#cross-device-prime-scanout)
+with kernel framebuffer inspection across mode changes, VT handoff,
+power cycling and device reattachment.
+
 ## Local cross-device framebuffer completion hook (2026-12-25)
 
 `ExportFramebuffer::finish_frame` runs after rendering a damaged primary

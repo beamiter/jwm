@@ -1230,7 +1230,22 @@ where
             && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
             && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
 
-        for format in color_formats {
+        let mut framebuffer_exporter = framebuffer_exporter;
+        let mut fallback = framebuffer_exporter.swapchain_fallback();
+        let formats = color_formats.into_iter().collect::<Vec<_>>();
+        let mut candidates = formats.iter().copied();
+        loop {
+            let format = match candidates.next() {
+                Some(format) => format,
+                None => match fallback.take() {
+                    Some(exporter) if !formats.is_empty() => {
+                        framebuffer_exporter = exporter;
+                        candidates = formats.iter().copied();
+                        continue;
+                    }
+                    _ => break,
+                },
+            };
             debug!("Testing color format: {}", format);
             match Self::find_supported_format(
                 surface.clone(),
@@ -1305,7 +1320,7 @@ where
                 }
             }
         }
-        Err(error.unwrap())
+        Err(error.unwrap_or(FrameError::NoSupportedPlaneFormat))
     }
 
     /// Initialize a new [`DrmCompositor`] with a pre-selected format.
@@ -1520,6 +1535,43 @@ where
             return Err((allocator, FrameError::NoSupportedPlaneFormat));
         }
 
+        let mut allocator = allocator;
+        let mut error = FrameError::NoSupportedPlaneFormat;
+        for candidates in framebuffer_exporter.swapchain_modifier_sets(swapchain_modifiers) {
+            let use_opaque = !plane_formats
+                .iter()
+                .any(|f| f.code == code && candidates.contains(&f.modifier));
+            match Self::test_layout(
+                drm,
+                supports_fencing,
+                planes,
+                allocator,
+                framebuffer_exporter,
+                code,
+                candidates,
+                use_opaque,
+            ) {
+                Ok(result) => return Ok(result),
+                Err((alloc, err)) => {
+                    allocator = alloc;
+                    error = err;
+                }
+            }
+        }
+        Err((allocator, error))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_layout(
+        drm: &DrmSurface,
+        supports_fencing: bool,
+        planes: &Planes,
+        allocator: A,
+        framebuffer_exporter: &F,
+        code: DrmFourcc,
+        swapchain_modifiers: Vec<DrmModifier>,
+        use_opaque: bool,
+    ) -> Result<(Swapchain<A>, bool), (A, FrameErrorType<A, F>)> {
         let mode = drm.pending_mode();
 
         let mut swapchain: Swapchain<A> = Swapchain::new(
@@ -1543,7 +1595,6 @@ where
             }
         };
 
-        let use_opaque = !plane_formats.iter().any(|f| f.code == code);
         let fb_buffer = match framebuffer_exporter.add_framebuffer(
             drm.device_fd(),
             ExportBuffer::Allocator(&buffer),
@@ -1656,38 +1707,28 @@ where
             return Err((allocator, FrameError::NoSupportedRendererFormat));
         }
 
-        let formats = {
-            // Special case: if a format supports explicit LINEAR (but no implicit Modifiers)
-            // and the other doesn't support any modifier, force Implicit.
-            // This should at least result in a working pipeline possibly with a linear buffer,
-            // but we cannot be sure.
-            if (plane_formats.len() == 1
-                && plane_formats.iter().next().unwrap().modifier == DrmModifier::Invalid
-                && renderer_formats
-                    .iter()
-                    .all(|x| x.modifier != DrmModifier::Invalid)
-                && renderer_formats.iter().any(|x| x.modifier == DrmModifier::Linear))
-                || (renderer_formats.len() == 1
-                    && renderer_formats.first().unwrap().modifier == DrmModifier::Invalid
-                    && plane_formats.iter().all(|x| x.modifier != DrmModifier::Invalid)
-                    && plane_formats.iter().any(|x| x.modifier == DrmModifier::Linear))
+        // Where only one side reports modifiers, a linear buffer can be
+        // shared using the other side's implicit API. Pass the plane's
+        // actual modifier to test_format, which intersects it again.
+        let mut modifiers = plane_modifiers
+            .intersection(&renderer_modifiers)
+            .copied()
+            .collect::<Vec<_>>();
+        if modifiers.is_empty() {
+            if plane_modifiers.len() == 1
+                && plane_modifiers.contains(&DrmModifier::Invalid)
+                && renderer_modifiers.contains(&DrmModifier::Linear)
             {
-                vec![DrmFormat {
-                    code,
-                    modifier: DrmModifier::Invalid,
-                }]
-            } else {
-                plane_modifiers
-                    .intersection(&renderer_modifiers)
-                    .cloned()
-                    .map(|modifier| DrmFormat { code, modifier })
-                    .collect::<Vec<_>>()
+                modifiers.push(DrmModifier::Invalid);
+            } else if renderer_modifiers.len() == 1
+                && renderer_modifiers.contains(&DrmModifier::Invalid)
+                && plane_modifiers.contains(&DrmModifier::Linear)
+            {
+                modifiers.push(DrmModifier::Linear);
             }
-        };
+        }
 
-        debug!("Testing Formats: {:?}", formats);
-
-        let modifiers = formats.iter().map(|x| x.modifier).collect::<Vec<_>>();
+        debug!("Testing modifiers: {:?}", modifiers);
 
         let (swapchain, use_opaque) = Self::test_format(
             &drm,
@@ -2391,10 +2432,22 @@ where
             let _ = renderer.cleanup_texture_cache();
         }
 
+        let mut primary_fence_ready = false;
         let primary_plane_element = if render {
             let (slot, sync) = {
-                let primary_plane_state = next_frame_state.plane_state(self.surface.plane()).unwrap();
-                let config = primary_plane_state.config.as_ref().unwrap();
+                let primary_plane_state = next_frame_state.plane_state_mut(self.surface.plane()).unwrap();
+                let config = primary_plane_state.config.as_mut().unwrap();
+                // Export before reporting needs_sync. A native fence may be
+                // exportable in principle but fail to yield an FD this frame.
+                // Retain the exact FD for build_planes and the atomic commit.
+                if self.supports_fencing {
+                    if let Some((sync, fence)) = config.sync.as_mut() {
+                        if fence.is_none() {
+                            *fence = sync.export().map(Arc::new);
+                        }
+                        primary_fence_ready = fence.is_some();
+                    }
+                }
                 (
                     config.buffer.clone(),
                     config
@@ -2448,7 +2501,7 @@ where
             cursor_element: cursor_plane_element,
             states: render_element_states,
             primary_plane_element_id: self.primary_plane_element_id.clone(),
-            supports_fencing: self.supports_fencing,
+            supports_fencing: primary_fence_ready,
         };
 
         // We only store the next frame if it actually contains any changes or if a commit is pending
@@ -2872,6 +2925,16 @@ where
         &self.surface
     }
 
+    /// Return the current primary swapchain framebuffer, excluding direct
+    /// scanout, format probes, prepared frames and pending page flips.
+    pub fn current_swapchain_framebuffer(&self) -> Option<&F::Framebuffer> {
+        let buffer = self.current_frame.plane_buffer(self.surface.plane())?;
+        match (&buffer.buffer, &*buffer.fb.0) {
+            (ScanoutBuffer::Swapchain(_), DrmFramebuffer::Exporter(fb)) => Some(fb),
+            _ => None,
+        }
+    }
+
     /// Get the format of the underlying swapchain
     pub fn format(&self) -> DrmFourcc {
         self.swapchain.format()
@@ -2880,6 +2943,35 @@ where
     /// Get the allowed modifiers of the underlying swapchain
     pub fn modifiers(&self) -> &[DrmModifier] {
         self.swapchain.modifiers()
+    }
+
+    pub(super) fn retest_swapchain(&mut self, allocator: A, formats: Vec<DrmFormat>) -> FrameResult<(), A, F> {
+        let try_exporter = |allocator, exporter: &F| {
+            Self::find_supported_format(
+                self.surface.clone(),
+                self.supports_fencing,
+                &self.planes,
+                allocator,
+                exporter,
+                formats.clone(),
+                self.format(),
+            )
+        };
+        let (swapchain, opaque) = match try_exporter(allocator, &self.framebuffer_exporter) {
+            Ok(result) => result,
+            Err((allocator, error)) => {
+                let Some(fallback) = self.framebuffer_exporter.swapchain_fallback() else {
+                    return Err(error);
+                };
+                let result = try_exporter(allocator, &fallback).map_err(|_| error)?;
+                self.framebuffer_exporter = fallback;
+                result
+            }
+        };
+        self.swapchain = swapchain;
+        self.primary_is_opaque = opaque;
+        self.reset_pending = true;
+        Ok(())
     }
 
     /// Reset the underlying swapchain and assign a new color format.

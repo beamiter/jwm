@@ -10,7 +10,7 @@ use std::{
 use wayland_server::protocol::wl_buffer::WlBuffer;
 
 use crate::backend::{
-    allocator::Buffer,
+    allocator::{Buffer, Modifier},
     renderer::{element::UnderlyingStorage, sync::SyncPoint},
 };
 
@@ -62,6 +62,23 @@ where
         use_opaque: bool,
     ) -> Result<Option<Self::Framebuffer>, Self::Error>;
 
+    /// Order the modifier sets to test for a given swapchain. The default
+    /// lets the allocator choose from the full set. A cross-device exporter
+    /// can test individual layouts and keep the successful one for all slots.
+    fn swapchain_modifier_sets(&self, modifiers: Vec<Modifier>) -> Vec<Vec<Modifier>> {
+        vec![modifiers]
+    }
+
+    /// An alternative exporter to try once after all primary swapchain
+    /// formats fail, including failures during the KMS plane test. The
+    /// selected exporter belongs only to the newly created compositor.
+    fn swapchain_fallback(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Finish a damaged swapchain image before it can be submitted.
     /// Exporters that scan out the original storage need no extra work.
     /// A separate scanout allocation must wait for `sync` before reading.
@@ -97,6 +114,16 @@ where
         guard.add_framebuffer(drm, buffer, use_opaque)
     }
 
+    fn swapchain_modifier_sets(&self, modifiers: Vec<Modifier>) -> Vec<Vec<Modifier>> {
+        self.lock().unwrap().swapchain_modifier_sets(modifiers)
+    }
+
+    fn swapchain_fallback(&self) -> Option<Self> {
+        self.lock().unwrap()
+            .swapchain_fallback()
+            .map(|exporter| Arc::new(Mutex::new(exporter)))
+    }
+
     #[inline]
     fn finish_frame(
         &self,
@@ -130,6 +157,16 @@ where
         use_opaque: bool,
     ) -> Result<Option<Self::Framebuffer>, Self::Error> {
         self.borrow().add_framebuffer(drm, buffer, use_opaque)
+    }
+
+    fn swapchain_modifier_sets(&self, modifiers: Vec<Modifier>) -> Vec<Vec<Modifier>> {
+        self.borrow().swapchain_modifier_sets(modifiers)
+    }
+
+    fn swapchain_fallback(&self) -> Option<Self> {
+        self.borrow()
+            .swapchain_fallback()
+            .map(|exporter| Rc::new(RefCell::new(exporter)))
     }
 
     #[inline]

@@ -10,7 +10,7 @@ precision highp float;
 #if defined(EXTERNAL)
 uniform samplerExternalOES tex;
 #else
-uniform sampler2D tex;
+uniform highp sampler2D tex;
 #endif
 
 uniform float alpha;

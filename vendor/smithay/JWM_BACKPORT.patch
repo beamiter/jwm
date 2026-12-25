@@ -68,7 +68,7 @@ index c1ffc8d..5dfb277 100644
                      .age
                      .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |age| {
 diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
-index 3f471cf..5d48db3 100644
+index 3f471cf..2e52ce9 100644
 --- a/src/backend/drm/compositor/mod.rs
 +++ b/src/backend/drm/compositor/mod.rs
 @@ -175,7 +175,7 @@ use crate::{
@@ -142,7 +142,150 @@ index 3f471cf..5d48db3 100644
  struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> {
      frame: CompositorFrameState<A, F>,
      kind: PreparedFrameKind,
-@@ -2288,6 +2313,21 @@ where
+@@ -1205,7 +1230,22 @@ where
+             && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
+             && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
+ 
+-        for format in color_formats {
++        let mut framebuffer_exporter = framebuffer_exporter;
++        let mut fallback = framebuffer_exporter.swapchain_fallback();
++        let formats = color_formats.into_iter().collect::<Vec<_>>();
++        let mut candidates = formats.iter().copied();
++        loop {
++            let format = match candidates.next() {
++                Some(format) => format,
++                None => match fallback.take() {
++                    Some(exporter) if !formats.is_empty() => {
++                        framebuffer_exporter = exporter;
++                        candidates = formats.iter().copied();
++                        continue;
++                    }
++                    _ => break,
++                },
++            };
+             debug!("Testing color format: {}", format);
+             match Self::find_supported_format(
+                 surface.clone(),
+@@ -1280,7 +1320,7 @@ where
+                 }
+             }
+         }
+-        Err(error.unwrap())
++        Err(error.unwrap_or(FrameError::NoSupportedPlaneFormat))
+     }
+ 
+     /// Initialize a new [`DrmCompositor`] with a pre-selected format.
+@@ -1495,6 +1535,43 @@ where
+             return Err((allocator, FrameError::NoSupportedPlaneFormat));
+         }
+ 
++        let mut allocator = allocator;
++        let mut error = FrameError::NoSupportedPlaneFormat;
++        for candidates in framebuffer_exporter.swapchain_modifier_sets(swapchain_modifiers) {
++            let use_opaque = !plane_formats
++                .iter()
++                .any(|f| f.code == code && candidates.contains(&f.modifier));
++            match Self::test_layout(
++                drm,
++                supports_fencing,
++                planes,
++                allocator,
++                framebuffer_exporter,
++                code,
++                candidates,
++                use_opaque,
++            ) {
++                Ok(result) => return Ok(result),
++                Err((alloc, err)) => {
++                    allocator = alloc;
++                    error = err;
++                }
++            }
++        }
++        Err((allocator, error))
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn test_layout(
++        drm: &DrmSurface,
++        supports_fencing: bool,
++        planes: &Planes,
++        allocator: A,
++        framebuffer_exporter: &F,
++        code: DrmFourcc,
++        swapchain_modifiers: Vec<DrmModifier>,
++        use_opaque: bool,
++    ) -> Result<(Swapchain<A>, bool), (A, FrameErrorType<A, F>)> {
+         let mode = drm.pending_mode();
+ 
+         let mut swapchain: Swapchain<A> = Swapchain::new(
+@@ -1518,7 +1595,6 @@ where
+             }
+         };
+ 
+-        let use_opaque = !plane_formats.iter().any(|f| f.code == code);
+         let fb_buffer = match framebuffer_exporter.add_framebuffer(
+             drm.device_fd(),
+             ExportBuffer::Allocator(&buffer),
+@@ -1631,38 +1707,28 @@ where
+             return Err((allocator, FrameError::NoSupportedRendererFormat));
+         }
+ 
+-        let formats = {
+-            // Special case: if a format supports explicit LINEAR (but no implicit Modifiers)
+-            // and the other doesn't support any modifier, force Implicit.
+-            // This should at least result in a working pipeline possibly with a linear buffer,
+-            // but we cannot be sure.
+-            if (plane_formats.len() == 1
+-                && plane_formats.iter().next().unwrap().modifier == DrmModifier::Invalid
+-                && renderer_formats
+-                    .iter()
+-                    .all(|x| x.modifier != DrmModifier::Invalid)
+-                && renderer_formats.iter().any(|x| x.modifier == DrmModifier::Linear))
+-                || (renderer_formats.len() == 1
+-                    && renderer_formats.first().unwrap().modifier == DrmModifier::Invalid
+-                    && plane_formats.iter().all(|x| x.modifier != DrmModifier::Invalid)
+-                    && plane_formats.iter().any(|x| x.modifier == DrmModifier::Linear))
++        // Where only one side reports modifiers, a linear buffer can be
++        // shared using the other side's implicit API. Pass the plane's
++        // actual modifier to test_format, which intersects it again.
++        let mut modifiers = plane_modifiers
++            .intersection(&renderer_modifiers)
++            .copied()
++            .collect::<Vec<_>>();
++        if modifiers.is_empty() {
++            if plane_modifiers.len() == 1
++                && plane_modifiers.contains(&DrmModifier::Invalid)
++                && renderer_modifiers.contains(&DrmModifier::Linear)
+             {
+-                vec![DrmFormat {
+-                    code,
+-                    modifier: DrmModifier::Invalid,
+-                }]
+-            } else {
+-                plane_modifiers
+-                    .intersection(&renderer_modifiers)
+-                    .cloned()
+-                    .map(|modifier| DrmFormat { code, modifier })
+-                    .collect::<Vec<_>>()
++                modifiers.push(DrmModifier::Invalid);
++            } else if renderer_modifiers.len() == 1
++                && renderer_modifiers.contains(&DrmModifier::Invalid)
++                && plane_modifiers.contains(&DrmModifier::Linear)
++            {
++                modifiers.push(DrmModifier::Linear);
+             }
+-        };
+-
+-        debug!("Testing Formats: {:?}", formats);
++        }
+ 
+-        let modifiers = formats.iter().map(|x| x.modifier).collect::<Vec<_>>();
++        debug!("Testing modifiers: {:?}", modifiers);
+ 
+         let (swapchain, use_opaque) = Self::test_format(
+             &drm,
+@@ -2288,6 +2354,21 @@ where
                      let primary_plane_state = next_frame_state.plane_state_mut(self.surface.plane()).unwrap();
                      let config = primary_plane_state.config.as_mut().unwrap();
  
@@ -164,7 +307,41 @@ index 3f471cf..5d48db3 100644
                      if !had_direct_scan_out {
                          if let Some(render_damage) = render_output_result.damage {
                              trace!("rendering damage: {:?}", render_damage);
-@@ -2439,6 +2479,34 @@ where
+@@ -2351,10 +2432,22 @@ where
+             let _ = renderer.cleanup_texture_cache();
+         }
+ 
++        let mut primary_fence_ready = false;
+         let primary_plane_element = if render {
+             let (slot, sync) = {
+-                let primary_plane_state = next_frame_state.plane_state(self.surface.plane()).unwrap();
+-                let config = primary_plane_state.config.as_ref().unwrap();
++                let primary_plane_state = next_frame_state.plane_state_mut(self.surface.plane()).unwrap();
++                let config = primary_plane_state.config.as_mut().unwrap();
++                // Export before reporting needs_sync. A native fence may be
++                // exportable in principle but fail to yield an FD this frame.
++                // Retain the exact FD for build_planes and the atomic commit.
++                if self.supports_fencing {
++                    if let Some((sync, fence)) = config.sync.as_mut() {
++                        if fence.is_none() {
++                            *fence = sync.export().map(Arc::new);
++                        }
++                        primary_fence_ready = fence.is_some();
++                    }
++                }
+                 (
+                     config.buffer.clone(),
+                     config
+@@ -2408,7 +2501,7 @@ where
+             cursor_element: cursor_plane_element,
+             states: render_element_states,
+             primary_plane_element_id: self.primary_plane_element_id.clone(),
+-            supports_fencing: self.supports_fencing,
++            supports_fencing: primary_fence_ready,
+         };
+ 
+         // We only store the next frame if it actually contains any changes or if a commit is pending
+@@ -2439,6 +2532,34 @@ where
      /// `user_data` can be used to attach some data to a specific buffer and later retrieved with [`DrmCompositor::frame_submitted`]
      #[profiling::function]
      pub fn queue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
@@ -199,7 +376,7 @@ index 3f471cf..5d48db3 100644
          if !self.surface.is_active() {
              return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
          }
-@@ -2448,6 +2516,15 @@ where
+@@ -2448,6 +2569,15 @@ where
              return Err(FrameErrorType::<A, F>::EmptyFrame);
          }
  
@@ -215,7 +392,7 @@ index 3f471cf..5d48db3 100644
          if let Some(plane_state) = prepared_frame.frame.plane_state(self.surface.plane()) {
              if !plane_state.skip {
                  let slot = plane_state.buffer().and_then(|config| match &config.buffer {
-@@ -2464,11 +2541,13 @@ where
+@@ -2464,11 +2594,13 @@ where
          self.queued_frame = Some(QueuedFrame {
              prepared_frame,
              user_data,
@@ -231,7 +408,7 @@ index 3f471cf..5d48db3 100644
      }
  
      /// Commits the current frame for scan-out.
-@@ -2538,21 +2617,42 @@ where
+@@ -2538,21 +2670,42 @@ where
      }
  
      #[profiling::function]
@@ -279,7 +456,7 @@ index 3f471cf..5d48db3 100644
          };
  
          let res = self.handle_flip(&prepared_frame, flip);
-@@ -2567,11 +2667,11 @@ where
+@@ -2567,11 +2720,11 @@ where
          res
      }
  
@@ -294,7 +471,7 @@ index 3f471cf..5d48db3 100644
          match flip {
              Ok(_) => {
                  if prepared_frame.kind == PreparedFrameKind::Full {
-@@ -2619,7 +2719,7 @@ where
+@@ -2619,7 +2772,7 @@ where
          if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
              std::mem::swap(&mut frame, &mut self.current_frame);
              if self.queued_frame.is_some() {
@@ -303,7 +480,7 @@ index 3f471cf..5d48db3 100644
              }
              Ok(Some(user_data))
          } else {
-@@ -2632,6 +2732,12 @@ where
+@@ -2632,6 +2785,12 @@ where
          self.swapchain.reset_buffers();
      }
  
@@ -316,7 +493,60 @@ index 3f471cf..5d48db3 100644
      /// Reset the age for all buffers.
      ///
      /// This can be used to efficiently clear the damage history without having to
-@@ -4443,3 +4549,23 @@ fn drm_compositor_is_send() {
+@@ -2766,6 +2925,16 @@ where
+         &self.surface
+     }
+ 
++    /// Return the current primary swapchain framebuffer, excluding direct
++    /// scanout, format probes, prepared frames and pending page flips.
++    pub fn current_swapchain_framebuffer(&self) -> Option<&F::Framebuffer> {
++        let buffer = self.current_frame.plane_buffer(self.surface.plane())?;
++        match (&buffer.buffer, &*buffer.fb.0) {
++            (ScanoutBuffer::Swapchain(_), DrmFramebuffer::Exporter(fb)) => Some(fb),
++            _ => None,
++        }
++    }
++
+     /// Get the format of the underlying swapchain
+     pub fn format(&self) -> DrmFourcc {
+         self.swapchain.format()
+@@ -2776,6 +2945,35 @@ where
+         self.swapchain.modifiers()
+     }
+ 
++    pub(super) fn retest_swapchain(&mut self, allocator: A, formats: Vec<DrmFormat>) -> FrameResult<(), A, F> {
++        let try_exporter = |allocator, exporter: &F| {
++            Self::find_supported_format(
++                self.surface.clone(),
++                self.supports_fencing,
++                &self.planes,
++                allocator,
++                exporter,
++                formats.clone(),
++                self.format(),
++            )
++        };
++        let (swapchain, opaque) = match try_exporter(allocator, &self.framebuffer_exporter) {
++            Ok(result) => result,
++            Err((allocator, error)) => {
++                let Some(fallback) = self.framebuffer_exporter.swapchain_fallback() else {
++                    return Err(error);
++                };
++                let result = try_exporter(allocator, &fallback).map_err(|_| error)?;
++                self.framebuffer_exporter = fallback;
++                result
++            }
++        };
++        self.swapchain = swapchain;
++        self.primary_is_opaque = opaque;
++        self.reset_pending = true;
++        Ok(())
++    }
++
+     /// Reset the underlying swapchain and assign a new color format.
+     pub fn set_format(
+         &mut self,
+@@ -4443,3 +4641,23 @@ fn drm_compositor_is_send() {
      is_send::<DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>>(
      );
  }
@@ -406,7 +636,7 @@ index 0075a9e..267694e 100644
      ///
      /// Specifying `true` for `disable_connectors` will call [`DrmDevice::reset_state`] if
 diff --git a/src/backend/drm/exporter/mod.rs b/src/backend/drm/exporter/mod.rs
-index cca2458..817e8de 100644
+index cca2458..c6ee816 100644
 --- a/src/backend/drm/exporter/mod.rs
 +++ b/src/backend/drm/exporter/mod.rs
 @@ -9,7 +9,10 @@ use std::{
@@ -415,16 +645,33 @@ index cca2458..817e8de 100644
  
 -use crate::backend::{allocator::Buffer, renderer::element::UnderlyingStorage};
 +use crate::backend::{
-+    allocator::Buffer,
++    allocator::{Buffer, Modifier},
 +    renderer::{element::UnderlyingStorage, sync::SyncPoint},
 +};
  
  use super::{DrmDeviceFd, Framebuffer};
  
-@@ -59,6 +62,18 @@ where
+@@ -59,6 +62,35 @@ where
          use_opaque: bool,
      ) -> Result<Option<Self::Framebuffer>, Self::Error>;
  
++    /// Order the modifier sets to test for a given swapchain. The default
++    /// lets the allocator choose from the full set. A cross-device exporter
++    /// can test individual layouts and keep the successful one for all slots.
++    fn swapchain_modifier_sets(&self, modifiers: Vec<Modifier>) -> Vec<Vec<Modifier>> {
++        vec![modifiers]
++    }
++
++    /// An alternative exporter to try once after all primary swapchain
++    /// formats fail, including failures during the KMS plane test. The
++    /// selected exporter belongs only to the newly created compositor.
++    fn swapchain_fallback(&self) -> Option<Self>
++    where
++        Self: Sized,
++    {
++        None
++    }
++
 +    /// Finish a damaged swapchain image before it can be submitted.
 +    /// Exporters that scan out the original storage need no extra work.
 +    /// A separate scanout allocation must wait for `sync` before reading.
@@ -440,10 +687,20 @@ index cca2458..817e8de 100644
      /// Test if the provided buffer is eligible for adding a framebuffer
      fn can_add_framebuffer(&self, buffer: &ExportBuffer<'_, B>) -> bool;
  }
-@@ -82,6 +97,16 @@ where
+@@ -82,6 +114,26 @@ where
          guard.add_framebuffer(drm, buffer, use_opaque)
      }
  
++    fn swapchain_modifier_sets(&self, modifiers: Vec<Modifier>) -> Vec<Vec<Modifier>> {
++        self.lock().unwrap().swapchain_modifier_sets(modifiers)
++    }
++
++    fn swapchain_fallback(&self) -> Option<Self> {
++        self.lock().unwrap()
++            .swapchain_fallback()
++            .map(|exporter| Arc::new(Mutex::new(exporter)))
++    }
++
 +    #[inline]
 +    fn finish_frame(
 +        &self,
@@ -457,10 +714,20 @@ index cca2458..817e8de 100644
      #[inline]
      fn can_add_framebuffer(&self, buffer: &ExportBuffer<'_, B>) -> bool {
          let guard = self.lock().unwrap();
-@@ -107,6 +132,16 @@ where
+@@ -107,6 +159,26 @@ where
          self.borrow().add_framebuffer(drm, buffer, use_opaque)
      }
  
++    fn swapchain_modifier_sets(&self, modifiers: Vec<Modifier>) -> Vec<Vec<Modifier>> {
++        self.borrow().swapchain_modifier_sets(modifiers)
++    }
++
++    fn swapchain_fallback(&self) -> Option<Self> {
++        self.borrow()
++            .swapchain_fallback()
++            .map(|exporter| Rc::new(RefCell::new(exporter)))
++    }
++
 +    #[inline]
 +    fn finish_frame(
 +        &self,
@@ -505,7 +772,7 @@ index b33a96a..f4a383c 100644
  
      Ok(FormatSet::from_formats(formats))
 diff --git a/src/backend/drm/output.rs b/src/backend/drm/output.rs
-index c19163b..8850bb1 100644
+index c19163b..72a37ee 100644
 --- a/src/backend/drm/output.rs
 +++ b/src/backend/drm/output.rs
 @@ -8,28 +8,28 @@ use std::{
@@ -541,7 +808,17 @@ index c19163b..8850bb1 100644
  };
  
  type CompositorList<A, F, U, G> = Arc<RwLock<HashMap<crtc::Handle, Mutex<DrmCompositor<A, F, U, G>>>>>;
-@@ -671,6 +671,11 @@ where
+@@ -187,6 +187,9 @@ where
+     F: std::error::Error + Send + Sync + 'static,
+     R: std::error::Error + Send + Sync + 'static,
+ {
++    /// Waiting for the renderer failed before a synchronous modeset.
++    #[error("Could not synchronize the composited modeset frame")]
++    SyncInterrupted,
+     /// The specified CRTC is already in use
+     #[error("The specified CRTC {0:?} is already in use.")]
+     DuplicateCrtc(crtc::Handle),
+@@ -671,6 +674,11 @@ where
          self.with_compositor(|compositor| compositor.reset_buffers());
      }
  
@@ -553,7 +830,7 @@ index c19163b..8850bb1 100644
      /// Marks the current frame as submitted.
      ///
      /// *Note*: Needs to be called, after the vblank event of the matching [`DrmDevice`]
-@@ -727,6 +732,22 @@ where
+@@ -727,6 +735,22 @@ where
          self.with_compositor(|compositor| compositor.queue_frame(user_data))
      }
  
@@ -576,8 +853,45 @@ index c19163b..8850bb1 100644
      /// Commits the current frame for scan-out.
      ///
      /// If `render_frame` has not been called prior to this function or returned no damage
+@@ -744,6 +768,15 @@ where
+         self.with_compositor(|compositor| compositor.commit_frame())
+     }
+ 
++    /// Re-test the pending mode with an actual swapchain allocation.
++    /// A surface mode test alone cannot prove cross-device import at a
++    /// new size. Keep the current pixel format across the transition.
++    pub fn retest_swapchain(&self) -> FrameResult<(), A, F> {
++        self.with_compositor(|compositor| {
++            compositor.retest_swapchain(self.allocator.clone(), self.renderer_formats.clone())
++        })
++    }
++
+     /// Tries to apply a new [`Mode`] for this `DrmOutput`.
+     ///
+     /// Fails if the mode is not compatible with the underlying
+@@ -910,6 +943,8 @@ where
+             }
+             Err(err) => return Err(DrmOutputManagerError::Frame(err)),
+         };
++    } else {
++        res.map_err(DrmOutputManagerError::Frame)?;
+     }
+ 
+     Ok(())
+@@ -1021,7 +1056,10 @@ where
+             .map_err(DrmOutputManagerError::RenderFrame)?;
+         if frame_result.needs_sync() {
+             if let PrimaryPlaneElement::Swapchain(primary_swapchain_element) = frame_result.primary_element {
+-                let _ = primary_swapchain_element.sync.wait();
++                primary_swapchain_element
++                    .sync
++                    .wait()
++                    .map_err(|_| DrmOutputManagerError::SyncInterrupted)?;
+             }
+         }
+         compositor.commit_frame().map_err(DrmOutputManagerError::Frame)?;
 diff --git a/src/backend/drm/surface/atomic.rs b/src/backend/drm/surface/atomic.rs
-index e63f0ef..486189d 100644
+index e63f0ef..32942a9 100644
 --- a/src/backend/drm/surface/atomic.rs
 +++ b/src/backend/drm/surface/atomic.rs
 @@ -1,9 +1,9 @@
@@ -650,9 +964,28 @@ index e63f0ef..486189d 100644
      pub vrr: bool,
      pub connectors: HashSet<connector::Handle>,
  }
-@@ -57,6 +73,10 @@ impl PartialEq for State {
+@@ -56,7 +72,29 @@ impl PartialEq for State {
+     }
  }
  
++// Both flags belong to the same CRTC snapshot. DRM does not prescribe the
++// property order, and either flag can be absent on its own.
++fn crtc_active_and_vrr(
++    properties: impl IntoIterator<Item = (property::Handle, property::RawValue)>,
++    active_prop: Option<&property::Handle>,
++    vrr_prop: Option<&property::Handle>,
++) -> (bool, bool) {
++    let (mut active, mut vrr) = (false, false);
++    for (id, value) in properties {
++        if Some(&id) == active_prop {
++            active = ValueType::Boolean.convert_value(value).as_boolean().unwrap_or(false);
++        } else if Some(&id) == vrr_prop {
++            vrr = ValueType::Boolean.convert_value(value).as_boolean().unwrap_or(false);
++        }
++    }
++    (active, vrr)
++}
++
  impl State {
 +    fn mode_blob(&self) -> Option<property::Value<'static>> {
 +        self.blob.as_ref().map(|blob| blob.blob)
@@ -661,7 +994,7 @@ index e63f0ef..486189d 100644
      fn current_state<A: DevPath + ControlDevice>(
          fd: &A,
          crtc: crtc::Handle,
-@@ -75,17 +95,6 @@ impl State {
+@@ -75,17 +113,6 @@ impl State {
          // we need to be sure, we require a mode to always be set without relying on the compiler.
          // So we cheat, because it works and is easier to handle later.
          let current_mode = crtc_info.mode().unwrap_or_else(|| unsafe { std::mem::zeroed() });
@@ -679,16 +1012,47 @@ index e63f0ef..486189d 100644
          let res_handles = fd.resource_handles().map_err(|source| {
              Error::Access(AccessError {
                  errmsg: "Error loading drm resources",
-@@ -146,7 +155,7 @@ impl State {
-             // This is highly unlikely, but having a false negative should do no harm.
-             active: active.unwrap_or(false),
+@@ -123,39 +150,26 @@ impl State {
+         // Get the current active (dpms) state and vrr state of the CRTC
+         //
+         // Changing a CRTC to active might require a modeset
+-        let mut active = None;
+-        let mut vrr = None;
+-        if let Ok(props) = fd.get_properties(crtc) {
++        let (active, vrr) = if let Ok(props) = fd.get_properties(crtc) {
+             let active_prop = prop_mapping.crtcs.get(&crtc).and_then(|m| m.get("ACTIVE"));
+             let vrr_prop = prop_mapping.crtcs.get(&crtc).and_then(|m| m.get("VRR_ENABLED"));
+-            let (ids, vals) = props.as_props_and_values();
+-            for (&id, &val) in ids.iter().zip(vals.iter()) {
+-                if Some(&id) == active_prop {
+-                    active = property::ValueType::Boolean.convert_value(val).as_boolean();
+-                    break;
+-                }
+-                if Some(&id) == vrr_prop {
+-                    vrr = property::ValueType::Boolean.convert_value(val).as_boolean();
+-                    break;
+-                }
+-            }
+-        }
++            crtc_active_and_vrr(props, active_prop, vrr_prop)
++        } else {
++            (false, false)
++        };
+ 
+         Ok(State {
+-            // If we don't know the active state we just assume off.
+-            // This is highly unlikely, but having a false negative should do no harm.
+-            active: active.unwrap_or(false),
++            active,
              mode: current_mode,
 -            blob: current_blob,
+-            // If we don't know the VRR state, the driver doesn't support the property
+-            vrr: vrr.unwrap_or(false),
 +            blob: None,
-             // If we don't know the VRR state, the driver doesn't support the property
-             vrr: vrr.unwrap_or(false),
++            vrr,
              connectors: current_connectors,
-@@ -155,7 +164,7 @@ impl State {
+         })
+     }
  
      fn clear(&mut self) {
          self.mode = unsafe { std::mem::zeroed() };
@@ -697,7 +1061,7 @@ index e63f0ef..486189d 100644
          self.connectors.clear();
          self.active = false;
          self.vrr = false;
-@@ -175,6 +184,53 @@ pub struct AtomicDrmSurface {
+@@ -175,6 +189,53 @@ pub struct AtomicDrmSurface {
      pub(super) span: tracing::Span,
  }
  
@@ -751,7 +1115,7 @@ index e63f0ef..486189d 100644
  impl AtomicDrmSurface {
      #[allow(clippy::too_many_arguments)]
      pub fn new(
-@@ -194,17 +250,10 @@ impl AtomicDrmSurface {
+@@ -194,17 +255,10 @@ impl AtomicDrmSurface {
          );
  
          let state = State::current_state(&*fd, crtc, &mut prop_mapping.write().unwrap())?;
@@ -770,7 +1134,7 @@ index e63f0ef..486189d 100644
              vrr: false,
              connectors: connectors.iter().copied().collect(),
          };
-@@ -360,7 +409,7 @@ impl AtomicDrmSurface {
+@@ -360,7 +414,7 @@ impl AtomicDrmSurface {
              let req = AtomicRequest::build_request(
                  &prop_mapping,
                  self.crtc,
@@ -779,7 +1143,7 @@ index e63f0ef..486189d 100644
                  pending.vrr,
                  &connectors,
                  [],
-@@ -419,7 +468,7 @@ impl AtomicDrmSurface {
+@@ -419,7 +473,7 @@ impl AtomicDrmSurface {
          let req = AtomicRequest::build_request(
              &prop_mapping,
              self.crtc,
@@ -788,7 +1152,7 @@ index e63f0ef..486189d 100644
              pending.vrr,
              &connectors,
              [&conn],
-@@ -476,7 +525,7 @@ impl AtomicDrmSurface {
+@@ -476,7 +530,7 @@ impl AtomicDrmSurface {
          let req = AtomicRequest::build_request(
              &prop_mapping,
              self.crtc,
@@ -797,7 +1161,7 @@ index e63f0ef..486189d 100644
              pending.vrr,
              &conns,
              removed,
-@@ -504,14 +553,7 @@ impl AtomicDrmSurface {
+@@ -504,14 +558,7 @@ impl AtomicDrmSurface {
          let mut pending = self.pending.write().unwrap();
  
          // check if new config is supported
@@ -813,7 +1177,7 @@ index e63f0ef..486189d 100644
          let test_buffer = self.create_test_buffer(mode.size(), self.plane)?;
  
          let prop_mapping = self.prop_mapping.read().unwrap();
-@@ -530,27 +572,22 @@ impl AtomicDrmSurface {
+@@ -530,27 +577,22 @@ impl AtomicDrmSurface {
          let req = AtomicRequest::build_request(
              &prop_mapping,
              self.crtc,
@@ -845,7 +1209,7 @@ index e63f0ef..486189d 100644
  
          Ok(())
      }
-@@ -653,7 +690,7 @@ impl AtomicDrmSurface {
+@@ -653,7 +695,7 @@ impl AtomicDrmSurface {
          let req = AtomicRequest::build_request(
              &prop_mapping,
              self.crtc,
@@ -854,7 +1218,7 @@ index e63f0ef..486189d 100644
              value,
              &pending.connectors,
              &[],
-@@ -723,7 +760,7 @@ impl AtomicDrmSurface {
+@@ -723,7 +765,7 @@ impl AtomicDrmSurface {
          let req = AtomicRequest::build_request(
              &prop_mapping,
              self.crtc,
@@ -863,7 +1227,7 @@ index e63f0ef..486189d 100644
              pending.vrr,
              &pending_conns,
              removed,
-@@ -750,6 +787,15 @@ impl AtomicDrmSurface {
+@@ -750,6 +792,15 @@ impl AtomicDrmSurface {
          &self,
          planes: impl IntoIterator<Item = PlaneState<'a>>,
          event: bool,
@@ -879,7 +1243,7 @@ index e63f0ef..486189d 100644
      ) -> Result<(), Error> {
          if !self.active.load(Ordering::SeqCst) {
              return Err(Error::DeviceInactive);
-@@ -795,61 +841,70 @@ impl AtomicDrmSurface {
+@@ -795,61 +846,70 @@ impl AtomicDrmSurface {
              let req = AtomicRequest::build_request(
                  &prop_mapping,
                  self.crtc,
@@ -990,7 +1354,7 @@ index e63f0ef..486189d 100644
              *current = pending.clone();
              for plane in planes.iter() {
                  if plane.config.is_some() {
-@@ -869,7 +924,8 @@ impl AtomicDrmSurface {
+@@ -869,7 +929,8 @@ impl AtomicDrmSurface {
          &self,
          planes: impl IntoIterator<Item = PlaneState<'a>>,
          event: bool,
@@ -1000,7 +1364,7 @@ index e63f0ef..486189d 100644
          if !self.active.load(Ordering::SeqCst) {
              return Err(Error::DeviceInactive);
          }
-@@ -893,23 +949,21 @@ impl AtomicDrmSurface {
+@@ -893,23 +954,21 @@ impl AtomicDrmSurface {
          // If we would set anything here, that would require a modeset, this would fail,
          // indicating a problem in our assumptions.
          trace!(?planes, "Queueing page flip: {:?}", req);
@@ -1039,7 +1403,7 @@ index e63f0ef..486189d 100644
  
          if res.is_ok() {
              for plane in planes.iter() {
-@@ -1011,16 +1065,7 @@ impl AtomicDrmSurface {
+@@ -1011,16 +1070,7 @@ impl AtomicDrmSurface {
  
          // Re-initialize the mode blob which might got lost after suspend/resume
          let mut pending = self.pending.write().unwrap();
@@ -1057,10 +1421,41 @@ index e63f0ef..486189d 100644
  
          Ok(())
      }
-@@ -1675,3 +1720,166 @@ impl<'a> AtomicRequest<'a> {
+@@ -1675,3 +1725,197 @@ impl<'a> AtomicRequest<'a> {
          Ok(req)
      }
  }
++
++#[cfg(test)]
++mod crtc_readback_tests {
++    use super::crtc_active_and_vrr;
++    use drm::control::{from_u32, property};
++
++    #[test]
++    fn active_and_vrr_are_independent_in_either_property_order() {
++        let active = from_u32::<property::Handle>(1).unwrap();
++        let vrr = from_u32::<property::Handle>(2).unwrap();
++        let other = from_u32::<property::Handle>(3).unwrap();
++        for a in [0, 1] {
++            for v in [0, 1] {
++                let props = [(active, a), (other, 1), (vrr, v)];
++                for list in [props, [props[2], props[1], props[0]]] {
++                    assert_eq!(
++                        crtc_active_and_vrr(list, Some(&active), Some(&vrr)),
++                        (a != 0, v != 0)
++                    );
++                }
++            }
++        }
++        let props = [(active, 1), (vrr, 1)];
++        assert_eq!(crtc_active_and_vrr(props, Some(&active), None), (true, false));
++        assert_eq!(crtc_active_and_vrr(props, None, Some(&vrr)), (false, true));
++        assert_eq!(
++            crtc_active_and_vrr([(other, 1)], Some(&active), Some(&vrr)),
++            (false, false)
++        );
++    }
++}
 +
 +#[cfg(test)]
 +mod frame_color_request_tests {
@@ -1660,6 +2055,19 @@ index 28b4458..7518d19 100644
 +        assert_eq!(unsafe { renderer.gl.IsTexture(texture_id) }, ffi::FALSE);
 +    }
 +}
+diff --git a/src/backend/renderer/gles/shaders/implicit/texture.frag b/src/backend/renderer/gles/shaders/implicit/texture.frag
+index 77fd618..1b0ece4 100644
+--- a/src/backend/renderer/gles/shaders/implicit/texture.frag
++++ b/src/backend/renderer/gles/shaders/implicit/texture.frag
+@@ -10,7 +10,7 @@ precision highp float;
+ #if defined(EXTERNAL)
+ uniform samplerExternalOES tex;
+ #else
+-uniform sampler2D tex;
++uniform highp sampler2D tex;
+ #endif
+ 
+ uniform float alpha;
 diff --git a/src/backend/session/libseat.rs b/src/backend/session/libseat.rs
 index 8a47aaa..a685109 100644
 --- a/src/backend/session/libseat.rs
