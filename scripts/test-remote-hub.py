@@ -12,12 +12,74 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from Xlib import X, display as xdisplay, protocol
+from Xlib import X, display as xdisplay, error, protocol
 from Xlib.ext import xtest
 
 helpers = runpy.run_path(str(Path(__file__).with_name('test-remote-relay.py')))
 launch, stop, wait_for = (helpers[key] for key in ('launch', 'stop', 'wait_for'))
 clipboard = runpy.run_path(str(Path(__file__).with_name('test-remote-managed-clipboard.py')))
+
+
+def window_title(server, xid):
+    """Read the exact XID, respecting the declared X11 text encoding."""
+    window = server.create_resource_object('window', int(xid))
+    modern = server.intern_atom('_NET_WM_NAME')
+    utf8 = server.intern_atom('UTF8_STRING')
+    legacy = server.intern_atom('WM_NAME')
+    string = server.intern_atom('STRING')
+    try:
+        for prop, expected_type, encoding in (
+            (modern, utf8, 'utf-8'), (legacy, string, 'latin-1')
+        ):
+            value = window.get_property(prop, X.AnyPropertyType, 0, 1024)
+            if value is None:
+                continue
+            if value.property_type != expected_type or value.format != 8 or value.bytes_after:
+                raise AssertionError('Unexpected type, format or size of X11 title property')
+            return bytes(value.value).decode(encoding, errors='strict')
+    except error.BadWindow:
+        # The focused window may vanish between focus and property queries.
+        return None
+    return None
+
+
+def verify_title_probe(server):
+    """Exercise the same probe on an owned, unmapped private-X11 window."""
+    root = server.screen().root
+    window = root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
+    modern = server.intern_atom('_NET_WM_NAME')
+    utf8 = server.intern_atom('UTF8_STRING')
+    legacy = server.intern_atom('WM_NAME')
+    string = server.intern_atom('STRING')
+    try:
+        assert window_title(server, window.id) is None
+        window.change_property(legacy, string, 8, 'Options · studio'.encode('latin-1'))
+        assert window_title(server, window.id) == 'Options · studio'
+        window.change_property(modern, utf8, 8, 'Options · Laptop'.encode('utf-8'))
+        assert window_title(server, window.id) == 'Options · Laptop'
+        # A malformed or wrongly typed modern property must not fall back
+        # to the matching legacy title.
+        window.change_property(modern, utf8, 8, b'Options \xb7 studio')
+        try:
+            window_title(server, window.id)
+        except UnicodeDecodeError:
+            pass
+        else:
+            raise AssertionError('Malformed UTF8_STRING accepted')
+        window.change_property(modern, string, 8, b'Options')
+        try:
+            window_title(server, window.id)
+        except AssertionError as exc:
+            assert str(exc).startswith('Unexpected type')
+        else:
+            raise AssertionError('Mistyped modern title accepted')
+        window.delete_property(modern)
+        assert window_title(server, window.id) == 'Options · studio'
+    finally:
+        window.destroy()
+        server.sync()
+    assert window_title(server, window.id) is None
+    print('Private X11 strict UTF8_STRING and legacy STRING title checks passed.', flush=True)
 
 
 def pc_modifiers(server, level_five):
@@ -46,6 +108,7 @@ def run(binary, work, screenshots, jwm):
         stack.callback(stop, viewer_x)
         screen = xdisplay.Display(env['DISPLAY'])
         stack.callback(screen.close)
+        verify_title_probe(screen)
         desktop = xdisplay.Display(source)
         stack.callback(desktop.close)
         pc_modifiers(desktop, level_five=False)
@@ -85,7 +148,7 @@ def run(binary, work, screenshots, jwm):
             def focused():
                 try:
                     win = send('getwindowfocus', '-f')
-                    return win if send('getwindowname', win) == title else None
+                    return win if window_title(screen, win) == title else None
                 except subprocess.CalledProcessError:
                     return None
             return wait_for(title, focused, picker)
@@ -124,13 +187,13 @@ def run(binary, work, screenshots, jwm):
             # saved row is present. Verify which computer was targeted.
             def open_when_ready():
                 try:
-                    title = send('getwindowname', send('getwindowfocus', '-f'))
+                    title = window_title(screen, send('getwindowfocus', '-f'))
                 except subprocess.CalledProcessError:
                     return False
                 if title == 'Remote Control':
                     send('key', 'F2')
                     return False
-                if title.startswith('Options · '):
+                if title is not None and title.startswith('Options · '):
                     assert title == f'Options · {name}', title
                     return True
                 return False
@@ -406,7 +469,7 @@ def run(binary, work, screenshots, jwm):
             wait_for('remote desktop pixels', lambda: blue_minus_red() > 50, picker, host)
             send('windowfocus', '--sync', viewer, 'mousemove', '--window', viewer,
                  '320', '200', 'click', '1')
-            wait_for('viewer input grab', lambda: '; grabbed -' in send('getwindowname', viewer),
+            wait_for('viewer input grab', lambda: '; grabbed -' in (window_title(screen, viewer) or ''),
                      picker, host)
             xtest.fake_input(screen, X.KeyPress, transient_code)
             screen.sync()
@@ -421,7 +484,7 @@ def run(binary, work, screenshots, jwm):
                 desktop.sync()
                 wait_for('desktop redraw', lambda: blue_minus_red() < -50, picker, host)
                 assert held(50) and held(38)
-                assert '; grabbed -' in send('getwindowname', viewer)
+                assert '; grabbed -' in (window_title(screen, viewer) or '')
             xtest.fake_input(screen, X.KeyRelease, transient_code)
             screen.sync()
             send('keyup', 'a', 'keyup', 'Shift_L')
