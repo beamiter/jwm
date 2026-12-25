@@ -278,23 +278,64 @@ change() {
 if $recovery; then
     # No timing or throughput assertions in the CPU-emulated fixture.
     prime=false
+    triple=false
     mode=1280x768
-    if grep -qw jwm_prime /proc/cmdline; then
+    if grep -qw jwm_triple /proc/cmdline; then
+        triple=true
+    elif grep -qw jwm_prime /proc/cmdline; then
         prime=true
         # Cirrus exposes two modes at this size. Select the same clock as
         # the virtio fixture, also when waking from DPMS.
         mode=1280x768@59.870Hz
+    fi
+    if $prime || $triple; then
         mount -t debugfs debugfs /sys/kernel/debug
     fi
     snapshot() {
         status "$1"
         report "monitors_$1" jwm-tool msg get_monitors
-        if $prime; then
+        if $triple; then
+            report "prime_0_$1" cat /sys/kernel/debug/dri/0/state
+            if test -e /sys/class/drm/card1; then
+                report "prime_1_$1" cat /sys/kernel/debug/dri/1/state
+            fi
+            report "prime_$1" cat /sys/kernel/debug/dri/2/state /sys/kernel/debug/dma_buf/bufinfo
+            step "$1"
+        elif $prime; then
             case $1 in
                 detached|detached_motion|blanked|dark_motion) return 0 ;;
             esac
             report "prime_$1" cat /sys/kernel/debug/dri/1/state /sys/kernel/debug/dma_buf/bufinfo
         fi
+    }
+    detach_aux() {
+        # This guest owns the private Q35 bus. Verify the exact PCI slot
+        # before detaching the auxiliary driver.
+        slot=0000:00:02.0
+        pci=/sys/bus/pci/devices/$slot
+        driver=/sys/bus/pci/drivers/virtio-pci
+        if $prime; then driver=/sys/bus/pci/drivers/cirrus; fi
+        test "$(readlink -f /sys/class/drm/card1/device)" = "$(readlink -f "$pci")"
+        test "$(readlink -f "$pci/driver")" = "$driver"
+        echo "Detaching guest GPU $slot"
+        echo "$slot" > "$driver/unbind"
+        udevadm settle --timeout=5
+        sleep 3
+        test ! -e /sys/class/drm/card1
+    }
+    reattach_aux() {
+        echo "Reattaching guest GPU $slot"
+        echo "$slot" > "$driver/bind"
+        udevadm settle --timeout=5
+        sleep 4
+        test "$(cat "/sys/class/drm/$secondary/status")" = connected
+        snapshot reattached
+    }
+    finish_recovery() {
+        if grep -q 'queue DRM frame' /wm.log; then exit 1; fi
+        jwm-tool msg quit
+        wait "$wm"
+        exit 0
     }
     secondary=Virtual-2
     multi_gpu=false
@@ -302,17 +343,47 @@ if $recovery; then
         multi_gpu=true
         # The kernel may number connectors across devices. Discover the
         # card-qualified secondary name independently of compositor policy.
-        if $prime; then
+        if $triple; then
+            set -- /sys/class/drm/card0-Virtual-* /sys/class/drm/card1-Virtual-* /sys/class/drm/card2-VGA-*
+            test "$#" -eq 3
+            test "$(readlink -f /sys/class/drm/card2/device)" = "$(readlink -f /sys/bus/pci/devices/0000:00:03.0)"
+            test "$(readlink -f /sys/class/drm/card2/device/driver)" = /sys/bus/pci/drivers/cirrus
+        elif $prime; then
             set -- /sys/class/drm/card0-Virtual-* /sys/class/drm/card1-VGA-*
         else
             set -- /sys/class/drm/card*-Virtual-*
         fi
-        test "$#" -eq 2
+        if ! $triple; then test "$#" -eq 2; fi
         for connector in "$@"; do
             echo "$connector $(cat "$connector/status") $(head -n 1 "$connector/modes")"
             test "$(cat "$connector/status")" = connected
         done
         secondary=$(basename "$2")
+        if $triple; then
+            third=$(basename "$3")
+            report connectors printf '["%s","%s","%s"]\n' "$(basename "$1")" "$secondary" "$third"
+            motion_snapshot() {
+                step "$1"
+                sleep 1
+                snapshot "$2"
+            }
+            snapshot initial
+            wlr-randr --output "$secondary" --pos 1024,0 --mode 1280x768 --output "$third" --pos 2304,0
+            sleep 2
+            snapshot arranged
+            motion_snapshot to_aux middle
+            motion_snapshot to_vga right
+            motion_snapshot back left
+            # Keep the hole in the desktop. The rightmost head must retain
+            # its original device, placement and PRIME scanout throughout.
+            detach_aux
+            snapshot pair
+            motion_snapshot to_vga pair_right
+            motion_snapshot back pair_left
+            reattach_aux
+            motion_snapshot to_aux restored
+            finish_recovery
+        fi
         report connectors printf '["%s","%s"]\n' "$(basename "$1")" "$secondary"
     fi
     snapshot initial
@@ -369,29 +440,12 @@ if $recovery; then
     snapshot awakened
     step awakened
     if $multi_gpu; then
-        # This guest owns the private q35 bus. Verify the exact PCI slot
-        # before detaching the auxiliary driver.
-        slot=0000:00:02.0
-        pci=/sys/bus/pci/devices/$slot
-        driver=/sys/bus/pci/drivers/virtio-pci
-        if $prime; then driver=/sys/bus/pci/drivers/cirrus; fi
-        test "$(readlink -f /sys/class/drm/card1/device)" = "$(readlink -f "$pci")"
-        test "$(readlink -f "$pci/driver")" = "$driver"
-        echo "Detaching guest GPU $slot"
-        echo "$slot" > "$driver/unbind"
-        udevadm settle --timeout=5
-        sleep 3
-        test ! -e /sys/class/drm/card1
+        detach_aux
         snapshot detached
         step move
         sleep 1
         snapshot detached_motion
-        echo "Reattaching guest GPU $slot"
-        echo "$slot" > "$driver/bind"
-        udevadm settle --timeout=5
-        sleep 4
-        test "$(cat "/sys/class/drm/$secondary/status")" = connected
-        snapshot reattached
+        reattach_aux
         step reattached
         if $prime; then
             # Check that new pixels reach the imported buffer after rebind.
@@ -405,10 +459,7 @@ if $recovery; then
             step upper
         fi
     fi
-    if grep -q 'queue DRM frame' /wm.log; then exit 1; fi
-    jwm-tool msg quit
-    wait "$wm"
-    exit 0
+    finish_recovery
 fi
 if $dual; then
     wlr-randr --output Virtual-2 --mode 1280x768

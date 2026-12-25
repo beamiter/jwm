@@ -47,7 +47,7 @@ done
 : > root/modules
 # A built-in driver produces no insmod lines.
 drivers=(virtio-gpu virtio_input evdev)
-if [[ ${6:-} == prime ]]; then drivers+=(cirrus); fi
+if [[ ${6:-} == prime || ${6:-} == triple ]]; then drivers+=(cirrus); fi
 for driver in "${drivers[@]}"; do
     modprobe -d "$kernel_root" --set-version="$kernel" --show-depends "$driver" | awk '/^insmod/ {print $2}' |
     while read -r name; do

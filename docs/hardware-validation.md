@@ -219,7 +219,13 @@ jwm-tool msg set_vrr --args '{"output":"DP-1","mode":"auto"}'
   unchanged. If the panel has an Adaptive Sync switch, change it, trigger
   a hotplug reprobe or VT return, and check `vrr.supported` again even
   when the mode list stays identical. A dark or suspended output must
-  drop out of the active VRR indication.
+  drop out of the active VRR indication. If the connector loses VRR
+  capability while its CRTC still reports enabled, check that the stale
+  bit alone does not let a 59.94 Hz head run ahead of a 60 Hz peer.
+* If the driver rejects a VRR transition, keep motion on another output
+  and compare its completed flips before and after the refusal. The
+  rejected head must keep its last confirmed setting or report the
+  failed observation. Check for a retry limited to the affected head.
 
 For [HDR](hdr.md), start JWM with `JWM_COLOR_MANAGEMENT_ADVANCED=1`.
 Enable `color_management_render_path`, `scene_linear_compositing` and
@@ -243,9 +249,13 @@ jwm-tool msg set_hdr_metadata --args '{"output":"DP-1","enabled":false}'
   `XR30` or `AR30`. Check both the connector's metadata and the display's
   signal menu after a flip. Repeat across a mode change, power cycle and
   VT handoff, checking that stale framebuffer observations disappear
-  before the new signal is confirmed. A secondary 8-bit PRIME path or
-  `cpu_copy` must refuse HDR with `scanout_chain_cross_device` for that
-  output. Check that a sibling output keeps its own color state.
+  before the new signal is confirmed. Repeat with a 10-bit `cpu_copy`
+  framebuffer on a card that rejects PRIME import. Check a 1,024-level
+  test pattern at the receiving framebuffer and record any return to
+  `prime` when switching modes. An 8-bit path or an incomplete copy
+  cannot establish the required 10-bit chain. Check for
+  `scanout_chain_cross_device` on that output and confirm that a sibling
+  output keeps its own color state.
 * Toggle VRR while HDR is active and compare both observations again.
   Record any driver refusal or fallback. Use described PQ or HLG test
   patterns to check highlights and diffuse white. A screenshot uses the
@@ -281,7 +291,10 @@ jwm-tool msg set_hdr_metadata --args '{"output":"DP-1","enabled":false}'
 The [virtual KMS fixtures](wayland/virtual-kms.md) exercise timing
 accounting, VT transitions, fixed-rate SDR and secondary driver unbind
 and rebind. The [PRIME fixture](wayland/virtual-kms.md#cross-device-prime-scanout)
-checks an active imported XR24 framebuffer. Registering an XR30 framebuffer
+checks an active imported XR24 framebuffer. The
+[three-card fixture](wayland/virtual-kms.md#three-simultaneous-scanout-paths)
+checks local, copy and PRIME paths together across a mode change and
+middle-card removal. Registering an XR30 framebuffer
 on a virtual driver can succeed even when no primary plane accepts that
 format. Physical GPU removal, 10-bit scanout, panel signalling and variable
 scanout intervals need separate evidence.

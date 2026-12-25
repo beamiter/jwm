@@ -14,7 +14,7 @@ def snapshot(session, primary_frames, *generations):
     outputs, rows = [], []
     for index, generation in enumerate(generations):
         name = f"Virtual-{index + 1}"
-        mhz = [74993, 59870][index]
+        mhz = [74993, 59870, 60004][index]
         outputs.append(dict(name=name, refresh_mhz=mhz))
         frames = primary_frames if not index else 2
         rows.append(dict(output_name=name, output_generation=generation,
@@ -22,6 +22,14 @@ def snapshot(session, primary_frames, *generations):
                          flips=dict(queued=frames, completed=frames, cancelled=0, stale_events=0,
                                     queue_failures=0, unmeasured=0)))
     return dict(outputs=outputs, presentation_timing=dict(outputs=rows, session_started_ns=session))
+
+
+def prime_state(w, h, slot="0000:00:02.0"):
+    return [
+        "crtc=crtc-0", "fb=41", "allocated by = jwm", "format=XR24 little-endian", "modifier=0x0",
+        f"size[0]={w}x{h}", f"pitch[0]={w*4}", "imported=yes", "active=1",
+        "connector[36]: VGA-1", "crtc=crtc-0", "Dma-buf Objects:",
+        f"{w*h*4:08} 0 0 5 virtio_gpu 6 <none>", "Attached Devices:", slot]
 
 
 class DesktopTests(unittest.TestCase):
@@ -113,6 +121,12 @@ class RecoveryPixelTests(unittest.TestCase):
                 console.dual, console.multi_gpu = dual, multi_gpu
                 console.step("initial")
                 self.assertEqual(calls, [("screendump", *target) for target in targets])
+            console = KMS.TripleConsole.__new__(KMS.TripleConsole)
+            console.command, console.out, console.multi_gpu = capture, Path(tmp), True
+            for label, devices in [("middle", ["gpu", "aux", "vga"]), ("pair_right", ["gpu", "vga"])]:
+                calls.clear()
+                console.step(label)
+                self.assertEqual(calls, [("screendump", device, 0) for device in devices])
 
     def test_wake_requires_real_pixels_on_both_virtual_consoles(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -201,11 +215,7 @@ class RecoveryTests(unittest.TestCase):
                 secondary = (KMS.PRIMARY if prime else (1280, 720)) if preferred else KMS.SECONDARY
                 w, h = secondary if i else KMS.PRIMARY
                 if prime and i:
-                    self.data["prime_" + label] = [
-                        "crtc=crtc-0", "fb=41", "allocated by = jwm", "format=XR24 little-endian", "modifier=0x0",
-                        f"size[0]={w}x{h}", f"pitch[0]={w*4}", "imported=yes", "active=1",
-                        "connector[36]: VGA-1", "crtc=crtc-0", "Dma-buf Objects:",
-                        f"{w*h*4:08} 0 0 5 virtio_gpu 6 <none>", "Attached Devices:", "0000:00:02.0"]
+                    self.data["prime_" + label] = prime_state(w, h)
                 identity = dict(connector=head["name"], stable_key=head["name"] + ":RHT:1234")
                 head.update(id=i, identity=identity, geometry=dict(x=x, y=y, width=w, height=h), scale=scale,
                             hdr_capable=False, hdr_metadata=None,
@@ -508,6 +518,118 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "incorrectly advertised"):
                 KMS.validate_recovery(self.data.__getitem__)
             row[key] = False
+
+
+class TripleTests(unittest.TestCase):
+    def setUp(self):
+        names = ["Virtual-1", "card1-Virtual-2", "card2-VGA-1"]
+        self.data = dict(connectors=["card0-Virtual-1", *names[1:]])
+        for frame, label in enumerate(KMS.TRIPLE_CURSOR, 1):
+            reattached = label in ("reattached", "restored")
+            state = snapshot(100, frame, 1, 27 if reattached else 2, 3)
+            timing = state["presentation_timing"]
+            timing["mixed_refresh_enabled"] = True
+            monitors, refusals, delivery, vrr = [], [], [], []
+            for i, name in enumerate(names):
+                head, row = state["outputs"][i], timing["outputs"][i]
+                row.update(output_name=name, render_device="/dev/dri/card0", scanout_device=f"/dev/dri/card{i}",
+                           scanout_buffer_path=("local", "cpu_copy", "prime")[i], scanout_fourcc="XR24")
+                row["flips"].update(queued=frame, completed=frame,
+                                    modesets=int(i == 1 and label != "initial" and not reattached))
+                if i == 1 and label.startswith("pair"):
+                    continue
+                if i == 1 and label == "initial":
+                    head["refresh_mhz"] = 74998
+                    row["refresh_interval_ms"] = 1e6 / head["refresh_mhz"]
+                x, rate = [0, 1024, 2304][i], head["refresh_mhz"]
+                w, h = (1280, 720 if label == "initial" else 768) if i == 1 else (1024, 768)
+                identity = dict(connector=name, stable_key=f"display-{i}")
+                head.update(id=i, name=name, identity=identity, refresh_rate_hz=rate / 1000,
+                            geometry=dict(x=x, y=0, width=w, height=h), scale=1,
+                            hdr_capable=False, hdr_metadata=None, color_management=dict(selected_transfer_function="srgb"),
+                            vrr=dict(supported=False, current_enabled=False,
+                                     control=dict(mode="auto", state="unsupported", target_enabled=None)))
+                monitors.append(dict(name=name, output_id=i, connector=identity["stable_key"],
+                                     x=x, y=0, w=w, h=h, scale=1, refresh_mhz=rate))
+                reason = "scanout_chain_cross_device" if i else "scanout_chain_framebuffer_bit_depth"
+                refusals.append(dict(output=name, refusal=reason))
+                vrr.append(dict(output=name, enabled=False))
+                last = dict(hdr_metadata_active=False, colorspace_signal="default_sdr", target_transfer_function="srgb")
+                delivery.append(dict(output_name=name, participating=True, last_success=last))
+                if i != 2:
+                    self.data[f"prime_{i}_{label}"] = ["active=1", "allocated by = jwm", "format=XR24 little-endian",
+                                                       "modifier=0x0", f"size[0]={w}x{h}", "imported=no"]
+            if label.startswith("pair"):
+                state["outputs"].pop(1)
+                timing["outputs"].pop(1)
+            state["metrics"] = dict(vrr_active=False)
+            state["render_decisions"] = dict(vrr=dict(active=False, outputs=vrr))
+            state["hdr"] = dict(capable_output_count=0)
+            state["color_delivery"] = dict(outputs=delivery)
+            state["color_management"] = dict(session_policy=dict(hdr_enable_refusals=refusals))
+            self.data[label] = dict(wayland_status=state)
+            self.data["prime_" + label] = prime_state(1024, 768, "0000:00:03.0")
+            self.data["monitors_" + label] = dict(success=True, data=monitors[::-1])
+
+    def rows(self, label):
+        return self.data[label]["wayland_status"]["presentation_timing"]["outputs"]
+
+    def test_route_survives_middle_card_removal_and_rebind(self):
+        self.rows("restored").reverse()
+        result = KMS.validate_triple(self.data.__getitem__)
+        self.assertEqual(result["generations"]["pair_left"], {"Virtual-1": 1, "card2-VGA-1": 3})
+        self.assertEqual(result["generations"]["restored"]["card1-Virtual-2"], 27)
+        self.rows("pair_left")[1]["scanout_device"] = "/dev/dri/card1"
+        with self.assertRaisesRegex(RuntimeError, "invalid scanout route"):
+            KMS.validate_triple(self.data.__getitem__)
+
+    def test_cannot_claim_prime_without_matching_import(self):
+        self.data["prime_pair"][-1] = "0000:00:02.0"
+        with self.assertRaisesRegex(RuntimeError, "no matching virtio DMA-BUF"):
+            KMS.validate_triple(self.data.__getitem__)
+
+    def test_cpu_copy_needs_local_storage(self):
+        self.data["prime_1_initial"][-1] = "imported=yes"
+        with self.assertRaisesRegex(RuntimeError, "local XR24"):
+            KMS.validate_triple(self.data.__getitem__)
+
+    def test_only_middle_card_modesets(self):
+        self.rows("arranged")[2]["flips"]["modesets"] = 1
+        with self.assertRaisesRegex(RuntimeError, "unexpected modeset"):
+            KMS.validate_triple(self.data.__getitem__)
+
+    def test_neither_survivor_can_stall_or_restart(self):
+        for index in (0, 1):
+            row = self.rows("pair_right")[index]
+            row["flips"].update(queued=6, completed=6)
+            with self.assertRaisesRegex(RuntimeError, "missing flip"):
+                KMS.validate_triple(self.data.__getitem__)
+            row["flips"].update(queued=7, completed=7)
+            generation = row["output_generation"]
+            row["output_generation"] = 28
+            with self.assertRaisesRegex(RuntimeError, "replaced"):
+                KMS.validate_triple(self.data.__getitem__)
+            row["output_generation"] = generation
+
+    def test_middle_generation_must_be_new(self):
+        for label in ("reattached", "restored"):
+            self.rows(label)[1]["output_generation"] = 2
+        with self.assertRaisesRegex(RuntimeError, "reused output generation"):
+            KMS.validate_triple(self.data.__getitem__)
+
+    def test_surviving_third_console_must_erase_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for label, (target, x, y) in KMS.TRIPLE_CURSOR.items():
+                for i in KMS.triple_cards(label):
+                    frame = KMS.Image.new("RGB", KMS.triple_size(label, i), KMS.BACKGROUND)
+                    if i == target:
+                        frame.paste("white", (x, y, x + 12, y + 21))
+                    frame.save(out / (label + KMS.HEAD_SUFFIX[i] + ".png"))
+            KMS.validate_triple_pixels(out)
+            (out / "pair_left-third.png").write_bytes((out / "pair_right-third.png").read_bytes())
+            with self.assertRaisesRegex(RuntimeError, "stale cursor"):
+                KMS.validate_triple_pixels(out)
 
 
 class PresentationTests(unittest.TestCase):

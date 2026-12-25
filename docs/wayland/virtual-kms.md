@@ -159,6 +159,39 @@ establish end-to-end zero-copy performance. Its debugfs parser targets
 the Linux 6.12 output format. The ordinary virtio fixtures do not need
 debugfs or the Cirrus module.
 
+## Three simultaneous scanout paths
+
+```sh
+python3 scripts/test-virtual-kms.py --topology triple --accel tcg \
+  --kernel-release 6.12.117+deb13-amd64 --kernel-root /path/to/kernel-tree \
+  --evidence-dir artifacts/kms-triple-$(date +%s)
+```
+
+This fixture adds a second virtio GPU to the Cirrus setup above. It needs
+the same option ROM, DRM modules and debugfs support. A single JWM session
+renders all three outputs on `card0`. Each snapshot checks the route in
+`wayland_status` against the active kernel framebuffer on each card.
+
+| Guest card | Desktop x | Mode and rate | JWM path | Imported framebuffer |
+| --- | ---: | --- | --- | --- |
+| virtio `card0` | 0 | 1024×768 at 74.993 Hz | `local` | No |
+| virtio `card1` | 1024 | 1280×720 at 74.998 Hz, then 1280×768 at 59.870 Hz | `cpu_copy` | No |
+| Cirrus `card2` | 2304 | 1024×768 at 60.004 Hz | `prime` | Yes |
+
+Only the middle card may modeset. After crossing all three displays with
+the pointer, the guest unbinds the middle card from its virtual PCI driver.
+The two remaining displays must retain their positions and generations,
+including the gap at x=1024. Both must complete new frames as the pointer
+crosses that gap in each direction. After rebind, the middle card must
+recover its identity and mode with a fresh generation. The test moves the
+pointer onto it again without issuing another layout request.
+
+QMP captures each present device at ten stages. The 27 PNGs must show a
+single cursor on the expected display and no stale cursor on another.
+The `-third.png` suffix always denotes the Cirrus card, even while only
+two devices are present. All three displays use linear XR24 in SDR with
+VRR disabled. Use the two-card fixtures for VT and power-cycle coverage.
+
 ## Full KVM coverage
 
 - The single-output guest uses the default presentation policy. The dual
