@@ -161,12 +161,24 @@ jobs:
             2>&1 | tee artifacts/content-suite/music-effects.log
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/commands-smoke.py \
             2>&1 | tee artifacts/content-suite/music-commands.log
+      - name: Exercise full unchanged Music scans under queue writer pressure
+        if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          /usr/bin/python3 crates/jwm_music/tests/unchanged_scan_pressure.py --binary "$CARGO_TARGET_DIR/debug/jwm-music-library" \
+            2>&1 | tee artifacts/content-suite/music-unchanged-scan-pressure.log
       - name: Exercise Music GTK search and playback during parked scan
         if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
         run: |
           set -o pipefail
           dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-smoke.py --parked-scan \
             2>&1 | tee artifacts/content-suite/music-gtk-parked-scan.log
+      - name: Exercise Music GTK queue input and no-op scan with 10K and 100K files
+        if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-unchanged-scan.py --bin-dir "$CARGO_TARGET_DIR/debug" \
+            2>&1 | tee artifacts/content-suite/music-gtk-unchanged-scan.log
       - name: Verify Video chooser and subtitle evidence driver contracts
         if: ${{ !cancelled() && steps.video-build.outcome == 'success' }}
         run: /usr/bin/python3 -m unittest discover -s crates/jwm_video/tests -p 'test_*.py' -v

@@ -52,6 +52,25 @@ xvfb-run -a dbus-run-session -- /usr/bin/python3 crates/jwm_music/tests/gtk-smok
 xvfb-run -a dbus-run-session -- /usr/bin/python3 crates/jwm_music/tests/commands-smoke.py
 ```
 
+### Large unchanged scans with queue pressure
+
+The following acceptance fixtures seed 10,000 and 100,000 real temporary WAV
+files with exact filesystem identities and known catalog metadata. They test an
+unchanged rescan, not first-time metadata extraction. The CLI fixture holds an
+independent WAL writer open across the full scan, then checks catalog digest,
+search results and queue identity. The GTK fixture sends a real X11 shortcut
+while the scan worker is held at ffprobe preflight, checks the visible queue
+row and the actual paused playback checkpoint, then holds an independent WAL
+writer during the full scan and checks the original queue/checkpoint again.
+The preflight input phase is not the database-validation phase; the two
+receipts are deliberately reported separately.
+
+```sh
+cargo build --locked --manifest-path crates/jwm_music/Cargo.toml --features gtk-app
+python3 crates/jwm_music/tests/unchanged_scan_pressure.py --binary crates/jwm_music/target/debug/jwm-music-library
+dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-unchanged-scan.py --bin-dir crates/jwm_music/target/debug
+```
+
 ## System media controls
 
 The GTK application exports `org.mpris.MediaPlayer2.jwm_music`. Desktop media controllers can read actual playback status, position, volume and current GStreamer metadata. Play, pause, toggle, stop/restart, seek, identity-bound SetPosition, Raise and Quit control the native engine. Standard PropertiesChanged and observed Seeked signals accompany changes. Every loaded source receives a new object-path track ID, so a delayed SetPosition for the previous source has no effect.
