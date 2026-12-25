@@ -1984,6 +1984,10 @@ impl PickerPanes {
         // Keep the same row pitch and width even if its source disappears.
         let min_height = if overlay.launcher_preview().is_some() {
             min_height.max((22. * size).min(available).floor())
+        } else if overlay.picker == Some(SystemUiPicker::Clipboard) {
+            // Leave room for a short snippet above two copy actions.
+            // Keep the list steady when moving to a different entry type.
+            min_height.max((14. * size).min(available).floor())
         } else {
             min_height
         };

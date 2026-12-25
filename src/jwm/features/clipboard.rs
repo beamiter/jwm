@@ -271,8 +271,8 @@ impl ClipboardHistory {
                     link.detail(id, text, start, caption)
                 } else if let Some(lines) = multiline::Multiline::parse(text) {
                     PickerDetail {
-                        category: "Text",
-                        title: "Original".into(),
+                        category: "Original text",
+                        title: String::new(),
                         body: detail_text(text.get(start..)?, start > 0),
                         caption,
                         clipboard: Some(Box::new(lines.preview(id))),
