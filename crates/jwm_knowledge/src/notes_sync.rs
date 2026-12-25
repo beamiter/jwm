@@ -34,7 +34,10 @@ pub use identity::{IdentityError, ReplicaIdentity, verify_identity_pair};
 #[cfg(all(target_os = "linux", feature = "local"))]
 mod pair_transport;
 #[cfg(all(target_os = "linux", feature = "local"))]
-pub use pair_transport::{OwnedFirstSyncEntry, PairPreviewError, preview_child_pair};
+pub use pair_transport::{
+    OwnedFirstSyncEntry, PairPreviewError, SelectedNotePull, SelectedPullError, SelectedPullResult,
+    preview_child_pair, pull_selected_note,
+};
 
 #[cfg(all(target_os = "linux", feature = "local"))]
 mod desktop_preview;

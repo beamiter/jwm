@@ -1222,3 +1222,167 @@ fn publication_callback_requires_fresh_witness_not_matching_replacement_bytes() 
         drop(acquire(&source.0).unwrap());
     }
 }
+
+#[test]
+fn selected_pull_owns_ordered_locks_and_refuses_changed_or_cancelled_offer() {
+    use jwm_knowledge::notes_sync::{
+        LocalRootWitness, ManifestEntry, NewNoteError, NewNoteOutcome, ReplicaIdentity,
+        ReplicaLock, ReplicaLockError, SelectedNotePull, SelectedPullError, pull_selected_note,
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        io,
+        os::unix::fs::MetadataExt,
+        time::{Duration, Instant},
+    };
+    for reverse in [false, true] {
+        for case in [
+            "publish",
+            "matching",
+            "changed-offer",
+            "replace",
+            "cancel",
+            "late-create",
+            "late-cancel",
+            "release-failure",
+        ] {
+            let destination = Sandbox::new();
+            let source = Sandbox::new();
+            let (local_ids, peer_ids) = if reverse {
+                ((3, 4), (1, 2))
+            } else {
+                ((1, 2), (3, 4))
+            };
+            let local =
+                ReplicaIdentity::decode(&provision(&destination.0, local_ids.0, local_ids.1))
+                    .unwrap();
+            let remote =
+                ReplicaIdentity::decode(&provision(&source.0, peer_ids.0, peer_ids.1)).unwrap();
+            let name = "研究 space.md";
+            let bytes = b"\xef\xbb\xbfsource\r\n";
+            fs::write(source.0.join(name), bytes).unwrap();
+            if case == "matching" {
+                fs::write(destination.0.join(name), bytes).unwrap();
+            }
+            let expected = ManifestEntry {
+                bytes: bytes.len() as u64,
+                digest: Sha256::digest(bytes).into(),
+            };
+            if case == "changed-offer" {
+                fs::write(source.0.join(name), b"changed").unwrap();
+            }
+            let root = fs::File::open(&destination.0).unwrap();
+            let peer_root = fs::File::open(&source.0).unwrap();
+            let peer_meta = peer_root.metadata().unwrap();
+            let mut command = if case == "release-failure" {
+                let mut wrapper = Command::new("sh");
+                wrapper.args([
+                    "-c",
+                    "\"$@\"; exit 7",
+                    "--",
+                    env!("CARGO_BIN_EXE_jwm-notes-sync-lock"),
+                ]);
+                wrapper
+            } else {
+                Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-lock"))
+            };
+            let peer = command
+                .arg(&source.0)
+                .arg("--expect-root")
+                .arg(peer_meta.dev().to_string())
+                .arg(peer_meta.ino().to_string())
+                .arg("--allow-body-read")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut calls = 0;
+            let result = pull_selected_note(
+                peer,
+                SelectedNotePull {
+                    local_root: &destination.0,
+                    local_witness: LocalRootWitness::from_file(&root).unwrap(),
+                    identities: (local, remote),
+                    name,
+                    offered: &expected,
+                },
+                Instant::now() + Duration::from_secs(10),
+                || {
+                    calls += 1;
+                    if calls >= 2 {
+                        assert!(matches!(
+                            ReplicaLock::try_acquire(&root),
+                            Err(ReplicaLockError::Busy)
+                        ));
+                        assert!(matches!(
+                            ReplicaLock::try_acquire(&peer_root),
+                            Err(ReplicaLockError::Busy)
+                        ));
+                    }
+                    if calls == 4 && case == "late-cancel" {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    if calls == 3 {
+                        match case {
+                            "replace" => {
+                                fs::rename(source.0.join(name), source.0.join("held.md"))?;
+                                fs::write(source.0.join(name), bytes)?;
+                            }
+                            "cancel" => return Err(io::ErrorKind::Interrupted.into()),
+                            "late-create" => fs::write(destination.0.join(name), b"external")?,
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            eprintln!("{reverse} {case} calls={calls} result={result:?}");
+            match case {
+                "publish" | "matching" | "release-failure" => {
+                    let result = result.unwrap();
+                    assert_eq!(
+                        result.outcome,
+                        if case == "matching" {
+                            NewNoteOutcome::AlreadyMatching
+                        } else {
+                            NewNoteOutcome::Published
+                        }
+                    );
+                    assert_eq!(result.release.is_ok(), case != "release-failure");
+                    assert_eq!(fs::read(destination.0.join(name)).unwrap(), bytes);
+                    assert_eq!(calls, 4);
+                }
+                "late-create" => {
+                    assert!(matches!(
+                        result,
+                        Err(SelectedPullError::Import(NewNoteError::Conflict))
+                    ));
+                    assert_eq!(fs::read(destination.0.join(name)).unwrap(), b"external");
+                }
+                "changed-offer" => {
+                    assert!(matches!(result, Err(SelectedPullError::OfferChanged)));
+                    assert!(!destination.0.join(name).exists());
+                }
+                _ => {
+                    assert!(matches!(
+                        result,
+                        Err(SelectedPullError::Import(NewNoteError::BeforePublication(
+                            _
+                        )))
+                    ));
+                    assert!(!destination.0.join(name).exists());
+                }
+            }
+            assert!(
+                ReplicaLock::try_acquire(&root).is_ok(),
+                "local lock leaked {reverse} {case}"
+            );
+            // Child cleanup is owned by the function, no remote lock survives.
+            assert!(
+                ReplicaLock::try_acquire(&peer_root).is_ok(),
+                "peer lock leaked {reverse} {case}"
+            );
+        }
+    }
+}

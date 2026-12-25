@@ -50,3 +50,45 @@ impl ReplicaLock {
         Ok(current.is_dir() && (held.dev(), held.ino()) == (current.dev(), current.ino()))
     }
 }
+
+impl Drop for ReplicaLock {
+    fn drop(&mut self) {
+        // A concurrent fork can transiently retain this open description
+        // despite CLOEXEC. Normal release must not depend on the last
+        // inherited descriptor closing. Abnormal process death still uses
+        // the kernel's ordinary last-close semantics.
+        while let Err(Errno::INTR) = flock(&self.directory, FlockOperation::Unlock) {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_release_does_not_depend_on_an_inherited_description_closing() {
+        let path = std::env::temp_dir().join(format!(
+            "notes-replica-drop-{}",
+            crate::markdown::new_id().unwrap()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let root = File::open(&path).unwrap();
+        let lock = ReplicaLock::try_acquire(&root).unwrap();
+        // Model a concurrent fork before CLOEXEC closes this description.
+        let inherited = lock.directory.try_clone().unwrap();
+        assert!(matches!(
+            ReplicaLock::try_acquire(&root),
+            Err(ReplicaLockError::Busy)
+        ));
+        drop(lock);
+        let next = ReplicaLock::try_acquire(&root)
+            .expect("normal release must unlock its own description");
+        drop(inherited);
+        assert!(matches!(
+            ReplicaLock::try_acquire(&root),
+            Err(ReplicaLockError::Busy)
+        ));
+        drop(next);
+        std::fs::remove_dir(&path).unwrap();
+    }
+}

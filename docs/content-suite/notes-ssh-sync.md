@@ -277,7 +277,7 @@ or durable common receipt yet.
 
 The Linux knowledge library now has an isolated local destination primitive
 for one explicitly selected **top-level** visible Markdown/text note (up to
-the existing 8 MiB bound). It is not wired into the SSH helper, CLI or Notes UI.
+the existing 8 MiB bound). It is used by the selected-pull library coordinator below, but not enabled by the CLI or Notes UI.
 The future coordinator must retain both authenticated ordered locks, a trusted
 root witness and identity, and recheck the offered source version/digest and
 draft eligibility at the final callback. The primitive verifies the exact
@@ -333,12 +333,35 @@ repeated `V` is not a successful witness. It emits no additional note content,
 path or inode information. No other v4 endpoint is introduced.
 
 This is a one-note read boundary, not a write, acknowledgement or common
-base. The future apply coordinator must verify both identities/locks and
-use this fresh source witness plus draft eligibility in the final callback.
+base. The selected-pull coordinator verifies both identities/locks and
+uses this fresh source witness plus draft eligibility in the final callback.
 This is only a point-in-time observation: an external editor may still
 change the source after the response; it cannot provide cross-host atomicity. A readable
 notebook does not imply support for safe anonymous publication on the
 destination filesystem. No fallback may overwrite or expose partial writes.
+
+## Selected pull coordinator (development checkpoint)
+
+The Linux library's `pull_selected_note` consumes a caller-owned, authenticated
+v4 helper channel and an immutable local root witness, trusted pair identities,
+and one explicitly selected path/size/digest. It acquires the local directory
+and remote helper locks in replica-ID order, compares the selected offer to
+a fresh complete remote manifest, and validates the bounded body before
+anonymous staging. Before publication it checks eligibility, requests the
+one-time source witness, and checks eligibility and the deadline again.
+The original local root/identity is reauthorized by the import primitive.
+A normal local lock release explicitly unlocks the owned description even
+if a concurrent fork temporarily inherited it.
+
+The operation's observation (`Published` or `AlreadyMatching`) and the
+remote release acknowledgement are distinct. An EOF/exit failure after
+publication must not erase the observed publication. Publication uncertainty
+from the local primitive is also not a cancellation and must not trigger
+automatic retry or common-base advancement. The caller must own the original
+notebook's operation/result independently of its dialog and enforce draft
+eligibility; this library API alone is not a desktop action or trusted
+SSH configuration mechanism. Existing inventory-only routes and desktop
+preview remain read-only.
 
 ## Required acceptance before enabling writes
 

@@ -3,13 +3,18 @@
 //! module neither constructs a remote command nor accepts host identities
 //! from untrusted transport output.
 use super::{
-    CompleteManifest, FirstSyncKind, IdentityError, MAX_MANIFEST_PAYLOAD, ManifestDecodeError,
-    ReplicaIdentity, Side, decode_manifest_frame, preview_first_sync, verify_identity_pair,
+    CompleteManifest, FirstSyncKind, IdentityError, LocalRootWitness, MAX_MANIFEST_PAYLOAD,
+    ManifestDecodeError, ManifestEntry, NewNoteError, NewNoteOutcome, NewNoteTarget,
+    ReplicaIdentity, ReplicaLock, ReplicaLockError, Side, decode_manifest_frame, decode_note_body,
+    import_new_note, open_notebook_root, preview_first_sync, read_replica_identity,
+    verify_identity_pair,
+    wire::{MAX_NOTE_BYTES, valid_leaf},
 };
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::{
     io::{self, Read, Write},
     os::fd::{AsFd, AsRawFd},
+    path::Path,
     process::{Child, ChildStdin, ChildStdout},
     time::{Duration, Instant},
 };
@@ -303,4 +308,149 @@ pub fn preview_child_pair(
     local.finish(deadline)?;
     peer.finish(deadline)?;
     Ok(result)
+}
+
+/// Immutable target and offer chosen by the caller. The root witness and both
+/// identities must come from the trusted pairing, not the helper response.
+pub struct SelectedNotePull<'a> {
+    pub local_root: &'a Path,
+    pub local_witness: LocalRootWitness,
+    pub identities: (ReplicaIdentity, ReplicaIdentity),
+    pub name: &'a str,
+    pub offered: &'a ManifestEntry,
+}
+
+#[derive(Debug)]
+pub enum SelectedPullError {
+    InvalidSelection,
+    OfferChanged,
+    Transport(PairPreviewError),
+    Import(NewNoteError),
+}
+
+impl From<PairPreviewError> for SelectedPullError {
+    fn from(error: PairPreviewError) -> Self {
+        Self::Transport(error)
+    }
+}
+
+/// The publication observation is independent of release acknowledgement.
+/// Failure after publication must never be reported as a cancelled transfer
+/// or used to retry the write. These are not common-base receipts.
+#[derive(Debug)]
+pub struct SelectedPullResult {
+    pub outcome: NewNoteOutcome,
+    pub release: Result<(), PairPreviewError>,
+}
+
+/// Pull precisely one previously selected top-level note from an explicitly
+/// body-enabled v4 helper via an already authenticated channel. The caller
+/// owns the operation independently of its modal and must retain the result
+/// for the original notebook. No automatic retry, overwrite or common base.
+/// The eligibility callback checks the original draft/cancellation state
+/// before the read and immediately before the fresh remote witness.
+/// This library boundary does not establish SSH authentication or enable v4.
+pub fn pull_selected_note(
+    peer: Child,
+    selection: SelectedNotePull<'_>,
+    deadline: Instant,
+    mut eligible: impl FnMut() -> io::Result<()>,
+) -> Result<SelectedPullResult, SelectedPullError> {
+    let mut peer = Channel::new(peer, Side::Peer);
+    let deadline = deadline.min(Instant::now() + MAX_SESSION);
+    let SelectedNotePull {
+        local_root,
+        local_witness,
+        identities,
+        name,
+        offered,
+    } = selection;
+    if !valid_leaf(name) || offered.bytes > MAX_NOTE_BYTES {
+        return Err(SelectedPullError::InvalidSelection);
+    }
+    let local_error = |e: io::Error| PairPreviewError::Io(Side::Local, e.kind());
+    remaining(deadline).map_err(local_error)?;
+    eligible().map_err(local_error)?;
+    let root = open_notebook_root(local_root, Some(local_witness)).map_err(local_error)?;
+    let local_id = read_replica_identity(&root).map_err(local_error)?;
+    peer.prepare()?;
+    peer.send(b"JWMNS\x04", deadline)?;
+    let observed = (local_id, peer.identity(deadline)?);
+    let (a, b) = verify_identity_pair(identities, observed).map_err(PairPreviewError::Identity)?;
+    let acquire_local = || {
+        ReplicaLock::try_acquire(&root).map_err(|e| match e {
+            ReplicaLockError::Busy => PairPreviewError::Busy(Side::Local),
+            ReplicaLockError::Io(error) => local_error(error),
+        })
+    };
+    let local_lock = if a < b {
+        let lock = acquire_local()?;
+        peer.lock(deadline)?;
+        lock
+    } else {
+        peer.lock(deadline)?;
+        acquire_local()?
+    };
+    // Ensure that the named root and configured token still identify the
+    // locked descriptor before requesting any body from the remote notebook.
+    let current = open_notebook_root(local_root, Some(local_witness)).map_err(local_error)?;
+    if !local_lock.matches_root(&current).map_err(local_error)?
+        || read_replica_identity(&current).map_err(local_error)? != local_id
+    {
+        return Err(PairPreviewError::Identity(IdentityError::Mismatch).into());
+    }
+    peer.send(b"M", deadline)?;
+    let inventory = peer.inventory(deadline)?;
+    if inventory.entries().get(name) != Some(offered) {
+        return Err(SelectedPullError::OfferChanged);
+    }
+    eligible().map_err(local_error)?;
+    let mut request = vec![b'N'];
+    request.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    request.extend_from_slice(name.as_bytes());
+    request.extend_from_slice(&offered.bytes.to_be_bytes());
+    request.extend_from_slice(&offered.digest);
+    peer.send(&request, deadline)?;
+    let mut header = [0; 5];
+    peer.exact(&mut header, deadline)?;
+    if header[0] != b'N'
+        || u32::from_be_bytes(header[1..].try_into().expect("four header bytes")) as u64
+            != offered.bytes
+    {
+        return Err(PairPreviewError::Protocol(Side::Peer).into());
+    }
+    let mut frame = vec![0; 5 + offered.bytes as usize];
+    frame[..5].copy_from_slice(&header);
+    peer.exact(&mut frame[5..], deadline)?;
+    let bytes =
+        decode_note_body(&frame, offered).map_err(|_| PairPreviewError::Protocol(Side::Peer))?;
+    let target = NewNoteTarget {
+        path: local_root,
+        witness: local_witness,
+        identity: local_id,
+        lock: &local_lock,
+    };
+    let outcome = import_new_note(target, name, offered, bytes, || {
+        eligible()?;
+        remaining(deadline)?;
+        // The remote helper verifies the exact inode that supplied the body.
+        // Do not release either lock before the local publication observation.
+        let mut checked = || -> Result<(), PairPreviewError> {
+            peer.send(b"V", deadline)?;
+            let mut proof = [0];
+            peer.exact(&mut proof, deadline)?;
+            if proof != *b"V" {
+                return Err(PairPreviewError::Protocol(Side::Peer));
+            }
+            Ok(())
+        };
+        checked().map_err(|error| io::Error::other(format!("source revalidation: {error:?}")))?;
+        eligible()?;
+        remaining(deadline).map(|_| ())
+    })
+    .map_err(SelectedPullError::Import)?;
+    let release = peer
+        .send(b"Q", deadline)
+        .and_then(|()| peer.finish(deadline));
+    Ok(SelectedPullResult { outcome, release })
 }
