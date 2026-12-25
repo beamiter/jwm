@@ -27,7 +27,7 @@ from video_capture_receipt import captured_note_uri, inspect_capture_launch
 from picture_capture_receipt import (
     inspect_picture_launch, picture_rows, sample_picture, source_version,
     verify_picture_row, video_caret_left_count, picker_snapshot, capture_owned_picker_failure,
-    picture_window_snapshot, picture_accessible_snapshot,
+    picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window,
 )
 from video_launch_receipt import (
     PrerollEvidence, inspect_launch, verify_fresh_player, verify_player_state, verify_selected_tracks,
@@ -1174,11 +1174,18 @@ def main():
                     follow_citation(wid)
                     samples = deque(maxlen=8)
 
+                    def picture_reader_window(sample=None):
+                        current = xsearch("--pid", str(files.pid))
+                        if sample is not None:
+                            sample.update(prior_windows=len(prior), current_windows=len(current),
+                                          missing_prior=len(prior - current), new_windows=len(current - prior))
+                        return exact_picture_reader_window(prior, current, files.pid, pid_for_window)
+
                     def observed_picture():
                         sample = {"stage": "window"}
                         started = time.monotonic()
                         try:
-                            window = new_files_window(prior, sample=sample)
+                            window = picture_reader_window(sample)
                             if not window:
                                 return None
                             sample["window"] = window
@@ -1191,6 +1198,10 @@ def main():
                             sample["accessible_children"] = len(candidates)
                             sample["new_accessibles"] = len(fresh)
                             if len(fresh) != 1:
+                                return None
+                            if (fresh[0].get_process_id() != files.pid
+                                    or fresh[0].get_role() != Atspi.Role.FRAME):
+                                sample["stage"] = "accessible_identity"
                                 return None
                             sample["stage"] = "labels"
                             labels = {n.get_name() for n in traverse(fresh[0])
@@ -1217,7 +1228,7 @@ def main():
                             if pixels is None:
                                 return None
                             sample["stage"] = "owner_after"
-                            if new_files_window(prior) != window or pid_for_window(window) != files.pid:
+                            if picture_reader_window() != window or pid_for_window(window) != files.pid:
                                 raise RuntimeError("Picture reader owner changed during sampling")
                             sample["stage"] = "saved_source"
                             if note.read_bytes() != saved or picture_path.read_bytes() != original_picture or (
@@ -1239,9 +1250,8 @@ def main():
                     except Exception:
                         nonlocal picture_reopen_failure
                         picture_reopen_failure = {"samples": list(samples)}
-                        # The exact-one-window gate already failed. Observe
-                        # topology only on failure; do not pick a candidate or
-                        # change the original input/polling path.
+                        # The exact reader gate failed. Record bounded topology
+                        # and accessibility evidence without retrying input.
                         try:
                             picture_reopen_failure["x11"] = picture_window_snapshot(
                                 prior, xsearch("--pid", str(files.pid)), files.pid, pid_for_window)

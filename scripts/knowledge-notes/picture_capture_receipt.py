@@ -232,7 +232,7 @@ def capture_owned_picker_failure(window, expected_pid, owner, output, *, sample=
 
 
 def picture_window_snapshot(prior, current, expected_pid, owner, *, runner=subprocess.run):
-    """Failure-only X11 topology. Never select a replacement success target."""
+    """Read-only bounded X11 topology for exact client classification and failure evidence."""
     import time
     from restart_handoff_receipt import client_geometry
 
@@ -276,6 +276,48 @@ def picture_window_snapshot(prior, current, expected_pid, owner, *, runner=subpr
     return report
 
 
+
+def exact_picture_reader_window(prior, current, expected_pid, owner, *, snapshot=picture_window_snapshot):
+    """A GTK override-redirect MENU is not a second normal reader.
+
+    Private X11 has no reparenting window manager. Admit only the witnessed
+    normal-root-client + MENU combination, not arbitrary extra XIDs. The
+    caller must separately establish one fresh, owned accessible frame and
+    the exact source, region, image and pixels, and repeat ownership checks.
+    """
+    if not prior <= current:
+        return None
+    new = current - prior
+    if len(new) not in (1, 2):
+        return None
+    report = snapshot(prior, current, expected_pid, owner)
+    rows = report.get("windows", [])
+    if (report.get("missing_prior") != 0 or report.get("new_count") != len(new)
+            or len(rows) != len(new) or {str(row.get("window")) for row in rows} != new):
+        return None
+    normal = []
+    menus = []
+    for row in rows:
+        geometry = row.get("geometry") or {}
+        if (row.get("error_type") or row.get("owner_matches") is not True
+                or row.get("owner_matches_after") is not True
+                or not row.get("root") or row.get("parent") != row["root"]
+                or geometry.get("map_state") != "IsViewable"
+                or geometry.get("width", 0) <= 0 or geometry.get("height", 0) <= 0):
+            return None
+        if row.get("types") == ["NORMAL"] and row.get("override_redirect") is False:
+            normal.append(row)
+        elif row.get("types") == ["MENU"] and row.get("override_redirect") is True:
+            menus.append(row)
+        else:
+            return None
+    if len(normal) != 1 or len(menus) != len(new) - 1:
+        return None
+    if menus and normal[0]["root"] != menus[0]["root"]:
+        return None
+    return str(normal[0]["window"])
+
+
 def picture_accessible_snapshot(app, prior, expected_pid, walk, atspi, picture_path):
     """Bounded post-timeout receipt of only the fixed expected reader labels."""
     import time
@@ -301,7 +343,7 @@ def picture_accessible_snapshot(app, prior, expected_pid, walk, atspi, picture_p
                 break
             row = {"owner_matches": node.get_process_id() == expected_pid,
                    "labels": {"located": False, "source": False, "region": False},
-                   "image_count": 0, "visited": 0}
+                   "image_count": 0, "image_role_count": 0, "image_description_matches": 0, "visited": 0}
             report["roots"].append(row)
             if not row["owner_matches"]:
                 continue
@@ -319,6 +361,9 @@ def picture_accessible_snapshot(app, prior, expected_pid, walk, atspi, picture_p
                 row["labels"]["source"] |= label == str(picture_path)
                 row["labels"]["region"] |= label == "图片区域（9, 17）至（26, 49），原图 32 × 64 像素"
                 row["image_count"] += label == "原图"
+                if item.get_role() == atspi.Role.IMAGE:
+                    row["image_role_count"] += 1
+                    row["image_description_matches"] += item.get_description() == "原图"
         if len(fresh) > 4:
             report["truncated"] = True
     except Exception as error:

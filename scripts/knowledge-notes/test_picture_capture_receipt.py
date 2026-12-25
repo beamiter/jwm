@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from picture_capture_receipt import (
     inspect_picture_launch, source_version, verify_picture_row, quadrant_witness,
-    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot,
+    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window,
 )
 
 
@@ -171,6 +171,8 @@ class PictureReceipt(unittest.TestCase):
                 self.name = name
             def get_name(self):
                 return self.name
+            def get_process_id(self): return 42
+            def get_role(self): return 1
             def get_state_set(self):
                 return SimpleNamespace(contains=lambda _: True)
 
@@ -189,13 +191,13 @@ class PictureReceipt(unittest.TestCase):
                               get_child_at_index=lambda i: app_children[0][i])
         ns = dict(deque=deque, time=time, subprocess=__import__("subprocess"),
                   files=SimpleNamespace(pid=42), files_app=app, wid="original",
-                  xsearch=lambda *args: {"1"}, xdotool=lambda *args: calls.append("focus"),
+                  xsearch=lambda *args: {"1", "2"} if calls else {"1"}, xdotool=lambda *args: calls.append("focus"),
                   send_key=lambda *args: calls.append("keys"), follow_citation=follow,
-                  new_files_window=lambda prior, **kwargs: "2",
+                  exact_picture_reader_window=lambda prior, current, pid, owner: "2",
                   pid_for_window=lambda _: 42,
                   traverse=lambda _: iter([Node("private filename"), Node("已定位图片摘录原文。")]),
                   picture_path=Path("/private filename"),
-                  Atspi=SimpleNamespace(StateType=SimpleNamespace(SHOWING=1)),
+                  Atspi=SimpleNamespace(StateType=SimpleNamespace(SHOWING=1), Role=SimpleNamespace(FRAME=1)),
                   transient=(), until=wait,
                   picture_window_snapshot=lambda *args: {"new_count": 0},
                   picture_accessible_snapshot=lambda *args: {"observed_new_accessibles": 1})
@@ -239,10 +241,42 @@ class PictureReceipt(unittest.TestCase):
         self.assertEqual(bad, {"window": 3, "owner_matches": False})
         self.assertNotIn("private title", str(receipt))
 
+    def test_exact_reader_distinguishes_witnessed_menu_from_second_real_client(self):
+        import copy
+        prior, current = {"11", "12", "13"}, {"11", "12", "13", "2097300", "2097312"}
+        row = {"window": 2097300, "root": 543, "parent": 543, "override_redirect": False,
+               "owner_matches": True, "owner_matches_after": True, "types": ["NORMAL"],
+               "geometry": {"width": 1120, "height": 720, "map_state": "IsViewable"}}
+        menu = {**row, "window": 2097312, "override_redirect": True, "types": ["MENU"],
+                "geometry": {"width": 408, "height": 48, "map_state": "IsViewable"}}
+        report = {"missing_prior": 0, "new_count": 2, "windows": [row, menu]}
+        def select(receipt=report, windows=current):
+            return exact_picture_reader_window(prior, windows, 42, lambda _: 42,
+                                               snapshot=lambda *args: receipt)
+        self.assertEqual(select(), "2097300")
+        for change in [{"types": ["NORMAL"], "override_redirect": False},
+                       {"types": ["DIALOG"]}, {"types": ["MENU", "NORMAL"]},
+                       {"override_redirect": False}, {"owner_matches": False},
+                       {"owner_matches_after": False}, {"parent": 99}, {"root": 99, "parent": 99},
+                       {"geometry": {"width": 408, "height": 48, "map_state": "IsUnMapped"}},
+                       {"error_type": "TimeoutExpired"}, {"window": 2097300}]:
+            with self.subTest(change=change):
+                invalid = copy.deepcopy(report)
+                invalid["windows"][1].update(change)
+                self.assertIsNone(select(invalid))
+        self.assertIsNone(select({**report, "windows": [row]}))
+        self.assertIsNone(select(windows=current - {"11"}))
+        self.assertIsNone(select(windows=current | {"99"}))
+        single = {**report, "new_count": 1, "windows": [row]}
+        self.assertEqual(select(single, windows=prior | {"2097300"}), "2097300")
+        self.assertIsNone(select({**single, "windows": [menu]}, windows=prior | {"2097312"}))
+        self.assertIsNone(select({**single, "windows": [{**row, "owner_matches": False}]},
+                                 windows=prior | {"2097300"}))
+
     def test_failure_accessible_receipt_distinguishes_new_frames_and_popups(self):
         from types import SimpleNamespace
         from enum import Enum, auto
-        Role = Enum("Role", "FRAME DIALOG WINDOW")
+        Role = Enum("Role", "FRAME DIALOG WINDOW IMAGE")
         State = Enum("State", "SHOWING")
         atspi = SimpleNamespace(Role=Role, StateType=State)
 
@@ -253,6 +287,7 @@ class PictureReceipt(unittest.TestCase):
             def get_role(self): return self.role
             def get_state_set(self): return SimpleNamespace(contains=lambda _: True)
             def get_name(self): return self.label
+            def get_description(self): return "原图" if self.role == Role.IMAGE else ""
 
         old, new, popup = Node("old"), Node("private note"), Node("popup", Role.DIALOG, 8)
         nodes = [old, new, popup]
@@ -260,12 +295,14 @@ class PictureReceipt(unittest.TestCase):
         def walk(node):
             self.assertIs(node, new)
             return iter([Node("已定位图片摘录原文。"), Node("/private path"),
-                         Node("图片区域（9, 17）至（26, 49），原图 32 × 64 像素"), Node("原图")])
+                         Node("图片区域（9, 17）至（26, 49），原图 32 × 64 像素"), Node("原图"), Node("private description", Role.IMAGE)])
         receipt = picture_accessible_snapshot(app, (old,), 42, walk, atspi, Path("/private path"))
         self.assertEqual(receipt["observed_new_accessibles"], 2)
         first, second = receipt["roots"]
         self.assertTrue(all(first["labels"].values()))
         self.assertEqual(first["image_count"], 1)
+        self.assertEqual(first["image_role_count"], 1)
+        self.assertEqual(first["image_description_matches"], 1)
         self.assertFalse(second["owner_matches"])
         self.assertNotIn("/private path", str(receipt))
 
