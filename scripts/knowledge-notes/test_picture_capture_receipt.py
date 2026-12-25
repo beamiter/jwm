@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from picture_capture_receipt import (
     inspect_picture_launch, source_version, verify_picture_row, quadrant_witness,
-    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, contained_raster_bounds,
+    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, contained_raster_bounds, exact_new_window,
 )
 
 
@@ -280,6 +280,23 @@ class PictureReceipt(unittest.TestCase):
         self.assertEqual(good["geometry"]["width"], 1120)
         self.assertEqual(bad, {"window": 3, "owner_matches": False})
         self.assertNotIn("private title", str(receipt))
+
+    def test_video_route_preserves_exact_one_and_diagnoses_disappearing_prior(self):
+        prior = {"11","12","13"}
+        for current, expected in [(prior | {"14"}, "14"),
+                                  (prior | {"14","15"}, None),
+                                  (prior - {"13"} | {"14"}, None),
+                                  (prior, None)]:
+            receipt = {}
+            self.assertEqual(exact_new_window(prior, current, sample=receipt), expected)
+            self.assertEqual(receipt["missing_prior"], len(prior-current))
+            self.assertEqual(receipt["new_ids"], sorted(current-prior))
+            self.assertEqual(receipt["missing_ids"], sorted(prior-current))
+        sample = {}
+        exact_new_window(prior, prior | {str(i) for i in range(100,200)} | {"unknown"}, sample=sample)
+        self.assertEqual(sample["new_windows"], 101)
+        self.assertEqual(len(sample["new_ids"]), 4)
+        self.assertNotIn("unknown", str(sample))
 
     def test_exact_reader_distinguishes_witnessed_menu_from_second_real_client(self):
         import copy

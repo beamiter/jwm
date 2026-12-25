@@ -27,7 +27,7 @@ from video_capture_receipt import captured_note_uri, inspect_capture_launch
 from picture_capture_receipt import (
     inspect_picture_launch, picture_rows, sample_picture, source_version,
     verify_picture_row, video_caret_left_count, picker_snapshot, capture_owned_picker_failure,
-    picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture,
+    picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, exact_new_window,
 )
 from video_launch_receipt import (
     PrerollEvidence, inspect_launch, verify_fresh_player, verify_player_state, verify_selected_tracks,
@@ -251,6 +251,8 @@ def main():
     picture_command_failure = None
     restart_handoff_failure = None
     picture_reopen_failure = None
+    first_picture_receipt = None
+    mixed_video_route_failure = None
     if args.frame_witness:
         from video_frame_witness import sample_window
         from video_seek_frame_receipt import FrameWitnessEvidence, observe_seek_frame, state_bits
@@ -900,10 +902,7 @@ def main():
         if args.video:
             def new_files_window(prior, *, sample=None):
                 windows = xsearch("--pid", str(files.pid))
-                if sample is not None:
-                    sample.update(prior_windows=len(prior), current_windows=len(windows),
-                                  missing_prior=len(prior - windows), new_windows=len(windows - prior))
-                return next(iter(windows - prior)) if prior <= windows and len(windows - prior) == 1 else None
+                return exact_new_window(prior, windows, sample=sample)
 
             if args.frame_witness:
                 video = until("fresh Video, exact frame capture and paused track state",
@@ -1270,6 +1269,7 @@ def main():
                     "first_picture": follow_picture(),
                 }
 
+                first_picture_receipt = mixed_receipt["first_picture"]
                 # Reopen the EARLIER Video citation after restart by moving
                 # through the exact canonical suffix, independent of line wrap.
                 def seek_video_caret():
@@ -1283,7 +1283,31 @@ def main():
                 witness_evidence.begin("mixed_video_after_restart", expected_reopen["start_ns"])
                 frame_witness = None
                 follow_citation(wid)
-                new_files = until("new Files window for earlier Video after restart", lambda: new_files_window(prior))
+                route_samples = deque(maxlen=8)
+                def observed_mixed_video_route():
+                    sample = {}
+                    try:
+                        return new_files_window(prior, sample=sample)
+                    finally:
+                        route_samples.append(sample)
+                try:
+                    new_files = until("new Files window for earlier Video after restart", observed_mixed_video_route)
+                except Exception:
+                    mixed_video_route_failure = {"samples": list(route_samples)}
+                    try:
+                        current = xsearch("--pid", str(files.pid))
+                        mixed_video_route_failure["x11"] = picture_window_snapshot(
+                            prior, current, files.pid, pid_for_window)
+                        mixed_video_route_failure["picture_reader_still_visible"] = (
+                            first_picture_receipt["window"] in current)
+                    except Exception as error:
+                        mixed_video_route_failure["x11_error_type"] = type(error).__name__
+                    try:
+                        mixed_video_route_failure["video_windows"] = len(video_windows())
+                        mixed_video_route_failure["video_bus_owner"] = bool(bus_call("NameHasOwner", mpris))
+                    except Exception as error:
+                        mixed_video_route_failure["video_error_type"] = type(error).__name__
+                    raise
                 reopened = until("exact earlier Video after mixed Notes restart", lambda: witness_evidence.poll(
                     lambda details: owned_video(expected_reopen, witness_started=follow_started, witness_details=details)),
                     (*transient, ValueError))
@@ -1411,6 +1435,10 @@ def main():
                     failure["restart_handoff"] = restart_handoff_failure
                 if picture_reopen_failure is not None:
                     failure["picture_reopen"] = picture_reopen_failure
+                if first_picture_receipt is not None:
+                    failure["first_picture"] = first_picture_receipt
+                if mixed_video_route_failure is not None:
+                    failure["mixed_video_route"] = mixed_video_route_failure
                 print("MIXED_PICTURE_FAILURE " + json.dumps({"stage": mixed_stage}), flush=True)
             args.evidence.with_suffix(".failure.json").write_text(json.dumps(failure, indent=2) + "\n")
             witness_evidence.write_failure_image(args.evidence.with_suffix(".failure.png"))

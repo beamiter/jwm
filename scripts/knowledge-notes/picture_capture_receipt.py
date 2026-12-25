@@ -305,6 +305,18 @@ def picture_window_snapshot(prior, current, expected_pid, owner, *, runner=subpr
 
 
 
+
+def exact_new_window(prior, current, *, sample=None):
+    """Original exact-one-new-XID gate, with bounded numeric evidence."""
+    new, lost = current - prior, prior - current
+    if sample is not None:
+        sample.update(prior_windows=len(prior), current_windows=len(current),
+                      missing_prior=len(lost), new_windows=len(new),
+                      new_ids=sorted(v for v in new if v.isdecimal())[:4],
+                      missing_ids=sorted(v for v in lost if v.isdecimal())[:4])
+    return next(iter(new)) if prior <= current and len(new) == 1 else None
+
+
 def exact_picture_reader_window(prior, current, expected_pid, owner, *, snapshot=picture_window_snapshot):
     """A GTK override-redirect MENU is not a second normal reader.
 
