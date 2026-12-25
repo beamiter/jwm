@@ -17,8 +17,9 @@ use std::sync::{
     Arc, Mutex, RwLock,
 };
 
-use crate::backend::drm::error::AccessError;
 use super::FrameSubmission;
+use crate::backend::allocator::Fourcc;
+use crate::backend::drm::error::AccessError;
 use crate::utils::{Coordinate, Rectangle, Transform};
 use crate::{
     backend::{
@@ -69,6 +70,16 @@ impl PartialEq for State {
             && self.mode == other.mode
             && self.vrr == other.vrr
             && self.connectors == other.connectors
+    }
+}
+
+// The temporary mode/VRR probe uses legacy ADDFB on a dumb buffer.
+// Depth 30 selects XR30 on drivers without an XR24 primary plane.
+fn primary_probe_format(formats: &[u32]) -> Fourcc {
+    if !formats.contains(&(Fourcc::Xrgb8888 as u32)) && formats.contains(&(Fourcc::Xrgb2101010 as u32)) {
+        Fourcc::Xrgb2101010
+    } else {
+        Fourcc::Xrgb8888
     }
 }
 
@@ -286,9 +297,16 @@ impl AtomicDrmSurface {
         let (w, h) = size;
         let needs_alpha = plane_type(&*self.fd, plane)? != PlaneType::Primary;
         let format = if needs_alpha {
-            crate::backend::allocator::Fourcc::Argb8888
+            Fourcc::Argb8888
         } else {
-            crate::backend::allocator::Fourcc::Xrgb8888
+            let info = self.fd.get_plane(plane).map_err(|source| {
+                Error::Access(AccessError {
+                    errmsg: "Error loading plane info",
+                    dev: self.fd.dev_path(),
+                    source,
+                })
+            })?;
+            primary_probe_format(info.formats())
         };
 
         let db = self
@@ -1728,8 +1746,18 @@ impl<'a> AtomicRequest<'a> {
 
 #[cfg(test)]
 mod crtc_readback_tests {
-    use super::crtc_active_and_vrr;
+    use super::{crtc_active_and_vrr, primary_probe_format, Fourcc};
     use drm::control::{from_u32, property};
+
+    #[test]
+    fn probe_accepts_an_xr30_only_plane_and_keeps_xr24_where_available() {
+        let xr24 = Fourcc::Xrgb8888;
+        let xr30 = Fourcc::Xrgb2101010;
+        assert_eq!(primary_probe_format(&[xr30 as u32]), xr30);
+        assert_eq!(primary_probe_format(&[xr30 as u32, xr24 as u32]), xr24);
+        assert_eq!(primary_probe_format(&[xr24 as u32, xr30 as u32]), xr24);
+        assert_eq!(primary_probe_format(&[]), xr24);
+    }
 
     #[test]
     fn active_and_vrr_are_independent_in_either_property_order() {

@@ -14,8 +14,12 @@ formats. Each output keeps its selected exporter. The default still sends
 all common modifiers to the allocator. The implicit/linear compatibility
 case uses the primary plane's modifier, including opaque equivalents.
 `DrmOutput::retest_swapchain` repeats the allocation, export and plane
-test at the pending mode size without changing color depth. Mode errors
-outside the bandwidth retry path propagate to the caller.
+test at the pending mode size without changing color depth. Each output
+retains the original preferred exporter so a temporary fallback can
+recover PRIME on a later probe. A successful test replaces both the
+exporter and its swapchain together. Failure leaves the previous pair
+in place. Mode errors outside the bandwidth retry path propagate to
+the caller.
 
 `current_swapchain_framebuffer` exposes only the compositor's current
 primary swapchain framebuffer. JWM additionally tracks successful commits,
@@ -23,6 +27,9 @@ matched events and cancellations. The compositor now retains the actual
 primary fence descriptor before reporting that KMS can synchronize a
 frame. An interrupted wait aborts a blocking setup commit.
 
+Atomic mode and VRR tests use a depth-30 dumb buffer when the primary
+plane advertises XR30 without XR24. This lets the driver test the mode
+before JWM probes the actual exporter at the same size.
 Atomic state discovery reads ACTIVE and VRR_ENABLED independently in
 either order. The implicit GLES texture shader samples 10-bit desktop
 images at high precision. Regression checks cover reversed CRTC property

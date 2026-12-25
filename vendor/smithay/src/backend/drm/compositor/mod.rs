@@ -2945,7 +2945,12 @@ where
         self.swapchain.modifiers()
     }
 
-    pub(super) fn retest_swapchain(&mut self, allocator: A, formats: Vec<DrmFormat>) -> FrameResult<(), A, F> {
+    pub(super) fn retest_swapchain(
+        &mut self,
+        allocator: A,
+        preferred: F,
+        formats: Vec<DrmFormat>,
+    ) -> FrameResult<(), A, F> {
         let try_exporter = |allocator, exporter: &F| {
             Self::find_supported_format(
                 self.surface.clone(),
@@ -2957,17 +2962,19 @@ where
                 self.format(),
             )
         };
-        let (swapchain, opaque) = match try_exporter(allocator, &self.framebuffer_exporter) {
-            Ok(result) => result,
+        // Keep the current exporter and swapchain paired until a complete
+        // allocation, export and plane test succeeds on the replacement.
+        let ((swapchain, opaque), selected) = match try_exporter(allocator, &preferred) {
+            Ok(result) => (result, preferred),
             Err((allocator, error)) => {
-                let Some(fallback) = self.framebuffer_exporter.swapchain_fallback() else {
+                let Some(fallback) = preferred.swapchain_fallback() else {
                     return Err(error);
                 };
                 let result = try_exporter(allocator, &fallback).map_err(|_| error)?;
-                self.framebuffer_exporter = fallback;
-                result
+                (result, fallback)
             }
         };
+        self.framebuffer_exporter = selected;
         self.swapchain = swapchain;
         self.primary_is_opaque = opaque;
         self.reset_pending = true;

@@ -493,6 +493,7 @@ where
             compositor: self.compositor_arc.clone(),
             crtc,
             allocator: self.allocator.clone(),
+            preferred_exporter: self.exporter.clone(),
             renderer_formats: Vec::from(self.renderer_formats),
         })
     }
@@ -625,6 +626,9 @@ where
     compositor: CompositorList<A, F, U, G>,
     crtc: crtc::Handle,
     allocator: A,
+    // A fallback selected for one mode need not apply at another size
+    // or after a memory-sharing or device ownership transition.
+    preferred_exporter: F,
     renderer_formats: Vec<DrmFormat>,
 }
 
@@ -773,7 +777,11 @@ where
     /// new size. Keep the current pixel format across the transition.
     pub fn retest_swapchain(&self) -> FrameResult<(), A, F> {
         self.with_compositor(|compositor| {
-            compositor.retest_swapchain(self.allocator.clone(), self.renderer_formats.clone())
+            compositor.retest_swapchain(
+                self.allocator.clone(),
+                self.preferred_exporter.clone(),
+                self.renderer_formats.clone(),
+            )
         })
     }
 
