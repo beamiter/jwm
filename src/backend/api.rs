@@ -632,6 +632,12 @@ pub struct FlipTimingStatus {
     pub completed: u64,
     pub cancelled: u64,
     pub unmeasured: u64,
+    /// Subset of unmeasured frames retired by a completed blocking atomic commit.
+    #[serde(default)]
+    pub blocking_repaints: u64,
+    /// Watchdog deadlines at which a readable DRM fd got one more dispatch.
+    #[serde(default)]
+    pub watchdog_repolls: u64,
     pub stale_events: u64,
     pub queue_failures: u64,
     pub async_accepted: u64,

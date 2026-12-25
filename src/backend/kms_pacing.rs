@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct RenderRetry {
     deadline: Option<Instant>,
-    failures: u8,
+    /// A new lock epoch can preempt a deadline. Some(0) still requires a
+    /// real submission, with a fresh backoff if the first attempt fails.
+    failures: Option<u8>,
     storage_refused: bool,
     lock_epoch: Option<u64>,
 }
@@ -24,8 +26,9 @@ impl RenderRetry {
     ) -> bool {
         let repeated = self.storage_refused && storage_refused && self.lock_epoch == lock_epoch;
         self.storage_refused = storage_refused;
-        let delay = Duration::from_millis(50 << self.failures).min(Duration::from_secs(2));
-        self.failures = (self.failures + 1).min(6);
+        let failures = self.failures.unwrap_or_default();
+        let delay = Duration::from_millis(50 << failures).min(Duration::from_secs(2));
+        self.failures = Some((failures + 1).min(6));
         self.deadline = Some(now + delay);
         self.lock_epoch = lock_epoch;
         repeated
@@ -38,7 +41,7 @@ impl RenderRetry {
     /// Successful rendering alone does not end backoff. A real queue must
     /// succeed before another failure can start again at the shortest delay.
     pub(super) fn retrying(&self) -> bool {
-        self.failures > 0 && !self.waiting()
+        self.failures.is_some() && !self.waiting()
     }
 
     pub(super) fn submitted(&mut self) {
@@ -56,7 +59,11 @@ impl RenderRetry {
         // Never postpone the first locked frame behind an unlocked retry.
         // Repeated failures within the same lock retain normal backoff.
         if lock_epoch != self.lock_epoch {
-            *self = Self::default();
+            *self = Self {
+                failures: Some(0),
+                lock_epoch,
+                ..Self::default()
+            };
         } else if now >= deadline {
             self.deadline = None;
         } else {
@@ -241,6 +248,52 @@ mod tests {
     }
 
     #[test]
+    fn retrying_a_third_output_does_not_throttle_or_split_the_healthy_pair() {
+        let now = Instant::now();
+        let mut failed = Redraw::default();
+        failed.retry.failed(now, None, false);
+        let waiting = Head {
+            retry_waiting: failed.retry.waiting(),
+            ..head(240, false)
+        };
+        let fast = head(144, false);
+        let slow = head(60, true);
+        for mut heads in [
+            [waiting, fast, slow],
+            [fast, waiting, slow],
+            [slow, fast, waiting],
+        ] {
+            let clock = pacing(heads.into_iter(), true);
+            assert!(clock.can_update);
+            assert_eq!(clock.retry, fast.period);
+            assert!(!pacing(heads.into_iter(), false).can_update);
+            assert!(!failed.take(true, false));
+
+            // A free deferred monitor can replay a scene while the fast
+            // one is busy. The sleeping CRTC cannot drive a new scene.
+            for output in &mut heads {
+                if !output.retry_waiting {
+                    output.pending = !output.pending;
+                    output.deferred = !output.pending;
+                }
+            }
+            let clock = pacing(heads.into_iter(), true);
+            assert!(!clock.can_update && clock.can_resume);
+            assert_eq!(clock.retry, slow.period);
+        }
+        // A real seat or shared transaction still restores the barrier.
+        let unstable = Head {
+            stable: false,
+            ..waiting
+        };
+        assert!(!pacing([fast, slow, unstable].into_iter(), true).can_update);
+        assert_eq!(
+            failed.retry.next_wakeup(now),
+            Some(Duration::from_millis(50))
+        );
+    }
+
+    #[test]
     fn repeated_queue_failures_do_not_starve_a_fixed_sibling_or_reset_backoff_on_draw() {
         // A nominal 240 Hz CRTC rejects each submission while the 120 Hz
         // CRTC completes every sixth slot. The rejected head may come first.
@@ -327,12 +380,19 @@ mod tests {
         let mut retry = RenderRetry::default();
         retry.failed(now, None, false);
         assert!(retry.take_ready(now, Some(7)));
+        // The empty-frame path must not acknowledge this lock epoch.
+        assert!(retry.retrying());
+        assert!(!retry.take_ready(now, Some(7)));
         retry.failed(now, Some(7), false);
+        assert_eq!(retry.next_wakeup(now), Some(Duration::from_millis(50)));
         assert!(!retry.take_ready(now, Some(7)));
         assert!(retry.take_ready(now, Some(8)));
+        assert!(retry.retrying());
         retry.failed(now, Some(8), false);
         assert!(retry.take_ready(now, None));
-        assert!(!retry.waiting());
+        assert!(retry.retrying() && !retry.waiting());
+        retry.submitted();
+        assert!(!retry.retrying());
     }
 
     #[test]

@@ -56,6 +56,10 @@ impl<F> PresentationBatch<F> {
         }
     }
 
+    pub(super) fn submission(&self) -> Submission {
+        self.submission
+    }
+
     pub(super) fn callback_count(&self) -> usize {
         self.callbacks.len()
     }

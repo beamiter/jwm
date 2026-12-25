@@ -964,6 +964,7 @@ impl From<&PlaneInfo> for PlaneAssignment {
 struct PendingFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
     frame: CompositorFrameState<A, F>,
     user_data: U,
+    blocking_atomic: bool,
 }
 
 impl<A, F, U> std::fmt::Debug for PendingFrame<A, F, U>
@@ -2678,6 +2679,10 @@ where
         } = self.queued_frame.take().unwrap();
 
         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
+        // Synchronous describes tearing policy. A regular atomic page flip
+        // still uses NONBLOCK, while commit() waits for the modeset to finish.
+        let needs_commit = !properties.is_empty() || self.surface.commit_pending();
+        let blocking_atomic = needs_commit && !self.surface.is_legacy();
         let flip = if !properties.is_empty() {
             self.surface
                 .commit_with_properties(
@@ -2688,7 +2693,7 @@ where
                     &properties,
                 )
                 .map(|_| FrameSubmission::Synchronous)
-        } else if self.surface.commit_pending() {
+        } else if needs_commit {
             prepared_frame
                 .frame
                 .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
@@ -2714,6 +2719,7 @@ where
             self.pending_frame = Some(PendingFrame {
                 frame: prepared_frame.frame,
                 user_data,
+                blocking_atomic,
             });
         }
 
@@ -2762,6 +2768,28 @@ where
         flip.map_err(FrameError::DrmError)
     }
 
+    /// Retire a completed blocking atomic commit whose presentation event
+    /// could not be verified. The ioctl itself ordered the buffer exchange.
+    /// Never do this for nonblocking page flips, legacy KMS or a successor
+    /// waiting to be submitted. The caller must check the pending identity,
+    /// discard feedback and request a new frame with its own timing evidence.
+    pub fn retire_blocking_frame(&mut self, owns: impl FnOnce(&U) -> bool) -> Option<U> {
+        let pending = self.pending_frame.as_ref()?;
+        if !pending.blocking_atomic
+            || self.queued_frame.is_some()
+            || self.next_frame.is_some()
+            || self.reset_pending
+            || !self.surface.is_active()
+            || self.surface.commit_pending()
+            || !owns(&pending.user_data)
+        {
+            return None;
+        }
+        let pending = self.pending_frame.take()?;
+        self.current_frame = pending.frame;
+        Some(pending.user_data)
+    }
+
     /// Marks the current frame as submitted.
     ///
     /// *Note*: Needs to be called, after the vblank event of the matching [`DrmDevice`](super::DrmDevice)
@@ -2769,7 +2797,7 @@ where
     /// Otherwise the underlying swapchain will run out of buffers eventually.
     #[profiling::function]
     pub fn frame_submitted(&mut self) -> FrameResult<Option<U>, A, F> {
-        if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
+        if let Some(PendingFrame { mut frame, user_data, .. }) = self.pending_frame.take() {
             std::mem::swap(&mut frame, &mut self.current_frame);
             if self.queued_frame.is_some() {
                 self.submit(false)?;

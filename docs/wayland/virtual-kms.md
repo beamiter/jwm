@@ -186,6 +186,13 @@ crosses that gap in each direction. After rebind, the middle card must
 recover its identity and mode with a fresh generation. The test moves the
 pointer onto it again without issuing another layout request.
 
+The summary tracks `watchdog_repolls` by output through removal and rebind.
+Between two idle samples at most one extra dispatch per new submission is
+allowed. Each queued frame must still have its own measured completion.
+Cancelled frames, blocking repaints and stale timestamps fail this fixture.
+The SDR delivery timestamp on every active head must match its most recent
+vblank, even after the order of the cards changes.
+
 QMP captures each present device at ten stages. The 27 PNGs must show a
 single cursor on the expected display and no stale cursor on another.
 The `-third.png` suffix always denotes the Cirrus card, even while only

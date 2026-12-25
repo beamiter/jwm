@@ -68,13 +68,7 @@ pub(super) fn register(
                 DrmEvent::VBlank(crtc) => {
                     let presented = {
                         let mut kms = handle.borrow_mut();
-                        kms.on_vblank(
-                            id,
-                            crtc,
-                            metadata,
-                            state.color_manager.as_ref(),
-                            state.presentation_generation,
-                        );
+                        kms.on_vblank(id, crtc, metadata, state);
                         state.scanout_hint = kms.confirmed_scanout().window;
                         kms.take_presented_locked_frames()
                     };

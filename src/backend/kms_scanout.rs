@@ -5,10 +5,14 @@ use super::{DrmDeviceFd, Fourcc, GbmBufferFlags, GbmDevice, NodeFilter};
 use crate::backend::api::ScanoutBufferPath;
 use smithay::backend::{
     allocator::{
-        Allocator, Buffer, Format, Modifier, dmabuf::AsDmabuf, format::get_opaque, gbm::GbmBuffer,
+        Allocator, Buffer, Format, Modifier,
+        dmabuf::AsDmabuf,
+        format::get_opaque,
+        gbm::{GbmBuffer, GbmConvertError},
     },
     drm::{
         Framebuffer,
+        compositor::{FrameError, RenderFrameError},
         exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter},
         gbm::GbmFramebuffer,
     },
@@ -30,6 +34,61 @@ pub(super) const COLOR_FORMATS: [Fourcc; 4] = [
     Fourcc::Argb8888,
     Fourcc::Xrgb8888,
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RenderRecovery {
+    RetryOutput,
+    ReprobeSecondary,
+    RecoverDrm,
+}
+
+/// The local exporter preserves the Smithay error inside io::Error::other.
+/// Inspect the original errno so losing DRM master or the device during
+/// ADDFB still reaches the session recovery path.
+fn local_storage_failure(error: &io::Error) -> bool {
+    use smithay::backend::drm::{exporter::gbm::Error as ExportError, gbm::Error as GbmError};
+    let cause = match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ExportError>())
+    {
+        Some(ExportError::Gbm(GbmError::Drm(access))) => &access.source,
+        Some(ExportError::Gbm(GbmError::Import(err))) => err,
+        Some(ExportError::Dmabuf(_)) => return true,
+        None => error,
+    };
+    super::queue_retry_is_local(cause.raw_os_error()) || cause.kind() == io::ErrorKind::OutOfMemory
+}
+
+/// A swapchain belongs to one CRTC even when its GPU drives several heads.
+/// Only secondary storage can switch between PRIME and a scanout-local copy.
+pub(super) fn render_recovery<R: std::error::Error>(
+    cross_device: bool,
+    error: &RenderFrameError<io::Error, GbmConvertError, io::Error, R>,
+) -> RenderRecovery {
+    use RenderFrameError::PrepareFrame;
+    use RenderRecovery::*;
+    match error {
+        PrepareFrame(FrameError::NoFreeSlotsError) => RetryOutput,
+        PrepareFrame(FrameError::AsDmabufError(_) | FrameError::NoFramebuffer) => {
+            if cross_device {
+                ReprobeSecondary
+            } else {
+                RetryOutput
+            }
+        }
+        PrepareFrame(FrameError::Allocator(err) | FrameError::FramebufferExport(err)) => {
+            if cross_device {
+                ReprobeSecondary
+            } else if local_storage_failure(err) {
+                RetryOutput
+            } else {
+                RecoverDrm
+            }
+        }
+        _ if cross_device => RetryOutput,
+        _ => RecoverDrm,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) enum ScanoutAllocator {
@@ -314,6 +373,63 @@ fn copy_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_errors_isolate_swapchain_failures_but_preserve_drm_recovery() {
+        use RenderFrameError::PrepareFrame;
+        use RenderRecovery::*;
+        use smithay::backend::drm::{
+            DrmError, exporter::gbm::Error as ExportError, gbm::Error as GbmError,
+        };
+        type Failure = RenderFrameError<io::Error, GbmConvertError, io::Error, io::Error>;
+        let recovery = |secondary, error: &Failure| render_recovery(secondary, error);
+        let wrapped = |errno| {
+            PrepareFrame(FrameError::FramebufferExport(io::Error::other(
+                ExportError::Gbm(GbmError::Import(io::Error::from_raw_os_error(errno))),
+            )))
+        };
+        for error in [
+            PrepareFrame(FrameError::Allocator(io::Error::from_raw_os_error(
+                libc::ENOMEM,
+            ))),
+            PrepareFrame(FrameError::FramebufferExport(io::Error::from_raw_os_error(
+                libc::ENOSPC,
+            ))),
+            wrapped(libc::EINVAL),
+            PrepareFrame(FrameError::AsDmabufError(
+                GbmConvertError::UnsupportedBuffer,
+            )),
+            PrepareFrame(FrameError::NoFramebuffer),
+        ] {
+            assert_eq!(recovery(false, &error), RetryOutput);
+            assert_eq!(recovery(true, &error), ReprobeSecondary);
+        }
+        for errno in [
+            libc::EPERM,
+            libc::EACCES,
+            libc::ENODEV,
+            libc::ENXIO,
+            libc::EIO,
+        ] {
+            assert_eq!(recovery(false, &wrapped(errno)), RecoverDrm);
+            assert_eq!(recovery(true, &wrapped(errno)), ReprobeSecondary);
+        }
+        for error in [
+            PrepareFrame(FrameError::DrmError(DrmError::DeviceInactive)),
+            RenderFrameError::RenderFrame(smithay::backend::renderer::damage::Error::Rendering(
+                io::Error::other("context lost"),
+            )),
+        ] {
+            assert_eq!(recovery(false, &error), RecoverDrm);
+            assert_eq!(recovery(true, &error), RetryOutput);
+        }
+        for secondary in [false, true] {
+            assert_eq!(
+                recovery(secondary, &PrepareFrame(FrameError::NoFreeSlotsError)),
+                RetryOutput
+            );
+        }
+    }
 
     #[test]
     fn explicit_prime_layouts_get_independent_trials_before_linear_and_copy() {

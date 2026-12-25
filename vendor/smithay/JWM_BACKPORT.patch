@@ -68,7 +68,7 @@ index c1ffc8d..5dfb277 100644
                      .age
                      .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |age| {
 diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
-index 3f471cf..be20246 100644
+index 3f471cf..e9e54db 100644
 --- a/src/backend/drm/compositor/mod.rs
 +++ b/src/backend/drm/compositor/mod.rs
 @@ -175,7 +175,7 @@ use crate::{
@@ -123,7 +123,15 @@ index 3f471cf..be20246 100644
          )
      }
  
-@@ -965,6 +985,7 @@ where
+@@ -944,6 +964,7 @@ impl From<&PlaneInfo> for PlaneAssignment {
+ struct PendingFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
+     frame: CompositorFrameState<A, F>,
+     user_data: U,
++    blocking_atomic: bool,
+ }
+ 
+ impl<A, F, U> std::fmt::Debug for PendingFrame<A, F, U>
+@@ -965,6 +986,7 @@ where
  struct QueuedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
      prepared_frame: PreparedFrame<A, F>,
      user_data: U,
@@ -131,7 +139,7 @@ index 3f471cf..be20246 100644
  }
  
  impl<A, F, U> std::fmt::Debug for QueuedFrame<A, F, U>
-@@ -989,6 +1010,10 @@ enum PreparedFrameKind {
+@@ -989,6 +1011,10 @@ enum PreparedFrameKind {
      Partial,
  }
  
@@ -142,7 +150,7 @@ index 3f471cf..be20246 100644
  struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> {
      frame: CompositorFrameState<A, F>,
      kind: PreparedFrameKind,
-@@ -1205,7 +1230,22 @@ where
+@@ -1205,7 +1231,22 @@ where
              && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
              && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
  
@@ -166,7 +174,7 @@ index 3f471cf..be20246 100644
              debug!("Testing color format: {}", format);
              match Self::find_supported_format(
                  surface.clone(),
-@@ -1280,7 +1320,7 @@ where
+@@ -1280,7 +1321,7 @@ where
                  }
              }
          }
@@ -175,7 +183,7 @@ index 3f471cf..be20246 100644
      }
  
      /// Initialize a new [`DrmCompositor`] with a pre-selected format.
-@@ -1495,6 +1535,43 @@ where
+@@ -1495,6 +1536,43 @@ where
              return Err((allocator, FrameError::NoSupportedPlaneFormat));
          }
  
@@ -219,7 +227,7 @@ index 3f471cf..be20246 100644
          let mode = drm.pending_mode();
  
          let mut swapchain: Swapchain<A> = Swapchain::new(
-@@ -1518,7 +1595,6 @@ where
+@@ -1518,7 +1596,6 @@ where
              }
          };
  
@@ -227,7 +235,7 @@ index 3f471cf..be20246 100644
          let fb_buffer = match framebuffer_exporter.add_framebuffer(
              drm.device_fd(),
              ExportBuffer::Allocator(&buffer),
-@@ -1631,38 +1707,28 @@ where
+@@ -1631,38 +1708,28 @@ where
              return Err((allocator, FrameError::NoSupportedRendererFormat));
          }
  
@@ -285,7 +293,7 @@ index 3f471cf..be20246 100644
  
          let (swapchain, use_opaque) = Self::test_format(
              &drm,
-@@ -2288,6 +2354,21 @@ where
+@@ -2288,6 +2355,21 @@ where
                      let primary_plane_state = next_frame_state.plane_state_mut(self.surface.plane()).unwrap();
                      let config = primary_plane_state.config.as_mut().unwrap();
  
@@ -307,7 +315,7 @@ index 3f471cf..be20246 100644
                      if !had_direct_scan_out {
                          if let Some(render_damage) = render_output_result.damage {
                              trace!("rendering damage: {:?}", render_damage);
-@@ -2313,7 +2394,7 @@ where
+@@ -2313,7 +2395,7 @@ where
                              )
                              .ok()
                              .flatten();
@@ -316,7 +324,7 @@ index 3f471cf..be20246 100644
                          } else {
                              trace!("skipping primary plane, no damage");
  
-@@ -2334,7 +2415,7 @@ where
+@@ -2334,7 +2416,7 @@ where
                                  &output_geometry.size.to_logical(1),
                              )]);
  
@@ -325,7 +333,7 @@ index 3f471cf..be20246 100644
                      }
                  }
                  Err(err) => {
-@@ -2351,10 +2432,22 @@ where
+@@ -2351,10 +2433,22 @@ where
              let _ = renderer.cleanup_texture_cache();
          }
  
@@ -350,7 +358,7 @@ index 3f471cf..be20246 100644
                  (
                      config.buffer.clone(),
                      config
-@@ -2408,7 +2501,7 @@ where
+@@ -2408,7 +2502,7 @@ where
              cursor_element: cursor_plane_element,
              states: render_element_states,
              primary_plane_element_id: self.primary_plane_element_id.clone(),
@@ -359,7 +367,7 @@ index 3f471cf..be20246 100644
          };
  
          // We only store the next frame if it actually contains any changes or if a commit is pending
-@@ -2439,6 +2532,34 @@ where
+@@ -2439,6 +2533,34 @@ where
      /// `user_data` can be used to attach some data to a specific buffer and later retrieved with [`DrmCompositor::frame_submitted`]
      #[profiling::function]
      pub fn queue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
@@ -394,7 +402,7 @@ index 3f471cf..be20246 100644
          if !self.surface.is_active() {
              return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
          }
-@@ -2448,6 +2569,15 @@ where
+@@ -2448,6 +2570,15 @@ where
              return Err(FrameErrorType::<A, F>::EmptyFrame);
          }
  
@@ -410,7 +418,7 @@ index 3f471cf..be20246 100644
          if let Some(plane_state) = prepared_frame.frame.plane_state(self.surface.plane()) {
              if !plane_state.skip {
                  let slot = plane_state.buffer().and_then(|config| match &config.buffer {
-@@ -2464,11 +2594,13 @@ where
+@@ -2464,11 +2595,13 @@ where
          self.queued_frame = Some(QueuedFrame {
              prepared_frame,
              user_data,
@@ -426,7 +434,7 @@ index 3f471cf..be20246 100644
      }
  
      /// Commits the current frame for scan-out.
-@@ -2538,21 +2670,42 @@ where
+@@ -2538,21 +2671,46 @@ where
      }
  
      #[profiling::function]
@@ -440,6 +448,10 @@ index 3f471cf..be20246 100644
  
          let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
 -        let flip = if self.surface.commit_pending() {
++        // Synchronous describes tearing policy. A regular atomic page flip
++        // still uses NONBLOCK, while commit() waits for the modeset to finish.
++        let needs_commit = !properties.is_empty() || self.surface.commit_pending();
++        let blocking_atomic = needs_commit && !self.surface.is_legacy();
 +        let flip = if !properties.is_empty() {
 +            self.surface
 +                .commit_with_properties(
@@ -450,7 +462,7 @@ index 3f471cf..be20246 100644
 +                    &properties,
 +                )
 +                .map(|_| FrameSubmission::Synchronous)
-+        } else if self.surface.commit_pending() {
++        } else if needs_commit {
              prepared_frame
                  .frame
                  .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
@@ -474,7 +486,14 @@ index 3f471cf..be20246 100644
          };
  
          let res = self.handle_flip(&prepared_frame, flip);
-@@ -2567,11 +2720,11 @@ where
+@@ -2561,17 +2719,18 @@ where
+             self.pending_frame = Some(PendingFrame {
+                 frame: prepared_frame.frame,
+                 user_data,
++                blocking_atomic,
+             });
+         }
+ 
          res
      }
  
@@ -489,8 +508,41 @@ index 3f471cf..be20246 100644
          match flip {
              Ok(_) => {
                  if prepared_frame.kind == PreparedFrameKind::Full {
-@@ -2619,7 +2772,7 @@ where
-         if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
+@@ -2609,6 +2768,28 @@ where
+         flip.map_err(FrameError::DrmError)
+     }
+ 
++    /// Retire a completed blocking atomic commit whose presentation event
++    /// could not be verified. The ioctl itself ordered the buffer exchange.
++    /// Never do this for nonblocking page flips, legacy KMS or a successor
++    /// waiting to be submitted. The caller must check the pending identity,
++    /// discard feedback and request a new frame with its own timing evidence.
++    pub fn retire_blocking_frame(&mut self, owns: impl FnOnce(&U) -> bool) -> Option<U> {
++        let pending = self.pending_frame.as_ref()?;
++        if !pending.blocking_atomic
++            || self.queued_frame.is_some()
++            || self.next_frame.is_some()
++            || self.reset_pending
++            || !self.surface.is_active()
++            || self.surface.commit_pending()
++            || !owns(&pending.user_data)
++        {
++            return None;
++        }
++        let pending = self.pending_frame.take()?;
++        self.current_frame = pending.frame;
++        Some(pending.user_data)
++    }
++
+     /// Marks the current frame as submitted.
+     ///
+     /// *Note*: Needs to be called, after the vblank event of the matching [`DrmDevice`](super::DrmDevice)
+@@ -2616,10 +2797,10 @@ where
+     /// Otherwise the underlying swapchain will run out of buffers eventually.
+     #[profiling::function]
+     pub fn frame_submitted(&mut self) -> FrameResult<Option<U>, A, F> {
+-        if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
++        if let Some(PendingFrame { mut frame, user_data, .. }) = self.pending_frame.take() {
              std::mem::swap(&mut frame, &mut self.current_frame);
              if self.queued_frame.is_some() {
 -                self.submit()?;
@@ -498,7 +550,7 @@ index 3f471cf..be20246 100644
              }
              Ok(Some(user_data))
          } else {
-@@ -2632,6 +2785,12 @@ where
+@@ -2632,6 +2813,12 @@ where
          self.swapchain.reset_buffers();
      }
  
@@ -511,7 +563,7 @@ index 3f471cf..be20246 100644
      /// Reset the age for all buffers.
      ///
      /// This can be used to efficiently clear the damage history without having to
-@@ -2766,6 +2925,16 @@ where
+@@ -2766,6 +2953,16 @@ where
          &self.surface
      }
  
@@ -528,7 +580,7 @@ index 3f471cf..be20246 100644
      /// Get the format of the underlying swapchain
      pub fn format(&self) -> DrmFourcc {
          self.swapchain.format()
-@@ -2776,6 +2945,46 @@ where
+@@ -2776,6 +2973,46 @@ where
          self.swapchain.modifiers()
      }
  
@@ -575,7 +627,7 @@ index 3f471cf..be20246 100644
      /// Reset the underlying swapchain and assign a new color format.
      pub fn set_format(
          &mut self,
-@@ -4443,3 +4652,23 @@ fn drm_compositor_is_send() {
+@@ -4443,3 +4680,23 @@ fn drm_compositor_is_send() {
      is_send::<DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>>(
      );
  }

@@ -36,6 +36,8 @@ fn snapshot(mut response: Value) -> Result<Snapshot, String> {
             || !head.refresh_interval_ms.is_finite()
             || head.refresh_interval_ms <= 0.0
             || accounted != Some(f.queued)
+            || f.blocking_repaints > f.unmeasured
+            || f.watchdog_repolls > f.queued
             || f.async_pending && !head.frame_pending
             || f.async_completed > f.async_accepted
             || f.async_completed > f.direct_completed
@@ -108,6 +110,16 @@ fn report(start: &Snapshot, end: &Snapshot, output: Option<&str>) -> Result<Valu
             ));
         }
         let completed = delta(f.completed, g.completed)?;
+        let unmeasured = delta(f.unmeasured, g.unmeasured)?;
+        let blocking_repaints = delta(f.blocking_repaints, g.blocking_repaints)?;
+        let watchdog_repolls = delta(f.watchdog_repolls, g.watchdog_repolls)?;
+        // A watchdog can repoll a flip queued before the sample began.
+        // Neither a repoll nor a blocking repaint is a matched event.
+        if blocking_repaints > unmeasured
+            || watchdog_repolls.saturating_sub(u64::from(a.frame_pending)) > queued
+        {
+            return Err(format!("Inconsistent KMS recovery counts on {name}"));
+        }
         let direct = delta(f.direct_completed, g.direct_completed)?;
         let accepted = delta(f.async_accepted, g.async_accepted)?;
         let confirmed = delta(f.async_completed, g.async_completed)?;
@@ -143,7 +155,9 @@ fn report(start: &Snapshot, end: &Snapshot, output: Option<&str>) -> Result<Valu
             "async_fallbacks": delta(f.async_fallbacks, g.async_fallbacks)?,
             "async_timeouts": delta(f.async_timeouts, g.async_timeouts)?,
             "cancelled": delta(f.cancelled, g.cancelled)?,
-            "unmeasured": delta(f.unmeasured, g.unmeasured)?,
+            "unmeasured": unmeasured,
+            "blocking_repaints": blocking_repaints,
+            "watchdog_repolls": watchdog_repolls,
             "queue_failures": delta(f.queue_failures, g.queue_failures)?,
             "stale_events": delta(f.stale_events, g.stale_events)?,
             "coalesced_redraws": delta(a.coalesced_redraws, b.coalesced_redraws)?,
@@ -263,6 +277,48 @@ mod tests {
     }
 
     #[test]
+    fn kms_reports_recovery_separately_from_measured_completions() {
+        let mut older = json!({"presentation_timing": sample(100, true)});
+        let counters = older["presentation_timing"]["outputs"][0]["flips"]
+            .as_object_mut()
+            .unwrap();
+        counters.remove("blocking_repaints");
+        counters.remove("watchdog_repolls");
+        let start = snapshot(older).unwrap();
+        let mut end = sample(200, true);
+        end.outputs[0].flips.as_mut().unwrap().watchdog_repolls = 1;
+        let pending = report(&start, &end, None).unwrap();
+        assert_eq!(pending["outputs"][0]["watchdog_repolls"], 1);
+        assert_eq!(pending["outputs"][0]["queued"], 0);
+        let f = end.outputs[0].flips.as_mut().unwrap();
+        f.queued += 2;
+        f.unmeasured = 2;
+        f.blocking_repaints = 1;
+        let end = snapshot(json!({"presentation_timing": end})).unwrap();
+        let result = report(&start, &end, None).unwrap();
+        let head = &result["outputs"][0];
+        assert_eq!(head["unmeasured"], 2);
+        assert_eq!(head["blocking_repaints"], 1);
+        assert_eq!(head["completed_per_second"], 0.0);
+        assert_eq!(result["direct_observed"], false);
+        assert_eq!(result["async_observed"], false);
+
+        // The totals still look plausible but the interval does not.
+        for change in [
+            |f: &mut FlipTimingStatus| f.blocking_repaints += 1,
+            |f: &mut FlipTimingStatus| f.watchdog_repolls += 2,
+            |f: &mut FlipTimingStatus| f.blocking_repaints -= 1,
+            |f: &mut FlipTimingStatus| f.watchdog_repolls -= 1,
+        ] {
+            let mut next = end.clone();
+            next.sampled_at_ns += 100;
+            change(next.outputs[0].flips.as_mut().unwrap());
+            let next = snapshot(json!({"presentation_timing": next})).unwrap();
+            assert!(report(&end, &next, None).is_err());
+        }
+    }
+
+    #[test]
     fn kms_tracks_each_head_independently_across_reordering_and_fallback() {
         let mut start = sample(100, false);
         let mut head = start.outputs[0].clone();
@@ -342,8 +398,14 @@ mod tests {
         let mut older = sample(100, true);
         older.session_started_ns = 0;
         assert!(snapshot(json!({"presentation_timing": older})).is_err());
-        let mut inconsistent = sample(100, false);
-        inconsistent.outputs[0].flips.as_mut().unwrap().queued += 2;
-        assert!(snapshot(json!({"presentation_timing": inconsistent})).is_err());
+        for edit in [
+            |f: &mut FlipTimingStatus| f.blocking_repaints = 1,
+            |f: &mut FlipTimingStatus| f.watchdog_repolls = 11,
+            |f: &mut FlipTimingStatus| f.queued += 2,
+        ] {
+            let mut inconsistent = sample(100, false);
+            edit(inconsistent.outputs[0].flips.as_mut().unwrap());
+            assert!(snapshot(json!({"presentation_timing": inconsistent})).is_err());
+        }
     }
 }

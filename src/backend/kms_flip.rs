@@ -161,6 +161,7 @@ pub(super) struct FlipTracker {
     pending: Option<Pending>,
     refusal: Option<Refusal>,
     timed_out: bool,
+    blocking_repaint_pending: bool,
 }
 
 impl Default for FlipTracker {
@@ -174,6 +175,7 @@ impl Default for FlipTracker {
             pending: None,
             refusal: None,
             timed_out: false,
+            blocking_repaint_pending: false,
         }
     }
 }
@@ -195,6 +197,7 @@ impl FlipTracker {
         self.counts.modesets = self.counts.modesets.saturating_add(1);
         self.refusal = None;
         self.timed_out = false;
+        self.blocking_repaint_pending = false;
         self.samples.clear();
     }
 
@@ -277,7 +280,31 @@ impl FlipTracker {
         self.counts.stale_events += 1;
     }
 
+    /// Only the DRM compositor knows whether a blocking ioctl completed.
+    /// Never retry a second unobserved commit in a loop on a broken clock.
+    pub(super) fn retire_blocking(
+        &mut self,
+        submission: Submission,
+        retire: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.blocking_repaint_pending
+            || !self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.submission == submission && !p.asynchronous)
+            || !retire()
+        {
+            return false;
+        }
+        self.pending = None;
+        self.counts.unmeasured += 1;
+        self.counts.blocking_repaints += 1;
+        self.blocking_repaint_pending = true;
+        true
+    }
+
     pub(super) fn cancel(&mut self, watchdog: bool) {
+        self.blocking_repaint_pending = false;
         if let Some(pending) = self.pending.take() {
             self.counts.cancelled += 1;
             // Keep the stale-event/feedback gate strict even on hardware that
@@ -306,6 +333,7 @@ impl FlipTracker {
             self.counts.unmeasured += 1;
             return None;
         };
+        self.blocking_repaint_pending = false;
         self.counts.completed += 1;
         self.counts.async_completed += u64::from(pending.asynchronous);
         self.counts.direct_completed += u64::from(direct);
@@ -345,6 +373,10 @@ impl FlipTracker {
             p99_us: rank(99),
             max_us: values[samples - 1],
         })
+    }
+
+    pub(super) fn watchdog_repoll(&mut self) {
+        self.counts.watchdog_repolls = self.counts.watchdog_repolls.saturating_add(1);
     }
 }
 
@@ -534,6 +566,94 @@ mod tests {
             left.request(READY, Some(&a), Some(&a), now + Duration::from_millis(250))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn blocking_retirement_requires_the_same_sync_frame_and_an_ioctl_barrier() {
+        let mut tracker = FlipTracker::default();
+        let never = || panic!("ineligible frame reached the compositor");
+        assert!(!tracker.retire_blocking(ID, never));
+        tracker.queued(ID, START, AsyncAccepted, Ok(()), None, Instant::now());
+        assert!(!tracker.retire_blocking(ID, never));
+        assert!(tracker.snapshot().async_pending);
+        tracker.cancel(true);
+        tracker.queued(ID, START, Synchronous, Ok(()), None, Instant::now());
+        for wrong in [
+            Submission {
+                serial: ID.serial + 1,
+                ..ID
+            },
+            Submission {
+                output_generation: ID.output_generation + 1,
+                ..ID
+            },
+        ] {
+            assert!(!tracker.retire_blocking(wrong, never));
+        }
+        // A normal vsynced NONBLOCK flip has no completed ioctl barrier.
+        assert!(!tracker.retire_blocking(ID, || false));
+        assert_eq!(tracker.snapshot().unmeasured, 0);
+        assert_eq!(tracker.completed(Some((ID, START)), false), Some(START));
+        assert_eq!(tracker.snapshot().blocking_repaints, 0);
+    }
+
+    #[test]
+    fn blocking_repaint_discards_feedback_and_is_bounded_until_a_verified_flip() {
+        let mut tracker = FlipTracker::default();
+        let queue = |t: &mut FlipTracker, serial| {
+            let id = Submission { serial, ..ID };
+            t.queued(id, START, Synchronous, Ok(()), None, Instant::now());
+            id
+        };
+        let first = queue(&mut tracker, 1);
+        tracker.stale_event();
+        assert!(tracker.retire_blocking(first, || true));
+        assert_eq!(tracker.completed(Some((first, START)), true), None);
+        let counts = tracker.snapshot();
+        assert_eq!(counts.completed, 0);
+        assert_eq!(counts.direct_completed, 0);
+        assert!(counts.synchronous.is_none());
+        assert_eq!(counts.stale_events, 1);
+        assert_eq!(counts.unmeasured, 1);
+        assert_eq!(counts.blocking_repaints, 1);
+        let retry = queue(&mut tracker, 2);
+        assert!(!tracker.retire_blocking(retry, || panic!("retry loop")));
+        tracker.completed(None, false);
+        let replacement = queue(&mut tracker, 3);
+        assert!(!tracker.retire_blocking(replacement, || true));
+        let time = START + Duration::from_micros(37);
+        assert_eq!(
+            tracker.completed(Some((replacement, time)), false),
+            Some(time)
+        );
+        let later = queue(&mut tracker, 4);
+        assert!(tracker.retire_blocking(later, || true));
+        let counts = tracker.snapshot();
+        assert_eq!(counts.blocking_repaints, 2);
+        assert_eq!(counts.unmeasured, 3);
+        assert_eq!(
+            counts.queued,
+            counts.completed + counts.unmeasured + counts.cancelled
+        );
+        assert_eq!(counts.synchronous.unwrap().max_us, 37);
+    }
+
+    #[test]
+    fn watchdog_repoll_preserves_pending_flip_and_original_latency() {
+        let mut tracker = FlipTracker::default();
+        tracker.queued(ID, START, AsyncAccepted, Ok(()), None, Instant::now());
+        tracker.watchdog_repoll();
+        let waiting = tracker.snapshot();
+        assert!(waiting.async_pending);
+        assert_eq!(waiting.watchdog_repolls, 1);
+        assert_eq!(waiting.cancelled, 0);
+        assert_eq!(waiting.completed, 0);
+        assert_eq!(waiting.async_timeouts, 0);
+        tracker.completed(Some((ID, START + Duration::from_millis(7))), true);
+        let done = tracker.snapshot();
+        assert_eq!(done.watchdog_repolls, 1);
+        assert_eq!(done.async_completed, 1);
+        assert_eq!(done.asynchronous.unwrap().max_us, 7_000);
     }
 
     #[test]

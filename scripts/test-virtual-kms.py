@@ -253,6 +253,9 @@ def delivered_rows(status, label, names, disabled_rates=None):
         require(abs(row["refresh_interval_ms"] - 1e6 / rates[row["output_name"]]) < .001,
                 f"{label} mismatched mode timing")
         flips = row["flips"]
+        require(0 <= flips.get("watchdog_repolls", 0) <= flips["queued"]
+                and flips.get("blocking_repaints", 0) == 0,
+                f"{label} unexpected recovery counts on {row['output_name']}")
         require(row["output_generation"] > 0 and flips["completed"] > 0 and not row["frame_pending"]
                 and flips["queued"] == flips["completed"]
                 and not any(flips[k] for k in ("cancelled", "stale_events", "queue_failures", "unmeasured")),
@@ -525,13 +528,19 @@ def validate_fixed_rate_sdr(status, label, names, disabled=()):
     require(status["hdr"]["capable_output_count"] == 0
             and sorted(row["output_name"] for row in delivery) == names,
             f"{label} missing SDR heads or unexpected HDR capability")
+    last_flip = {row["output_name"]: row["last_vblank_monotonic_ms"]
+                 for row in status["presentation_timing"]["outputs"]}
     for row in delivery:
         last = row["last_success"]
         if row["output_name"] in disabled:
             require(row["participating"] is False and last is None,
                     f"{label} inactive output still reports color delivery")
             continue
+        # A previous SDR frame can have the same transfer and signaling.
+        # The latest confirmed delivery must be for this head's own flip.
+        presented = last.get("presented_at_monotonic_ms") if last else None
         require(row["participating"] is True and last is not None
+                and presented is not None and presented > 0 and presented == last_flip[row["output_name"]]
                 and last["hdr_metadata_active"] is False
                 and last["colorspace_signal"] == "default_sdr"
                 and last["target_transfer_function"] == "srgb",
@@ -858,7 +867,7 @@ def validate_triple(read):
     identities = {h["name"]: (h["id"], h["identity"]["stable_key"]) for h in initial["outputs"]}
     require(len({i for i, _ in identities.values()}) == len({k for _, k in identities.values()}) == 3,
             "duplicated desktop output identity")
-    generations, completed, imported = {}, {}, {}
+    generations, completed, imported, repolls = {}, {}, {}, {}
     previous = {}
     previous_target = None
     for label, (target, _, _) in TRIPLE_CURSOR.items():
@@ -878,6 +887,7 @@ def validate_triple(read):
         heads = sorted(status["outputs"], key=lambda head: head["name"])
         generations[label] = {r["output_name"]: r["output_generation"] for r in rows}
         completed[label] = {r["output_name"]: r["flips"]["completed"] for r in rows}
+        repolls[label] = {r["output_name"]: r["flips"].get("watchdog_repolls", 0) for r in rows}
         for i, row, head, mon in zip(cards, rows, heads, monitors):
             name = names[i]
             size = triple_size(label, i)
@@ -898,6 +908,11 @@ def validate_triple(read):
             if name in previous:
                 old = previous[name]
                 require(old["output_generation"] == row["output_generation"], f"{label} replaced {name}")
+                # Both endpoints are idle. Each intervening submission can
+                # account for at most one extra dispatch on its own output.
+                extra = repolls[label][name] - old["flips"].get("watchdog_repolls", 0)
+                require(0 <= extra <= row["flips"]["queued"] - old["flips"]["queued"],
+                        f"{label} inconsistent watchdog dispatches on {name}")
                 changed = label == "arranged" and i == 1
                 require(row["flips"]["modesets"] == old["flips"]["modesets"] + int(changed),
                         f"{label} unexpected modeset on {name}")
@@ -910,7 +925,8 @@ def validate_triple(read):
             and generations["reattached"][names[1]] not in generations["initial"].values(),
             "reused output generation")
     return {"session_started_ns": session, "scanout_paths": routes, "generations": generations,
-            "completed": completed, "imported_framebuffers": imported, "passed": True}
+            "completed": completed, "watchdog_repolls": repolls,
+            "imported_framebuffers": imported, "passed": True}
 
 
 def validate(out, dual):

@@ -6,6 +6,18 @@ License: MIT, preserved in LICENSE.txt. Package version is unchanged. This tree 
 
 `JWM_BACKPORT.patch` is the complete difference from the base revision (`git diff d33a9c98..` of the vendored tree, excluding these two notes). Applying it to a pristine checkout of the base reproduces this directory.
 
+## Retiring a blocking atomic commit without timing feedback
+
+`DrmCompositor` records the ioctl path alongside each successful pending
+frame. A synchronous tearing policy can still use a nonblocking page flip.
+Only a blocking atomic commit can be retired with `retire_blocking_frame`,
+and only on the same active surface with matching userdata, no outstanding
+state change and no successor frame. The buffer stays current. JWM discards
+the returned feedback and requests a fresh submission. This handles drivers
+that report a pre-enable vblank on modesets without acknowledging an older
+timestamp or displaying a black recovery frame. See JWM's
+`src/backend/kms_flip.rs` for the retry and measurement tests.
+
 ## Per-output scanout, synchronization and color precision (2026-12-25)
 
 The compositor tests exporter-provided modifier sets and retries once

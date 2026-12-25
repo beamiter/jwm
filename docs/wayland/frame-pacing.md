@@ -62,7 +62,10 @@ Session lock, recording, capture readback, the managed color path, HDR,
 pending color or VRR transitions, uncertain state and recovery restore the
 shared barrier. Page-flip events wake the loop, with a watchdog for missing
 events. Unqueued animation work uses a timer derived from the active mode.
-An output waiting to retry a failed submission has its own deadline.
+An output waiting to retry a local buffer or submission failure has its
+own deadline, even when multiple connectors share the primary GPU. For
+example, while a 240 Hz output waits for a new buffer, a healthy 144 Hz
+and 60 Hz pair can keep using mixed refresh.
 
 A confirmed DPMS power change keeps the layout and updates the compositor
 clock. With 240 Hz and 60 Hz panels, powering off the 240 Hz panel drops
@@ -244,12 +247,13 @@ JWM tries the same request once without the async flag. A refusal is remembered
 for this surface until the hint, client or mode changes. Busy refusals expire
 after 250 ms. Other errors and failed retries follow normal recovery.
 
-If the normal queue is busy, interrupted, or refuses the plane or property
-combination, JWM continues submitting to the other outputs. Only the affected
-head waits. Its first retry is due after 50 ms. Repeated failures double the
-delay up to 2 seconds. A successful draw alone cannot clear this delay. The
-CRTC must accept the submission. A new lock-screen epoch can interrupt a wait
-so the first locked frame can be submitted promptly.
+An exhausted swapchain or a local buffer allocation or export failure
+delays only the affected output. The same applies if the normal queue is
+busy, interrupted, or refuses the plane or property combination. The first
+retry is due after 50 ms. Repeated failures double the delay up to 2 seconds.
+The CRTC must accept a submission to end the retry. A new lock-screen epoch
+interrupts the wait and resets the delay. An empty redraw cannot acknowledge
+that first locked frame.
 
 A busy queue keeps a staged VRR change pending. A definitive refusal can
 trigger one rollback. Both outcomes require a matching flip and property
@@ -280,10 +284,27 @@ Empty distributions are null. A mode change or cancellation clears the sample
 window. These times omit input processing, client rendering and panel response.
 
 Some drivers timestamp a flip using an earlier vblank. An event older than
-the queue boundary cannot safely identify this submission. JWM rejects such
-an event and may fall back through the watchdog. Check for timeouts or stale
-events before interpreting latency. See the [hardware checklist](../hardware-validation.md)
-for the separate physical validation.
+the queue boundary cannot safely identify this submission. JWM counts it in
+`stale_events`. When a blocking atomic commit has already returned successfully
+and still owns the same output, frame and lock epoch, JWM can discard that
+frame's feedback and repaint the current scene without inserting a black
+recovery frame. The same fallback is available for a missing event at the
+watchdog deadline. Each such repaint increments `blocking_repaints`, a subset
+of `unmeasured`. The replacement needs its own matching event to confirm
+scanout, HDR, VRR or lock-screen delivery. The shortcut is limited to one
+attempt until a measured flip or reset. Linux 4.15 and newer always report
+monotonic DRM timestamps. On older drivers a realtime timestamp can still
+confirm hardware state, but it cannot supply a latency sample or rearm this
+shortcut. Ordinary nonblocking flips, including vsynced ones, and legacy
+KMS keep the usual recovery barrier.
+
+If the output's DRM descriptor already has readable events at the deadline,
+the watchdog allows one more event-loop dispatch and increments
+`watchdog_repolls`. The original deadline still applies, even if another
+CRTC on that card supplied the event. This counter does not establish that
+a frame completed. Check for timeouts or stale events before interpreting
+latency. See the [hardware checklist](../hardware-validation.md) for the
+separate physical validation.
 
 ## Pointer images
 

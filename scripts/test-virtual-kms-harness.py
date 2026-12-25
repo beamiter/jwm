@@ -19,6 +19,7 @@ def snapshot(session, primary_frames, *generations):
         frames = primary_frames if not index else 2
         rows.append(dict(output_name=name, output_generation=generation,
                          frame_pending=False, refresh_interval_ms=1e6 / mhz,
+                         last_vblank_monotonic_ms=1000 + index,
                          flips=dict(queued=frames, completed=frames, cancelled=0, stale_events=0,
                                     queue_failures=0, unmeasured=0)))
     return dict(outputs=outputs, presentation_timing=dict(outputs=rows, session_started_ns=session))
@@ -226,8 +227,8 @@ class RecoveryTests(unittest.TestCase):
                 monitors.append(dict(name=head["name"], output_id=i, connector=identity["stable_key"],
                                      x=x, y=y, w=w, h=h, scale=scale, refresh_mhz=head["refresh_mhz"]))
                 vrr.append(dict(output=head["name"], enabled=False))
-                last = dict(hdr_metadata_active=False, colorspace_signal="default_sdr",
-                            target_transfer_function="srgb")
+                last = dict(presented_at_monotonic_ms=1000 + i, hdr_metadata_active=False,
+                            colorspace_signal="default_sdr", target_transfer_function="srgb")
                 delivery.append(dict(output_name=head["name"], participating=True, last_success=last))
             if multi_gpu:
                 refusals = []
@@ -500,7 +501,8 @@ class RecoveryTests(unittest.TestCase):
 
     def test_sdr_needs_an_actual_confirmed_delivery_on_each_head(self):
         row = self.data["post_vt"]["wayland_status"]["color_delivery"]["outputs"][0]
-        for key, value in (("hdr_metadata_active", True), ("colorspace_signal", "bt2020_rgb"),
+        for key, value in (("presented_at_monotonic_ms", 999), ("presented_at_monotonic_ms", None),
+                           ("hdr_metadata_active", True), ("colorspace_signal", "bt2020_rgb"),
                            ("target_transfer_function", "pq")):
             old = row["last_success"][key]
             row["last_success"][key] = value
@@ -554,7 +556,8 @@ class TripleTests(unittest.TestCase):
                 reason = "scanout_chain_cross_device" if i else "scanout_chain_framebuffer_bit_depth"
                 refusals.append(dict(output=name, refusal=reason))
                 vrr.append(dict(output=name, enabled=False))
-                last = dict(hdr_metadata_active=False, colorspace_signal="default_sdr", target_transfer_function="srgb")
+                last = dict(presented_at_monotonic_ms=1000 + i, hdr_metadata_active=False,
+                            colorspace_signal="default_sdr", target_transfer_function="srgb")
                 delivery.append(dict(output_name=name, participating=True, last_success=last))
                 if i != 2:
                     self.data[f"prime_{i}_{label}"] = ["active=1", "allocated by = jwm", "format=XR24 little-endian",
@@ -591,6 +594,36 @@ class TripleTests(unittest.TestCase):
     def test_cpu_copy_needs_local_storage(self):
         self.data["prime_1_initial"][-1] = "imported=yes"
         with self.assertRaisesRegex(RuntimeError, "local XR24"):
+            KMS.validate_triple(self.data.__getitem__)
+
+    def test_watchdog_repoll_follows_the_crtc_across_reordering(self):
+        for label in ("pair_right", "pair_left", "reattached", "restored"):
+            self.rows(label)[-1]["flips"]["watchdog_repolls"] = 1
+        self.rows("left")[1]["flips"]["watchdog_repolls"] = 1
+        result = KMS.validate_triple(self.data.__getitem__)
+        self.assertEqual(result["watchdog_repolls"]["restored"]["card2-VGA-1"], 1)
+        self.assertEqual(result["watchdog_repolls"]["restored"]["card1-Virtual-2"], 0)
+        for label, count in (("pair_right", 2), ("pair_left", 0)):
+            row = self.rows(label)[-1]
+            row["flips"]["watchdog_repolls"] = count
+            with self.assertRaisesRegex(RuntimeError, "inconsistent watchdog dispatches"):
+                KMS.validate_triple(self.data.__getitem__)
+            row["flips"]["watchdog_repolls"] = 1
+
+    def test_recovery_counts_cannot_explain_missing_measurements(self):
+        for field, value in (("blocking_repaints", 1), ("watchdog_repolls", -1), ("watchdog_repolls", 2)):
+            flips = self.rows("initial")[0]["flips"]
+            flips[field] = value
+            with self.assertRaisesRegex(RuntimeError, "unexpected recovery counts"):
+                KMS.validate_triple(self.data.__getitem__)
+            del flips[field]
+
+    def test_reattached_sdr_delivery_requires_its_own_timestamp(self):
+        state = self.data["restored"]["wayland_status"]
+        last = state["color_delivery"]["outputs"][1]["last_success"]
+        # The neighboring PRIME display has a valid but unrelated event.
+        last["presented_at_monotonic_ms"] = self.rows("restored")[2]["last_vblank_monotonic_ms"]
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed SDR delivery on card1"):
             KMS.validate_triple(self.data.__getitem__)
 
     def test_only_middle_card_modesets(self):

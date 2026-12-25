@@ -670,22 +670,66 @@ impl KmsOutputState {
 
     fn cancel_pending_frame(&mut self, watchdog: bool) {
         self.flips.cancel(watchdog);
+        // Take and drop the exact callbacks from the canceled frame.
+        let _ = self.drm_output.frame_submitted();
+        self.color_delivery_observation_uncertain = true;
+        self.presentation_uncertain = true;
+        self.invalidate_unobserved_frame();
+    }
+
+    /// Some drivers deliver the last pre-enable vblank during a modeset.
+    /// A completed blocking atomic ioctl already supplies the ordering
+    /// barrier. Discard its feedback and repaint the current scene without
+    /// a second, black reset commit. No timestamp or lock is acknowledged.
+    fn retire_blocking_frame(&mut self, lock_epoch: Option<u64>) -> bool {
+        let Some(submission) = self.presentation_submission else {
+            return false;
+        };
+        if !self.frame_pending
+            || self.frame_pending_boundary.is_none()
+            || self.dpms_off
+            || self.drm_mode_uncertain
+            || self.presentation_uncertain
+            || self.color_delivery_observation_uncertain
+            || submission.output_generation != self.presentation_output_generation
+            || self.frame_pending_lock_epoch != lock_epoch
+        {
+            return false;
+        }
+
+        let output = &self.drm_output;
+        if !self.flips.retire_blocking(submission, || {
+            output
+                .with_compositor(|compositor| {
+                    compositor.retire_blocking_frame(|frame| {
+                        frame
+                            .presentation
+                            .as_ref()
+                            .is_some_and(|batch| batch.submission() == submission)
+                    })
+                })
+                .is_some()
+        }) {
+            return false;
+        }
+        self.invalidate_unobserved_frame();
+        // Static and direct-primary scenes also need a real replacement.
+        self.drm_output.prepare_color_transition();
+        true
+    }
+
+    fn invalidate_unobserved_frame(&mut self) {
         self.redraw.deferred = false;
         self.desktop_damage.invalidate();
         self.scanout = None;
         self.confirmed_scanout.invalidate();
         self.decision = Default::default();
-        // Take and drop Smithay's queue userdata, which owns the exact
-        // callbacks from the canceled frame.
-        let _ = self.drm_output.frame_submitted();
         self.storage_confirmed = false;
         self.frame_pending = false;
         self.frame_pending_since = None;
         self.frame_pending_boundary = None;
         self.presentation_submission = None;
         self.frame_pending_lock_epoch = None;
-        self.color_delivery_observation_uncertain = true;
-        self.presentation_uncertain = true;
         self.color_delivery_retry_required = true;
         self.color_delivery.invalidate();
     }
@@ -2758,6 +2802,7 @@ struct FrameQueueBoundary {
     realtime: std::time::SystemTime,
     /// Only the accepted submission can establish the client's period.
     refresh: Refresh,
+    watchdog_repolled: bool,
 }
 
 impl FrameQueueBoundary {
@@ -2766,7 +2811,22 @@ impl FrameQueueBoundary {
             monotonic: Clock::<Monotonic>::new().now().into(),
             realtime: std::time::SystemTime::now(),
             refresh: Refresh::Unknown,
+            watchdog_repolled: false,
         }
+    }
+
+    /// Leave events for Smithay. Readability may belong to another CRTC,
+    /// so a submission gets at most one extra dispatch before recovery.
+    fn repoll_readable(&mut self, device: &impl std::os::fd::AsFd) -> bool {
+        use nix::poll::{PollFd, PollFlags, poll};
+
+        if self.watchdog_repolled {
+            return false;
+        }
+        let mut fds = [PollFd::new(device.as_fd(), PollFlags::POLLIN)];
+        self.watchdog_repolled =
+            matches!(poll(&mut fds, 0u8), Ok(1)) && fds[0].revents() == Some(PollFlags::POLLIN);
+        self.watchdog_repolled
     }
 }
 
@@ -4701,6 +4761,27 @@ impl KmsState {
                 now.checked_duration_since(since).unwrap_or_default() >= timeout
             });
             if !stale {
+                continue;
+            }
+
+            // A flip may have arrived during another callback. Keep the
+            // expired deadline so calloop polls again without sleeping.
+            if !self.session_suspended
+                && let Some(boundary) = out.frame_pending_boundary.as_mut()
+                && let Some(card) = self.cards.by_id.get(&out.card)
+                && card.token.is_some()
+                && boundary.repoll_readable(card.manager.device())
+            {
+                out.flips.watchdog_repoll();
+                continue;
+            }
+
+            if !self.session_suspended
+                && Self::output_participates(out, state)
+                && out.retire_blocking_frame(lock_epoch)
+            {
+                self.desktop_stale = true;
+                recovered += 1;
                 continue;
             }
 
@@ -12434,24 +12515,16 @@ impl KmsState {
                         renderer_ctx("render DRM frame"),
                         out.output_name
                     );
-                    if out.cross_device {
+                    let recovery = kms_scanout::render_recovery(out.cross_device, &err);
+                    if recovery != kms_scanout::RenderRecovery::RecoverDrm {
                         out.defer_output_retry(
                             state.session_locked.then_some(state.session_lock_epoch),
                             false,
                         );
-                        use smithay::backend::drm::compositor::{FrameError, RenderFrameError};
                         // An import on a later slot may fail even though
                         // the first one passed. Re-negotiate only on actual
                         // storage failures and keep the normal retry delay.
-                        if matches!(
-                            err,
-                            RenderFrameError::PrepareFrame(
-                                FrameError::Allocator(_)
-                                    | FrameError::AsDmabufError(_)
-                                    | FrameError::FramebufferExport(_)
-                                    | FrameError::NoFramebuffer
-                            )
-                        ) {
+                        if recovery == kms_scanout::RenderRecovery::ReprobeSecondary {
                             out.reprobe_secondary_storage();
                         }
                         continue;
@@ -12489,9 +12562,10 @@ impl KmsState {
         card: u64,
         crtc: crtc::Handle,
         metadata: &mut Option<DrmEventMetadata>,
-        color_manager: Option<&crate::backend::wayland_udev::color_management::ColorManagerState>,
-        presentation_generation: Option<u64>,
+        state: &crate::backend::wayland::state::JwmWaylandState,
     ) {
+        let color_manager = state.color_manager.as_ref();
+        let presentation_generation = state.presentation_generation;
         let flush_tx = self.flush_tx.clone();
         let flush_pending = self.flush_pending.clone();
         let Some(output_idx) = self
@@ -12519,6 +12593,19 @@ impl KmsState {
                 // A stale event cannot clear uncertainty about the pending
                 // frame, nor contribute a queue-to-flip measurement.
                 out.flips.stale_event();
+                if metadata.is_some()
+                    && !self.session_suspended
+                    && Self::output_participates(out, state)
+                    && out.retire_blocking_frame(
+                        state.session_locked.then_some(state.session_lock_epoch),
+                    )
+                {
+                    self.desktop_stale = true;
+                    self.needs_render = true;
+                    if !flush_pending.swap(true, Ordering::SeqCst) {
+                        let _ = flush_tx.send(());
+                    }
+                }
                 log::debug!(
                     "[kms-cm] ignored a page-flip event older than the queued frame on {}",
                     out.output_name
@@ -15553,6 +15640,7 @@ mod compositor_texture_ownership_tests {
             monotonic: std::time::Duration::from_secs(20),
             realtime: std::time::UNIX_EPOCH + std::time::Duration::from_secs(40),
             refresh: super::Refresh::Unknown,
+            watchdog_repolled: false,
         };
         let monotonic = |seconds| smithay::backend::drm::DrmEventMetadata {
             time: smithay::backend::drm::DrmEventTime::Monotonic(std::time::Duration::from_secs(
@@ -15580,6 +15668,32 @@ mod compositor_texture_ownership_tests {
             Some(&old_realtime),
             boundary
         ));
+    }
+
+    #[test]
+    fn watchdog_gives_readable_card_one_dispatch_per_submission_without_draining_it() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut first = FrameQueueBoundary::now();
+        let queued = (first.monotonic, first.realtime);
+        assert!(!first.repoll_readable(&reader));
+        writer.write_all(&[42]).unwrap();
+        assert!(first.repoll_readable(&reader));
+        assert!(!first.repoll_readable(&reader));
+        assert_eq!((first.monotonic, first.realtime), queued);
+
+        let mut next = FrameQueueBoundary::now();
+        assert!(next.repoll_readable(&reader));
+        let mut event = [0];
+        reader.read_exact(&mut event).unwrap();
+        assert_eq!(event, [42]);
+        writer.write_all(&[43]).unwrap();
+        assert!(!next.repoll_readable(&reader));
+        drop(writer);
+        assert!(!FrameQueueBoundary::now().repoll_readable(&reader));
     }
 
     #[test]

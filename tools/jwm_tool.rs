@@ -4203,7 +4203,7 @@ mod tests {
 
     #[test]
     fn flip_timing_prints_only_measured_modes_and_supports_old_servers() {
-        let output = serde_json::json!({
+        let mut output = serde_json::json!({
             "output_name": "DP-2",
             "redraw_deferred": true, "coalesced_redraws": 6, "resumed_redraws": 2,
             "cursor_reuses": 8,
@@ -4223,6 +4223,13 @@ mod tests {
         assert!(line.contains("cursor_reuses=8"));
         assert!(line.contains("direct_repaints=5"));
         assert!(line.contains("sync=[7 samples 4200/8800/8800] async=[n/a]"));
+        assert!(line.contains("blocking_repaints=- watchdog_repolls=-"));
+        output["flips"]["unmeasured"] = serde_json::json!(2);
+        output["flips"]["blocking_repaints"] = serde_json::json!(1);
+        output["flips"]["watchdog_repolls"] = serde_json::json!(3);
+        let line = super::format_flip_timing(&output).unwrap();
+        assert!(line.contains("measured=7/9"));
+        assert!(line.contains("unmeasured=2 blocking_repaints=1 watchdog_repolls=3"));
         assert!(super::format_flip_timing(&serde_json::json!({"output_name": "old"})).is_none());
     }
 
@@ -8221,11 +8228,13 @@ fn format_flip_timing(output: &serde_json::Value) -> Option<String> {
         redraw.push_str(&format!(" direct_repaints={frames}"));
     }
     Some(format!(
-        "flips: output={name} measured={}/{} cancelled={} unmeasured={} stale={} failures={} async_accepted={} fallback={} timeout={} errno={} async_completed={} direct_completed={} modesets={} queue_to_event_us(p50/p95/p99) sync=[{}] async=[{}]{redraw}",
+        "flips: output={name} measured={}/{} cancelled={} unmeasured={} blocking_repaints={} watchdog_repolls={} stale={} failures={} async_accepted={} fallback={} timeout={} errno={} async_completed={} direct_completed={} modesets={} queue_to_event_us(p50/p95/p99) sync=[{}] async=[{}]{redraw}",
         count("completed"),
         count("queued"),
         count("cancelled"),
         count("unmeasured"),
+        count("blocking_repaints"),
+        count("watchdog_repolls"),
         count("stale_events"),
         count("queue_failures"),
         count("async_accepted"),
