@@ -249,6 +249,7 @@ def main():
     mixed_stage = None
     picture_command_failure = None
     restart_handoff_failure = None
+    picture_reopen_failure = None
     if args.frame_witness:
         from video_frame_witness import sample_window
         from video_seek_frame_receipt import FrameWitnessEvidence, observe_seek_frame, state_bits
@@ -1170,36 +1171,74 @@ def main():
                     xdotool("windowfocus", "--sync", wid)
                     send_key(wid, "ctrl+End", "Left", "Left")
                     follow_citation(wid)
+                    samples = deque(maxlen=8)
+
                     def observed_picture():
-                        window = new_files_window(prior)
-                        if not window or pid_for_window(window) != files.pid:
-                            return None
-                        candidates = [files_app.get_child_at_index(i) for i in range(files_app.get_child_count())]
-                        fresh = [node for node in candidates if node and node not in accessible]
-                        if len(fresh) != 1:
-                            return None
-                        labels = {n.get_name() for n in traverse(fresh[0])
-                                  if n.get_state_set().contains(Atspi.StateType.SHOWING)}
-                        region_label = "图片区域（9, 17）至（26, 49），原图 32 × 64 像素"
-                        if not {"已定位图片摘录原文。", str(picture_path), region_label} <= labels:
-                            return None
-                        pictures = [n for n in traverse(fresh[0]) if n.get_name() == "原图"
-                                    and n.get_state_set().contains(Atspi.StateType.SHOWING)]
-                        if len(pictures) != 1 or pictures[0].get_component_iface() is None:
-                            return None
-                        bounds = pictures[0].get_component_iface().get_extents(Atspi.CoordType.WINDOW)
-                        pixels = sample_picture(window, (bounds.x, bounds.y, bounds.x+bounds.width, bounds.y+bounds.height))
-                        if pixels is None:
-                            return None
-                        if new_files_window(prior) != window or pid_for_window(window) != files.pid:
-                            raise RuntimeError("Picture reader owner changed during sampling")
-                        if note.read_bytes() != saved or picture_path.read_bytes() != original_picture or (
-                            source_version(picture_path) != picture_fixture["source_version"]
-                        ):
-                            raise RuntimeError("saved note or unchanged Picture source changed")
-                        return {"window": window, "region": region_label, "pixels": pixels}
-                    return until("exact Picture source, region label and oriented pixels in new Files window",
-                                 observed_picture, (*transient, subprocess.CalledProcessError, subprocess.TimeoutExpired))
+                        sample = {"stage": "window"}
+                        started = time.monotonic()
+                        try:
+                            window = new_files_window(prior, sample=sample)
+                            if not window:
+                                return None
+                            sample["window"] = window
+                            sample["owner_matches"] = pid_for_window(window) == files.pid
+                            if not sample["owner_matches"]:
+                                return None
+                            sample["stage"] = "accessible"
+                            candidates = [files_app.get_child_at_index(i) for i in range(files_app.get_child_count())]
+                            fresh = [node for node in candidates if node and node not in accessible]
+                            sample["accessible_children"] = len(candidates)
+                            sample["new_accessibles"] = len(fresh)
+                            if len(fresh) != 1:
+                                return None
+                            sample["stage"] = "labels"
+                            labels = {n.get_name() for n in traverse(fresh[0])
+                                      if n.get_state_set().contains(Atspi.StateType.SHOWING)}
+                            region_label = "图片区域（9, 17）至（26, 49），原图 32 × 64 像素"
+                            sample["labels"] = {
+                                "located": "已定位图片摘录原文。" in labels,
+                                "source": str(picture_path) in labels,
+                                "region": region_label in labels,
+                            }
+                            if not all(sample["labels"].values()):
+                                return None
+                            sample["stage"] = "image"
+                            pictures = [n for n in traverse(fresh[0]) if n.get_name() == "原图"
+                                        and n.get_state_set().contains(Atspi.StateType.SHOWING)]
+                            sample["image_count"] = len(pictures)
+                            if len(pictures) != 1 or pictures[0].get_component_iface() is None:
+                                return None
+                            bounds = pictures[0].get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+                            crop = (bounds.x, bounds.y, bounds.x+bounds.width, bounds.y+bounds.height)
+                            sample["bounds"] = list(crop)
+                            sample["stage"] = "pixels"
+                            pixels = sample_picture(window, crop, sample=sample)
+                            if pixels is None:
+                                return None
+                            sample["stage"] = "owner_after"
+                            if new_files_window(prior) != window or pid_for_window(window) != files.pid:
+                                raise RuntimeError("Picture reader owner changed during sampling")
+                            sample["stage"] = "saved_source"
+                            if note.read_bytes() != saved or picture_path.read_bytes() != original_picture or (
+                                source_version(picture_path) != picture_fixture["source_version"]
+                            ):
+                                raise RuntimeError("saved note or unchanged Picture source changed")
+                            sample["stage"] = "matched"
+                            return {"window": window, "region": region_label, "pixels": pixels}
+                        except Exception as error:
+                            sample["error_type"] = type(error).__name__
+                            raise
+                        finally:
+                            sample["lookup_ms"] = round((time.monotonic() - started) * 1000, 3)
+                            samples.append(sample)
+
+                    try:
+                        return until("exact Picture source, region label and oriented pixels in new Files window",
+                                     observed_picture, (*transient, subprocess.CalledProcessError, subprocess.TimeoutExpired))
+                    except Exception:
+                        nonlocal picture_reopen_failure
+                        picture_reopen_failure = {"samples": list(samples)}
+                        raise
 
                 mixed_stage = "picture_first_reopen"
                 mixed_receipt = {
@@ -1348,6 +1387,8 @@ def main():
                     print("PICTURE_COMMAND_FAILURE " + json.dumps(picture_command_failure), flush=True)
                 if restart_handoff_failure is not None:
                     failure["restart_handoff"] = restart_handoff_failure
+                if picture_reopen_failure is not None:
+                    failure["picture_reopen"] = picture_reopen_failure
                 print("MIXED_PICTURE_FAILURE " + json.dumps({"stage": mixed_stage}), flush=True)
             args.evidence.with_suffix(".failure.json").write_text(json.dumps(failure, indent=2) + "\n")
             witness_evidence.write_failure_image(args.evidence.with_suffix(".failure.png"))

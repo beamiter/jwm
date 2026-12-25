@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from picture_capture_receipt import (
     inspect_picture_launch, source_version, verify_picture_row, quadrant_witness,
-    video_caret_left_count, picker_snapshot, capture_owned_picker_failure,
+    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture,
 )
 
 
@@ -121,6 +121,89 @@ class PictureReceipt(unittest.TestCase):
             self.assertEqual(capture_owned_picker_failure("123",42,lambda _:42,path,
                                                            sample=lambda:png)["outcome"],"unavailable")
             self.assertEqual(path.read_bytes(),png)
+
+    def test_pixel_receipt_is_from_the_same_capture_and_preserves_gate(self):
+        from PIL import Image, ImageOps
+        from io import BytesIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        fixture = Path(__file__).resolve().parents[2] / "crates/jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg"
+        with Image.open(fixture) as raw:
+            oriented = ImageOps.exif_transpose(raw).convert("RGB")
+        for image, bounds, expected_stage, matched in [
+            (oriented, (0, 0, 32, 64), "matched", True),
+            (ImageOps.mirror(oriented), (0, 0, 32, 64), "quadrant_geometry", False),
+            (Image.new("RGB", (32, 64), "blue"), (0, 0, 32, 64), "quadrant_counts", False),
+            (oriented, (-1, 0, 32, 64), "crop_bounds", False),
+        ]:
+            with self.subTest(stage=expected_stage):
+                stream = BytesIO()
+                image.save(stream, format="PNG")
+                receipt = {}
+                with patch("picture_capture_receipt.subprocess.run",
+                           return_value=SimpleNamespace(stdout=stream.getvalue())) as capture:
+                    result = sample_picture("123", bounds, sample=receipt)
+                capture.assert_called_once()
+                self.assertEqual(result is not None, matched)
+                self.assertEqual(receipt["capture_size"], [32, 64])
+                self.assertEqual(receipt["pixel_stage"], expected_stage)
+                if expected_stage != "crop_bounds":
+                    self.assertEqual(set(receipt["quadrant_samples"]), {"blue", "red", "yellow", "green"})
+
+    def test_reopen_receipt_is_bounded_and_does_not_retry_input_or_leak_labels(self):
+        import ast
+        from collections import deque
+        from types import SimpleNamespace
+        import time
+
+        source = Path(__file__).with_name("native_notes_round_trip.py")
+        function = next(n for n in ast.walk(ast.parse(source.read_text()))
+                        if isinstance(n, ast.FunctionDef) and n.name == "follow_picture")
+        factory = ast.parse("def factory():\n    picture_reopen_failure = None\n    return lambda: picture_reopen_failure")
+        factory.body[0].body.insert(1, function)
+        factory.body[0].body[-1] = ast.parse("return follow_picture, lambda: picture_reopen_failure").body[0]
+        calls = []
+        class Node:
+            def __init__(self, name):
+                self.name = name
+            def get_name(self):
+                return self.name
+            def get_state_set(self):
+                return SimpleNamespace(contains=lambda _: True)
+
+        original, fresh = Node("original"), Node("fresh")
+        app_children = [[original], [original, fresh]]
+        def follow(_):
+            calls.append("follow")
+            app_children.pop(0)
+
+        def wait(description, observe, transient):
+            for _ in range(12):
+                self.assertIsNone(observe())
+            raise RuntimeError("original deadline")
+
+        app = SimpleNamespace(get_child_count=lambda: len(app_children[0]),
+                              get_child_at_index=lambda i: app_children[0][i])
+        ns = dict(deque=deque, time=time, subprocess=__import__("subprocess"),
+                  files=SimpleNamespace(pid=42), files_app=app, wid="original",
+                  xsearch=lambda *args: {"1"}, xdotool=lambda *args: calls.append("focus"),
+                  send_key=lambda *args: calls.append("keys"), follow_citation=follow,
+                  new_files_window=lambda prior, **kwargs: "2",
+                  pid_for_window=lambda _: 42,
+                  traverse=lambda _: iter([Node("private filename"), Node("已定位图片摘录原文。")]),
+                  picture_path=Path("/private filename"),
+                  Atspi=SimpleNamespace(StateType=SimpleNamespace(SHOWING=1)),
+                  transient=(), until=wait)
+        exec(compile(ast.fix_missing_locations(factory), str(source), "exec"), ns)
+        run, receipt = ns["factory"]()
+        with self.assertRaisesRegex(RuntimeError, "original deadline"):
+            run()
+        self.assertEqual(calls, ["focus", "keys", "follow"])
+        samples = receipt()["samples"]
+        self.assertEqual(len(samples), 8)
+        self.assertTrue(all(s["stage"] == "labels" for s in samples))
+        self.assertTrue(all(s["labels"] == {"located": True, "source": False, "region": False} for s in samples))
+        self.assertNotIn("private filename", str(samples))
 
     def test_oriented_quadrants_not_mirrored_or_flat(self):
         try:

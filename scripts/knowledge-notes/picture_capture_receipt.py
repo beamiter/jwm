@@ -63,7 +63,7 @@ def verify_picture_row(rows, previous, uri, fixture):
     return anchor
 
 
-def quadrant_witness(image):
+def quadrant_witness(image, *, sample=None):
     """Recognize the four EXIF-oriented color quadrants, not merely one color.
 
     A bright central selection or tinted rectangle may hide some pixels; use
@@ -81,6 +81,9 @@ def quadrant_witness(image):
                    "green" if g > 190 and r < 65 and b < 65 else None)
             if key:
                 points[key].append((x, y))
+    if sample is not None:
+        sample["quadrant_samples"] = {key: len(coords) for key, coords in points.items()}
+        sample["pixel_stage"] = "quadrant_counts"
     centers = {}
     for key, coords in points.items():
         if len(coords) < 12:
@@ -90,20 +93,29 @@ def quadrant_witness(image):
     blue, red, yellow, green = (centers[key] for key in points)
     dx = min(red[0], green[0]) - max(blue[0], yellow[0])
     dy = min(yellow[1], green[1]) - max(blue[1], red[1])
+    if sample is not None:
+        sample["pixel_stage"] = "quadrant_geometry"
+        sample["quadrant_centers"] = centers
+        sample["quadrant_span"] = [dx, dy]
     if (dx < 4 or dy < 4 or
             max(abs(blue[0]-yellow[0]), abs(red[0]-green[0])) > max(4, dx/3)
             or max(abs(blue[1]-red[1]), abs(yellow[1]-green[1])) > max(4, dy/3)):
         return None
+    if sample is not None:
+        sample["pixel_stage"] = "matched"
     return {"centers": centers, "samples": {key: len(coords) for key, coords in points.items()}}
 
 
-def sample_picture(window, bounds=None):
+def sample_picture(window, bounds=None, *, sample=None):
     if not re.fullmatch(r"[0-9]+|0x[0-9a-fA-F]+", window):
         raise ValueError("expected exact private X11 window")
     from PIL import Image
     result = subprocess.run(["import", "-window", window, "png:-"], capture_output=True,
                             timeout=2, check=True)
     with Image.open(BytesIO(result.stdout)) as image:
+        if sample is not None:
+            sample["capture_size"] = [image.width, image.height]
+            sample["pixel_stage"] = "crop_bounds"
         if bounds is not None:
             left, top, right, bottom = bounds
             if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
@@ -112,7 +124,7 @@ def sample_picture(window, bounds=None):
         else:
             image = image.crop((image.width // 5, image.height // 4,
                                 image.width * 4 // 5, image.height * 3 // 4))
-        return quadrant_witness(image)
+        return quadrant_witness(image, sample=sample)
 
 
 def video_caret_left_count(saved, uri):
