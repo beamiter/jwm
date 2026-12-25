@@ -1190,7 +1190,7 @@ fn publication_callback_requires_fresh_witness_not_matching_replacement_bytes() 
             session.write(b"V");
             let mut proof = [0; 1];
             session.0.stdout.as_mut().unwrap().read_exact(&mut proof)?;
-            if proof != [b'V'] {
+            if proof != *b"V" {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             Ok(())
