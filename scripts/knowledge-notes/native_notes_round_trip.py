@@ -1121,7 +1121,7 @@ def main():
                         pointer["click_sent"] = True
                     return result
 
-                def receipt(root):
+                def restart_reader_receipt(root):
                     return restart_snapshot(root, files.pid, note.name, str(note.parent), str(note),
                                             Atspi, stable_observations, action_index, transient,
                                             expected_body=saved.decode('utf-8'))
@@ -1141,15 +1141,15 @@ def main():
                     pointer["geometry_at_failure"] = geometry_receipt(
                         xwindow, center, pointer.get("pointer_after_move", {}))
                     restart_handoff_failure = {"pointer": pointer, "initial_selection": initial_pointer,
-                                               "original": receipt(original_editor_route)}
+                                               "original": restart_reader_receipt(original_editor_route)}
                     try:
                         fresh_app = app(files.pid)
-                        restart_handoff_failure["fresh_app"] = receipt(fresh_app)
+                        restart_handoff_failure["fresh_app"] = restart_reader_receipt(fresh_app)
                         if fresh_app is not None and fresh_app.get_process_id() == files.pid:
                             count = fresh_app.get_child_count()
                             restart_handoff_failure["fresh_root_count"] = count
                             restart_handoff_failure["fresh_windows"] = [
-                                {"original": child == original_editor_route, **receipt(child)}
+                                {"original": child == original_editor_route, **restart_reader_receipt(child)}
                                 for i in range(min(8, count))
                                 if (child := fresh_app.get_child_at_index(i)) is not None
                             ]
