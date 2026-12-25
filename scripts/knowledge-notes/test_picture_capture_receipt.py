@@ -123,7 +123,10 @@ class PictureReceipt(unittest.TestCase):
             self.assertEqual(path.read_bytes(),png)
 
     def test_pixel_receipt_is_from_the_same_capture_and_preserves_gate(self):
-        from PIL import Image, ImageOps
+        try:
+            from PIL import Image, ImageOps
+        except ImportError:
+            self.skipTest("Pillow is required and checked again by the native mixed-picture runner")
         from io import BytesIO
         from types import SimpleNamespace
         from unittest.mock import patch
