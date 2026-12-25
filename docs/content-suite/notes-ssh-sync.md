@@ -157,6 +157,23 @@ deletion, and is not a durable common receipt. It must be invoked only on
 observations obtained with both authenticated sessions locked; the desktop
 transport client and write operation remain unimplemented.
 
+## Owned channel preview (development checkpoint)
+
+The Linux client coordinator consumes two already-started helper processes
+with piped stdin/stdout and bounded or separately drained stderr. The
+caller must establish each authenticated, non-PTY channel and supply the
+trusted identity pair and absolute deadline before starting the processes.
+The coordinator verifies both identities before locking either helper,
+acquires in replica order, sends both inventory requests, and drains the
+bounded frames concurrently. It will return no preview on a partial frame,
+busy lock, mismatched identity, extra output, timeout, or failed child exit.
+It sends Q to both and observes EOF plus successful exits before returning
+an advisory comparison. Termination on error closes and reaps the owned
+local processes; for SSH, remote cleanup depends on channel EOF/disconnect
+or the existing helper deadline. No progress or common receipt is saved.
+The desktop still needs trusted connection setup and UI integration; no
+publication or deletion command is available.
+
 ## Required acceptance before enabling writes
 
 On two independent Linux replicas over real OpenSSH: simultaneous opposite

@@ -17,6 +17,11 @@ mod identity;
 pub use identity::read_replica_identity;
 pub use identity::{IdentityError, ReplicaIdentity, verify_identity_pair};
 
+#[cfg(all(target_os = "linux", feature = "local"))]
+mod pair_transport;
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub use pair_transport::{OwnedFirstSyncEntry, PairPreviewError, preview_child_pair};
+
 mod preview;
 pub use preview::{FirstSyncEntry, FirstSyncKind, preview_first_sync};
 

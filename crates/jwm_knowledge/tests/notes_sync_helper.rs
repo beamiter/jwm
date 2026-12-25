@@ -569,3 +569,182 @@ fn v3_first_pair_preview_uses_two_real_locked_inventories_without_writes() {
         }
     }
 }
+
+fn pair_child(root: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-lock"))
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn owned_pair_transport_previews_and_releases_both_real_helpers() {
+    use jwm_knowledge::notes_sync::{
+        FirstSyncKind, OwnedFirstSyncEntry, ReplicaIdentity, preview_child_pair,
+    };
+    use std::time::{Duration, Instant};
+
+    let a = Sandbox::new();
+    let b = Sandbox::new();
+    let a_id = ReplicaIdentity::decode(&provision(&a.0, 1, 3)).unwrap();
+    let b_id = ReplicaIdentity::decode(&provision(&b.0, 2, 4)).unwrap();
+    fs::write(a.0.join("left.md"), "左\r\n").unwrap();
+    fs::write(b.0.join("right.md"), "右\r\n").unwrap();
+    fs::write(a.0.join("same.txt"), "").unwrap();
+    fs::write(b.0.join("same.txt"), "").unwrap();
+
+    for reverse in [false, true] {
+        let (local, peer, expected, kinds) = if reverse {
+            (
+                &b.0,
+                &a.0,
+                (b_id, a_id),
+                [FirstSyncKind::PeerOnly, FirstSyncKind::LocalOnly],
+            )
+        } else {
+            (
+                &a.0,
+                &b.0,
+                (a_id, b_id),
+                [FirstSyncKind::LocalOnly, FirstSyncKind::PeerOnly],
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result =
+            preview_child_pair(pair_child(local), pair_child(peer), expected, deadline).unwrap();
+        assert_eq!(
+            result,
+            [
+                OwnedFirstSyncEntry {
+                    path: "left.md".into(),
+                    kind: kinds[0]
+                },
+                OwnedFirstSyncEntry {
+                    path: "right.md".into(),
+                    kind: kinds[1]
+                },
+                OwnedFirstSyncEntry {
+                    path: "same.txt".into(),
+                    kind: FirstSyncKind::Identical
+                },
+            ]
+        );
+        drop(acquire(&a.0).unwrap());
+        drop(acquire(&b.0).unwrap());
+    }
+    assert_eq!(fs::read(a.0.join("left.md")).unwrap(), "左\r\n".as_bytes());
+    assert_eq!(fs::read(b.0.join("right.md")).unwrap(), "右\r\n".as_bytes());
+    assert_eq!(fs::read_dir(&a.0).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(&b.0).unwrap().count(), 3);
+}
+
+#[test]
+fn owned_pair_transport_rejects_mismatch_busy_and_failed_inventory() {
+    use jwm_knowledge::notes_sync::{
+        IdentityError, PairPreviewError, ReplicaIdentity, Side, preview_child_pair,
+    };
+    use std::time::{Duration, Instant};
+    let a = Sandbox::new();
+    let b = Sandbox::new();
+    let a_id = ReplicaIdentity::decode(&provision(&a.0, 1, 3)).unwrap();
+    let b_id = ReplicaIdentity::decode(&provision(&b.0, 2, 4)).unwrap();
+    let expected = (a_id, b_id);
+    fs::write(a.0.join("safe.md"), b"original").unwrap();
+    let attempt = |expected| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        preview_child_pair(pair_child(&a.0), pair_child(&b.0), expected, deadline)
+    };
+    assert_eq!(
+        attempt((b_id, a_id)),
+        Err(PairPreviewError::Identity(IdentityError::Mismatch))
+    );
+    drop(acquire(&a.0).unwrap());
+    // A is acquired first. Busy B must not leave A locked.
+    let held_b = acquire(&b.0).unwrap();
+    assert_eq!(attempt(expected), Err(PairPreviewError::Busy(Side::Peer)));
+    drop(acquire(&a.0).unwrap());
+    drop(held_b);
+    std::os::unix::fs::symlink(a.0.join("safe.md"), b.0.join("unsafe.md")).unwrap();
+    assert_eq!(
+        attempt(expected),
+        Err(PairPreviewError::Io(
+            Side::Peer,
+            std::io::ErrorKind::UnexpectedEof
+        ))
+    );
+    drop(acquire(&a.0).unwrap());
+    drop(acquire(&b.0).unwrap());
+    assert_eq!(fs::read(a.0.join("safe.md")).unwrap(), b"original");
+}
+
+#[test]
+fn owned_pair_transport_never_returns_complete_half_when_other_stalls_or_trails() {
+    use jwm_knowledge::notes_sync::{PairPreviewError, ReplicaIdentity, Side, preview_child_pair};
+    use std::time::{Duration, Instant};
+
+    // A controlled peer speaking v3 over real pipes. No fixture reaches a
+    // network host. The good helper must finish its frame before the other
+    // sends a truncated frame or unsolicited trailing byte.
+    let fixture = Sandbox::new();
+    let marker = fixture.0.join("complete");
+    let script = r#"
+import pathlib,sys,time
+i=sys.stdin.buffer; o=sys.stdout.buffer
+side=int(sys.argv[1]); mode=sys.argv[2]; marker=pathlib.Path(sys.argv[3])
+assert i.read(6)==b'JWMNS\x03'
+o.write(b'R'+bytes([side])*16+bytes([side+2])*16); o.flush()
+assert i.read(1)==b'L'
+o.write(b'L'); o.flush()
+assert i.read(1)==b'M'
+frame=b'M\x00\x00\x00\x04\x00\x00\x00\x00'
+if side==1:
+    o.write(frame); o.flush(); marker.touch()
+else:
+    while not marker.exists(): time.sleep(.002)
+    if mode=='stall':
+        o.write(frame[:7]); o.flush()
+        i.read(1)
+        sys.exit(1)
+    o.write(frame+b'!'); o.flush()
+assert i.read(1)==b'Q'
+"#;
+    let expected = (
+        ReplicaIdentity::decode(&[1; 16].into_iter().chain([3; 16]).collect::<Vec<_>>()).unwrap(),
+        ReplicaIdentity::decode(&[2; 16].into_iter().chain([4; 16]).collect::<Vec<_>>()).unwrap(),
+    );
+    for mode in ["stall", "trail"] {
+        let _ = fs::remove_file(&marker);
+        let spawn = |side: &str| {
+            Command::new("python3")
+                .args(["-c", script, side, mode])
+                .arg(&marker)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(2);
+        let result = preview_child_pair(spawn("1"), spawn("2"), expected, deadline);
+        if mode == "stall" {
+            assert_eq!(
+                result,
+                Err(PairPreviewError::Io(
+                    Side::Peer,
+                    std::io::ErrorKind::TimedOut
+                ))
+            );
+        } else {
+            assert_eq!(result, Err(PairPreviewError::Protocol(Side::Peer)));
+        }
+        assert!(
+            marker.is_file(),
+            "first complete frame must have been emitted"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
