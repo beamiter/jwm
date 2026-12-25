@@ -183,9 +183,23 @@ cargo build --locked --manifest-path crates/jwm_knowledge/Cargo.toml \
   --features local --bins
 ```
 
-Install or place `jwm-notes-sync-lock` beside `jwm-notes-sync-preview`
-on the initiating machine, and independently install the lock helper at
-the specified absolute remote path. Provision the two notebook identities
+For a current-user installation, run the explicit installer from the
+checkout on each participating Linux machine:
+
+```sh
+python3 scripts/install-notes-sync.py
+```
+
+It builds both executables together, verifies the staged pair, and switches
+`~/.local/lib/jwm/notes-sync/current` to the new matched release in one
+atomic operation. Previous releases are retained so an already-running
+preview can still find its original sibling helper. A failed build or
+incomplete stage cannot activate half of a pair. The installer does not
+contact a peer, edit SSH settings, change PATH, or provision a notebook.
+Use the absolute paths it prints for initiating previews and choosing the
+peer helper. Alternatively, place `jwm-notes-sync-lock` beside
+`jwm-notes-sync-preview` on the initiating machine, and independently
+install the lock helper at the specified absolute remote path. Provision the two notebook identities
 and a trusted SSH host key out of band. The client does not create
 identities, discover or accept new host keys, or edit SSH configuration.
 Use an explicit key usable without an interactive passphrase prompt, and
@@ -213,7 +227,7 @@ strings are the exact 32-byte provisioned tokens encoded as 64 hex digits
 }
 ```
 
-Run `jwm-notes-sync-preview /absolute/path/to/pair.json`. It uses
+Run `~/.local/lib/jwm/notes-sync/current/jwm-notes-sync-preview /absolute/path/to/pair.json` (or the explicitly installed equivalent). It uses
 noninteractive OpenSSH with strict host-key checking, no agent,
 multiplexing, forwarding, user SSH configuration or PTY; local credential
 file paths must be absolute literal paths without spaces or expansion
