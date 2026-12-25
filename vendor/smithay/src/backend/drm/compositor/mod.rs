@@ -2354,18 +2354,18 @@ where
                     let primary_plane_state = next_frame_state.plane_state_mut(self.surface.plane()).unwrap();
                     let config = primary_plane_state.config.as_mut().unwrap();
 
+                    let mut scanout_sync = render_output_result.sync;
                     if render_output_result.damage.is_some() {
                         if let (ScanoutBuffer::Swapchain(slot), DrmFramebuffer::Exporter(fb)) =
                             (&config.buffer.buffer, &*config.buffer.fb.0)
                         {
-                            if let Err(err) = self.framebuffer_exporter.finish_frame(
-                                slot,
-                                fb,
-                                &render_output_result.sync,
-                            ) {
-                                self.swapchain.reset_buffers();
-                                return Err(FrameError::FramebufferExport(err).into());
-                            }
+                            scanout_sync = match self.framebuffer_exporter.finish_frame(slot, fb, &scanout_sync) {
+                                Ok(sync) => sync,
+                                Err(err) => {
+                                    self.swapchain.reset_buffers();
+                                    return Err(FrameError::FramebufferExport(err).into());
+                                }
+                            };
                         }
                     }
 
@@ -2394,7 +2394,7 @@ where
                             )
                             .ok()
                             .flatten();
-                            config.sync = Some((render_output_result.sync.clone(), None));
+                            config.sync = Some((scanout_sync, None));
                         } else {
                             trace!("skipping primary plane, no damage");
 
@@ -2415,7 +2415,7 @@ where
                                 &output_geometry.size.to_logical(1),
                             )]);
 
-                        config.sync = Some((render_output_result.sync.clone(), None));
+                        config.sync = Some((scanout_sync, None));
                     }
                 }
                 Err(err) => {
@@ -2943,6 +2943,10 @@ where
     /// Get the allowed modifiers of the underlying swapchain
     pub fn modifiers(&self) -> &[DrmModifier] {
         self.swapchain.modifiers()
+    }
+
+    pub(super) fn fallback_exporter(&self) -> Option<F> {
+        self.framebuffer_exporter.swapchain_fallback()
     }
 
     pub(super) fn retest_swapchain(

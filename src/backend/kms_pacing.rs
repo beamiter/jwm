@@ -8,15 +8,27 @@ use std::time::{Duration, Instant};
 pub(super) struct RenderRetry {
     deadline: Option<Instant>,
     failures: u8,
+    storage_refused: bool,
     lock_epoch: Option<u64>,
 }
 
 impl RenderRetry {
-    pub(super) fn failed(&mut self, now: Instant, lock_epoch: Option<u64>) {
+    /// Two consecutive hard refusals can indicate an import that passes
+    /// TEST_ONLY but cannot be pinned for scanout. Busy queues, rendering
+    /// failures and unrelated property transitions break the sequence.
+    pub(super) fn failed(
+        &mut self,
+        now: Instant,
+        lock_epoch: Option<u64>,
+        storage_refused: bool,
+    ) -> bool {
+        let repeated = self.storage_refused && storage_refused && self.lock_epoch == lock_epoch;
+        self.storage_refused = storage_refused;
         let delay = Duration::from_millis(50 << self.failures).min(Duration::from_secs(2));
         self.failures = (self.failures + 1).min(6);
         self.deadline = Some(now + delay);
         self.lock_epoch = lock_epoch;
+        repeated
     }
 
     pub(super) fn waiting(&self) -> bool {
@@ -196,7 +208,7 @@ mod tests {
         let mut failed = Redraw::default();
         let mut healthy = Redraw::default();
         for ms in [50, 100, 200, 400, 800, 1600, 2000, 2000, 2000] {
-            failed.retry.failed(now, None);
+            failed.retry.failed(now, None, false);
             let delay = Duration::from_millis(ms);
             assert_eq!(failed.retry.next_wakeup(now), Some(delay));
             let waiting = Head {
@@ -221,7 +233,7 @@ mod tests {
             assert!(failed.take(true, false));
         }
         failed.retry = RenderRetry::default();
-        failed.retry.failed(now, None);
+        failed.retry.failed(now, None, false);
         assert_eq!(
             failed.retry.next_wakeup(now),
             Some(Duration::from_millis(50))
@@ -270,7 +282,7 @@ mod tests {
                         if i == failed {
                             assert_eq!(redraw.retry.retrying(), slot != 0);
                             attempts.push(slot);
-                            redraw.retry.failed(now, None);
+                            redraw.retry.failed(now, None, false);
                             assert!(!clock.permits_primary_repaint(redraw, false, false));
                             assert!(clock.permits_primary_repaint(redraw, false, true));
                             continue;
@@ -288,22 +300,37 @@ mod tests {
                 assert!(retry.take_ready(now, None));
                 retry.submitted();
                 assert!(!retry.retrying() && !retry.waiting());
-                retry.failed(now, None);
+                retry.failed(now, None, false);
                 assert_eq!(retry.next_wakeup(now), Some(Duration::from_millis(50)));
             }
         }
     }
 
     #[test]
+    fn fallback_requires_consecutive_refusals_in_the_same_output_lifetime() {
+        let mut retry = RenderRetry::default();
+        let now = Instant::now();
+        assert!(!retry.failed(now, None, true));
+        assert!(!retry.failed(now, None, false));
+        assert!(!retry.failed(now, None, true));
+        assert!(!retry.failed(now, Some(1), true));
+        assert!(retry.failed(now, Some(1), true));
+        retry.submitted();
+        assert!(!retry.failed(now, Some(1), true));
+        assert!(retry.take_ready(now, Some(2)));
+        assert!(!retry.failed(now, Some(2), true));
+    }
+
+    #[test]
     fn a_new_lock_epoch_preempts_a_render_retry_but_cannot_spin_within_that_epoch() {
         let now = Instant::now();
         let mut retry = RenderRetry::default();
-        retry.failed(now, None);
+        retry.failed(now, None, false);
         assert!(retry.take_ready(now, Some(7)));
-        retry.failed(now, Some(7));
+        retry.failed(now, Some(7), false);
         assert!(!retry.take_ready(now, Some(7)));
         assert!(retry.take_ready(now, Some(8)));
-        retry.failed(now, Some(8));
+        retry.failed(now, Some(8), false);
         assert!(retry.take_ready(now, None));
         assert!(!retry.waiting());
     }

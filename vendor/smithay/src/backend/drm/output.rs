@@ -400,6 +400,12 @@ where
                 self.compositor.insert(crtc, Mutex::new(compositor));
             }
             Err(err) => {
+                // Never replace an existing head with an implicit black
+                // frame to rescue a new one. Only the caller can supply
+                // content and authorize a commit on those other CRTCs.
+                if self.compositor.keys().any(|head| !render_elements.render_elements.contains_key(head)) {
+                    return Err(DrmOutputManagerError::Frame(err));
+                }
                 tracing::warn!(
                     ?crtc,
                     ?err,
@@ -782,6 +788,20 @@ where
                 self.preferred_exporter.clone(),
                 self.renderer_formats.clone(),
             )
+        })
+    }
+
+    /// Try the active exporter's fallback after a real commit fails
+    /// despite a successful allocation and plane test. A successful
+    /// replacement preserves the pixel format. The original preference
+    /// remains available for a later [`Self::retest_swapchain`].
+    pub fn try_fallback_swapchain(&self) -> FrameResult<bool, A, F> {
+        self.with_compositor(|compositor| {
+            let Some(fallback) = compositor.fallback_exporter() else {
+                return Ok(false);
+            };
+            compositor.retest_swapchain(self.allocator.clone(), fallback, self.renderer_formats.clone())?;
+            Ok(true)
         })
     }
 

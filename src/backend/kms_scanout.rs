@@ -264,10 +264,15 @@ impl ExportFramebuffer<GbmBuffer> for ScanoutExporter {
         source: &GbmBuffer,
         fb: &Self::Framebuffer,
         sync: &SyncPoint,
-    ) -> io::Result<()> {
+    ) -> io::Result<SyncPoint> {
         match fb {
-            ScanoutFramebuffer::Copy(copy) => copy.finish(source, sync),
-            _ => Ok(()),
+            ScanoutFramebuffer::Copy(copy) => {
+                copy.finish(source, sync)?;
+                // The source fence has signaled. It cannot order writes
+                // to a separate destination BO on the receiving GPU.
+                Ok(SyncPoint::signaled())
+            }
+            _ => Ok(sync.clone()),
         }
     }
 }

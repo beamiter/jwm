@@ -68,7 +68,7 @@ index c1ffc8d..5dfb277 100644
                      .age
                      .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |age| {
 diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
-index 3f471cf..145f194 100644
+index 3f471cf..be20246 100644
 --- a/src/backend/drm/compositor/mod.rs
 +++ b/src/backend/drm/compositor/mod.rs
 @@ -175,7 +175,7 @@ use crate::{
@@ -289,24 +289,42 @@ index 3f471cf..145f194 100644
                      let primary_plane_state = next_frame_state.plane_state_mut(self.surface.plane()).unwrap();
                      let config = primary_plane_state.config.as_mut().unwrap();
  
++                    let mut scanout_sync = render_output_result.sync;
 +                    if render_output_result.damage.is_some() {
 +                        if let (ScanoutBuffer::Swapchain(slot), DrmFramebuffer::Exporter(fb)) =
 +                            (&config.buffer.buffer, &*config.buffer.fb.0)
 +                        {
-+                            if let Err(err) = self.framebuffer_exporter.finish_frame(
-+                                slot,
-+                                fb,
-+                                &render_output_result.sync,
-+                            ) {
-+                                self.swapchain.reset_buffers();
-+                                return Err(FrameError::FramebufferExport(err).into());
-+                            }
++                            scanout_sync = match self.framebuffer_exporter.finish_frame(slot, fb, &scanout_sync) {
++                                Ok(sync) => sync,
++                                Err(err) => {
++                                    self.swapchain.reset_buffers();
++                                    return Err(FrameError::FramebufferExport(err).into());
++                                }
++                            };
 +                        }
 +                    }
 +
                      if !had_direct_scan_out {
                          if let Some(render_damage) = render_output_result.damage {
                              trace!("rendering damage: {:?}", render_damage);
+@@ -2313,7 +2394,7 @@ where
+                             )
+                             .ok()
+                             .flatten();
+-                            config.sync = Some((render_output_result.sync.clone(), None));
++                            config.sync = Some((scanout_sync, None));
+                         } else {
+                             trace!("skipping primary plane, no damage");
+ 
+@@ -2334,7 +2415,7 @@ where
+                                 &output_geometry.size.to_logical(1),
+                             )]);
+ 
+-                        config.sync = Some((render_output_result.sync.clone(), None));
++                        config.sync = Some((scanout_sync, None));
+                     }
+                 }
+                 Err(err) => {
 @@ -2351,10 +2432,22 @@ where
              let _ = renderer.cleanup_texture_cache();
          }
@@ -510,10 +528,14 @@ index 3f471cf..145f194 100644
      /// Get the format of the underlying swapchain
      pub fn format(&self) -> DrmFourcc {
          self.swapchain.format()
-@@ -2776,6 +2945,42 @@ where
+@@ -2776,6 +2945,46 @@ where
          self.swapchain.modifiers()
      }
  
++    pub(super) fn fallback_exporter(&self) -> Option<F> {
++        self.framebuffer_exporter.swapchain_fallback()
++    }
++
 +    pub(super) fn retest_swapchain(
 +        &mut self,
 +        allocator: A,
@@ -553,7 +575,7 @@ index 3f471cf..145f194 100644
      /// Reset the underlying swapchain and assign a new color format.
      pub fn set_format(
          &mut self,
-@@ -4443,3 +4648,23 @@ fn drm_compositor_is_send() {
+@@ -4443,3 +4652,23 @@ fn drm_compositor_is_send() {
      is_send::<DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>>(
      );
  }
@@ -643,7 +665,7 @@ index 0075a9e..267694e 100644
      ///
      /// Specifying `true` for `disable_connectors` will call [`DrmDevice::reset_state`] if
 diff --git a/src/backend/drm/exporter/mod.rs b/src/backend/drm/exporter/mod.rs
-index cca2458..c6ee816 100644
+index cca2458..84a4918 100644
 --- a/src/backend/drm/exporter/mod.rs
 +++ b/src/backend/drm/exporter/mod.rs
 @@ -9,7 +9,10 @@ use std::{
@@ -658,7 +680,7 @@ index cca2458..c6ee816 100644
  
  use super::{DrmDeviceFd, Framebuffer};
  
-@@ -59,6 +62,35 @@ where
+@@ -59,6 +62,38 @@ where
          use_opaque: bool,
      ) -> Result<Option<Self::Framebuffer>, Self::Error>;
  
@@ -681,20 +703,23 @@ index cca2458..c6ee816 100644
 +
 +    /// Finish a damaged swapchain image before it can be submitted.
 +    /// Exporters that scan out the original storage need no extra work.
-+    /// A separate scanout allocation must wait for `sync` before reading.
++    /// Return the synchronization point for the actual scanout storage.
++    /// A separate allocation must wait for `sync` before reading. Return
++    /// a signaled point after a synchronous copy to avoid installing the
++    /// source fence in place of the destination's implicit synchronization.
 +    fn finish_frame(
 +        &self,
 +        _buffer: &B,
 +        _framebuffer: &Self::Framebuffer,
-+        _sync: &SyncPoint,
-+    ) -> Result<(), Self::Error> {
-+        Ok(())
++        sync: &SyncPoint,
++    ) -> Result<SyncPoint, Self::Error> {
++        Ok(sync.clone())
 +    }
 +
      /// Test if the provided buffer is eligible for adding a framebuffer
      fn can_add_framebuffer(&self, buffer: &ExportBuffer<'_, B>) -> bool;
  }
-@@ -82,6 +114,26 @@ where
+@@ -82,6 +117,26 @@ where
          guard.add_framebuffer(drm, buffer, use_opaque)
      }
  
@@ -714,14 +739,14 @@ index cca2458..c6ee816 100644
 +        buffer: &B,
 +        framebuffer: &Self::Framebuffer,
 +        sync: &SyncPoint,
-+    ) -> Result<(), Self::Error> {
++    ) -> Result<SyncPoint, Self::Error> {
 +        self.lock().unwrap().finish_frame(buffer, framebuffer, sync)
 +    }
 +
      #[inline]
      fn can_add_framebuffer(&self, buffer: &ExportBuffer<'_, B>) -> bool {
          let guard = self.lock().unwrap();
-@@ -107,6 +159,26 @@ where
+@@ -107,6 +162,26 @@ where
          self.borrow().add_framebuffer(drm, buffer, use_opaque)
      }
  
@@ -741,7 +766,7 @@ index cca2458..c6ee816 100644
 +        buffer: &B,
 +        framebuffer: &Self::Framebuffer,
 +        sync: &SyncPoint,
-+    ) -> Result<(), Self::Error> {
++    ) -> Result<SyncPoint, Self::Error> {
 +        self.borrow().finish_frame(buffer, framebuffer, sync)
 +    }
 +
@@ -779,7 +804,7 @@ index b33a96a..f4a383c 100644
  
      Ok(FormatSet::from_formats(formats))
 diff --git a/src/backend/drm/output.rs b/src/backend/drm/output.rs
-index c19163b..b96cd3a 100644
+index c19163b..6a7cd72 100644
 --- a/src/backend/drm/output.rs
 +++ b/src/backend/drm/output.rs
 @@ -8,28 +8,28 @@ use std::{
@@ -825,7 +850,20 @@ index c19163b..b96cd3a 100644
      /// The specified CRTC is already in use
      #[error("The specified CRTC {0:?} is already in use.")]
      DuplicateCrtc(crtc::Handle),
-@@ -490,6 +493,7 @@ where
+@@ -397,6 +400,12 @@ where
+                 self.compositor.insert(crtc, Mutex::new(compositor));
+             }
+             Err(err) => {
++                // Never replace an existing head with an implicit black
++                // frame to rescue a new one. Only the caller can supply
++                // content and authorize a commit on those other CRTCs.
++                if self.compositor.keys().any(|head| !render_elements.render_elements.contains_key(head)) {
++                    return Err(DrmOutputManagerError::Frame(err));
++                }
+                 tracing::warn!(
+                     ?crtc,
+                     ?err,
+@@ -490,6 +499,7 @@ where
              compositor: self.compositor_arc.clone(),
              crtc,
              allocator: self.allocator.clone(),
@@ -833,7 +871,7 @@ index c19163b..b96cd3a 100644
              renderer_formats: Vec::from(self.renderer_formats),
          })
      }
-@@ -622,6 +626,9 @@ where
+@@ -622,6 +632,9 @@ where
      compositor: CompositorList<A, F, U, G>,
      crtc: crtc::Handle,
      allocator: A,
@@ -843,7 +881,7 @@ index c19163b..b96cd3a 100644
      renderer_formats: Vec<DrmFormat>,
  }
  
-@@ -671,6 +678,11 @@ where
+@@ -671,6 +684,11 @@ where
          self.with_compositor(|compositor| compositor.reset_buffers());
      }
  
@@ -855,7 +893,7 @@ index c19163b..b96cd3a 100644
      /// Marks the current frame as submitted.
      ///
      /// *Note*: Needs to be called, after the vblank event of the matching [`DrmDevice`]
-@@ -727,6 +739,22 @@ where
+@@ -727,6 +745,22 @@ where
          self.with_compositor(|compositor| compositor.queue_frame(user_data))
      }
  
@@ -878,7 +916,7 @@ index c19163b..b96cd3a 100644
      /// Commits the current frame for scan-out.
      ///
      /// If `render_frame` has not been called prior to this function or returned no damage
-@@ -744,6 +772,19 @@ where
+@@ -744,6 +778,33 @@ where
          self.with_compositor(|compositor| compositor.commit_frame())
      }
  
@@ -895,10 +933,24 @@ index c19163b..b96cd3a 100644
 +        })
 +    }
 +
++    /// Try the active exporter's fallback after a real commit fails
++    /// despite a successful allocation and plane test. A successful
++    /// replacement preserves the pixel format. The original preference
++    /// remains available for a later [`Self::retest_swapchain`].
++    pub fn try_fallback_swapchain(&self) -> FrameResult<bool, A, F> {
++        self.with_compositor(|compositor| {
++            let Some(fallback) = compositor.fallback_exporter() else {
++                return Ok(false);
++            };
++            compositor.retest_swapchain(self.allocator.clone(), fallback, self.renderer_formats.clone())?;
++            Ok(true)
++        })
++    }
++
      /// Tries to apply a new [`Mode`] for this `DrmOutput`.
      ///
      /// Fails if the mode is not compatible with the underlying
-@@ -910,6 +951,8 @@ where
+@@ -910,6 +971,8 @@ where
              }
              Err(err) => return Err(DrmOutputManagerError::Frame(err)),
          };
@@ -907,7 +959,7 @@ index c19163b..b96cd3a 100644
      }
  
      Ok(())
-@@ -1021,7 +1064,10 @@ where
+@@ -1021,7 +1084,10 @@ where
              .map_err(DrmOutputManagerError::RenderFrame)?;
          if frame_result.needs_sync() {
              if let PrimaryPlaneElement::Swapchain(primary_swapchain_element) = frame_result.primary_element {

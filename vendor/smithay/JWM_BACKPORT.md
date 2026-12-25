@@ -19,7 +19,12 @@ retains the original preferred exporter so a temporary fallback can
 recover PRIME on a later probe. A successful test replaces both the
 exporter and its swapchain together. Failure leaves the previous pair
 in place. Mode errors outside the bandwidth retry path propagate to
-the caller.
+the caller. `try_fallback_swapchain` tests the active exporter's fallback
+directly when the driver accepted a plane test but refused real commits.
+If creating another CRTC fails, the manager can try bandwidth recovery
+only when the caller supplied render elements for every existing head.
+This avoids submitting black replacement frames over active outputs
+during a failed hotplug.
 
 `current_swapchain_framebuffer` exposes only the compositor's current
 primary swapchain framebuffer. JWM additionally tracks successful commits,
@@ -42,14 +47,18 @@ power cycling and device reattachment.
 `ExportFramebuffer::finish_frame` runs after rendering a damaged primary
 swapchain image and before submitting its associated DRM framebuffer. It
 receives that slot's buffer, the exact exported framebuffer and the render
-fence. The default implementation succeeds without extra work. The shared
-exporter wrappers forward the hook to their underlying exporter. An export
+fence. The returned sync point belongs to the storage that KMS will use.
+The default forwards the render fence unchanged. The shared exporter
+wrappers forward the hook to their underlying exporter. An export
 failure resets the swapchain buffers and aborts the frame.
 
 JWM uses this hook when a secondary GPU cannot import a render GPU's
 linear DMA-BUF through PRIME. Its exporter waits for the producer fence
 before copying the rendered rows into that framebuffer's local scanout
-storage. Directly imported storage needs no copy. The
+storage. The synchronous copy returns a signaled point. This keeps the
+producer's fence off the destination plane so it cannot override the
+destination buffer's implicit synchronization. Directly imported storage
+keeps the render fence. The
 [two-GPU virtual KMS test](../../docs/wayland/virtual-kms.md#two-virtual-gpus)
 checks the two devices' pixels, mode changes, VT recovery and independent
 page-flip counters.

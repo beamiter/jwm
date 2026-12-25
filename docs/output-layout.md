@@ -62,8 +62,11 @@ A mode change tests PRIME again at the new size and current color depth
 before publishing the layout. If neither path works, JWM tries to restore
 the previous mode. Power-on, VT resume and swapchain export failures can
 also trigger a fresh probe. A failed submission delays retries on that
-head, starting at 50 ms and increasing to at most 2 seconds. Other heads
-keep their own scanout paths and presentation schedules.
+head, starting at 50 ms and increasing to at most 2 seconds. Two consecutive
+driver refusals of ordinary PRIME commits trigger a same-depth copy test
+even when the driver's initial plane test passed. A busy queue, a rendering
+error or a rejected VRR or color transition interrupts this count. Other
+heads keep their own scanout paths and presentation schedules.
 
 In the Wayland status report, each `presentation_timing.outputs[]` entry
 lists `render_device` and `scanout_device`. For a confirmed compositor

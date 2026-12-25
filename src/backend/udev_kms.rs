@@ -485,14 +485,35 @@ fn classify_vrr_probe(
 }
 
 impl KmsOutputState {
-    fn defer_output_retry(&mut self, lock_epoch: Option<u64>) {
+    fn defer_output_retry(&mut self, lock_epoch: Option<u64>, storage_refused: bool) {
         // An import, draw, fence or local queue failure says nothing about
         // sibling CRTCs. Invalidate only the affected head's buffer history.
         self.drm_output.reset_buffers();
         self.desktop_damage.invalidate();
-        self.redraw
+        if self
+            .redraw
             .retry
-            .failed(std::time::Instant::now(), lock_epoch);
+            .failed(std::time::Instant::now(), lock_epoch, storage_refused)
+            && self.cross_device
+            && !self.drm_mode_uncertain
+            && !self.frame_pending
+            && !self.dpms_off
+        {
+            match self.drm_output.try_fallback_swapchain() {
+                Ok(true) => {
+                    self.storage_confirmed = false;
+                    log::warn!(
+                        "[kms] {}: repeated PRIME commit refusal, retrying with a scanout-local copy",
+                        self.output_name
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => log::warn!(
+                    "[kms] {}: no usable fallback after repeated commit refusal: {error:?}",
+                    self.output_name
+                ),
+            }
+        }
     }
 
     /// The existing swapchain remains usable if both probes fail. Retrying
@@ -11975,6 +11996,7 @@ impl KmsState {
                         if out.cross_device {
                             out.defer_output_retry(
                                 state.session_locked.then_some(state.session_lock_epoch),
+                                false,
                             );
                             continue;
                         }
@@ -12147,6 +12169,7 @@ impl KmsState {
                             // a new frame. Do not acknowledge an empty lock frame.
                             out.defer_output_retry(
                                 state.session_locked.then_some(state.session_lock_epoch),
+                                false,
                             );
                         } else if out.color_delivery_retry_required || out.vrr.needs_frame() {
                             // Keep the outer render wakeup armed and try again
@@ -12323,8 +12346,14 @@ impl KmsState {
                                 out.output_name
                             );
                             if local_retry {
+                                // A rejected VRR or colour transition is not
+                                // evidence against the underlying import.
+                                let storage_refused = driver_rejected
+                                    && !rolled_back
+                                    && out.desired_color_generation == out.applied_color_generation;
                                 out.defer_output_retry(
                                     state.session_locked.then_some(state.session_lock_epoch),
+                                    storage_refused,
                                 );
                                 continue;
                             }
@@ -12408,6 +12437,7 @@ impl KmsState {
                     if out.cross_device {
                         out.defer_output_retry(
                             state.session_locked.then_some(state.session_lock_epoch),
+                            false,
                         );
                         use smithay::backend::drm::compositor::{FrameError, RenderFrameError};
                         // An import on a later slot may fail even though

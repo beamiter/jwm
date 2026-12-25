@@ -81,14 +81,17 @@ where
 
     /// Finish a damaged swapchain image before it can be submitted.
     /// Exporters that scan out the original storage need no extra work.
-    /// A separate scanout allocation must wait for `sync` before reading.
+    /// Return the synchronization point for the actual scanout storage.
+    /// A separate allocation must wait for `sync` before reading. Return
+    /// a signaled point after a synchronous copy to avoid installing the
+    /// source fence in place of the destination's implicit synchronization.
     fn finish_frame(
         &self,
         _buffer: &B,
         _framebuffer: &Self::Framebuffer,
-        _sync: &SyncPoint,
-    ) -> Result<(), Self::Error> {
-        Ok(())
+        sync: &SyncPoint,
+    ) -> Result<SyncPoint, Self::Error> {
+        Ok(sync.clone())
     }
 
     /// Test if the provided buffer is eligible for adding a framebuffer
@@ -130,7 +133,7 @@ where
         buffer: &B,
         framebuffer: &Self::Framebuffer,
         sync: &SyncPoint,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<SyncPoint, Self::Error> {
         self.lock().unwrap().finish_frame(buffer, framebuffer, sync)
     }
 
@@ -175,7 +178,7 @@ where
         buffer: &B,
         framebuffer: &Self::Framebuffer,
         sync: &SyncPoint,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<SyncPoint, Self::Error> {
         self.borrow().finish_frame(buffer, framebuffer, sync)
     }
 

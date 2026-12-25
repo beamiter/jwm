@@ -170,6 +170,10 @@ jwm-tool wayland-status --json | jq '.wayland_status | {
    Check the active primary plane's framebuffer, imported object and DMA-BUF
    attachment in DRM debugfs if available. A successful format probe alone
    cannot establish the path used by a displayed frame.
+   On a test driver that accepts the plane test but refuses actual PRIME
+   commits, check that the second consecutive refusal leads to a copy on
+   the affected head. Verify a later mode change can restore PRIME and
+   confirm the depth and pixel pattern after each switch.
    If the user lacks direct card access, verify that the session can still
    acquire both cards through its seat and that render nodes never appear
    in the list of scanout devices.
