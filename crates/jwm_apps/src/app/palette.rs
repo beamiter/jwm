@@ -674,6 +674,14 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                     Some("Ctrl+G"),
                 ),
             ]);
+            if notes.sync_scope().is_some() {
+                result.push(command(
+                    Action::SyncPreview,
+                    "SSH 笔记同步预览",
+                    &["ssh", "sync", "remote", "同步", "远程", "只读"],
+                    None,
+                ));
+            }
             if notes.managed {
                 result.extend([
                     command(

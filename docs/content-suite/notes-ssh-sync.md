@@ -259,13 +259,19 @@ owns a separate local process group and signals it before reaping the
 leader, so a failed preview does not leave its ordinary local helper or
 SSH client running. This does not bound uninterruptible filesystem calls,
 prove a remote host has exited, or protect against an untrusted executable
-escaping the group. The future desktop event-loop caller must run it off
-thread and discard results for superseded notebook generations. Counts classify
+escaping the group. The Notes command palette exposes `SSH 笔记同步预览` for an explicitly
+scoped notebook opened from Files or with `jwm-notes --notebook /absolute/root`.
+Choose the trusted pair JSON yourself; the app starts the read-only preview
+on a background thread only after the selection. The modal shows the five
+counts, distinguishes errors from an empty result, and can be cancelled or
+closed without modifying the editor. Closing/replacing the modal cancels
+its worker; results from a different notebook or session are discarded.
+An ordinary unscoped Notes window does not offer this action. Counts classify
 observed note paths, not writes or deletes; an empty successful result is
 distinct from a failure or partial result. The original path-level output
 remains available unchanged.
-There is no desktop entry, automatic pairing, note body transfer, write,
-delete, or durable common receipt yet.
+There is no automatic pairing, note body transfer, write, delete,
+or durable common receipt yet.
 
 ## Required acceptance before enabling writes
 

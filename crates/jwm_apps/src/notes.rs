@@ -742,6 +742,14 @@ impl Notes {
         Ok(())
     }
 
+    pub(crate) fn sync_scope(&self) -> Option<&NotebookScope> {
+        if self.managed {
+            self.notebook.as_ref()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn scoped_member_version(
         scope: &NotebookScope,
         path: &Path,

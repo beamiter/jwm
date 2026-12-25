@@ -2,6 +2,7 @@
 pub(crate) mod accessibility;
 mod palette;
 mod photo_search;
+mod sync_preview;
 
 use crate::{
     editor::Editor,
@@ -102,6 +103,8 @@ enum Action {
     Attach,
     CaptureVideo,
     CapturePicture,
+    SyncPreview,
+    SyncDismiss(u64),
     HistoryPick(usize),
     HistoryRestore(usize),
     KeepConflictCopy,
@@ -182,6 +185,7 @@ enum PickerMode {
     Attachment,
     VideoCitation,
     PictureCitation,
+    SyncPair,
     Template,
     Save(bool),
     CropExport,
@@ -194,6 +198,7 @@ impl PickerMode {
             Self::Attachment => "插入笔记本附件",
             Self::VideoCitation => "选择已收录的 Video 文件",
             Self::PictureCitation => "选择已收录的 Picture 文件",
+            Self::SyncPair => "选择可信 SSH 配对 JSON（只读预览）",
             Self::Template => "从只读模板新建笔记",
             Self::CropExport => "另存裁剪 PNG",
             Self::Save(_) => "导出 / 另存为文本文件",
@@ -229,6 +234,7 @@ enum Dialog {
     Palette(Box<palette::Palette>),
     ImageMetadata(Box<ImageMetadataView>),
     PhotoSearch(Box<PhotoSearch>),
+    SyncPreview(Box<sync_preview::SyncPreview>),
     Error(String),
     SaveConflict(ConflictTarget),
     Unsaved,
@@ -285,6 +291,7 @@ pub(crate) struct App {
     dialog_focus: Option<usize>,
     conflict_revision: u64,
     palette_revision: u64,
+    sync_revision: u64,
     focus: Focus,
     result_path: Option<PathBuf>,
     result_index: Option<usize>,
@@ -334,6 +341,7 @@ impl App {
             dialog_focus: None,
             conflict_revision: 0,
             palette_revision: 0,
+            sync_revision: 0,
             focus: Focus::Editor,
             result_path: None,
             result_index: None,
@@ -406,6 +414,7 @@ impl App {
 
     pub fn loading(&self) -> bool {
         matches!(&self.document,Document::Image(v) if v.loading())
+            || matches!(&self.dialog, Some(Dialog::SyncPreview(view)) if view.pending())
             || matches!(&self.dialog, Some(Dialog::ImageMetadata(view)) if view.loading())
             || matches!(&self.dialog, Some(Dialog::PhotoSearch(view)) if view.loading())
     }
@@ -470,6 +479,13 @@ impl App {
                 self.dialog = None;
                 dirty = true;
             }
+        }
+        if let Some(Dialog::SyncPreview(view)) = &mut self.dialog {
+            let current = match &self.document {
+                Document::Notes(notes) => notes.sync_scope(),
+                Document::Image(_) => None,
+            };
+            dirty |= view.poll(current);
         }
         if Instant::now() >= self.next_blink {
             self.caret = !self.caret;
@@ -1512,6 +1528,7 @@ impl App {
             dialog => {
                 let (title, message) = match &dialog {
                     Dialog::Error(e) => ("操作未完成", e.as_str()),
+                    Dialog::SyncPreview(view) => (sync_preview::TITLE, view.message()),
                     Dialog::CreateMenu => (
                         "新建笔记",
                         "空白 Ctrl+N · 日记 Ctrl+Shift+D · 模板 Ctrl+Shift+T · 快速记录 Ctrl+Shift+Q",
@@ -1563,6 +1580,9 @@ impl App {
                         ("取消", Action::Cancel),
                         ("替换", Action::Overwrite(path.clone(), *close)),
                     ],
+                    Dialog::SyncPreview(view) => {
+                        vec![(view.button(), Action::SyncDismiss(view.session))]
+                    }
                     _ => vec![("确定", Action::Cancel)],
                 };
                 let count = buttons.len();
@@ -1632,6 +1652,7 @@ impl App {
                 vec![Action::Cancel, Action::Overwrite(path.clone(), *close)]
             }
             Some(Dialog::Error(_)) => vec![Action::Cancel],
+            Some(Dialog::SyncPreview(view)) => vec![Action::SyncDismiss(view.session)],
             Some(Dialog::SaveConflict(_)) => CONFLICT_ACTIONS
                 .iter()
                 .map(|(_, action)| action.clone())
@@ -1724,6 +1745,35 @@ impl App {
                         Err(error) => self.show_save_error(error),
                     }
                 }
+            }
+            PickerMode::SyncPair => {
+                let scope = match &self.document {
+                    Document::Notes(notes) => notes.sync_scope().cloned(),
+                    Document::Image(_) => None,
+                };
+                let Some(scope) = scope else {
+                    self.error("请先打开明确指定的笔记本目录。".into());
+                    return;
+                };
+                if !path.is_absolute()
+                    || !path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                {
+                    self.error("请选择配对 JSON 文件。".into());
+                    return;
+                }
+                self.sync_revision = self.sync_revision.wrapping_add(1);
+                match sync_preview::SyncPreview::start(
+                    self.sync_revision,
+                    scope,
+                    gio::glib::home_dir(),
+                    path,
+                ) {
+                    Ok(view) => self.dialog = Some(Dialog::SyncPreview(Box::new(view))),
+                    Err(error) => self.error(error),
+                }
+                self.hits.clear();
             }
             PickerMode::PictureCitation => {
                 if let Document::Notes(notes) = &mut self.document {
@@ -2080,6 +2130,12 @@ impl App {
             Action::Attach => self.picker(PickerMode::Attachment),
             Action::CaptureVideo => self.picker(PickerMode::VideoCitation),
             Action::CapturePicture => self.picker(PickerMode::PictureCitation),
+            Action::SyncPreview => {
+                if matches!(&self.document, Document::Notes(notes) if notes.sync_scope().is_some())
+                {
+                    self.picker(PickerMode::SyncPair);
+                }
+            }
             Action::History => {
                 if let Document::Notes(notes) = &mut self.document {
                     match notes.history_view() {
@@ -2126,6 +2182,13 @@ impl App {
                 }
             }
             Action::SaveAs(close) => self.picker(PickerMode::Save(close)),
+            Action::SyncDismiss(session) => {
+                if matches!(&self.dialog, Some(Dialog::SyncPreview(view)) if view.session == session)
+                {
+                    self.dialog = None;
+                    self.dragging = false;
+                }
+            }
             Action::Cancel => {
                 self.dialog = None;
                 self.dragging = false;
@@ -2966,6 +3029,7 @@ impl App {
                 }
                 match self.dialog {
                     Some(Dialog::Picker(_)) => self.action(Action::Accept),
+                    Some(Dialog::SyncPreview(ref view)) if !view.pending() => self.dialog = None,
                     Some(Dialog::Error(_) | Dialog::Attachment(_) | Dialog::ImageMetadata(_)) => {
                         self.dialog = None;
                     }
@@ -3462,7 +3526,11 @@ impl Picker {
                 if !is_dir
                     && (matches!(self.mode, PickerMode::Images) && !crate::image_path(&path)
                         || matches!(self.mode, PickerMode::PictureCitation)
-                            && !jwm_knowledge::image_workspace::supports_image(&path))
+                            && !jwm_knowledge::image_workspace::supports_image(&path)
+                        || matches!(self.mode, PickerMode::SyncPair)
+                            && !path
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
                 {
                     return None;
                 }
