@@ -8,6 +8,9 @@ finish() {
     for f in /client.log /wm.log /seat.log; do [ ! -f "$f" ] || tail -n 36 "$f"; done
     if test -f /wm.log; then
         grep -E 'queue DRM frame|KMS re-init failed|connector refresh failed|Failed to drop drm master' /wm.log || true
+        # A refused secondary can predate the last several startup messages.
+        grep -E 'cannot (open secondary|join|drive secondary)|secondary output initialization failed|^ERROR' /wm.log |
+            tail -n 32
     fi
     poweroff -f
 }
@@ -278,33 +281,93 @@ if $recovery; then
         status "$1"
         report "monitors_$1" jwm-tool msg get_monitors
     }
+    secondary=Virtual-2
+    multi_gpu=false
+    if grep -qw jwm_multi_gpu /proc/cmdline; then
+        multi_gpu=true
+        # The kernel may number connectors across devices. Discover the
+        # card-qualified secondary name independently of compositor policy.
+        set -- /sys/class/drm/card*-Virtual-*
+        test "$#" -eq 2
+        for connector in "$@"; do
+            echo "$connector $(cat "$connector/status") $(head -n 1 "$connector/modes")"
+            test "$(cat "$connector/status")" = connected
+        done
+        secondary=$(basename "$2")
+        report connectors printf '["%s","%s"]\n' "$(basename "$1")" "$secondary"
+    fi
     snapshot initial
-    wlr-randr --output Virtual-2 --pos 0,768 --scale 1.25
+    if $multi_gpu; then step initial; fi
+    # Only an explicit unsupported-output response counts as a refusal.
+    rc=0
+    jwm-tool msg set_vrr --args '{"output":"Virtual-1","mode":"on"}' >/vrr-result || rc=$?
+    report rejected_vrr cat /vrr-result
+    test "$rc" -eq 1
+    wlr-randr --output "$secondary" --pos 0,768 --scale 1.25
     sleep 2
     snapshot arranged
     step arranged
-    step unplug
-    sleep 3
-    snapshot unplugged
-    step plug
-    sleep 3
+    if ! $multi_gpu; then
+        step unplug
+        sleep 3
+        snapshot unplugged
+        step plug
+        sleep 3
+        snapshot replugged
+    fi
+    # Keep the restored placement and scale. Change only the second CRTC's
+    # mode to make its clock distinct before switching away.
+    wlr-randr --output "$secondary" --mode 1280x768
+    sleep 2
     snapshot pre_vt
+    step pre_vt
     report before_vt_inputs jwm-tool msg get_inputs
     switch_vt check-input
     sleep 4
     test "$(cat /sys/class/tty/tty0/active)" = tty1
     snapshot post_vt
+    step post_vt
     report after_vt_inputs jwm-tool msg get_inputs
     step move
     sleep 1
     snapshot final_vt
-    wlr-randr --output Virtual-2 --off
+    wlr-randr --output "$secondary" --off
     sleep 2
     snapshot blanked
-    wlr-randr --output Virtual-2 --on --pos 0,768 --scale 1.25
+    if $multi_gpu; then
+        step back
+        sleep 1
+        snapshot dark_motion
+    fi
+    wlr-randr --output "$secondary" --on --mode 1280x768 --pos 0,768 --scale 1.25
     sleep 2
     snapshot awakened
     step awakened
+    if $multi_gpu; then
+        # This guest owns the private q35 bus. Verify the exact PCI slot
+        # before detaching the auxiliary virtio driver.
+        slot=0000:00:02.0
+        pci=/sys/bus/pci/devices/$slot
+        driver=/sys/bus/pci/drivers/virtio-pci
+        test "$(readlink -f /sys/class/drm/card1/device)" = "$(readlink -f "$pci")"
+        test "$(readlink -f "$pci/driver")" = "$driver"
+        echo "Detaching guest GPU $slot"
+        echo "$slot" > "$driver/unbind"
+        udevadm settle --timeout=5
+        sleep 3
+        test ! -e /sys/class/drm/card1
+        snapshot detached
+        step move
+        sleep 1
+        snapshot detached_motion
+        echo "Reattaching guest GPU $slot"
+        echo "$slot" > "$driver/bind"
+        udevadm settle --timeout=5
+        sleep 4
+        test "$(cat "/sys/class/drm/$secondary/status")" = connected
+        snapshot reattached
+        step reattached
+    fi
     if grep -q 'queue DRM frame' /wm.log; then exit 1; fi
     jwm-tool msg quit
     wait "$wm"

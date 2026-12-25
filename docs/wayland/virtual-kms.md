@@ -58,19 +58,25 @@ containing `boot/vmlinuz-RELEASE` and `lib/modules/RELEASE` or
 are present. Omit the option to use the installed kernel tree. A tools prefix
 can also provide BusyBox, Xwayland, libGLESv2 and build tools.
 
-This fixture arranges the preferred 1280×720 secondary below the 1024×768
-primary at 125% scale, disconnects and reconnects it, then sends
-`Ctrl+Alt+F2` through the guest keyboard. After checking suspended input on
-tty2 it switches back to tty1 and moves the virtual pointer. A fresh
+This fixture arranges the preferred 1280×720 secondary at 125% scale
+below the 1024×768 primary. After unplugging and reconnecting it, the
+guest changes only the secondary mode to 1280×768. The primary stays at
+about 75 Hz while the secondary switches to about 60 Hz and must present
+a fresh frame on the same output generation. The checks compare each
+head's scheduling interval with its own mode and require both rates,
+placement and scale to survive the VT handoff.
+
+The host sends `Ctrl+Alt+F2` through the guest keyboard. After checking
+suspended input on tty2 it switches back to tty1 and moves the virtual pointer. A fresh
 pointer timing sample must appear. The guest then disables and re-enables
 the secondary. Its submission counter must stop while dark and advance on
 wake. The primary must keep its output generation. Evidence includes WM and
 KMS geometry, the session clock, input device identities, per-head flip
 counters, SDR and fixed-rate status. The guest fails on a rejected DRM
 frame even if a later VT return resets the counters. QEMU captures both
-consoles after arranging the displays and after waking the secondary. Its
-entire desktop background must be visible again. The primary check allows
-space for the cursor.
+consoles after arranging the displays, before and after the VT switch,
+and after waking the secondary in its 1280×768 mode. Its entire desktop
+background must be visible again. The primary check allows space for the cursor.
 
 On TCG, a read-only status request can hit the five-second IPC read
 deadline during software rendering. The guest logs and retries this
@@ -78,9 +84,44 @@ specific error up to three times per snapshot, then requires two new idle
 samples. Other errors and exhausted retries fail the run. KVM checks keep
 their original deadlines.
 
-These checks catch false HDR or VRR claims on virtio. Physical HDR signals
-and variable scanout intervals still require the
+The recovery fixtures try to turn on VRR on the fixed-rate primary. The
+command must fail with an explicit unsupported-output response. Both
+outputs must retain automatic policy and report VRR inactive. Physical HDR
+signals and variable scanout intervals still require the
 [hardware checks](../hardware-validation.md).
+
+## Two virtual GPUs
+
+```sh
+python3 scripts/test-virtual-kms.py --topology multi-gpu --accel tcg \
+  --kernel-release 6.12.117+deb13-amd64 --kernel-root /path/to/kernel-tree \
+  --evidence-dir artifacts/kms-multi-gpu-$(date +%s)
+```
+
+This variant boots two independent PCI virtio GPUs, each with a single
+connected head. The guest selects `card0` for rendering and records the
+two kernel connector names in `connectors.json`. The second output keeps
+its card prefix. For example, Linux 6.12 can assign `card1-Virtual-2`.
+QMP captures head zero on each device separately. The test checks both
+desktops at startup, after layout changes, before and after the VT switch,
+after waking the secondary, and after reconnecting the card. The primary
+must use local buffers. The secondary must scan out on `card1` using
+PRIME import or a CPU copy from `card0` and report the HDR refusal
+`scanout_chain_cross_device`.
+
+The same mixed-mode, fractional-scale and input checks apply. While the
+secondary is disabled, the guest moves the pointer on the primary. Only
+the primary completion counter may advance. Both cards must retain their
+presentation identities during that motion.
+
+Finally the guest verifies the auxiliary PCI slot on its private Q35 bus
+and detaches its virtio driver. The secondary must disappear from policy
+and KMS. The primary must present another pointer update without restarting
+the session or changing generation. Rebinding the driver must produce a new
+secondary generation with the same monitor identity, mode, placement and
+scale. The guest makes no layout request during this cycle. The single-GPU
+recovery fixture covers connector hotplug separately. Neither virtual setup
+measures physical GPU throughput.
 
 ## Full KVM coverage
 

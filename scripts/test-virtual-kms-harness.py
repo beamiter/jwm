@@ -93,56 +93,115 @@ class HotplugTests(unittest.TestCase):
 
 
 class RecoveryPixelTests(unittest.TestCase):
+    def test_each_topology_captures_the_correct_device_and_head(self):
+        calls = []
+
+        def capture(name, filename, device, head):
+            calls.append((name, device, head))
+            KMS.Image.new("RGB", (2, 2)).save(filename)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            console = KMS.Console.__new__(KMS.Console)
+            console.command = capture
+            console.out = Path(tmp)
+            for dual, multi_gpu, targets in [
+                (False, False, [("gpu", 0)]),
+                (True, False, [("gpu", 0), ("gpu", 1)]),
+                (True, True, [("gpu", 0), ("aux", 0)]),
+            ]:
+                calls.clear()
+                console.dual, console.multi_gpu = dual, multi_gpu
+                console.step("initial")
+                self.assertEqual(calls, [("screendump", *target) for target in targets])
+
     def test_wake_requires_real_pixels_on_both_virtual_consoles(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            for label in ("arranged", "awakened"):
-                for suffix, size in (("", KMS.PRIMARY), ("-second", (1280, 720))):
+            for label in ("arranged", "pre_vt", "post_vt", "awakened"):
+                secondary = (1280, 720) if label == "arranged" else KMS.SECONDARY
+                for suffix, size in (("", KMS.PRIMARY), ("-second", secondary)):
                     frame = KMS.Image.new("RGB", size, KMS.BACKGROUND)
                     if not suffix:
                         frame.putpixel((120, 100), (255, 255, 255))
                     frame.save(out / (label + suffix + ".png"))
             KMS.validate_recovery_pixels(out)
-            for suffix, size in (("", KMS.PRIMARY), ("-second", (1280, 720))):
+            for suffix, size in (("", KMS.PRIMARY), ("-second", KMS.SECONDARY)):
                 dest = out / ("awakened" + suffix + ".png")
                 KMS.Image.new("RGB", size).save(dest)
                 with self.assertRaisesRegex(RuntimeError, "desktop"):
                     KMS.validate_recovery_pixels(out)
                 KMS.Image.new("RGB", size, KMS.BACKGROUND).save(dest)
+            (out / "post_vt-second.png").write_bytes((out / "arranged-second.png").read_bytes())
+            with self.assertRaisesRegex(RuntimeError, "post_vt-second size"):
+                KMS.validate_recovery_pixels(out)
 
 
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
+        self.make_snapshots()
+
+    def make_snapshots(self, multi_gpu=False):
         self.data = {}
+        secondary_name = "card1-Virtual-2" if multi_gpu else "Virtual-2"
+        if multi_gpu:
+            self.data["connectors"] = ["card0-Virtual-1", secondary_name]
+        self.data["rejected_vrr"] = dict(
+            success=False, error="set_vrr: Virtual-1: VRR is unsupported on this output")
         for label, state in (
             ("initial", snapshot(100, 1, 1, 2)), ("arranged", snapshot(100, 2, 1, 2)),
-            ("unplugged", snapshot(100, 4, 1)), ("pre_vt", snapshot(100, 6, 1, 9)),
+            ("unplugged", snapshot(100, 4, 1)), ("replugged", snapshot(100, 5, 1, 9)),
+            ("pre_vt", snapshot(100, 6, 1, 2 if multi_gpu else 9)),
             ("post_vt", snapshot(200, 2, 17, 18)), ("final_vt", snapshot(200, 3, 17, 18)),
-            ("blanked", snapshot(200, 4, 17, 20)), ("awakened", snapshot(200, 5, 17, 23)),
+            ("blanked", snapshot(200, 4, 17, 20)), ("dark_motion", snapshot(200, 5, 17, 20)),
+            ("awakened", snapshot(200, 5, 17, 23)),
+            ("detached", snapshot(200, 6, 17)), ("detached_motion", snapshot(200, 7, 17)),
+            ("reattached", snapshot(200, 8, 17, 26)),
         ):
             monitors, vrr, delivery = [], [], []
+            state["presentation_timing"]["mixed_refresh_enabled"] = True
+            preferred = label in ("initial", "arranged", "replugged")
             for i, head in enumerate(state["outputs"]):
                 x, y, scale = (0, 0, 1.0)
                 if i:
                     x, y, scale = (1024, 0, 1.0) if label == "initial" else (0, 768, 1.25)
-                w, h = (1280, 720) if i else KMS.PRIMARY
-                head.update(geometry=dict(x=x, y=y, width=w, height=h), scale=scale,
+                    row = state["presentation_timing"]["outputs"][i]
+                    head["name"] = row["output_name"] = secondary_name
+                    if preferred:
+                        head["refresh_mhz"] = 74998
+                        row["refresh_interval_ms"] = 1e6 / 74998
+                        row["flips"].update(modesets=0)
+                    elif label == "pre_vt":
+                        row["flips"].update(queued=3, completed=3, modesets=1)
+                secondary = (1280, 720) if preferred else KMS.SECONDARY
+                w, h = secondary if i else KMS.PRIMARY
+                identity = dict(connector=head["name"], stable_key=head["name"] + ":RHT:1234")
+                head.update(id=i, identity=identity, geometry=dict(x=x, y=y, width=w, height=h), scale=scale,
                             hdr_capable=False, hdr_metadata=None,
                             color_management=dict(selected_transfer_function="srgb"),
-                            vrr=dict(supported=False, current_enabled=False))
+                            vrr=dict(supported=False, current_enabled=False,
+                                     control=dict(mode="auto", state="unsupported", target_enabled=None)))
                 head["refresh_rate_hz"] = head["refresh_mhz"] / 1000
-                monitors.append(dict(name=head["name"], x=x, y=y, w=w, h=h))
+                monitors.append(dict(name=head["name"], output_id=i, connector=identity["stable_key"],
+                                     x=x, y=y, w=w, h=h, scale=scale, refresh_mhz=head["refresh_mhz"]))
                 vrr.append(dict(output=head["name"], enabled=False))
                 last = dict(hdr_metadata_active=False, colorspace_signal="default_sdr",
                             target_transfer_function="srgb")
                 delivery.append(dict(output_name=head["name"], participating=True, last_success=last))
+            if multi_gpu:
+                refusals = []
+                for i, row in enumerate(state["presentation_timing"]["outputs"]):
+                    row.update(render_device="/dev/dri/card0", scanout_device=f"/dev/dri/card{i}",
+                               scanout_buffer_path="cpu_copy" if i else "local")
+                    reason = "scanout_chain_cross_device" if i else "scanout_chain_framebuffer_bit_depth"
+                    refusals.append(dict(output=row["output_name"], refusal=reason))
+                state["color_management"] = dict(session_policy=dict(hdr_enable_refusals=refusals))
             state["metrics"] = dict(vrr_active=False, input_latency_measurement="wayland_pointer_to_render_end",
                                     input_latency_samples=int(label == "final_vt"),
                                     input_latency_p50_ms=3, input_latency_p95_ms=3, input_latency_p99_ms=3)
             state["render_decisions"] = dict(vrr=dict(active=False, outputs=vrr[::-1]))
             state["hdr"] = dict(capable_output_count=0)
             state["color_delivery"] = dict(outputs=delivery[::-1])
-            if label == "blanked":
+            if label in ("blanked", "dark_motion"):
                 state["outputs"].pop()
                 monitors.pop()
                 delivery[1].update(participating=False, last_success=None)
@@ -150,12 +209,12 @@ class RecoveryTests(unittest.TestCase):
                 state["presentation_timing"]["outputs"][1]["flips"].update(queued=3, completed=3)
             self.data[label] = dict(wayland_status=state)
             self.data["monitors_" + label] = dict(success=True, data=monitors[::-1])
-        for label, ident in (("arranged", 1), ("final_vt", 1), ("blanked", 2), ("awakened", 3)):
-            disabled = label == "blanked"
-            heads = [dict(name="Virtual-1", enabled=True), dict(name="Virtual-2", enabled=not disabled)]
+        for label, ident in (("arranged", 1), ("final_vt", 1), ("blanked", 2), ("dark_motion", 2), ("awakened", 3)):
+            disabled = label in ("blanked", "dark_motion")
+            heads = [dict(name="Virtual-1", enabled=True), dict(name=secondary_name, enabled=not disabled)]
             tx = dict(id=ident, success=True, failed_outputs=[], rollback_attempted=False, outputs_after=heads)
             self.data[label]["wayland_status"]["output_management"] = dict(
-                last_transaction=tx, soft_disabled_outputs=["Virtual-2"] if disabled else [])
+                last_transaction=tx, soft_disabled_outputs=[secondary_name] if disabled else [])
         for label in ("before_vt_inputs", "after_vt_inputs"):
             runtime = dict(active=True, devices=[dict(identifier="keyboard")])
             self.data[label] = dict(success=True, data=dict(runtime=runtime))
@@ -163,15 +222,110 @@ class RecoveryTests(unittest.TestCase):
         self.data["paused_gesture"] = dict(success=True, data=dict(runtime=paused))
 
     def test_vertical_layout_and_scale_survive_hotplug_and_vt(self):
-        self.assertTrue(KMS.validate_recovery(self.data.__getitem__)["passed"])
+        result = KMS.validate_recovery(self.data.__getitem__)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["initial_refresh_mhz"]["Virtual-2"], 74998)
+        self.assertEqual(result["refresh_mhz"], {"Virtual-1": 74993, "Virtual-2": 59870})
         self.data["pre_vt"]["wayland_status"]["outputs"][1]["scale"] = 1.0
         with self.assertRaisesRegex(RuntimeError, "pre_vt lost layout"):
             KMS.validate_recovery(self.data.__getitem__)
+
+    def test_mixed_refresh_requires_a_new_frame_on_the_retained_crtc(self):
+        row = self.data["pre_vt"]["wayland_status"]["presentation_timing"]["outputs"][1]
+        for change in (dict(modesets=0), dict(queued=2, completed=2)):
+            original = row["flips"].copy()
+            row["flips"].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "new mode"):
+                KMS.validate_recovery(self.data.__getitem__)
+            row["flips"] = original
+        row["output_generation"] = 10
+        with self.assertRaisesRegex(RuntimeError, "new mode"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_mixed_refresh_must_stay_enabled_and_keep_per_output_clocks(self):
+        timing = self.data["post_vt"]["wayland_status"]["presentation_timing"]
+        timing["mixed_refresh_enabled"] = False
+        with self.assertRaisesRegex(RuntimeError, "mixed refresh disabled"):
+            KMS.validate_recovery(self.data.__getitem__)
+        timing["mixed_refresh_enabled"] = True
+        timing["outputs"][1]["refresh_interval_ms"] = timing["outputs"][0]["refresh_interval_ms"]
+        with self.assertRaisesRegex(RuntimeError, "mode timing"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_refused_vrr_needs_a_specific_error_and_unchanged_policy(self):
+        self.data["arranged"]["wayland_status"]["outputs"][0]["vrr"]["control"]["mode"] = "on"
+        with self.assertRaisesRegex(RuntimeError, "retained a VRR override"):
+            KMS.validate_recovery(self.data.__getitem__)
+        self.data["rejected_vrr"]["error"] = "unknown command: set_vrr"
+        with self.assertRaisesRegex(RuntimeError, "missing VRR refusal"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_multi_gpu_matches_device_names_and_proves_independent_flips(self):
+        self.make_snapshots(multi_gpu=True)
+        result = KMS.validate_recovery(self.data.__getitem__, True)
+        self.assertEqual(result["power"]["completed"], [[3, 2], [4, 2], [5, 2], [5, 3]])
+        self.assertEqual(result["refresh_mhz"]["card1-Virtual-2"], 59870)
+        rows = self.data["dark_motion"]["wayland_status"]["presentation_timing"]["outputs"]
+        rows[0]["flips"].update(queued=4, completed=4)
+        with self.assertRaisesRegex(RuntimeError, "advance independently"):
+            KMS.validate_recovery(self.data.__getitem__, True)
+        rows[0]["flips"].update(queued=5, completed=5)
+        rows[1]["flips"].update(queued=3, completed=3)
+        with self.assertRaisesRegex(RuntimeError, "secondary presented"):
+            KMS.validate_recovery(self.data.__getitem__, True)
+        self.data["connectors"][1] = "card0-Virtual-2"
+        with self.assertRaisesRegex(RuntimeError, "one connector per card"):
+            KMS.validate_recovery(self.data.__getitem__, True)
+
+    def test_multi_gpu_rejects_misrouted_scanout_and_incorrect_hdr_refusals(self):
+        self.make_snapshots(multi_gpu=True)
+        state = self.data["post_vt"]["wayland_status"]
+        rows = state["presentation_timing"]["outputs"]
+        rows[1]["scanout_buffer_path"] = "prime"
+        result = KMS.validate_recovery(self.data.__getitem__, True)
+        self.assertEqual(result["scanout_paths"]["post_vt"]["card1-Virtual-2"], "prime")
+        for idx, key, bad in [(0, "scanout_buffer_path", "cpu_copy"), (1, "scanout_buffer_path", "local"),
+                              (1, "render_device", "/dev/dri/card1"), (1, "scanout_device", "/dev/dri/card0")]:
+            old, rows[idx][key] = rows[idx][key], bad
+            with self.subTest(key=key, idx=idx), self.assertRaisesRegex(RuntimeError, "scanout route"):
+                KMS.validate_recovery(self.data.__getitem__, True)
+            rows[idx][key] = old
+        state["color_management"]["session_policy"]["hdr_enable_refusals"][1]["refusal"] = None
+        with self.assertRaisesRegex(RuntimeError, "cross-device HDR refusal"):
+            KMS.validate_recovery(self.data.__getitem__, True)
+
+    def test_card_cycle_retains_primary_and_restores_the_same_monitor(self):
+        self.make_snapshots(multi_gpu=True)
+        result = KMS.validate_recovery(self.data.__getitem__, True)
+        self.assertEqual(result["primary_completed_during_card_cycle"],
+                         dict(awakened=5, detached=6, detached_motion=7, reattached=8))
+        timing = self.data["detached"]["wayland_status"]["presentation_timing"]
+        primary = timing["outputs"][0]
+        primary["output_generation"] = 24
+        with self.assertRaisesRegex(RuntimeError, "replaced primary"):
+            KMS.validate_recovery(self.data.__getitem__, True)
+        primary["output_generation"] = 17
+        active = self.data["reattached"]["wayland_status"]
+        active["presentation_timing"]["outputs"][1]["output_generation"] = 23
+        with self.assertRaisesRegex(RuntimeError, "reused secondary generation"):
+            KMS.validate_recovery(self.data.__getitem__, True)
+        active["outputs"][1]["scale"] = 1.0
+        with self.assertRaisesRegex(RuntimeError, "reattached lost layout"):
+            KMS.validate_recovery(self.data.__getitem__, True)
 
     def test_monitor_and_scanout_must_agree_after_return(self):
         self.data["monitors_post_vt"]["data"][0]["y"] = 0
         with self.assertRaisesRegex(RuntimeError, "post_vt lost layout"):
             KMS.validate_recovery(self.data.__getitem__)
+
+    def test_same_geometry_cannot_hide_a_stale_monitor_id_scale_or_clock(self):
+        mon = self.data["monitors_post_vt"]["data"][0]
+        for key, wrong, error in (("output_id", 0, "stale identity"), ("connector", "Virtual-1", "stale identity"),
+                                  ("scale", 1.0, "lost layout"), ("refresh_mhz", 74998, "changed refresh")):
+            old, mon[key] = mon[key], wrong
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, error):
+                KMS.validate_recovery(self.data.__getitem__)
+            mon[key] = old
 
     def test_blanking_is_not_a_connector_removal(self):
         self.data["blanked"]["wayland_status"]["presentation_timing"]["outputs"].pop()
