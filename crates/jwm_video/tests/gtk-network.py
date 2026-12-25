@@ -118,6 +118,7 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
   try:
    sample['phase']='tree'
    observed=nodes();sample['owned_nodes']=len(observed)
+   sample['tree_ms']=round((time.monotonic()-started)*1000,3)
    for index,node in enumerate(observed):
     sample['node_index']=index;sample['phase']='role'
     if node.getRoleName()!='push button':continue
@@ -201,14 +202,17 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
   open_url(base+'/live.ts',attempt=4,previous_closed=True);wait(lambda:value('PlaybackStatus')=='Playing' and any('Length unavailable' in n.name and 'Not seekable' in n.name for n in nodes()));assert not value('CanSeek') and 'mpris:length' not in value('Metadata')
   click('Cancel network video');wait(lambda:value('PlaybackStatus')=='Stopped')
   open_url(base+'/stall',attempt=5,previous_closed=True);wait(lambda:any('Connecting' in n.name for n in nodes()))
+  cancel_samples=deque(maxlen=8)
   began=time.monotonic()
-  cancel=wait(lambda:button('Cancel network video'),stage='find control for click',watched=('Cancel network video',))
+  cancel=wait(lambda:button('Cancel network video',samples=cancel_samples),stage='find control for click',watched=('Cancel network video',),samples=cancel_samples)
   found=time.monotonic()
   assert cancel.queryAction().doAction(0)
   dispatched=time.monotonic()
   wait(lambda:value('PlaybackStatus')=='Stopped')
   stopped=time.monotonic()
   print(f'HTTP_NATIVE_CANCEL ms={(stopped-began)*1000:.1f} find_ms={(found-began)*1000:.1f} dispatch_ms={(dispatched-found)*1000:.1f} observe_ms={(stopped-dispatched)*1000:.1f}',flush=True)
+  if stopped-began>=1.:
+   print('NETWORK_CANCEL_SLOW '+json.dumps({'last_predicate_samples':list(cancel_samples)},sort_keys=True),flush=True)
   assert stopped-began<1.
   open_url(base+'/missing',attempt=6,previous_closed=True);wait(lambda:value('PlaybackStatus')=='Stopped' and any('Not Found' in n.name for n in nodes()))
   subprocess.run([str(args.binary),'--',base+'/video.mp4'],env=env,check=True,timeout=8,stdout=log,stderr=log);wait(lambda:value('PlaybackStatus')=='Playing' and value('Metadata')['xesam:url']==base+'/video.mp4')
