@@ -3314,7 +3314,7 @@ fn every_wayland_backend_confirms_session_locks_from_presented_frames() {
     let note = format!("{}(", "note_locked_frame_presented");
     // The DRM path confirms from the page flip of a locked frame.
     let kms = production(include_str!("../udev_kms.rs"));
-    let notifier = kms
+    let notifier = production(include_str!("../kms_cards.rs"))
         .split_once("DrmEvent::VBlank(crtc) =>")
         .expect("DRM notifier callback")
         .1;
@@ -3324,6 +3324,10 @@ fn every_wayland_backend_confirms_session_locks_from_presented_frames() {
     assert!(
         notifier.contains("take_presented_locked_frames()") && notifier.contains(&note),
         "the vblank handler must report presented locked frames"
+    );
+    assert!(
+        kms.contains("(output.card, output.crtc) == (card, crtc)"),
+        "one GPU cannot confirm another GPU's lock frame"
     );
     assert!(
         kms.contains("frame_pending_lock_epoch.take()")

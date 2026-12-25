@@ -468,10 +468,11 @@ fn planned_output_transform_pixel_oracle(
             + matrix_row_major[8] * input_linear[2],
     ];
     let quantize = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let encoded = plan.map_rgb_to_output_scale(mapped, transfer);
     [
-        quantize(transfer.forward(plan.map_to_output_scale(mapped[0]))),
-        quantize(transfer.forward(plan.map_to_output_scale(mapped[1]))),
-        quantize(transfer.forward(plan.map_to_output_scale(mapped[2]))),
+        quantize(transfer.forward(encoded[0])),
+        quantize(transfer.forward(encoded[1])),
+        quantize(transfer.forward(encoded[2])),
         quantize(input_linear[3]),
     ]
 }
@@ -536,6 +537,27 @@ fn render_program_frame(
     uniforms: impl FnOnce(&glow::Context),
     draw: impl FnOnce(&glow::Context),
 ) -> Vec<u8> {
+    render_packed_frame(gl, prog, input, w, h, clear, false, uniforms, draw)
+}
+
+/// Both RGBA8 and RGB10_A2 occupy four bytes per pixel. An 8-bit readback
+/// hides small transfer errors in the sampler, especially near HLG white.
+fn render_packed_frame(
+    gl: &glow::Context,
+    prog: glow::Program,
+    input: [u8; 4],
+    w: i32,
+    h: i32,
+    clear: [f32; 4],
+    ten_bit: bool,
+    uniforms: impl FnOnce(&glow::Context),
+    draw: impl FnOnce(&glow::Context),
+) -> Vec<u8> {
+    let (format, pixel_type) = if ten_bit {
+        (glow::RGB10_A2, glow::UNSIGNED_INT_2_10_10_10_REV)
+    } else {
+        (glow::RGBA, glow::UNSIGNED_BYTE)
+    };
     unsafe {
         let input_pixels: Vec<u8> = input.iter().copied().cycle().take(4 * 4).collect();
         let input_tex = gl.create_texture().unwrap();
@@ -577,12 +599,12 @@ fn render_program_frame(
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
-            glow::RGBA as i32,
+            format as i32,
             w,
             h,
             0,
             glow::RGBA,
-            glow::UNSIGNED_BYTE,
+            pixel_type,
             glow::PixelUnpackData::Slice(None),
         );
         gl.tex_parameter_i32(
@@ -630,7 +652,7 @@ fn render_program_frame(
             w,
             h,
             glow::RGBA,
-            glow::UNSIGNED_BYTE,
+            pixel_type,
             glow::PixelPackData::Slice(Some(&mut frame)),
         );
 
@@ -1954,9 +1976,14 @@ fn wayland_scene_linear_encode_tone_map_matches_cpu_oracle() {
     )
     .expect("scene-linear encode shaders must link");
 
-    // The production dispatcher binds all three delivery uniforms on every
+    // The production dispatcher binds all four delivery uniforms on every
     // call; the linker must not have optimized them out.
-    for name in ["u_tone_map", "u_source_peak", "u_target_peak"] {
+    for name in [
+        "u_tone_map",
+        "u_source_peak",
+        "u_target_peak",
+        "u_hdr_scale",
+    ] {
         assert!(
             unsafe { gl.get_uniform_location(program, name) }.is_some(),
             "scene-linear encode optimized out required uniform {name}"
@@ -2038,6 +2065,11 @@ fn wayland_scene_linear_encode_tone_map_matches_cpu_oracle() {
                 gl.uniform_1_i32(uniform("u_tone_map").as_ref(), plan.policy.shader_id());
                 gl.uniform_1_f32(uniform("u_source_peak").as_ref(), plan.source_peak_working);
                 gl.uniform_1_f32(uniform("u_target_peak").as_ref(), plan.target_peak_working);
+                gl.uniform_2_f32(
+                    uniform("u_hdr_scale").as_ref(),
+                    plan.transfer_scale_working,
+                    plan.hlg_inverse_ootf_exponent(),
+                );
             }
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(linear_texture));
@@ -2115,6 +2147,7 @@ fn wayland_scene_linear_encode_tone_map_matches_cpu_oracle() {
             policy: ToneMapPolicy::ReinhardShoulder,
             source_peak_working: pq_peak,
             target_peak_working: 1.0,
+            transfer_scale_working: 1.0,
         };
         let got = run(input, TransferKind::Srgb, Some(reinhard_plan));
         assert_pixel(
@@ -2136,6 +2169,47 @@ fn wayland_scene_linear_encode_tone_map_matches_cpu_oracle() {
         assert!(
             got[0] > white[0] && got[0] < 255,
             "Reinhard shoulder must keep gradation between reference white and the clip: white={white:?} highlight={got:?}"
+        );
+
+        // 5. Draw consecutive HDR regions through the same shader. A
+        // profile change must update the shoulder and transfer scale while
+        // leaving reference white at its absolute level.
+        let mut highlights = Vec::new();
+        for tf in [TransferKind::St2084Pq, TransferKind::Hlg] {
+            for peak in [600.0, 1000.0, 1600.0] {
+                let plan = OutputToneMapPlan::for_panel(pq_peak, tf, Some(peak));
+                for rgb in [
+                    [0.0; 3],
+                    [1.0; 3],
+                    [2.0, 0.5, 0.25],
+                    [8.0, 2.0, 1.0],
+                    [50.0; 3],
+                ] {
+                    let input = [rgb[0], rgb[1], rgb[2], 1.0];
+                    let pixel = run(input, tf, Some(plan));
+                    assert_pixel(
+                        pixel,
+                        planned_output_transform_pixel_oracle(input, IDENTITY_CTM, plan, tf),
+                        1,
+                        &format!("{tf:?}, {peak} nits, {rgb:?}"),
+                    );
+                    if tf == TransferKind::St2084Pq && rgb == [50.0; 3] {
+                        highlights.push(pixel[0]);
+                        let code = (pq_encode_nits(peak) * 255.0).round() as u8;
+                        assert_pixel(pixel, [code, code, code, 255], 1, "PQ panel peak");
+                    }
+                    if tf == TransferKind::Hlg && peak == 1000.0 && rgb == [1.0; 3] {
+                        assert_pixel(pixel, [191, 191, 191, 255], 1, "HLG 75% diffuse white");
+                    }
+                }
+            }
+        }
+        assert!(highlights.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_pixel(
+            run(input, TransferKind::Srgb, Some(clip_plan)),
+            [255, 188, 137, 255],
+            1,
+            "next SDR region must be independent of the HLG profile",
         );
 
         gl.use_program(None);
@@ -4354,10 +4428,11 @@ fn internalized_pixel_oracle(
         *blended = src_linear + (1.0 - src_a) * dst_linear;
     }
     let quantize = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let encoded = tone_map.map_rgb_to_output_scale(blended, transfer);
     [
-        quantize(transfer.forward(tone_map.map_to_output_scale(blended[0]))),
-        quantize(transfer.forward(tone_map.map_to_output_scale(blended[1]))),
-        quantize(transfer.forward(tone_map.map_to_output_scale(blended[2]))),
+        quantize(transfer.forward(encoded[0])),
+        quantize(transfer.forward(encoded[1])),
+        quantize(transfer.forward(encoded[2])),
         quantize(src_a + (1.0 - src_a) * f32::from(dst_encoded[3]) / 255.0),
     ]
 }
@@ -7457,33 +7532,72 @@ fn main_window_shader_scene_linear_transforms_straight_premultiplied_color() {
         super::shaders::FRAGMENT_SHADER,
     )
     .expect("main window shaders must link");
-    let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
-
-    let render = |input: [u8; 4], managed: i32, opacity: f32| {
-        render_quad(gl, program, input, 8, 8, |gl| unsafe {
-            let u = |name: &str| gl.get_uniform_location(program, name);
-            gl.uniform_4_f32(u("u_rect").as_ref(), 0.0, 0.0, 8.0, 8.0);
-            gl.uniform_matrix_4_f32_slice(u("u_projection").as_ref(), false, &ortho(8.0, 8.0));
-            gl.uniform_1_i32(u("u_texture").as_ref(), 0);
-            gl.uniform_1_f32(u("u_opacity").as_ref(), opacity);
-            gl.uniform_1_f32(u("u_radius").as_ref(), 0.0);
-            gl.uniform_2_f32(u("u_size").as_ref(), 8.0, 8.0);
-            gl.uniform_1_f32(u("u_dim").as_ref(), 1.0);
-            gl.uniform_1_f32(u("u_desat").as_ref(), 0.0);
-            gl.uniform_4_f32(u("u_uv_rect").as_ref(), 0.0, 0.0, 1.0, 1.0);
-            gl.uniform_1_f32(u("u_ripple_progress").as_ref(), -1.0);
-            gl.uniform_1_f32(u("u_ripple_amplitude").as_ref(), 0.0);
-            gl.uniform_1_i32(u("u_color_managed").as_ref(), managed);
-            gl.uniform_matrix_3_f32_slice(u("u_color_matrix").as_ref(), false, &identity);
-            // HLG makes decoding premultiplied RGB observably different from
-            // decoding the straight source color.
-            gl.uniform_1_i32(u("u_decode_tf").as_ref(), 5);
-            gl.uniform_1_f32(u("u_decode_gamma").as_ref(), 1.0);
-            gl.uniform_1_i32(u("u_encode_tf").as_ref(), 5);
-            gl.uniform_1_f32(u("u_encode_gamma").as_ref(), 1.0);
-            gl.uniform_1_i32(u("u_scene_linear").as_ref(), 1);
-        })
+    use crate::backend::wayland_udev::color_pipeline::{
+        IDENTITY_CTM, TransferKind, hlg_decode_nits, nits_to_working_linear, working_space_scale,
     };
+    let matrix = IDENTITY_CTM.map(|x| x * working_space_scale(TransferKind::Hlg));
+
+    let draw = |input: [u8; 4], managed: i32, opacity: f32, ten_bit| -> [u8; 4] {
+        let pixels = render_packed_frame(
+            gl,
+            program,
+            input,
+            8,
+            8,
+            [0.0; 4],
+            ten_bit,
+            |gl| unsafe {
+                let u = |name: &str| gl.get_uniform_location(program, name);
+                gl.uniform_4_f32(u("u_rect").as_ref(), 0.0, 0.0, 8.0, 8.0);
+                gl.uniform_matrix_4_f32_slice(u("u_projection").as_ref(), false, &ortho(8.0, 8.0));
+                gl.uniform_1_i32(u("u_texture").as_ref(), 0);
+                gl.uniform_1_f32(u("u_opacity").as_ref(), opacity);
+                gl.uniform_1_f32(u("u_radius").as_ref(), 0.0);
+                gl.uniform_2_f32(u("u_size").as_ref(), 8.0, 8.0);
+                gl.uniform_1_f32(u("u_dim").as_ref(), 1.0);
+                gl.uniform_1_f32(u("u_desat").as_ref(), 0.0);
+                gl.uniform_4_f32(u("u_uv_rect").as_ref(), 0.0, 0.0, 1.0, 1.0);
+                gl.uniform_1_f32(u("u_ripple_progress").as_ref(), -1.0);
+                gl.uniform_1_f32(u("u_ripple_amplitude").as_ref(), 0.0);
+                gl.uniform_1_i32(u("u_color_managed").as_ref(), managed);
+                gl.uniform_matrix_3_f32_slice(u("u_color_matrix").as_ref(), false, &matrix);
+                // HLG makes decoding premultiplied RGB observably different from
+                // decoding the straight source color.
+                gl.uniform_1_i32(u("u_decode_tf").as_ref(), 5);
+                gl.uniform_1_f32(u("u_decode_gamma").as_ref(), 1.0);
+                gl.uniform_1_i32(u("u_encode_tf").as_ref(), 5);
+                gl.uniform_1_f32(u("u_encode_gamma").as_ref(), 1.0);
+                gl.uniform_1_i32(u("u_scene_linear").as_ref(), 1);
+            },
+            |gl| unsafe { gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4) },
+        );
+        let center = (4 * 8 + 4) * 4;
+        pixels[center..center + 4].try_into().unwrap()
+    };
+    let render = |input, managed, opacity| draw(input, managed, opacity, false);
+
+    // HLG scene light needs the nominal display OOTF before blending with
+    // SDR or PQ. The matrix applies only the 1000/203 working-space scale.
+    for code in [64_u8, 128, 160, 191] {
+        let absolute = hlg_decode_nits(f32::from(code) / 255.0);
+        let expected = (nits_to_working_linear(absolute) * 255.0).round() as u8;
+        assert_pixel(
+            render([code, code, code, 255], 1, -1.0),
+            [expected, expected, expected, 255],
+            1,
+            "HLG nominal-display luminance",
+        );
+        let packed = u32::from_ne_bytes(draw([code, code, code, 255], 1, -1.0, true));
+        let expected = (nits_to_working_linear(absolute) * 1023.0).round() as u32;
+        for shift in [0, 10, 20] {
+            let channel = (packed >> shift) & 1023;
+            assert!(
+                channel.abs_diff(expected) <= 2,
+                "HLG source {code} encoded as {channel}, expected {expected} in RGB10_A2"
+            );
+        }
+        assert_eq!(packed >> 30, 3);
+    }
 
     let straight = [96, 128, 160, 255];
     let half_premultiplied = [48, 64, 80, 128];

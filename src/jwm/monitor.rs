@@ -1604,6 +1604,11 @@ impl Jwm {
                 }
             }
             changed
+        } else if authoritative && outputs.is_empty() && self.state.monitor_order.is_empty() {
+            // OutputRemoved already retired the last monitor. The following
+            // layout notification must not recreate it at the old screen
+            // size and attach orphaned clients to a phantom display.
+            false
         } else if outputs.len() <= 1 {
             let output = outputs
                 .first()
@@ -3179,6 +3184,10 @@ mod tests {
             .expect("the external output goes away");
         assert_eq!(jwm.state.clients[floating].mon, None);
         assert_eq!(jwm.state.clients[player].mon, None);
+
+        backend.output_ops.outputs.clear();
+        assert!(!jwm.updategeom(&mut backend));
+        assert!(jwm.state.monitor_order.is_empty());
 
         backend.output_ops.outputs = vec![output(2, 0, 0, 1920, 1080)];
         jwm.handle_output_added(&mut backend, output(2, 0, 0, 1920, 1080))

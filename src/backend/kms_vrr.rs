@@ -1,9 +1,67 @@
 //! Per-CRTC VRR state. Smithay stages a value with a TEST_ONLY commit.
 //! Only a matching page flip followed by a property read establishes what
 //! was programmed. Changes of ownership invalidate that evidence.
+use crate::backend::api::{VrrControlState, VrrControlStatus, VrrMode};
+
+/// Connector capabilities can change while the same CRTC and panel survive.
+/// Failed probes and modeset-only support do not certify a fixed-rate head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VrrProbe {
+    Switchable,
+    FixedRate,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VrrCapability {
+    probe: VrrProbe,
+    /// Smithay's heuristic cannot supersede a real modeset fallback.
+    requires_modeset: bool,
+    /// Smithay retains its pending VRR bit across reset_state. A connector
+    /// that just lost support may need one *disable* on its next frame.
+    withdraw: bool,
+}
+
+impl VrrCapability {
+    pub(super) fn new(probe: VrrProbe) -> Self {
+        Self {
+            probe,
+            requires_modeset: false,
+            withdraw: false,
+        }
+    }
+
+    pub(super) fn supported(self) -> bool {
+        self.probe == VrrProbe::Switchable && !self.requires_modeset
+    }
+
+    pub(super) fn fixed_rate(self) -> bool {
+        self.probe == VrrProbe::FixedRate
+    }
+
+    pub(super) fn reprobe(&mut self, probe: VrrProbe, smithay_enabled: bool) -> bool {
+        if self.probe == probe {
+            return false;
+        }
+        self.probe = probe;
+        self.withdraw = !self.supported() && smithay_enabled;
+        true
+    }
+
+    pub(super) fn permits(self, want: bool) -> bool {
+        self.supported() || (!want && self.withdraw)
+    }
+
+    pub(super) fn attempted(&mut self, required_modeset: bool) {
+        self.requires_modeset |= required_modeset;
+        self.withdraw = false;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct VrrApplyRecord {
     attempt: Option<bool>,
+    rejected: bool,
     applied: bool,
     /// A real framebuffer is still needed, even on a static desktop.
     pub(super) changing: bool,
@@ -23,8 +81,71 @@ impl VrrApplyRecord {
 
     /// Keep the last observation while an otherwise lit CRTC skips a
     /// frame. A dark output or untrusted device cannot drive the HUD.
-    pub(super) fn active(&self, session_active: bool, presenting: bool, reliable: bool) -> bool {
-        self.applied && session_active && presenting && reliable
+    pub(super) fn observed(
+        &self,
+        session_active: bool,
+        presenting: bool,
+        reliable: bool,
+    ) -> Option<bool> {
+        (session_active && presenting && reliable).then_some(self.applied)
+    }
+
+    /// Only a confirmed "off" can justify a fixed wp_presentation period.
+    pub(super) fn confirmed_fixed(&self) -> bool {
+        !self.applied && !self.changing && !self.verify
+    }
+
+    /// The render loop owns the DRM transaction. A new policy can arrive
+    /// while the previous frame is queued, so never discard its readback.
+    pub(super) fn request(
+        &mut self,
+        current: &mut Option<bool>,
+        mode: VrrMode,
+        supported: bool,
+    ) -> Result<(), &'static str> {
+        let requested = mode.override_enabled();
+        // A driver can withdraw control after a failed non-modeset test.
+        // Still let the user remove an override carried into that state.
+        if !supported && (requested.is_some() || current.is_none()) {
+            return Err("VRR is unsupported on this output, or cannot change without a modeset");
+        }
+        let mismatch = !self.verify && self.attempt.is_some_and(|want| want != self.applied);
+        if requested != *current || self.rejected || mismatch {
+            self.attempt = None;
+            self.rejected = false;
+            *current = requested;
+        }
+        Ok(())
+    }
+
+    pub(super) fn control_status(
+        &self,
+        requested: Option<bool>,
+        supported: bool,
+        active: bool,
+    ) -> VrrControlStatus {
+        let state = if !supported {
+            VrrControlState::Unsupported
+        } else if !active {
+            VrrControlState::Inactive
+        } else if self.attempt.is_none() {
+            VrrControlState::AwaitingFrame
+        } else if self.rejected {
+            VrrControlState::Rejected
+        } else if self.changing {
+            VrrControlState::AwaitingFlip
+        } else if self.verify {
+            VrrControlState::AwaitingReadback
+        } else if self.attempt == Some(self.applied) {
+            VrrControlState::Confirmed
+        } else {
+            VrrControlState::Mismatch
+        };
+        VrrControlStatus {
+            mode: VrrMode::from_override(requested),
+            target_enabled: self.attempt,
+            state,
+        }
     }
 
     pub(super) fn should_attempt(&self, want: bool) -> bool {
@@ -33,6 +154,7 @@ impl VrrApplyRecord {
 
     pub(super) fn record(&mut self, want: bool, staged: bool) {
         self.attempt = Some(want);
+        self.rejected = !staged;
         if staged {
             self.changing = want != self.applied;
             self.verify |= self.changing;
@@ -43,6 +165,7 @@ impl VrrApplyRecord {
     /// different mode. Recheck after the first real commit in that mode.
     pub(super) fn new_mode(&mut self) {
         self.attempt = None;
+        self.rejected = false;
         self.verify = true;
     }
 
@@ -54,6 +177,7 @@ impl VrrApplyRecord {
             return None;
         }
         self.changing = false;
+        self.rejected = true;
         Some(self.applied)
     }
 
@@ -76,20 +200,144 @@ mod tests {
     use super::*;
 
     #[test]
+    fn losing_support_only_allows_withdrawing_smithays_retained_vrr_bit() {
+        for probe in [VrrProbe::FixedRate, VrrProbe::Unknown] {
+            for cached in [false, true] {
+                let mut cap = VrrCapability::new(VrrProbe::Switchable);
+                assert!(cap.reprobe(probe, cached));
+                assert_eq!(cap.fixed_rate(), probe == VrrProbe::FixedRate);
+                assert!(!cap.supported());
+                assert!(!cap.permits(true));
+                assert_eq!(cap.permits(false), cached);
+                cap.attempted(false);
+                assert!(!cap.permits(false));
+                assert!(!cap.reprobe(probe, cached));
+                assert!(!cap.permits(false));
+                assert!(cap.reprobe(VrrProbe::Switchable, false));
+                assert!(cap.permits(true));
+                assert!(cap.permits(false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_connector_probe_cannot_undo_a_real_modeset_verdict() {
+        let mut cap = VrrCapability::new(VrrProbe::Switchable);
+        cap.attempted(true);
+        assert!(!cap.reprobe(VrrProbe::Switchable, false));
+        assert!(!cap.permits(true));
+        assert!(cap.reprobe(VrrProbe::Unknown, false));
+        assert!(cap.reprobe(VrrProbe::Switchable, false));
+        assert!(!cap.permits(true));
+        assert!(!cap.fixed_rate());
+    }
+
+    #[test]
     fn vrr_only_counts_lit_outputs_owned_by_the_session() {
         let status = VrrApplyRecord::new(true);
-        assert!(status.active(true, true, true));
-        assert!(!status.active(false, true, true));
-        assert!(!status.active(true, false, true));
-        assert!(!status.active(true, true, false));
+        assert_eq!(status.observed(true, true, true), Some(true));
+        assert_eq!(status.observed(false, true, true), None);
+        assert_eq!(status.observed(true, false, true), None);
+        assert_eq!(status.observed(true, true, false), None);
         let fixed = VrrApplyRecord::new(false);
         for presenting in [true, false] {
             let statuses = [
-                fixed.active(true, true, true),
-                status.active(true, presenting, true),
+                fixed.observed(true, true, true).unwrap_or(false),
+                status.observed(true, presenting, true).unwrap_or(false),
             ];
             assert_eq!(statuses.into_iter().any(|active| active), presenting);
         }
+    }
+
+    #[test]
+    fn override_and_clear_while_flipping_keep_each_observation_on_its_frame() {
+        use VrrControlState::*;
+        let mut vrr = VrrApplyRecord::default();
+        let mut requested = None;
+        vrr.request(&mut requested, VrrMode::On, true).unwrap();
+        let status = vrr.control_status(requested, true, true);
+        assert_eq!(status.mode, VrrMode::On);
+        assert_eq!(status.state, AwaitingFrame);
+        assert_eq!(status.target_enabled, None);
+        vrr.record(true, true);
+        assert_eq!(
+            vrr.control_status(requested, true, true).state,
+            AwaitingFlip
+        );
+        assert_eq!(vrr.control_status(requested, true, false).state, Inactive);
+        vrr.request(&mut requested, VrrMode::Auto, true).unwrap();
+        assert_eq!(requested, None);
+        vrr.presented(false, || panic!("stale completion"));
+        assert!(!vrr.applied);
+        vrr.presented(true, || Some(true));
+        assert!(vrr.applied);
+        let status = vrr.control_status(requested, true, true);
+        assert_eq!(status.mode, VrrMode::Auto);
+        assert_eq!(status.state, AwaitingFrame);
+        assert!(vrr.should_attempt(false));
+        vrr.record(false, true);
+        vrr.presented(true, || None);
+        assert!(vrr.applied);
+        assert_eq!(
+            vrr.control_status(requested, true, true).state,
+            AwaitingReadback
+        );
+        vrr.presented(true, || Some(false));
+        assert_eq!(vrr.control_status(requested, true, true).state, Confirmed);
+        assert!(!vrr.applied);
+    }
+
+    #[test]
+    fn explicit_retry_rearms_rejections_and_mismatches_but_preserves_inflight_work() {
+        use VrrControlState::*;
+        let mut vrr = VrrApplyRecord::new(true);
+        let mut requested = None;
+        let retry = |vrr: &mut VrrApplyRecord, requested: &mut Option<bool>| {
+            vrr.request(requested, VrrMode::Off, true).unwrap();
+            assert_eq!(*requested, Some(false));
+            assert!(vrr.should_attempt(false));
+        };
+        retry(&mut vrr, &mut requested);
+        vrr.record(false, false);
+        assert!(!vrr.should_attempt(false));
+        assert_eq!(vrr.control_status(requested, true, true).state, Rejected);
+        retry(&mut vrr, &mut requested);
+        vrr.record(false, true);
+        assert_eq!(vrr.queue_rejected(true), Some(true));
+        assert_eq!(vrr.control_status(requested, true, true).state, Rejected);
+        retry(&mut vrr, &mut requested);
+        vrr.record(false, true);
+        vrr.request(&mut requested, VrrMode::Off, true).unwrap();
+        assert!(!vrr.should_attempt(false));
+        vrr.presented(true, || Some(true));
+        assert_eq!(vrr.control_status(requested, true, true).state, Mismatch);
+        retry(&mut vrr, &mut requested);
+        vrr.record(false, true);
+        vrr.presented(true, || Some(false));
+        assert_eq!(vrr.control_status(requested, true, true).state, Confirmed);
+        vrr.request(&mut requested, VrrMode::Off, true).unwrap();
+        assert!(!vrr.should_attempt(false));
+    }
+
+    #[test]
+    fn withdrawn_vrr_support_allows_only_removing_an_existing_override() {
+        let mut vrr = VrrApplyRecord::new(false);
+        let mut requested = None;
+        for mode in [VrrMode::Off, VrrMode::On, VrrMode::Auto] {
+            assert!(vrr.request(&mut requested, mode, false).is_err());
+            assert_eq!(requested, None);
+        }
+        vrr.request(&mut requested, VrrMode::On, true).unwrap();
+        vrr.record(true, false);
+        assert!(vrr.request(&mut requested, VrrMode::Off, false).is_err());
+        assert_eq!(requested, Some(true));
+        assert_eq!(
+            vrr.control_status(requested, false, true).state,
+            VrrControlState::Unsupported
+        );
+        vrr.request(&mut requested, VrrMode::Auto, false).unwrap();
+        assert_eq!(requested, None);
+        assert_eq!(vrr.observed(true, true, true), Some(false));
     }
 
     #[test]

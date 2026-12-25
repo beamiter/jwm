@@ -438,7 +438,7 @@ mod tests {
             .unwrap();
         assert!(
             teardown.find("cancel_routed_screenshots()").unwrap()
-                < teardown.find("registration_token.take()").unwrap()
+                < teardown.find("unregister_cards(").unwrap()
         );
         let kms = include_str!("udev_kms.rs");
         assert!(kms.contains("|| self.routed_screenshots.has_pending()"));

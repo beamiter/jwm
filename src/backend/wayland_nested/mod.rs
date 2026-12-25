@@ -142,9 +142,7 @@ pub(crate) fn send_frames(
     roots: &[WlSurface],
     visible: &HashSet<Weak<WlSurface>>,
 ) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO);
+    let now = crate::backend::wayland::state::frame_callback_time();
     let throttle = frame_interval(output);
     for root in roots {
         send_frames_surface_tree(root, output, now, throttle, |surface, states| {

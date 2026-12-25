@@ -41,6 +41,15 @@ bit and consumes the latest scene when free. It never holds an additional
 buffer or presentation callback for a skipped update. Replaying a deferred
 frame cannot dirty another head. New scene damage takes precedence.
 
+On a synchronous flip with a known fixed rate, the `wp_presentation`
+feedback carries the submitting output's period in nanoseconds. A 74.993 Hz
+output reports 13,334,577 ns and a 59.870 Hz output reports 16,702,856 ns.
+An asynchronous flip, a pending VRR readback or a mode change during the
+flip leaves the period unknown. The scheduler's retry interval never
+substitutes for missing mode information. Ordinary and resize-related
+`wl_surface.frame` callbacks use the same monotonic millisecond clock,
+including when outputs finish in a different order from submission.
+
 Session lock, recording, capture readback, the managed color path, HDR,
 pending color or VRR transitions, uncertain state and recovery restore the
 shared barrier. Page-flip events wake the loop, with a watchdog for missing
@@ -58,6 +67,42 @@ presentation timing output. The first is a pending flag. The other two count
 updates merged into an already deferred draw and draws resumed after a wait.
 They do not count monitor refreshes. Per-output timing remains necessary to
 judge smoothness and to detect starvation of the slower output.
+
+## Per-output VRR control
+
+In a Wayland DRM/KMS session, find the connector name and check
+`vrr.supported` first. Each command affects one output. Choose `on` to
+request VRR even on the desktop, `off` to keep a game at fixed refresh,
+or `auto` to release the override and follow `behavior.vrr_enabled` and
+fullscreen coverage again. The override is local to the running session.
+
+```sh
+jwm-tool wayland-status --json | jq '.wayland_status.outputs[] | {name, vrr}'
+jwm-tool msg set_vrr --args '{"output":"DP-1","mode":"on"}'
+jwm-tool msg set_vrr --args '{"output":"DP-1","mode":"off"}'
+jwm-tool msg set_vrr --args '{"output":"DP-1","mode":"auto"}'
+```
+
+The reply acknowledges the selected policy. Read `wayland-status --json`
+after a command to compare `vrr.current_enabled` with `vrr.control.mode`.
+The frame loop sets `control.target_enabled` when it evaluates that policy.
+The following values of `control.state` describe progress.
+
+| State | Meaning |
+| --- | --- |
+| `awaiting_frame` | The next frame will evaluate the policy. The target is still null. |
+| `awaiting_flip` | A change needs a matching page flip on this output. |
+| `awaiting_readback` | JWM still needs a reliable CRTC property read. A missed read waits for another flip. |
+| `confirmed` | The last observed value agrees with the evaluated target. |
+| `rejected`, `mismatch` | The driver refused a request or readback disagreed with the target. Reissuing the command permits one new attempt. |
+| `inactive`, `unsupported` | The output is inactive or uncertain, or it lacks usable VRR control. |
+
+An inactive VT, an unknown connector and a fixed-rate panel reject explicit
+toggles. If a driver withdraws control after a modeset-only test, `auto`
+can still clear an existing override. A command that arrives during an
+older flip preserves that flip's observation until the new policy takes
+effect. Layout changes use [output management](../output-layout.md#fixed-rate-outputs-and-wlr-randr)
+separately.
 
 ## Fullscreen and asynchronous flips
 
@@ -122,10 +167,12 @@ timestamp alone.
 
 On a confirmed fullscreen primary, a new buffer from the same native root
 can update that output without redrawing the desktop or submitting other
-heads. This requires stable SDR outputs, no pending presentations, capture,
-recording, additional damage or conflicting policy. The backend checks the
-live buffer and output again before queueing. It invalidates the retained
-desktop so the next capture or composited frame first repairs the image.
+heads. This requires stable SDR outputs, a free target and no capture,
+recording, deferred redraw, additional damage or conflicting policy. With
+mixed refresh enabled, a pending flip on a slower output outside the
+fullscreen window can continue independently. The backend checks the live
+buffer and output again before queueing. It invalidates the retained desktop
+so the next capture or composited frame first repairs the image.
 
 ### Reading the evidence
 
@@ -166,7 +213,8 @@ one output. A refusal followed by a normal flip never satisfies that check.
 | Observation | Interpretation |
 | --- | --- |
 | `async_flip_disabled` | User opt-in is off. |
-| `submission_cannot_request_async_flip` or `driver_cannot_flip_async` | Legacy submission or missing atomic driver capability. |
+| `submission_cannot_request_async_flip` | Legacy KMS or a cross-device frame that must be composited. |
+| `driver_cannot_flip_async` | The local atomic driver lacks async flip support. |
 | `no_client_asked_to_tear` or `no_matching_primary` | No committed hint on the covering client, or no matching primary after plane assignment. |
 | `composited_frame_required`, `color_delivery_retry_pending`, `vrr_change_pending`, `modeset_commit_pending`, `plane_state_changed` | This frame needs a normal submission. |
 | `frame_not_submitted` or `submission_deferred` | No accepted immediate async request for this frame. |

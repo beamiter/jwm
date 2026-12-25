@@ -287,8 +287,22 @@ pub fn build_gamma_lut_delivery(
     plan: OutputToneMapPlan,
     size: usize,
 ) -> Vec<DrmColorLut> {
+    // A one-dimensional LUT can represent only the neutral axis of the
+    // HLG OOTF. Actual HDR delivery always uses the RGB software path.
+    let gamma = if plan.policy == ToneMapPolicy::HdrShoulder {
+        1.0 + plan.hlg_inverse_ootf_exponent()
+    } else {
+        1.0 / HLG_REFERENCE_GAMMA
+    };
     build_gamma_lut_from(
-        &mut |linear| tf.forward(plan.map_to_output_scale(linear)),
+        &mut |linear| {
+            let scaled = plan.map_to_output_scale(linear);
+            if tf == TransferKind::Hlg {
+                tf.forward(scaled.powf(gamma))
+            } else {
+                tf.forward(scaled)
+            }
+        },
         size,
     )
 }
@@ -382,9 +396,8 @@ fn hlg_forward(l: f32) -> f32 {
 // The working space's absolute anchor and the delivery-stage remapping. The
 // ingress rescale lives in `ColorTransform::build_to_linear_srgb`; the
 // delivery side is `OutputToneMapPlan` carried by every `OutputColorRegion`.
-// HDR enable stays fail-closed until the KMS atomic commit chain validates a
-// full 10-bit scanout path, so every reachable output still targets an SDR
-// transfer today.
+// Only a staged HDR profile selects panel-specific delivery. The canonical
+// scanout LUT and the sRGB fallback have no panel-dependent stage.
 
 /// SMPTE ST 2084 absolute range: PQ-encoded 1.0 is defined as 10 000 cd/m².
 pub const PQ_MAX_LUMINANCE_NITS: f32 = 10_000.0;
@@ -394,6 +407,7 @@ pub const PQ_MAX_LUMINANCE_NITS: f32 = 10_000.0;
 /// 1 000 cd/m² is the fixed reference-system anchor used whenever an absolute
 /// scale is needed (e.g. placing HLG content into the working space).
 pub const HLG_NOMINAL_PEAK_NITS: f32 = 1_000.0;
+const HLG_REFERENCE_GAMMA: f32 = 1.2;
 
 /// Convert an absolute luminance (cd/m²) into working-space linear units
 /// (1.0 = [`SDR_REFERENCE_WHITE_NITS`]).
@@ -418,16 +432,20 @@ pub fn pq_encode_nits(nits: f32) -> f32 {
     pq_forward((nits / PQ_MAX_LUMINANCE_NITS).clamp(0.0, 1.0))
 }
 
-/// HLG decode on the BT.2100 reference system: encoded 0..1 → cd/m² at the
-/// nominal peak. Real displays rescale the result via their own OOTF.
+/// Neutral HLG signal on the nominal BT.2100 display, including the OOTF.
+/// For coloured input the shader uses relative luminance for the shared gain.
 pub fn hlg_decode_nits(encoded: f32) -> f32 {
-    hlg_inverse(encoded.clamp(0.0, 1.0)) * HLG_NOMINAL_PEAK_NITS
+    hlg_inverse(encoded.clamp(0.0, 1.0)).powf(HLG_REFERENCE_GAMMA) * HLG_NOMINAL_PEAK_NITS
 }
 
 /// HLG encode on the BT.2100 reference system: cd/m² → encoded 0..1, clamped
 /// to the nominal range. Inverse of [`hlg_decode_nits`].
 pub fn hlg_encode_nits(nits: f32) -> f32 {
-    hlg_forward((nits / HLG_NOMINAL_PEAK_NITS).clamp(0.0, 1.0))
+    hlg_forward(
+        (nits / HLG_NOMINAL_PEAK_NITS)
+            .clamp(0.0, 1.0)
+            .powf(1.0 / HLG_REFERENCE_GAMMA),
+    )
 }
 
 /// Scale factor re-anchoring a decoded source value into working-space linear.
@@ -448,15 +466,9 @@ pub fn working_space_scale(tf: TransferKind) -> f32 {
 
 /// Tone-mapping policy between content and output dynamic ranges, expressed in
 /// working-space linear units: 1.0 is the SDR reference white on both sides
-/// and HDR headroom is values above 1.0. Mapping is defined per component
-/// (R/G/B independently), keeping primaries and hue untouched.
-///
-/// The selection decision belongs to the per-output delivery plan: source
-/// peaks are the per-frame aggregation of the committed surface image
-/// descriptions visible on that output, the output's peak follows from its
-/// transfer function via [`working_space_scale`], and
-/// [`ToneMapPolicy::for_peaks`] picks the default. `OutputToneMapPlan`
-/// carries the selected pair to the encode shader and the LUT bake.
+/// and HDR headroom is values above 1.0. SDR policies act per channel.
+/// Software HDR delivery scales the full RGB triplet by a shared gain to
+/// preserve chromaticity on highlights inside the target gamut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToneMapPolicy {
     /// Reference-white mapping for content that fits the target range (the
@@ -474,6 +486,9 @@ pub enum ToneMapPolicy {
     /// for preserved highlight gradation; the alternative for HDR→SDR when
     /// clipping is judged too harsh.
     ReinhardShoulder,
+    /// Preserve reference white, compress the headroom above it and bound
+    /// the largest linear component to the staged physical output peak.
+    HdrShoulder,
 }
 
 impl ToneMapPolicy {
@@ -499,6 +514,7 @@ impl ToneMapPolicy {
             Self::ReferenceWhite => 0,
             Self::Clip => 1,
             Self::ReinhardShoulder => 2,
+            Self::HdrShoulder => 3,
         }
     }
 
@@ -511,6 +527,7 @@ impl ToneMapPolicy {
             Self::ReferenceWhite => x,
             Self::Clip => x.clamp(0.0, target_peak.max(0.0)),
             Self::ReinhardShoulder => reinhard_shoulder(x, source_peak, target_peak),
+            Self::HdrShoulder => hdr_shoulder(x, source_peak, target_peak),
         }
     }
 }
@@ -531,24 +548,31 @@ fn reinhard_shoulder(x: f32, source_peak: f32, target_peak: f32) -> f32 {
     (y * target_peak).clamp(0.0, target_peak)
 }
 
-/// Per-output delivery tone-map plan: the selected policy plus both peaks in
-/// working-space linear units (1.0 = [`SDR_REFERENCE_WHITE_NITS`] on both
-/// sides). Every [`OutputColorRegion`] carries one to the scene-linear encode
-/// pass, and the hardware delivery LUT bake derives from the same fields, so
-/// shader uniforms, LUT curves, and CPU test oracles all share this single
-/// selection point.
-///
-/// The target peak doubles as the delivery rescale divisor: after the policy
-/// remap, working values are divided by it to re-anchor onto the output
-/// transfer's native normalized scale (where 1.0 is display white for SDR
-/// curves, 10 000 cd/m² for PQ, the nominal peak for HLG) before the OETF.
+/// Apply a rational shoulder above diffuse white. In the compressed region
+/// y = x / (1 + x * (1 / dst - 1 / src)), where x, src and dst are excess
+/// above white. This preserves unit slope at the knee and maps src to dst.
+/// A panel below reference white cannot retain it, so limit to its peak.
+fn hdr_shoulder(value: f32, source: f32, target: f32) -> f32 {
+    if value <= 1.0 || target <= 1.0 || source <= target {
+        return value.clamp(0.0, target);
+    }
+    let x = value - 1.0;
+    let curvature = 1.0 / (target - 1.0) - 1.0 / (source - 1.0);
+    (1.0 + x / (1.0 + x * curvature)).min(target)
+}
+
+/// Per-output delivery plan. The physical luminance limit and transfer
+/// normalization are deliberately independent. PQ always encodes 10,000
+/// cd/m² as 1.0, even when a panel can display only 600 cd/m².
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputToneMapPlan {
     pub policy: ToneMapPolicy,
     /// Aggregated source peak of the surfaces visible on the output.
     pub source_peak_working: f32,
-    /// The output's own peak, `working_space_scale(output_tf)`.
+    /// The physical limit of the target, in units of reference white.
     pub target_peak_working: f32,
+    /// Working luminance corresponding to code value 1.0.
+    pub transfer_scale_working: f32,
 }
 
 impl OutputToneMapPlan {
@@ -560,6 +584,7 @@ impl OutputToneMapPlan {
         policy: ToneMapPolicy::ReferenceWhite,
         source_peak_working: 1.0,
         target_peak_working: 1.0,
+        transfer_scale_working: 1.0,
     };
 
     /// Select the delivery plan for one output from the aggregated source
@@ -570,26 +595,93 @@ impl OutputToneMapPlan {
             policy: ToneMapPolicy::for_peaks(source_peak_working, target_peak_working),
             source_peak_working,
             target_peak_working,
+            transfer_scale_working: target_peak_working,
         }
     }
 
-    /// Map one working-space linear component per this plan and re-anchor it
-    /// onto the output transfer's native scale. The result feeds
-    /// `TransferKind::forward`. A non-positive target (only constructible by
-    /// hand; `for_output` targets are always ≥ 1.0) falls back to the unit
-    /// divisor, mirroring the shader's unset-uniform legacy behavior. The
-    /// `IDENTITY` plan is a bitwise no-op: `ReferenceWhite` returns `x` and
-    /// `x / 1.0 == x` exactly in IEEE-754, which keeps every SDR delivery
-    /// route pixel-identical to the pre-tone-map pipeline.
+    /// Use the *staged* frame's rounded peak. PQ has an absolute scale, HLG
+    /// is relative to its display, and SDR ignores HDR metadata altogether.
+    pub fn for_panel(
+        source_peak_working: f32,
+        output_tf: TransferKind,
+        peak_nits: Option<f32>,
+    ) -> Self {
+        let Some(peak) = peak_nits else {
+            return Self::for_output(source_peak_working, output_tf);
+        };
+        // An asserted HLG profile still needs inverse OOTF when both the
+        // EDID and the configured fallback leave luminance unspecified.
+        let target = if peak.is_finite() && peak >= 1.0 {
+            let limit = if output_tf == TransferKind::St2084Pq {
+                peak.min(PQ_MAX_LUMINANCE_NITS)
+            } else {
+                peak
+            };
+            nits_to_working_linear(limit)
+        } else {
+            working_space_scale(output_tf)
+        };
+        let scale = match output_tf {
+            TransferKind::St2084Pq => working_space_scale(output_tf),
+            TransferKind::Hlg => target,
+            _ => return Self::for_output(source_peak_working, output_tf),
+        };
+        Self {
+            policy: ToneMapPolicy::HdrShoulder,
+            source_peak_working,
+            target_peak_working: target,
+            transfer_scale_working: scale,
+        }
+    }
+
+    /// BT.2100 inverse HLG OOTF uses the display luminance raised to
+    /// 1/gamma - 1. Evaluate gamma once per region, limiting the logarithmic
+    /// approximation to its recommended 400–2,000 cd/m² range.
+    pub fn hlg_inverse_ootf_exponent(&self) -> f32 {
+        if self.policy != ToneMapPolicy::HdrShoulder {
+            return 0.0;
+        }
+        let peak = working_linear_to_nits(self.target_peak_working).clamp(400.0, 2000.0);
+        let gamma = HLG_REFERENCE_GAMMA + 0.42 * (peak / HLG_NOMINAL_PEAK_NITS).log10();
+        gamma.recip() - 1.0
+    }
+
+    /// Scalar mapping for the canonical hardware LUT and neutral ramp.
+    /// Panel-specific RGB delivery uses `map_rgb_to_output_scale` instead.
     pub fn map_to_output_scale(&self, x: f32) -> f32 {
-        let target = if self.target_peak_working > 0.0 {
-            self.target_peak_working
+        let scale = if self.transfer_scale_working > 0.0 {
+            self.transfer_scale_working
         } else {
             1.0
         };
         self.policy
-            .map_working_linear(x, self.source_peak_working, target)
-            / target
+            .map_working_linear(x, self.source_peak_working, self.target_peak_working)
+            / scale
+    }
+
+    /// CPU reference for the software delivery shader, after the gamut
+    /// transform and before the OETF. HDR outputs use BT.2020 primaries.
+    #[cfg(test)]
+    pub fn map_rgb_to_output_scale(&self, rgb: [f32; 3], tf: TransferKind) -> [f32; 3] {
+        if self.policy != ToneMapPolicy::HdrShoulder {
+            return rgb.map(|x| self.map_to_output_scale(x));
+        }
+        let peak = rgb.into_iter().fold(0.0_f32, f32::max);
+        if peak <= 0.0 {
+            return [0.0; 3];
+        }
+        let gain = self.map_to_output_scale(peak) / peak;
+        let display = rgb.map(|x| x.max(0.0) * gain);
+        if tf == TransferKind::Hlg {
+            let y = 0.2627 * display[0] + 0.6780 * display[1] + 0.0593 * display[2];
+            let factor = y.max(1e-12).powf(self.hlg_inverse_ootf_exponent());
+            // Inverting the OOTF can push saturated highlights outside the
+            // HLG signal cube. Bound the triplet with a common gain.
+            let gain = factor.min(display.into_iter().fold(0.0_f32, f32::max).recip());
+            display.map(|x| x * gain)
+        } else {
+            display
+        }
     }
 }
 
@@ -623,7 +715,7 @@ pub struct ColorTransform {
 /// are stored as `i32` so validation can reject malformed/non-positive KMS
 /// geometry before any GLES unsigned conversion occurs. `tone_map` is the
 /// delivery tone-map plan applied between the gamut matrix and the output
-/// OETF (per-channel nonlinear, so it cannot fold into the matrix).
+/// OETF (nonlinear, so it cannot fold into the matrix).
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutputColorRegion {
     pub rect: [i32; 4],
@@ -1703,10 +1795,10 @@ mod tests {
     #[test]
     fn hlg_nits_known_point_and_round_trips() {
         // BT.2100 reference system: encoded 1.0 ↔ the 1000 cd/m² nominal peak;
-        // encoded 0.75 ↔ linear 0.265 → 265 cd/m².
+        // encoded 0.75 ↔ scene 0.265 ↔ display 0.265^1.2 ≈ 203 cd/m².
         assert!(approx_eq(hlg_decode_nits(1.0), 1_000.0, 1e-2));
         assert!(approx_eq(hlg_decode_nits(0.0), 0.0, 1e-6));
-        assert!(approx_eq(hlg_decode_nits(0.75), 265.0, 1.0));
+        assert!(approx_eq(hlg_decode_nits(0.75), 203.0, 1.0));
         for &nits in &[0.0_f32, 1.0, 100.0, 203.0, 500.0, 1_000.0] {
             let r = hlg_decode_nits(hlg_encode_nits(nits));
             assert!(
@@ -1784,6 +1876,7 @@ mod tests {
         assert_eq!(ToneMapPolicy::ReferenceWhite.shader_id(), 0);
         assert_eq!(ToneMapPolicy::Clip.shader_id(), 1);
         assert_eq!(ToneMapPolicy::ReinhardShoulder.shader_id(), 2);
+        assert_eq!(ToneMapPolicy::HdrShoulder.shader_id(), 3);
     }
 
     #[test]
@@ -1848,8 +1941,87 @@ mod tests {
             policy: ToneMapPolicy::ReferenceWhite,
             source_peak_working: 1.0,
             target_peak_working: 0.0,
+            transfer_scale_working: 0.0,
         };
         assert_eq!(degenerate.map_to_output_scale(0.25), 0.25);
+    }
+
+    #[test]
+    fn panel_shoulder_bounds_pq_highlights_without_rescaling_reference_white() {
+        let source = working_space_scale(TransferKind::St2084Pq);
+        for peak in [100.0, 203.0, 204.0, 600.0, 1000.0, 4000.0, 10_000.0] {
+            let plan = OutputToneMapPlan::for_panel(source, TransferKind::St2084Pq, Some(peak));
+            let nits = |x| plan.map_to_output_scale(x) * PQ_MAX_LUMINANCE_NITS;
+            assert!(approx_eq(
+                nits(1.0),
+                peak.min(SDR_REFERENCE_WHITE_NITS),
+                0.001
+            ));
+            assert!(approx_eq(nits(source), peak, 0.002));
+            assert!(approx_eq(nits(source * 2.0), peak, 0.002));
+            let mut last = 0.0;
+            for i in 0..=1024 {
+                let value = nits(source * i as f32 / 1024.0);
+                assert!(value >= last - 0.001 && value <= peak + 0.001);
+                last = value;
+            }
+            if peak > SDR_REFERENCE_WHITE_NITS {
+                assert!(nits(2.0) > nits(1.0) && nits(2.0) < nits(4.0));
+            }
+            let [r, g, b] = plan.map_rgb_to_output_scale([12.0, 3.0, 1.5], TransferKind::St2084Pq);
+            assert!(approx_eq(r / g, 4.0, 1e-5) && approx_eq(g / b, 2.0, 1e-5));
+        }
+    }
+
+    #[test]
+    fn panel_shoulder_only_affects_a_staged_hdr_transfer() {
+        for tf in [TransferKind::St2084Pq, TransferKind::Hlg] {
+            assert_eq!(
+                OutputToneMapPlan::for_panel(4.0, tf, None),
+                OutputToneMapPlan::for_output(4.0, tf)
+            );
+            let nominal = working_linear_to_nits(working_space_scale(tf));
+            for peak in [0.0, f32::INFINITY, f32::NAN] {
+                assert_eq!(
+                    OutputToneMapPlan::for_panel(4.0, tf, Some(peak)),
+                    OutputToneMapPlan::for_panel(4.0, tf, Some(nominal))
+                );
+            }
+        }
+        assert_eq!(
+            OutputToneMapPlan::for_panel(1.0, TransferKind::Srgb, Some(600.0)),
+            OutputToneMapPlan::IDENTITY
+        );
+        let pq = OutputToneMapPlan::for_panel(2.0, TransferKind::St2084Pq, Some(600.0));
+        assert!(approx_eq(
+            pq.map_to_output_scale(2.0),
+            406.0 / 10_000.0,
+            1e-6
+        ));
+    }
+
+    #[test]
+    fn hlg_panel_uses_relative_peak_and_luminance_dependent_system_gamma() {
+        let tf = TransferKind::Hlg;
+        for peak in [400.0, 600.0, 1000.0, 2000.0] {
+            let plan = OutputToneMapPlan::for_panel(working_space_scale(tf), tf, Some(peak));
+            let white = plan.map_rgb_to_output_scale([1.0; 3], tf);
+            let gamma = 1.2 + 0.42 * (peak / 1000.0).log10();
+            assert!(approx_eq(white[0].powf(gamma) * peak, 203.0, 0.001));
+            let peak_input = plan.source_peak_working.max(plan.target_peak_working);
+            let peak_rgb = plan.map_rgb_to_output_scale([peak_input; 3], tf);
+            assert!(approx_eq(peak_rgb[0], 1.0, 1e-6));
+            assert_eq!(plan.map_rgb_to_output_scale([0.0; 3], tf), [0.0; 3]);
+            let color = plan.map_rgb_to_output_scale([0.5, 0.25, 0.125], tf);
+            let y = 0.2627 * color[0] + 0.678 * color[1] + 0.0593 * color[2];
+            for (c, reference) in color.into_iter().zip([0.5, 0.25, 0.125]) {
+                assert!(approx_eq(
+                    c * y.powf(gamma - 1.0) * peak,
+                    reference * 203.0,
+                    0.001
+                ));
+            }
+        }
     }
 
     #[test]
@@ -2086,6 +2258,7 @@ mod tests {
             policy: ToneMapPolicy::ReinhardShoulder,
             source_peak_working: source_peak,
             target_peak_working: 1.0,
+            transfer_scale_working: 1.0,
         };
         let lut = build_gamma_lut_delivery(TransferKind::Srgb, plan, 1024);
         assert_eq!(lut[0].red, 0);

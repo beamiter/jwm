@@ -53,8 +53,8 @@ const COLOR_MANAGER_VERSION: u32 = 1;
 /// linear-sRGB working space there (rather than at the scRGB convention of
 /// 80 cd/m²) keeps SDR content unchanged — decoded SDR curves already produce
 /// 1.0 at white — while giving PQ/HLG decodes a fixed absolute scale, and it
-/// matches the `reference_lum = 203` this compositor already advertises for
-/// HDR-signalled outputs via `color_policy::params_from_edid`. The per
+/// matches the HDR reference white in `color_policy::params_from_edid`
+/// when the panel can reach that luminance. The per
 /// transfer-function scale factors and tone-map policy that consume this
 /// anchor live in `color_pipeline`.
 pub(crate) const SDR_REFERENCE_WHITE_NITS: f32 = 203.0;

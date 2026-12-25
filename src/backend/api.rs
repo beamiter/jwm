@@ -361,12 +361,63 @@ mod output_placement_tests {
     }
 }
 
+/// Runtime policy for a single connector. Only Auto follows fullscreen content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VrrMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl VrrMode {
+    pub const fn from_override(enabled: Option<bool>) -> Self {
+        match enabled {
+            None => Self::Auto,
+            Some(true) => Self::On,
+            Some(false) => Self::Off,
+        }
+    }
+
+    pub const fn override_enabled(self) -> Option<bool> {
+        match self {
+            Self::Auto => None,
+            Self::On => Some(true),
+            Self::Off => Some(false),
+        }
+    }
+}
+
+/// The status of the policy transaction, distinct from the observed CRTC value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VrrControlState {
+    Unsupported,
+    Inactive,
+    AwaitingFrame,
+    AwaitingFlip,
+    AwaitingReadback,
+    Confirmed,
+    Rejected,
+    Mismatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct VrrControlStatus {
+    pub mode: VrrMode,
+    /// The most recent target evaluated by the frame loop for this request.
+    pub target_enabled: Option<bool>,
+    pub state: VrrControlState,
+}
+
 #[derive(Clone, Debug)]
 pub struct VrrCapabilities {
     pub supported: bool,
     pub current_enabled: bool,
     pub min_refresh_hz: u32,
     pub max_refresh_hz: u32,
+    /// Absent when another display server owns the CRTC.
+    pub control: Option<VrrControlStatus>,
 }
 
 /// Per-CRTC KMS color pipeline capabilities. A `_size` of 0 indicates the LUT
@@ -513,9 +564,24 @@ pub struct DirectScanoutStatus {
     pub kms_outputs: Vec<DirectScanoutOutputStatus>,
 }
 
+/// Allocation strategy for new compositor buffers on this DRM card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanoutBufferPath {
+    Local,
+    Prime,
+    CpuCopy,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PresentationTimingOutputStatus {
     pub output_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanout_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanout_buffer_path: Option<ScanoutBufferPath>,
     /// Changes on topology replacement, including reuse of a connector name.
     #[serde(default)]
     pub output_generation: u64,
@@ -5061,8 +5127,15 @@ pub trait DisplayControl: Send {
     fn query_kms_color_pipeline_caps(&self, _output: OutputId) -> Option<KmsColorPipelineCaps> {
         None
     }
-    fn set_vrr_enabled(&mut self, _output: OutputId, _enabled: bool) -> Result<(), BackendError> {
-        Ok(())
+    fn set_vrr_enabled(&mut self, output: OutputId, enabled: bool) -> Result<(), BackendError> {
+        self.set_vrr_mode(output, VrrMode::from_override(Some(enabled)))
+    }
+    /// Acknowledges the requested policy. The actual setting is observable
+    /// separately through `query_vrr_capabilities` after presentation.
+    fn set_vrr_mode(&mut self, _output: OutputId, _mode: VrrMode) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(
+            "per-output VRR control requires the Wayland KMS backend",
+        ))
     }
     fn set_hdr_metadata(&mut self, _output: OutputId, _enabled: bool) -> Result<(), BackendError> {
         Err(BackendError::Unsupported(

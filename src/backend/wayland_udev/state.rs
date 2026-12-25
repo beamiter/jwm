@@ -13,6 +13,13 @@ use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 
+/// One monotonic clock for ordinary and compensating wl_surface.frame
+/// callbacks. Use dispatch time because CRTCs can finish out of order.
+pub(crate) fn frame_callback_time() -> Duration {
+    use smithay::utils::{Clock, Monotonic};
+    Clock::<Monotonic>::new().now().into()
+}
+
 /// Match Smithay's ordinary frame callback timestamps: low 32 bits of the
 /// millisecond clock, wrapping naturally every 2^32 ms rather than freezing.
 fn frame_callback_timestamp(time: Duration) -> u32 {
@@ -200,20 +207,7 @@ pub struct JwmClientState {
     pub security_context: Option<smithay::wayland::security_context::SecurityContext>,
 }
 
-/// Deferred ack for wlr-output-management Apply requests. The udev backend
-/// invokes the callback with `true` after a successful modeset and `false`
-/// otherwise, so the wlr-output-configuration resource is acked only after
-/// the actual outcome is known. FIFO with respect to the matching
-/// `BackendEvent::OutputConfigure` entries in `pending_events`.
-pub struct PendingOutputAck {
-    pub on_complete: Box<dyn FnOnce(bool) + Send>,
-}
-
-impl std::fmt::Debug for PendingOutputAck {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PendingOutputAck")
-    }
-}
+pub use crate::backend::wayland_udev::output_management::PendingOutputAck;
 
 /// Whether `client` connected through a wp_security_context listener
 /// (Flatpak and other sandboxes). Clients with other client data, such as
@@ -4864,11 +4858,7 @@ impl JwmWaylandState {
     }
 
     fn send_surface_frame_callbacks_now(&mut self, surface: &WlSurface) {
-        let now = frame_callback_timestamp(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or(Duration::ZERO),
-        );
+        let now = frame_callback_timestamp(frame_callback_time());
 
         with_surface_tree_downward(
             surface,
@@ -8763,11 +8753,8 @@ mod protocol_hardening_tests {
         client.events();
         let surface = client.surface(&server, surface_id);
         let current_time = || {
-            frame_callback_timestamp(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap(),
-            )
+            use smithay::utils::{Clock, Monotonic};
+            frame_callback_timestamp(Clock::<Monotonic>::new().now().into())
         };
         let before = current_time();
         server.state.send_surface_frame_callbacks_now(&surface);

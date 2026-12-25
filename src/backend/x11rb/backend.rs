@@ -1204,6 +1204,7 @@ impl DisplayControl for X11rbBackend {
                 current_enabled: false,
                 min_refresh_hz: config.behavior().vrr_min_fps,
                 max_refresh_hz: config.behavior().vrr_max_fps,
+                control: None,
             })
     }
     fn set_vrr_enabled(

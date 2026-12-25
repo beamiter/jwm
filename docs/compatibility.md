@@ -19,9 +19,9 @@ workspace previews using the desktop's shared panel layout and hit targets.
 They also run the same window-policy smoke scenario as the X11 hosts. For
 physical monitor changes with wlr-output-management, use DRM/KMS.
 
-The native Wayland session drives one DRM card at a time. See
+The native Wayland session supports displays on multiple DRM cards. See
 [output layout](output-layout.md#connecting-and-disconnecting-displays)
-for card selection, hotplug and scaling behavior.
+for card selection, cross-device copy costs, SDR limits, hotplug and scaling.
 
 The experimental `wayland-x11` backend refuses new `ext-session-lock-v1`
 requests with `finished`. Its pinned Smithay host backend exposes only the
@@ -256,7 +256,11 @@ they do depends on the backend:
   setting is retried only when the request, mode or output lifetime changes.
 
   `get_wayland_status` reports `outputs[].vrr.supported` using the same
-  capability check. After a change, JWM waits for a matching page flip on
+  capability check. Connector discovery rechecks retained heads, including
+  on VT return. Disabling Adaptive Sync in the monitor's menu can change
+  this capability without changing its name or mode list. If the driver
+  previously accepted VRR, JWM requests that it switch off on the next
+  eligible frame. After a change, JWM waits for a matching page flip on
   that output and reads back the CRTC's `VRR_ENABLED` property. This value
   drives `current_enabled`, `render_decisions.vrr`, the HUD and the
   wlr-output-management adaptive sync state. A missing read keeps the last
@@ -269,8 +273,13 @@ they do depends on the backend:
   They do not measure the panel's refresh range. Neither the class list
   nor these bounds determines whether a fullscreen window requests VRR.
 
-  JWM exposes no manual IPC toggle. wlr-output-management reports the
-  applied adaptive sync state. A layout client should leave adaptive sync
+  For a runtime override on one output, use [`set_vrr`](wayland/frame-pacing.md#per-output-vrr-control).
+  The modes are `on`, `off` and `auto`. The last one restores the fullscreen
+  policy. The command acknowledges the request. Check `outputs[].vrr.control`
+  for progress and `current_enabled` for the last observed setting.
+
+  wlr-output-management reports the applied adaptive sync state.
+  A layout client should leave adaptive sync
   unset. JWM accepts an explicit disabled value only as a no-op on a
   confirmed fixed-rate connector. An explicit enable fails validation.
 
@@ -281,7 +290,8 @@ they do depends on the backend:
   same eligible fullscreen surface. `jwm-tool msg get_tearing_hints` and
   `render_decisions.tearing` distinguish client demand, blockers and accepted
   async submissions. `submission_cannot_request_async_flip` applies to legacy
-  KMS. Driver refusals and synchronous retries are reported separately.
+  KMS and cross-device composition. Driver refusals and synchronous retries
+  are reported separately.
 
   `wayland_mixed_refresh` (default false) lets a ready fast output advance
   while slower outputs coalesce redraws. Both controls and the per-output

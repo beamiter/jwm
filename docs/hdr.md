@@ -48,7 +48,7 @@ could ever honour, answer `Ok` to `set_hdr_metadata`, and count towards
 
 | Reason | Meaning |
 | --- | --- |
-| `scanout_chain_*` | The 10-bit format / plane / CRTC-stage / connector-property chain is incomplete. Five variants name which link; a sixth, `scanout_chain_cross_device`, exists for a multi-GPU delivery path that does not exist yet and is never reported today. |
+| `scanout_chain_*` | JWM first checks whether the render card drives this output. A secondary card uses 8-bit SDR composition and reports `scanout_chain_cross_device`. On the render card JWM checks framebuffer depth, primary plane format, CRTC colour stages, BT.2020 connector colour space and HDR metadata support in that order. The first missing link determines the reason. |
 | `edid_lacks_hdr_profile` | The panel's EDID advertises neither PQ nor HLG, so there is no CTA-861.3 blob that would describe it. |
 | `connector_commit_rejected` | The driver rejected the HDR assertion. JWM drops the request and needs a fresh enable to retry. A temporary loss of DRM master or a busy CRTC leaves the request pending. If a combined VRR and colour change fails, JWM first tries to restore the previous VRR setting and retry the colour change. |
 | `advanced_color_management_disabled` | Clients are being told this output is exact sRGB. |
@@ -64,7 +64,7 @@ could ever honour, answer `Ok` to `set_hdr_metadata`, and count towards
 | `no_software_delivery_region` | No software delivery region covers this output this frame, so nothing applies its transfer function. A layout the planner can *never* cover reports `software_region_topology_unsupported` above instead. |
 
 ```sh
-jwm-tool wayland-status --json | jq '.color_management.session_policy.hdr_enable_refusals'
+jwm-tool wayland-status --json | jq '.wayland_status.color_management.session_policy.hdr_enable_refusals'
 ```
 
 ### An HDR request steers the delivery route
@@ -89,6 +89,37 @@ would be refused forever on exactly the hardware capable of HDR.
 `hardware_lut_route_clips_hdr_headroom` therefore stays as a backstop rather
 than the normal answer. Removing the trade-off entirely needs an FP16 scanout
 framebuffer and a wider LUT key.
+
+## Per-output luminance
+
+The software encoder takes each panel's peak from the HDR profile staged
+for that frame. Two displays showing the same scene can have different
+highlight curves. A change to the peak alone invalidates the old region
+plan, even when the transfer function and gamut matrix stay the same.
+
+The compositor uses 203 cd/m² as diffuse white. If the source range
+exceeds the panel's range, a smooth shoulder compresses highlights above
+white. It maps the source peak to the panel peak and scales all three
+linear RGB channels together to preserve in-gamut colour ratios. A panel
+below 203 cd/m² clips at its own peak and advertises that lower reference
+white. The SDR fallback and canonical sRGB capture keep their existing
+conversion.
+
+* **PQ** uses an absolute scale. A 600 cd/m² panel receives 600 cd/m² at
+  its peak, about 0.696 of the ST 2084 signal range. Reference white
+  remains about 0.581. The effective PQ profile is bounded at 10,000 cd/m².
+* **HLG** is display-relative. JWM converts described input to display
+  light using the nominal BT.2100 system gamma of 1.2 at 1,000 cd/m².
+  A neutral signal of 0.75 corresponds to about 203 cd/m². At delivery,
+  the encoder applies the inverse display transform using BT.2020
+  luminance and the destination peak. The system gamma calculation
+  uses the 400–2,000 cd/m² interval and holds the nearest endpoint
+  outside that range.
+
+If neither the EDID nor the configured fallback specifies a positive peak,
+the connector retains its unknown luminance. The software encoder uses
+the nominal scale for that transfer, 10,000 cd/m² for PQ or 1,000 cd/m²
+for HLG.
 
 ## Withdrawal is automatic
 
@@ -141,7 +172,7 @@ panel identity. A different monitor on a reused connector starts in SDR.
 
 ```sh
 jwm-tool msg get_hdr_status
-jwm-tool wayland-status --json | jq '.color_delivery, .render_decisions.hdr'
+jwm-tool wayland-status --json | jq '.wayland_status | .color_delivery, .render_decisions.hdr'
 ```
 
 Use `color_delivery.outputs[].last_success` to verify presentation. The
@@ -181,9 +212,10 @@ is null. A reactivated output needs a fresh confirmed frame.
   interpretation of CTA-861.3 metadata or driver support for a physical chain.
 - The [optional asynchronous flip path](wayland/frame-pacing.md) requires
   a stable direct primary. HDR frames use synchronous composition.
-- The software encoder uses the standard 10,000 cd/m² PQ scale. A change
-  to the peak in the static metadata does not recalibrate the tone curve
-  for that individual panel.
+- The source peak is estimated from the transfer functions of visible
+  windows on each output. JWM does not measure individual pixel peaks,
+  ambient light or the display's own dynamic tone mapping. These curves
+  cannot replace calibration of a physical display.
 - The local-only capture cues use an FP16 scratch copy and a second output
   delivery after capture. This preserves capture exclusion and keeps the
   persistent linear scene clean, at the cost of one extra copy/conversion on

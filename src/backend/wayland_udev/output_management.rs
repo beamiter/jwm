@@ -45,7 +45,7 @@ static SERIAL_COUNTER: AtomicU32 = AtomicU32::new(1);
 /// missing or failed probe must never be treated as proof of a fixed rate.
 /// The data belongs to this Smithay Output and expires on a KMS rebuild.
 struct OutputAdaptiveSync {
-    fixed_rate: bool,
+    fixed_rate: AtomicBool,
     enabled: AtomicBool,
 }
 
@@ -54,9 +54,18 @@ pub(crate) fn init_adaptive_sync(output: &Output, fixed_rate: bool, enabled: boo
     output
         .user_data()
         .insert_if_missing_threadsafe(|| OutputAdaptiveSync {
-            fixed_rate: fixed_rate && !enabled,
+            fixed_rate: AtomicBool::new(fixed_rate),
             enabled: AtomicBool::new(enabled),
         });
+}
+
+/// A new probe changes Test/Apply eligibility, never the published value.
+/// The latter still belongs to the matching flip and CRTC readback.
+#[cfg(any(test, feature = "backend-wayland-udev"))]
+pub(crate) fn update_fixed_rate_probe(output: &Output, fixed_rate: bool) {
+    if let Some(sync) = output.user_data().get::<OutputAdaptiveSync>() {
+        sync.fixed_rate.store(fixed_rate, Ordering::Release);
+    }
 }
 
 #[cfg(any(test, feature = "backend-wayland-udev"))]
@@ -697,31 +706,48 @@ impl Dispatch<ZwlrOutputManagerV1, OutputManagerData> for JwmWaylandState {
     }
 }
 
-/// Answer `cancelled` when `data` was built against heads that have changed
-/// since, as the protocol requires for an outdated serial. Any change not
-/// announced yet is announced first, so the client learns the serial to
-/// retry with. Returns whether the configuration was cancelled.
-fn cancel_outdated_configuration(
-    state: &mut JwmWaylandState,
-    dh: &DisplayHandle,
-    resource: &ZwlrOutputConfigurationV1,
-    data: &OutputConfigData,
-    action: &'static str,
-) -> bool {
-    data.management
-        .refresh(dh, &state.outputs, &state.soft_disabled_outputs);
-    let current = data.management.serial();
-    if data.serial == current {
-        return false;
+/// Preserve the configuration's own registry and serial across the gap
+/// between protocol dispatch and the backend applying this request.
+pub struct PendingOutputAck {
+    resource: ZwlrOutputConfigurationV1,
+    management: OutputManagementState,
+    serial: u32,
+}
+
+impl PendingOutputAck {
+    /// Announce any changes first so the client gets the serial to retry
+    /// with. A cancelled request never receives a second terminal event.
+    pub(super) fn cancel_if_outdated(
+        &self,
+        state: &mut JwmWaylandState,
+        action: &'static str,
+    ) -> bool {
+        self.management.refresh(
+            &state.display_handle,
+            &state.outputs,
+            &state.soft_disabled_outputs,
+        );
+        let current = self.management.serial();
+        if self.serial == current {
+            return false;
+        }
+        let error = OutputConfigValidationError::new(format!(
+            "configuration serial {} is outdated (current serial {current}); the outputs changed",
+            self.serial
+        ));
+        debug!("[output-mgmt] {action} cancelled: {error}");
+        state.last_output_management_rejection = Some(error.into_rejection(self.serial, action));
+        self.resource.cancelled();
+        true
     }
-    let error = OutputConfigValidationError::new(format!(
-        "configuration serial {} is outdated (current serial {current}); the outputs changed",
-        data.serial
-    ));
-    debug!("[output-mgmt] {action} cancelled: {error}");
-    state.last_output_management_rejection = Some(error.into_rejection(data.serial, action));
-    resource.cancelled();
-    true
+
+    pub(super) fn complete(self, ok: bool) {
+        if ok {
+            self.resource.succeeded();
+        } else {
+            self.resource.failed();
+        }
+    }
 }
 
 // --- Dispatch for configuration ---
@@ -733,7 +759,7 @@ impl Dispatch<ZwlrOutputConfigurationV1, OutputConfigData> for JwmWaylandState {
         resource: &ZwlrOutputConfigurationV1,
         request: zwlr_output_configuration_v1::Request,
         data: &OutputConfigData,
-        dh: &DisplayHandle,
+        _dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
         let consumes = matches!(
@@ -770,53 +796,38 @@ impl Dispatch<ZwlrOutputConfigurationV1, OutputConfigData> for JwmWaylandState {
                     data.disabled_heads.lock_safe().push(d.output_name.clone());
                 }
             }
-            zwlr_output_configuration_v1::Request::Apply => {
-                if cancel_outdated_configuration(state, dh, resource, data, "apply") {
+            zwlr_output_configuration_v1::Request::Apply
+            | zwlr_output_configuration_v1::Request::Test => {
+                let apply = matches!(request, zwlr_output_configuration_v1::Request::Apply);
+                let action = if apply { "apply" } else { "test" };
+                let reply = PendingOutputAck {
+                    resource: resource.clone(),
+                    management: data.management.clone(),
+                    serial: data.serial,
+                };
+                if reply.cancel_if_outdated(state, action) {
                     return;
                 }
                 match build_changes(state, data) {
-                    Ok(changes) => {
+                    Ok(changes) if apply => {
                         debug!("[output-mgmt] apply: {} change(s)", changes.len());
-                        // Queue an ack callback that fires after the udev backend
-                        // finishes (or fails) the modeset. The wlr-output-management
-                        // spec defines `succeeded` as "the configuration was applied",
-                        // so reporting it before the modeset returns can lie to clients
-                        // (kanshi, wlr-randr) about success of e.g. a rejected mode.
-                        let res = resource.clone();
-                        state.pending_output_acks.push_back(
-                            crate::backend::wayland::state::PendingOutputAck {
-                                on_complete: Box::new(move |ok| {
-                                    if ok {
-                                        res.succeeded();
-                                    } else {
-                                        res.failed();
-                                    }
-                                }),
-                            },
-                        );
+                        // Keep the reply FIFO-matched to the backend event.
+                        // Only KMS can report the result of an actual Apply.
+                        state.pending_output_acks.push_back(reply);
                         state.push_event(crate::backend::api::BackendEvent::OutputConfigure {
                             changes,
                         });
                     }
+                    Ok(_) => reply.complete(true),
                     Err(e) => {
-                        warn!("[output-mgmt] apply rejected: {e}");
+                        if apply {
+                            warn!("[output-mgmt] apply rejected: {e}");
+                        } else {
+                            debug!("[output-mgmt] test rejected: {e}");
+                        }
                         state.last_output_management_rejection =
-                            Some(e.into_rejection(data.serial, "apply"));
-                        resource.failed();
-                    }
-                }
-            }
-            zwlr_output_configuration_v1::Request::Test => {
-                if cancel_outdated_configuration(state, dh, resource, data, "test") {
-                    return;
-                }
-                match build_changes(state, data) {
-                    Ok(_) => resource.succeeded(),
-                    Err(e) => {
-                        debug!("[output-mgmt] test rejected: {e}");
-                        state.last_output_management_rejection =
-                            Some(e.into_rejection(data.serial, "test"));
-                        resource.failed();
+                            Some(e.into_rejection(data.serial, action));
+                        reply.complete(false);
                     }
                 }
             }
@@ -949,7 +960,9 @@ fn adaptive_sync_request_supported(output: &Output, request: Option<bool>) -> bo
         Some(false) => output
             .user_data()
             .get::<OutputAdaptiveSync>()
-            .is_some_and(|sync| sync.fixed_rate && !sync.enabled.load(Ordering::Acquire)),
+            .is_some_and(|sync| {
+                sync.fixed_rate.load(Ordering::Acquire) && !sync.enabled.load(Ordering::Acquire)
+            }),
     }
 }
 
@@ -1104,7 +1117,10 @@ fn build_changes(
         changes.push(OutputConfigChange {
             name,
             enabled: true,
-            mode: requested_mode,
+            // With the gate closed, the only accepted mode is an echo
+            // of the current one. KMS treats every Some as a modeset
+            // request, so leave the hardware mode untouched on Apply.
+            mode: requested_mode.filter(|_| allow_modeset),
             position: pending.position,
             transform: pending.transform,
             scale: pending.scale,
@@ -1620,6 +1636,10 @@ mod tests {
     const CONFIGURATION_FAILED: u16 = 1;
     const CONFIGURATION_CANCELLED: u16 = 2;
     const CONFIGURATION_ENABLE_HEAD: u16 = 0;
+    const CONFIGURATION_DISABLE_HEAD: u16 = 1;
+    const CONFIG_HEAD_SET_MODE: u16 = 0;
+    const CONFIG_HEAD_SET_CUSTOM_MODE: u16 = 1;
+    const CONFIG_HEAD_SET_SCALE: u16 = 4;
     const CONFIG_HEAD_SET_ADAPTIVE_SYNC: u16 = 5;
 
     fn words(values: &[u32]) -> Vec<u8> {
@@ -1818,6 +1838,117 @@ mod tests {
         submit_configuration(&mut client, manager, fresh, CONFIGURATION_APPLY);
         assert_eq!(client.state.pending_output_acks.len(), 1);
         assert_eq!(queued_configures(&client), 1);
+    }
+
+    #[test]
+    fn queued_applies_recheck_the_serial_before_blanking_another_head() {
+        let (mut client, _management, manager) = bound_manager(&["WIRE-1", "WIRE-2"]);
+        let initial = client.roundtrip();
+        let serial = done_serial(&initial, manager).unwrap();
+        let heads = announced_heads(&initial, manager);
+        let configs = [client.new_id(), client.new_id()];
+        // Both partial configurations pass validation against the same
+        // two lit heads. Combined they would leave no enabled output.
+        for (&config, head) in configs.iter().zip(heads) {
+            client.request(
+                manager,
+                MANAGER_CREATE_CONFIGURATION,
+                &words(&[config, serial]),
+            );
+            client.request(config, CONFIGURATION_DISABLE_HEAD, &words(&[head]));
+            client.request(config, CONFIGURATION_APPLY, &[]);
+        }
+        let queued = client.roundtrip();
+        assert!(configs.iter().all(|id| opcodes(&queued, *id).is_empty()));
+        assert_eq!(client.state.pending_output_acks.len(), 2);
+        let mut applied = Vec::new();
+        while let Some(reply) = client.state.pending_output_acks.pop_front() {
+            let event = client.state.pending_events.lock().unwrap().pop_front();
+            let Some(BackendEvent::OutputConfigure { changes }) = event else {
+                panic!("expected matching OutputConfigure");
+            };
+            if !reply.cancel_if_outdated(&mut client.state, "apply") {
+                let name = changes[0].name.clone();
+                client.state.soft_disabled_outputs.insert(name.clone());
+                applied.push(name);
+                reply.complete(true);
+            }
+        }
+        assert_eq!(applied, ["WIRE-1"]);
+        let replies = client.roundtrip();
+        assert_eq!(opcodes(&replies, configs[0]), [CONFIGURATION_SUCCEEDED]);
+        assert_eq!(opcodes(&replies, configs[1]), [CONFIGURATION_CANCELLED]);
+        let fresh = done_serial(&replies, manager).unwrap();
+        assert_ne!(fresh, serial);
+        let (retry, events) = submit_configuration(&mut client, manager, fresh, CONFIGURATION_TEST);
+        assert_eq!(opcodes(&events, retry), [CONFIGURATION_SUCCEEDED]);
+    }
+
+    #[test]
+    fn test_and_apply_keep_the_current_mode_with_modesets_disabled() {
+        let (mut client, _management, manager) = bound_manager(&["WIRE-1"]);
+        let initial = client.roundtrip();
+        let head = announced_heads(&initial, manager)[0];
+        let serial = done_serial(&initial, manager).unwrap();
+        let mode = initial
+            .iter()
+            .find(|event| event.sender == head && event.opcode == HEAD_MODE)
+            .unwrap()
+            .word(0);
+        for (setter, payload, valid) in [
+            (CONFIG_HEAD_SET_MODE, words(&[mode]), true),
+            (CONFIG_HEAD_SET_CUSTOM_MODE, words(&[1920, 1080, 0]), true),
+            (
+                CONFIG_HEAD_SET_CUSTOM_MODE,
+                words(&[1920, 1080, 59_940]),
+                true,
+            ),
+            (
+                CONFIG_HEAD_SET_CUSTOM_MODE,
+                words(&[1920, 1080, 75_000]),
+                false,
+            ),
+        ] {
+            for action in [CONFIGURATION_TEST, CONFIGURATION_APPLY] {
+                let config = client.new_id();
+                let pending = client.new_id();
+                client.request(
+                    manager,
+                    MANAGER_CREATE_CONFIGURATION,
+                    &words(&[config, serial]),
+                );
+                client.request(config, CONFIGURATION_ENABLE_HEAD, &words(&[pending, head]));
+                client.request(pending, setter, &payload);
+                client.request(pending, CONFIG_HEAD_SET_SCALE, &words(&[320])); // 1.25
+                client.request(config, action, &[]);
+                let reply = client.roundtrip();
+                if valid && action == CONFIGURATION_APPLY {
+                    assert!(opcodes(&reply, config).is_empty());
+                    let event = client.state.pending_events.lock().unwrap().pop_front();
+                    let Some(BackendEvent::OutputConfigure { changes }) = event else {
+                        panic!("an echo must reach Apply");
+                    };
+                    assert_eq!(changes[0].mode, None, "KMS would reject a modeset");
+                    assert_eq!(changes[0].scale, Some(1.25));
+                    let ack = client.state.pending_output_acks.pop_front().unwrap();
+                    assert!(!ack.cancel_if_outdated(&mut client.state, "apply"));
+                    ack.complete(true);
+                    assert_eq!(
+                        opcodes(&client.roundtrip(), config),
+                        [CONFIGURATION_SUCCEEDED]
+                    );
+                } else {
+                    let expected = if valid {
+                        CONFIGURATION_SUCCEEDED
+                    } else {
+                        CONFIGURATION_FAILED
+                    };
+                    assert_eq!(opcodes(&reply, config), [expected]);
+                }
+                assert!(client.state.pending_events.lock().unwrap().is_empty());
+                assert!(client.state.pending_output_acks.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -2119,6 +2250,22 @@ mod tests {
             let reply = client.roundtrip();
             assert_eq!(opcodes(&reply, configuration), vec![response]);
         }
+    }
+
+    #[test]
+    fn a_retained_head_rechecks_fixed_rate_without_fabricating_a_flip() {
+        let output = test_output("DP-1");
+        super::init_adaptive_sync(&output, true, false);
+        assert!(adaptive_sync_request_supported(&output, Some(false)));
+        super::update_fixed_rate_probe(&output, false);
+        assert!(!adaptive_sync_request_supported(&output, Some(false)));
+        assert!(!HeadSnapshot::capture(&output, false).adaptive_sync);
+        assert!(super::update_adaptive_sync(&output, true));
+        super::update_fixed_rate_probe(&output, true);
+        assert!(HeadSnapshot::capture(&output, false).adaptive_sync);
+        assert!(!adaptive_sync_request_supported(&output, Some(false)));
+        assert!(super::update_adaptive_sync(&output, false));
+        assert!(adaptive_sync_request_supported(&output, Some(false)));
     }
 
     #[test]

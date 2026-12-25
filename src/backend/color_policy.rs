@@ -134,7 +134,7 @@ pub fn params_from_edid(caps: &EdidHdrCapabilities) -> ParametricParams {
         let max_lum = caps.max_luminance_nits.round().max(1.0) as u32;
         let min_lum_scaled = (caps.min_luminance_nits.max(0.0) * 10_000.0).round() as u32;
         // Reference white for HDR: 203 cd/m² per BT.2408. For SDR fall back to max.
-        let reference_lum = if hdr { 203 } else { max_lum };
+        let reference_lum = if hdr { 203.min(max_lum) } else { max_lum };
         p.min_lum = Some(min_lum_scaled);
         p.max_lum = Some(max_lum);
         p.reference_lum = Some(reference_lum);
@@ -205,6 +205,13 @@ mod tests {
         assert_eq!(p.mastering_primaries, Some(PRIMARIES_BT2020));
         assert_eq!(p.mastering_max_lum, Some(1000));
         assert_eq!(p.max_cll, Some(1000));
+    }
+
+    #[test]
+    fn dim_hdr_panel_does_not_advertise_reference_white_above_its_peak() {
+        let p = params_from_edid(&caps(true, false, true, 150.0, 0.01));
+        assert_eq!(p.reference_lum, Some(150));
+        assert_eq!(p.reference_lum, p.max_lum);
     }
 
     #[test]

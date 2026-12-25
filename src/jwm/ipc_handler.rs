@@ -2854,6 +2854,10 @@ impl Jwm {
             return self.handle_move_window_to_monitor(backend, args);
         }
 
+        if name == "set_vrr" {
+            return Self::handle_set_vrr_command(backend, args);
+        }
+
         if name == "set_hdr_metadata" {
             return self.handle_set_hdr_metadata_command(backend, args);
         }
@@ -3700,6 +3704,7 @@ impl Jwm {
                     serde_json::json!({
                         "supported": v.supported,
                         "current_enabled": v.current_enabled,
+                        "control": v.control,
                         "min_refresh_hz": v.min_refresh_hz,
                         "max_refresh_hz": v.max_refresh_hz,
                     })
@@ -3965,6 +3970,39 @@ impl Jwm {
             "blur": blur,
             "not_yet_exposed": [],
         })
+    }
+
+    /// Accept a policy for one named connector. The IPC reply must never
+    /// imply that its TEST_ONLY commit, page flip or readback has happened.
+    fn handle_set_vrr_command(backend: &mut dyn Backend, args: &serde_json::Value) -> IpcResponse {
+        use crate::backend::api::VrrMode;
+        let Some(name) = args["output"].as_str().filter(|s| !s.is_empty()) else {
+            return IpcResponse::err("set_vrr: expected a non-empty 'output' name");
+        };
+        let mode = match args["mode"].as_str() {
+            Some("auto") => VrrMode::Auto,
+            Some("on") => VrrMode::On,
+            Some("off") => VrrMode::Off,
+            _ => return IpcResponse::err("set_vrr: 'mode' must be 'auto', 'on' or 'off'"),
+        };
+        if !args.as_object().is_some_and(|args| args.len() == 2) {
+            return IpcResponse::err("set_vrr: only 'output' and 'mode' are accepted");
+        }
+        let mut outputs = backend
+            .output_ops()
+            .enumerate_outputs()
+            .into_iter()
+            .filter(|o| o.name == name);
+        let Some(output) = outputs.next() else {
+            return IpcResponse::err(format!("set_vrr: output '{name}' not found"));
+        };
+        if outputs.next().is_some() {
+            return IpcResponse::err(format!("set_vrr: ambiguous output '{name}'"));
+        }
+        match backend.set_vrr_mode(output.id, mode) {
+            Ok(()) => IpcResponse::ok(Some(serde_json::json!({"output": name, "mode": mode}))),
+            Err(error) => IpcResponse::err(format!("set_vrr: {name}: {error}")),
+        }
     }
 
     /// args: { "output": "<name>", "enabled": true|false }
@@ -9683,6 +9721,8 @@ mod tests {
         clipboard: Vec<String>,
         /// Every HDR metadata request, in order.
         hdr: Vec<(OutputId, bool)>,
+        vrr: Option<(OutputId, crate::backend::api::VrrMode)>,
+        vrr_supported: bool,
         /// Every MIC chip push, in order.
         mic_indicator: Vec<bool>,
         audio_indicator: Vec<crate::backend::api::AudioRecordingIndicator>,
@@ -9704,6 +9744,8 @@ mod tests {
                 osd: Vec::new(),
                 clipboard: Vec::new(),
                 hdr: Vec::new(),
+                vrr: None,
+                vrr_supported: false,
                 mic_indicator: Vec::new(),
                 audio_indicator: Vec::new(),
                 toasts: Vec::new(),
@@ -9744,6 +9786,35 @@ mod tests {
     impl CompositorWindowEffects for PairingIpcBackend {}
     impl CompositorAnnotation for PairingIpcBackend {}
     impl DisplayControl for PairingIpcBackend {
+        fn set_vrr_mode(
+            &mut self,
+            output: OutputId,
+            mode: crate::backend::api::VrrMode,
+        ) -> Result<(), BackendError> {
+            if !self.vrr_supported {
+                return Err(BackendError::Unsupported("fixed-rate connector"));
+            }
+            self.vrr = Some((output, mode));
+            Ok(())
+        }
+        fn query_vrr_capabilities(
+            &self,
+            output: OutputId,
+        ) -> Option<crate::backend::api::VrrCapabilities> {
+            use crate::backend::api::{VrrCapabilities, VrrControlState, VrrControlStatus};
+            let (id, mode) = self.vrr?;
+            (id == output).then_some(VrrCapabilities {
+                supported: self.vrr_supported,
+                current_enabled: false,
+                min_refresh_hz: 30,
+                max_refresh_hz: 240,
+                control: Some(VrrControlStatus {
+                    mode,
+                    target_enabled: None,
+                    state: VrrControlState::AwaitingFrame,
+                }),
+            })
+        }
         fn set_hdr_metadata(
             &mut self,
             output: OutputId,
@@ -10365,6 +10436,59 @@ mod tests {
             poll.contains("snapshot.mic_muted = None"),
             "revert-to-unread must clear without inventing an audio/mic bool"
         );
+    }
+
+    #[test]
+    fn set_vrr_requires_an_exact_output_and_policy_and_propagates_refusals() {
+        use serde_json::json;
+        let mut backend = PairingIpcBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        backend.vrr_supported = true;
+        for args in [
+            json!({"mode":"on"}),
+            json!({"output":"Virtual-1"}),
+            json!({"output":"Virtual-2","mode":"on"}),
+            json!({"output":0,"mode":"off"}),
+            json!({"output":"Virtual-1","mode":null}),
+            json!({"output":"Virtual-1","mode":false}),
+            json!({"output":"Virtual-1","mode":"toggle"}),
+            json!({"output":"Virtual-1","mode":"on","enabled":false}),
+        ] {
+            let response = jwm.handle_ipc_command(&mut backend, "set_vrr", &args);
+            assert!(!response.success, "accepted {args}");
+            assert_eq!(backend.vrr, None);
+        }
+        backend.vrr_supported = false;
+        let args = json!({"output":"Virtual-1","mode":"on"});
+        let response = jwm.handle_ipc_command(&mut backend, "set_vrr", &args);
+        assert!(!response.success);
+        assert!(response.error.unwrap().contains("fixed-rate connector"));
+        assert_eq!(backend.vrr, None);
+    }
+
+    #[test]
+    fn set_vrr_reports_the_requested_policy_separately_from_confirmed_state() {
+        use crate::backend::api::VrrMode;
+        use serde_json::json;
+        let mut backend = PairingIpcBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        backend.vrr_supported = true;
+        for (name, mode) in [
+            ("on", VrrMode::On),
+            ("off", VrrMode::Off),
+            ("auto", VrrMode::Auto),
+        ] {
+            let args = json!({"output":"Virtual-1","mode":name});
+            let response = jwm.handle_ipc_command(&mut backend, "set_vrr", &args);
+            assert!(response.success, "{response:?}");
+            assert_eq!(response.data.as_ref(), Some(&args));
+            assert_eq!(backend.vrr, Some((OutputId(0), mode)));
+            let status = jwm.query_wayland_status(&backend);
+            let vrr = &status["outputs"][0]["vrr"];
+            assert_eq!(vrr["control"]["mode"], name);
+            assert_eq!(vrr["control"]["state"], "awaiting_frame");
+            assert_eq!(vrr["current_enabled"], false);
+        }
     }
 
     /// Only an absent `enabled` means "on". A value that is present but not

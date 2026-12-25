@@ -413,6 +413,7 @@ pub const IPC_REGISTRY: IpcRegistry = IpcRegistry {
         "set_config",
         "set_config_batch",
         "set_hdr_metadata",
+        "set_vrr",
         "set_audio_device",
         "set_media_status",
         "set_mic_mute",

@@ -1235,6 +1235,12 @@ impl SharedState {
 }
 
 impl OutputOps for UdevOutputOps {
+    fn enumerate_outputs_with_provenance(&self) -> (Vec<OutputInfo>, bool) {
+        // Discovery is private until reconciliation with live DRM heads.
+        // Each published id was assigned to a device and connector pair.
+        (self.enumerate_outputs(), true)
+    }
+
     fn enumerate_outputs(&self) -> Vec<OutputInfo> {
         self.shared.lock_safe().enabled_outputs().cloned().collect()
     }
@@ -2292,11 +2298,8 @@ impl UdevBackend {
             // A retained device/reference must not retain pending capture replies.
             old.borrow_mut().cancel_routed_screenshots();
             old.borrow_mut().withdraw_all_surfaces(&self.state);
-            if let Some(token) = old.borrow_mut().registration_token.take() {
-                let _ = self.event_loop.handle().remove(token);
-            }
-            let device = old.borrow().drm_device_fd.device_fd();
-            self.retired_kms_devices.push(device);
+            old.borrow_mut()
+                .unregister_cards(&self.event_loop.handle(), &mut self.retired_kms_devices);
             drop(old);
             self.request_flush();
         }
@@ -2886,25 +2889,37 @@ impl UdevBackend {
                 .reactivate_device()
                 .map_err(|error| BackendError::Message(error.to_string()))?;
         }
+        let failed = live
+            .as_ref()
+            .map(|kms| {
+                kms.borrow_mut().remove_failed_cards(
+                    &self.state,
+                    &self.event_loop.handle(),
+                    &mut self.retired_kms_devices,
+                )
+            })
+            .unwrap_or_default();
+        self.release_retired_kms_devices();
         let mut scan = OutputInventory::discover(
             &self.shared,
             live.as_ref().map(|kms| kms.borrow()).as_deref(),
         )?;
-        // If the last connector moved to a different card, an unsuccessful
-        // handoff cannot keep advertising a desktop on the old one.
-        let lost_heads = live.as_ref().is_some_and(|kms| {
-            !output_device_ids(&scan.outputs, &scan.key_to_id).contains(&kms.borrow().dev_t())
+        // Keep the rendering context and all unaffected CRTCs when only
+        // scanout moves. The last connected head can be on another card.
+        let same_device = live.filter(|kms| {
+            let kms = kms.borrow();
+            self.shared
+                .lock_safe()
+                .device_paths
+                .get(&kms.dev_t())
+                .is_some_and(|path| kms.active_card(kms.dev_t(), path).is_some())
         });
-        let selected = scan.select_device(&self.shared);
-        let same_device = live
-            .zip(selected)
-            .filter(|(kms, (id, path))| kms.borrow().active_card(*id, path).is_some());
-        let Some((kms, (id, _))) = same_device else {
+        let Some(kms) = same_device else {
             // Keep a working layout during a card handoff. A departed card
             // or a disconnected last head has nothing to fall back to. End
             // capture sessions and retire layers even if opening the next
             // master fails. The no-device path below also handles full loss.
-            if master_removed || lost_heads {
+            if master_removed {
                 self.drop_kms();
                 self.state.soft_disabled_outputs.clear();
                 let mut retired = OutputInventory::published(&self.shared);
@@ -2923,16 +2938,26 @@ impl UdevBackend {
         };
 
         self.pending_kms_inventory = None;
+        let mut paths = self.shared.lock_safe().device_paths.clone();
+        paths.retain(|id, _| !failed.contains(id));
+        KmsState::join_cards(
+            &kms,
+            &mut self.session,
+            &paths,
+            &mut scan,
+            &self.event_loop.handle(),
+        );
         let previous = self.shared.lock_safe().outputs.clone();
         let replaced = replaced_panels(&previous, &scan.outputs);
         let connector_info = scan.connector_info();
         let mut result = kms.borrow_mut().refresh_connectors(
-            id,
             &connector_info,
             &replaced,
             &self.state,
             self.event_loop.handle(),
         );
+        kms.borrow_mut()
+            .release_unused_cards(&mut self.session, &self.event_loop.handle());
         if resuming && result.is_ok() {
             result = kms.borrow_mut().resume_session().map(|()| true);
         }
@@ -3037,11 +3062,26 @@ impl UdevBackend {
                 .kms
                 .as_ref()
                 .is_some_and(|kms| removed.contains(&kms.borrow().dev_t()));
+        if let Some(kms) = &self.kms {
+            for &id in &removed {
+                kms.borrow_mut().remove_card(
+                    id,
+                    &self.state,
+                    &self.event_loop.handle(),
+                    &mut self.retired_kms_devices,
+                );
+            }
+        }
+        self.release_retired_kms_devices();
         if master_removed {
             // A replacement GPU can have the same /dev path and dev_t.
             queue_kms_reinit(&self.shared);
         }
-        let probe = std::mem::take(&mut self.shared.lock_safe().kms_connectors_need_probe);
+        let probe = std::mem::take(&mut self.shared.lock_safe().kms_connectors_need_probe)
+            || self
+                .kms
+                .as_ref()
+                .is_some_and(|kms| kms.borrow().has_failed_cards());
         if probe {
             if let Some(token) = self.kms_reinit_retry_timer.take() {
                 self.event_loop.handle().remove(token);
@@ -3091,6 +3131,7 @@ impl UdevBackend {
         let selected = scan.select_device(&self.shared);
 
         let Some((dev_id, dev_path)) = selected else {
+            scan.outputs.clear();
             self.kms_reinit_retry.reset();
             self.drop_kms();
             self.state.soft_disabled_outputs.clear();
@@ -3125,11 +3166,21 @@ impl UdevBackend {
                     .as_ref()
                     .map(|kms| kms.borrow().latched_intents())
                     .unwrap_or_default();
+                self.drop_kms();
+                self.release_retired_kms_devices();
+                let paths = self.shared.lock_safe().device_paths.clone();
+                KmsState::join_initial(
+                    &new_kms,
+                    &mut self.session,
+                    &paths,
+                    &mut scan,
+                    &self.state,
+                    self.event_loop.handle(),
+                );
                 {
                     let shared = self.shared.lock_safe();
                     latched_intents.retain(|intent| scan.same_panel(&shared.outputs, &intent.name));
                 }
-                self.drop_kms();
                 new_kms
                     .borrow_mut()
                     .restore_latched_intents(&latched_intents);
@@ -3575,6 +3626,15 @@ impl UdevBackend {
                     event_loop.handle(),
                 ) {
                     Ok(kms) => {
+                        let paths = shared.lock_safe().device_paths.clone();
+                        KmsState::join_initial(
+                            &kms,
+                            &mut session,
+                            &paths,
+                            &mut scan,
+                            &state,
+                            event_loop.handle(),
+                        );
                         scan.reconcile(&kms.borrow().outputs());
                         scan.publish(&shared, &pending_events, None);
                         sync_output_rects(&mut state, &shared);
@@ -6256,7 +6316,11 @@ impl DisplayControl for UdevBackend {
         let index = self.kms_output_index(output)?;
         kms.borrow_mut().query_color_pipeline_caps_for_output(index)
     }
-    fn set_vrr_enabled(&mut self, output: OutputId, enabled: bool) -> Result<(), BackendError> {
+    fn set_vrr_mode(
+        &mut self,
+        output: OutputId,
+        mode: crate::backend::api::VrrMode,
+    ) -> Result<(), BackendError> {
         if !self.kms_session_active() {
             return Err(BackendError::Unsupported("KMS session is suspended"));
         }
@@ -6268,8 +6332,12 @@ impl DisplayControl for UdevBackend {
             .kms_output_index(output)
             .ok_or(BackendError::NotFound("output not found"))?;
         kms.borrow_mut()
-            .set_vrr_for_output(index, enabled)
-            .map_err(BackendError::Message)
+            .set_vrr_for_output(index, mode)
+            .map_err(BackendError::Message)?;
+        // Wake a static desktop too. A busy head will coalesce this change
+        // and run its policy after the pending flip.
+        self.request_render();
+        Ok(())
     }
     /// Ask for (or drop) HDR signalling on one output.
     ///
@@ -7983,13 +8051,19 @@ impl Backend for UdevBackend {
                     }
                     Some(BackendEvent::OutputConfigure { changes }) => {
                         handled_any = true;
+                        // Several Applies may be validated in one dispatch.
+                        // An earlier one can change the layout and invalidate
+                        // the next one's last-enabled-output check.
+                        let reply = self.state.pending_output_acks.pop_front();
+                        if reply
+                            .as_ref()
+                            .is_some_and(|ack| ack.cancel_if_outdated(&mut self.state, "apply"))
+                        {
+                            continue;
+                        }
                         let all_ok = self.apply_output_configuration(changes).is_ok();
-                        // Resolve the FIFO-matched ack now that the modeset has
-                        // been attempted. The dispatch handler that pushed this
-                        // event also pushed a matching ack callback in the same
-                        // synchronous call, so popping the head is safe.
-                        if let Some(pending) = self.state.pending_output_acks.pop_front() {
-                            (pending.on_complete)(all_ok);
+                        if let Some(reply) = reply {
+                            reply.complete(all_ok);
                         }
                     }
                     Some(ev) => {
@@ -8111,7 +8185,7 @@ impl Backend for UdevBackend {
                         })
                         .and_then(|(kms, compositor)| {
                             kms.borrow()
-                                .primary_repaint(&self.state, compositor, window)
+                                .primary_repaint(&self.state, compositor, window, pacing)
                         });
                     if update.is_none() {
                         self.state.needs_redraw = true;
@@ -10263,6 +10337,48 @@ mod udev_backend_selection_tests {
     }
 
     #[test]
+    fn identical_connector_handles_and_names_remain_distinct_across_cards() {
+        use crate::backend::wayland_udev::image_copy_capture::wire_test_client::test_output as wire_output;
+        let primary = libc::makedev(226, 2);
+        let secondary = libc::makedev(226, 1);
+        let key = |card: u64| (card << 32) | 17;
+        let panel = || test_output(OutputId(0), "DP-1");
+        let shared = Arc::new(Mutex::new(SharedState::default()));
+        let mut scan = OutputInventory::published(&shared);
+        scan.replace_probe(vec![(key(secondary), panel()), (key(primary), panel())]);
+        let first_ids = scan.key_to_id.clone();
+        // Both privileged probes replace only their own unprivileged data.
+        scan.replace_card(primary, vec![(key(primary), panel())]);
+        scan.replace_card(secondary, vec![(key(secondary), panel())]);
+        scan.scope_to_cards(primary, |_| true);
+        let info = scan.connector_info();
+        assert_eq!(info.len(), 2);
+        assert_eq!(scan.outputs[0].name, "DP-1");
+        let aux = info[&key(secondary)];
+        assert_eq!(aux.name, "card1-DP-1");
+        assert_eq!(aux.identity.connector, aux.name);
+        assert_ne!(
+            aux.identity.stable_key,
+            info[&key(primary)].identity.stable_key
+        );
+        assert_ne!(aux.id, info[&key(primary)].id);
+        scan.reconcile(&[wire_output("DP-1"), wire_output("card1-DP-1")]);
+        let previous = scan.outputs.clone();
+        assert_eq!(previous.len(), 2);
+        scan.replace_probe(vec![(key(primary), panel()), (key(secondary), panel())]);
+        scan.scope_to_cards(primary, |_| true);
+        assert_eq!(scan.key_to_id, first_ids);
+        assert!(scan.same_panel(&previous, "card1-DP-1"));
+        // An unavailable cross-device render path must not borrow the
+        // working head's name or cause an OutputRemoved for that head.
+        scan.reconcile(&[wire_output("DP-1")]);
+        let changes = output_changes(&previous, &HashSet::new(), &scan.outputs, &HashSet::new());
+        assert!(
+            matches!(changes.as_slice(), [BackendEvent::OutputRemoved(id)] if *id == first_ids[&key(secondary)])
+        );
+    }
+
+    #[test]
     fn hotplug_publishes_only_scanout_heads_on_the_selected_card() {
         use crate::backend::wayland_udev::image_copy_capture::wire_test_client::test_output as wire_output;
         let shared = Arc::new(Mutex::new(SharedState::default()));
@@ -10291,6 +10407,7 @@ mod udev_backend_selection_tests {
         let second_id = scan.key_to_id[&second];
         assert_ne!(first_id, second_id);
         assert_eq!(scan.select_device(&shared).unwrap().0, 2);
+        scan.scope_to_cards(2, |id| id == 2);
         assert!(!scan.connector_info().contains_key(&first));
         assert_eq!(scan.connector_info().len(), 2);
         assert!(shared.lock_safe().outputs.is_empty());
@@ -10640,7 +10757,7 @@ mod udev_backend_selection_tests {
         assert!(success.contains("scan.reconcile("));
         assert!(success.contains("scan.publish("));
         assert!(reinit.contains("release_retired_kms_devices()"));
-        assert!(body_of("fn drop_kms(&mut self)").contains("retired_kms_devices.push(device)"));
+        assert!(body_of("fn drop_kms(&mut self)").contains("unregister_cards("));
 
         let protocol = source
             .split_once("Some(BackendEvent::OutputConfigure { changes }) =>")
@@ -11148,6 +11265,14 @@ mod udev_backend_selection_tests {
     }
 }
 
+fn scoped_connector_name(device: u64, secondary: bool, name: &str) -> String {
+    if secondary {
+        format!("card{}-{name}", libc::minor(device))
+    } else {
+        name.to_owned()
+    }
+}
+
 /// Keep discovery separate from publication. Policy should only learn about
 /// the modes and heads that survived reconciliation with the live manager.
 struct OutputInventory {
@@ -11166,21 +11291,38 @@ impl OutputInventory {
         }
     }
 
-    /// There is one active DRM master. Keep historical keys for reconnects
-    /// but never merge same-named connectors from other cards into its layout.
-    fn select_device(&mut self, shared: &Arc<Mutex<SharedState>>) -> Option<(u64, PathBuf)> {
-        let selected = choose_kms_device(
+    /// Select the render GPU without discarding potential scanout devices.
+    fn select_device(&self, shared: &Arc<Mutex<SharedState>>) -> Option<(u64, PathBuf)> {
+        choose_kms_device(
             &shared.lock_safe(),
             output_device_ids(&self.outputs, &self.key_to_id),
-        );
-        self.outputs.retain(|info| {
-            selected.as_ref().is_some_and(|(device, _)| {
-                self.key_to_id
-                    .iter()
-                    .any(|(key, id)| *key >> 32 == *device && *id == info.id)
-            })
+        )
+    }
+
+    /// Qualify raw connector names only after the render device is known.
+    /// Leave its existing names untouched for output configuration clients.
+    fn scope_to_cards(&mut self, primary: u64, admitted: impl Fn(u64) -> bool) {
+        let device_of = |id| {
+            self.key_to_id
+                .iter()
+                .find_map(|(key, value)| (*value == id).then_some(*key >> 32))
+        };
+        self.outputs.retain_mut(|info| {
+            let Some(id) = device_of(info.id).filter(|&id| admitted(id)) else {
+                return false;
+            };
+            if id != primary {
+                info.name = scoped_connector_name(id, true, &info.name);
+                info.identity.connector.clone_from(&info.name);
+                info.identity.stable_key =
+                    scoped_connector_name(id, true, &info.identity.stable_key);
+            }
+            true
         });
-        selected
+        self.outputs.sort_by_key(|info| {
+            let id = device_of(info.id).unwrap();
+            (id != primary, id)
+        });
     }
 
     fn connector_info(&self) -> HashMap<u64, &OutputInfo> {
@@ -11258,6 +11400,20 @@ impl OutputInventory {
 
     fn replace_probe(&mut self, scanned: Vec<(u64, OutputInfo)>) {
         self.outputs.clear();
+        self.append_probe(scanned);
+    }
+
+    fn replace_card(&mut self, device: u64, scanned: Vec<(u64, OutputInfo)>) {
+        self.outputs.retain(|info| {
+            !self
+                .key_to_id
+                .iter()
+                .any(|(key, id)| *key >> 32 == device && *id == info.id)
+        });
+        self.append_probe(scanned);
+    }
+
+    fn append_probe(&mut self, scanned: Vec<(u64, OutputInfo)>) {
         for (key, mut info) in scanned {
             info.id = *self.key_to_id.entry(key).or_insert_with(|| {
                 let raw = self.next_raw;

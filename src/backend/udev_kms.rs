@@ -1,6 +1,9 @@
 use super::fbo_presentation::OutputRoute;
 use crate::backend::wayland_udev::{capture_popup_snapshot, xwayland_feedback::XWaylandFeedback};
 
+#[path = "kms_cards.rs"]
+mod kms_cards;
+use kms_cards::{Card, Cards};
 #[path = "kms_flip.rs"]
 mod kms_flip;
 #[path = "kms_layout.rs"]
@@ -8,9 +11,12 @@ mod kms_layout;
 #[path = "kms_pacing.rs"]
 mod kms_pacing;
 pub(super) use kms_pacing::Pacing;
+#[path = "kms_scanout.rs"]
+mod kms_scanout;
+use kms_scanout::ScanoutExporter;
 #[path = "kms_vrr.rs"]
 mod kms_vrr;
-use kms_vrr::VrrApplyRecord;
+use kms_vrr::{VrrApplyRecord, VrrCapability, VrrProbe};
 #[path = "presentation_batch.rs"]
 mod presentation_batch;
 use kms_flip::FlipTracker;
@@ -33,7 +39,6 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::drm::compositor::{FrameFlags, PrimaryPlaneElement};
-use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::exporter::gbm::NodeFilter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmNode, FrameSubmission};
@@ -284,6 +289,8 @@ impl DesktopDamage {
 }
 
 struct KmsOutputState {
+    card: u64,
+    cross_device: bool,
     identity: crate::backend::api::OutputIdentity,
     crtc: crtc::Handle,
     connector: connector::Handle,
@@ -299,12 +306,7 @@ struct KmsOutputState {
     /// Held only for its `Drop`: withdrawing this output's `wl_output`
     /// global together with the output state that advertises it.
     _wl_output_global: OutputGlobal<crate::backend::wayland::state::JwmWaylandState>,
-    drm_output: DrmOutput<
-        GbmAllocator<DrmDeviceFd>,
-        GbmFramebufferExporter<DrmDeviceFd>,
-        QueuedFrameData,
-        DrmDeviceFd,
-    >,
+    drm_output: DrmOutput<GbmAllocator<DrmDeviceFd>, ScanoutExporter, QueuedFrameData, DrmDeviceFd>,
 
     frame_pending: bool,
     redraw: kms_pacing::Redraw,
@@ -437,17 +439,13 @@ struct KmsOutputState {
     /// with no way back but an explicit re-enable.
     hdr_connector_commit_rejected: bool,
     scanout_color_commit_rejected: bool,
-    /// `VrrSupport::Supported` on this connector, probed once at init.
-    /// `vrr_supported` costs two ioctls and rebuilds the connector info for
-    /// an answer that only changes on hotplug, so it must not be in the
-    /// per-frame path. Demoted at runtime by `apply_vrr` when a toggle turns
-    /// out to need a modeset on this output after all.
-    vrr_supported_without_modeset: bool,
+    /// Recheck on connector discovery, including retained heads on VT return.
+    /// Smithay probes the device and allocates, so never do it per frame.
+    vrr_capability: VrrCapability,
     /// Cached for readback only after a real, matching page flip.
     vrr_property: Option<smithay::reexports::drm::control::property::Handle>,
     vrr: VrrApplyRecord,
-    /// An explicit `Backend::set_vrr_enabled` request (not exposed over IPC
-    /// yet). The content policy owns VRR otherwise.
+    /// The per-connector `set_vrr` policy. None follows fullscreen content.
     vrr_override: Option<bool>,
     /// The user asked for HDR signalling on this output and has not asked for
     /// it back.
@@ -467,7 +465,52 @@ struct KmsOutputState {
     last_hardware_pair_active: bool,
 }
 
+fn classify_vrr_probe(
+    result: Option<smithay::backend::drm::VrrSupport>,
+    atomic: bool,
+    has_property: bool,
+) -> VrrProbe {
+    use smithay::backend::drm::VrrSupport;
+    match result {
+        Some(VrrSupport::Supported) if atomic && has_property => VrrProbe::Switchable,
+        Some(VrrSupport::NotSupported) if atomic => VrrProbe::FixedRate,
+        _ => VrrProbe::Unknown,
+    }
+}
+
 impl KmsOutputState {
+    /// Changing Adaptive Sync in the panel's OSD can leave its identity,
+    /// modes, connector and CRTC unchanged. A fresh connector probe must
+    /// update policy without inventing a new observed VRR_ENABLED value.
+    fn reprobe_vrr(&mut self, device: &DrmDevice) -> bool {
+        let (support, cached) = self
+            .drm_output
+            .with_compositor(|c| (c.vrr_supported(self.connector).ok(), c.vrr_enabled()));
+        if self.vrr_property.is_none()
+            && support == Some(smithay::backend::drm::VrrSupport::Supported)
+        {
+            // Retry an incomplete initial property scan on the owning card.
+            self.vrr_property = device.get_properties(self.crtc).ok().and_then(|props| {
+                props.into_iter().find_map(|(id, _)| {
+                    device
+                        .get_property(id)
+                        .ok()
+                        .and_then(|info| (info.name().to_bytes() == b"VRR_ENABLED").then_some(id))
+                })
+            });
+        }
+        let probe = classify_vrr_probe(support, device.is_atomic(), self.vrr_property.is_some());
+        if !self.vrr_capability.reprobe(probe, cached) {
+            return false;
+        }
+        self.vrr.new_mode();
+        crate::backend::wayland_udev::output_management::update_fixed_rate_probe(
+            &self.output,
+            self.vrr_capability.fixed_rate(),
+        );
+        true
+    }
+
     /// The full request may fail after use_vrr passed its isolated test.
     /// Retry the same color transaction once without the staged VRR value
     /// before blaming its metadata.
@@ -519,6 +562,9 @@ impl KmsOutputState {
         let (throttle, refresh_interval) = refresh_timing_for_mode(mode);
         self.frame_callback_throttle = throttle;
         self.refresh_interval = refresh_interval;
+        if let Some(boundary) = &mut self.frame_pending_boundary {
+            boundary.refresh = Refresh::Unknown;
+        }
         self.flips.modeset();
         self.vrr.new_mode();
         self.redraw.deferred = false;
@@ -897,6 +943,9 @@ struct OutputColorRegionCandidate {
     /// Aggregated source peak (working-space units) of the surfaces visible
     /// on this output this frame; 1.0 when everything shown is SDR.
     source_peak_working: f32,
+    /// Frozen with the connector blob for this frame, independent of the
+    /// latest EDID and of the previous frame currently visible to clients.
+    staged_hdr_peak_nits: Option<f32>,
 }
 
 fn physical_rects_overlap(a: [i32; 4], b: [i32; 4]) -> bool {
@@ -961,9 +1010,10 @@ fn plan_software_color_regions(
             rect: [x, y, width, height],
             output_tf: candidate.output_tf,
             working_to_output_row_major: candidate.working_to_output_row_major,
-            tone_map: crate::backend::wayland_udev::color_pipeline::OutputToneMapPlan::for_output(
+            tone_map: crate::backend::wayland_udev::color_pipeline::OutputToneMapPlan::for_panel(
                 candidate.source_peak_working,
                 candidate.output_tf,
+                candidate.staged_hdr_peak_nits,
             ),
         };
         for previous in &regions {
@@ -1351,8 +1401,8 @@ fn scanout_format_channel_bits(fourcc: Fourcc) -> Option<u32> {
 /// diagnosable reason; the first gap in a stable precedence order is reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HdrScanoutChainGap {
-    /// The color stages live on a different DRM device than the scanout
-    /// framebuffer; programming them cannot change the scanned-out domain.
+    /// A secondary DRM card owns this output. Its DMA-BUF composition
+    /// path currently supports 8-bit SDR delivery only.
     CrossDevice,
     /// The framebuffer queued for scanout is not a 10-bit (or higher) format.
     FramebufferBitDepth,
@@ -1383,10 +1433,9 @@ impl HdrScanoutChainGap {
 }
 
 /// Validate the complete 10-bit format/plane/connector chain for HDR scanout.
-/// `same_device` asserts the color stages and the scanout framebuffer live on
-/// one DRM device (structurally true for the single-device `KmsState`; the
-/// check is explicit so a future multi-GPU path cannot silently skip it).
-/// Any gap keeps software SDR delivery and must not claim hardware HDR active.
+/// `same_device` means the render GPU also drives this output. Reject a
+/// cross-device route first, even if the scanout card has HDR properties.
+/// Any gap keeps this output in SDR and prevents an active HDR claim.
 fn hdr_scanout_chain_gap(
     same_device: bool,
     framebuffer_fourcc: Fourcc,
@@ -2492,6 +2541,13 @@ impl HdrOutputProfile {
         } else {
             configured_peak
         };
+        // ST 2084 cannot carry a brighter mastering peak. Keep a raw
+        // capability probe separate from this effective frame profile.
+        let peak = if caps.supports_pq {
+            peak.min(crate::backend::wayland_udev::color_pipeline::PQ_MAX_LUMINANCE_NITS)
+        } else {
+            peak
+        };
         let peak = peak.round() as u16;
         caps.max_luminance_nits = f32::from(peak);
         caps.min_luminance_nits =
@@ -2537,6 +2593,8 @@ struct QueuedFrameData {
 struct FrameQueueBoundary {
     monotonic: std::time::Duration,
     realtime: std::time::SystemTime,
+    /// Only the accepted submission can establish the client's period.
+    refresh: Refresh,
 }
 
 impl FrameQueueBoundary {
@@ -2544,7 +2602,29 @@ impl FrameQueueBoundary {
         Self {
             monotonic: Clock::<Monotonic>::new().now().into(),
             realtime: std::time::SystemTime::now(),
+            refresh: Refresh::Unknown,
         }
+    }
+}
+
+/// The 16 ms retry fallback is never a measured mode. An asynchronous
+/// replacement need not coincide with vblank even on a fixed-rate panel.
+fn presentation_refresh(
+    period: Option<std::time::Duration>,
+    outcome: FrameSubmission,
+    fixed: bool,
+) -> Refresh {
+    if fixed
+        && matches!(
+            outcome,
+            FrameSubmission::Synchronous | FrameSubmission::AsyncFallback(_)
+        )
+        && let Some(period) = period
+        && (1..=u128::from(u32::MAX)).contains(&period.as_nanos())
+    {
+        Refresh::Fixed(period)
+    } else {
+        Refresh::Unknown
     }
 }
 
@@ -2875,13 +2955,9 @@ pub(super) struct PresentationEvidence {
     pub output_presenting: bool,
     /// Separate user opt-in from advertising the hint protocol.
     pub allow_async_flip: bool,
-    /// This output is using atomic KMS.
+    /// The submission path can request a local atomic primary replacement.
     pub submission_supports_async_flip: bool,
-    /// A caller has forced VRR on or off through `Backend::set_vrr_enabled`
-    /// (not exposed over IPC yet). The
-    /// content policy owns VRR otherwise; without this the very next frame
-    /// would recompute it and undo an explicit request, which is the same
-    /// silently-successful call the raw-property write used to produce.
+    /// A runtime override from `set_vrr`. Auto follows the content policy.
     pub vrr_override: Option<bool>,
 }
 
@@ -2950,6 +3026,12 @@ pub(super) const fn presentation_plan(e: &PresentationEvidence) -> PresentationP
     };
 
     PresentationPlan { vrr, blocker }
+}
+
+/// A cross-device target requires composition into a scanout allocation.
+/// The render card's async capability says nothing about the other driver.
+const fn async_submission_available(atomic: bool, cross_device: bool) -> bool {
+    atomic && !cross_device
 }
 
 fn primary_format_compatible(client: Fourcc, swapchain: Fourcc) -> bool {
@@ -3125,6 +3207,9 @@ fn committed_primary_blocker(
 ) -> Option<&'static str> {
     use smithay::backend::allocator::Buffer as _;
     const GEOMETRY: Option<&str> = Some("committed opaque surface does not match output");
+    if output.cross_device {
+        return Some("cross-device composition required");
+    }
     let Some(node) = node else {
         return Some("scanout device is unknown");
     };
@@ -3307,17 +3392,16 @@ pub(super) fn carry_latched_intents<'a>(
     (carried, dropped)
 }
 
-type KmsOutputManager = DrmOutputManager<
-    GbmAllocator<DrmDeviceFd>,
-    GbmFramebufferExporter<DrmDeviceFd>,
-    QueuedFrameData,
-    DrmDeviceFd,
->;
+type KmsOutputManager =
+    DrmOutputManager<GbmAllocator<DrmDeviceFd>, ScanoutExporter, QueuedFrameData, DrmDeviceFd>;
 
 struct PendingOutputInit {
+    card: u64,
+    cross_device: bool,
     identity: crate::backend::api::OutputIdentity,
     crtc: crtc::Handle,
     mode: smithay::reexports::drm::control::Mode,
+    returning_mode: Option<smithay::reexports::drm::control::Mode>,
     connector: connector::Handle,
     output: Output,
     mode_size: (i32, i32),
@@ -3339,16 +3423,12 @@ pub(super) struct KmsState {
     session_suspended: bool,
     retry_drm_at: Option<std::time::Instant>,
     scanout_node: Option<DrmNode>,
-    dev_path: std::path::PathBuf,
     pub(super) drm_device_fd: DrmDeviceFd,
-
-    pub registration_token: Option<RegistrationToken>,
 
     flush_tx: Sender<()>,
     flush_pending: Arc<AtomicBool>,
 
-    drm_output_manager: KmsOutputManager,
-    #[allow(dead_code)]
+    cards: Cards,
     gbm: GbmDevice<DrmDeviceFd>,
     renderer: GlesRenderer,
 
@@ -3417,7 +3497,6 @@ pub(super) struct KmsState {
     /// render loop treats a rejected queue as a device fault — so this is a
     /// precondition, not a preference.
     driver_supports_async_flip: bool,
-    driver_supports_monotonic_timestamp: bool,
 
     /// Mirrors the most recent `ColorPipelineDecision::delivery_blocked` so
     /// `render_if_needed` cannot submit an incompatible framebuffer after a
@@ -4053,15 +4132,12 @@ impl KmsState {
         out: &mut KmsOutputState,
         flush_tx: &Sender<()>,
         flush_pending: &AtomicBool,
-        _presentation_time: Option<std::time::Duration>,
     ) {
         if !out.send_frame_callbacks {
             return;
         }
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or(std::time::Duration::ZERO);
+        let now = crate::backend::wayland::state::frame_callback_time();
 
         let throttle = out.frame_callback_throttle;
         // Shared reborrows, not clones: the loop only reads these, and the
@@ -4159,7 +4235,7 @@ impl KmsState {
                 ),
             },
         }])?;
-        if !self.drm_output_manager.lock().device().is_atomic() {
+        if !self.cards.device(out.card).is_atomic() {
             if hdr || out.installed_ctm.is_some() || out.installed_gamma_lut.is_some() {
                 return Err("color properties need atomic KMS".into());
             }
@@ -4231,6 +4307,7 @@ impl KmsState {
         state: &crate::backend::wayland::state::JwmWaylandState,
         compositor: &super::super::compositor::WaylandCompositor,
         window: WindowId,
+        pacing: Pacing,
     ) -> Option<PrimaryRepaint> {
         if state.needs_redraw
             || !self.stable_desktop(state, compositor)
@@ -4247,10 +4324,15 @@ impl KmsState {
         let geometry = state.window_geometry.get(&window)?;
         let mut target = None;
         for head in &self.outputs {
-            if head.frame_pending || head.redraw.deferred {
+            let coverage = output_coverage(*geometry, head.origin, head.mode_size);
+            if !pacing.permits_primary_repaint(
+                &head.redraw,
+                head.frame_pending,
+                coverage == OutputCoverage::Disjoint,
+            ) {
                 return None;
             }
-            match output_coverage(*geometry, head.origin, head.mode_size) {
+            match coverage {
                 OutputCoverage::Disjoint => continue,
                 OutputCoverage::Covers
                     if target.is_none()
@@ -4940,15 +5022,22 @@ impl KmsState {
     ) -> Option<crate::backend::api::VrrCapabilities> {
         let output = self.outputs.get(output_idx)?;
         let crtc_has_vrr_property = output.vrr_property.is_some();
-        let vrr_supported_without_modeset = output.vrr_supported_without_modeset;
-        let current_enabled = self.effective_vrr(output, state);
+        let vrr_supported_without_modeset = output.vrr_capability.supported();
+        let supported =
+            reported_vrr_supported(crtc_has_vrr_property, vrr_supported_without_modeset);
+        let observed = self.observed_vrr(output, state);
         let cfg = crate::config::CONFIG.load();
         let b = cfg.behavior();
         Some(crate::backend::api::VrrCapabilities {
             // The same probe the `Backend::set_vrr_enabled` gate reads; the CRTC
             // property alone is present on every amdgpu/i915 CRTC.
-            supported: reported_vrr_supported(crtc_has_vrr_property, vrr_supported_without_modeset),
-            current_enabled,
+            supported,
+            current_enabled: observed.unwrap_or(false),
+            control: Some(output.vrr.control_status(
+                output.vrr_override,
+                supported,
+                observed.is_some(),
+            )),
             min_refresh_hz: b.vrr_min_fps,
             max_refresh_hz: b.vrr_max_fps,
         })
@@ -5962,15 +6051,16 @@ impl KmsState {
         Ok(property_count)
     }
 
-    /// Set VRR enabled/disabled for a given output (by index into self.outputs).
+    /// Schedule an explicit policy without touching the CRTC until the
+    /// output is ready for its own frame. The previous flip can still arrive.
     pub(super) fn set_vrr_for_output(
         &mut self,
         output_idx: usize,
-        enabled: bool,
+        mode: crate::backend::api::VrrMode,
     ) -> Result<(), String> {
         let output = self
             .outputs
-            .get(output_idx)
+            .get_mut(output_idx)
             .ok_or("output index out of range")?;
         if output.drm_mode_uncertain {
             return Err(format!(
@@ -5978,30 +6068,14 @@ impl KmsState {
                 output.output_name
             ));
         }
-        if !output.vrr_supported_without_modeset {
-            return Err(
-                "VRR is unsupported on this output, or cannot change without a modeset".to_string(),
-            );
-        }
-        // Latch the request rather than program it here. Going straight to
-        // the hardware would be undone by the next rendered frame, which
-        // recomputes VRR from content — the same silently-successful call the
-        // raw CRTC-property write used to produce, with jwm's own policy
-        // playing the role Smithay's cache played. The override is what the
-        // policy reads, so an explicit request survives.
-        self.outputs[output_idx].vrr_override = Some(enabled);
-        self.needs_render = true;
+        let supported = reported_vrr_supported(
+            output.vrr_property.is_some(),
+            output.vrr_capability.supported(),
+        );
+        output
+            .vrr
+            .request(&mut output.vrr_override, mode, supported)?;
         Ok(())
-    }
-
-    /// Return one output's VRR to policy control, dropping any explicit
-    /// request.
-    #[allow(dead_code, reason = "IPC surface for a later `vrr auto` command")]
-    pub(super) fn clear_vrr_override(&mut self, output_idx: usize) {
-        if let Some(output) = self.outputs.get_mut(output_idx) {
-            output.vrr_override = None;
-            self.needs_render = true;
-        }
     }
 
     /// Stage connector HDR signalling for the next compatible framebuffer.
@@ -6012,8 +6086,9 @@ impl KmsState {
     /// Pass `Some(profile)` (including CTA-861.3 HDR Static Metadata) to put the
     /// display into HDR mode, or `None` to revert to SDR (blob_id = 0,
     /// Colorspace = Default). Enabling is fail-closed on the complete scanout
-    /// chain: same DRM device, a 10-bit-or-deeper swapchain framebuffer the
-    /// primary plane can scan out, the CRTC GAMMA_LUT/CTM stages, and both
+    /// chain. Rendering and scanout must share a DRM device. The primary
+    /// plane must accept the 10-bit-or-deeper swapchain framebuffer. The
+    /// output also needs the CRTC GAMMA_LUT/CTM stages and both
     /// connector signalling properties. Any gap keeps software SDR delivery
     /// and never claims hardware HDR active. (The compositor-level gate in
     /// `set_hdr_metadata` rejects enables earlier; this layer stays correct
@@ -6045,10 +6120,7 @@ impl KmsState {
 
         if blob.is_some()
             && let Some(gap) = hdr_scanout_chain_gap(
-                // The scanout swapchain and the color stages both live on this
-                // KmsState's single DRM device (allocator and KMS fd derive
-                // from the same device fd).
-                true,
+                !self.outputs[output_idx].cross_device,
                 swapchain_fourcc,
                 &plane_formats,
                 &handles,
@@ -6073,8 +6145,7 @@ impl KmsState {
                 ColorCommitVerdict::DeviceUnavailable,
             ));
         }
-        let mgr = self.drm_output_manager.lock();
-        let dev = mgr.device();
+        let dev = self.cards.device(output.card);
 
         let blob_id: u64 = if let Some(bytes) = blob {
             let v = dev
@@ -6130,7 +6201,6 @@ impl KmsState {
         }
         self.outputs[output_idx].installed_hdr_metadata_blob =
             profile.map(|profile| (blob_id, profile));
-        drop(mgr);
 
         let _ = color_manager; // notified only after the matching frame presents.
         self.outputs[output_idx].desired_color_generation = self.outputs[output_idx]
@@ -6262,8 +6332,7 @@ impl KmsState {
             })?;
         }
         let conn_handle = output.connector;
-        let mgr = self.drm_output_manager.lock();
-        let dev = mgr.device();
+        let dev = self.cards.device(output.card);
         let mut result: Result<(), String> =
             Err("DPMS property not found on connector".to_string());
         if let Ok(props) = dev.get_properties(conn_handle) {
@@ -6278,7 +6347,6 @@ impl KmsState {
                 }
             }
         }
-        drop(mgr);
         // Track DPMS state only on success — refresh_color_pipeline_offload
         // reads dpms_off to decide whether to skip the output. If we wrote
         // here on a failed set, the next refresh would either re-install the
@@ -6480,87 +6548,81 @@ impl KmsState {
         // Create every new blob before touching hardware. A blob is inert
         // until an atomic commit references it, so unwinding after a failure
         // only needs to destroy the freshly created ids.
-        let mut created: Vec<u64> = Vec::new();
+        let mut created: Vec<(u64, u64)> = Vec::new();
         let mut staged: Vec<StagedOutputBlobs> = Vec::new();
         let result = (|state: &mut Self| {
-            let mut plans: Vec<AtomicColorOutputPlan> = Vec::new();
-            let commit_result = {
-                let mgr = state.drm_output_manager.lock();
-                let dev = mgr.device();
-                for &(index, goal) in &changed {
-                    let output = &state.outputs[index];
-                    let current = usize::from(output.installed_gamma_lut.is_some())
-                        + usize::from(output.installed_ctm.is_some())
-                        + usize::from(output.installed_hdr_metadata_blob.is_some());
-                    if !color_blob_budget_allows(
-                        output.retired_color_blobs.len(),
-                        current,
-                        usize::from(goal.gamma_lut.is_some()) + usize::from(goal.ctm.is_some()),
-                    ) {
-                        return Err(
-                            "color blob budget exhausted while waiting for presentation".into()
-                        );
-                    }
-                    let caps = output
-                        .color_pipeline_caps
-                        .as_ref()
-                        .ok_or("no color pipeline caps cached for output")?;
-                    let gamma_lut = match goal.gamma_lut {
-                        Some(tf) => {
-                            if !caps.gamma_lut_supported {
-                                return Err("CRTC does not advertise GAMMA_LUT".to_string());
-                            }
-                            let id = create_gamma_lut_blob(dev, tf, caps.gamma_lut_size as usize)?;
-                            created.push(id);
-                            Some((id, tf))
-                        }
-                        None => None,
-                    };
-                    let ctm = match goal.ctm {
-                        Some(matrix) => {
-                            if !caps.ctm_supported {
-                                return Err("CRTC does not advertise CTM".to_string());
-                            }
-                            let id = create_ctm_blob(dev, matrix)?;
-                            created.push(id);
-                            Some(id)
-                        }
-                        None => None,
-                    };
-                    plans.push(AtomicColorOutputPlan {
-                        crtc: u32::from(output.crtc),
-                        connector: u32::from(output.connector),
-                        handles: output.color_property_handles,
-                        target: ScanoutColorTarget {
-                            degamma_lut: Some(0),
-                            ctm: Some(ctm.unwrap_or(0)),
-                            gamma_lut: Some(gamma_lut.map(|(id, _)| id).unwrap_or(0)),
-                            // Connector signalling transitions are owned by
-                            // `set_hdr_metadata_for_output` and stay out of
-                            // the CRTC stage request.
-                            colorspace: None,
-                            hdr_output_metadata: None,
-                        },
-                    });
-                    staged.push(StagedOutputBlobs {
-                        index,
-                        gamma_lut,
-                        ctm,
-                    });
+            for &(index, goal) in &changed {
+                let output = &state.outputs[index];
+                let dev = state.cards.device(output.card);
+                let current = usize::from(output.installed_gamma_lut.is_some())
+                    + usize::from(output.installed_ctm.is_some())
+                    + usize::from(output.installed_hdr_metadata_blob.is_some());
+                if !color_blob_budget_allows(
+                    output.retired_color_blobs.len(),
+                    current,
+                    usize::from(goal.gamma_lut.is_some()) + usize::from(goal.ctm.is_some()),
+                ) {
+                    return Err("color blob budget exhausted while waiting for presentation".into());
                 }
-                let assignments = build_atomic_color_request(&plans)?;
+                let caps = output
+                    .color_pipeline_caps
+                    .as_ref()
+                    .ok_or("no color pipeline caps cached for output")?;
+                let gamma_lut = match goal.gamma_lut {
+                    Some(tf) => {
+                        if !caps.gamma_lut_supported {
+                            return Err("CRTC does not advertise GAMMA_LUT".to_string());
+                        }
+                        let id = create_gamma_lut_blob(dev, tf, caps.gamma_lut_size as usize)?;
+                        created.push((output.card, id));
+                        Some((id, tf))
+                    }
+                    None => None,
+                };
+                let ctm = match goal.ctm {
+                    Some(matrix) => {
+                        if !caps.ctm_supported {
+                            return Err("CRTC does not advertise CTM".to_string());
+                        }
+                        let id = create_ctm_blob(dev, matrix)?;
+                        created.push((output.card, id));
+                        Some(id)
+                    }
+                    None => None,
+                };
+                let plan = AtomicColorOutputPlan {
+                    crtc: u32::from(output.crtc),
+                    connector: u32::from(output.connector),
+                    handles: output.color_property_handles,
+                    target: ScanoutColorTarget {
+                        degamma_lut: Some(0),
+                        ctm: Some(ctm.unwrap_or(0)),
+                        gamma_lut: Some(gamma_lut.map(|(id, _)| id).unwrap_or(0)),
+                        // Connector signalling transitions are owned by
+                        // `set_hdr_metadata_for_output` and stay out of
+                        // the CRTC stage request.
+                        colorspace: None,
+                        hdr_output_metadata: None,
+                    },
+                };
+                // Object and property IDs are scoped to the DRM file.
+                let assignments = build_atomic_color_request(&[plan])?;
                 stage_atomic_color_request(dev, &assignments)
-                    .map_err(ColorCommitError::into_message)
-            };
-            commit_result.map(|_| plans.len())
+                    .map_err(ColorCommitError::into_message)?;
+                staged.push(StagedOutputBlobs {
+                    index,
+                    gamma_lut,
+                    ctm,
+                });
+            }
+            Ok::<_, String>(staged.len())
         })(self);
 
         let committed = match result {
             Ok(committed) => committed,
             Err(error) => {
-                let mgr = self.drm_output_manager.lock();
-                for id in created {
-                    let _ = mgr.device().destroy_property_blob(id);
+                for (card, id) in created {
+                    let _ = self.cards.device(card).destroy_property_blob(id);
                 }
                 return Err(error);
             }
@@ -6598,8 +6660,7 @@ impl KmsState {
             None => return Ok(()),
         };
         let crtc = output.crtc;
-        let mgr = self.drm_output_manager.lock();
-        let dev = mgr.device();
+        let dev = self.cards.device(output.card);
         // Set GAMMA_LUT to 0 first so the CRTC reverts before the blob is
         // destroyed. If clearing fails, retain both the blob handle and the
         // tracked state: the CRTC may still reference this transform and the
@@ -6620,7 +6681,6 @@ impl KmsState {
         }
         prop_result?;
         let _ = dev.destroy_property_blob(blob);
-        drop(mgr);
 
         self.outputs[output_idx].installed_gamma_lut = None;
         self.invalidate_color_delivery_after_hardware_change(output_idx);
@@ -6643,8 +6703,7 @@ impl KmsState {
             None => return Ok(()),
         };
         let crtc = output.crtc;
-        let mgr = self.drm_output_manager.lock();
-        let dev = mgr.device();
+        let dev = self.cards.device(output.card);
         let mut prop_result: Result<(), String> = Err("CTM property not found on CRTC".to_string());
         if let Ok(props) = dev.get_properties(crtc) {
             let (handles, _values) = props.as_props_and_values();
@@ -6659,7 +6718,6 @@ impl KmsState {
         }
         prop_result?;
         let _ = dev.destroy_property_blob(blob);
-        drop(mgr);
 
         self.outputs[output_idx].installed_ctm = None;
         self.invalidate_color_delivery_after_hardware_change(output_idx);
@@ -6826,7 +6884,7 @@ impl KmsState {
         drop(behavior);
         Some(HdrEnableEvidence {
             chain_gap: hdr_scanout_chain_gap(
-                true,
+                !output.cross_device,
                 output.swapchain_fourcc,
                 &output.primary_plane_formats,
                 &output.color_property_handles,
@@ -6943,7 +7001,7 @@ impl KmsState {
         let Some(output) = self.outputs.get(index) else {
             return false;
         };
-        if !output.vrr_supported_without_modeset || !output.vrr.should_attempt(want) {
+        if !output.vrr_capability.permits(want) || !output.vrr.should_attempt(want) {
             return false;
         }
         let crtc = output.crtc;
@@ -6991,9 +7049,7 @@ impl KmsState {
         // it again, and a per-frame retry is a per-frame allocation.
         if let Some(output) = self.outputs.get_mut(index) {
             output.vrr.record(want, staged);
-            if needs_modeset {
-                output.vrr_supported_without_modeset = false;
-            }
+            output.vrr_capability.attempted(needs_modeset);
         }
         true
     }
@@ -7092,6 +7148,7 @@ impl KmsState {
                 transform: output.output.current_transform(),
                 output_tf: output.output_tf,
                 working_to_output_row_major: output.output_ctm,
+                staged_hdr_peak_nits: output.staged_hdr_caps().map(|caps| caps.max_luminance_nits),
                 source_peak_working: source_peaks
                     .get(&output.output_name)
                     .copied()
@@ -7319,7 +7376,6 @@ impl KmsState {
             .outputs
             .get(output_idx)
             .ok_or("output index out of range")?;
-        let crtc = output.crtc;
         let stages_installed =
             output.installed_ctm.is_some() || output.installed_gamma_lut.is_some();
         let identity = gamma_ramp_is_identity(gamma_size, ramp);
@@ -7374,7 +7430,7 @@ impl KmsState {
             self.needs_render = true;
             return Ok(());
         }
-        let result = self.write_legacy_gamma(crtc, gamma_size, ramp);
+        let result = self.write_legacy_gamma(output_idx, gamma_size, ramp);
         let output = &mut self.outputs[output_idx];
         output.legacy_gamma_override = result.is_err() || !identity;
         output.client_gamma = client_gamma;
@@ -7387,7 +7443,7 @@ impl KmsState {
     /// then green then blue) on a CRTC.
     fn write_legacy_gamma(
         &mut self,
-        crtc: crtc::Handle,
+        output_idx: usize,
         gamma_size: u32,
         ramp: &[u16],
     ) -> Result<(), String> {
@@ -7403,9 +7459,9 @@ impl KmsState {
                 sz.saturating_mul(3)
             ));
         };
-        let mgr = self.drm_output_manager.lock();
-        mgr.device()
-            .set_gamma(crtc, red, green, blue)
+        self.cards
+            .device(self.outputs[output_idx].card)
+            .set_gamma(self.outputs[output_idx].crtc, red, green, blue)
             .map_err(|e| format!("DRM set_gamma failed: {e:?}"))
     }
 
@@ -7427,13 +7483,12 @@ impl KmsState {
         ) {
             return;
         }
-        let crtc = output.crtc;
         let gamma = output.client_gamma.clone();
         self.outputs[output_idx].client_gamma_pending = false;
         let Some(gamma) = gamma else {
             return;
         };
-        match self.write_legacy_gamma(crtc, gamma.gamma_size, &gamma.ramp) {
+        match self.write_legacy_gamma(output_idx, gamma.gamma_size, &gamma.ramp) {
             Ok(()) => log::info!(
                 "[kms-cm] wrote the pending gamma ramp on {} after the CRTC stages cleared",
                 self.outputs[output_idx].output_name
@@ -7732,9 +7787,9 @@ impl KmsState {
             } else {
                 let conn = self.outputs[idx].connector;
                 let force_drm_mode = self.outputs[idx].drm_mode_uncertain;
-                let mgr = self.drm_output_manager.lock();
-                let info = mgr
-                    .device()
+                let info = self
+                    .cards
+                    .device(self.outputs[idx].card)
                     .get_connector(conn, false)
                     .map_err(|e| format!("get_connector failed: {e:?}"))?;
                 // Prefer the exact refresh captured by a transaction snapshot;
@@ -7766,7 +7821,6 @@ impl KmsState {
                         wl.size == cur.size && wl.refresh == cur.refresh
                     });
                 }
-                drop(mgr);
                 match found {
                     Some(m)
                         if force_drm_mode
@@ -9094,12 +9148,12 @@ impl KmsState {
     /// Actual hardware gamma LUT size per output (output name -> entries).
     /// Queried from the CRTC; falls back to 256 if the driver doesn't report it.
     pub(super) fn gamma_sizes(&mut self) -> Vec<(String, u32)> {
-        let mgr = self.drm_output_manager.lock();
-        let dev = mgr.device();
         self.outputs
             .iter()
             .map(|o| {
-                let size = dev
+                let size = self
+                    .cards
+                    .device(o.card)
                     .get_crtc(o.crtc)
                     .ok()
                     .map(|info| info.gamma_length())
@@ -9129,16 +9183,24 @@ impl KmsState {
         kms_flip::ScanoutTotals::collect(self.outputs.iter().map(|out| &out.confirmed_scanout))
     }
 
+    fn observed_vrr(
+        &self,
+        out: &KmsOutputState,
+        state: &crate::backend::wayland::state::JwmWaylandState,
+    ) -> Option<bool> {
+        out.vrr.observed(
+            !self.session_suspended,
+            Self::output_participates(out, state),
+            !out.drm_mode_uncertain && !out.presentation_uncertain,
+        )
+    }
+
     fn effective_vrr(
         &self,
         out: &KmsOutputState,
         state: &crate::backend::wayland::state::JwmWaylandState,
     ) -> bool {
-        out.vrr.active(
-            !self.session_suspended,
-            Self::output_participates(out, state),
-            !out.drm_mode_uncertain && !out.presentation_uncertain,
-        )
+        self.observed_vrr(out, state).unwrap_or(false)
     }
 
     /// Publish one consistent snapshot after dispatching flips, DPMS and
@@ -9348,8 +9410,17 @@ impl KmsState {
                 .iter()
                 .map(|o| {
                     let watchdog = frame_watchdog_timeout(o.refresh_interval);
+                    let card = &self.cards.by_id[&o.card];
                     crate::backend::api::PresentationTimingOutputStatus {
                         output_name: o.output_name.clone(),
+                        render_device: Some(
+                            self.cards.by_id[&self.cards.primary]
+                                .path
+                                .display()
+                                .to_string(),
+                        ),
+                        scanout_device: Some(card.path.display().to_string()),
+                        scanout_buffer_path: Some(card.exporter.path()),
                         output_generation: o.presentation_output_generation,
                         refresh_interval_ms: o.refresh_interval.as_secs_f64() * 1000.0,
                         last_vblank_monotonic_ms: o
@@ -9419,11 +9490,7 @@ impl KmsState {
     }
 
     pub(super) fn dev_t(&self) -> libc::dev_t {
-        use std::os::unix::io::AsRawFd;
-        let raw_fd = self.drm_device_fd.as_raw_fd();
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        unsafe { libc::fstat(raw_fd, &mut stat) };
-        stat.st_rdev
+        self.cards.primary
     }
 
     pub(super) fn new(
@@ -9487,7 +9554,7 @@ impl KmsState {
             GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
         );
         let scanout_node = DrmNode::from_file(&fd).ok();
-        let exporter = GbmFramebufferExporter::new(gbm.clone(), NodeFilter::from(scanout_node));
+        let exporter = ScanoutExporter::local(gbm.clone(), NodeFilter::from(scanout_node));
 
         let render_formats: FormatSet = renderer
             .egl_context()
@@ -9507,7 +9574,7 @@ impl KmsState {
         let mut drm_output_manager = DrmOutputManager::new(
             drm,
             allocator,
-            exporter,
+            exporter.clone(),
             Some(gbm.clone()),
             color_formats.into_iter(),
             render_formats,
@@ -9550,12 +9617,13 @@ impl KmsState {
         // metadata used to build wl_output and the policy inventory.
         let connected = super::scan_card_outputs(dev_id, drm_output_manager.device())
             .map_err(|error| KmsInitError::InitializeOutput(error.to_string()))?;
-        scan.replace_probe(connected);
+        scan.replace_card(dev_id, connected);
         let pending = Self::scan_output_candidates(
             drm_output_manager.device(),
             dev_id,
             &scan.connector_info(),
             &[],
+            false,
         )?;
         let outputs = Self::initialize_outputs(
             pending,
@@ -9578,12 +9646,27 @@ impl KmsState {
             session_suspended: false,
             retry_drm_at: None,
             scanout_node,
-            dev_path: dev_path.to_path_buf(),
             drm_device_fd: fd.clone(),
-            registration_token: None,
+
             flush_tx,
             flush_pending,
-            drm_output_manager,
+            cards: Cards {
+                primary: dev_id,
+                failed: HashSet::new(),
+                heads_removed: false,
+                by_id: [(
+                    dev_id,
+                    Card {
+                        manager: drm_output_manager,
+                        exporter,
+                        path: dev_path.to_path_buf(),
+                        token: None,
+                        monotonic: driver_supports_monotonic_timestamp,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            },
             gbm,
             renderer,
             needs_render: true,
@@ -9611,7 +9694,6 @@ impl KmsState {
             image_capture_toplevel_offscreen: None,
             last_presentation_time: None,
             driver_supports_async_flip,
-            driver_supports_monotonic_timestamp,
             // Construction has not established the neutral hardware baseline
             // yet. Even though the event loop cannot dispatch this handle until
             // `new` returns, keep the invariant explicit in the state itself.
@@ -9625,34 +9707,14 @@ impl KmsState {
             presented_locked_frames: Vec::new(),
         }));
 
-        let handle_clone = handle.clone();
-        let token = event_loop_handle
-            .insert_source(notifier, move |event, metadata, state| match event {
-                DrmEvent::VBlank(crtc) => {
-                    let presented = {
-                        let mut kms = handle_clone.borrow_mut();
-                        kms.on_vblank(
-                            crtc,
-                            metadata,
-                            state.color_manager.as_ref(),
-                            state.presentation_generation,
-                        );
-                        state.scanout_hint = kms.confirmed_scanout().window;
-                        kms.take_presented_locked_frames()
-                    };
-                    for (output_name, epoch) in presented {
-                        state.note_locked_frame_presented(&output_name, epoch);
-                    }
-                }
-                DrmEvent::Error(err) => {
-                    log::warn!("{}: {err:?}", renderer_ctx("process DRM event"));
-                }
-            })
-            .map_err(|error| {
-                KmsInitError::InitializeOutput(format!("failed to register DRM notifier: {error}"))
-            })?;
-
-        handle.borrow_mut().registration_token = Some(token);
+        let token = kms_cards::register(&handle, dev_id, notifier, &event_loop_handle)?;
+        handle
+            .borrow_mut()
+            .cards
+            .by_id
+            .get_mut(&dev_id)
+            .unwrap()
+            .token = Some(token);
 
         // Do not inherit a previous DRM master's color blobs under an empty
         // userspace tracker. This is deliberately the constructor's final
@@ -9664,15 +9726,14 @@ impl KmsState {
         // changes the input domain; HDR_OUTPUT_METADATA is reset because an
         // inherited output signal would make the sink reinterpret safe sRGB.
         let reset_result = {
-            let mut state = handle.borrow_mut();
+            let state = handle.borrow();
             let crtcs: Vec<_> = state.outputs.iter().map(|output| output.crtc).collect();
             let connectors: Vec<_> = state
                 .outputs
                 .iter()
                 .map(|output| output.connector)
                 .collect();
-            let mgr = state.drm_output_manager.lock();
-            Self::reset_scanout_color_properties(mgr.device(), &crtcs, &connectors)
+            Self::reset_scanout_color_properties(state.cards.device(dev_id), &crtcs, &connectors)
         };
         let cleared = match reset_result {
             Ok(cleared) => cleared,
@@ -9681,7 +9742,15 @@ impl KmsState {
                 // owns_scanout_color_state is still false, dropping this failed
                 // construction cannot retry the reset and mutate color state
                 // still tracked by the old live KMS instance.
-                if let Some(token) = handle.borrow_mut().registration_token.take() {
+                if let Some(token) = handle
+                    .borrow_mut()
+                    .cards
+                    .by_id
+                    .get_mut(&dev_id)
+                    .unwrap()
+                    .token
+                    .take()
+                {
                     let _ = event_loop_handle.remove(token);
                 }
                 return Err(KmsInitError::InitializeOutput(format!(
@@ -9708,6 +9777,7 @@ impl KmsState {
         dev_id: u64,
         connector_info: &std::collections::HashMap<u64, &crate::backend::api::OutputInfo>,
         existing: &[KmsOutputState],
+        cross_device: bool,
     ) -> Result<Vec<PendingOutputInit>, KmsInitError> {
         let res = drm_device.resource_handles().map_err(|e| {
             KmsInitError::InitializeOutput(format!("resource_handles failed: {e:?}"))
@@ -9738,7 +9808,8 @@ impl KmsState {
                 existing
                     .iter()
                     .find(|out| {
-                        out.connector == conn.handle()
+                        out.card == dev_id
+                            && out.connector == conn.handle()
                             && res.crtcs().contains(&out.crtc)
                             && (routes.is_empty() || routes.contains(&out.crtc))
                     })
@@ -9773,7 +9844,8 @@ impl KmsState {
             let (frame_callback_throttle, refresh_interval) = refresh_timing_for_mode(wl_mode);
 
             let key = (dev_id << 32) | u64::from(u32::from(conn.handle()));
-            let output_name = format!("{:?}-{}", conn.interface(), conn.interface_id());
+            let name = format!("{:?}-{}", conn.interface(), conn.interface_id());
+            let output_name = super::scoped_connector_name(dev_id, cross_device, &name);
             let info = connector_info
                 .get(&key)
                 .filter(|info| info.name == output_name)
@@ -9798,9 +9870,12 @@ impl KmsState {
             output.change_current_state(Some(wl_mode), None, None, Some(origin.into()));
 
             pending.push(PendingOutputInit {
+                card: dev_id,
+                cross_device,
                 identity: info.identity.clone(),
                 crtc,
                 mode,
+                returning_mode: None,
                 connector: conn.handle(),
                 output,
                 mode_size: (mode.size().0 as i32, mode.size().1 as i32),
@@ -9824,19 +9899,43 @@ impl KmsState {
             DrmOutputRenderElements::default();
         let mut outputs: Vec<KmsOutputState> = Vec::new();
 
-        for p in pending {
-            let drm_output = drm_output_manager
-                .lock()
-                .initialize_output::<_, SolidColorRenderElement>(
-                    p.crtc,
-                    p.mode,
-                    &[p.connector],
-                    &p.output,
-                    None,
-                    renderer,
-                    &render_elements,
-                )
-                .map_err(|e| KmsInitError::InitializeOutput(format!("{e}")))?;
+        for mut p in pending {
+            // initialize_output renders and synchronously commits a black
+            // frame, exercising PRIME or the copy before exposing the head.
+            let mut initialize = |mode| {
+                p.output
+                    .change_current_state(Some(WlMode::from(mode)), None, None, None);
+                drm_output_manager
+                    .lock()
+                    .initialize_output::<_, SolidColorRenderElement>(
+                        p.crtc,
+                        mode,
+                        &[p.connector],
+                        &p.output,
+                        None,
+                        renderer,
+                        &render_elements,
+                    )
+            };
+            let restored = p.returning_mode.and_then(|mode| match initialize(mode) {
+                Ok(output) => Some((output, mode)),
+                Err(error) => {
+                    log::warn!(
+                        "[kms] {} rejected saved mode, retrying preferred: {error}",
+                        p.output.name()
+                    );
+                    None
+                }
+            });
+            let drm_output = if let Some((output, mode)) = restored {
+                p.mode = mode;
+                p.mode_size = (i32::from(mode.size().0), i32::from(mode.size().1));
+                (p.frame_callback_throttle, p.refresh_interval) =
+                    refresh_timing_for_mode(WlMode::from(mode));
+                output
+            } else {
+                initialize(p.mode).map_err(|e| KmsInitError::InitializeOutput(format!("{e}")))?
+            };
 
             // Owned by the output state from here on, so a failed
             // construction or the replaced state's teardown withdraws it.
@@ -9952,34 +10051,27 @@ impl KmsState {
 
             let refresh_interval = p.refresh_interval;
             let output_name = p.output.name();
-            // Probed once: the answer changes only on hotplug, and asking
-            // costs two ioctls plus a rebuilt connector info struct.
-            // `RequiresModeset` deliberately does not count — Smithay's
-            // `use_vrr` falls back to a modesetting test commit there and
-            // leaves the surface with pending state, turning the next frame
-            // into a full commit.
-            let vrr_support =
-                drm_output.with_compositor(|compositor| compositor.vrr_supported(p.connector));
-            let vrr_supported_without_modeset = vrr_property.is_some()
-                && matches!(
-                    vrr_support,
-                    Ok(smithay::backend::drm::VrrSupport::Supported)
-                );
+            let vrr_capability = VrrCapability::new(drm_output.with_compositor(|c| {
+                classify_vrr_probe(
+                    c.vrr_supported(p.connector).ok(),
+                    !c.surface().is_legacy(),
+                    vrr_property.is_some(),
+                )
+            }));
             // Device reset disables CRTCs but can leave VRR_ENABLED
             // inherited from the previous session until the first commit.
             let vrr_applied = crtc_active && vrr_enabled;
             crate::backend::wayland_udev::output_management::init_adaptive_sync(
                 &p.output,
-                matches!(
-                    vrr_support,
-                    Ok(smithay::backend::drm::VrrSupport::NotSupported)
-                ) && drm_output.with_compositor(|c| !c.surface().is_legacy()),
+                vrr_capability.fixed_rate(),
                 vrr_applied,
             );
             let output_params =
                 crate::backend::wayland_udev::color_management::params_for_output(&p.output);
             let (output_tf, output_ctm) = output_color_target(&output_params);
             outputs.push(KmsOutputState {
+                card: p.card,
+                cross_device: p.cross_device,
                 identity: p.identity,
                 crtc: p.crtc,
                 connector: p.connector,
@@ -10031,7 +10123,7 @@ impl KmsState {
                 retired_color_blobs: Vec::new(),
                 hdr_connector_commit_rejected: false,
                 scanout_color_commit_rejected: false,
-                vrr_supported_without_modeset,
+                vrr_capability,
                 vrr_property,
                 vrr: VrrApplyRecord::new(vrr_applied),
                 vrr_override: None,
@@ -10048,8 +10140,9 @@ impl KmsState {
 
     /// The live device owns DRM master, its notifier, and all current framebuffers.
     pub(super) fn active_card(&self, id: u64, path: &Path) -> Option<&DrmDevice> {
-        let device = self.drm_output_manager.device();
-        (self.dev_path == path && self.dev_t() == id && device.is_active()).then_some(device)
+        let card = self.cards.by_id.get(&id)?;
+        let device = card.manager.device();
+        (card.path == path && device.is_active()).then_some(device)
     }
 
     fn invalidate_output_set(&mut self) {
@@ -10076,9 +10169,9 @@ impl KmsState {
         self.invalidate_output_set();
         // libseat has already acknowledged the seat's revocation. A second
         // DROP_MASTER on the same open file would race the incoming owner.
-        self.drm_output_manager
-            .device_mut()
-            .pause_after_master_revocation();
+        for card in self.cards.by_id.values_mut() {
+            card.manager.device_mut().pause_after_master_revocation();
+        }
         self.owns_scanout_color_state = false;
         for index in 0..self.outputs.len() {
             self.drop_hdr_claim(index, color_manager);
@@ -10098,26 +10191,26 @@ impl KmsState {
         }
     }
 
-    /// Reactivate the seat's original DRM file. Retaking the same device
+    /// Reactivate each card's original DRM file. Retaking the same device
     /// through a second DrmDeviceFd would give two owners of the master lock.
     /// Reset even on a retry following a partially failed modeset. Keep
     /// rendering suspended until discovery and the color reset succeed.
     pub(super) fn reactivate_device(&mut self) -> Result<(), KmsInitError> {
-        let device = self.drm_output_manager.device_mut();
-        device.activate(false).map_err(KmsInitError::DrmInit)?;
-        device.reset_state().map_err(KmsInitError::DrmInit)?;
+        for (&id, card) in &mut self.cards.by_id {
+            let device = card.manager.device_mut();
+            if let Err(error) = device.activate(false).and_then(|()| device.reset_state()) {
+                if id == self.cards.primary {
+                    return Err(KmsInitError::DrmInit(error));
+                }
+                log::warn!("[kms] retiring {} on resume: {error}", card.path.display());
+                self.cards.failed.insert(id);
+            }
+        }
         Ok(())
     }
 
     pub(super) fn resume_session(&mut self) -> Result<(), KmsInitError> {
-        let crtcs: Vec<_> = self.outputs.iter().map(|out| out.crtc).collect();
-        let connectors: Vec<_> = self.outputs.iter().map(|out| out.connector).collect();
-        Self::reset_scanout_color_properties(self.drm_output_manager.device(), &crtcs, &connectors)
-            .map_err(|error| {
-                KmsInitError::InitializeOutput(format!(
-                    "failed to establish neutral color on session activation: {error}"
-                ))
-            })?;
+        self.cards.reset_outputs(&self.outputs)?;
         self.owns_scanout_color_state = true;
         for out in &mut self.outputs {
             // reset_state disabled the old planes synchronously. The next
@@ -10155,17 +10248,23 @@ impl KmsState {
         if self.session_suspended || std::time::Instant::now() < deadline {
             return;
         }
-        match self.drm_output_manager.lock().activate(false) {
-            Ok(()) => {
-                self.retry_drm_at = None;
-                self.needs_render = true;
-            }
-            Err(error) => {
-                self.retry_drm_at =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
-                log::warn!("{}: {error:?}", renderer_ctx("reactivate DRM backend"));
+        self.retry_drm_at = None;
+        for (&id, card) in &mut self.cards.by_id {
+            if let Err(error) = card.manager.lock().activate(false) {
+                log::warn!(
+                    "{} on {}: {error:?}",
+                    renderer_ctx("reactivate DRM backend"),
+                    card.path.display()
+                );
+                if id != self.cards.primary {
+                    self.cards.failed.insert(id);
+                } else {
+                    self.retry_drm_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+                }
             }
         }
+        self.needs_render = true;
     }
 
     /// Reconcile connectors on the live DRM master. Opening a second handle
@@ -10174,20 +10273,25 @@ impl KmsState {
     /// A disconnected last head leaves the device ready for the next plug.
     pub(super) fn refresh_connectors(
         &mut self,
-        dev_id: u64,
         connector_info: &std::collections::HashMap<u64, &crate::backend::api::OutputInfo>,
         replaced: &HashSet<String>,
         state: &crate::backend::wayland::state::JwmWaylandState,
         event_loop_handle: LoopHandle<'static, crate::backend::wayland::state::JwmWaylandState>,
     ) -> Result<bool, KmsInitError> {
         // The policy scan has just force-probed these connectors on this fd.
-        let pending = Self::scan_output_candidates(
-            self.drm_output_manager.device(),
-            dev_id,
-            connector_info,
-            &self.outputs,
-        )?;
-        let order: Vec<_> = pending.iter().map(|p| p.connector).collect();
+        let mut pending = Vec::new();
+        for card in self.cards.ordered_ids() {
+            pending.extend(Self::scan_output_candidates(
+                self.cards.device(card),
+                card,
+                connector_info,
+                &self.outputs,
+                card != self.cards.primary,
+            )?);
+        }
+        // DRM object handles are scoped to a device. Even adjacent GPUs
+        // routinely assign identical connector and CRTC handles.
+        let order: Vec<_> = pending.iter().map(|p| (p.card, p.connector)).collect();
         let keep: HashSet<_> = self
             .outputs
             .iter()
@@ -10195,21 +10299,30 @@ impl KmsState {
                 !replaced.contains(&out.output_name)
                     && !out.drm_mode_uncertain
                     && pending.iter().any(|p| {
-                        p.connector == out.connector
+                        p.card == out.card
+                            && p.connector == out.connector
                             && p.crtc == out.crtc
                             && output_can_survive_hotplug(&out.output, &p.output)
                     })
             })
-            .map(|out| out.connector)
+            .map(|out| (out.card, out.connector))
             .collect();
-        if keep.len() == self.outputs.len() && keep.len() == pending.len() {
+        // Also run before the unchanged-topology fast path. Every retained
+        // output must be checked, even if an earlier probe changed.
+        for out in &mut self.outputs {
+            if keep.contains(&(out.card, out.connector)) {
+                self.needs_render |= out.reprobe_vrr(self.cards.device(out.card));
+            }
+        }
+        let removed = std::mem::take(&mut self.cards.heads_removed);
+        if !removed && keep.len() == self.outputs.len() && keep.len() == pending.len() {
             return Ok(false);
         }
 
         // The old frame's proof and color plan refer to the old output set.
         // Pending submissions on surviving CRTCs keep their own userdata and
         // must still be retired by the matching DRM event.
-        if self.outputs.iter().all(|out| !out.drm_mode_uncertain) {
+        if !removed && self.outputs.iter().all(|out| !out.drm_mode_uncertain) {
             self.layouts.remember(
                 self.outputs
                     .iter()
@@ -10218,59 +10331,88 @@ impl KmsState {
             );
         }
         self.invalidate_output_set();
-        self.withdraw_surface_membership(state, |output| !keep.contains(&output.connector));
+        self.withdraw_surface_membership(state, |output| {
+            !keep.contains(&(output.card, output.connector))
+        });
         let retired: Vec<_> = self
             .outputs
-            .extract_if(.., |out| !keep.contains(&out.connector))
+            .extract_if(.., |out| !keep.contains(&(out.card, out.connector)))
             .collect();
         for out in &mut self.outputs {
             out.desktop_damage.invalidate();
             out.redraw.deferred = false;
         }
-        Self::release_output_colors(
-            &mut self.drm_output_manager,
-            &retired,
-            self.owns_scanout_color_state,
-        );
+        Self::release_output_colors(&self.cards, &retired, self.owns_scanout_color_state);
         // Release CRTCs before initializing their replacements, outside the
         // manager lock. DrmOutput::drop takes that same lock.
         drop(retired);
-        let fresh = Self::initialize_outputs(
-            pending
-                .into_iter()
-                .filter(|p| !keep.contains(&p.connector))
-                .collect(),
-            &mut self.drm_output_manager,
-            &mut self.renderer,
-            &state.display_handle,
-            &event_loop_handle,
-        )?;
-        if !fresh.is_empty() && !self.session_suspended {
-            // A new signal must start neutral without disturbing the live
-            // gamma ramps, CTMs or HDR claims on any surviving connector.
-            let crtcs: Vec<_> = fresh.iter().map(|out| out.crtc).collect();
-            let connectors: Vec<_> = fresh.iter().map(|out| out.connector).collect();
-            Self::reset_scanout_color_properties(
-                self.drm_output_manager.device(),
-                &crtcs,
-                &connectors,
-            )
-            .map_err(|error| {
-                KmsInitError::InitializeOutput(format!(
-                    "failed to establish neutral color on new outputs: {error}"
-                ))
-            })?;
+        if crate::config::CONFIG
+            .load()
+            .behavior()
+            .wlr_output_mgmt_allow_modeset
+        {
+            let panels = pending
+                .iter()
+                .map(|p| {
+                    let mm = p.output.physical_properties().size;
+                    (&p.identity, (mm.w, mm.h))
+                })
+                .collect::<Vec<_>>();
+            if let Some(modes) = self.layouts.returning_modes(&panels) {
+                for (p, mode) in pending.iter_mut().zip(modes) {
+                    if keep.contains(&(p.card, p.connector)) {
+                        continue;
+                    }
+                    if let Ok(info) = self.cards.device(p.card).get_connector(p.connector, false) {
+                        p.returning_mode =
+                            kms_layout::returning_mode(info.modes(), p.mode, mode, |m| {
+                                let wl = WlMode::from(m);
+                                (wl.size.w, wl.size.h, wl.refresh)
+                            });
+                    }
+                }
+            }
         }
-        self.outputs.extend(fresh);
+        pending.retain(|p| !keep.contains(&(p.card, p.connector)));
+        for id in self.cards.ordered_ids() {
+            let additions = pending.extract_if(.., |p| p.card == id).collect::<Vec<_>>();
+            if additions.is_empty() {
+                continue;
+            }
+            let fresh = Self::initialize_outputs(
+                additions,
+                &mut self.cards.by_id.get_mut(&id).unwrap().manager,
+                &mut self.renderer,
+                &state.display_handle,
+                &event_loop_handle,
+            )
+            .and_then(|outputs| {
+                // Start the new signal neutral. Preserve surviving color state.
+                if !self.session_suspended {
+                    self.cards.reset_outputs(&outputs)?;
+                }
+                Ok(outputs)
+            });
+            match fresh {
+                Ok(outputs) => self.outputs.extend(outputs),
+                Err(error) if id != self.cards.primary => {
+                    log::warn!(
+                        "[kms] cannot drive secondary {}: {error}",
+                        self.cards.by_id[&id].path.display()
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
         self.outputs.sort_by_key(|out| {
             order
                 .iter()
-                .position(|&connector| connector == out.connector)
+                .position(|&key| key == (out.card, out.connector))
         });
         let retained: Vec<_> = self
             .outputs
             .iter()
-            .map(|out| keep.contains(&out.connector))
+            .map(|out| keep.contains(&(out.card, out.connector)))
             .collect();
         let mut heads: Vec<_> = self
             .outputs
@@ -10280,7 +10422,8 @@ impl KmsState {
         if !self.layouts.place(&mut heads, &retained) {
             // No positions have been published yet. Drop the new neutral
             // heads and leave the live scanouts at their old positions.
-            self.outputs.retain(|out| keep.contains(&out.connector));
+            self.outputs
+                .retain(|out| keep.contains(&(out.card, out.connector)));
             return Err(KmsInitError::InitializeOutput(
                 "new layout exceeds the framebuffer limit".into(),
             ));
@@ -10324,7 +10467,9 @@ impl KmsState {
     }
 
     pub(super) fn native_presentation_supported(&self) -> bool {
-        self.driver_supports_monotonic_timestamp
+        self.outputs
+            .iter()
+            .all(|out| self.cards.by_id[&out.card].monotonic)
             && self
                 .outputs
                 .iter()
@@ -10925,11 +11070,8 @@ impl KmsState {
                 .observe_hint(hinted_surface.as_ref());
             let client_asked_to_tear = hinted_surface.is_some();
             let out = &self.outputs[out_idx];
-            // `vrr_supported` walks the connector's properties and rebuilds
-            // its whole info struct — two ioctls with allocations, for an
-            // answer that only changes on hotplug. It is probed once at init.
-            let vrr_supported_without_modeset = out.vrr_supported_without_modeset;
-            let (commit_pending, submission_supports_async_flip) = out
+            let vrr_supported_without_modeset = out.vrr_capability.supported();
+            let (commit_pending, atomic) = out
                 .drm_output
                 .with_compositor(|c| (c.surface().commit_pending(), !c.surface().is_legacy()));
             let evidence = PresentationEvidence {
@@ -10944,7 +11086,10 @@ impl KmsState {
                 color_delivery_retry_required,
                 commit_pending,
                 output_presenting: true,
-                submission_supports_async_flip,
+                submission_supports_async_flip: async_submission_available(
+                    atomic,
+                    out.cross_device,
+                ),
                 allow_async_flip,
                 vrr_override: out.vrr_override,
             };
@@ -11599,6 +11744,11 @@ impl KmsState {
             );
             let frame_flags =
                 presentation_proof_frame_flags(frame_flags, fbo_for_output || direct_for_output);
+            let frame_flags = if out.cross_device {
+                FrameFlags::empty()
+            } else {
+                frame_flags
+            };
 
             match out.drm_output.render_frame(
                 &mut self.renderer,
@@ -11610,7 +11760,7 @@ impl KmsState {
                     // Smithay cannot attach a native fence on every driver.
                     // Never submit an unfinished swapchain buffer in that case.
                     if !res.is_empty
-                        && res.needs_sync()
+                        && (out.cross_device || res.needs_sync())
                         && let PrimaryPlaneElement::Swapchain(primary) = &res.primary_element
                         && let Err(error) = primary.sync.wait()
                     {
@@ -11793,7 +11943,7 @@ impl KmsState {
                         out.send_frame_callbacks = true;
                         out.frame_callback_roots = frame_roots;
                         out.frame_callback_visible = visible_surfaces;
-                        Self::deliver_frame_callbacks(out, &flush_tx, &flush_pending, None);
+                        Self::deliver_frame_callbacks(out, &flush_tx, &flush_pending);
                         continue;
                     }
 
@@ -11992,7 +12142,17 @@ impl KmsState {
                             }
                             out.frame_pending = true;
                             out.frame_pending_since = Some(now);
-                            out.frame_pending_boundary = Some(queue_boundary);
+                            out.frame_pending_boundary = Some(FrameQueueBoundary {
+                                refresh: presentation_refresh(
+                                    out.frame_callback_throttle,
+                                    outcome,
+                                    !out.drm_mode_uncertain
+                                        && ((out.vrr_capability.fixed_rate()
+                                            && out.vrr_property.is_none())
+                                            || out.vrr.confirmed_fixed()),
+                                ),
+                                ..queue_boundary
+                            });
                             out.presentation_submission = Some(submission);
                             out.frame_pending_lock_epoch =
                                 state.session_locked.then_some(state.session_lock_epoch);
@@ -12004,8 +12164,17 @@ impl KmsState {
                 }
                 Err(err) => {
                     any_failed = true;
-                    log::warn!("{}: {err:?}", renderer_ctx("render DRM frame"));
-
+                    log::warn!(
+                        "{} on {}: {err:?}",
+                        renderer_ctx("render DRM frame"),
+                        out.output_name
+                    );
+                    if out.cross_device {
+                        // A foreign buffer can become unimportable after a
+                        // mode change. Keep the render GPU and siblings live.
+                        self.cards.failed.insert(out.card);
+                        continue;
+                    }
                     self.retry_drm_at =
                         Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
                     break;
@@ -12035,6 +12204,7 @@ impl KmsState {
 
     pub(super) fn on_vblank(
         &mut self,
+        card: u64,
         crtc: crtc::Handle,
         metadata: &mut Option<DrmEventMetadata>,
         color_manager: Option<&crate::backend::wayland_udev::color_management::ColorManagerState>,
@@ -12042,7 +12212,11 @@ impl KmsState {
     ) {
         let flush_tx = self.flush_tx.clone();
         let flush_pending = self.flush_pending.clone();
-        let Some(output_idx) = self.outputs.iter().position(|output| output.crtc == crtc) else {
+        let Some(output_idx) = self
+            .outputs
+            .iter()
+            .position(|output| (output.card, output.crtc) == (card, crtc))
+        else {
             return;
         };
 
@@ -12116,7 +12290,11 @@ impl KmsState {
                     observation = batch.complete(evidence, |callback, time| {
                         // A DRM event can carry a software timestamp. Its
                         // monotonic clock alone cannot certify hw_clock.
-                        callback.presented(&out.output, time, Refresh::Unknown, sequence, flags);
+                        let refresh = out
+                            .frame_pending_boundary
+                            .filter(|_| !out.drm_mode_uncertain)
+                            .map_or(Refresh::Unknown, |boundary| boundary.refresh);
+                        callback.presented(&out.output, time, refresh, sequence, flags);
                     });
                     if callbacks > 0 {
                         log::debug!(target: "jwm::kms::presentation",
@@ -12136,8 +12314,7 @@ impl KmsState {
                 .completed(observation.matched_flip, window.is_some());
             if let Some(property) = out.vrr_property {
                 out.vrr.presented(hardware_frame_matched, || {
-                    let mgr = self.drm_output_manager.lock();
-                    let props = mgr.device().get_properties(crtc).ok()?;
+                    let props = self.cards.device(card).get_properties(crtc).ok()?;
                     let (handles, values) = props.as_props_and_values();
                     handles
                         .iter()
@@ -12172,9 +12349,9 @@ impl KmsState {
                     manager.on_output_description_changed(&out.output);
                 }
                 if transaction.fulfills_desired(out.desired_color_generation) {
-                    let mgr = self.drm_output_manager.lock();
+                    let dev = self.cards.device(card);
                     for blob in std::mem::take(&mut out.retired_color_blobs) {
-                        let _ = mgr.device().destroy_property_blob(blob);
+                        let _ = dev.destroy_property_blob(blob);
                     }
                 }
             }
@@ -12244,7 +12421,7 @@ impl KmsState {
 
         self.write_pending_client_gamma(output_idx);
         let out = &mut self.outputs[output_idx];
-        Self::deliver_frame_callbacks(out, &flush_tx, &flush_pending, presentation_time);
+        Self::deliver_frame_callbacks(out, &flush_tx, &flush_pending);
     }
 }
 
@@ -12257,56 +12434,54 @@ impl Drop for KmsState {
     /// master/session ownership has already been revoked.
     fn drop(&mut self) {
         crate::backend::compositor_common::companion_scene::presentation_route(Vec::new(), false);
-        Self::release_output_colors(
-            &mut self.drm_output_manager,
-            &self.outputs,
-            self.owns_scanout_color_state,
-        );
+        Self::release_output_colors(&self.cards, &self.outputs, self.owns_scanout_color_state);
     }
 }
 
 impl KmsState {
     fn release_output_colors(
-        manager: &mut KmsOutputManager,
+        cards: &Cards,
         outputs: &[KmsOutputState],
         owns_scanout_color_state: bool,
     ) {
-        if outputs.is_empty() {
-            return;
-        }
-        let crtcs: Vec<_> = outputs.iter().map(|output| output.crtc).collect();
-        let connectors: Vec<_> = outputs.iter().map(|output| output.connector).collect();
-        let blobs: Vec<u64> = outputs
-            .iter()
-            .flat_map(|o| {
-                o.installed_gamma_lut
-                    .map(|(id, _)| id)
-                    .into_iter()
-                    .chain(o.installed_ctm)
-                    .chain(o.installed_hdr_metadata_blob.as_ref().map(|(id, _)| *id))
-                    .chain(o.retired_color_blobs.iter().copied())
-            })
-            .collect();
-        let mgr = manager.lock();
-        let dev = mgr.device();
-        if owns_scanout_color_state {
-            match Self::reset_scanout_color_properties(dev, &crtcs, &connectors) {
-                Ok(cleared) if cleared > 0 => {
-                    log::debug!(
-                        "[kms-cm] cleared {cleared} scanout color properties during teardown"
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    log::warn!(
-                        "[kms-cm] failed to clear scanout color properties during teardown: {error}"
-                    );
+        for (&id, card) in &cards.by_id {
+            let outputs: Vec<_> = outputs.iter().filter(|o| o.card == id).collect();
+            if outputs.is_empty() {
+                continue;
+            }
+            let crtcs: Vec<_> = outputs.iter().map(|output| output.crtc).collect();
+            let connectors: Vec<_> = outputs.iter().map(|output| output.connector).collect();
+            let blobs: Vec<u64> = outputs
+                .iter()
+                .flat_map(|o| {
+                    o.installed_gamma_lut
+                        .map(|(id, _)| id)
+                        .into_iter()
+                        .chain(o.installed_ctm)
+                        .chain(o.installed_hdr_metadata_blob.as_ref().map(|(id, _)| *id))
+                        .chain(o.retired_color_blobs.iter().copied())
+                })
+                .collect();
+            let dev = card.manager.device();
+            if owns_scanout_color_state {
+                match Self::reset_scanout_color_properties(dev, &crtcs, &connectors) {
+                    Ok(cleared) if cleared > 0 => {
+                        log::debug!(
+                            "[kms-cm] cleared {cleared} scanout color properties during teardown"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        log::warn!(
+                            "[kms-cm] failed to clear scanout color properties during teardown: {error}"
+                        );
+                    }
                 }
             }
-        }
-        for id in blobs {
-            if let Err(error) = dev.destroy_property_blob(id) {
-                log::debug!("[kms-cm] destroy tracked color blob {id} failed: {error:?}");
+            for id in blobs {
+                if let Err(error) = dev.destroy_property_blob(id) {
+                    log::debug!("[kms-cm] destroy tracked color blob {id} failed: {error:?}");
+                }
             }
         }
     }
@@ -12621,6 +12796,7 @@ mod compositor_texture_ownership_tests {
             output_tf,
             working_to_output_row_major: IDENTITY_CTM,
             source_peak_working: 1.0,
+            staged_hdr_peak_nits: None,
         }
     }
 
@@ -13462,26 +13638,26 @@ mod compositor_texture_ownership_tests {
         // attempt as the outcome made `vrr.active` say true for the rest of
         // the session while `VRR_ENABLED` stayed 0.
         record.record(true, false);
-        assert!(!record.active(true, true, true));
+        assert_eq!(record.observed(true, true, true), Some(false));
         assert!(
             !record.should_attempt(true),
             "a refused value is not retried"
         );
-        // Only a change of desired value asks again.
+        // The opposite setting is immediately eligible.
         assert!(record.should_attempt(false));
 
         // A successful test still needs a real flip and readback.
         let mut ok = VrrApplyRecord::default();
         ok.record(true, true);
-        assert!(!ok.active(true, true, true));
+        assert_eq!(ok.observed(true, true, true), Some(false));
         ok.presented(true, || Some(true));
-        assert!(ok.active(true, true, true));
+        assert_eq!(ok.observed(true, true, true), Some(true));
         assert!(!ok.should_attempt(true));
 
         // And a later failure leaves the last successful value standing,
         // because that is what the hardware still holds.
         ok.record(false, false);
-        assert!(ok.active(true, true, true));
+        assert_eq!(ok.observed(true, true, true), Some(true));
     }
 
     #[test]
@@ -14321,6 +14497,71 @@ mod compositor_texture_ownership_tests {
     }
 
     #[test]
+    fn presentation_period_is_per_output_and_only_for_known_synchronous_flips() {
+        use super::{FrameSubmission::*, Refresh, presentation_refresh, refresh_timing_for_mode};
+        use std::time::Duration;
+
+        let period = |refresh| {
+            refresh_timing_for_mode(smithay::output::Mode {
+                size: (1280, 768).into(),
+                refresh,
+            })
+            .0
+        };
+        for (rate, ns) in [
+            (74_993, 13_334_577),
+            (59_870, 16_702_856),
+            (240_000, 4_166_666),
+        ] {
+            let expected = Refresh::Fixed(Duration::from_nanos(ns));
+            for submission in [Synchronous, AsyncFallback(libc::EINVAL)] {
+                assert_eq!(
+                    presentation_refresh(period(rate), submission, true),
+                    expected
+                );
+                assert_eq!(
+                    presentation_refresh(period(rate), submission, false),
+                    Refresh::Unknown
+                );
+            }
+            for submission in [AsyncAccepted, Deferred] {
+                assert_eq!(
+                    presentation_refresh(period(rate), submission, true),
+                    Refresh::Unknown
+                );
+            }
+        }
+        // No invented 16 ms fallback or wrapping of the 32-bit wire field.
+        for missing in [period(0), period(1), Some(Duration::ZERO)] {
+            assert_eq!(
+                presentation_refresh(missing, Synchronous, true),
+                Refresh::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn presentation_period_requires_a_confirmed_fixed_mode_after_each_transition() {
+        let mut vrr = super::VrrApplyRecord::new(false);
+        assert!(!vrr.confirmed_fixed());
+        vrr.presented(true, || Some(false));
+        assert!(vrr.confirmed_fixed());
+        vrr.record(true, true);
+        assert!(!vrr.confirmed_fixed());
+        vrr.presented(true, || None);
+        assert!(!vrr.confirmed_fixed());
+        vrr.presented(true, || Some(true));
+        assert!(!vrr.confirmed_fixed());
+        vrr.record(false, true);
+        vrr.presented(false, || Some(false));
+        assert!(!vrr.confirmed_fixed());
+        vrr.presented(true, || Some(false));
+        assert!(vrr.confirmed_fixed());
+        vrr.new_mode();
+        assert!(!vrr.confirmed_fixed());
+    }
+
+    #[test]
     fn a_modeset_retimes_frame_callbacks_and_presentation_feedback() {
         use super::refresh_timing_for_mode;
         use smithay::output::Mode;
@@ -14517,6 +14758,55 @@ mod compositor_texture_ownership_tests {
             allow_async_flip: true,
             vrr_override: None,
         }
+    }
+
+    #[test]
+    fn cross_device_scanout_is_a_submission_limit_independent_of_vrr() {
+        for driver in [false, true] {
+            let evidence = PresentationEvidence {
+                driver_supports_async_flip: driver,
+                submission_supports_async_flip: super::async_submission_available(true, true),
+                ..tearing_ready()
+            };
+            let plan = presentation_plan(&evidence);
+            assert!(plan.vrr);
+            assert_eq!(
+                plan.blocker,
+                Some(super::PresentationBlocker::SubmissionCannotRequestAsyncFlip)
+            );
+        }
+        assert!(!super::async_submission_available(false, false));
+        assert!(super::async_submission_available(true, false));
+    }
+
+    #[test]
+    fn retained_vrr_probes_distinguish_unknown_modeset_and_fixed_connectors() {
+        use super::{VrrProbe, classify_vrr_probe};
+        use smithay::backend::drm::VrrSupport::*;
+        assert_eq!(
+            classify_vrr_probe(Some(Supported), true, true),
+            VrrProbe::Switchable
+        );
+        for property in [false, true] {
+            assert_eq!(
+                classify_vrr_probe(Some(NotSupported), true, property),
+                VrrProbe::FixedRate
+            );
+            for support in [None, Some(RequiresModeset)] {
+                assert_eq!(
+                    classify_vrr_probe(support, true, property),
+                    VrrProbe::Unknown
+                );
+            }
+            assert_eq!(
+                classify_vrr_probe(Some(NotSupported), false, property),
+                VrrProbe::Unknown
+            );
+        }
+        assert_eq!(
+            classify_vrr_probe(Some(Supported), true, false),
+            VrrProbe::Unknown
+        );
     }
 
     #[test]
@@ -14922,6 +15212,7 @@ mod compositor_texture_ownership_tests {
         let boundary = FrameQueueBoundary {
             monotonic: std::time::Duration::from_secs(20),
             realtime: std::time::UNIX_EPOCH + std::time::Duration::from_secs(40),
+            refresh: super::Refresh::Unknown,
         };
         let monotonic = |seconds| smithay::backend::drm::DrmEventMetadata {
             time: smithay::backend::drm::DrmEventTime::Monotonic(std::time::Duration::from_secs(
@@ -16150,6 +16441,7 @@ mod compositor_texture_ownership_tests {
                 policy: ToneMapPolicy::ReferenceWhite,
                 source_peak_working: 1.0,
                 target_peak_working: working_space_scale(TransferKind::St2084Pq),
+                transfer_scale_working: working_space_scale(TransferKind::St2084Pq),
             }
         );
 
@@ -16163,8 +16455,37 @@ mod compositor_texture_ownership_tests {
                 policy: ToneMapPolicy::Clip,
                 source_peak_working: working_space_scale(TransferKind::St2084Pq),
                 target_peak_working: 1.0,
+                transfer_scale_working: 1.0,
             }
         );
+    }
+
+    #[test]
+    fn software_color_regions_keep_each_staged_hdr_peak_with_its_own_frame() {
+        use crate::backend::wayland_udev::color_pipeline::working_space_scale;
+
+        let mut dim = color_region_candidate((0, 0), TransferKind::St2084Pq);
+        dim.source_peak_working = working_space_scale(dim.output_tf);
+        dim.staged_hdr_peak_nits = Some(600.0);
+        let mut bright = dim;
+        bright.origin = (1920, 0);
+        bright.staged_hdr_peak_nits = Some(1600.0);
+        let regions = plan_software_color_regions(&[dim, bright]).unwrap();
+        let left = regions[0].tone_map;
+        let right = regions[1].tone_map;
+        assert_eq!(
+            left.map_to_output_scale(1.0),
+            right.map_to_output_scale(1.0)
+        );
+        assert!(left.map_to_output_scale(10.0) < right.map_to_output_scale(10.0));
+
+        // A metadata-only reprobe must invalidate the cached output region.
+        dim.staged_hdr_peak_nits = Some(800.0);
+        let changed = plan_software_color_regions(&[dim, bright]).unwrap();
+        assert_ne!(regions[0], changed[0]);
+        assert_eq!(regions[1], changed[1]);
+        bright.origin = dim.origin;
+        assert!(plan_software_color_regions(&[dim, bright]).is_none());
     }
 
     #[test]
@@ -16809,6 +17130,15 @@ mod frame_color_transaction_tests {
         assert_eq!(params.max_fall, Some(613));
         assert_eq!(&new.blob[22..24], &613u16.to_ne_bytes());
         assert_eq!(&new.blob[28..30], &613u16.to_ne_bytes());
+    }
+
+    #[test]
+    fn pq_mastering_peak_never_exceeds_the_absolute_transfer_range() {
+        let mut caps = pq_caps();
+        caps.max_luminance_nits = 12_500.0;
+        let profile = HdrOutputProfile::from_edid(caps, 600.0).unwrap();
+        assert_eq!(profile.caps.max_luminance_nits, 10_000.0);
+        assert_eq!(&profile.blob[22..24], &10_000_u16.to_ne_bytes());
     }
 
     #[test]

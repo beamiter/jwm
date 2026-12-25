@@ -23,18 +23,40 @@ applies to changes made here.
 
 ## What still works without growing the envelope
 
-Rearranging or disabling outputs is fine when the new layout's bounding box is
-**unchanged** (same width and height). Soft-disable, DPMS, and same-size
-modesets go through the normal output-management Apply path.
+Rearranging or disabling outputs works when the layout's bounding box
+stays the same width and height. With modesets disabled, clients can echo
+the current mode along with a scale or position change. Both Test and Apply
+keep the existing mode, including when the requested refresh is zero or
+within 200 mHz of the current refresh. A real mode change, even at the same
+resolution, still needs the modeset opt-in.
+
+JWM checks the output manager's serial at dispatch and again before applying
+a queued configuration. If an earlier change has made it stale, the client
+receives `cancelled` and can retry against the latest `done` serial.
 
 ## Connecting and disconnecting displays
 
-JWM drives one DRM card per native session. Set `JWM_DRM_DEVICE` to a
-device path to prefer a particular card. JWM otherwise prefers the seat's
-primary GPU and falls back to a card with connected displays. Only outputs
-with a working scanout on the selected card enter the desktop layout.
-A connector without a free CRTC or a second GPU's same-named connector
-cannot claim a monitor or reserve framebuffer space.
+The native session can extend one desktop across DRM cards on the same
+seat. Set `JWM_DRM_DEVICE` to a device path to prefer a render GPU.
+Otherwise JWM prefers the seat's primary GPU and falls back to a card with
+connected displays. The render card retains familiar names such as `DP-1`.
+A display attached to a second card uses a name such as `card1-DP-1`.
+Use the reported name in output settings and IPC. DRM card numbers can
+change across boots.
+
+Each card has its own connectors, CRTCs, color properties and page flips.
+JWM tries to share a linear 8-bit buffer with each secondary card using
+PRIME. If import fails, JWM waits for rendering and copies the pixels to a
+local scanout buffer. This fallback costs memory bandwidth and CPU time.
+Only outputs with a working CRTC and framebuffer enter the layout. Secondary
+heads use composited SDR, with independent refresh and VRR capability
+checks. HDR signaling, client direct scanout and asynchronous page flips
+are restricted to eligible outputs on the render card.
+
+In the Wayland status report, each `presentation_timing.outputs[]` entry
+lists `render_device`, `scanout_device` and the card's allocation strategy
+for new compositor buffers. `scanout_buffer_path` is `local`, `prime` or
+`cpu_copy`. Use the per-output flip counters to check actual delivery.
 
 Where available, Wayland clients receive the panel's EDID manufacturer,
 model and serial through output management. JWM uses the monitor name and
@@ -43,7 +65,7 @@ VRR, HDR and gamma settings stay with the identified panel and connector
 when KMS is rebuilt. A matching connector name on another GPU does not
 inherit those settings.
 
-On a connector change, JWM probes the active DRM device with its existing
+On a connector change, JWM probes each active DRM device using its own
 master file descriptor. It reserves usable CRTCs for surviving displays.
 For the remaining connectors JWM considers every available encoder and can
 move a new assignment to a different CRTC to make room for a more
@@ -53,9 +75,12 @@ object, current mode, scale, transform and color state.
 During one DRM session JWM remembers the eight most recent non-overlapping
 multi-display layouts. A returning set restores positions and the reconnected
 display's scale when the connector identities, physical dimensions and mode
-sizes match. The reconnected panel starts in its preferred mode. The history
-never requests a modeset or restores power or color properties. An edit to
-the relative positions of surviving displays takes precedence. A different
+sizes match. With `behavior.wlr_output_mgmt_allow_modeset` enabled,
+JWM tries the saved resolution and exact refresh on returning heads if the
+panel still advertises them. Otherwise, or if the driver rejects the saved
+mode, it uses the preferred mode. Power and color requests stay out of
+this history. Newer edits to the relative positions of surviving
+displays take precedence. A different
 panel that reports identical identity fields and dimensions on the same port
 cannot be distinguished.
 
@@ -66,12 +91,13 @@ displays into rows. An unchanged set keeps its custom positions.
 
 An unplug withdraws that output and its pending capture sessions. A new
 output must initialize its scanout and neutral color state before it enters
-the window manager's layout. Failed additions use bounded retries. The
-surviving outputs remain available. The final unplug can leave the DRM
+the window manager's layout. A failed secondary without usable outputs
+is released and can be probed again on hotplug. The surviving outputs
+remain available. The final unplug can leave the DRM
 device open without any active heads.
 
-The compositor resizes in its existing EGL context. A different DRM device
-still requires fresh KMS and compositor objects. See the [virtual KMS
+The compositor keeps its EGL context while adding and removing scanout
+cards. Replacing the render GPU requires new KMS and compositor objects. See the [virtual KMS
 check](wayland/virtual-kms.md) for a reproducible connector test and the
 [hardware validation guide](hardware-validation.md) for physical coverage.
 
@@ -109,8 +135,9 @@ An unprobed output, a failed probe, legacy KMS and a display that requires a
 modeset to change VRR do not qualify. Explicit requests to change adaptive
 sync still fail before any layout mutation. On VRR-capable displays use a
 client that omits that field when changing layout. Check
-`get_wayland_status` for the rejection reason and [frame pacing](wayland/frame-pacing.md)
-for per-output timing.
+`get_wayland_status` for the rejection reason. Use [`set_vrr`](wayland/frame-pacing.md#per-output-vrr-control)
+to override adaptive sync on a single connector or return it to automatic
+control independently of layout changes.
 
 ## Transactional candidate (explicit opt-in)
 

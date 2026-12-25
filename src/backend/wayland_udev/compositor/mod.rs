@@ -451,6 +451,7 @@ pub(crate) struct SceneLinearEncodeUniforms {
     pub tone_map: i32,
     pub source_peak: i32,
     pub target_peak: i32,
+    pub hdr_scale: i32,
 }
 
 #[allow(dead_code)]
@@ -2526,6 +2527,7 @@ impl WaylandCompositor {
                 tone_map: get_uniform_loc(gl, scene_linear_encode_program, "u_tone_map"),
                 source_peak: get_uniform_loc(gl, scene_linear_encode_program, "u_source_peak"),
                 target_peak: get_uniform_loc(gl, scene_linear_encode_program, "u_target_peak"),
+                hdr_scale: get_uniform_loc(gl, scene_linear_encode_program, "u_hdr_scale"),
             };
 
             let scene_linear_decode_uniforms = SceneLinearDecodeUniforms {

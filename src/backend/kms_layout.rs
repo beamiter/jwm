@@ -1,4 +1,4 @@
-//! Planning for one live DRM card. No modesets, protocol publication or
+//! Layout planning across DRM cards. No modesets, protocol publication or
 //! driver calls here. Only a successfully initialized head gets a position.
 use crate::backend::api::OutputIdentity;
 use crate::backend::wayland_udev::output_management::output_extent_is_supported;
@@ -79,6 +79,7 @@ pub(super) struct Head {
     identity: OutputIdentity,
     panel_mm: (i32, i32),
     size: (i32, i32),
+    refresh_mhz: i32,
     pub origin: (i32, i32),
     pub scale: f64,
 }
@@ -90,6 +91,7 @@ impl Head {
             identity: out.identity.clone(),
             panel_mm: (mm.w, mm.h),
             size: out.mode_size,
+            refresh_mhz: out.output.current_mode().map_or(0, |m| m.refresh),
             origin: out.origin,
             scale: out.output.current_scale().fractional_scale(),
         }
@@ -109,6 +111,20 @@ impl Head {
             && y < v.saturating_add(other.size.1)
             && v < y.saturating_add(self.size.1)
     }
+}
+
+/// Return a non-default mode only if the exact timing is still advertised.
+/// Never approximate a remembered refresh using a nearby mode.
+pub(super) fn returning_mode<T: Copy>(
+    available: &[T],
+    preferred: T,
+    saved: (i32, i32, i32),
+    timing: impl Fn(T) -> (i32, i32, i32),
+) -> Option<T> {
+    if timing(preferred) == saved || saved.2 <= 0 {
+        return None;
+    }
+    available.iter().copied().find(|&m| timing(m) == saved)
 }
 
 /// Per-master history is bounded and deliberately contains no output
@@ -135,6 +151,27 @@ impl Layouts {
         });
         self.0.push_front(heads);
         self.0.truncate(8);
+    }
+
+    /// Look up the latest complete set of returning panels. The caller
+    /// must still check the exact timings against the new connector modes.
+    pub(super) fn returning_modes(
+        &self,
+        panels: &[(&OutputIdentity, (i32, i32))],
+    ) -> Option<Vec<(i32, i32, i32)>> {
+        self.0
+            .iter()
+            .filter(|set| set.len() == panels.len())
+            .find_map(|set| {
+                panels
+                    .iter()
+                    .map(|&(id, mm)| {
+                        set.iter()
+                            .find(|h| h.identity == *id && h.panel_mm == mm)
+                            .map(|h| (h.size.0, h.size.1, h.refresh_mhz))
+                    })
+                    .collect()
+            })
     }
 
     /// Restore an exact topology irrespective of DRM enumeration order.
@@ -218,6 +255,7 @@ mod tests {
             identity: OutputIdentity::connector_only(name),
             panel_mm: (500, 300),
             size: (800, 600),
+            refresh_mhz: 60_000,
             origin: (x, y),
             scale: 1.0,
         }
@@ -266,6 +304,46 @@ mod tests {
         saved.place(&mut live, &[true, false]);
         assert_eq!((live[0].origin, live[0].scale), ((100, 600), 1.25));
         assert_eq!((live[1].origin, live[1].scale), ((0, 0), 1.5));
+    }
+
+    #[test]
+    fn a_missing_or_approximate_timing_keeps_the_preferred_mode() {
+        let preferred = (1280, 720, 74_998);
+        let saved = (1280, 768, 59_870);
+        let available = [preferred, saved];
+        let choose = |mode| returning_mode(&available, preferred, mode, |m| m);
+        assert_eq!(choose(saved), Some(saved));
+        assert_eq!(choose(preferred), None);
+        assert_eq!(choose((1280, 768, 59_940)), None);
+        assert_eq!(choose((1280, 720, 59_870)), None);
+        assert_eq!(choose((1280, 768, 0)), None);
+    }
+
+    #[test]
+    fn matching_panels_recover_the_latest_mixed_modes_in_connector_order() {
+        let mut history = Layouts::default();
+        let top = head("DP-1", 0, 0);
+        let mut bottom = head("card1-DP-1", 0, 600);
+        history.remember(vec![top.clone(), bottom.clone()]);
+        bottom.size = (1280, 768);
+        bottom.refresh_mhz = 59_870;
+        history.remember(vec![top.clone(), bottom.clone()]);
+        let primary = (&top.identity, top.panel_mm);
+        let aux = (&bottom.identity, bottom.panel_mm);
+        assert_eq!(
+            history.returning_modes(&[aux, primary]),
+            Some(vec![(1280, 768, 59_870), (800, 600, 60_000)])
+        );
+        assert_eq!(history.returning_modes(&[primary]), None);
+        assert_eq!(
+            history.returning_modes(&[primary, (&bottom.identity, (400, 300))]),
+            None
+        );
+        bottom.identity.monitor_serial = Some("replacement".into());
+        assert_eq!(
+            history.returning_modes(&[primary, (&bottom.identity, bottom.panel_mm)]),
+            None
+        );
     }
 
     #[test]

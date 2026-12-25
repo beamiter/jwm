@@ -3048,6 +3048,11 @@ impl WaylandCompositor {
                 self.scene_linear_encode_uniforms.target_peak,
                 tone_map.target_peak_working,
             );
+            gl.Uniform2f(
+                self.scene_linear_encode_uniforms.hdr_scale,
+                tone_map.transfer_scale_working,
+                tone_map.hlg_inverse_ootf_exponent(),
+            );
             let color_matrix = crate::backend::wayland_udev::color_pipeline::matrix_to_column_major(
                 color_matrix_row_major,
             );

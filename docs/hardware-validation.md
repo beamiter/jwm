@@ -58,6 +58,14 @@ Run on `wayland-udev` unless a row says otherwise. Mark Pass / Fail / Skip.
 | 20 | Mixed refresh (60 Hz and 120+ Hz), both settings, including hotplug and capture | | |
 | 21 | Fullscreen async requests, sync fallback, visible cursor and popup transitions | | |
 | 22 | Client pointer shape, custom surface with hotspot offset, hidden cursor, lock and WM grabs | | |
+| 23 | Mixed refresh across two DRM cards, with independent output power and input | | |
+| 24 | Per-output HDR and VRR, including SDR and fixed-rate neighbours | | |
+| 25 | Removal and reconnection of a hot-pluggable secondary GPU while on another VT | | |
+
+For rows 6, 10 and 20–25 use the [per-output checks](#per-output-checks)
+below. Record the physical connector, DRM card, panel model and supported
+modes for each head. Mark unavailable capabilities separately so an SDR
+pass cannot stand in for an HDR test.
 
 For row 6, note the original VT. Press physical Ctrl+Alt+F1 through F12
 to select a different available VT, release the keys there, then return.
@@ -74,15 +82,6 @@ head presents a fresh frame and reports the current mode. For a delayed
 device handoff check the logs for independent retries. The input retry
 backs off from 250 ms to 8 s. Recovery of the original DRM master continues
 every 15 s once its initial retry budget is exhausted.
-
-For row 10, move a fullscreen client between outputs. Compare each head's
-`outputs[].vrr.current_enabled` in `jwm-tool wayland-status --json` with
-the CRTC's `VRR_ENABLED` after a matching flip. Check that a powered-off
-head and a suspended VT cannot keep VRR active in the HUD. On a suitable
-[HDR display](hdr.md), request HDR on one output and keep another in SDR.
-Compare `color_delivery.outputs[].last_success` with the display signal
-before and after switching VT. Check that a replacement panel starts in SDR.
-Record a missing VRR or HDR capability as skipped for that part of the test.
 
 For the output power check, turn off a secondary displaying a test pattern.
 Lock the session on the primary, then wake the secondary. On atomic KMS
@@ -136,6 +135,138 @@ with both a mouse and an absolute device when available. Check output edges,
 negative output origins, and a disabled display that overlaps an enabled one.
 Drop floating windows across a boundary in both directions, including after
 keyboard focus moves to a different window, and verify position and tags.
+
+## Per-output checks
+
+Capture a baseline and repeat after each change. Use the connector names
+reported by JWM in place of the examples. A secondary GPU can expose a
+name such as `card1-DP-1`. Match by name across arrays and by physical
+panel across reconnects. A card number can be reused. Keep raw snapshots
+private because they can contain titles and panel identifiers.
+
+```sh
+jwm-tool msg get_monitors
+jwm-tool wayland-status --json | jq '.wayland_status | {
+  outputs: [.outputs[] | {name, geometry, scale, refresh_mhz, refresh_rate_hz,
+                          hdr_capable, vrr}],
+  timing: .presentation_timing,
+  delivery: .color_delivery.outputs,
+  hdr_refusals: .color_management.session_policy.hdr_enable_refusals
+}'
+```
+
+### Mixed refresh on two cards
+
+1. Start with two independent outputs at different rates, such as 60 and
+   144 Hz. Verify the connector-to-card mapping against
+   `/sys/class/drm/card*-*/status` and the active modes against the display
+   menus. Check `get_monitors` geometry and the matching `outputs[]` entries.
+   The expected `refresh_rate_hz` is `refresh_mhz / 1000`. For each
+   `timing.outputs[]` entry, `refresh_interval_ms` should agree with
+   `1000000 / refresh_mhz` at fixed refresh.
+2. Start in SDR with managed colour, VRR and async flips off. Compare
+   `behavior.wayland_mixed_refresh` off and on with the same workloads.
+   Show distinct moving patterns on both panels. Move a window and pointer
+   across the boundary, then stop motion on one panel. Compare two samples
+   within the same `session_started_ns` and `output_generation`. Each busy
+   head should advance `flips.completed`. After settling, check
+   `frame_pending` and `redraw_deferred` clear and inspect any new
+   `queue_failures`, `cancelled`, `stale_events` or `unmeasured` under
+   `flips`. Mode timings alone cannot establish smooth delivery.
+3. Disable the secondary, move the pointer on the primary, then restore
+   the secondary. Check the primary keeps presenting, the disabled head's
+   counter stays still while dark and both patterns return on the correct
+   panels. A head disabled through output management can leave `outputs[]`
+   while remaining in `timing.outputs[]` and `delivery[]` under its
+   `output_name`. Expect `participating=false` and `last_success=null`
+   until it presents again. Check for probe, import or fence errors in
+   the session log.
+   If JWM cannot drive the second card, record the failure and whether
+   the primary stayed usable. This only tests fallback on that GPU pair.
+
+### Independent VRR and HDR
+
+Exercise each control separately, then together on supported hardware.
+Run one command at a time and repeat the snapshot after each. Save the
+initial settings and restore them at the end.
+
+```sh
+jwm-tool msg set_vrr --args '{"output":"DP-1","mode":"on"}'
+jwm-tool msg set_vrr --args '{"output":"DP-1","mode":"off"}'
+jwm-tool msg set_vrr --args '{"output":"DP-1","mode":"auto"}'
+```
+
+* On a capable head compare `vrr.control.mode`, `vrr.control.target_enabled`
+  and `vrr.current_enabled`. After a change, wait for a matching flip and
+  `vrr.control.state` equal to `confirmed`. Compare with the same card and
+  CRTC's `VRR_ENABLED` using a read-only DRM property query. Record
+  `rejected`, `mismatch` or a persistent pending state. Confirm the
+  neighbour keeps its policy. In `auto`, move a fullscreen client between
+  heads with `behavior.vrr_enabled` enabled. Compare the panel's live
+  refresh indicator under variable load. A property read establishes
+  driver state only. `min_refresh_hz` and `max_refresh_hz` reflect JWM
+  configuration. See [VRR control](wayland/frame-pacing.md#per-output-vrr-control).
+* On a fixed-rate head an explicit `on` should fail and leave the policy
+  unchanged. If the panel has an Adaptive Sync switch, change it, trigger
+  a hotplug reprobe or VT return, and check `vrr.supported` again even
+  when the mode list stays identical. A dark or suspended output must
+  drop out of the active VRR indication.
+
+For [HDR](hdr.md), start JWM with `JWM_COLOR_MANAGEMENT_ADVANCED=1`.
+Enable `color_management_render_path`, `scene_linear_compositing` and
+`kms_color_pipeline_offload` under `[behavior]`. Use non-overlapping
+outputs at unit scale with normal transforms and non-negative origins.
+
+```sh
+jwm-tool msg get_hdr_status
+jwm-tool msg set_hdr_metadata --args '{"output":"DP-1","enabled":true}'
+jwm-tool msg set_hdr_metadata --args '{"output":"DP-1","enabled":false}'
+```
+
+* Enable HDR on a capable render-card connector while the other head
+  stays SDR. Check the panel's signal menu and the matching
+  `delivery[].last_success` after a new flip. Expect
+  `hdr_metadata_active=true`, `colorspace_signal=bt2020_rgb` and
+  `target_transfer_function` of `st2084_pq` or `hlg`. Verify the SDR
+  neighbour and the withdrawn signal show `default_sdr`, `srgb` and
+  inactive metadata. The current cross-device path should refuse HDR
+  with `scanout_chain_cross_device`. Check the refusal by output name.
+* Toggle VRR while HDR is active and compare both observations again.
+  Record any driver refusal or fallback. Use described PQ or HLG test
+  patterns to check highlights and diffuse white. A screenshot uses the
+  sRGB capture path. Quantitative luminance or colour accuracy claims
+  require a calibrated meter.
+
+### VT handoff with a removable GPU
+
+1. Record the original VT, timing snapshot and `jwm-tool msg get_inputs`.
+   Switch away as in row 6. From the same user's session, if IPC remains
+   available, check `jwm-tool msg get_gesture` for
+   `data.runtime.state=suspended`, `session_active=false` and
+   `operational=false`. The inactive colour rows should have
+   `participating=false` and `last_success=null`.
+2. On a system designed for live GPU removal, safely disconnect the
+   secondary eGPU using its supported procedure. Leave the render GPU
+   attached. Record which DRM card disappeared. Unplugging a display
+   cable alone covers connector hotplug. Skip GPU removal on fixed
+   internal cards.
+3. Return to the original VT. Confirm the missing head leaves the desktop,
+   the remaining heads have a new `session_started_ns` and fresh
+   `output_generation` values, and a new pointer motion produces a flip.
+   Check `get_inputs` for `data.runtime.active=true` and compare
+   `data.runtime.devices[].identifier` for devices that stayed connected.
+   Test the first click and drag.
+   Repeat while locked and verify that the first visible frame protects
+   the desktop.
+4. Reconnect the secondary GPU and confirm its current modes, placement
+   and colour state after a fresh presentation. Repeat with a different
+   panel on a reused connector if possible. The replacement must start
+   in SDR without inheriting the previous panel's VRR override.
+
+The [virtual KMS fixtures](wayland/virtual-kms.md) can exercise timing
+accounting, VT transitions and fixed-rate SDR. Their two-GPU run keeps
+both virtual cards attached. Physical GPU removal, display signals and
+variable scanout intervals need separate evidence.
 
 ## Perf contract
 

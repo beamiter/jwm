@@ -16,7 +16,9 @@ void main() {
 pub const FRAGMENT_SHADER: &str = r#"#version 300 es
 precision highp float;
 
-uniform sampler2D u_texture;
+// Samplers default to lowp even with highp float. Keep the source
+// precision through the steep HDR transfer functions.
+uniform highp sampler2D u_texture;
 uniform float u_opacity; // 1.0 for RGB windows (force opaque), negative to use texture alpha
 uniform float u_radius;  // corner radius in pixels (0 = sharp)
 uniform vec2  u_size;    // window size in pixels (w, h)
@@ -175,6 +177,12 @@ void main() {
     if (u_color_managed == 1) {
         vec3 lin = decode_eotf(straight, u_decode_tf, u_decode_gamma);
         lin = u_color_matrix * lin;
+        if (u_scene_linear == 1 && u_decode_tf == TF_HLG) {
+            // BT.2100 nominal 1000-nit display. The matrix already includes
+            // 1000/203, so recover relative Y before applying the OOTF.
+            float y = dot(lin, vec3(0.2126, 0.7152, 0.0722)) * (203.0 / 1000.0);
+            lin *= pow(max(y, 0.0), 0.2);
+        }
         // Skip the final encode when writing to a linear-storage FBO so
         // GL blending mixes in linear space; the encode pass at the end
         // of the frame applies the output EOTF once over the composited
@@ -717,16 +725,9 @@ void main() {
 // The compositor uses it for each eligible physical output region, for the
 // conservative whole-frame sRGB fallback, and for local fallback re-entry.
 //
-// Between the gamut matrix and the OETF sits the delivery tone-map: the
-// per-channel policy remap of the output's `OutputToneMapPlan`, then a rescale
-// dividing by the plan's target peak to re-anchor working-space values (1.0 =
-// 203 cd/m²) onto the output transfer's native scale. It cannot fold into
-// `u_color_matrix` because the remap is nonlinear. The uniform contract keeps
-// the GL zero-initialized state exactly equivalent to the pre-tone-map
-// shader: `u_tone_map == 0` is the ReferenceWhite pass-through and a
-// non-positive `u_target_peak` falls back to the unit divisor, so legacy
-// callers that bind neither uniform get bitwise-identical output. Production
-// always binds all three explicitly.
+// The delivery plan limits highlights in display light before normalizing
+// for the output OETF. On a PQ panel the two scales differ. The GL zero
+// defaults retain the legacy unit-scale pass-through for unbound callers.
 //
 // Uses BLUR_DOWN_VERTEX for the vertex stage (same gl_VertexID-based
 // fullscreen quad). The TF discriminant values match TransferKind in
@@ -749,14 +750,18 @@ const int TF_SRGB = 6;
 const int TM_REFERENCE_WHITE = 0;
 const int TM_CLIP = 1;
 const int TM_REINHARD_SHOULDER = 2;
+const int TM_HDR_SHOULDER = 3;
 
-uniform sampler2D u_texture;
+// Samplers default to lowp even with highp float. Keep the source
+// precision through the steep HDR transfer functions.
+uniform highp sampler2D u_texture;
 uniform int   u_encode_tf;
 uniform float u_encode_gamma;
 uniform mat3  u_color_matrix;
 uniform int   u_tone_map;      // delivery tone-map policy (TM_*)
 uniform float u_source_peak;   // aggregated visible-content peak, working units
-uniform float u_target_peak;   // output peak, working units; also the rescale divisor
+uniform float u_target_peak;   // physical output peak in working units
+uniform vec2  u_hdr_scale;     // transfer scale in working units, inverse HLG OOTF exponent
 in vec2 v_uv;
 out vec4 frag_color;
 
@@ -793,7 +798,27 @@ vec3 hlg_forward(vec3 l) {
 // oracles track the shader.
 vec3 tone_map_delivery(vec3 c) {
     float target = u_target_peak > 0.0 ? u_target_peak : 1.0;
-    if (u_tone_map == TM_CLIP) {
+    if (u_tone_map == TM_HDR_SHOULDER) {
+        // One gain for the entire pixel preserves in-gamut chromaticity.
+        c = max(c, 0.0);
+        float peak = max(max(c.r, c.g), c.b);
+        if (peak <= 0.0) return vec3(0.0);
+        float mapped = min(peak, target);
+        if (peak > 1.0 && target > 1.0 && u_source_peak > target) {
+            float x = peak - 1.0;
+            float curvature = 1.0 / (target - 1.0) - 1.0 / (u_source_peak - 1.0);
+            mapped = min(1.0 + x / (1.0 + x * curvature), target);
+        }
+        c *= (mapped / u_hdr_scale.x) / peak;
+        if (u_encode_tf == TF_HLG) {
+            // Inverse BT.2100 OOTF in display-linear BT.2020, before the
+            // component OETF. Limit saturated colours with the same gain.
+            float y = dot(c, vec3(0.2627, 0.6780, 0.0593));
+            float gain = pow(max(y, 1e-12), u_hdr_scale.y);
+            c *= min(gain, 1.0 / max(max(c.r, c.g), c.b));
+        }
+        return c;
+    } else if (u_tone_map == TM_CLIP) {
         c = clamp(c, 0.0, target);
     } else if (u_tone_map == TM_REINHARD_SHOULDER) {
         float w = u_source_peak;
@@ -821,9 +846,7 @@ void main() {
     vec4 texel = texture(u_texture, vec2(v_uv.x, 1.0 - v_uv.y));
     // The FP16 scene is stored in common linear-sRGB. Gamut-map each output
     // region while values are still linear, then tone-map and apply that
-    // output's OETF. Matrix math is valid directly on premultiplied RGB
-    // because it is linear and leaves alpha untouched; the tone-map stage is
-    // per-channel and therefore also commutes with premultiplication.
+    // output's OETF. The nonlinear stage operates on the completed frame.
     // Production output storage is opaque after the background + source-over
     // scene; alpha is passed through only so the fullscreen primitive remains
     // deterministic in isolated shader tests.
@@ -1061,7 +1084,9 @@ void main() {
 pub const CUBE_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision highp float;
 
-uniform sampler2D u_texture;
+// Samplers default to lowp even with highp float. Keep the source
+// precision through the steep HDR transfer functions.
+uniform highp sampler2D u_texture;
 uniform float u_brightness; // face lighting (1.0 = fully lit)
 uniform vec4 u_uv_rect;     // x, y, w, h in texture UV space
 uniform float u_aspect;     // face half-width; half-height is 1.0
@@ -1221,6 +1246,11 @@ void main() {
     if (u_filler == 0 && u_color_managed != 0) {
         vec3 linear = decode_eotf(straight, u_decode_tf, u_decode_gamma);
         linear = u_color_matrix * linear;
+        if (u_scene_linear != 0 && u_decode_tf == TF_HLG) {
+            // Use the same nominal HLG OOTF as the ordinary window draw.
+            float y = dot(linear, vec3(0.2126, 0.7152, 0.0722)) * (203.0 / 1000.0);
+            linear *= pow(max(y, 0.0), 0.2);
+        }
         straight = u_scene_linear != 0
             ? linear
             : encode_eotf(linear, u_encode_tf, u_encode_gamma);

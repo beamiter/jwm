@@ -1266,6 +1266,12 @@
     "role": "advanced"
   },
   {
+    "name": "set_vrr",
+    "canonical_name": "set_vrr",
+    "kind": "command",
+    "role": "bridge_internal"
+  },
+  {
     "name": "set_hdr_metadata",
     "canonical_name": "set_hdr_metadata",
     "kind": "command",

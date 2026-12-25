@@ -59,6 +59,20 @@ impl Default for Pacing {
     }
 }
 
+impl Pacing {
+    /// A disjoint busy head is already presenting its own framebuffer.
+    /// A deferred head still needs the desktop texture, which becomes
+    /// stale as soon as a client advances through direct scanout.
+    pub(super) fn permits_primary_repaint(
+        self,
+        redraw: &Redraw,
+        pending: bool,
+        disjoint: bool,
+    ) -> bool {
+        self.can_update && !redraw.deferred && (!pending || disjoint)
+    }
+}
+
 pub(super) fn pacing(heads: impl Iterator<Item = Head>, allow_mixed: bool) -> Pacing {
     let mut fastest = None;
     let mut fastest_busy = None;
@@ -116,6 +130,39 @@ mod tests {
         for rates in [[60, 60], [59, 60], [144, 144], [240, 60]] {
             let heads = [head(rates[0], true), head(rates[1], false)];
             assert!(!pacing(heads.into_iter(), true).can_update);
+        }
+    }
+
+    #[test]
+    fn disjoint_slow_flip_does_not_force_fast_client_back_through_composition() {
+        let mut slow = Redraw::default();
+        let fast = Redraw::default();
+        let heads = [head(240, false), head(60, true)];
+        let mixed = pacing(heads.into_iter(), true);
+        assert!(mixed.permits_primary_repaint(&fast, false, false));
+        assert!(mixed.permits_primary_repaint(&slow, true, true));
+        // A busy target, overlap or unsent desktop damage needs the full path.
+        assert!(!mixed.permits_primary_repaint(&slow, true, false));
+        assert!(!slow.take(true, true));
+        assert!(!mixed.permits_primary_repaint(&slow, true, true));
+        assert!(!mixed.permits_primary_repaint(&slow, false, true));
+        assert!(slow.take(false, false));
+        for barrier in [
+            pacing(heads.into_iter(), false),
+            pacing([head(60, false), head(59, true)].into_iter(), true),
+            pacing(
+                [
+                    head(240, false),
+                    Head {
+                        stable: false,
+                        ..heads[1]
+                    },
+                ]
+                .into_iter(),
+                true,
+            ),
+        ] {
+            assert!(!barrier.permits_primary_repaint(&slow, true, true));
         }
     }
 
