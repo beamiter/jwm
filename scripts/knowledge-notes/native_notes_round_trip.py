@@ -27,7 +27,7 @@ from video_capture_receipt import captured_note_uri, inspect_capture_launch
 from picture_capture_receipt import (
     inspect_picture_launch, picture_rows, sample_picture, source_version,
     verify_picture_row, video_caret_left_count, picker_snapshot, capture_owned_picker_failure,
-    picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, exact_new_window,
+    picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, exact_new_window, exact_mixed_video_window,
 )
 from video_launch_receipt import (
     PrerollEvidence, inspect_launch, verify_fresh_player, verify_player_state, verify_selected_tracks,
@@ -1279,6 +1279,8 @@ def main():
                 mixed_stage = "video_after_restart"
                 seek_video_caret()
                 prior = xsearch("--pid", str(files.pid))
+                prior_topology = picture_window_snapshot(
+                    set(), prior, files.pid, pid_for_window, limit=8)
                 follow_started = time.monotonic_ns()
                 witness_evidence.begin("mixed_video_after_restart", expected_reopen["start_ns"])
                 frame_witness = None
@@ -1287,13 +1289,19 @@ def main():
                 def observed_mixed_video_route():
                     sample = {}
                     try:
-                        return new_files_window(prior, sample=sample)
+                        current = xsearch("--pid", str(files.pid))
+                        exact_new_window(prior, current, sample=sample)
+                        if len(current - prior) != 1 or len(prior - current) > 1:
+                            return None
+                        topology = picture_window_snapshot(prior, current, files.pid, pid_for_window)
+                        return exact_mixed_video_window(
+                            prior, current, prior_topology, topology, first_picture_receipt["window"])
                     finally:
                         route_samples.append(sample)
                 try:
                     new_files = until("new Files window for earlier Video after restart", observed_mixed_video_route)
                 except Exception:
-                    mixed_video_route_failure = {"samples": list(route_samples)}
+                    mixed_video_route_failure = {"samples": list(route_samples), "prior_topology": prior_topology}
                     try:
                         current = xsearch("--pid", str(files.pid))
                         mixed_video_route_failure["x11"] = picture_window_snapshot(
@@ -1317,6 +1325,7 @@ def main():
                     raise RuntimeError("mixed Video did not show its own marked frame")
                 mixed_receipt["video_after_restart"] = {
                     "routed_window": new_files, "window": video_window,
+                    "prior_topology": prior_topology, "route_samples": list(route_samples),
                     "launch": asdict(launch), "state": state, "frame_witness": frame_witness,
                 }
                 close_video(reopened)

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from picture_capture_receipt import (
     inspect_picture_launch, source_version, verify_picture_row, quadrant_witness,
-    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, contained_raster_bounds, exact_new_window,
+    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, contained_raster_bounds, exact_new_window, exact_mixed_video_window,
 )
 
 
@@ -329,6 +329,46 @@ class PictureReceipt(unittest.TestCase):
         self.assertIsNone(select({**single, "windows": [menu]}, windows=prior | {"2097312"}))
         self.assertIsNone(select({**single, "windows": [{**row, "owner_matches": False}]},
                                  windows=prior | {"2097300"}))
+
+    def test_mixed_video_route_requires_proven_old_menu_and_fresh_normal(self):
+        import copy
+        prior = {"2097301", "2097317", "11", "12", "13"}
+        current = prior - {"2097317"} | {"2097322"}
+        def row(window, kind="NORMAL", redirect=False):
+            return {"window": int(window), "root": 543, "parent": 543,
+                    "override_redirect": redirect, "types": [kind],
+                    "owner_matches": True, "owner_matches_after": True,
+                    "geometry": {"width": 1120, "height": 720, "map_state": "IsViewable"}}
+        before = {"new_count": 5, "windows": [row(v) for v in sorted(prior - {"2097317"})]
+                  + [row("2097317", "MENU", True)]}
+        after = {"new_count": 1, "windows": [row("2097322")]}
+        def select(old=before, new=after, windows=current):
+            return exact_mixed_video_window(prior, windows, old, new, "2097301")
+        self.assertEqual(select(), "2097322")
+        self.assertEqual(select(windows=prior | {"2097322"}), "2097322")
+        for change in [{"types": ["NORMAL"], "override_redirect": False},
+                       {"types": ["DIALOG"]}, {"types": ["MENU", "NORMAL"]},
+                       {"override_redirect": False}, {"owner_matches": False},
+                       {"owner_matches_after": False}, {"parent": 99},
+                       {"root": 99, "parent": 99}, {"error_type": "TimeoutExpired"},
+                       {"geometry": {"width": 50, "height": 40, "map_state": "IsUnMapped"}}]:
+            with self.subTest(change=change):
+                altered = copy.deepcopy(before)
+                altered["windows"][-1].update(change)
+                self.assertIsNone(select(old=altered))
+        self.assertIsNone(select(old={**before, "windows": before["windows"][:-1]}))
+        self.assertIsNone(select(old={}))
+        for change in [{"types": ["MENU"], "override_redirect": True},
+                       {"owner_matches": False}, {"owner_matches_after": False},
+                       {"root": 99, "parent": 99}, {"error_type": "TimeoutExpired"}]:
+            altered = copy.deepcopy(after)
+            altered["windows"][0].update(change)
+            self.assertIsNone(select(new=altered))
+        self.assertIsNone(select(windows=current - {"2097301"}))
+        self.assertIsNone(select(windows=current - {"11"}))
+        self.assertIsNone(select(windows=current | {"99"}))
+        self.assertIsNone(select(windows=prior))
+        self.assertIsNone(select(windows=prior - {"11"} | {"2097322"}))
 
     def test_original_picture_requires_exact_alt_text_role_and_unique_owner(self):
         from types import SimpleNamespace

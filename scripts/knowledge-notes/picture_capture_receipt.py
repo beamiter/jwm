@@ -259,7 +259,7 @@ def capture_owned_picker_failure(window, expected_pid, owner, output, *, sample=
         return {"outcome": "unavailable", "error_type": type(error).__name__}
 
 
-def picture_window_snapshot(prior, current, expected_pid, owner, *, runner=subprocess.run):
+def picture_window_snapshot(prior, current, expected_pid, owner, *, runner=subprocess.run, limit=4):
     """Read-only bounded X11 topology for exact client classification and failure evidence."""
     import time
     from restart_handoff_receipt import client_geometry
@@ -268,7 +268,7 @@ def picture_window_snapshot(prior, current, expected_pid, owner, *, runner=subpr
     new = current - prior
     report = {"prior_count": len(prior), "current_count": len(current),
               "missing_prior": len(prior - current), "new_count": len(new), "windows": []}
-    for window in sorted(new)[:4]:
+    for window in sorted(new)[:min(8, limit)]:
         if not re.fullmatch(r"[0-9]+", window) or time.monotonic() >= deadline:
             continue
         row = {"window": int(window)}
@@ -357,6 +357,55 @@ def exact_picture_reader_window(prior, current, expected_pid, owner, *, snapshot
         return None
     return str(normal[0]["window"])
 
+
+
+def exact_mixed_video_window(prior, current, prior_report, new_report, picture_window):
+    """Require one fresh NORMAL reader; only a witnessed prior MENU may disappear.
+
+    A real mixed fixture saw one old XID disappear and one new Files NORMAL
+    appear, with the original Picture reader still visible. The lost XID's
+    type was not recorded. Do not assume it was a menu: only a complete,
+    pre-input topology observation can prove the narrow exception.
+    """
+    lost, added = prior - current, current - prior
+    if picture_window not in prior or picture_window not in current:
+        return None
+    if len(added) != 1 or len(lost) > 1:
+        return None
+
+    def rows_for(report, ids):
+        rows = report.get("windows", [])
+        if (report.get("new_count") != len(ids) or len(rows) != len(ids)
+                or {str(row.get("window")) for row in rows} != ids):
+            return None
+        return {str(row["window"]): row for row in rows}
+
+    def root_client(row, kind, redirect):
+        geometry = row.get("geometry") or {}
+        return (not row.get("error_type") and row.get("owner_matches") is True
+                and row.get("owner_matches_after") is True and row.get("root")
+                and row.get("parent") == row["root"]
+                and row.get("types") == [kind] and row.get("override_redirect") is redirect
+                and geometry.get("map_state") == "IsViewable"
+                and geometry.get("width", 0) > 0 and geometry.get("height", 0) > 0)
+
+    fresh = rows_for(new_report, added)
+    if fresh is None:
+        return None
+    new_id = next(iter(added))
+    reader = fresh[new_id]
+    if not root_client(reader, "NORMAL", False):
+        return None
+    if lost:
+        before = rows_for(prior_report, prior)
+        if before is None:
+            return None
+        old = before[next(iter(lost))]
+        picture = before[picture_window]
+        if (not root_client(old, "MENU", True) or not root_client(picture, "NORMAL", False)
+                or old["root"] != reader["root"] or picture["root"] != reader["root"]):
+            return None
+    return new_id
 
 
 def exact_original_picture(nodes, expected_pid, atspi):
