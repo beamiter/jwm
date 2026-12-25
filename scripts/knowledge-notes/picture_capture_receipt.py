@@ -106,7 +106,28 @@ def quadrant_witness(image, *, sample=None):
     return {"centers": centers, "samples": {key: len(coords) for key, coords in points.items()}}
 
 
-def sample_picture(window, bounds=None, *, sample=None):
+def contained_raster_bounds(bounds, frame):
+    """Full centered contain-fit raster inside the accessible widget.
+
+    GtkPicture's allocation includes letterboxing; the reader's Layout::new
+    uses this same centered contain fit. Do not clamp a clipped raster to the
+    screenshot. Require the entire predicted raster, then inspect its pixels.
+    """
+    from fractions import Fraction
+    from math import floor, ceil
+    left, top, right, bottom = bounds
+    fw, fh = frame
+    if not all(type(v) is int for v in (*bounds, *frame)) or not (
+            right > left and bottom > top and fw > 0 and fh > 0):
+        return None
+    width, height = right - left, bottom - top
+    scale = min(Fraction(width, fw), Fraction(height, fh))
+    rw, rh = fw * scale, fh * scale
+    x, y = left + (width - rw) / 2, top + (height - rh) / 2
+    return floor(x), floor(y), ceil(x + rw), ceil(y + rh)
+
+
+def sample_picture(window, bounds=None, *, frame=None, sample=None):
     if not re.fullmatch(r"[0-9]+|0x[0-9a-fA-F]+", window):
         raise ValueError("expected exact private X11 window")
     from PIL import Image
@@ -117,6 +138,13 @@ def sample_picture(window, bounds=None, *, sample=None):
             sample["capture_size"] = [image.width, image.height]
             sample["pixel_stage"] = "crop_bounds"
         if bounds is not None:
+            if frame is not None:
+                bounds = contained_raster_bounds(bounds, frame)
+                if sample is not None:
+                    sample["raster_bounds"] = list(bounds) if bounds else None
+                    sample["pixel_stage"] = "raster_bounds"
+                if bounds is None:
+                    return None
             left, top, right, bottom = bounds
             if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
                 return None

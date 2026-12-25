@@ -1223,7 +1223,9 @@ def main():
                             crop = (bounds.x, bounds.y, bounds.x+bounds.width, bounds.y+bounds.height)
                             sample["bounds"] = list(crop)
                             sample["stage"] = "pixels"
-                            pixels = sample_picture(window, crop, sample=sample)
+                            frame = picture_fixture["frame"]
+                            pixels = sample_picture(window, crop, frame=(frame["width"], frame["height"]),
+                                                    sample=sample)
                             if pixels is None:
                                 return None
                             sample["stage"] = "owner_after"

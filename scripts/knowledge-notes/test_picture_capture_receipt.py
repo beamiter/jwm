@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from picture_capture_receipt import (
     inspect_picture_launch, source_version, verify_picture_row, quadrant_witness,
-    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture,
+    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, contained_raster_bounds,
 )
 
 
@@ -152,6 +152,46 @@ class PictureReceipt(unittest.TestCase):
                 self.assertEqual(receipt["pixel_stage"], expected_stage)
                 if expected_stage != "crop_bounds":
                     self.assertEqual(set(receipt["quadrant_samples"]), {"blue", "red", "yellow", "green"})
+
+    def test_letterboxed_full_raster_must_be_visible_and_oriented(self):
+        try:
+            from PIL import Image, ImageOps
+        except ImportError:
+            self.skipTest("Pillow is required and checked again by the native mixed-picture runner")
+        from io import BytesIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        fixture = Path(__file__).resolve().parents[2] / "crates/jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg"
+        with Image.open(fixture) as raw:
+            oriented = ImageOps.exif_transpose(raw).convert("RGB")
+        # Real failed artifact: allocation extends 52 pixels past the X11
+        # client. The portrait raster itself fits entirely in the client.
+        bounds = (517, 174, 1172, 477)
+        frame = (32, 64)
+        fit = contained_raster_bounds(bounds, frame)
+        self.assertEqual(fit, (768, 174, 921, 477))
+        raster = oriented.resize((fit[2]-fit[0], fit[3]-fit[1]))
+        canvas = Image.new("RGB", (1120, 720), "black")
+        canvas.paste(raster, fit[:2])
+        mirrored = Image.new("RGB", canvas.size, "black")
+        mirrored.paste(ImageOps.mirror(raster), fit[:2])
+        unrelated = Image.new("RGB", canvas.size, "black")
+        unrelated.paste(raster, (60, 174))
+        for image, widget, expected in [(canvas, bounds, True),
+                                        (mirrored, bounds, False),
+                                        (unrelated, bounds, False),
+                                        (canvas, (817,174,1472,477), False),
+                                        (canvas, (517,-10,1172,293), False)]:
+            stream = BytesIO()
+            image.save(stream, format="PNG")
+            receipt = {}
+            with patch("picture_capture_receipt.subprocess.run",
+                       return_value=SimpleNamespace(stdout=stream.getvalue())) as capture:
+                actual = sample_picture("123", widget, frame=frame, sample=receipt)
+            capture.assert_called_once()
+            self.assertEqual(actual is not None, expected)
+        self.assertIsNone(contained_raster_bounds((0, 0, 0, 1), frame))
+        self.assertIsNone(contained_raster_bounds(bounds, (0, 64)))
 
     def test_reopen_receipt_is_bounded_and_does_not_retry_input_or_leak_labels(self):
         import ast
