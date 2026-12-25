@@ -140,6 +140,12 @@ impl VrrApplyRecord {
         self.change_from.is_some() || self.retry_readback
     }
 
+    /// A cached bit that differs from the last observation may change
+    /// the CRTC on a natural flip. Do not schedule a frame for it.
+    pub(super) fn requires_sync_submission(&self) -> bool {
+        self.needs_frame() || self.submitted != self.applied
+    }
+
     /// An output-management echo can only preserve an explicit override
     /// already observed on this CRTC, never freeze an automatic decision.
     pub(super) fn confirmed_override(
@@ -246,14 +252,24 @@ impl VrrApplyRecord {
         self.verify = true;
     }
 
-    /// Only roll back a definitive rejection of a staged change. A busy
-    /// CRTC or lost DRM master says nothing about driver support. Keep the
-    /// failed attempt latched so the next identical frame does not retry it.
+    /// Roll back only on a definitive refusal. A busy CRTC or lost DRM
+    /// master says nothing about driver support. Latch each refusal until
+    /// a new policy or explicit retry permits another attempt.
     pub(super) fn queue_rejected(&mut self, definitive: bool) -> Option<bool> {
         if !definitive {
             return None;
         }
-        let previous = self.change_from.take()?;
+        // A plain flip can be the first request to reassert the cached
+        // VRR bit after an HDR commit changed the hardware value. Retry
+        // with that verified readback before downgrading PRIME storage.
+        let previous = self.change_from.take().or_else(|| {
+            (!self.verify
+                && !self.rejected
+                && self.attempt == Some(self.submitted)
+                && self.submitted != self.applied)
+                .then_some(self.applied)
+        })?;
+        self.verify = true;
         self.rejected = true;
         Some(previous)
     }
@@ -540,9 +556,8 @@ mod tests {
             assert_eq!(vrr.confirmed_fixed(), target);
             assert!(!vrr.needs_frame());
 
-            // A failed queue leaves the last observation intact. Only a
-            // successful submission can make the period uncertain again.
-            assert_eq!(vrr.queue_rejected(true), None);
+            // A busy queue leaves the last observation intact.
+            assert_eq!(vrr.queue_rejected(false), None);
             assert_eq!(vrr.confirmed_fixed(), target);
             for read in [None, Some(!target), Some(target)] {
                 vrr.committed(false, || target);
@@ -559,6 +574,71 @@ mod tests {
             );
             vrr.committed(false, || panic!("steady-state cache lookup"));
             vrr.presented(true, || panic!("steady-state property query"));
+        }
+    }
+
+    #[test]
+    fn rejected_cached_vrr_reassertion_rolls_back_once_then_allows_an_explicit_retry() {
+        for target in [false, true] {
+            let mut policy = Some(target);
+            let mut vrr = VrrApplyRecord::new(target);
+            vrr.record(target, Some(target));
+            vrr.committed(true, || target);
+            vrr.presented(true, || Some(!target));
+
+            // This ordinary flip reuses the cached bit without a new use_vrr call.
+            assert!(vrr.requires_sync_submission());
+            assert!(!vrr.needs_frame());
+            let mismatch = vrr;
+            assert_eq!(vrr.queue_rejected(false), None, "busy CRTC");
+            assert_eq!(vrr, mismatch);
+            assert_eq!(vrr.queue_rejected(true), Some(!target));
+            assert_eq!(vrr.queue_rejected(true), None);
+            assert!(!vrr.should_attempt(target));
+            assert_eq!(vrr.observed(true, true, true), Some(!target));
+
+            // Staging the rollback cannot confirm the replacement's period.
+            vrr.committed(false, || !target);
+            vrr.presented(false, || panic!("stale rollback flip"));
+            assert!(!vrr.confirmed_fixed() && !vrr.confirmed_adaptive());
+            vrr.presented(true, || Some(!target));
+            assert_eq!(vrr.confirmed_fixed(), target);
+            assert_eq!(vrr.confirmed_adaptive(), !target);
+            assert_eq!(
+                vrr.control_status(policy, true, true).state,
+                VrrControlState::Rejected
+            );
+            assert!(!vrr.requires_sync_submission() && !vrr.should_attempt(target));
+
+            let mode = VrrMode::from_override(policy);
+            vrr.request(&mut policy, mode, true).unwrap();
+            assert!(vrr.should_attempt(target));
+            vrr.record(target, Some(!target));
+            vrr.committed(false, || target);
+            assert_eq!(vrr.confirmed_override(policy, true, true), None);
+            vrr.presented(true, || Some(target));
+            assert_eq!(vrr.confirmed_override(policy, true, true), policy);
+            assert!(!vrr.needs_frame());
+        }
+    }
+
+    #[test]
+    fn a_queue_error_without_a_verified_cache_mismatch_does_not_reject_vrr() {
+        for target in [false, true] {
+            let mut vrr = VrrApplyRecord::new(target);
+            vrr.record(target, Some(target));
+            vrr.committed(false, || target);
+            vrr.presented(true, || Some(target));
+            let confirmed = vrr;
+            assert_eq!(vrr.queue_rejected(true), None);
+            assert_eq!(vrr, confirmed);
+
+            vrr.committed(true, || target);
+            vrr.presented(true, || Some(!target));
+            vrr.new_mode();
+            let unverified = vrr;
+            assert_eq!(vrr.queue_rejected(true), None);
+            assert_eq!(vrr, unverified);
         }
     }
 

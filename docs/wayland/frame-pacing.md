@@ -144,6 +144,12 @@ JWM rechecks each accepted flip on that output. The mismatch alone never
 requests a repaint. Once the two values agree, ordinary flips skip the
 property read.
 
+While the cached bit differs, JWM uses synchronous flips. If the driver
+refuses a flip that would reassert the requested bit, JWM tries the last
+verified CRTC value once. That refusal alone cannot invalidate an already
+working PRIME import, producer fence or HDR setup. A busy CRTC retains
+the request. After a rollback, reissue the VRR command to try again.
+
 After a lost flip, the recovery frame has no presentation event. On a
 CRTC with `VRR_ENABLED`, JWM waits for the replacement scene's matching
 flip to verify VRR. Until then, the output cannot use adaptive pacing or

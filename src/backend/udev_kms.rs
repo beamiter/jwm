@@ -580,9 +580,9 @@ impl KmsOutputState {
         true
     }
 
-    /// The full request may fail after use_vrr passed its isolated test.
-    /// Retry the same color transaction once without the staged VRR value
-    /// before blaming its metadata.
+    /// A full request can fail even after a successful isolated test.
+    /// Report whether the refusal warrants a VRR rollback. Even if staging
+    /// the rollback fails, this refusal alone cannot implicate PRIME or HDR.
     fn rollback_rejected_vrr(&mut self, definitive: bool) -> bool {
         let Some(previous) = self.vrr.queue_rejected(definitive) else {
             return false;
@@ -593,16 +593,15 @@ impl KmsOutputState {
                     "[kms] rejected VRR change on {}, restored {previous}",
                     self.output_name
                 );
-                true
             }
             Err(error) => {
                 log::warn!(
                     "[kms] VRR rollback failed on {}: {error:?}",
                     self.output_name
                 );
-                false
             }
         }
+        true
     }
 
     fn vrr_committed(&mut self, reprogrammed: bool) {
@@ -12465,7 +12464,7 @@ impl KmsState {
                                 || out.desired_color_generation != out.applied_color_generation
                             {
                                 Err(PresentationBlocker::ColorDeliveryRetryPending)
-                            } else if out.vrr.needs_frame() {
+                            } else if out.vrr.requires_sync_submission() {
                                 Err(PresentationBlocker::VrrChangePending)
                             } else {
                                 Ok(())
@@ -12546,7 +12545,7 @@ impl KmsState {
                                 && local_retry
                                 && fenced_swapchain
                                 && !(out.scanout_sync == Some("in_fence_fd")
-                                    && (color_commit || out.vrr.needs_frame()))
+                                    && (color_commit || out.vrr.requires_sync_submission()))
                             {
                                 out.drm_output.with_compositor(|c| c.require_render_wait());
                                 out.defer_output_retry(
@@ -12559,9 +12558,9 @@ impl KmsState {
                                 );
                                 continue;
                             }
-                            let rolled_back = out.rollback_rejected_vrr(driver_rejected);
+                            let vrr_rejected = out.rollback_rejected_vrr(driver_rejected);
                             if driver_rejected
-                                && !rolled_back
+                                && !vrr_rejected
                                 && out.desired_color_generation != out.applied_color_generation
                             {
                                 out.scanout_color_commit_rejected = true;
@@ -12579,7 +12578,7 @@ impl KmsState {
                                 // evidence against the underlying import.
                                 let storage_refused = driver_rejected
                                     && !client_direct_scanout
-                                    && !rolled_back
+                                    && !vrr_rejected
                                     && out.desired_color_generation == out.applied_color_generation;
                                 out.defer_output_retry(
                                     state.session_locked.then_some(state.session_lock_epoch),
