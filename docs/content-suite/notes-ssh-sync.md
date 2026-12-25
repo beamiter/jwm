@@ -382,12 +382,16 @@ notes are excluded from selection. Observed peer-only does not prove a
 vacant local filename (e.g. empty directories are not inventoried).
 Output requires complete authenticated inventories, both lock releases,
 successful child exits, and the original local root and identity still
-matching. The desktop does not consume this JSON yet; later confirmation
-must bind the selected offer and the original trusted pairing, not refresh
+matching. The worker-side `run_desktop_offers` boundary now accepts only a
+complete bounded receipt after natural EOF, exit zero, and local root
+revalidation. It rejects duplicate or unsorted paths, unsupported leaves,
+invalid digests, contradictory counts, excessive bytes, and partial output.
+The desktop UI does not consume this JSON yet; later confirmation must bind the selected offer and the original trusted pairing, not refresh
 or replace either automatically. The selected-pull coordinator reacquires
-locks and rejects stale offers. A future desktop decoder must reject partial,
-oversized, duplicate or inconsistent selection receipts, and require
-explicit re-selection if the pairing configuration changes.
+locks and rejects stale offers. Display returned versus total offers when
+truncated, never select an omitted row, and require explicit re-selection
+if the pairing configuration changes. Distinguish an occupied destination
+(including a directory) from a changed remote offer; preserve any draft.
 
 ## Required acceptance before enabling writes
 

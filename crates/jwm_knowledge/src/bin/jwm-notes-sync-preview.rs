@@ -2,9 +2,9 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use jwm_knowledge::notes_sync::{
-        FirstSyncKind, LocalRootWitness, ReplicaIdentity, encode_preview_summary,
-        open_notebook_root, preview_child_pair, preview_child_pair_offers, read_replica_identity,
-        verify_identity_pair,
+        FirstSyncKind, LocalRootWitness, MAX_OFFERS_JSON_BYTES, MAX_SELECTABLE_OFFERS,
+        ReplicaIdentity, encode_preview_summary, open_notebook_root, preview_child_pair,
+        preview_child_pair_offers, read_replica_identity, verify_identity_pair,
     };
     use serde::Deserialize;
     use std::{
@@ -48,9 +48,6 @@ mod linux {
         Summary,
         Offers,
     }
-
-    const MAX_SELECTABLE_OFFERS: usize = 128;
-    const MAX_OFFERS_JSON_BYTES: usize = 4 * 1024 * 1024;
 
     fn identity(hex: &str) -> Result<ReplicaIdentity, &'static str> {
         if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {

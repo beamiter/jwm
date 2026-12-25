@@ -45,10 +45,11 @@ mod desktop_preview;
 #[cfg(all(target_os = "linux", feature = "local"))]
 mod summary;
 #[cfg(all(target_os = "linux", feature = "local"))]
-pub use desktop_preview::{DesktopPreviewError, run_desktop_preview};
+pub use desktop_preview::{DesktopPreviewError, run_desktop_offers, run_desktop_preview};
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use summary::{
-    MAX_PREVIEW_SUMMARY_BYTES, PreviewCounts, PreviewSummaryError, decode_preview_summary,
+    MAX_OFFERS_JSON_BYTES, MAX_PREVIEW_SUMMARY_BYTES, MAX_SELECTABLE_OFFERS, PreviewCounts,
+    PreviewOffers, PreviewSummaryError, decode_preview_offers, decode_preview_summary,
     encode_preview_summary,
 };
 

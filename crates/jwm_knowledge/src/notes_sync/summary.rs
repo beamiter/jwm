@@ -103,9 +103,207 @@ pub fn decode_preview_summary(bytes: &[u8]) -> Result<PreviewCounts, PreviewSumm
     Ok(summary.counts)
 }
 
+/// The offer list is intentionally bounded independently of the complete counts.
+pub const MAX_SELECTABLE_OFFERS: usize = 128;
+pub const MAX_OFFERS_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+/// An advisory list only: even a peer-only leaf may collide with a local directory.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PreviewOffers {
+    pub counts: PreviewCounts,
+    pub offers_total: usize,
+    pub offers_omitted: usize,
+    pub offers: Vec<super::SelectableNoteOffer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OfferLine {
+    path: String,
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OffersLine {
+    schema: u8,
+    preview_only: bool,
+    counts: PreviewCounts,
+    offers_total: usize,
+    offers_omitted: usize,
+    offers: Vec<OfferLine>,
+}
+
+/// Decode a complete advisory offer receipt. The worker must independently
+/// observe EOF and a successful child exit and revalidate the notebook scope.
+/// Never use an omitted path or summary count as a selectable offer.
+pub fn decode_preview_offers(bytes: &[u8]) -> Result<PreviewOffers, PreviewSummaryError> {
+    use super::{
+        ManifestEntry, SelectableNoteOffer,
+        wire::{MAX_NOTE_BYTES, MAX_NOTEBOOK_BYTES, valid_leaf},
+    };
+    use PreviewSummaryError::{Incomplete, Invalid, TooLarge};
+    if bytes.len() > MAX_OFFERS_JSON_BYTES {
+        return Err(TooLarge);
+    }
+    let line = bytes.strip_suffix(b"\n").ok_or(Incomplete)?;
+    if line.contains(&b'\n') || line.contains(&b'\r') {
+        return Err(Invalid);
+    }
+    let receipt: OffersLine = serde_json::from_slice(line).map_err(|_| Invalid)?;
+    if receipt.schema != 1
+        || !receipt.preview_only
+        || !receipt.counts.valid()
+        || receipt.offers_total > receipt.counts.peer_only as usize
+        || receipt.offers.len() != receipt.offers_total.min(MAX_SELECTABLE_OFFERS)
+        || receipt.offers_omitted != receipt.offers_total - receipt.offers.len()
+    {
+        return Err(Invalid);
+    }
+    let mut offers: Vec<SelectableNoteOffer> = Vec::with_capacity(receipt.offers.len());
+    let mut total_bytes = 0u64;
+    for row in receipt.offers {
+        if !valid_leaf(&row.path)
+            || row.bytes > MAX_NOTE_BYTES
+            || offers.last().is_some_and(|last| last.path >= row.path)
+            || row.sha256.len() != 64
+            || !row
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Invalid);
+        }
+        total_bytes += row.bytes;
+        if total_bytes > MAX_NOTEBOOK_BYTES {
+            return Err(Invalid);
+        }
+        let mut digest = [0; 32];
+        for (i, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&row.sha256[i * 2..i * 2 + 2], 16).map_err(|_| Invalid)?;
+        }
+        offers.push(SelectableNoteOffer {
+            path: row.path,
+            offered: ManifestEntry {
+                bytes: row.bytes,
+                digest,
+            },
+        });
+    }
+    Ok(PreviewOffers {
+        counts: receipt.counts,
+        offers_total: receipt.offers_total,
+        offers_omitted: receipt.offers_omitted,
+        offers,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn receipt(total: usize) -> serde_json::Value {
+        let offers: Vec<_> = (0..total.min(MAX_SELECTABLE_OFFERS))
+            .map(|n| {
+                serde_json::json!({
+                    "path": format!("{n:04} 研究.md"), "bytes": n, "sha256": "ab".repeat(32)
+                })
+            })
+            .collect();
+        serde_json::json!({"schema":1,"preview_only":true,"counts": {"identical":1,"local_only":2,"peer_only":total+1,"different":0,"path_conflict":0}, "offers_total":total,"offers_omitted":total-offers.len(),"offers":offers})
+    }
+
+    fn line(value: &serde_json::Value) -> Vec<u8> {
+        let mut data = serde_json::to_vec(value).unwrap();
+        data.push(b'\n');
+        data
+    }
+
+    #[test]
+    fn offers_preserve_exact_order_bytes_digest_and_explicit_overflow() {
+        for total in [0, 1, 128, 129] {
+            let encoded = line(&receipt(total));
+            let got = decode_preview_offers(&encoded).unwrap();
+            assert_eq!(got.offers_total, total);
+            assert_eq!(got.offers_omitted, total.saturating_sub(128));
+            assert_eq!(got.counts.peer_only as usize, total + 1);
+            assert_eq!(got.offers.len(), total.min(128));
+            for (n, offer) in got.offers.iter().enumerate() {
+                assert_eq!(offer.path, format!("{n:04} 研究.md"));
+                assert_eq!(offer.offered.bytes, n as u64);
+                assert_eq!(offer.offered.digest, [0xab; 32]);
+            }
+            assert!(decode_preview_offers(&encoded[..encoded.len() - 1]).is_err());
+        }
+    }
+
+    #[test]
+    fn offers_refuse_malformed_receipts_without_partial_selection() {
+        use serde_json::json;
+        let good = receipt(2);
+        let mut bad = Vec::new();
+        for (key, value) in [
+            ("schema", json!(2)),
+            ("preview_only", json!(false)),
+            ("offers_total", json!(3)),
+            ("offers_omitted", json!(1)),
+            ("unknown", json!(true)),
+        ] {
+            let mut v = good.clone();
+            v[key] = value;
+            bad.push(v);
+        }
+        for (key, value) in [
+            ("path", json!("../escape.md")),
+            ("path", json!(".hidden.md")),
+            ("path", json!("nested/n.md")),
+            ("path", json!("n.html")),
+            ("path", json!("0001 研究.md")),
+            ("bytes", json!(8 * 1024 * 1024 + 1)),
+            ("sha256", json!("ab".repeat(31))),
+            ("sha256", json!("AB".repeat(32))),
+            ("sha256", json!("zz".repeat(32))),
+            ("extra", json!(1)),
+        ] {
+            let mut v = good.clone();
+            v["offers"][0][key] = value;
+            bad.push(v);
+        }
+        let mut v = good.clone();
+        v["offers"].as_array_mut().unwrap().swap(0, 1);
+        bad.push(v);
+        let mut v = good.clone();
+        v["counts"]["peer_only"] = json!(1);
+        bad.push(v);
+        let mut v = receipt(129);
+        v["offers"].as_array_mut().unwrap().pop();
+        v["offers_omitted"] = json!(2);
+        bad.push(v);
+        let mut v = receipt(9);
+        for row in v["offers"].as_array_mut().unwrap() {
+            row["bytes"] = json!(8 * 1024 * 1024);
+        }
+        bad.push(v);
+        for v in bad {
+            assert_eq!(
+                decode_preview_offers(&line(&v)),
+                Err(PreviewSummaryError::Invalid)
+            );
+        }
+        let encoded = String::from_utf8(line(&good)).unwrap();
+        for bad in [
+            encoded.replace("\"schema\":1", "\"schema\":1,\"schema\":1"),
+            encoded.clone() + &encoded,
+            encoded.replace("\"bytes\":0", "\"bytes\":0,\"bytes\":0"),
+        ] {
+            assert!(decode_preview_offers(bad.as_bytes()).is_err());
+        }
+        assert_eq!(
+            decode_preview_offers(&vec![b' '; MAX_OFFERS_JSON_BYTES + 1]),
+            Err(PreviewSummaryError::TooLarge)
+        );
+    }
 
     #[test]
     fn complete_summary_has_all_five_classes_and_no_path() {

@@ -1,8 +1,9 @@
 //! Worker-side, cancellable boundary for a scoped desktop preview.
 //! Never call on the event loop. No automatic pairing or note mutation.
 use super::{
-    LocalRootWitness, MAX_PREVIEW_SUMMARY_BYTES, PreviewCounts, PreviewSummaryError,
-    decode_preview_summary, open_notebook_root,
+    LocalRootWitness, MAX_OFFERS_JSON_BYTES, MAX_PREVIEW_SUMMARY_BYTES, PreviewCounts,
+    PreviewOffers, PreviewSummaryError, decode_preview_offers, decode_preview_summary,
+    open_notebook_root,
 };
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::{
@@ -132,11 +133,12 @@ impl Drop for PreviewChild {
     }
 }
 
-fn run_command(
+fn collect_command(
     command: &mut Command,
     deadline: Instant,
     cancelled: &AtomicBool,
-) -> Result<PreviewCounts, DesktopPreviewError> {
+    limit: usize,
+) -> Result<Vec<u8>, DesktopPreviewError> {
     check(deadline, cancelled)?;
     let mut process = PreviewChild::spawn(command)?;
     let mut stdout = process
@@ -149,16 +151,17 @@ fn run_command(
         fcntl_getfl(&stdout).map_err(|_| DesktopPreviewError::Process)? | OFlags::NONBLOCK,
     )
     .map_err(|_| DesktopPreviewError::Process)?;
-    let mut bytes = Vec::with_capacity(MAX_PREVIEW_SUMMARY_BYTES);
+    let mut bytes = Vec::with_capacity(limit.min(4096));
+    let mut buffer = [0; 4096];
+    let chunk = &mut buffer[..(limit + 1).min(4096)];
     let mut eof = false;
     loop {
         check(deadline, cancelled)?;
         if !eof {
-            let mut chunk = [0; MAX_PREVIEW_SUMMARY_BYTES + 1];
-            match stdout.read(&mut chunk) {
+            match stdout.read(chunk) {
                 Ok(0) => eof = true,
                 Ok(n) => {
-                    if bytes.len() + n > MAX_PREVIEW_SUMMARY_BYTES {
+                    if bytes.len() + n > limit {
                         return Err(DesktopPreviewError::Output(PreviewSummaryError::TooLarge));
                     }
                     bytes.extend_from_slice(&chunk[..n]);
@@ -177,17 +180,14 @@ fn run_command(
                 // concurrently forked process may temporarily hold a CLOEXEC
                 // writer. Require natural EOF within a short bounded grace.
                 let eof_deadline = deadline.min(Instant::now() + EXIT_EOF_GRACE);
-                let mut chunk = [0; MAX_PREVIEW_SUMMARY_BYTES + 1];
                 loop {
                     check(deadline, cancelled)?;
                     if Instant::now() >= eof_deadline {
                         return Err(DesktopPreviewError::Process);
                     }
-                    match stdout.read(&mut chunk) {
+                    match stdout.read(chunk) {
                         Ok(0) => break,
-                        Ok(n) if bytes.len() + n <= MAX_PREVIEW_SUMMARY_BYTES => {
-                            bytes.extend_from_slice(&chunk[..n])
-                        }
+                        Ok(n) if bytes.len() + n <= limit => bytes.extend_from_slice(&chunk[..n]),
                         Ok(_) => {
                             return Err(DesktopPreviewError::Output(PreviewSummaryError::TooLarge));
                         }
@@ -207,10 +207,20 @@ fn run_command(
                 return Err(DesktopPreviewError::Process);
             }
             check(deadline, cancelled)?;
-            return decode_preview_summary(&bytes).map_err(DesktopPreviewError::Output);
+            return Ok(bytes);
         }
         thread::sleep(IDLE_POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
+}
+
+#[cfg(test)]
+fn run_command(
+    command: &mut Command,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<PreviewCounts, DesktopPreviewError> {
+    let bytes = collect_command(command, deadline, cancelled, MAX_PREVIEW_SUMMARY_BYTES)?;
+    decode_preview_summary(&bytes).map_err(DesktopPreviewError::Output)
 }
 
 /// Run the installed preview helper using a user-selected pair JSON and
@@ -226,6 +236,56 @@ pub fn run_desktop_preview(
     pinned_root: &File,
     cancelled: &AtomicBool,
 ) -> Result<PreviewCounts, DesktopPreviewError> {
+    scoped_preview(
+        home,
+        config,
+        root,
+        pinned_root,
+        cancelled,
+        PreviewOutput {
+            argument: "--summary-json",
+            limit: MAX_PREVIEW_SUMMARY_BYTES,
+            decode: decode_preview_summary,
+        },
+    )
+}
+
+/// Read only exact selectable offers. The result does not authorize publication.
+pub fn run_desktop_offers(
+    home: &Path,
+    config: &Path,
+    root: &Path,
+    pinned_root: &File,
+    cancelled: &AtomicBool,
+) -> Result<PreviewOffers, DesktopPreviewError> {
+    scoped_preview(
+        home,
+        config,
+        root,
+        pinned_root,
+        cancelled,
+        PreviewOutput {
+            argument: "--offers-json",
+            limit: MAX_OFFERS_JSON_BYTES,
+            decode: decode_preview_offers,
+        },
+    )
+}
+
+struct PreviewOutput<T> {
+    argument: &'static str,
+    limit: usize,
+    decode: fn(&[u8]) -> Result<T, PreviewSummaryError>,
+}
+
+fn scoped_preview<T>(
+    home: &Path,
+    config: &Path,
+    root: &Path,
+    pinned_root: &File,
+    cancelled: &AtomicBool,
+    output: PreviewOutput<T>,
+) -> Result<T, DesktopPreviewError> {
     let deadline = Instant::now() + MAX_SESSION;
     check(deadline, cancelled)?;
     if !absolute_member(home) || !absolute_member(config) || !absolute_member(root) {
@@ -242,8 +302,9 @@ pub fn run_desktop_preview(
         .arg("--expect-local-root")
         .arg(root)
         .args([device.to_string(), inode.to_string()])
-        .arg("--summary-json");
-    let summary = run_command(&mut command, deadline, cancelled)?;
+        .arg(output.argument);
+    let bytes = collect_command(&mut command, deadline, cancelled, output.limit)?;
+    let summary = (output.decode)(&bytes).map_err(DesktopPreviewError::Output)?;
     open_notebook_root(root, Some(witness)).map_err(|_| DesktopPreviewError::ScopeChanged)?;
     check(deadline, cancelled)?;
     Ok(summary)
@@ -403,6 +464,54 @@ mod tests {
                 Err(DesktopPreviewError::ScopeChanged)
             );
         });
+    }
+
+    #[test]
+    fn selectable_worker_receives_only_complete_scoped_receipt() {
+        let dir = Fixture::new();
+        let home = dir.0.join("home");
+        let root = dir.0.join("notes");
+        fs::create_dir(&root).unwrap();
+        let pinned = open_notebook_root(&root, None).unwrap();
+        let config = dir.0.join("pair.json");
+        let helper = home.join(".local/lib/jwm/notes-sync/current/jwm-notes-sync-preview");
+        fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        symlink("/bin/sh", &helper).unwrap();
+        let (dev, ino) = LocalRootWitness::from_file(&pinned).unwrap().parts();
+        let rows: Vec<_> = (0..128).map(|n| serde_json::json!({"path":format!("{n:04} 研究.md"),"bytes":n,"sha256":"ab".repeat(32)})).collect();
+        let valid = serde_json::json!({"schema":1,"preview_only":true,"counts":{"identical":0,"local_only":0,"peer_only":129,"different":0,"path_conflict":0},"offers_total":129,"offers_omitted":1,"offers":rows}).to_string();
+        assert!(valid.len() > MAX_PREVIEW_SUMMARY_BYTES);
+        let guard = format!(
+            "[ \"$#\" = 5 ] && [ \"$0\" = '{}' ] && [ \"$1\" = --expect-local-root ] && [ \"$2\" = '{}' ] && [ \"$3\" = '{dev}' ] && [ \"$4\" = '{ino}' ] && [ \"$5\" = --offers-json ] || exit 1\n",
+            config.display(),
+            root.display()
+        );
+        let print = format!("printf '%s\\n' '{valid}'");
+        let no = AtomicBool::new(false);
+        let run = || run_desktop_offers(&home, &config, &root, &pinned, &no);
+        fs::write(&config, format!("{guard}{print}")).unwrap();
+        let got = run().unwrap();
+        assert_eq!(got.offers.len(), 128);
+        assert_eq!(got.offers_omitted, 1);
+        assert_eq!(got.offers.last().unwrap().path, "0127 研究.md");
+        assert_eq!(got.offers.last().unwrap().offered.digest, [0xab; 32]);
+        fs::write(&config, format!("{guard}{print}; exit 1")).unwrap();
+        assert_eq!(run(), Err(DesktopPreviewError::Process));
+        fs::write(&config, format!("{guard}sleep 5 & {print}")).unwrap();
+        assert_eq!(run(), Err(DesktopPreviewError::Process));
+        fs::write(
+            &config,
+            format!("{guard}head -c {} /dev/zero", MAX_OFFERS_JSON_BYTES + 1),
+        )
+        .unwrap();
+        assert_eq!(
+            run(),
+            Err(DesktopPreviewError::Output(PreviewSummaryError::TooLarge))
+        );
+        fs::write(&config, format!("{guard}{print}")).unwrap();
+        fs::rename(&root, dir.0.join("old-root")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert_eq!(run(), Err(DesktopPreviewError::ScopeChanged));
     }
 
     #[test]

@@ -1477,6 +1477,35 @@ fn selectable_preview_binds_exact_offer_and_never_selects_conflict_or_nested_not
             )
             .is_err()
         );
+        // Peer-only inventory excludes empty local directories. A target can
+        // therefore appear selectable without being vacant. Preserve it and
+        // report a collision separately from a changed remote revision.
+        fs::create_dir(destination.0.join(name)).unwrap();
+        let collision_preview =
+            preview_child_pair_offers(pair_child(&destination.0), peer(), ids, deadline()).unwrap();
+        assert_eq!(collision_preview.offers, preview.offers);
+        let collision = pull_selected_note(
+            peer(),
+            SelectedNotePull {
+                local_root: &destination.0,
+                local_witness: LocalRootWitness::from_file(&root).unwrap(),
+                identities: ids,
+                name: &offer.path,
+                offered: &offer.offered,
+            },
+            deadline(),
+            || Ok(()),
+        );
+        assert!(matches!(
+            collision,
+            Err(SelectedPullError::Import(
+                jwm_knowledge::notes_sync::NewNoteError::Conflict
+            ))
+        ));
+        assert!(destination.0.join(name).is_dir());
+        assert_eq!(fs::read_dir(destination.0.join(name)).unwrap().count(), 0);
+        assert_eq!(fs::read(source.0.join(name)).unwrap(), original);
+        fs::remove_dir(destination.0.join(name)).unwrap();
         // The original selection must survive UI delays unchanged. Even a
         // same-length new revision must be refused instead of silently read.
         fs::write(source.0.join(name), b"\xef\xbb\xbfchange\r\n").unwrap();
