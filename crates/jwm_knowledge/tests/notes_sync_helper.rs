@@ -93,7 +93,7 @@ fn wrong_version_and_symlink_are_rejected_without_taking_the_lock() {
     let mut symlink = Session::start(&link);
     assert!(!symlink.0.wait().unwrap().success());
     let mut wrong_version = Session::start(&notebook.0);
-    wrong_version.write(b"JWMNS\x03L");
+    wrong_version.write(b"JWMNS\x04L");
     assert!(!wrong_version.0.wait().unwrap().success());
     let mut valid = Session::start(&notebook.0);
     valid.write(b"JWMNS\x01LQ");
@@ -377,4 +377,113 @@ fn aggregate_limit_is_complete_at_boundary_and_no_frame_above_it() {
         Err(jwm_knowledge::notes_sync::ManifestDecodeError::Incomplete)
     );
     drop(acquire(&notebook.0).expect("capacity failure releases the notebook lock"));
+}
+
+fn provision(root: &Path, replica: u8, notebook: u8) -> [u8; 32] {
+    let mut identity = [replica; 32];
+    identity[16..].fill(notebook);
+    fs::write(root.join(".jwm-notes-replica"), identity).unwrap();
+    identity
+}
+
+fn hello_v3(root: &Path, expected: [u8; 32]) -> Session {
+    let mut session = Session::start(root);
+    session.write(b"JWMNS\x03");
+    assert_eq!(session.receive(), b'R');
+    let mut observed = [0; 32];
+    session
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut observed)
+        .unwrap();
+    assert_eq!(observed, expected);
+    session
+}
+
+#[test]
+fn v3_requires_provisioning_and_revalidates_before_lock_and_inventory() {
+    let notebook = Sandbox::new();
+    let note = notebook.0.join("note.md");
+    fs::write(&note, b"exact\r\n").unwrap();
+    let mut missing = Session::start(&notebook.0);
+    missing.write(b"JWMNS\x03");
+    assert!(!missing.0.wait().unwrap().success());
+
+    let old = provision(&notebook.0, 1, 2);
+    let mut stale = hello_v3(&notebook.0, old);
+    let new = provision(&notebook.0, 1, 3);
+    stale.write(b"L");
+    assert!(!stale.0.wait().unwrap().success());
+    let mut locked = hello_v3(&notebook.0, new);
+    locked.write(b"L");
+    assert_eq!(locked.receive(), b'L');
+    let third = provision(&notebook.0, 4, 5);
+    locked.write(b"M");
+    assert!(!locked.0.wait().unwrap().success());
+    assert_eq!(
+        locked.0.stdout.as_mut().unwrap().read(&mut [0; 1]).unwrap(),
+        0
+    );
+
+    let mut good = hello_v3(&notebook.0, third);
+    good.write(b"LM");
+    assert_eq!(good.receive(), b'L');
+    assert_eq!(good.receive(), b'M');
+    let mut len = [0; 4];
+    good.0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut len)
+        .unwrap();
+    let mut data = vec![0; u32::from_be_bytes(len) as usize];
+    good.0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut data)
+        .unwrap();
+    let frame = [&b"M"[..], &len, &data].concat();
+    assert!(jwm_knowledge::notes_sync::decode_manifest_frame(&frame).is_ok());
+    good.write(b"Q");
+    assert!(good.0.wait().unwrap().success());
+    assert_eq!(fs::read(&note).unwrap(), b"exact\r\n");
+}
+
+#[test]
+fn v3_rejects_malformed_alias_and_replaced_notebook() {
+    let notebook = Sandbox::new();
+    let identity_file = notebook.0.join(".jwm-notes-replica");
+    fs::write(&identity_file, [1; 31]).unwrap();
+    let mut invalid = Session::start(&notebook.0);
+    invalid.write(b"JWMNS\x03");
+    assert!(!invalid.0.wait().unwrap().success());
+    let id = provision(&notebook.0, 1, 2);
+    let alias = notebook.0.join(".alias");
+    fs::hard_link(&identity_file, &alias).unwrap();
+    let mut hard = Session::start(&notebook.0);
+    hard.write(b"JWMNS\x03");
+    assert!(!hard.0.wait().unwrap().success());
+    fs::remove_file(&identity_file).unwrap();
+    std::os::unix::fs::symlink(&alias, &identity_file).unwrap();
+    let mut symbolic = Session::start(&notebook.0);
+    symbolic.write(b"JWMNS\x03");
+    assert!(!symbolic.0.wait().unwrap().success());
+
+    let parent = Sandbox::new();
+    let directory = parent.0.join("root");
+    fs::create_dir(&directory).unwrap();
+    provision(&directory, 1, 2);
+    let mut replaced = hello_v3(&directory, id);
+    fs::rename(&directory, parent.0.join("old")).unwrap();
+    fs::create_dir(&directory).unwrap();
+    provision(&directory, 1, 2); // Same tokens are not the same held inode.
+    replaced.write(b"L");
+    assert!(!replaced.0.wait().unwrap().success());
+    let mut good = hello_v3(&directory, id);
+    good.write(b"LQ");
+    assert_eq!(good.receive(), b'L');
+    assert!(good.0.wait().unwrap().success());
 }

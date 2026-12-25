@@ -117,6 +117,33 @@ persistent replica ID or notebook root: pair those identities independently
 before a desktop preview can compare absence or acquire both guards. Use a
 non-PTY OpenSSH channel with normal host-key verification.
 
+## Explicit identity handshake (v3 development checkpoint)
+
+Version 3 keeps the v2 manifest frame, limits, read-only operations and
+absolute deadline. Before starting the helper, the operator provisions
+`.jwm-notes-replica` in the selected local root: exactly 32 binary bytes,
+two independently generated nonzero 128-bit tokens (replica then root).
+The helper never creates or repairs this file. Symlinked, hard-linked,
+malformed or absent identity files fail closed; the identity file is not
+part of the note inventory.
+
+Send `JWMNS\x03`; the response is `R` followed by exactly 32 identity
+bytes, before locking. A prospective client must compare both observed
+identities against independently provisioned trusted pairing records on
+authenticated non-PTY SSH channels; no trust-on-first-listing or fallback
+to v2 for a paired inventory. Refuse equal replica IDs or equal root
+tokens even when the host aliases differ. Only then acquire locks in
+replica-ID order. The helper rechecks the configured root inode and
+identity before the lock acknowledgement and both before and after
+manifest traversal; a mismatch ends the session with no manifest.
+A fresh clone requires new tokens and deliberate pairing; these tokens
+are not secrets, proof of hardware identity, or authentication. Two
+different machines claiming an identical expected pair cannot be
+distinguished by static tokens alone; ordinary SSH host-key verification
+and operator provisioning remain mandatory. The client pairing validator
+is transport independent, not a desktop transport client. No body transfer,
+write, or sync UI is enabled.
+
 ## Required acceptance before enabling writes
 
 On two independent Linux replicas over real OpenSSH: simultaneous opposite

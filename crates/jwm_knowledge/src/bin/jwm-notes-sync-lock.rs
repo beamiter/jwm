@@ -3,7 +3,7 @@
 mod linux {
     use jwm_knowledge::notes_sync::{
         MAX_MANIFEST_PAYLOAD, MAX_PATH_BYTES, ManifestNote, ReplicaLock, ReplicaLockError,
-        read_manifest,
+        read_manifest, read_replica_identity,
     };
     use rustix::fs::{Mode, OFlags, open, openat};
     use std::{
@@ -223,10 +223,29 @@ mod linux {
         }
         let version = match next_byte()? {
             None => return Ok(()),
-            Some(version @ (1 | 2)) => version,
+            Some(version @ 1..=3) => version,
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
-        respond(&mut output, b"R")?;
+        let identity = if version == 3 {
+            let current = reauthorize()?;
+            let pinned = root.metadata()?;
+            let named = current.metadata()?;
+            use std::os::unix::fs::MetadataExt;
+            if (pinned.dev(), pinned.ino()) != (named.dev(), named.ino()) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Some(read_replica_identity(&current)?)
+        } else {
+            None
+        };
+        if let Some(identity) = identity {
+            let mut reply = [0; 33];
+            reply[0] = b'R';
+            reply[1..].copy_from_slice(&identity.encode());
+            respond(&mut output, &reply)?;
+        } else {
+            respond(&mut output, b"R")?;
+        }
         match next_byte()? {
             None | Some(b'Q') => return Ok(()),
             Some(b'L') => {}
@@ -237,24 +256,33 @@ mod linux {
             Err(ReplicaLockError::Busy) => return respond(&mut output, b"B"),
             Err(ReplicaLockError::Io(error)) => return Err(error),
         };
+        let verify_binding = || -> io::Result<()> {
+            let named = reauthorize()?;
+            if !lock.matches_root(&named)?
+                || identity
+                    .is_some_and(|expected| read_replica_identity(&named).ok() != Some(expected))
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        };
+        if version == 3 {
+            verify_binding()?;
+        }
         respond(&mut output, b"L")?;
         let mut manifest_sent = false;
         loop {
             match next_byte()? {
                 None | Some(b'Q') => return Ok(()),
-                Some(b'M') if version == 2 && !manifest_sent => {
+                Some(b'M') if version >= 2 && !manifest_sent => {
                     // The named operator-configured route must still name this
                     // locked inode. An old retained descriptor alone is not
                     // authority to expose inventory after route replacement.
-                    if !lock.matches_root(&reauthorize()?)? {
-                        return Err(io::ErrorKind::InvalidData.into());
-                    }
+                    verify_binding()?;
                     let notes = read_manifest(root, &lock, &mut checkpoint)?;
                     let frame = encode_manifest(&notes)?;
                     checkpoint()?;
-                    if !lock.matches_root(&reauthorize()?)? {
-                        return Err(io::ErrorKind::InvalidData.into());
-                    }
+                    verify_binding()?;
                     send_manifest(&frame)?;
                     manifest_sent = true;
                 }

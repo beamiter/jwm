@@ -12,6 +12,11 @@ pub use manifest::{ManifestNote, read_manifest};
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use replica_lock::{ReplicaLock, ReplicaLockError};
 
+mod identity;
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub use identity::read_replica_identity;
+pub use identity::{IdentityError, ReplicaIdentity, verify_identity_pair};
+
 mod wire;
 pub use wire::{
     CompleteManifest, MAX_MANIFEST_PAYLOAD, MAX_PATH_BYTES, ManifestDecodeError, ManifestEntry,
