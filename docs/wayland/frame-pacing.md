@@ -34,10 +34,16 @@ millihertz used by the KMS scheduler. Only compositor policy rounds to Hz.
 
 JWM renders a shared desktop. With the default barrier it waits for every
 pending head. On a stable SDR desktop with mixed refresh enabled, available
-fast heads may advance while a slower head has a pending flip. The periods
-of all busy heads must exceed the fastest active period by more than 5%.
-This keeps 59.94 and 60 Hz together. Each slower output remembers one dirty
-bit and consumes the latest scene when free. It never holds an additional
+fast heads may advance while a slower head has a pending flip. Each busy
+fixed or unverified head must have a period more than 5% longer than the
+fastest ready head. This keeps 59.94 and 60 Hz fixed modes together. After
+a matching flip and CRTC read confirm VRR, a busy adaptive head no longer
+blocks ready outputs based on its nominal rate. For example, a nominal
+240 Hz panel waiting for a delayed flip can coexist with a 120 Hz desktop
+on the other panel. The loop waits whenever all heads are busy.
+
+Each busy output remembers one dirty bit and consumes the latest scene
+when free. It never holds an additional
 buffer or presentation callback for a skipped update. Replaying a deferred
 frame cannot dirty another head. New scene damage takes precedence.
 
@@ -92,7 +98,7 @@ The following values of `control.state` describe progress.
 | --- | --- |
 | `awaiting_frame` | The next frame will evaluate the policy. The target is still null. |
 | `awaiting_flip` | A change needs a matching page flip on this output. |
-| `awaiting_readback` | JWM still needs a reliable CRTC property read. A missed read waits for another flip. |
+| `awaiting_readback` | JWM still needs a reliable CRTC property read. A missed read after a toggle schedules one extra synchronous frame. |
 | `confirmed` | The last observed value agrees with the evaluated target. |
 | `rejected`, `mismatch` | The driver refused a request or readback disagreed with the target. Reissuing the command permits one new attempt. |
 | `inactive`, `unsupported` | The output is inactive or uncertain, or it lacks usable VRR control. |
@@ -101,8 +107,14 @@ An inactive VT, an unknown connector and a fixed-rate panel reject explicit
 toggles. If a driver withdraws control after a modeset-only test, `auto`
 can still clear an existing override. A command that arrives during an
 older flip preserves that flip's observation until the new policy takes
-effect. Layout changes use [output management](../output-layout.md#fixed-rate-outputs-and-wlr-randr)
-separately.
+effect. If the extra read also fails, JWM waits for a natural flip or an
+explicit command. Reissuing the same command can trigger a new read on a
+static desktop. Reversing an unverified toggle still requires a synchronous
+flip even if the new target matches the last observed value.
+
+During [layout edits](../output-layout.md#fixed-rate-outputs-and-wlr-randr),
+wlr-randr can echo a confirmed explicit override if the head remains in
+the same mode. A layout edit cannot set or clear the override.
 
 ## Fullscreen and asynchronous flips
 
@@ -117,8 +129,9 @@ These are separate observations.
    active head has VRR enabled. A missing property read preserves the
    previous observation until another verified flip. A VRR change and an
    [HDR transition](../hdr.md) can share one submission. If the driver
-   rejects it, JWM attempts to restore the last observed VRR setting
-   before retrying the colour change.
+   rejects it, JWM attempts to restore the prior VRR setting before retrying
+   the colour change. A known hardware reading takes precedence over a
+   conflicting cached value.
 2. Direct scanout needs the committed opaque surface to match the output,
    including its origin, size and transform. An unresolved resize, an
    overlapping foreground window, effects, chrome, a visible pointer or

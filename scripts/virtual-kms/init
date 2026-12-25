@@ -277,9 +277,24 @@ change() {
 }
 if $recovery; then
     # No timing or throughput assertions in the CPU-emulated fixture.
+    prime=false
+    mode=1280x768
+    if grep -qw jwm_prime /proc/cmdline; then
+        prime=true
+        # Cirrus exposes two modes at this size. Select the same clock as
+        # the virtio fixture, also when waking from DPMS.
+        mode=1280x768@59.870Hz
+        mount -t debugfs debugfs /sys/kernel/debug
+    fi
     snapshot() {
         status "$1"
         report "monitors_$1" jwm-tool msg get_monitors
+        if $prime; then
+            case $1 in
+                detached|detached_motion|blanked|dark_motion) return 0 ;;
+            esac
+            report "prime_$1" cat /sys/kernel/debug/dri/1/state /sys/kernel/debug/dma_buf/bufinfo
+        fi
     }
     secondary=Virtual-2
     multi_gpu=false
@@ -287,7 +302,11 @@ if $recovery; then
         multi_gpu=true
         # The kernel may number connectors across devices. Discover the
         # card-qualified secondary name independently of compositor policy.
-        set -- /sys/class/drm/card*-Virtual-*
+        if $prime; then
+            set -- /sys/class/drm/card0-Virtual-* /sys/class/drm/card1-VGA-*
+        else
+            set -- /sys/class/drm/card*-Virtual-*
+        fi
         test "$#" -eq 2
         for connector in "$@"; do
             echo "$connector $(cat "$connector/status") $(head -n 1 "$connector/modes")"
@@ -303,6 +322,12 @@ if $recovery; then
     jwm-tool msg set_vrr --args '{"output":"Virtual-1","mode":"on"}' >/vrr-result || rc=$?
     report rejected_vrr cat /vrr-result
     test "$rc" -eq 1
+    if $prime; then
+        rc=0
+        jwm-tool msg set_vrr --args "{\"output\":\"$secondary\",\"mode\":\"on\"}" >/vrr-result || rc=$?
+        report rejected_aux_vrr cat /vrr-result
+        test "$rc" -eq 1
+    fi
     wlr-randr --output "$secondary" --pos 0,768 --scale 1.25
     sleep 2
     snapshot arranged
@@ -317,7 +342,7 @@ if $recovery; then
     fi
     # Keep the restored placement and scale. Change only the second CRTC's
     # mode to make its clock distinct before switching away.
-    wlr-randr --output "$secondary" --mode 1280x768
+    wlr-randr --output "$secondary" --mode "$mode"
     sleep 2
     snapshot pre_vt
     step pre_vt
@@ -339,16 +364,17 @@ if $recovery; then
         sleep 1
         snapshot dark_motion
     fi
-    wlr-randr --output "$secondary" --on --mode 1280x768 --pos 0,768 --scale 1.25
+    wlr-randr --output "$secondary" --on --mode "$mode" --pos 0,768 --scale 1.25
     sleep 2
     snapshot awakened
     step awakened
     if $multi_gpu; then
         # This guest owns the private q35 bus. Verify the exact PCI slot
-        # before detaching the auxiliary virtio driver.
+        # before detaching the auxiliary driver.
         slot=0000:00:02.0
         pci=/sys/bus/pci/devices/$slot
         driver=/sys/bus/pci/drivers/virtio-pci
+        if $prime; then driver=/sys/bus/pci/drivers/cirrus; fi
         test "$(readlink -f /sys/class/drm/card1/device)" = "$(readlink -f "$pci")"
         test "$(readlink -f "$pci/driver")" = "$driver"
         echo "Detaching guest GPU $slot"
@@ -367,6 +393,17 @@ if $recovery; then
         test "$(cat "/sys/class/drm/$secondary/status")" = connected
         snapshot reattached
         step reattached
+        if $prime; then
+            # Check that new pixels reach the imported buffer after rebind.
+            step to_lower
+            sleep 1
+            snapshot lower
+            step lower
+            step back
+            sleep 1
+            snapshot upper
+            step upper
+        fi
     fi
     if grep -q 'queue DRM frame' /wm.log; then exit 1; fi
     jwm-tool msg quit

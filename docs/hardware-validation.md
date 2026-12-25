@@ -166,6 +166,10 @@ jwm-tool wayland-status --json | jq '.wayland_status | {
    `1000000 / refresh_mhz` at fixed refresh. Record `render_device`,
    `scanout_device` and `scanout_buffer_path` from each timing row.
    On the second card, keep separate results for `prime` and `cpu_copy`.
+   Capture `scanout_fourcc` and any explicit `scanout_modifier` per output.
+   Check the active primary plane's framebuffer, imported object and DMA-BUF
+   attachment in DRM debugfs if available. A successful format probe alone
+   cannot establish the path used by a displayed frame.
    If the user lacks direct card access, verify that the session can still
    acquire both cards through its seat and that render nodes never appear
    in the list of scanout devices.
@@ -234,8 +238,14 @@ jwm-tool msg set_hdr_metadata --args '{"output":"DP-1","enabled":false}'
   `hdr_metadata_active=true`, `colorspace_signal=bt2020_rgb` and
   `target_transfer_function` of `st2084_pq` or `hlg`. Verify the SDR
   neighbour and the withdrawn signal show `default_sdr`, `srgb` and
-  inactive metadata. The current cross-device path should refuse HDR
-  with `scanout_chain_cross_device`. Check the refusal by output name.
+  inactive metadata.
+* Repeat on a secondary output with a confirmed `prime` framebuffer in
+  `XR30` or `AR30`. Check both the connector's metadata and the display's
+  signal menu after a flip. Repeat across a mode change, power cycle and
+  VT handoff, checking that stale framebuffer observations disappear
+  before the new signal is confirmed. A secondary 8-bit PRIME path or
+  `cpu_copy` must refuse HDR with `scanout_chain_cross_device` for that
+  output. Check that a sibling output keeps its own color state.
 * Toggle VRR while HDR is active and compare both observations again.
   Record any driver refusal or fallback. Use described PQ or HLG test
   patterns to check highlights and diffuse white. A screenshot uses the
@@ -268,10 +278,13 @@ jwm-tool msg set_hdr_metadata --args '{"output":"DP-1","enabled":false}'
    panel on a reused connector if possible. The replacement must start
    in SDR without inheriting the previous panel's VRR override.
 
-The [virtual KMS fixtures](wayland/virtual-kms.md) can exercise timing
-accounting, VT transitions and fixed-rate SDR. Their two-GPU run keeps
-both virtual cards attached. Physical GPU removal, display signals and
-variable scanout intervals need separate evidence.
+The [virtual KMS fixtures](wayland/virtual-kms.md) exercise timing
+accounting, VT transitions, fixed-rate SDR and secondary driver unbind
+and rebind. The [PRIME fixture](wayland/virtual-kms.md#cross-device-prime-scanout)
+checks an active imported XR24 framebuffer. Registering an XR30 framebuffer
+on a virtual driver can succeed even when no primary plane accepts that
+format. Physical GPU removal, 10-bit scanout, panel signalling and variable
+scanout intervals need separate evidence.
 
 ## Perf contract
 

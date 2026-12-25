@@ -45,18 +45,37 @@ Use the reported name in output settings and IPC. DRM card numbers can
 change across boots.
 
 Each card has its own connectors, CRTCs, color properties and page flips.
-JWM tries to share a linear 8-bit buffer with each secondary card using
-PRIME. If import fails, JWM waits for rendering and copies the pixels to a
-local scanout buffer. This fallback costs memory bandwidth and CPU time.
-Only outputs with a working CRTC and framebuffer enter the layout. Secondary
-heads use composited SDR, with independent refresh and VRR capability
-checks. HDR signaling, client direct scanout and asynchronous page flips
-are restricted to eligible outputs on the render card.
+For each secondary output, JWM tries 10-bit and then 8-bit PRIME scanout.
+It tests the memory layouts shared by the renderer and the primary plane
+individually, including linear buffers where available. A successful PRIME
+import lets the secondary card scan out the compositor's DMA-BUF without a
+CPU copy. JWM passes the render fence to KMS where possible and waits for
+the renderer when no usable fence descriptor is available.
+
+If every PRIME configuration fails at setup, JWM tries an 8-bit local
+scanout buffer on that output. Copying the rendered rows consumes CPU and
+memory bandwidth. Other heads on the same card keep their own paths.
+Changing modes rechecks import at the new size before publishing the
+layout. A failed test triggers rollback if the previous mode is available.
+A rendering failure on a running secondary head delays retries for that
+head, starting at 50 ms and increasing to at most 2 seconds.
 
 In the Wayland status report, each `presentation_timing.outputs[]` entry
-lists `render_device`, `scanout_device` and the card's allocation strategy
-for new compositor buffers. `scanout_buffer_path` is `local`, `prime` or
-`cpu_copy`. Use the per-output flip counters to check actual delivery.
+lists `render_device` and `scanout_device`. For a confirmed compositor
+framebuffer it also reports the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `scanout_buffer_path` | `local` on the render card, `prime` for an imported image or `cpu_copy` for a scanout-local copy |
+| `scanout_fourcc` | DRM format of the framebuffer, such as `XR24` or `XR30`, after opaque substitution |
+| `scanout_modifier` | Explicit DRM layout modifier, including 0 for linear. Implicit layouts omit the field |
+
+Direct client scanout and asynchronous page flips remain restricted to
+eligible outputs on the render card. The compositor storage fields are
+absent during direct client scanout and while the current framebuffer
+is unconfirmed, including after a VT handoff or power change. A 10-bit
+PRIME framebuffer is one prerequisite for [secondary HDR](hdr.md#hdr-on-a-secondary-gpu).
+Use per-output completion counters and color delivery to check presentation.
 
 Where available, Wayland clients receive the panel's EDID manufacturer,
 model and serial through output management. JWM uses the monitor name and
@@ -131,13 +150,19 @@ when the KMS VRR state changes. A client such as wlr-randr can echo
 this value when the atomic connector probe explicitly reports a fixed rate
 and sync is already off. No VRR override is created.
 
-An unprobed output, a failed probe, legacy KMS and a display that requires a
-modeset to change VRR do not qualify. Explicit requests to change adaptive
-sync still fail before any layout mutation. On VRR-capable displays use a
-client that omits that field when changing layout. Check
-`get_wayland_status` for the rejection reason. Use [`set_vrr`](wayland/frame-pacing.md#per-output-vrr-control)
-to override adaptive sync on a single connector or return it to automatic
-control independently of layout changes.
+On a VRR-capable output, wlr-randr can echo either value during a layout
+edit if it matches a confirmed [`set_vrr`](wayland/frame-pacing.md#per-output-vrr-control)
+override. Check that `vrr.control.mode` is `on` or `off` and
+`vrr.control.state` is `confirmed`. Keep that output enabled and at its
+current mode and refresh rate. Apply rechecks each override before changing
+the layout. A command restoring `auto` can invalidate a queued Apply even
+if the published bit stays the same.
+
+For automatic VRR, an unprobed output, a failed probe, legacy KMS or a
+display requiring a modeset to change VRR, use a layout client that omits
+the adaptive-sync field. Requests to change adaptive sync through this
+protocol still fail before any layout mutation. Check `get_wayland_status`
+for the rejection reason.
 
 ## Transactional candidate (explicit opt-in)
 

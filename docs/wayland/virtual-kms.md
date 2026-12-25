@@ -70,7 +70,8 @@ The host sends `Ctrl+Alt+F2` through the guest keyboard. After checking
 suspended input on tty2 it switches back to tty1 and moves the virtual pointer. A fresh
 pointer timing sample must appear. The guest then disables and re-enables
 the secondary. Its submission counter must stop while dark and advance on
-wake. The primary must keep its output generation. Evidence includes WM and
+wake. The dark head must withdraw its scanout path, pixel format and
+modifier. The primary must keep its output generation. Evidence includes WM and
 KMS geometry, the session clock, input device identities, per-head flip
 counters, SDR and fixed-rate status. The guest fails on a rejected DRM
 frame even if a later VT return resets the counters. QEMU captures both
@@ -122,6 +123,41 @@ secondary generation with the same monitor identity, mode, placement and
 scale. The guest makes no layout request during this cycle. The single-GPU
 recovery fixture covers connector hotplug separately. Neither virtual setup
 measures physical GPU throughput.
+
+## Cross-device PRIME scanout
+
+```sh
+python3 scripts/test-virtual-kms.py --topology prime --accel tcg \
+  --kernel-release 6.12.117+deb13-amd64 --kernel-root /path/to/kernel-tree \
+  --evidence-dir artifacts/kms-prime-$(date +%s)
+```
+
+This fixture uses one virtio GPU and a Cirrus VGA adapter on the guest's
+private PCI bus. It needs the Linux `cirrus` DRM module
+(`CONFIG_DRM_CIRRUS_QEMU=m`), guest debugfs support, QEMU's `cirrus-vga`
+device and `vgabios-cirrus.bin` in `usr/share/seabios` or `usr/share/qemu`
+under the tools prefix. The VGA option ROM initializes the emulated display.
+The guest loads virtio first so its render device stays on `card0`.
+
+The 74.993 Hz primary renders for both cards. The secondary starts at
+1024×768 and 60.004 Hz, then switches to 1280×768 and 59.870 Hz below
+the primary at 125% scale. Both fixed-rate outputs must reject a VRR
+override. The VT switch, power cycle and PCI rebind follow the two-GPU
+test above. After rebind the pointer must cross to the lower display and
+back. QMP captures both devices on each crossing. The old cursor must
+disappear and both completion counters must advance.
+
+For every active secondary snapshot, `prime_*.json` preserves the lines
+from the guest's `/sys/kernel/debug/dri/1/state` and
+`/sys/kernel/debug/dma_buf/bufinfo`. The active Cirrus plane must use an
+imported JWM framebuffer, and the DMA-BUF records must show a matching
+virtio export attached to the Cirrus PCI device. The check compares the
+linear XR24 format with JWM's reported storage and requires the `prime`
+path. A compositor CPU copy fails this fixture. The Cirrus kernel driver
+can still copy pixels to emulated video memory, so this test does not
+establish end-to-end zero-copy performance. Its debugfs parser targets
+the Linux 6.12 output format. The ordinary virtio fixtures do not need
+debugfs or the Cirrus module.
 
 ## Full KVM coverage
 

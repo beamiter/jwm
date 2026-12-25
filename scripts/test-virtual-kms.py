@@ -102,7 +102,7 @@ class Console:
         dest.unlink()
 
     def step(self, label):
-        positions = {"move": (180, 276), "to_second": (1300, 280),
+        positions = {"move": (180, 276), "to_second": (1300, 280), "to_lower": (900, 620),
                      "back": (230, 320), "hide": (600, 280)}
         if label in ("layout_right", "layout_left", "layout_down", "layout_ret", "layout_esc"):
             key = label.removeprefix("layout_")
@@ -149,6 +149,9 @@ def collect(proc, work, dual, out, env, multi_gpu=False):
                     elif key in ("composed_events", "dma_events", "recovery_events"):
                         events = [line.split()[2:] for line in data]
                         save(out / (key + ".json"), events)
+                    elif key.startswith("prime_"):
+                        # Preserve the guest kernel's own DRM and DMA-BUF records.
+                        save(out / (key + ".json"), data)
                     else:
                         save(out / (key + ".json"), json.loads("\n".join(data)))
                     data, key = [], None
@@ -172,7 +175,7 @@ def collect(proc, work, dual, out, env, multi_gpu=False):
     require(proc.wait(timeout=10) == 0 and success and key is None, f"guest failed, see {out}/serial.log")
 
 
-def boot(qemu, firmware, kernel, env, work, out, dual, accel, recovery, multi_gpu=False):
+def boot(qemu, firmware, kernel, env, work, out, dual, accel, recovery, multi_gpu=False, cirrus_rom=None):
     out.mkdir(mode=0o700)
     timeout, cpu, cores = ("720s", "max", "2") if accel == "tcg" else ("300s", "host", "4")
     flags = (" jwm_dual" if dual else "") + (" jwm_recovery" if recovery else "")
@@ -182,6 +185,9 @@ def boot(qemu, firmware, kernel, env, work, out, dual, accel, recovery, multi_gp
     if multi_gpu:
         devices = ["-device", "virtio-gpu-pci,id=gpu,xres=1024,yres=768,max_outputs=1",
                    "-device", "virtio-gpu-pci,id=aux,xres=1280,yres=720,max_outputs=1"]
+        if cirrus_rom:
+            flags += " jwm_prime"
+            devices[-1] = "cirrus-vga,id=aux,romfile=" + str(cirrus_rom).replace(",", ",,")
     if accel == "tcg":
         flags += " jwm_tcg"
     cmd = ["timeout", "-k", "5s", timeout, qemu, *firmware,
@@ -515,6 +521,10 @@ def validate_power_cycle(snapshots, generations, secondary="Virtual-2"):
         management = status["output_management"]
         tx = management["last_transaction"]
         disabled = label in ("blanked", "dark_motion")
+        if disabled:
+            require(all(rows[1].get(key) is None for key in
+                        ("scanout_buffer_path", "scanout_fourcc", "scanout_modifier")),
+                    f"{label} dark secondary still reports a scanout framebuffer")
         require(tx and tx["success"] and not tx["failed_outputs"] and not tx["rollback_attempted"]
                 and management["soft_disabled_outputs"] == ([secondary] if disabled else [])
                 and sorted((head["name"], head["enabled"]) for head in tx["outputs_after"])
@@ -534,7 +544,7 @@ def validate_power_cycle(snapshots, generations, secondary="Virtual-2"):
     return dict(transactions=transactions, completed=completed)
 
 
-def validate_scanout_devices(status, label, rows):
+def validate_scanout_devices(status, label, rows, disabled=()):
     """Compare compositor routing with the two devices assigned by the guest."""
     primary, auxiliary = "/dev/dri/card0", "/dev/dri/card1"
     refusals = status["color_management"]["session_policy"]["hdr_enable_refusals"]
@@ -542,8 +552,10 @@ def validate_scanout_devices(status, label, rows):
             f"{label} stale HDR outputs")
     for i, row in enumerate(rows):
         name = row["output_name"]
+        path = row.get("scanout_buffer_path")
+        routes = ("prime", "cpu_copy") if i else ("local",)
         require(row["render_device"] == primary and row["scanout_device"] == (auxiliary if i else primary)
-                and row["scanout_buffer_path"] in (("prime", "cpu_copy") if i else ("local",)),
+                and (path in routes or (name in disabled and path is None)),
                 f"{label} invalid scanout route on {name}")
         reason = next(r["refusal"] for r in refusals if r["output"] == name)
         require((reason == "scanout_chain_cross_device") == bool(i),
@@ -555,7 +567,8 @@ def validate_card_cycle(snapshots, generations):
     timing = [snapshots[label]["presentation_timing"] for label in labels]
     require(len({sample["session_started_ns"] for sample in timing}) == 1
             and len({generations[label][0] for label in labels}) == 1, "card removal replaced primary")
-    previous = {value for phase, ids in generations.items() if phase != "reattached" for value in ids}
+    previous = {value for phase, ids in generations.items()
+                if phase not in ("reattached", "lower", "upper") for value in ids}
     require(generations["reattached"][1] not in previous, "reused secondary generation after removal")
     completed = [next(row["flips"]["completed"] for row in sample["outputs"]
                       if row["output_name"] == "Virtual-1") for sample in timing]
@@ -564,24 +577,76 @@ def validate_card_cycle(snapshots, generations):
     return dict(zip(labels, completed))
 
 
-def validate_recovery(read, multi_gpu=False):
+def validate_prime(lines, label, size, scanout):
+    """Check the active Cirrus plane and a matching virtio DMA-BUF attachment."""
+    width, height = size
+    require("Dma-buf Objects:" in lines, f"{label} missing DMA-BUF records")
+    split = lines.index("Dma-buf Objects:")
+    state, buffers = lines[:split], lines[split:]
+    # Cirrus exposes one plane, CRTC and connector. A cached import in the
+    # framebuffer list cannot prove which buffer is being scanned out.
+    framebuffers = [s[3:] for s in state if s.startswith("fb=")]
+    require(len(framebuffers) == 1 and re.fullmatch("[1-9][0-9]*", framebuffers[0])
+            and "allocated by = jwm" in state and "active=1" in state
+            and [s for s in state if s.startswith("imported=")] == ["imported=yes"]
+            and f"size[0]={width}x{height}" in state
+            and f"pitch[0]={width * 4}" in state and state.count("crtc=crtc-0") == 2
+            and any(re.fullmatch(r"connector\[\d+\]: VGA-1", row) for row in state),
+            f"{label} expected a live imported Cirrus framebuffer")
+    # Implicit modifiers are omitted from IPC. The Cirrus framebuffer is
+    # linear in both cases and DRM reports a zero modifier.
+    require(scanout.get("scanout_fourcc") == "XR24" and scanout.get("scanout_modifier", 0) == 0
+            and any(s.startswith("format=XR24 ") for s in state) and "modifier=0x0" in state,
+            f"{label} scanout format does not match linear XR24")
+    for i, line in enumerate(buffers):
+        fields = line.split()
+        if (len(fields) >= 6 and fields[4] == "virtio_gpu" and fields[0].isdigit()
+                and int(fields[0]) == width * height * 4
+                and buffers[i + 1:i + 3] == ["Attached Devices:", "0000:00:02.0"]):
+            return int(framebuffers[0])
+    raise RuntimeError(f"{label} no matching virtio DMA-BUF attached to Cirrus")
+
+
+def validate_prime_motion(snapshots, generations):
+    """Both cards must repaint on each crossing to remove and draw the cursor."""
+    labels = ("reattached", "lower", "upper")
+    timing = [snapshots[label]["presentation_timing"] for label in labels]
+    require(len({sample["session_started_ns"] for sample in timing}) == 1
+            and all(generations[k] == generations["reattached"] for k in labels),
+            "cursor crossing restarted an output")
+    counts = [[row["flips"]["completed"] for row in sorted(s["outputs"], key=lambda r: r["output_name"])]
+              for s in timing]
+    require(all(a < b < c for a, b, c in zip(*counts)), "missing frame on PRIME cursor crossing")
+    return dict(zip(labels, counts))
+
+
+def validate_recovery(read, multi_gpu=False, *, prime=False):
     """Check both the desktop geometry and the lifetime of each scanout."""
+    multi_gpu = multi_gpu or prime
     preferred = ["initial", "arranged"]
     mixed = ["pre_vt", "post_vt", "final_vt", "blanked", "awakened"]
     secondary = "Virtual-2"
     if multi_gpu:
         connectors = read("connectors")
+        auxiliary = r"card1-VGA-1" if prime else r"card1-Virtual-[1-9][0-9]*"
         require(len(connectors) == 2 and connectors[0] == "card0-Virtual-1"
-                and re.fullmatch(r"card1-Virtual-[1-9][0-9]*", connectors[1]),
+                and re.fullmatch(auxiliary, connectors[1]),
                 f"expected one connector per card, got {connectors}")
         secondary = connectors[1]
         mixed.insert(-1, "dark_motion")
         mixed.extend(("detached", "detached_motion", "reattached"))
+        if prime:
+            mixed.extend(("lower", "upper"))
     else:
         preferred.extend(("unplugged", "replugged"))
-    rejected = read("rejected_vrr")
-    require(rejected["success"] is False and rejected["error"].startswith("set_vrr: Virtual-1:")
-            and "VRR is unsupported on this output" in rejected["error"], "missing VRR refusal")
+
+    def vrr_refusal(key, name):
+        rejected = read(key)
+        require(rejected["success"] is False and rejected["error"].startswith(f"set_vrr: {name}:")
+                and "VRR is unsupported on this output" in rejected["error"], f"missing VRR refusal on {name}")
+        return rejected["error"]
+
+    rejection = vrr_refusal("rejected_vrr", "Virtual-1")
     snapshots = {key: read(key)["wayland_status"] for key in preferred + mixed}
     generations, completions = {}, []
     identities = {h["name"]: (h["id"], h["identity"]["stable_key"]) for h in snapshots["initial"]["outputs"]}
@@ -592,11 +657,16 @@ def validate_recovery(read, multi_gpu=False):
                         for label in ("initial", "pre_vt"))
     require(set(initial) == set(refresh) == {"Virtual-1", secondary}
             and initial["Virtual-1"] == refresh["Virtual-1"]
-            and all(74000 <= rate <= 76000 for rate in initial.values())
+            and 74000 <= initial["Virtual-1"] <= 76000
+            and (initial[secondary] == 60004 if prime else 74000 <= initial[secondary] <= 76000)
             and 59000 <= refresh[secondary] <= 61000, f"expected 75/60 Hz, got {initial} then {refresh}")
+    if prime:
+        require(refresh[secondary] == 59870, "wrong 1280x768 Cirrus mode")
     before_mode = preferred[-1]
     secondary_flips = {}
     scanout_paths = {}
+    imported = {}
+    preferred_size = PRIMARY if prime else (1280, 720)
     transaction = snapshots["arranged"]["output_management"]["last_transaction"]
     require(transaction and transaction["success"] and not transaction["failed_outputs"]
             and not transaction["rollback_attempted"], "layout transaction failed")
@@ -606,8 +676,8 @@ def validate_recovery(read, multi_gpu=False):
         dark = {secondary: refresh[secondary]} if label in ("blanked", "dark_motion") else {}
         rows = delivered_rows(status, label, names, dark)
         if multi_gpu:
-            validate_scanout_devices(status, label, rows)
-            scanout_paths[label] = {row["output_name"]: row["scanout_buffer_path"] for row in rows}
+            validate_scanout_devices(status, label, rows, dark)
+            scanout_paths[label] = {row["output_name"]: row.get("scanout_buffer_path") for row in rows}
         generations[label] = [row["output_generation"] for row in rows]
         require(len(set(generations[label])) == len(names), f"{label} duplicated output generation")
         validate_fixed_rate_sdr(status, label, names, dark)
@@ -626,7 +696,10 @@ def validate_recovery(read, multi_gpu=False):
         require([mon["name"] for mon in monitors] == [head["name"] for head in heads],
                 f"{label} stale WM outputs")
         rates = initial if label in preferred else refresh
-        size = (1280, 720) if label in preferred else SECONDARY
+        size = preferred_size if label in preferred else SECONDARY
+        if prime and not absent and not dark:
+            require(scanout_paths[label][secondary] == "prime", f"{label} secondary fell back from PRIME")
+            imported[label] = validate_prime(read("prime_" + label), label, size, rows[1])
         for i, (head, mon) in enumerate(zip(heads, monitors)):
             mhz = head["refresh_mhz"]
             require(head["identity"]["connector"] == head["name"]
@@ -665,30 +738,46 @@ def validate_recovery(read, multi_gpu=False):
               "initial_refresh_mhz": initial, "refresh_mhz": refresh,
               "vt": validate_vt(snapshots, True, secondary), "input_devices": validate_vt_inputs(read),
               "pointer_timing": pointer, "power": validate_power_cycle(snapshots, generations, secondary),
-              "vrr_refusal": rejected["error"], "passed": True}
+              "vrr_refusal": rejection, "passed": True}
     if multi_gpu:
         result["scanout_paths"] = scanout_paths
         result["primary_completed_during_card_cycle"] = validate_card_cycle(snapshots, generations)
+    if prime:
+        result["aux_vrr_refusal"] = vrr_refusal("rejected_aux_vrr", secondary)
+        result["imported_framebuffers"] = imported
+        result["cursor_crossings"] = validate_prime_motion(snapshots, generations)
     return result
 
 
-def validate_recovery_pixels(out, multi_gpu=False):
+def validate_recovery_pixels(out, multi_gpu=False, *, prime=False):
     """Inspect the virtual display, independent of JWM's scanout reports."""
     labels = ["arranged", "pre_vt", "post_vt", "awakened"]
-    if multi_gpu:
+    if multi_gpu or prime:
         labels.insert(0, "initial")
         labels.append("reattached")
+    if prime:
+        labels.extend(("lower", "upper"))
+    preferred_size = PRIMARY if prime else (1280, 720)
     for label in labels:
-        secondary = (1280, 720) if label in ("initial", "arranged") else SECONDARY
+        secondary = preferred_size if label in ("initial", "arranged") else SECONDARY
         for suffix, size in (("", PRIMARY), ("-second", secondary)):
             name = label + suffix
             with Image.open(out / (name + ".png")) as png:
                 require(png.size == size, f"{name} size {png.size} != {size}")
                 pixels = png.convert("RGB")
-            # The pointer can move on the primary. The secondary must
-            # display the entire desktop background, including after wake.
-            if suffix:
-                expected = Image.new("RGB", size, BACKGROUND)
+            expected = Image.new("RGB", size, BACKGROUND)
+            if label in ("lower", "upper"):
+                # QMP normalizes against 2304x768. The vertical desktop
+                # spans 1280x1536 with the lower head starting at y=768.
+                box = ImageChops.difference(pixels, expected).getbbox()
+                if bool(suffix) == (label == "lower"):
+                    x, y = (500, 472) if suffix else (128, 640)
+                    require(box and abs(box[0] - x) <= 1 and abs(box[1] - y) <= 1
+                            and 4 <= box[2] - box[0] <= 48 and 4 <= box[3] - box[1] <= 48,
+                            f"{name} missing cursor at {x},{y}")
+                else:
+                    require(box is None, f"{name} stale cursor after crossing")
+            elif suffix:
                 require(ImageChops.difference(pixels, expected).getbbox() is None,
                         f"{name} secondary did not show the desktop")
             else:
@@ -851,15 +940,16 @@ def main():
                         help="optional extracted QEMU, SeaBIOS, seatd and wlr-randr packages")
     parser.add_argument("--kernel-root", type=Path, default=Path("/"),
                         help="root of an extracted kernel and its matching modules")
-    parser.add_argument("--topology", choices=("single", "dual", "both", "recovery", "multi-gpu"),
+    parser.add_argument("--topology", choices=("single", "dual", "both", "recovery", "multi-gpu", "prime"),
                         default="both")
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
     args = parser.parse_args()
-    multi_gpu = args.topology == "multi-gpu"
+    prime = args.topology == "prime"
+    multi_gpu = args.topology == "multi-gpu" or prime
     recovery = args.topology == "recovery" or multi_gpu
     require(platform.machine() == "x86_64", "this test needs an x86-64 host")
     if args.accel == "tcg":
-        require(recovery, "TCG supports only --topology recovery or multi-gpu, without performance tests")
+        require(recovery, "TCG supports only --topology recovery, multi-gpu or prime, without performance tests")
     else:
         require(os.access("/dev/kvm", os.R_OK | os.W_OK), "KVM unavailable")
     require(re.fullmatch(r"[a-zA-Z0-9._+-]+", args.kernel_release), "invalid kernel release")
@@ -868,6 +958,11 @@ def main():
     require(os.access(kernel, os.R_OK), f"select a readable --kernel-release, cannot read {kernel}")
     prefix = args.tools_prefix.resolve()
     qemu = prefix / "usr/bin/qemu-system-x86_64"
+    cirrus_rom = None
+    if prime:
+        cirrus_rom = next((p for p in (prefix / "usr/share/seabios/vgabios-cirrus.bin",
+                                       prefix / "usr/share/qemu/vgabios-cirrus.bin") if p.is_file()), None)
+        require(cirrus_rom, "the prime fixture needs vgabios-cirrus.bin from SeaBIOS")
     binaries = args.bin_dir.resolve()
     client = "-" if recovery else args.client.resolve()
     programs = ("jwm", "jwm-tool") if recovery else ("jwm", "jwm-tool", "native_shell_client")
@@ -880,12 +975,14 @@ def main():
         if prefix != Path("/"):
             build_env["PATH"] = f"{prefix}/usr/sbin:{prefix}/usr/bin:" + env["PATH"]
             build_env["LD_LIBRARY_PATH"] = str(prefix / "usr/lib/x86_64-linux-gnu")
-        subprocess.run(["bash", GUEST / "build.sh", args.kernel_release, binaries, client, prefix, kernel_root],
+        subprocess.run(["bash", GUEST / "build.sh", args.kernel_release, binaries, client, prefix, kernel_root,
+                        args.topology],
                        check=True, cwd=work, env=build_env)
         save(out / "inputs.json", {"kernel": args.kernel_release, "gpu": "virtio-gpu-pci", "accel": args.accel,
              "gpu_count": 2 if multi_gpu else 1,
+             **({"aux_gpu": "cirrus-vga"} if prime else {}),
              "sha256": {p.name: digest(p) for p in (kernel, qemu, GUEST / "build.sh", GUEST / "init",
-                        Path(__file__), *[work / "root/bin" / name for name in programs])}})
+                        Path(__file__), *[work / "root/bin" / name for name in programs], cirrus_rom) if p}})
         with child(["dbus-daemon", "--session", "--nofork", "--print-address=1"], env=env) as bus:
             address = bus.stdout.readline().decode().strip()
             require(address.startswith("unix:"), "missing private D-Bus")
@@ -902,11 +999,11 @@ def main():
                 dual = topology != "single"
                 print(f"Booting {topology} virtual KMS fixture", flush=True)
                 dest = out / topology
-                boot(qemu, firmware, kernel, env, work, dest, dual, args.accel, recovery, multi_gpu)
+                boot(qemu, firmware, kernel, env, work, dest, dual, args.accel, recovery, multi_gpu, cirrus_rom)
                 if recovery:
-                    validate_recovery_pixels(dest, multi_gpu)
+                    validate_recovery_pixels(dest, multi_gpu, prime=prime)
                     summary[topology] = validate_recovery(
-                        lambda key: json.loads((dest / (key + ".json")).read_text()), multi_gpu)
+                        lambda key: json.loads((dest / (key + ".json")).read_text()), multi_gpu, prime=prime)
                 else:
                     summary[topology] = validate(dest, dual)
                 print(f"{topology} virtual KMS passed", flush=True)

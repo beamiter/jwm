@@ -46,7 +46,9 @@ done
 # Read dependency paths only. Module loading happens exclusively in the VM.
 : > root/modules
 # A built-in driver produces no insmod lines.
-for driver in virtio-gpu virtio_input evdev; do
+drivers=(virtio-gpu virtio_input evdev)
+if [[ ${6:-} == prime ]]; then drivers+=(cirrus); fi
+for driver in "${drivers[@]}"; do
     modprobe -d "$kernel_root" --set-version="$kernel" --show-depends "$driver" | awk '/^insmod/ {print $2}' |
     while read -r name; do
         dest="/$(basename "$name" | sed -E 's/\.ko(\..*)?$/.ko/')"

@@ -21,7 +21,8 @@ physical monitor changes with wlr-output-management, use DRM/KMS.
 
 The native Wayland session supports displays on multiple DRM cards. See
 [output layout](output-layout.md#connecting-and-disconnecting-displays)
-for card selection, cross-device copy costs, SDR limits, hotplug and scaling.
+for card selection, PRIME sharing, CPU fallback, secondary HDR requirements,
+hotplug and scaling.
 
 The experimental `wayland-x11` backend refuses new `ext-session-lock-v1`
 requests with `finished`. Its pinned Smithay host backend exposes only the
@@ -264,7 +265,8 @@ they do depends on the backend:
   that output and reads back the CRTC's `VRR_ENABLED` property. This value
   drives `current_enabled`, `render_decisions.vrr`, the HUD and the
   wlr-output-management adaptive sync state. A missing read keeps the last
-  observation until another flip. Powered-off and disabled heads and an
+  observation. A missed read after a toggle schedules one additional
+  synchronous frame. Powered-off and disabled heads and an
   inactive VT never count as active. The value reports the programmed
   setting. Actual panel refresh intervals can still vary.
 
@@ -279,9 +281,10 @@ they do depends on the backend:
   for progress and `current_enabled` for the last observed setting.
 
   wlr-output-management reports the applied adaptive sync state.
-  A layout client should leave adaptive sync
-  unset. JWM accepts an explicit disabled value only as a no-op on a
-  confirmed fixed-rate connector. An explicit enable fails validation.
+  Layout clients can omit this field, echo disabled on a fixed-rate
+  connector, or [echo a confirmed explicit override](output-layout.md#fixed-rate-outputs-and-wlr-randr)
+  while keeping that output in its current mode. Use `set_vrr` to change
+  the setting.
 
   `wayland_enable_tearing_control` (default true) publishes
   `wp_tearing_control_manager_v1`. Its double-buffered hints take effect on

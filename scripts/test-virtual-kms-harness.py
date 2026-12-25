@@ -135,14 +135,39 @@ class RecoveryPixelTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "post_vt-second size"):
                 KMS.validate_recovery_pixels(out)
 
+    def test_prime_cursor_crossings_must_update_both_devices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for label in ("initial", "arranged", "pre_vt", "post_vt", "awakened", "reattached", "lower", "upper"):
+                aux = KMS.PRIMARY if label in ("initial", "arranged") else KMS.SECONDARY
+                for suffix, size in (("", KMS.PRIMARY), ("-second", aux)):
+                    frame = KMS.Image.new("RGB", size, KMS.BACKGROUND)
+                    if (label, suffix) == ("lower", "-second"):
+                        frame.paste("white", (500, 472, 512, 493))
+                    elif (label, suffix) == ("upper", ""):
+                        frame.paste("white", (128, 640, 140, 661))
+                    frame.save(out / (label + suffix + ".png"))
+            KMS.validate_recovery_pixels(out, prime=True)
+            (out / "upper-second.png").write_bytes((out / "lower-second.png").read_bytes())
+            with self.assertRaisesRegex(RuntimeError, "stale cursor"):
+                KMS.validate_recovery_pixels(out, prime=True)
+            (out / "lower-second.png").write_bytes((out / "reattached-second.png").read_bytes())
+            with self.assertRaisesRegex(RuntimeError, "missing cursor"):
+                KMS.validate_recovery_pixels(out, prime=True)
+
 
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
         self.make_snapshots()
 
-    def make_snapshots(self, multi_gpu=False):
+    def make_snapshots(self, multi_gpu=False, prime=False):
         self.data = {}
+        multi_gpu = multi_gpu or prime
         secondary_name = "card1-Virtual-2" if multi_gpu else "Virtual-2"
+        if prime:
+            secondary_name = "card1-VGA-1"
+            self.data["rejected_aux_vrr"] = dict(
+                success=False, error=f"set_vrr: {secondary_name}: VRR is unsupported on this output")
         if multi_gpu:
             self.data["connectors"] = ["card0-Virtual-1", secondary_name]
         self.data["rejected_vrr"] = dict(
@@ -156,6 +181,7 @@ class RecoveryTests(unittest.TestCase):
             ("awakened", snapshot(200, 5, 17, 23)),
             ("detached", snapshot(200, 6, 17)), ("detached_motion", snapshot(200, 7, 17)),
             ("reattached", snapshot(200, 8, 17, 26)),
+            ("lower", snapshot(200, 9, 17, 26)), ("upper", snapshot(200, 10, 17, 26)),
         ):
             monitors, vrr, delivery = [], [], []
             state["presentation_timing"]["mixed_refresh_enabled"] = True
@@ -167,13 +193,19 @@ class RecoveryTests(unittest.TestCase):
                     row = state["presentation_timing"]["outputs"][i]
                     head["name"] = row["output_name"] = secondary_name
                     if preferred:
-                        head["refresh_mhz"] = 74998
-                        row["refresh_interval_ms"] = 1e6 / 74998
+                        head["refresh_mhz"] = 60004 if prime else 74998
+                        row["refresh_interval_ms"] = 1e6 / head["refresh_mhz"]
                         row["flips"].update(modesets=0)
                     elif label == "pre_vt":
                         row["flips"].update(queued=3, completed=3, modesets=1)
-                secondary = (1280, 720) if preferred else KMS.SECONDARY
+                secondary = (KMS.PRIMARY if prime else (1280, 720)) if preferred else KMS.SECONDARY
                 w, h = secondary if i else KMS.PRIMARY
+                if prime and i:
+                    self.data["prime_" + label] = [
+                        "crtc=crtc-0", "fb=41", "allocated by = jwm", "format=XR24 little-endian", "modifier=0x0",
+                        f"size[0]={w}x{h}", f"pitch[0]={w*4}", "imported=yes", "active=1",
+                        "connector[36]: VGA-1", "crtc=crtc-0", "Dma-buf Objects:",
+                        f"{w*h*4:08} 0 0 5 virtio_gpu 6 <none>", "Attached Devices:", "0000:00:02.0"]
                 identity = dict(connector=head["name"], stable_key=head["name"] + ":RHT:1234")
                 head.update(id=i, identity=identity, geometry=dict(x=x, y=y, width=w, height=h), scale=scale,
                             hdr_capable=False, hdr_metadata=None,
@@ -192,6 +224,11 @@ class RecoveryTests(unittest.TestCase):
                 for i, row in enumerate(state["presentation_timing"]["outputs"]):
                     row.update(render_device="/dev/dri/card0", scanout_device=f"/dev/dri/card{i}",
                                scanout_buffer_path="cpu_copy" if i else "local")
+                    if prime and i:
+                        row.update(scanout_buffer_path="prime", scanout_fourcc="XR24")
+                        if label in ("lower", "upper"):
+                            count = 3 if label == "lower" else 4
+                            row["flips"].update(queued=count, completed=count)
                     reason = "scanout_chain_cross_device" if i else "scanout_chain_framebuffer_bit_depth"
                     refusals.append(dict(output=row["output_name"], refusal=reason))
                 state["color_management"] = dict(session_policy=dict(hdr_enable_refusals=refusals))
@@ -205,6 +242,8 @@ class RecoveryTests(unittest.TestCase):
                 state["outputs"].pop()
                 monitors.pop()
                 delivery[1].update(participating=False, last_success=None)
+                for key in ("scanout_buffer_path", "scanout_fourcc", "scanout_modifier"):
+                    state["presentation_timing"]["outputs"][1].pop(key, None)
             if label == "awakened":
                 state["presentation_timing"]["outputs"][1]["flips"].update(queued=3, completed=3)
             self.data[label] = dict(wayland_status=state)
@@ -312,6 +351,55 @@ class RecoveryTests(unittest.TestCase):
         active["outputs"][1]["scale"] = 1.0
         with self.assertRaisesRegex(RuntimeError, "reattached lost layout"):
             KMS.validate_recovery(self.data.__getitem__, True)
+
+    def test_prime_compares_kernel_import_and_dma_buf_attachment(self):
+        self.make_snapshots(prime=True)
+        result = KMS.validate_recovery(self.data.__getitem__, prime=True)
+        self.assertEqual(result["imported_framebuffers"]["reattached"], 41)
+        self.assertEqual(result["cursor_crossings"]["upper"], [10, 4])
+        lines = self.data["prime_post_vt"]
+        for before, after in (("fb=41", "fb=0"), ("imported=yes", "imported=no"),
+                              ("active=1", "active=0"), ("allocated by = jwm", "allocated by = [fbcon]"),
+                              ("size[0]=1280x768", "size[0]=1024x768"), ("modifier=0x0", "modifier=0x20"),
+                              ("0000:00:02.0", "0000:00:01.0"), ("virtio_gpu", "udmabuf"),
+                              ("03932160", "03145728")):
+            self.data["prime_post_vt"] = [s.replace(before, after) for s in lines]
+            with self.subTest(before=before), self.assertRaisesRegex(RuntimeError, "post_vt"):
+                KMS.validate_recovery(self.data.__getitem__, prime=True)
+
+    def test_prime_rejects_wrong_ipc_path_format_vrr_target_or_stalled_card(self):
+        self.make_snapshots(prime=True)
+        row = self.data["lower"]["wayland_status"]["presentation_timing"]["outputs"][1]
+        row["scanout_modifier"] = 0
+        KMS.validate_recovery(self.data.__getitem__, prime=True)
+        for key, bad in (("scanout_buffer_path", "cpu_copy"), ("scanout_modifier", 123),
+                         ("scanout_fourcc", "AR24")):
+            old, row[key] = row[key], bad
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "lower"):
+                KMS.validate_recovery(self.data.__getitem__, prime=True)
+            row[key] = old
+        old = self.data["rejected_aux_vrr"]
+        self.data["rejected_aux_vrr"] = self.data["rejected_vrr"]
+        with self.assertRaisesRegex(RuntimeError, "VRR refusal"):
+            KMS.validate_recovery(self.data.__getitem__, prime=True)
+        self.data["rejected_aux_vrr"] = old
+        row["flips"].update(queued=2, completed=2)
+        with self.assertRaisesRegex(RuntimeError, "missing frame"):
+            KMS.validate_recovery(self.data.__getitem__, prime=True)
+
+    def test_dark_secondary_must_withdraw_all_scanout_storage_evidence(self):
+        for options in ({}, {"multi_gpu": True}, {"prime": True}):
+            self.make_snapshots(**options)
+            for label in (("blanked", "dark_motion") if options else ("blanked",)):
+                row = self.data[label]["wayland_status"]["presentation_timing"]["outputs"][1]
+                for key, stale in (("scanout_buffer_path", "prime"), ("scanout_fourcc", "XR24"),
+                                   ("scanout_modifier", 0)):
+                    row[key] = stale
+                    with self.subTest(options=options, label=label, key=key), self.assertRaisesRegex(
+                            RuntimeError, "dark secondary"):
+                        KMS.validate_recovery(self.data.__getitem__, **options)
+                    row[key] = None
+                KMS.validate_recovery(self.data.__getitem__, **options)
 
     def test_monitor_and_scanout_must_agree_after_return(self):
         self.data["monitors_post_vt"]["data"][0]["y"] = 0

@@ -38,8 +38,9 @@ controls post-processing.
 
 Each output reports the first reason it has, in a fixed order — hardware,
 then configuration, then participation, then this frame's content. Everything
-above `output_not_participating` is permanent: it fails the enable command,
-and it drops a request the reconciliation is already carrying. Everything from
+above `output_not_participating` fails the enable command and normally
+clears any previous request. The exception is a 10-bit secondary output
+waiting for its first frame after a reset, as described below. Everything from
 `output_not_participating` down is momentary, and the latch carries the
 request across it. Participation sits on the boundary deliberately: testing it
 first (as it was before) let a soft-disabled SDR panel latch a request nothing
@@ -48,7 +49,7 @@ could ever honour, answer `Ok` to `set_hdr_metadata`, and count towards
 
 | Reason | Meaning |
 | --- | --- |
-| `scanout_chain_*` | JWM first checks whether the render card drives this output. A secondary card uses 8-bit SDR composition and reports `scanout_chain_cross_device`. On the render card JWM checks framebuffer depth, primary plane format, CRTC colour stages, BT.2020 connector colour space and HDR metadata support in that order. The first missing link determines the reason. |
+| `scanout_chain_*` | A secondary output needs a verified PRIME import of the render card's 10-bit image. Without that evidence it reports `scanout_chain_cross_device`. On both cards JWM then checks framebuffer depth, primary plane format, CRTC colour stages, BT.2020 connector colour space and HDR metadata support in that order. The first missing link determines the reason. |
 | `edid_lacks_hdr_profile` | The panel's EDID advertises neither PQ nor HLG, so there is no CTA-861.3 blob that would describe it. |
 | `connector_commit_rejected` | The driver rejected the HDR assertion. JWM drops the request and needs a fresh enable to retry. A temporary loss of DRM master or a busy CRTC leaves the request pending. If a combined VRR and colour change fails, JWM first tries to restore the previous VRR setting and retry the colour change. |
 | `advanced_color_management_disabled` | Clients are being told this output is exact sRGB. |
@@ -66,6 +67,28 @@ could ever honour, answer `Ok` to `set_hdr_metadata`, and count towards
 ```sh
 jwm-tool wayland-status --json | jq '.wayland_status.color_management.session_policy.hdr_enable_refusals'
 ```
+
+### HDR on a secondary GPU
+
+Use the exact output name from `jwm-tool wayland-status --json`, including
+the card prefix. Check the output's `scanout_buffer_path` under
+`wayland_status.presentation_timing.outputs`. A `prime` path can also carry
+8-bit SDR. JWM requires evidence for the 10-bit framebuffer on that
+specific CRTC, even if a different output on the card already uses HDR.
+When the primary plane takes an opaque XRGB view of an ARGB allocation,
+JWM checks the framebuffer format that the plane actually receives.
+
+The `cpu_copy` fallback carries 8-bit SDR only. JWM repeats the storage
+and signal checks before staging HDR metadata. If the output falls back,
+it can still withdraw an earlier signal. Confirm a successful transition
+in the output's latest colour delivery after a new frame presents.
+
+Waking a display can clear the current framebuffer. An existing HDR
+request on a 10-bit secondary output survives that gap. The first new
+frame uses SDR. Once that frame presents, JWM schedules a redraw to
+recheck its PRIME import and the rest of the chain. A fresh enable
+command during the gap still receives `scanout_chain_cross_device`.
+An 8-bit fallback or incompatible framebuffer clears the request.
 
 ### An HDR request steers the delivery route
 
@@ -210,6 +233,10 @@ is null. A reactivated output needs a fresh confirmed frame.
   request association and failure boundaries; surfaceless GLES pixel tests
   establish the software color/capture behavior. They do not certify a panel's
   interpretation of CTA-861.3 metadata or driver support for a physical chain.
+- The GLES test `hdr_desktop_slice_preserves_all_1024_codes_on_the_second_head`
+  checks the final draw from a 10-bit desktop texture into a 10-bit target at
+  a nonzero layout origin. It exercises all 1024 codes per RGB channel.
+  It does not exercise kernel PRIME import or connector signalling.
 - The [optional asynchronous flip path](wayland/frame-pacing.md) requires
   a stable direct primary. HDR frames use synchronous composition.
 - The source peak is estimated from the transfer functions of visible
