@@ -40,6 +40,14 @@ class RestartReceiptTests(unittest.TestCase):
         self.assertFalse(got["edit_labels"][1]["button"])
         self.assertNotIn("arbitrary-private-body", str(got))
 
+    def test_operation_failure_class_does_not_disclose_error_text(self):
+        got = summarize([node((0,), "label", "知识库操作失败：private path"),
+                         node((1,), "label", "知识库操作失败：hidden", showing=False)],
+                        "note.md", "/fixture", "/fixture/note.md")
+        self.assertEqual(got["known_reader_statuses"], ["knowledge-operation-failed"])
+        self.assertNotIn("private path", str(got))
+        self.assertNotIn("hidden", str(got))
+
     def test_wrong_process_not_traversed(self):
         class Root:
             def get_process_id(self):

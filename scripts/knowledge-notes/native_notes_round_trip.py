@@ -116,15 +116,15 @@ def named(nodes, label, atspi, roles, *, require_action=False):
     return matches[0] if matches else None
 
 
-def collected_document_title(observations, basename, parent, atspi):
+def collected_document_title(observations, basename, parent, atspi, *, receipt=None):
     """Find one exact title and parent within the same visible document row."""
     rows = {}
     titles = []
-    for path, node, (role, name, eligible) in observations:
+    for path, node, (role, name, eligible, *flags) in observations:
         if not eligible:
             continue
         if role == atspi.Role.LIST_ITEM:
-            rows[path] = {"parents": 0, "titles": []}
+            rows[path] = {"parents": 0, "titles": [], "flags": flags}
         elif role == atspi.Role.LABEL and name in (basename, parent):
             owner = next((rows[path[:depth]] for depth in range(len(path) - 1, -1, -1)
                           if path[:depth] in rows), None)
@@ -138,10 +138,15 @@ def collected_document_title(observations, basename, parent, atspi):
                 owner["titles"].append(node)
     for row in rows.values():
         if row["parents"] == 1:
-            titles.extend(row["titles"])
+            titles.extend((title, row["flags"]) for title in row["titles"])
     if len(titles) > 1:
         raise ValueError("ambiguous visible registered document row")
-    return titles[0] if titles else None
+    if not titles:
+        return None
+    title, flags = titles[0]
+    if receipt is not None and len(flags) == 2:
+        receipt["row_before_input"] = {"selected": flags[0], "focused": flags[1]}
+    return title
 
 
 def action_index(node):
@@ -520,21 +525,27 @@ def main():
         xdotool("windowfocus", "--sync", xwindow)
         # Select the registered Markdown document, not the read-only excerpt.
         # It exists only in the citation's owning knowledge space.
-        def observed_registered_note(root=files_app):
+        def observed_registered_note(root=files_app, *, receipt=None):
             def row_member(node):
                 state = node.get_state_set()
-                return node.get_role(), node.get_name(), (
+                role = node.get_role()
+                observation = role, node.get_name(), (
                     state.contains(Atspi.StateType.SHOWING)
                     and state.contains(Atspi.StateType.SENSITIVE)
                 )
+                if receipt is not None and role == Atspi.Role.LIST_ITEM:
+                    observation += (state.contains(Atspi.StateType.SELECTED),
+                                    state.contains(Atspi.StateType.FOCUSED))
+                return observation
 
             return collected_document_title(
                 stable_observations(root, row_member, transient),
-                note.name, str(note.parent), Atspi,
+                note.name, str(note.parent), Atspi, receipt=receipt,
             )
 
-        initial_target = until("exact registered Markdown row", observed_registered_note, transient)
         initial_pointer = {}
+        initial_target = until("exact registered Markdown row", lambda: observed_registered_note(
+            receipt=initial_pointer if args.mixed_picture else None), transient)
         if args.mixed_picture:
             initial_center = control_center(initial_target, Atspi, receipt=initial_pointer)
             initial_pointer["center_window"] = list(initial_center)
@@ -1078,7 +1089,7 @@ def main():
                 raise_owned_window(xwindow, files.pid, pid_for_window)
                 pointer = {"expected_window": xwindow, "expected_pid": files.pid, "click_sent": False}
                 center = control_center(until("same registered Markdown row in the ORIGINAL Files window",
-                    lambda: observed_registered_note(original_editor_route), transient), Atspi, receipt=pointer)
+                    lambda: observed_registered_note(original_editor_route, receipt=pointer), transient), Atspi, receipt=pointer)
                 pointer["center_window"] = list(center)
                 def restart_click_driver(*argv):
                     result = xdotool(*argv)

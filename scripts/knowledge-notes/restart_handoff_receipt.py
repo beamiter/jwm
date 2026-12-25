@@ -41,6 +41,9 @@ def summarize(nodes, basename, parent, full_path):
             reader_title = True
         if node.showing and node.name in allowed_status:
             statuses.add(allowed_status[node.name])
+        if (node.showing and node.role == "label" and isinstance(node.name, str)
+                and node.name.startswith("知识库操作失败")):
+            statuses.add("knowledge-operation-failed")
     for node in nodes:
         if node.role != "label" or node.name not in (basename, parent):
             continue

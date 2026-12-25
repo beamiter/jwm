@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
    try:pending.extend(node[i] for i in range(min(node.childCount,100)))
    except Exception:pass
   return [node for node in found if node.get_process_id()==process.pid]
- def wait(predicate, *, stage=None, watched=(), samples=None):
+ def wait(predicate, *, stage=None, watched=(), samples=None, context=None):
   deadline=time.monotonic()+12
   while time.monotonic()<deadline:
    assert process.poll() is None,'Video exited early'
@@ -70,6 +70,7 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
    except GLib.Error:pass
    time.sleep(.02)
   receipt = {'stage': stage, 'controls': {name: [] for name in watched}}
+  if context is not None:receipt['context'] = dict(context)
   if samples is not None:
    receipt['last_predicate_samples'] = list(samples)
    receipt['controls_sample'] = 'separate post-timeout tree'
@@ -174,9 +175,14 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
   finally:
    sample['lookup_ms'] = round((time.monotonic()-started)*1000, 3)
    if samples is not None:samples.append(sample)
- def open_dialog(url):
-  click('Open URL…');dialog=wait(lambda:windows('^Open network video$'))[0];subprocess.run(['xdotool','windowfocus','--sync',dialog],check=True);subprocess.run(['xdotool','type','--clearmodifiers',url],check=True);return dialog
- def open_url(url):open_dialog(url);subprocess.run(['xdotool','key','Return'],check=True);wait(lambda:not windows('^Open network video$'))
+ def open_dialog(url, *, attempt, previous_closed=None):
+  samples=deque(maxlen=8)
+  context={'open_attempt':attempt,'prior_dialog_closed_observed':previous_closed}
+  control=wait(lambda:button('Open URL…',samples=samples),stage='find Open URL for click',
+               watched=('Open URL…',),samples=samples,context=context)
+  assert control.queryAction().doAction(0)
+  dialog=wait(lambda:windows('^Open network video$'))[0];subprocess.run(['xdotool','windowfocus','--sync',dialog],check=True);subprocess.run(['xdotool','type','--clearmodifiers',url],check=True);return dialog
+ def open_url(url, *, attempt, previous_closed=None):open_dialog(url,attempt=attempt,previous_closed=previous_closed);subprocess.run(['xdotool','key','Return'],check=True);wait(lambda:not windows('^Open network video$'))
  def pixels(color):
   main=wait(lambda:windows('^JWM Video$'))[0];image=root/f'{color}.png';subprocess.run(['import','-window',main,str(image)],check=True);p=GdkPixbuf.Pixbuf.new_from_file(str(image));data=p.get_pixels();count=0
   for y in range(p.get_height()):
@@ -186,15 +192,15 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
  try:
   startup_samples=deque(maxlen=8)
   wait(lambda:button('Open URL…',samples=startup_samples),stage='initial Open URL readiness',watched=('Open URL…',),samples=startup_samples)
-  open_dialog(base+'/video.mp4');time.sleep(.2);assert not (root/'requests.jsonl').exists(),'typing caused a fetch';subprocess.run(['xdotool','key','Escape'],check=True);wait(lambda:not windows('^Open network video$'));assert not (root/'requests.jsonl').exists()
-  open_dialog('file:///etc/passwd');subprocess.run(['xdotool','key','Return'],check=True);wait(lambda:any('Use HTTP(S)' in n.name for n in nodes()));assert not (root/'requests.jsonl').exists();subprocess.run(['xdotool','key','Escape'],check=True)
-  open_url(base+'/video.mp4');wait(lambda:value('PlaybackStatus')=='Playing' and value('CanSeek'));assert value('Metadata')['xesam:url']==base+'/video.mp4';call(interface,'Pause');wait(lambda:value('PlaybackStatus')=='Paused');wait(lambda:pixels('red')>20_000)
+  open_dialog(base+'/video.mp4',attempt=1);time.sleep(.2);assert not (root/'requests.jsonl').exists(),'typing caused a fetch';subprocess.run(['xdotool','key','Escape'],check=True);wait(lambda:not windows('^Open network video$'));assert not (root/'requests.jsonl').exists()
+  open_dialog('file:///etc/passwd',attempt=2,previous_closed=True);subprocess.run(['xdotool','key','Return'],check=True);wait(lambda:any('Use HTTP(S)' in n.name for n in nodes()));assert not (root/'requests.jsonl').exists();subprocess.run(['xdotool','key','Escape'],check=True)
+  open_url(base+'/video.mp4',attempt=3);wait(lambda:value('PlaybackStatus')=='Playing' and value('CanSeek'));assert value('Metadata')['xesam:url']==base+'/video.mp4';call(interface,'Pause');wait(lambda:value('PlaybackStatus')=='Paused');wait(lambda:pixels('red')>20_000)
   disabled_samples=deque(maxlen=8)
   wait(lambda:local_controls_disabled(samples=disabled_samples),stage='local controls disabled during HTTP playback',watched=local_controls,samples=disabled_samples)
   track=value('Metadata')['mpris:trackid'];call(interface,'SetPosition',GLib.Variant('(ox)',(track,8_000_000)));wait(lambda:abs(value('Position')-8_000_000)<100_000);wait(lambda:pixels('blue')>20_000)
-  open_url(base+'/live.ts');wait(lambda:value('PlaybackStatus')=='Playing' and any('Length unavailable' in n.name and 'Not seekable' in n.name for n in nodes()));assert not value('CanSeek') and 'mpris:length' not in value('Metadata')
+  open_url(base+'/live.ts',attempt=4,previous_closed=True);wait(lambda:value('PlaybackStatus')=='Playing' and any('Length unavailable' in n.name and 'Not seekable' in n.name for n in nodes()));assert not value('CanSeek') and 'mpris:length' not in value('Metadata')
   click('Cancel network video');wait(lambda:value('PlaybackStatus')=='Stopped')
-  open_url(base+'/stall');wait(lambda:any('Connecting' in n.name for n in nodes()))
+  open_url(base+'/stall',attempt=5,previous_closed=True);wait(lambda:any('Connecting' in n.name for n in nodes()))
   began=time.monotonic()
   cancel=wait(lambda:button('Cancel network video'),stage='find control for click',watched=('Cancel network video',))
   found=time.monotonic()
@@ -204,7 +210,7 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
   stopped=time.monotonic()
   print(f'HTTP_NATIVE_CANCEL ms={(stopped-began)*1000:.1f} find_ms={(found-began)*1000:.1f} dispatch_ms={(dispatched-found)*1000:.1f} observe_ms={(stopped-dispatched)*1000:.1f}',flush=True)
   assert stopped-began<1.
-  open_url(base+'/missing');wait(lambda:value('PlaybackStatus')=='Stopped' and any('Not Found' in n.name for n in nodes()))
+  open_url(base+'/missing',attempt=6,previous_closed=True);wait(lambda:value('PlaybackStatus')=='Stopped' and any('Not Found' in n.name for n in nodes()))
   subprocess.run([str(args.binary),'--',base+'/video.mp4'],env=env,check=True,timeout=8,stdout=log,stderr=log);wait(lambda:value('PlaybackStatus')=='Playing' and value('Metadata')['xesam:url']==base+'/video.mp4')
   call('org.mpris.MediaPlayer2','Quit');code=process.wait(timeout=5);log.flush();log.seek(0);assert code==0,f'Video exit {code}\n'+log.read()
   requests=(root/'requests.jsonl').read_text();assert '/forbidden' not in requests

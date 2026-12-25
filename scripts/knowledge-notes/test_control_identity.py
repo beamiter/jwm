@@ -100,3 +100,18 @@ class CollectedDocumentTests(TestCase):
         _, old = self.row(0, self.parent, visible=False)
         title, new = self.row(1, self.parent)
         self.assertIs(self.pick(old + new), title)
+
+    def test_pre_input_receipt_uses_only_the_exact_matched_rows_state(self):
+        _, other = self.row(0, "/different")
+        title, exact = self.row(1, self.parent)
+        other[0] = (other[0][0], other[0][1], (*other[0][2], True, True))
+        exact[0] = (exact[0][0], exact[0][1], (*exact[0][2], False, True))
+        receipt = {}
+        self.assertIs(collected_document_title(other + exact, self.basename, self.parent,
+                                               self.atspi, receipt=receipt), title)
+        self.assertEqual(receipt, {"row_before_input": {"selected": False, "focused": True}})
+        receipt = {}
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            collected_document_title(exact + self.row(2, self.parent)[1],
+                                     self.basename, self.parent, self.atspi, receipt=receipt)
+        self.assertEqual(receipt, {})
