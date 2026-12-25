@@ -253,8 +253,9 @@ they do depends on the backend:
   switch without a modeset. The driver first tests the change. If it needs
   a modeset, JWM restores the previous value and withdraws VRR control on
   that head. If the real framebuffer commit is rejected, JWM attempts to
-  restore the last confirmed value before retrying the frame. A rejected
-  setting is retried only when the request, mode or output lifetime changes.
+  restore the last confirmed value before retrying the frame. The affected
+  head backs off independently. Reissuing the same `set_vrr` command
+  permits another attempt after a rejection.
 
   `get_wayland_status` reports `outputs[].vrr.supported` using the same
   capability check. Connector discovery rechecks retained heads, including
@@ -283,8 +284,9 @@ they do depends on the backend:
   wlr-output-management reports the applied adaptive sync state.
   Layout clients can omit this field, echo disabled on a fixed-rate
   connector, or [echo a confirmed explicit override](output-layout.md#fixed-rate-outputs-and-wlr-randr)
-  while keeping that output in its current mode. Use `set_vrr` to change
-  the setting.
+  while keeping that output in its current mode. JWM checks the echo
+  again at Apply in case support or the active override has changed
+  since Test. Use `set_vrr` to change the setting.
 
   `wayland_enable_tearing_control` (default true) publishes
   `wp_tearing_control_manager_v1`. Its double-buffered hints take effect on
@@ -297,8 +299,10 @@ they do depends on the backend:
   are reported separately.
 
   `wayland_mixed_refresh` (default false) lets a ready fast output advance
-  while slower outputs coalesce redraws. Both controls and the per-output
-  completion counters are described in [Frame pacing and presentation](wayland/frame-pacing.md).
+  while slower outputs coalesce redraws. An output needs both current
+  VRR support and a confirmed enabled setting for independent adaptive
+  timing. Both controls and the per-output completion counters are
+  described in [Frame pacing and presentation](wayland/frame-pacing.md).
 - **X11:** the X server owns DRM master, so no per-output VRR toggle is
   reachable through RandR or any X extension; the X11 backends therefore
   refuse a VRR toggle with an explicit "unsupported" error instead of
