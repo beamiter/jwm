@@ -62,3 +62,17 @@ validated native thumbnail/pyramid; do not silently fall back to full decode.
 Keep PPM/BMP and existing small-image behavior unchanged. Validate additional
 profile/tag combinations and malformed IFDs under the worker boundary before
 enabling any untrusted-source route.
+
+The worker-facing `probe` validates the bounded directory and reports source
+geometry without decoding samples. `assess_region` uses the exact same
+geometry, block-work and declared compressed-byte admission as `read_region`;
+it returns a conservative native-byte charge, not measured process memory
+or completed pixels. Do not cache admission as proof of source identity:
+all calls require the original pinned version checks in the worker.
+
+The 8,003 × 4,001 example has 512 native tiles. Its Viewer-style fit request
+(step 8, 1,001 × 501 output) would charge 96 MiB of native tile work, exceeding
+the 64 MiB cap. Both assessment and decoding reject it. The test also checks
+that step 512 would merely yield 16 × 8 samples (not a successful fit);
+exact 1:1 odd-edge samples remain available. The benchmark includes the same
+fit rejection and exact odd-edge check on the actual Deflate fixture.

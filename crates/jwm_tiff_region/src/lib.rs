@@ -33,6 +33,46 @@ pub struct Region {
     pub height: u32,
     pub step: u32,
 }
+/// Metadata validated against the pinned descriptor, not evidence of a
+/// decoded frame or integrity of the unrequested compressed data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceInfo {
+    pub width: u32,
+    pub height: u32,
+    pub block_width: u32,
+    pub block_height: u32,
+}
+impl SourceInfo {
+    /// Keep the Viewer fit geometry independent from admission. Never
+    /// silently substitute a coarser overview to make a budget check pass.
+    pub fn overview(self) -> Region {
+        let mut step = 1;
+        while self.width.div_ceil(step) > 1024 || self.height.div_ceil(step) > 1024 {
+            step *= 2;
+        }
+        Region {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+            step,
+        }
+    }
+}
+
+/// Conservative native work and source-byte admission for one region.
+/// Does not promise successful decoding or account for process allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionWork {
+    pub source: SourceInfo,
+    pub width: u32,
+    pub height: u32,
+    pub blocks: u32,
+    pub native_bytes: u64,
+    pub compressed_bytes: u64,
+    pub metadata_bytes_read: u64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pixels {
     pub width: u32,
@@ -89,6 +129,30 @@ impl Seek for Input<'_> {
     }
 }
 
+/// Probe the profile and complete bounded directory, without decoding pixels.
+/// Call only inside the isolated worker; verify the pinned source version
+/// before and after, just as for actual decoding.
+pub fn probe(file: &File, file_len: u64, cancel: &AtomicBool) -> Result<SourceInfo, Error> {
+    match execute(file, file_len, Request::Probe, cancel)? {
+        Reply::Source(info) => Ok(info),
+        _ => unreachable!("probe reply"),
+    }
+}
+
+/// Assess the exact requested geometry using the same admission gates as
+/// read_region. No pixel decoding and no fallback to a different geometry.
+pub fn assess_region(
+    file: &File,
+    file_len: u64,
+    region: Region,
+    cancel: &AtomicBool,
+) -> Result<RegionWork, Error> {
+    match execute(file, file_len, Request::Assess(region), cancel)? {
+        Reply::Work(work) => Ok(work),
+        _ => unreachable!("assessment reply"),
+    }
+}
+
 /// Read an exact sampled region, preserving the caller's file cursor.
 /// `file_len` is the caller's pinned source length. A caller must verify the
 /// source version before and after and enforce worker CPU/address-space limits.
@@ -98,6 +162,28 @@ pub fn read_region(
     region: Region,
     cancel: &AtomicBool,
 ) -> Result<Pixels, Error> {
+    match execute(file, file_len, Request::Decode(region), cancel)? {
+        Reply::Pixels(pixels) => Ok(pixels),
+        _ => unreachable!("decode reply"),
+    }
+}
+
+enum Request {
+    Probe,
+    Assess(Region),
+    Decode(Region),
+}
+enum Reply {
+    Source(SourceInfo),
+    Work(RegionWork),
+    Pixels(Pixels),
+}
+fn execute(
+    file: &File,
+    file_len: u64,
+    request: Request,
+    cancel: &AtomicBool,
+) -> Result<Reply, Error> {
     let check = || {
         if cancel.load(Ordering::Relaxed) {
             Err(Error::Cancelled)
@@ -283,6 +369,17 @@ pub fn read_region(
     {
         return Err(Error::Decode);
     }
+    check()?;
+    let source = SourceInfo {
+        width,
+        height,
+        block_width: bw,
+        block_height: bh,
+    };
+    let region = match request {
+        Request::Probe => return Ok(Reply::Source(source)),
+        Request::Assess(region) | Request::Decode(region) => region,
+    };
     let Region {
         x,
         y,
@@ -319,9 +416,8 @@ pub fn read_region(
     let xs = runs(x, w, step, bw);
     let ys = runs(y, h, step, bh);
     let blocks = (xs.len() * ys.len()) as u32;
-    if blocks > MAX_BLOCKS
-        || u64::from(blocks) * u64::from(bw) * u64::from(bh) * 3 > MAX_NATIVE_BYTES
-    {
+    let native_bytes = u64::from(blocks) * u64::from(bw) * u64::from(bh) * 3;
+    if blocks > MAX_BLOCKS || native_bytes > MAX_NATIVE_BYTES {
         return Err(Error::Budget);
     }
     let mut compressed = 0u64;
@@ -334,6 +430,18 @@ pub fn read_region(
     }
     if compressed > MAX_READ.saturating_sub(read.get()) {
         return Err(Error::Budget);
+    }
+    check()?;
+    if matches!(request, Request::Assess(_)) {
+        return Ok(Reply::Work(RegionWork {
+            source,
+            width: w,
+            height: h,
+            blocks,
+            native_bytes,
+            compressed_bytes: compressed,
+            metadata_bytes_read: read.get(),
+        }));
     }
     limit.set(MAX_READ);
     let mut rgba = vec![0; (w * h * 4) as usize];
@@ -366,11 +474,11 @@ pub fn read_region(
         }
     }
     check()?;
-    Ok(Pixels {
+    Ok(Reply::Pixels(Pixels {
         width: w,
         height: h,
         rgba,
         bytes_read: read.get(),
         blocks_decoded: blocks,
-    })
+    }))
 }

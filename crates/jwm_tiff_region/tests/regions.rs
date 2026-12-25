@@ -1,8 +1,9 @@
 #![cfg(target_os = "linux")]
-use jwm_tiff_region::{Error, Region, read_region};
+use jwm_tiff_region::{Error, Region, SourceInfo, assess_region, probe, read_region};
 use std::{
     fs::{self, File},
     io::{Seek, SeekFrom},
+    os::unix::fs::FileExt,
     path::PathBuf,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
@@ -300,4 +301,154 @@ fn classic_ifd_preflight_rejects_unbounded_and_multi_page_headers() {
             Err(expected)
         );
     }
+}
+
+#[test]
+fn large_fit_is_not_a_successful_region_or_silent_coarse_fallback() {
+    // Same 8,003 x 4,001 / 256 tile geometry as the compressed benchmark,
+    // but sparse uncompressed storage keeps this CI fixture cheap to create.
+    // Every offset and declared extent refers to real file storage.
+    let (w, h, tile) = (8003u32, 4001u32, 256u32);
+    let n = w.div_ceil(tile) * h.div_ceil(tile);
+    let block_bytes = tile * tile * 3;
+    let bits = 8 + 2 + 12 * 12 + 4;
+    let offsets = bits + 6;
+    let counts = offsets + 4 * n;
+    let start = counts + 4 * n;
+    let mut raw = fixture(71, 53, true, 1);
+    raw.truncate(offsets as usize);
+    for entry in raw[10..10 + 12 * 12].as_chunks_mut::<12>().0 {
+        let tag = u16::from_le_bytes(entry[..2].try_into().unwrap());
+        let value = match tag {
+            256 => w,
+            257 => h,
+            322 | 323 => tile,
+            324 => offsets,
+            325 => counts,
+            _ => continue,
+        };
+        if matches!(tag, 324 | 325) {
+            entry[4..8].copy_from_slice(&n.to_le_bytes());
+        }
+        entry[8..12].copy_from_slice(&value.to_le_bytes());
+    }
+    for i in 0..n {
+        raw.extend((start + i * block_bytes).to_le_bytes());
+    }
+    for _ in 0..n {
+        raw.extend(block_bytes.to_le_bytes());
+    }
+    assert_eq!(raw.len(), start as usize);
+    let fx = Fixture::new(&raw);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fx.0)
+        .unwrap();
+    let len = u64::from(start + n * block_bytes);
+    file.set_len(len).unwrap();
+    let last =
+        u64::from(start + (n - 1) * block_bytes + ((h - 1) % tile * tile + (w - 1) % tile) * 3);
+    file.write_all_at(&[19, 77, 201], last).unwrap();
+    let no = AtomicBool::new(false);
+    let info = probe(&file, len, &no).unwrap();
+    assert_eq!(
+        info,
+        SourceInfo {
+            width: w,
+            height: h,
+            block_width: tile,
+            block_height: tile
+        }
+    );
+    let fit = info.overview();
+    assert_eq!(fit.step, 8);
+    assert_eq!((w.div_ceil(fit.step), h.div_ceil(fit.step)), (1001, 501));
+    assert_eq!(assess_region(&file, len, fit, &no), Err(Error::Budget));
+    assert_eq!(read_region(&file, len, fit, &no), Err(Error::Budget));
+    // A coarse sample is a different geometry, never an admission of fit.
+    let coarse = assess_region(&file, len, Region { step: 512, ..fit }, &no).unwrap();
+    assert_eq!((coarse.width, coarse.height, coarse.blocks), (16, 8, 128));
+    assert_eq!(coarse.native_bytes, 24 * 1024 * 1024);
+    let edge = Region {
+        x: w - 2,
+        y: h - 2,
+        width: 2,
+        height: 2,
+        step: 1,
+    };
+    let work = assess_region(&file, len, edge, &no).unwrap();
+    assert_eq!(
+        (work.blocks, work.native_bytes),
+        (1, u64::from(block_bytes))
+    );
+    assert_eq!(work.compressed_bytes, u64::from(block_bytes));
+    assert!(work.metadata_bytes_read < 4 * 1024 * 1024);
+    let got = read_region(&file, len, edge, &no).unwrap();
+    assert_eq!(
+        got.rgba,
+        [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 19, 77, 201, 255]
+    );
+    assert_eq!(got.blocks_decoded, work.blocks);
+    assert_eq!(probe(&file, len - 1, &no), Err(Error::Decode));
+    assert_eq!(
+        probe(&file, len, &AtomicBool::new(true)),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(
+        assess_region(&file, len, edge, &AtomicBool::new(true)),
+        Err(Error::Cancelled)
+    );
+}
+
+#[test]
+fn admission_is_not_evidence_of_successful_pixel_decode() {
+    use std::io::Cursor;
+    use tiff::{
+        decoder::Decoder,
+        encoder::{Compression, DeflateLevel, TiffEncoder, colortype::RGB8},
+        tags::Tag,
+    };
+    let mut encoded = Cursor::new(Vec::new());
+    let mut writer = TiffEncoder::new(&mut encoded)
+        .unwrap()
+        .with_compression(Compression::Deflate(DeflateLevel::Balanced));
+    let mut image = writer.new_image::<RGB8>(32, 32).unwrap();
+    image.rows_per_strip(16).unwrap();
+    image.write_data(&vec![123; 32 * 32 * 3]).unwrap();
+    let mut bytes = encoded.into_inner();
+    let mut decoder = Decoder::new(Cursor::new(&bytes)).unwrap();
+    let offsets = decoder.get_tag_u64_vec(Tag::StripOffsets).unwrap();
+    assert_eq!(offsets.len(), 2);
+    drop(decoder);
+    // Invalid zlib header in the first strip; the directory and second
+    // strip remain valid. An assessment must never be called decoded pixels.
+    bytes[offsets[0] as usize..offsets[0] as usize + 2].fill(0);
+    let fx = Fixture::new(&bytes);
+    let mut f = File::open(&fx.0).unwrap();
+    f.seek(SeekFrom::Start(7)).unwrap();
+    let len = bytes.len() as u64;
+    let no = AtomicBool::new(false);
+    let info = probe(&f, len, &no).unwrap();
+    assert_eq!((info.width, info.height), (32, 32));
+    let first = Region {
+        x: 0,
+        y: 0,
+        width: 32,
+        height: 16,
+        step: 1,
+    };
+    assert_eq!(assess_region(&f, len, first, &no).unwrap().blocks, 1);
+    assert_eq!(read_region(&f, len, first, &no), Err(Error::Decode));
+    let second = Region { y: 16, ..first };
+    let pixels = read_region(&f, len, second, &no).unwrap();
+    assert!(
+        pixels
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [123, 123, 123, 255])
+    );
+    assert_eq!(f.stream_position().unwrap(), 7);
 }
