@@ -62,8 +62,9 @@ pub(crate) struct Prepared {
     surface: WlSurface,
     generation: u64,
     callbacks: Vec<PresentationFeedbackCallback>,
-    expires: Instant,
-    retry_at: Instant,
+    expires: Option<Instant>,
+    retry_started: Option<Instant>,
+    retry_at: Option<Instant>,
     deferred_output: Option<OutputRoute>,
 }
 impl Drop for Prepared {
@@ -88,15 +89,35 @@ impl Prepared {
     }
 
     pub(crate) fn may_retry(&self, state: &JwmWaylandState, now: Instant) -> bool {
-        now < self.expires && self.live(state)
+        self.expires.is_none_or(|deadline| now < deadline) && self.live(state)
+    }
+
+    /// Charge all idle and blocked time. A routed redraw can itself take
+    /// seconds on a cold GPU, so charge at most one retry interval for its
+    /// synchronous render work. Each such discount costs a full interval
+    /// from the original budget, even when frames arrive back to back.
+    pub(crate) fn finish_pass(&mut self, now: Instant) {
+        let started = self.retry_started.take();
+        match (self.expires, started) {
+            (None, _) => self.expires = Some(now + MAX_RETRY_AGE),
+            (Some(deadline), Some(start)) if self.deferred_output.is_some() && start < deadline => {
+                let elapsed = now.saturating_duration_since(start);
+                self.expires = Some(deadline + elapsed.saturating_sub(RETRY_INTERVAL));
+            }
+            _ => {}
+        }
+        log::debug!(target: "jwm::kms::presentation",
+            "fbo_feedback_parked window={} commit={} remaining_ms={} routed={}",
+            self.candidate.window, self.candidate.token,
+            self.next_wakeup(false).saturating_duration_since(now).as_millis(),
+            self.deferred_output.is_some());
     }
 
     pub(crate) fn next_wakeup(&self, can_present: bool) -> Instant {
-        if can_present {
-            self.retry_at.min(self.expires)
-        } else {
-            self.expires
-        }
+        let deadline = self.expires.unwrap_or_else(Instant::now);
+        self.retry_at
+            .filter(|_| can_present)
+            .map_or(deadline, |at| at.min(deadline))
     }
 
     pub(crate) fn defer(
@@ -104,34 +125,54 @@ impl Prepared {
         state: &JwmWaylandState,
         output: Option<OutputRoute>,
     ) -> Option<Self> {
+        if !self.live(state) {
+            return None;
+        }
+        self.deferred_output = output;
+        self.retry_at = output.map(|_| Instant::now() + RETRY_INTERVAL);
+        Some(self)
+    }
+
+    /// A fast head can redraw while this output still has a pending flip.
+    /// Sleep until KMS wakes us, but retain an unchanged route so a direct
+    /// resume can claim the original commit without another desktop draw.
+    pub(crate) fn park(
+        mut self,
+        state: &JwmWaylandState,
+        rect: (i32, i32, u32, u32),
+        output: Option<OutputRoute>,
+    ) -> Option<Self> {
         let now = Instant::now();
         if !self.may_retry(state, now) {
             return None;
         }
-        self.deferred_output = output;
-        self.retry_at = if output.is_some() {
-            now + RETRY_INTERVAL
-        } else {
-            self.expires
-        };
+        self.deferred_output = output.filter(|route| {
+            self.deferred_output.as_ref() == Some(route) && self.candidate.rect == rect
+        });
+        self.retry_at = None;
+        self.retry_started = self.deferred_output.map(|_| now);
         Some(self)
     }
 
     /// A fullscreen primary can bypass the desktop before the compositor
     /// produces a receipt. Only a proven direct assignment may claim this
     /// attachment. Other heads and ordinary desktop draws leave it parked.
+    /// As with an FBO receipt, the retry deadline gates entry to the pass,
+    /// not the cost of importing and rendering this or the preceding heads.
+    /// Recheck liveness at the point of assignment even on a slow pass.
     pub(crate) fn take_direct_callbacks(
         pending: &mut Option<Self>,
         state: &JwmWaylandState,
         surface: &WlSurface,
         route: OutputRoute,
+        frame_started: Instant,
     ) -> Vec<PresentationFeedbackCallback> {
         pending
             .take_if(|prepared| {
                 prepared.deferred_output == Some(route)
                     && prepared.candidate.rect == route.desktop_rect
                     && &prepared.surface == surface
-                    && prepared.may_retry(state, Instant::now())
+                    && prepared.may_retry(state, frame_started)
                     && get_children(surface).is_empty()
             })
             .map(|mut prepared| std::mem::take(&mut prepared.callbacks))
@@ -148,7 +189,8 @@ impl Prepared {
             return None;
         };
         let (_, _, w, h) = self.candidate.rect;
-        if !self.may_retry(state, Instant::now())
+        let now = Instant::now();
+        if !self.may_retry(state, now)
             || window != self.candidate.window
             || !get_children(&self.surface).is_empty()
             || surface_texture(renderer, &self.surface)?
@@ -158,6 +200,7 @@ impl Prepared {
         }
         // Use the new draw position after layout animation. The committed
         // buffer and surface extents remain fixed across retries.
+        self.retry_started = Some(now);
         self.candidate.rect = (x, y, w, h);
         Some(self)
     }
@@ -322,7 +365,6 @@ pub(crate) fn prepare(
     });
     log::debug!(target: "jwm::kms::presentation",
         "fbo_feedback_prepared window={window} commit={token} buffer={texture_size:?} surface={width}x{height}");
-    let now = Instant::now();
     Some(Prepared {
         candidate: FboPresentationCandidate {
             token,
@@ -334,8 +376,9 @@ pub(crate) fn prepare(
         surface,
         generation,
         callbacks,
-        expires: now + MAX_RETRY_AGE,
-        retry_at: now,
+        expires: None,
+        retry_started: None,
+        retry_at: None,
         deferred_output: None,
     })
 }

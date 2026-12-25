@@ -6939,7 +6939,7 @@ impl Backend for UdevBackend {
             let candidate = prepared.candidate();
             (candidate.window, candidate.token)
         });
-        let mut waiting_for_output = false;
+        let mut parked = None;
         let mut fbo_candidate = self.kms.as_ref().and_then(|kms| {
             let screen_size = self.compositor.as_ref()?.screen_size();
             let mut kms = kms.borrow_mut();
@@ -6969,7 +6969,11 @@ impl Backend for UdevBackend {
                         None => kms.presentation_scene_is_dark(&self.state, rect),
                     };
                     if blocked {
-                        waiting_for_output |= retrying;
+                        if retrying {
+                            parked = deferred
+                                .take()
+                                .and_then(|prepared| prepared.park(&self.state, rect, output));
+                        }
                         return None;
                     }
                     let placement = std::slice::from_ref(placement);
@@ -6987,12 +6991,7 @@ impl Backend for UdevBackend {
         if let Some((prepared, _)) = &fbo_candidate {
             self.last_fbo_presentation_window = Some(prepared.candidate().window);
         }
-        if waiting_for_output {
-            // A recovery completion or a power-on requests the redraw.
-            // A parked output does not need a zero-time renderer retry.
-            self.deferred_fbo_presentation =
-                deferred.and_then(|prepared| prepared.defer(&self.state, None));
-        }
+        self.deferred_fbo_presentation = parked;
         if let Some(kms) = &self.kms {
             kms.borrow_mut().set_fbo_presentation(None);
         }
@@ -8196,6 +8195,10 @@ impl Backend for UdevBackend {
                     || self.kms.is_none()
                     || !deferred.may_retry(&self.state, now)
                 {
+                    log::debug!(target: "jwm::kms::presentation",
+                        "fbo_feedback_retired window={} commit={} expired={}",
+                        deferred.candidate().window, deferred.candidate().token,
+                        now >= deferred.next_wakeup(false));
                     self.deferred_fbo_presentation = None;
                     self.request_flush();
                 } else if can_present && deferred.next_wakeup(true) <= now {
@@ -8348,6 +8351,7 @@ impl Backend for UdevBackend {
                         primary_repaint,
                         self.compositor.as_ref(),
                         &mut self.deferred_fbo_presentation,
+                        frame_started,
                         self.compositor_desired
                             .needs_lock_shield(self.compositor.is_some()),
                     );
@@ -8358,6 +8362,9 @@ impl Backend for UdevBackend {
                         self.state.note_locked_frame_presented(&output_name, epoch);
                     }
                 }
+            }
+            if let Some(deferred) = &mut self.deferred_fbo_presentation {
+                deferred.finish_pass(Instant::now());
             }
             if self.state.session_lock_confirmation_pending() {
                 // A powered-off output, or every output while another session

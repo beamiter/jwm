@@ -49,6 +49,7 @@ pub(super) struct Scanout {
     last: Option<Duration>,
     window: Option<u64>,
     fallback: Option<&'static str>,
+    recheck_after_recovery: bool,
     sessions: u64,
     elapsed: Duration,
 }
@@ -59,25 +60,36 @@ impl Scanout {
     }
 
     pub(super) fn invalidate(&mut self) {
+        self.invalidate_for_recovery(None);
+    }
+
+    /// A timeout in an established direct session can strand a static
+    /// client on the mandatory composited recovery frame. Only recheck a
+    /// replacement of the same confirmed client. If that attempt times out
+    /// too, the last confirmed frame is composited and cannot arm another.
+    pub(super) fn invalidate_for_recovery(&mut self, timed_out_window: Option<u64>) {
+        self.recheck_after_recovery = timed_out_window.is_some() && timed_out_window == self.window;
         self.window = None;
         self.last = None;
         self.fallback = None;
     }
 
+    /// Return whether this verified composited frame can trigger a fresh
+    /// policy check. Never keep a request across an ambiguous observation.
     pub(super) fn observe(
         &mut self,
         time: Option<Duration>,
         window: Option<u64>,
         fallback: Option<&'static str>,
-    ) {
+    ) -> bool {
         let Some(time) = time else {
             self.invalidate();
-            return;
+            return false;
         };
         if let Some(last) = self.last {
             let Some(interval) = time.checked_sub(last) else {
                 self.invalidate();
-                return;
+                return false;
             };
             if self.window.is_some() {
                 self.elapsed = self.elapsed.saturating_add(interval);
@@ -89,6 +101,7 @@ impl Scanout {
         self.window = window;
         self.fallback = fallback.filter(|_| window.is_none());
         self.last = Some(time);
+        std::mem::take(&mut self.recheck_after_recovery) && window.is_none()
     }
 
     pub(super) fn status(
@@ -435,6 +448,49 @@ mod tests {
         a.observe(t(84), None, Some("primary_scanout_failed"));
         assert_eq!(a.status("A", true, "eligible").active, None);
         assert!(a.status("A", true, "eligible").fallback_reason.is_none());
+    }
+
+    #[test]
+    fn direct_timeout_rechecks_once_after_verified_composition_without_retrying_in_a_loop() {
+        let mut scanout = Scanout::default();
+        let time = |ms| Some(START + Duration::from_millis(ms));
+        assert!(!scanout.observe(time(0), Some(5), None));
+        scanout.invalidate_for_recovery(Some(5));
+        assert_eq!(scanout.status("A", false, "recovering").active, None);
+        assert!(scanout.observe(time(150), None, None));
+        assert_eq!(scanout.window(), None);
+        assert_eq!(scanout.status("A", false, "composed").bypass_time_ms, 0);
+
+        // A second timeout on the attempted direct frame cannot self-arm.
+        scanout.invalidate_for_recovery(Some(5));
+        assert!(!scanout.observe(time(300), None, None));
+        assert!(!scanout.observe(time(316), None, None));
+
+        // A new, confirmed direct session permits another recovery.
+        assert!(!scanout.observe(time(332), Some(5), None));
+        scanout.invalidate_for_recovery(Some(5));
+        assert!(scanout.observe(time(482), None, None));
+        assert!(!scanout.observe(time(498), None, None));
+    }
+
+    #[test]
+    fn direct_recovery_does_not_cross_a_client_reset_or_unverified_flip() {
+        for (timed_out, reset, time, replacement) in [
+            (None, false, Some(START), None),
+            (Some(7), false, Some(START), None),
+            (Some(5), true, Some(START), None),
+            (Some(5), false, None, None),
+            (Some(5), false, Some(START), Some(5)),
+        ] {
+            let mut scanout = Scanout::default();
+            scanout.observe(Some(START), Some(5), None);
+            scanout.invalidate_for_recovery(timed_out);
+            if reset {
+                scanout.invalidate();
+            }
+            assert!(!scanout.observe(time, replacement, None));
+            assert!(!scanout.observe(Some(START + Duration::from_millis(1)), None, None));
+        }
     }
 
     #[test]

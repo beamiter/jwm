@@ -605,6 +605,14 @@ impl KmsOutputState {
         }
     }
 
+    fn vrr_committed(&mut self, reprogrammed: bool) {
+        if self.vrr_property.is_some() {
+            self.vrr.committed(reprogrammed, || {
+                self.drm_output.with_compositor(|c| c.vrr_enabled())
+            });
+        }
+    }
+
     fn staged_hdr_caps(&self) -> Option<&EdidHdrCapabilities> {
         self.installed_hdr_metadata_blob
             .as_ref()
@@ -674,10 +682,23 @@ impl KmsOutputState {
         // Take and drop the exact callbacks from the canceled frame.
         // Hold both plane buffers until a replacement or reset. Either
         // client may still be scanned out when its flip event was lost.
-        let _ = self.drm_output.with_compositor(|c| c.cancel_for_reset());
+        let timed_out_window = self
+            .drm_output
+            .with_compositor(|c| c.cancel_for_reset())
+            .filter(|frame| {
+                watchdog
+                    && self.cross_device
+                    && self.stable_sdr()
+                    && frame.presentation.as_ref().is_some_and(|batch| {
+                        Some(batch.submission()) == self.presentation_submission
+                            && batch.submission().output_generation
+                                == self.presentation_output_generation
+                    })
+            })
+            .and_then(|frame| frame.scanout_window);
         self.color_delivery_observation_uncertain = true;
         self.presentation_uncertain = true;
-        self.invalidate_unobserved_frame();
+        self.invalidate_unobserved_frame(timed_out_window);
     }
 
     /// Some drivers deliver the last pre-enable vblank during a modeset.
@@ -715,17 +736,18 @@ impl KmsOutputState {
         }) {
             return false;
         }
-        self.invalidate_unobserved_frame();
+        self.invalidate_unobserved_frame(None);
         // Static and direct-primary scenes also need a real replacement.
         self.drm_output.prepare_color_transition();
         true
     }
 
-    fn invalidate_unobserved_frame(&mut self) {
+    fn invalidate_unobserved_frame(&mut self, timed_out_window: Option<u64>) {
         self.redraw.deferred = false;
         self.desktop_damage.invalidate();
         self.scanout = None;
-        self.confirmed_scanout.invalidate();
+        self.confirmed_scanout
+            .invalidate_for_recovery(timed_out_window);
         self.decision = Default::default();
         self.storage_confirmed = false;
         self.frame_pending = false;
@@ -4912,6 +4934,9 @@ impl KmsState {
             match result {
                 Ok(()) => {
                     out.presentation_uncertain = false;
+                    // The barrier has no event. Recheck the CRTC on the
+                    // replacement scene's first matching flip.
+                    out.vrr_committed(true);
                     out.storage_confirmed = true;
                     out.scanout_sync = None;
                     out.color_delivery_observation_uncertain = false;
@@ -10836,6 +10861,7 @@ impl KmsState {
         primary_repaint: Option<PrimaryRepaint>,
         compositor: Option<&super::super::compositor::WaylandCompositor>,
         deferred_fbo: &mut Option<super::fbo_presentation::Prepared>,
+        frame_started: std::time::Instant,
         builtin_session_lock_shield: bool,
     ) {
         crate::backend::compositor_common::companion_scene::presentation_route(
@@ -11414,6 +11440,13 @@ impl KmsState {
                 } else {
                     direct_scanout_policy_reason
                 };
+            if deferred_route.is_some_and(|route| {
+                route.generation == self.outputs[out_idx].presentation_output_generation
+            }) {
+                log::debug!(target: "jwm::kms::presentation",
+                    "output={} fbo_feedback_direct_eligible={} reason={direct_scanout_reason:?}",
+                    self.outputs[out_idx].output_name, direct_scanout_eligible);
+            }
             self.outputs[out_idx].scanout = Some((direct_scanout_eligible, direct_scanout_reason));
             if primary_repaint.is_some_and(|update| {
                 !direct_scanout_eligible || covering_window != Some(update.window)
@@ -12255,6 +12288,7 @@ impl KmsState {
                             state,
                             surface,
                             route,
+                            frame_started,
                         ));
                     }
                     let desktop_visible = || {
@@ -12562,9 +12596,7 @@ impl KmsState {
                         }
                         Ok(outcome) => {
                             out.redraw.retry.submitted();
-                            if color_commit && out.vrr_property.is_some() {
-                                out.vrr.color_commit_queued();
-                            }
+                            out.vrr_committed(color_commit);
                             state.submit_ime_regions(output_rect_global, ime_regions);
                             if let Some(feedback) = x11_feedback {
                                 feedback.queued(x11_frames, queue_boundary.monotonic);
@@ -12711,6 +12743,17 @@ impl KmsState {
                 // A stale event cannot clear uncertainty about the pending
                 // frame, nor contribute a queue-to-flip measurement.
                 out.flips.stale_event();
+                if let (Some(boundary), Some(submission), Some(event)) = (
+                    out.frame_pending_boundary,
+                    out.presentation_submission,
+                    *metadata,
+                ) && let smithay::backend::drm::DrmEventTime::Monotonic(time) = event.time
+                {
+                    log::debug!(target: "jwm::kms::presentation",
+                        "output={} submission={} stale_flip_ns={} queued_ns={} early_ns={} sequence={} watchdog_repolled={}",
+                        out.output_name, submission.serial, time.as_nanos(), boundary.monotonic.as_nanos(),
+                        boundary.monotonic.saturating_sub(time).as_nanos(), event.sequence, boundary.watchdog_repolled);
+                }
                 if metadata.is_some()
                     && !self.session_suspended
                     && Self::output_participates(out, state)
@@ -12739,7 +12782,7 @@ impl KmsState {
         });
 
         let received_at = std::time::Instant::now();
-        let (submitted_color_delivery, retry_color_delivery_observation) = {
+        let (submitted_color_delivery, retry_color_delivery_observation, recheck_scanout) = {
             let out = &mut self.outputs[output_idx];
             let uncertain = out.color_delivery_observation_uncertain;
             let awaiting_storage = out.awaiting_hdr_storage();
@@ -12814,7 +12857,7 @@ impl KmsState {
             let fallback = submitted_frame
                 .as_ref()
                 .and_then(|frame| frame.scanout_fallback);
-            out.confirmed_scanout.observe(
+            let recheck_scanout = out.confirmed_scanout.observe(
                 confirmed.filter(|_| observation.scene_confirmed),
                 window,
                 fallback,
@@ -12891,11 +12934,11 @@ impl KmsState {
                         serial,
                     );
                 }
-                (observation.color_delivery, false)
+                (observation.color_delivery, false, recheck_scanout)
             } else {
                 // Missing userdata or an ambiguous flip must force a fresh
                 // frame even on an otherwise idle, locked desktop.
-                (None, true)
+                (None, true, false)
             }
         };
 
@@ -12917,6 +12960,17 @@ impl KmsState {
             self.needs_render = true;
         } else if promoted {
             self.outputs[output_idx].color_delivery_retry_required = false;
+            if recheck_scanout
+                && !self.session_suspended
+                && !state.session_locked
+                && Self::output_participates(&self.outputs[output_idx], state)
+                && self.outputs[output_idx].stable_sdr()
+            {
+                // Rebuild the current scene and run all eligibility checks.
+                // Only a fresh submission can establish direct scanout.
+                self.desktop_stale = true;
+                self.needs_render = true;
+            }
         }
         if retry_color_delivery_observation
             || self.outputs[output_idx].color_delivery_retry_required
@@ -15777,6 +15831,15 @@ mod compositor_texture_ownership_tests {
         assert!(vblank_is_not_older_than_queue(
             Some(&monotonic(20)),
             boundary
+        ));
+        // DRM reports whole microseconds. Even one nanosecond of overlap
+        // cannot distinguish an older event from a just-queued frame.
+        assert!(!vblank_is_not_older_than_queue(
+            Some(&monotonic(20)),
+            FrameQueueBoundary {
+                monotonic: boundary.monotonic + std::time::Duration::from_nanos(1),
+                ..boundary
+            }
         ));
         assert!(!vblank_is_not_older_than_queue(None, boundary));
 

@@ -58,6 +58,15 @@ substitutes for missing mode information. Ordinary and resize-related
 `wl_surface.frame` callbacks use the same monotonic millisecond clock,
 including when outputs finish in a different order from submission.
 
+A fullscreen client can bypass the desktop on its first frame. If the
+compositor already holds the client's feedback but has no record of
+sampling the surface, a direct primary assignment can claim it for the
+same commit and output. The two-second retry window starts after the
+first pass across the outputs. Idle and blocked time count in full. For a
+redraw on a known output, up to 32 ms of rendering counts against that
+budget. A pass admitted before expiry may finish if the surface, commit and output
+remain valid. Only a matching page flip delivers the feedback.
+
 Session lock, recording, capture readback, the managed color path, HDR,
 pending color or VRR transitions, uncertain state and recovery restore the
 shared barrier. Page-flip events wake the loop, with a watchdog for missing
@@ -127,6 +136,18 @@ confirmation. At its matching flip JWM reads `VRR_ENABLED` again. A driver
 can change that bit even when the requested policy stays the same. A
 failed read preserves the previous observation and schedules at most one
 extra synchronous frame. A conflicting read is exposed as a mismatch.
+
+An ordinary atomic page flip also writes the cached VRR setting. For
+example, a driver may clear VRR when HDR starts, then enable it again on
+the next desktop update. While the cached and observed values differ,
+JWM rechecks each accepted flip on that output. The mismatch alone never
+requests a repaint. Once the two values agree, ordinary flips skip the
+property read.
+
+After a lost flip, the recovery frame has no presentation event. On a
+CRTC with `VRR_ENABLED`, JWM waits for the replacement scene's matching
+flip to verify VRR. Until then, the output cannot use adaptive pacing or
+report a fixed period through `wp_presentation`.
 
 During [layout edits](../output-layout.md#fixed-rate-outputs-and-wlr-randr),
 wlr-randr can echo a confirmed explicit override if the head remains in
@@ -329,6 +350,13 @@ monotonic DRM timestamps. On older drivers a realtime timestamp can still
 confirm hardware state, but it cannot supply a latency sample or rearm this
 shortcut. Ordinary nonblocking flips, including vsynced ones, and legacy
 KMS keep the usual recovery barrier.
+
+If an established secondary direct scanout times out while replacing
+the same client's buffer, JWM rechecks eligibility once after a verified
+composited recovery flip. This lets a static fullscreen client return to
+direct scanout without submitting another buffer. The canceled frame's
+feedback stays discarded. A timeout on the recheck cannot trigger another
+recheck until a direct flip succeeds.
 
 If the output's DRM descriptor already has readable events at the deadline,
 the watchdog allows one more event-loop dispatch and increments

@@ -591,7 +591,14 @@ mod native {
             generation: 41,
             desktop_rect: candidate.rect,
         };
-        let deferred = prepared.defer(&server.state, Some(route)).unwrap();
+        let mut deferred = prepared.defer(&server.state, Some(route)).unwrap();
+        // A cold first pass took longer than the retry budget on another
+        // GPU. The first retry is already due, and still has its full budget.
+        let pass_end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        deferred.finish_pass(pass_end);
+        let deadline = deferred.next_wakeup(false);
+        assert!(deferred.next_wakeup(true) <= pass_end);
+        assert!(deferred.may_retry(&server.state, pass_end));
         assert!(deferred.may_retry(&server.state, deferred.next_wakeup(true)));
         assert!(!deferred.may_retry(&server.state, deferred.next_wakeup(false)));
         let resumed = deferred
@@ -606,7 +613,13 @@ mod native {
                 .all(|event| event.sender != first)
         );
 
-        let deferred = resumed.defer(&server.state, None).unwrap();
+        let mut deferred = resumed.defer(&server.state, None).unwrap();
+        deferred.finish_pass(pass_end + std::time::Duration::from_secs(1));
+        assert_eq!(
+            deferred.next_wakeup(false),
+            deadline,
+            "never renew the budget"
+        );
         assert_eq!(deferred.next_wakeup(true), deferred.next_wakeup(false));
         let second = commit(&mut server, &mut app, [255, 0, 0, 255], 1);
         assert!(
@@ -637,12 +650,53 @@ mod native {
     }
 
     #[test]
+    fn fbo_provenance_slow_routed_redraw_spends_part_of_the_original_retry_budget() {
+        use std::time::{Duration, Instant};
+
+        let Some(mut gl) = HeadlessSmithayGles::new() else {
+            return;
+        };
+        let (mut server, mut app) = setup();
+        commit(&mut server, &mut app, [0, 0, 255, 255], 1);
+        let scene = [(app.window.raw(), 8, 6, 16, 12)];
+        let prepared = fbo_presentation::prepare(&server.state, &mut gl.renderer, &scene).unwrap();
+        let route = OutputRoute {
+            generation: 41,
+            desktop_rect: prepared.candidate().rect,
+        };
+        let mut deferred = prepared.defer(&server.state, Some(route)).unwrap();
+        let start = Instant::now();
+        deferred.finish_pass(start);
+        let budget = deferred.next_wakeup(false).duration_since(start);
+        let resumed = deferred
+            .resume(&server.state, &mut gl.renderer, &scene)
+            .unwrap();
+        let mut deferred = resumed.defer(&server.state, Some(route)).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        deferred.finish_pass(end);
+        let deadline = deferred.next_wakeup(false);
+        assert!(deferred.may_retry(&server.state, end));
+        assert!(deadline.duration_since(end) <= budget - Duration::from_millis(32));
+        // A blocked pass cannot charge the same render work again.
+        deferred.finish_pass(end + Duration::from_secs(5));
+        assert_eq!(deferred.next_wakeup(false), deadline);
+        assert!(!deferred.may_retry(&server.state, deadline));
+    }
+
+    #[test]
     fn fbo_provenance_first_draw_without_receipt_transfers_only_matching_direct_feedback() {
         let Some(mut gl) = HeadlessSmithayGles::new() else {
             return;
         };
         for mode in [
             "match",
+            "parked",
+            "parked-moved",
+            "parked-replaced",
+            "parked-dark",
+            "expired-at-start",
+            "new-generation",
+            "unrouted",
             "wrong-output",
             "wrong-surface",
             "partial",
@@ -664,8 +718,52 @@ mod native {
                     prepared.candidate().rect
                 },
             };
-            let mut pending = prepared.defer(&server.state, Some(route));
-            assert!(pending.is_some(), "{mode}");
+            let mut pending = prepared.defer(&server.state, (mode != "unrouted").then_some(route));
+            pending
+                .as_mut()
+                .unwrap()
+                .finish_pass(std::time::Instant::now());
+            if mode.starts_with("parked") {
+                let original = pending.take().unwrap();
+                let old_deadline = original.next_wakeup(false);
+                let mut rect = original.candidate().rect;
+                if mode == "parked-moved" {
+                    rect.0 += 1;
+                }
+                let output = match mode {
+                    "parked-replaced" => Some(OutputRoute {
+                        generation: 42,
+                        ..route
+                    }),
+                    "parked-dark" => None,
+                    _ => Some(route),
+                };
+                let mut parked = original.park(&server.state, rect, output).unwrap();
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                parked.finish_pass(end);
+                assert_eq!(
+                    parked.next_wakeup(true),
+                    parked.next_wakeup(false),
+                    "{mode}"
+                );
+                if mode == "parked" {
+                    assert!(parked.may_retry(&server.state, end));
+                } else {
+                    assert_eq!(parked.next_wakeup(false), old_deadline, "{mode}");
+                }
+                pending = Some(parked);
+            }
+            let deadline = pending.as_ref().unwrap().next_wakeup(false);
+            // An admitted pass can finish after the retry deadline. No new
+            // pass is admitted at the deadline, even for the same buffer.
+            let frame_started = if mode == "expired-at-start" {
+                deadline
+            } else {
+                deadline - std::time::Duration::from_nanos(1)
+            };
+            if mode == "new-generation" {
+                server.state.invalidate_presentation_generation();
+            }
             let target = if mode == "wrong-output" {
                 OutputRoute {
                     generation: 42,
@@ -678,16 +776,28 @@ mod native {
             let surface = server.state.surface_for_window(window).unwrap();
             let next =
                 (mode == "late-commit").then(|| commit(&mut server, &mut app, [0, 255, 0, 255], 1));
-            let callbacks =
-                Prepared::take_direct_callbacks(&mut pending, &server.state, &surface, target);
-            assert_eq!(callbacks.len(), usize::from(mode == "match"), "{mode}");
-            assert_eq!(pending.is_none(), mode == "match", "{mode}");
+            let callbacks = Prepared::take_direct_callbacks(
+                &mut pending,
+                &server.state,
+                &surface,
+                target,
+                frame_started,
+            );
+            let claimed = matches!(mode, "match" | "parked");
+            assert_eq!(callbacks.len(), usize::from(claimed), "{mode}");
+            assert_eq!(pending.is_none(), claimed, "{mode}");
             assert!(
-                Prepared::take_direct_callbacks(&mut pending, &server.state, &surface, target)
-                    .is_empty(),
+                Prepared::take_direct_callbacks(
+                    &mut pending,
+                    &server.state,
+                    &surface,
+                    target,
+                    frame_started
+                )
+                .is_empty(),
                 "{mode}"
             );
-            assert_eq!(pending.is_none(), mode == "match", "{mode}");
+            assert_eq!(pending.is_none(), claimed, "{mode}");
 
             // This is an ownership check without a real page flip.
             for callback in callbacks {
