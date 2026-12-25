@@ -1,7 +1,7 @@
 # Virtual KMS regression check
 
 Use this opt-in check to exercise `wayland-udev` without taking over a login
-session. It boots Linux in KVM with a virtio GPU, virtual tablet and keyboard.
+session. By default it boots Linux in KVM with a virtio GPU, virtual tablet and keyboard.
 The guest runs real seatd, udev, libinput, DRM/KMS, Mesa software rendering,
 JWM and a native Wayland client. No host disk, GPU, input device or network is
 assigned to the VM. The host runner uses a private session bus, temporary home
@@ -38,7 +38,51 @@ The runner expects the standard `usr/bin`, `usr/sbin`, `usr/share` and
 `usr/lib/x86_64-linux-gnu` layout beneath that directory. It installs nothing.
 Use `--topology single` to skip the second boot.
 
-## What passes
+## Dual-output recovery without KVM
+
+Use this shorter fixture on an x86-64 host without access to KVM. It boots
+Linux under QEMU TCG, requires only the two JWM binaries from the build
+above and skips wall-clock performance checks. The host dependencies above
+still apply. The guest also needs the evdev input driver, built in or
+available in the matching modules directory.
+
+```sh
+python3 scripts/test-virtual-kms.py --topology recovery --accel tcg \
+  --kernel-release 6.12.117+deb13-amd64 --kernel-root /path/to/kernel-tree \
+  --evidence-dir artifacts/kms-recovery-$(date +%s)
+```
+
+For a trusted extracted kernel package, point `--kernel-root` at the tree
+containing `boot/vmlinuz-RELEASE` and `lib/modules/RELEASE` or
+`usr/lib/modules/RELEASE`. Make sure the matching module dependency indexes
+are present. Omit the option to use the installed kernel tree. A tools prefix
+can also provide BusyBox, Xwayland, libGLESv2 and build tools.
+
+This fixture arranges the preferred 1280×720 secondary below the 1024×768
+primary at 125% scale, disconnects and reconnects it, then sends
+`Ctrl+Alt+F2` through the guest keyboard. After checking suspended input on
+tty2 it switches back to tty1 and moves the virtual pointer. A fresh
+pointer timing sample must appear. The guest then disables and re-enables
+the secondary. Its submission counter must stop while dark and advance on
+wake. The primary must keep its output generation. Evidence includes WM and
+KMS geometry, the session clock, input device identities, per-head flip
+counters, SDR and fixed-rate status. The guest fails on a rejected DRM
+frame even if a later VT return resets the counters. QEMU captures both
+consoles after arranging the displays and after waking the secondary. Its
+entire desktop background must be visible again. The primary check allows
+space for the cursor.
+
+On TCG, a read-only status request can hit the five-second IPC read
+deadline during software rendering. The guest logs and retries this
+specific error up to three times per snapshot, then requires two new idle
+samples. Other errors and exhausted retries fail the run. KVM checks keep
+their original deadlines.
+
+These checks catch false HDR or VRR claims on virtio. Physical HDR signals
+and variable scanout intervals still require the
+[hardware checks](../hardware-validation.md).
+
+## Full KVM coverage
 
 - The single-output guest uses the default presentation policy. The dual
   guest uses QEMU's [D-Bus display interface](https://www.qemu.org/docs/master/interop/dbus-display.html)

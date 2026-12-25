@@ -6,14 +6,33 @@ export LC_ALL=C
 kernel=$1
 binaries=$2
 client=$3
-prefix=$4
+prefix=${4%/}
+kernel_root=${5:-/}
+# An extracted kernel package may omit the host's /lib -> usr/lib link.
+if [[ ! -d $kernel_root/lib/modules/$kernel && -d $kernel_root/usr/lib/modules/$kernel ]]; then
+    kernel_root=${kernel_root%/}/usr
+fi
+
+guest_dependency() {
+    local path=$1
+    if [[ -f $prefix$path ]]; then
+        printf '%s\n' "$prefix$path"
+    else
+        printf '%s\n' "$path"
+    fi
+}
+
 mkdir root
 mkdir -p root/{bin,sbin,etc,run,dev,sys,proc,tmp/.X11-unix,root,pics,lib64,lib/x86_64-linux-gnu,usr/{bin,share,lib/udev/rules.d}}
 chmod 1777 root/tmp{,/.X11-unix}
-cp -L /usr/bin/{busybox,udevadm} "$binaries"/{jwm,jwm-tool} \
+cp -L "$(guest_dependency /usr/bin/busybox)" /usr/bin/udevadm "$binaries"/{jwm,jwm-tool} \
     "$prefix"/usr/sbin/seatd "$prefix"/usr/bin/wlr-randr root/bin/
-cp -L "$client" root/bin/native_shell_client
-cp -L /usr/bin/{Xwayland,xkbcomp} root/usr/bin/
+client_elf=()
+if [[ $client != - ]]; then
+    client_elf=(root/bin/native_shell_client)
+    cp -L "$client" "${client_elf[0]}"
+fi
+cp -L "$(guest_dependency /usr/bin/Xwayland)" /usr/bin/xkbcomp root/usr/bin/
 ln -s busybox root/bin/sh
 ln -s udevadm root/bin/systemd-udevd
 printf 'root:x:0:0:Guest:/root:/bin/sh\nnobody:x:65534:65534:Guest:/:/bin/false\n' > root/etc/passwd
@@ -26,8 +45,9 @@ done
 
 # Read dependency paths only. Module loading happens exclusively in the VM.
 : > root/modules
-for driver in virtio-gpu virtio_input; do
-    modprobe --set-version="$kernel" --show-depends "$driver" | awk '/^insmod/ {print $2}' |
+# A built-in driver produces no insmod lines.
+for driver in virtio-gpu virtio_input evdev; do
+    modprobe -d "$kernel_root" --set-version="$kernel" --show-depends "$driver" | awk '/^insmod/ {print $2}' |
     while read -r name; do
         dest="/$(basename "$name" | sed -E 's/\.ko(\..*)?$/.ko/')"
         [[ -f root$dest ]] && continue
@@ -41,15 +61,28 @@ for driver in virtio-gpu virtio_input; do
     done
 done
 lib=/usr/lib/x86_64-linux-gnu
-cp -L --parents "$lib"/{libgbm.so.1,libEGL.so.1,libEGL_mesa.so.0,libGLESv2.so.2,libwayland-server.so.0,libwayland-client.so.0,libxkbcommon.so.0,libfontconfig.so.1,dri/{swrast,kms_swrast,virtio_gpu}_dri.so} root/
+cp -L --parents "$lib"/{libgbm.so.1,libEGL.so.1,libEGL_mesa.so.0,libwayland-server.so.0,libwayland-client.so.0,libxkbcommon.so.0,libfontconfig.so.1,dri/{swrast,kms_swrast,virtio_gpu}_dri.so} root/
+cp -L "$(guest_dependency "$lib/libGLESv2.so.2")" "root$lib/"
 if [[ -f $lib/gbm/dri_gbm.so ]]; then cp -L --parents "$lib"/gbm/dri_gbm.so root/; fi
 for f in "$lib"/libgallium-*.so; do
     if [[ -f $f ]]; then cp -L --parents "$f" root/; fi
 done
-for elf in root/bin/{jwm,jwm-tool,native_shell_client,udevadm,seatd,wlr-randr} root/usr/bin/* root"$lib"/{*.so*,dri/*.so}; do
+for elf in "${client_elf[@]}" root/bin/{jwm,jwm-tool,udevadm,seatd,wlr-randr} root/usr/bin/* root"$lib"/{*.so*,dri/*.so}; do
     ldd "$elf" | awk '{for(i=1;i<=NF;i++) if ($i ~ "^/") print $i}'
 done | sort -u > libraries
-while read -r f; do cp -L --parents "$f" root/; done < libraries
+# BusyBox is usually static. A dynamically linked distribution build
+# also needs its interpreter and shared dependencies in the guest.
+if ldd root/bin/busybox > busybox-libraries 2>/dev/null; then
+    awk '{for(i=1;i<=NF;i++) if ($i ~ "^/") print $i}' busybox-libraries >> libraries
+fi
+while read -r f; do
+    # Guest ld.so cannot see the host's extracted tools prefix.
+    if [[ -n $prefix && $f == "$prefix"/* ]]; then
+        cp -L "$f" root/lib/x86_64-linux-gnu/
+    else
+        cp -L --parents "$f" root/
+    fi
+done < libraries
 install -m 755 "$(dirname "$0")/init" root/init
 touch root/jwm-test-guest
 (cd root && find . -print0 | cpio --quiet --null -o --format=newc -R 0:0) |

@@ -33,6 +33,8 @@ udevadm trigger --action=add --subsystem-match=input
 udevadm settle --timeout=5
 seatd -l info >/seat.log 2>&1 &
 
+recovery=false
+if grep -qw jwm_recovery /proc/cmdline; then recovery=true; fi
 dual=false
 if grep -qw jwm_dual /proc/cmdline; then dual=true; fi
 jwm --backend wayland-udev --gen-config
@@ -53,11 +55,17 @@ fi
 jwm --backend wayland-udev --check-config
 jwm --backend wayland-udev >/wm.log 2>&1 &
 wm=$!
+startup_limit=150
+status_retries=0
+if $recovery && grep -qw jwm_tcg /proc/cmdline; then
+    startup_limit=900
+    status_retries=3
+fi
 i=0
 while [ ! -S "$XDG_RUNTIME_DIR/jwm-ipc.sock" ]; do
     kill -0 "$wm"
     i=$((i+1))
-    [ "$i" -lt 150 ] || exit 1
+    [ "$i" -lt "$startup_limit" ] || exit 1
     sleep .1
 done
 sleep 1
@@ -98,8 +106,24 @@ status() {
     # counts. The host still checks every completion, error and generation.
     i=0
     previous=
+    retries=$status_retries
     while :; do
-        jwm-tool wayland-status --json >/current-status
+        # A TCG guest can miss the read deadline during software rendering.
+        # Retry only this read-only timeout and require two new idle samples.
+        rc=0
+        jwm-tool wayland-status --json >/current-status || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -eq 1 ] && [ "$retries" -gt 0 ] && kill -0 "$wm" &&
+                grep -Fqx '  "error": "timed out waiting for a complete JWM IPC frame",' /current-status; then
+                echo "Retrying $1 after IPC read timeout"
+                retries=$((retries-1))
+                previous=
+                sleep .5
+                continue
+            fi
+            cat /current-status
+            exit "$rc"
+        fi
         current=$(awk -v direct="${2:-no}" '
             /^    "direct_scanout": \{/ { in_route=1; next }
             in_route { active = /"active": true/; in_route=0 }
@@ -136,8 +160,21 @@ capture() {
 }
 switch_vt() {
     test "$(cat /sys/class/tty/tty0/active)" = tty1
-    chvt 2 </dev/tty0
-    sleep 1
+    if $recovery; then
+        # Only an actual libinput keyboard should be able to trigger this.
+        step switch_vt
+        i=0
+        while [ "$(cat /sys/class/tty/tty0/active)" != tty2 ]; do
+            i=$((i+1))
+            [ "$i" -lt 150 ] || exit 1
+            sleep .1
+        done
+        # Wait for the asynchronous seat disable notification too.
+        sleep 2
+    else
+        chvt 2 </dev/tty0
+        sleep 1
+    fi
     test "$(cat /sys/class/tty/tty0/active)" = tty2
     if [ "${1:-}" = check-input ]; then
         report paused_gesture jwm-tool msg get_gesture
@@ -235,6 +272,44 @@ change() {
     status "$label"
     step "$label"
 }
+if $recovery; then
+    # No timing or throughput assertions in the CPU-emulated fixture.
+    snapshot() {
+        status "$1"
+        report "monitors_$1" jwm-tool msg get_monitors
+    }
+    snapshot initial
+    wlr-randr --output Virtual-2 --pos 0,768 --scale 1.25
+    sleep 2
+    snapshot arranged
+    step arranged
+    step unplug
+    sleep 3
+    snapshot unplugged
+    step plug
+    sleep 3
+    snapshot pre_vt
+    report before_vt_inputs jwm-tool msg get_inputs
+    switch_vt check-input
+    sleep 4
+    test "$(cat /sys/class/tty/tty0/active)" = tty1
+    snapshot post_vt
+    report after_vt_inputs jwm-tool msg get_inputs
+    step move
+    sleep 1
+    snapshot final_vt
+    wlr-randr --output Virtual-2 --off
+    sleep 2
+    snapshot blanked
+    wlr-randr --output Virtual-2 --on --pos 0,768 --scale 1.25
+    sleep 2
+    snapshot awakened
+    step awakened
+    if grep -q 'queue DRM frame' /wm.log; then exit 1; fi
+    jwm-tool msg quit
+    wait "$wm"
+    exit 0
+fi
 if $dual; then
     wlr-randr --output Virtual-2 --mode 1280x768
     sleep .8

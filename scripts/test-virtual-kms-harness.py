@@ -2,6 +2,7 @@
 """Exercise the virtual KMS evidence checks without a VM or display."""
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
 
 SPEC = importlib.util.spec_from_file_location("virtual_kms", Path(__file__).with_name("test-virtual-kms.py"))
@@ -89,6 +90,182 @@ class HotplugTests(unittest.TestCase):
         self.data["plugged"]["outputs"][1]["refresh_mhz"] = 74998
         with self.assertRaisesRegex(RuntimeError, "mode timing"):
             KMS.validate_hotplug(self.data)
+
+
+class RecoveryPixelTests(unittest.TestCase):
+    def test_wake_requires_real_pixels_on_both_virtual_consoles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for label in ("arranged", "awakened"):
+                for suffix, size in (("", KMS.PRIMARY), ("-second", (1280, 720))):
+                    frame = KMS.Image.new("RGB", size, KMS.BACKGROUND)
+                    if not suffix:
+                        frame.putpixel((120, 100), (255, 255, 255))
+                    frame.save(out / (label + suffix + ".png"))
+            KMS.validate_recovery_pixels(out)
+            for suffix, size in (("", KMS.PRIMARY), ("-second", (1280, 720))):
+                dest = out / ("awakened" + suffix + ".png")
+                KMS.Image.new("RGB", size).save(dest)
+                with self.assertRaisesRegex(RuntimeError, "desktop"):
+                    KMS.validate_recovery_pixels(out)
+                KMS.Image.new("RGB", size, KMS.BACKGROUND).save(dest)
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.data = {}
+        for label, state in (
+            ("initial", snapshot(100, 1, 1, 2)), ("arranged", snapshot(100, 2, 1, 2)),
+            ("unplugged", snapshot(100, 4, 1)), ("pre_vt", snapshot(100, 6, 1, 9)),
+            ("post_vt", snapshot(200, 2, 17, 18)), ("final_vt", snapshot(200, 3, 17, 18)),
+            ("blanked", snapshot(200, 4, 17, 20)), ("awakened", snapshot(200, 5, 17, 23)),
+        ):
+            monitors, vrr, delivery = [], [], []
+            for i, head in enumerate(state["outputs"]):
+                x, y, scale = (0, 0, 1.0)
+                if i:
+                    x, y, scale = (1024, 0, 1.0) if label == "initial" else (0, 768, 1.25)
+                w, h = (1280, 720) if i else KMS.PRIMARY
+                head.update(geometry=dict(x=x, y=y, width=w, height=h), scale=scale,
+                            hdr_capable=False, hdr_metadata=None,
+                            color_management=dict(selected_transfer_function="srgb"),
+                            vrr=dict(supported=False, current_enabled=False))
+                head["refresh_rate_hz"] = head["refresh_mhz"] / 1000
+                monitors.append(dict(name=head["name"], x=x, y=y, w=w, h=h))
+                vrr.append(dict(output=head["name"], enabled=False))
+                last = dict(hdr_metadata_active=False, colorspace_signal="default_sdr",
+                            target_transfer_function="srgb")
+                delivery.append(dict(output_name=head["name"], participating=True, last_success=last))
+            state["metrics"] = dict(vrr_active=False, input_latency_measurement="wayland_pointer_to_render_end",
+                                    input_latency_samples=int(label == "final_vt"),
+                                    input_latency_p50_ms=3, input_latency_p95_ms=3, input_latency_p99_ms=3)
+            state["render_decisions"] = dict(vrr=dict(active=False, outputs=vrr[::-1]))
+            state["hdr"] = dict(capable_output_count=0)
+            state["color_delivery"] = dict(outputs=delivery[::-1])
+            if label == "blanked":
+                state["outputs"].pop()
+                monitors.pop()
+                delivery[1].update(participating=False, last_success=None)
+            if label == "awakened":
+                state["presentation_timing"]["outputs"][1]["flips"].update(queued=3, completed=3)
+            self.data[label] = dict(wayland_status=state)
+            self.data["monitors_" + label] = dict(success=True, data=monitors[::-1])
+        for label, ident in (("arranged", 1), ("final_vt", 1), ("blanked", 2), ("awakened", 3)):
+            disabled = label == "blanked"
+            heads = [dict(name="Virtual-1", enabled=True), dict(name="Virtual-2", enabled=not disabled)]
+            tx = dict(id=ident, success=True, failed_outputs=[], rollback_attempted=False, outputs_after=heads)
+            self.data[label]["wayland_status"]["output_management"] = dict(
+                last_transaction=tx, soft_disabled_outputs=["Virtual-2"] if disabled else [])
+        for label in ("before_vt_inputs", "after_vt_inputs"):
+            runtime = dict(active=True, devices=[dict(identifier="keyboard")])
+            self.data[label] = dict(success=True, data=dict(runtime=runtime))
+        paused = dict(provider="libinput", state="suspended", session_active=False, operational=False)
+        self.data["paused_gesture"] = dict(success=True, data=dict(runtime=paused))
+
+    def test_vertical_layout_and_scale_survive_hotplug_and_vt(self):
+        self.assertTrue(KMS.validate_recovery(self.data.__getitem__)["passed"])
+        self.data["pre_vt"]["wayland_status"]["outputs"][1]["scale"] = 1.0
+        with self.assertRaisesRegex(RuntimeError, "pre_vt lost layout"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_monitor_and_scanout_must_agree_after_return(self):
+        self.data["monitors_post_vt"]["data"][0]["y"] = 0
+        with self.assertRaisesRegex(RuntimeError, "post_vt lost layout"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_blanking_is_not_a_connector_removal(self):
+        self.data["blanked"]["wayland_status"]["presentation_timing"]["outputs"].pop()
+        with self.assertRaisesRegex(RuntimeError, "blanked policy and presentation"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_blanked_output_cannot_participate_or_stay_in_the_wm(self):
+        row = self.data["blanked"]["wayland_status"]["color_delivery"]["outputs"][0]
+        row["participating"] = True
+        with self.assertRaisesRegex(RuntimeError, "inactive output"):
+            KMS.validate_recovery(self.data.__getitem__)
+        row["participating"] = False
+        self.data["monitors_blanked"] = self.data["monitors_final_vt"]
+        with self.assertRaisesRegex(RuntimeError, "blanked stale WM"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_secondary_must_stop_then_present_a_new_frame(self):
+        for label, count in (("blanked", 3), ("awakened", 2)):
+            flips = self.data[label]["wayland_status"]["presentation_timing"]["outputs"][1]["flips"]
+            old = flips["completed"]
+            flips.update(queued=count, completed=count)
+            with self.subTest(label=label), self.assertRaisesRegex(RuntimeError, "secondary presented"):
+                KMS.validate_recovery(self.data.__getitem__)
+            flips.update(queued=old, completed=old)
+
+    def test_power_change_requires_new_transaction_and_secondary_lifetime(self):
+        wake = self.data["awakened"]["wayland_status"]
+        wake["output_management"]["last_transaction"]["id"] = 2
+        with self.assertRaisesRegex(RuntimeError, "reused power transaction"):
+            KMS.validate_recovery(self.data.__getitem__)
+        wake["output_management"]["last_transaction"]["id"] = 3
+        wake["presentation_timing"]["outputs"][1]["output_generation"] = 18
+        with self.assertRaisesRegex(RuntimeError, "stale secondary power generation"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_recovery_needs_fresh_pointer_evidence_after_resume(self):
+        self.data["final_vt"]["wayland_status"]["metrics"]["input_latency_samples"] = 0
+        with self.assertRaisesRegex(RuntimeError, "fresh compositor sample"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_recovery_rejects_a_recycled_generation_even_from_a_retired_head(self):
+        for label in ("post_vt", "final_vt"):
+            rows = self.data[label]["wayland_status"]["presentation_timing"]["outputs"]
+            rows[1]["output_generation"] = 2
+        with self.assertRaisesRegex(RuntimeError, "VT recycled"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_recovery_rejects_a_failed_monitor_query_with_stale_geometry(self):
+        self.data["monitors_final_vt"]["success"] = False
+        with self.assertRaisesRegex(RuntimeError, "monitor query failed"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_recovery_rejects_a_rolled_back_layout(self):
+        tx = self.data["arranged"]["wayland_status"]["output_management"]["last_transaction"]
+        tx["rollback_attempted"] = True
+        with self.assertRaisesRegex(RuntimeError, "layout transaction failed"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_same_dimensions_and_consistent_timing_cannot_hide_a_mode_change(self):
+        state = self.data["post_vt"]["wayland_status"]
+        state["outputs"][1].update(refresh_mhz=60000, refresh_rate_hz=60)
+        state["presentation_timing"]["outputs"][1]["refresh_interval_ms"] = 1e6 / 60000
+        with self.assertRaisesRegex(RuntimeError, "changed refresh"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_vrr_metrics_and_render_decisions_must_agree_with_the_heads(self):
+        state = self.data["final_vt"]["wayland_status"]
+        vrr = state["render_decisions"]["vrr"]
+        for row, key in ((state["metrics"], "vrr_active"), (vrr, "active"), (vrr["outputs"][0], "enabled")):
+            row[key] = True
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "fixed-rate VRR"):
+                KMS.validate_recovery(self.data.__getitem__)
+            row[key] = False
+
+    def test_sdr_needs_an_actual_confirmed_delivery_on_each_head(self):
+        row = self.data["post_vt"]["wayland_status"]["color_delivery"]["outputs"][0]
+        for key, value in (("hdr_metadata_active", True), ("colorspace_signal", "bt2020_rgb"),
+                           ("target_transfer_function", "pq")):
+            old = row["last_success"][key]
+            row["last_success"][key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "unconfirmed SDR"):
+                KMS.validate_recovery(self.data.__getitem__)
+            row["last_success"][key] = old
+        row["last_success"] = None
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed SDR"):
+            KMS.validate_recovery(self.data.__getitem__)
+
+    def test_fixed_rate_sdr_cannot_claim_vrr_or_hdr(self):
+        head = self.data["final_vt"]["wayland_status"]["outputs"][0]
+        for row, key in ((head, "hdr_capable"), (head["vrr"], "current_enabled")):
+            row[key] = True
+            with self.assertRaisesRegex(RuntimeError, "incorrectly advertised"):
+                KMS.validate_recovery(self.data.__getitem__)
+            row[key] = False
 
 
 class PresentationTests(unittest.TestCase):
