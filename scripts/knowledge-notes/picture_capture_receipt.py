@@ -318,6 +318,23 @@ def exact_picture_reader_window(prior, current, expected_pid, owner, *, snapshot
     return str(normal[0]["window"])
 
 
+
+def exact_original_picture(nodes, expected_pid, atspi):
+    """Select the unique showing IMAGE with the exact original-image alt text.
+
+    GTK exposes Picture.alternative-text as an accessible description on
+    some versions, not its name. The role, ownership and exact text all
+    matter; unrelated image icons or labels cannot satisfy the pixel gate.
+    """
+    matching = [node for node in nodes
+                if node.get_role() == atspi.Role.IMAGE
+                and node.get_state_set().contains(atspi.StateType.SHOWING)
+                and (node.get_name() == "原图" or node.get_description() == "原图")]
+    if len(matching) != 1 or matching[0].get_process_id() != expected_pid:
+        return None, len(matching)
+    return matching[0], 1
+
+
 def picture_accessible_snapshot(app, prior, expected_pid, walk, atspi, picture_path):
     """Bounded post-timeout receipt of only the fixed expected reader labels."""
     import time

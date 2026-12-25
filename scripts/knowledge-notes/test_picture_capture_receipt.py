@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from picture_capture_receipt import (
     inspect_picture_launch, source_version, verify_picture_row, quadrant_witness,
-    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window,
+    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture,
 )
 
 
@@ -272,6 +272,36 @@ class PictureReceipt(unittest.TestCase):
         self.assertIsNone(select({**single, "windows": [menu]}, windows=prior | {"2097312"}))
         self.assertIsNone(select({**single, "windows": [{**row, "owner_matches": False}]},
                                  windows=prior | {"2097300"}))
+
+    def test_original_picture_requires_exact_alt_text_role_and_unique_owner(self):
+        from types import SimpleNamespace
+        atspi = SimpleNamespace(Role=SimpleNamespace(IMAGE=1), StateType=SimpleNamespace(SHOWING=2))
+
+        class Node:
+            def __init__(self, name="", description="", *, role=1, pid=42, showing=True):
+                self.name, self.description, self.role = name, description, role
+                self.pid, self.showing = pid, showing
+            def get_name(self): return self.name
+            def get_description(self): return self.description
+            def get_role(self): return self.role
+            def get_process_id(self): return self.pid
+            def get_state_set(self): return SimpleNamespace(contains=lambda _: self.showing)
+
+        # Both actual failure artifacts record eight showing IMAGE roles but
+        # only one with description 原图 and zero with name 原图.
+        description = Node(description="原图")
+        unrelated = [Node(description=f"icon {i}") for i in range(7)]
+        self.assertEqual(exact_original_picture(unrelated + [description], 42, atspi), (description, 1))
+        named = Node(name="原图")
+        self.assertEqual(exact_original_picture([named], 42, atspi), (named, 1))
+        both = Node(name="原图", description="原图")
+        self.assertEqual(exact_original_picture([both], 42, atspi), (both, 1))
+        self.assertEqual(exact_original_picture([description, named], 42, atspi), (None, 2))
+        self.assertEqual(exact_original_picture([description, Node(description="原图", pid=7)], 42, atspi), (None, 2))
+        for node in [Node(name="原图", role=9), Node(description="原图备份"),
+                     Node(name="原图", showing=False), Node(description="原图", pid=7)]:
+            self.assertIsNone(exact_original_picture([node], 42, atspi)[0])
+        self.assertEqual(exact_original_picture(unrelated, 42, atspi), (None, 0))
 
     def test_failure_accessible_receipt_distinguishes_new_frames_and_popups(self):
         from types import SimpleNamespace

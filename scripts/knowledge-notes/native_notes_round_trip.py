@@ -27,7 +27,7 @@ from video_capture_receipt import captured_note_uri, inspect_capture_launch
 from picture_capture_receipt import (
     inspect_picture_launch, picture_rows, sample_picture, source_version,
     verify_picture_row, video_caret_left_count, picker_snapshot, capture_owned_picker_failure,
-    picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window,
+    picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture,
 )
 from video_launch_receipt import (
     PrerollEvidence, inspect_launch, verify_fresh_player, verify_player_state, verify_selected_tracks,
@@ -1215,12 +1215,11 @@ def main():
                             if not all(sample["labels"].values()):
                                 return None
                             sample["stage"] = "image"
-                            pictures = [n for n in traverse(fresh[0]) if n.get_name() == "原图"
-                                        and n.get_state_set().contains(Atspi.StateType.SHOWING)]
-                            sample["image_count"] = len(pictures)
-                            if len(pictures) != 1 or pictures[0].get_component_iface() is None:
+                            picture, count = exact_original_picture(traverse(fresh[0]), files.pid, Atspi)
+                            sample["image_count"] = count
+                            if picture is None or picture.get_component_iface() is None:
                                 return None
-                            bounds = pictures[0].get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+                            bounds = picture.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
                             crop = (bounds.x, bounds.y, bounds.x+bounds.width, bounds.y+bounds.height)
                             sample["bounds"] = list(crop)
                             sample["stage"] = "pixels"
