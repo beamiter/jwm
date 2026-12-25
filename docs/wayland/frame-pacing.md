@@ -61,7 +61,12 @@ including when outputs finish in a different order from submission.
 Session lock, recording, capture readback, the managed color path, HDR,
 pending color or VRR transitions, uncertain state and recovery restore the
 shared barrier. Page-flip events wake the loop, with a watchdog for missing
-events. Unqueued animation work uses a timer derived from the active mode.
+events. When animation work remains and an output is ready, the fallback
+timer uses the fastest ready output's period. At 240 Hz, an update taking
+2 ms leaves about 2.17 ms until the next tick. Late timer dispatches keep
+the original cadence and skip missed ticks. Input and flips can wake the
+loop earlier. The timer disarms when idle or blocked on a shared barrier.
+
 An output waiting to retry a local buffer or submission failure has its
 own deadline, even when multiple connectors share the primary GPU. For
 example, while a 240 Hz output waits for a new buffer, a healthy 144 Hz
@@ -117,6 +122,12 @@ explicit command. Reissuing the same command can trigger a new read on a
 static desktop. Reversing an unverified toggle still requires a synchronous
 flip even if the new target matches the last observed value.
 
+An accepted HDR or CRTC color update invalidates the previous VRR
+confirmation. At its matching flip JWM reads `VRR_ENABLED` again. A driver
+can change that bit even when the requested policy stays the same. A
+failed read preserves the previous observation and schedules at most one
+extra synchronous frame. A conflicting read is exposed as a mismatch.
+
 During [layout edits](../output-layout.md#fixed-rate-outputs-and-wlr-randr),
 wlr-randr can echo a confirmed explicit override if the head remains in
 the same mode. Apply rechecks both these echoes and fixed-rate disabled
@@ -169,6 +180,27 @@ These are separate observations.
    accrues between confirmed events, excluding open and uncertain intervals.
    Totals sum output time and can exceed wall time. Multiple different direct
    clients have no single aggregate window id.
+
+A secondary GPU can scan out the same opaque fullscreen DMA-BUF when
+the head is in stable SDR, the buffer has an explicit layout and matches
+the mode size, and the receiving GBM device and KMS plane accept it.
+With `JWM_DMABUF=1`, the renderer can verify an unreported linear RGB
+layout using an actual EGL image and complete 2D framebuffer. An explicit
+external-only restriction still wins. An implicit layout, a pending writer
+on any plane or an unsignaled acquire point prevents cross-device scanout.
+The synchronization check applies to each attachment, including a reused
+buffer. Set `JWM_EXPLICIT_SYNC=1` to enable the explicit synchronization
+protocol on a supported render device. Each explicit attachment keeps its
+own release point until its last reader retires. If event registration
+fails, JWM keeps the transaction blocked and polls the acquire point with
+backoff. A lost flip keeps both buffers pinned until replacement or reset.
+See [output diagnostics](../output-layout.md) for the synchronization values.
+
+On first map, the compositor may have reserved presentation feedback
+before a fullscreen client takes over the primary plane. The direct flip
+can take that feedback only for the same live surface, commit, full output
+rectangle and output generation. The matching DRM completion still
+determines whether the client receives a presentation timestamp.
 
 An eligible head takes precedence over the compositor's whole-desktop size
 heuristic. For an eligible client that completed through composition,
@@ -234,7 +266,7 @@ one output. A refusal followed by a normal flip never satisfies that check.
 | Observation | Interpretation |
 | --- | --- |
 | `async_flip_disabled` | User opt-in is off. |
-| `submission_cannot_request_async_flip` | Legacy KMS or a cross-device frame that must be composited. |
+| `submission_cannot_request_async_flip` | Legacy KMS or any cross-device output, including direct client scanout. |
 | `driver_cannot_flip_async` | The local atomic driver lacks async flip support. |
 | `no_client_asked_to_tear` or `no_matching_primary` | No committed hint on the covering client, or no matching primary after plane assignment. |
 | `composited_frame_required`, `color_delivery_retry_pending`, `vrr_change_pending`, `modeset_commit_pending`, `plane_state_changed` | This frame needs a normal submission. |

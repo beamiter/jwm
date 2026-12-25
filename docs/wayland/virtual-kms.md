@@ -110,6 +110,12 @@ must use local buffers. The secondary must scan out on `card1` using
 PRIME import or a CPU copy from `card0` and report the HDR refusal
 `scanout_chain_cross_device`.
 
+Each active secondary must also report the matching `scanout_sync`.
+For a composited PRIME frame, expect `in_fence_fd` or `render_complete`.
+For a copied frame, expect `cpu_copy`. These desktop fixtures have no
+direct client, so client acquire signals fail validation. A dark output
+must drop the synchronization field along with its framebuffer details.
+
 The same mixed-mode, fractional-scale and input checks apply. While the
 secondary is disabled, the guest moves the pointer on the primary. Only
 the primary completion counter may advance. Both cards must retain their

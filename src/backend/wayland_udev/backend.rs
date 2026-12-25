@@ -6991,7 +6991,7 @@ impl Backend for UdevBackend {
             // A recovery completion or a power-on requests the redraw.
             // A parked output does not need a zero-time renderer retry.
             self.deferred_fbo_presentation =
-                deferred.and_then(|prepared| prepared.defer(&self.state, false));
+                deferred.and_then(|prepared| prepared.defer(&self.state, None));
         }
         if let Some(kms) = &self.kms {
             kms.borrow_mut().set_fbo_presentation(None);
@@ -7826,7 +7826,7 @@ impl Backend for UdevBackend {
                                 candidate.window, candidate.token, candidate.rect);
                         }
                         self.deferred_fbo_presentation =
-                            prepared.defer(&self.state, output.is_some());
+                            prepared.defer(&self.state, output);
                         None
                     }
                 });
@@ -7948,6 +7948,7 @@ impl Backend for UdevBackend {
         let mut readiness_parked = false;
         let mut inactive_ipc_source = None;
         let mut was_active = true;
+        let mut animation_clock = kms::AnimationClock::default();
 
         // Initialize compositor from config if KMS is ready and compositor not yet created.
         if self.kms.is_some() && self.compositor.is_none() {
@@ -8171,6 +8172,7 @@ impl Backend for UdevBackend {
             // accept a new frame. This prevents the GPU from doing expensive
             // rendering that will be discarded because the previous page-flip
             // hasn't completed yet.
+            let frame_started = Instant::now();
             let pacing = self.presentation_pacing();
             let can_present = session_active && pacing.can_update;
             let resume_only = session_active && !can_present && pacing.can_resume;
@@ -8345,6 +8347,7 @@ impl Backend for UdevBackend {
                         std::mem::take(&mut self.cursor_motion),
                         primary_repaint,
                         self.compositor.as_ref(),
+                        &mut self.deferred_fbo_presentation,
                         self.compositor_desired
                             .needs_lock_shield(self.compositor.is_some()),
                     );
@@ -8392,7 +8395,7 @@ impl Backend for UdevBackend {
 
             // Determine the nearest calloop wakeup:
             // - Zero-poll for queued Wayland events that need draining
-            // - One refresh interval for unqueued animation/render work
+            // - Remaining time in the refresh interval for unqueued work
             // - Handler deadlines for periodic work such as config polling
             // - Block otherwise (a backend event will wake us)
             // Recheck after submission. If blocked, the DRM fd or watchdog
@@ -8456,7 +8459,11 @@ impl Backend for UdevBackend {
             let timeout = event_loop_timeout(
                 has_pending_events,
                 poll_session_activation,
-                render_work_pending.then_some(pacing.retry),
+                animation_clock.next_wakeup(
+                    render_work_pending.then_some(pacing.retry),
+                    frame_started,
+                    Instant::now(),
+                ),
                 handler_wakeup,
                 compositor_wakeup,
                 frame_watchdog_wakeup,
@@ -9809,6 +9816,27 @@ mod udev_backend_selection_tests {
             ),
             Some(Duration::from_micros(4166)),
             "normal render cadence may wake the loop sooner"
+        );
+    }
+
+    #[test]
+    fn animation_timer_never_postpones_input_or_a_nearer_output_deadline() {
+        let mut clock = kms::AnimationClock::default();
+        let start = Instant::now();
+        let render = clock.next_wakeup(
+            Some(Duration::from_nanos(4_166_666)),
+            start,
+            start + Duration::from_millis(2),
+        );
+        assert_eq!(render, Some(Duration::from_nanos(2_166_666)));
+        let earlier = Some(Duration::from_micros(300));
+        assert_eq!(
+            event_loop_timeout(true, false, render, None, None, earlier),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            event_loop_timeout(false, false, render, None, None, earlier),
+            earlier
         );
     }
 

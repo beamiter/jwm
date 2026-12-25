@@ -50,7 +50,12 @@ It tests the memory layouts shared by the renderer and the primary plane
 individually, including linear buffers where available. A successful PRIME
 import lets the secondary card scan out the compositor's DMA-BUF without a
 CPU copy. JWM passes the render fence to KMS where possible and waits for
-the renderer when no usable fence descriptor is available.
+the renderer when no usable fence descriptor is available. If a driver
+refuses a PRIME frame with a native input fence, JWM can retry that head
+with a render wait before counting storage failures. A previously working
+fence keeps precedence when a color or VRR change was also requested.
+Waiting is local to the affected compositor, but a blocking renderer wait
+can still delay the event loop.
 
 If every PRIME configuration fails at setup, JWM tries a 10-bit and then
 an 8-bit scanout-local buffer. It can use a linear GBM buffer or allocate
@@ -69,8 +74,8 @@ error or a rejected VRR or color transition interrupts this count. Other
 heads keep their own scanout paths and presentation schedules.
 
 In the Wayland status report, each `presentation_timing.outputs[]` entry
-lists `render_device` and `scanout_device`. For a confirmed compositor
-framebuffer it also reports the following fields.
+lists `render_device` and `scanout_device`. Confirmed compositor buffers
+and cross-device client primaries can also report the following fields.
 
 | Field | Meaning |
 | --- | --- |
@@ -78,12 +83,24 @@ framebuffer it also reports the following fields.
 | `scanout_fourcc` | DRM format of the framebuffer, such as `XR24` or `XR30`, after opaque substitution |
 | `scanout_modifier` | Explicit DRM layout modifier, including 0 for linear. Implicit layouts omit the field |
 
-Direct client scanout and asynchronous page flips remain restricted to
-eligible outputs on the render card. The compositor storage fields are
-absent during direct client scanout and while the current framebuffer
-is unconfirmed, including after a VT handoff or power change. A confirmed
-10-bit import or completed 10-bit copy is one prerequisite for [secondary HDR](hdr.md#hdr-on-a-secondary-gpu).
-Use per-output completion counters and color delivery to check presentation.
+For a confirmed secondary framebuffer, `scanout_sync` identifies the
+synchronization used by that submission.
+
+| Value | Evidence |
+| --- | --- |
+| `in_fence_fd` | KMS accepted the compositor's native render fence |
+| `render_complete` | Rendering finished before submission |
+| `cpu_copy` | A synchronized copy finished on the receiving GPU's storage |
+| `client_implicit` | Every plane of the direct client's DMA-BUF was readable |
+| `client_acquire` | The explicit acquire point of this client attachment had signaled |
+
+A `prime` row can describe the desktop or a fullscreen client. Check
+`direct_scanout.kms_outputs[].active` on the same output and look for
+the client synchronization value. A client buffer cannot certify the
+compositor's [10-bit HDR path](hdr.md#hdr-on-a-secondary-gpu). The buffer
+fields are absent on a local client primary and while the framebuffer is
+unconfirmed, including after VT handoff or a power change. Async flips
+stay restricted to the render card.
 
 Where available, Wayland clients receive the panel's EDID manufacturer,
 model and serial through output management. JWM uses the monitor name and

@@ -838,6 +838,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                     fence: config
                         .sync
                         .as_ref()
+                        .filter(|_| supports_fencing)
                         .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd())),
                 }),
             })
@@ -1094,6 +1095,8 @@ where
 
     current_frame: CompositorFrameState<A, F>,
     pending_frame: Option<PendingFrame<A, F, U>>,
+    // An event was lost. KMS may still be reading either side of this flip.
+    held_for_reset: Option<Box<CompositorFrameState<A, F>>>,
     queued_frame: Option<QueuedFrame<A, F, U>>,
     next_frame: Option<PreparedFrame<A, F>>,
 
@@ -1292,6 +1295,7 @@ where
                         signaled_fence,
                         current_frame,
                         pending_frame: None,
+                        held_for_reset: None,
                         queued_frame: None,
                         next_frame: None,
                         swapchain,
@@ -1474,6 +1478,7 @@ where
             signaled_fence,
             current_frame,
             pending_frame: None,
+            held_for_reset: None,
             queued_frame: None,
             next_frame: None,
             swapchain,
@@ -2640,9 +2645,46 @@ where
             }
         }
 
-        let flip = prepared_frame
+        let mut flip = prepared_frame
             .frame
             .commit(&self.surface, self.supports_fencing, false, false);
+
+        // Initial modesets and recovery barriers cannot use the queued
+        // frame retry path. A rejected input fence must not strand a CRTC
+        // before its first flip. Only retry a lone swapchain primary, with
+        // the same storage and a completed rendering sync point.
+        let refused = match &flip {
+            Err(DrmError::TestFailed(_)) => true,
+            Err(DrmError::Access(err)) => matches!(
+                err.source.raw_os_error(),
+                Some(libc::EINVAL | libc::ERANGE | libc::ENOSPC | libc::EOPNOTSUPP)
+            ),
+            _ => false,
+        };
+        let primary = self.surface.plane();
+        if self.supports_fencing
+            && refused
+            && prepared_frame
+                .frame
+                .planes
+                .iter()
+                .all(|(handle, plane)| *handle == primary || plane.config.is_none())
+            && let Some(plane) = prepared_frame.frame.plane_state(primary)
+            && !plane.skip
+            && let Some(config) = &plane.config
+            && matches!(config.buffer.buffer, ScanoutBuffer::Swapchain(_))
+            && let Some((sync, Some(_))) = &config.sync
+            && sync.wait().is_ok()
+        {
+            flip = prepared_frame.frame.commit(&self.surface, false, false, false);
+            if flip.is_ok() {
+                self.supports_fencing = false;
+                warn!(
+                    "CRTC {:?} accepted the blocking frame after a render wait",
+                    self.crtc()
+                );
+            }
+        }
 
         let res = self.handle_flip(&prepared_frame, flip);
 
@@ -2650,6 +2692,7 @@ where
             self.queued_frame = None;
             self.pending_frame = None;
             self.current_frame = prepared_frame.frame;
+            self.held_for_reset = None;
         }
 
         res
@@ -2768,6 +2811,26 @@ where
         flip.map_err(FrameError::DrmError)
     }
 
+    /// Discard the pending feedback while keeping the current and pending
+    /// buffers pinned. A missing event cannot authorize wl_buffer.release or
+    /// signaling the client's release point. Callers must complete a blocking
+    /// replacement, clear or reset the device before submitting another flip.
+    pub fn cancel_for_reset(&mut self) -> Option<U> {
+        let pending = self.pending_frame.take()?;
+        self.held_for_reset = Some(Box::new(pending.frame));
+        self.queued_frame = None;
+        self.next_frame = None;
+        self.reset_pending = true;
+        Some(pending.user_data)
+    }
+
+    /// Use renderer waits for future swapchain frames on this CRTC after
+    /// a driver rejected a native input fence. Call between submissions.
+    pub fn require_render_wait(&mut self) {
+        self.supports_fencing = false;
+        self.prepare_color_transition();
+    }
+
     /// Retire a completed blocking atomic commit whose presentation event
     /// could not be verified. The ioctl itself ordered the buffer exchange.
     /// Never do this for nonblocking page flips, legacy KMS or a successor
@@ -2787,6 +2850,7 @@ where
         }
         let pending = self.pending_frame.take()?;
         self.current_frame = pending.frame;
+        self.held_for_reset = None;
         Some(pending.user_data)
     }
 
@@ -2799,6 +2863,7 @@ where
     pub fn frame_submitted(&mut self) -> FrameResult<Option<U>, A, F> {
         if let Some(PendingFrame { mut frame, user_data, .. }) = self.pending_frame.take() {
             std::mem::swap(&mut frame, &mut self.current_frame);
+            self.held_for_reset = None;
             if self.queued_frame.is_some() {
                 self.submit(false)?;
             }
@@ -2959,6 +3024,16 @@ where
         let buffer = self.current_frame.plane_buffer(self.surface.plane())?;
         match (&buffer.buffer, &*buffer.fb.0) {
             (ScanoutBuffer::Swapchain(_), DrmFramebuffer::Exporter(fb)) => Some(fb),
+            _ => None,
+        }
+    }
+
+    /// Return the active primary plane's Wayland framebuffer. Never include
+    /// a prepared frame, a swapchain allocation or an unresolved flip.
+    pub fn current_client_framebuffer(&self) -> Option<&F::Framebuffer> {
+        let buffer = self.current_frame.plane_buffer(self.surface.plane())?;
+        match (&buffer.buffer, &*buffer.fb.0) {
+            (ScanoutBuffer::Wayland(_), DrmFramebuffer::Exporter(fb)) => Some(fb),
             _ => None,
         }
     }
@@ -4327,6 +4402,7 @@ where
             .iter_mut()
             .for_each(|(_, state)| *state = Default::default());
         self.pending_frame = None;
+        self.held_for_reset = None;
         self.queued_frame = None;
         self.next_frame = None;
 

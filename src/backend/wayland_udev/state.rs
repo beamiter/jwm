@@ -5797,16 +5797,59 @@ impl CompositorHandler for JwmWaylandState {
                     cached.pending().acquire_point.clone()
                 });
                 let Some(acquire) = acquire_point else { return };
+                // An explicit producer need not install an implicit fence.
+                // Keep its transaction ordered even if the eventfd cannot
+                // be registered. Removing the transaction could let a later
+                // commit apply the still-cached attachment.
+                let poll_acquire = || {
+                    use smithay::backend::renderer::sync::Fence;
+                    use smithay::wayland::compositor::{Blocker, BlockerState, add_blocker};
+                    use smithay::wayland::drm_syncobj::DrmSyncPoint;
+                    struct PollAcquire(DrmSyncPoint);
+                    impl Blocker for PollAcquire {
+                        fn state(&self) -> BlockerState {
+                            if self.0.is_signaled() {
+                                BlockerState::Released
+                            } else {
+                                BlockerState::Pending
+                            }
+                        }
+                    }
+                    if acquire.is_signaled() {
+                        return;
+                    }
+                    add_blocker(surface, PollAcquire(acquire.clone()));
+                    let weak = surface.downgrade();
+                    let point = acquire.clone();
+                    let mut delay = Duration::from_millis(4);
+                    let timer = Timer::from_duration(delay);
+                    let result = state.loop_handle.insert_source(timer, move |_, _, data| {
+                        let Some(client) = weak.upgrade().ok().and_then(|s| s.client()) else {
+                            return TimeoutAction::Drop;
+                        };
+                        if !point.is_signaled() {
+                            delay = (delay * 2).min(Duration::from_millis(100));
+                            return TimeoutAction::ToDuration(delay);
+                        }
+                        let dh = data.display_handle.clone();
+                        data.client_compositor_state(&client)
+                            .blocker_cleared(data, &dh);
+                        TimeoutAction::Drop
+                    });
+                    if result.is_err() {
+                        log::warn!("[drm_syncobj] no timer, keeping the acquire blocker");
+                    }
+                };
                 let (blocker, source) = match acquire.generate_blocker() {
                     Ok(pair) => pair,
                     Err(err) => {
-                        log::warn!(
-                            "[drm_syncobj] generate_blocker failed, falling back to implicit sync: {err}"
-                        );
+                        log::warn!("[drm_syncobj] polling after generate_blocker failed: {err}");
+                        poll_acquire();
                         return;
                     }
                 };
                 let Some(client) = surface.client() else {
+                    poll_acquire();
                     return;
                 };
                 let registered = state.loop_handle.insert_source(source, move |_, _, data| {
@@ -5816,7 +5859,8 @@ impl CompositorHandler for JwmWaylandState {
                     Ok(())
                 });
                 if registered.is_err() {
-                    log::warn!("[drm_syncobj] failed to register sync-point source with calloop");
+                    log::warn!("[drm_syncobj] polling after sync-point registration failed");
+                    poll_acquire();
                     return;
                 }
                 smithay::wayland::compositor::add_blocker(surface, blocker);

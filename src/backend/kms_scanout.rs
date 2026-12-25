@@ -14,12 +14,17 @@ use smithay::backend::{
         Framebuffer,
         compositor::{FrameError, RenderFrameError},
         exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter},
-        gbm::GbmFramebuffer,
+        gbm::{GbmFramebuffer, framebuffer_from_dmabuf},
     },
     renderer::sync::SyncPoint,
 };
 use smithay::reexports::drm::control::framebuffer;
+use smithay::wayland::dmabuf::get_dmabuf;
 use std::io;
+
+#[path = "kms_client.rs"]
+mod client;
+pub(super) use client::{client_blocker, probe_client_formats};
 
 #[path = "kms_prime.rs"]
 mod prime;
@@ -187,6 +192,7 @@ impl ScanoutExporter {
 pub(super) enum ScanoutFramebuffer {
     Local(GbmFramebuffer),
     Prime(RegisteredFramebuffer),
+    Client(GbmFramebuffer),
     Copy(Box<CopyFramebuffer>),
 }
 
@@ -225,7 +231,7 @@ impl ScanoutFramebuffer {
     pub(super) fn storage(&self) -> Storage {
         let path = match self {
             Self::Local(_) => ScanoutBufferPath::Local,
-            Self::Prime(_) => ScanoutBufferPath::Prime,
+            Self::Prime(_) | Self::Client(_) => ScanoutBufferPath::Prime,
             Self::Copy(_) => ScanoutBufferPath::CpuCopy,
         };
         Storage {
@@ -239,7 +245,7 @@ impl ScanoutFramebuffer {
 impl AsRef<framebuffer::Handle> for ScanoutFramebuffer {
     fn as_ref(&self) -> &framebuffer::Handle {
         match self {
-            Self::Local(fb) => fb.as_ref(),
+            Self::Local(fb) | Self::Client(fb) => fb.as_ref(),
             Self::Copy(copy) => &copy.fb.handle,
             Self::Prime(fb) => &fb.handle,
         }
@@ -249,7 +255,7 @@ impl AsRef<framebuffer::Handle> for ScanoutFramebuffer {
 impl Framebuffer for ScanoutFramebuffer {
     fn format(&self) -> Format {
         match self {
-            Self::Local(fb) => fb.format(),
+            Self::Local(fb) | Self::Client(fb) => fb.format(),
             Self::Copy(copy) => copy.fb.format,
             Self::Prime(fb) => fb.format,
         }
@@ -263,7 +269,13 @@ impl ExportFramebuffer<GbmBuffer> for ScanoutExporter {
     fn can_add_framebuffer(&self, buffer: &ExportBuffer<'_, GbmBuffer>) -> bool {
         match self {
             Self::Local(exporter) => exporter.can_add_framebuffer(buffer),
-            _ => matches!(buffer, ExportBuffer::Allocator(_)),
+            Self::Prime(gbm) | Self::Copy(gbm) => match buffer {
+                ExportBuffer::Allocator(_) => true,
+                ExportBuffer::Wayland(buffer) => {
+                    gbm.is_some()
+                        && get_dmabuf(buffer).is_ok_and(|image| client::can_register(image))
+                }
+            },
         }
     }
 
@@ -288,6 +300,25 @@ impl ExportFramebuffer<GbmBuffer> for ScanoutExporter {
         buffer: ExportBuffer<'_, GbmBuffer>,
         use_opaque: bool,
     ) -> io::Result<Option<Self::Framebuffer>> {
+        if let (Self::Prime(gbm) | Self::Copy(gbm), ExportBuffer::Wayland(buffer)) = (self, &buffer)
+        {
+            let Some(gbm) = gbm else { return Ok(None) };
+            let Ok(image) = get_dmabuf(buffer) else {
+                return Ok(None);
+            };
+            if !client::can_register(image) {
+                return Ok(None);
+            }
+            // GBM owns the receiver's GEM handles, including aliases with
+            // other BOs on this DRM file. Never close a client import via
+            // the private swapchain's transient PRIME handle path.
+            let fb = framebuffer_from_dmabuf(drm, gbm, image, use_opaque, false)
+                .map_err(io::Error::other)?;
+            if !client::layout_preserved(image.format(), fb.format(), use_opaque) {
+                return Ok(None);
+            }
+            return Ok(Some(ScanoutFramebuffer::Client(fb)));
+        }
         let gbm = match self {
             Self::Local(exporter) => {
                 return exporter

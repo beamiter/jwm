@@ -151,6 +151,41 @@ impl Pacing {
     }
 }
 
+/// Fallback for work that did not queue a flip on the clock-driving head.
+/// Never gates input, DRM events, or a deadline from another subsystem.
+#[derive(Default)]
+pub(crate) struct AnimationClock {
+    armed: Option<(Instant, Duration)>,
+}
+
+impl AnimationClock {
+    pub(crate) fn next_wakeup(
+        &mut self,
+        period: Option<Duration>,
+        started: Instant,
+        now: Instant,
+    ) -> Option<Duration> {
+        let previous = self.armed.take();
+        let period = period.filter(|p| !p.is_zero())?;
+        // Carry the phase through late timer dispatches. An earlier event
+        // already drove an update, so start a fresh period at that update.
+        let anchor = match previous {
+            Some((deadline, old)) if old == period && deadline <= started => deadline,
+            _ => started,
+        };
+        let elapsed = now.saturating_duration_since(anchor);
+        let wait = if elapsed < period {
+            period - elapsed
+        } else {
+            // Skip missed slots in one step. The period from pacing() is
+            // bounded by 50 ms, so the remainder always fits in u64.
+            period - Duration::from_nanos((elapsed.as_nanos() % period.as_nanos()) as u64)
+        };
+        self.armed = Some((now + wait, period));
+        Some(wait)
+    }
+}
+
 pub(super) fn pacing(heads: impl Iterator<Item = Head>, allow_mixed: bool) -> Pacing {
     let mut fastest_ready = None;
     let mut fastest_busy = None;
@@ -206,6 +241,90 @@ mod tests {
             stable: true,
             adaptive: false,
             retry_waiting: false,
+        }
+    }
+
+    #[test]
+    fn unqueued_frames_charge_render_time_and_do_not_accumulate_dispatch_jitter() {
+        let origin = Instant::now();
+        let adaptive = Head {
+            adaptive: true,
+            ..head(240, true)
+        };
+        for mhz in [59_940, 74_993, 144_000, 165_000, 239_760, 360_000] {
+            let ready = Head {
+                period: Duration::from_nanos(1_000_000_000_000 / mhz),
+                ..head(60, false)
+            };
+            let plan = pacing([adaptive, ready].into_iter(), true);
+            assert!(plan.can_update);
+            let mut clock = AnimationClock::default();
+            let mut start = origin;
+            for frame in 1..=1_000 {
+                let end = start + Duration::from_micros(500 + u64::from(frame % 4) * 500);
+                let wait = clock.next_wakeup(Some(plan.retry), start, end).unwrap();
+                assert!(wait > Duration::ZERO && wait < ready.period);
+                let deadline = origin + ready.period * frame;
+                assert_eq!(end + wait, deadline);
+                start = deadline + Duration::from_micros(u64::from(frame % 137));
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_update_skips_elapsed_slots_without_catch_up_polls() {
+        let start = Instant::now();
+        let period = head(240, false).period;
+        let mut clock = AnimationClock::default();
+        let end = start + period * 3;
+        assert_eq!(clock.next_wakeup(Some(period), start, end), Some(period));
+        let late = end + period * 1_000_000;
+        let elapsed = Duration::from_micros(700);
+        assert_eq!(
+            clock.next_wakeup(Some(period), late, late + elapsed),
+            Some(period - elapsed)
+        );
+    }
+
+    #[test]
+    fn earlier_events_mode_changes_and_shared_barriers_reset_the_fallback_timer() {
+        let mut clock = AnimationClock::default();
+        let now = Instant::now();
+        let fast = head(165, false);
+        let slow = head(60, true);
+        let plan = pacing([fast, slow].into_iter(), true);
+        let mut schedule = |plan: Pacing, busy: bool, start| {
+            clock.next_wakeup(
+                (busy && plan.can_update).then_some(plan.retry),
+                start,
+                start,
+            )
+        };
+        assert_eq!(schedule(plan, true, now), Some(fast.period));
+        let input = now + Duration::from_micros(300);
+        assert_eq!(schedule(plan, true, input), Some(fast.period));
+        assert_eq!(schedule(plan, false, input), None);
+        let after_idle = input + Duration::from_secs(7);
+        assert_eq!(schedule(plan, true, after_idle), Some(fast.period));
+        let changed = pacing([head(60, false)].into_iter(), true);
+        let modeset = after_idle + Duration::from_millis(9);
+        assert_eq!(schedule(changed, true, modeset), Some(slow.period));
+        for barrier in [
+            pacing([fast, slow].into_iter(), false),
+            pacing([head(165, true), slow].into_iter(), true),
+            pacing(
+                [
+                    fast,
+                    Head {
+                        stable: false,
+                        ..slow
+                    },
+                ]
+                .into_iter(),
+                true,
+            ),
+        ] {
+            assert_eq!(schedule(barrier, true, modeset), None);
         }
     }
 

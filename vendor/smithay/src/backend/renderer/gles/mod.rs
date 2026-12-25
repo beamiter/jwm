@@ -407,6 +407,7 @@ pub struct GlesRenderer {
     // caches
     buffers: Vec<GlesBuffer>,
     dmabuf_cache: HashMap<WeakDmabuf, GlesTexture>,
+    probed_linear_formats: Vec<Format>,
     vbos: [ffi::types::GLuint; 2],
     vertices: Vec<f32>,
     non_opaque_damage: Vec<Rectangle<i32, Physical>>,
@@ -748,6 +749,7 @@ impl GlesRenderer {
 
             buffers: Vec::new(),
             dmabuf_cache: std::collections::HashMap::new(),
+            probed_linear_formats: Vec::new(),
             vertices: Vec::with_capacity(6 * 16),
             non_opaque_damage: Vec::with_capacity(16),
             opaque_damage: Vec::with_capacity(16),
@@ -1288,7 +1290,8 @@ impl ImportDma for GlesRenderer {
         }
 
         self.existing_dmabuf_texture(buffer)?.map(Ok).unwrap_or_else(|| {
-            let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format());
+            let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format())
+                && !self.probed_linear_formats.contains(&buffer.format());
             let image = self
                 .egl
                 .display()
@@ -1325,11 +1328,19 @@ impl ImportDma for GlesRenderer {
     }
 
     fn dmabuf_formats(&self) -> FormatSet {
-        self.egl.dmabuf_texture_formats().clone()
+        if self.probed_linear_formats.is_empty() {
+            return self.egl.dmabuf_texture_formats().clone();
+        }
+        self.egl
+            .dmabuf_texture_formats()
+            .iter()
+            .chain(&self.probed_linear_formats)
+            .copied()
+            .collect()
     }
 
     fn has_dmabuf_format(&self, format: Format) -> bool {
-        self.egl.dmabuf_texture_formats().contains(&format)
+        self.egl.dmabuf_texture_formats().contains(&format) || self.probed_linear_formats.contains(&format)
     }
 }
 
@@ -1337,6 +1348,43 @@ impl ImportDma for GlesRenderer {
 impl ImportDmaWl for GlesRenderer {}
 
 impl GlesRenderer {
+    /// Probe an explicitly linear, freshly allocated RGB sample before
+    /// advertising it to clients. Some drivers report only implicit layouts.
+    /// Never override an external-only texture format reported by EGL.
+    pub fn probe_linear_dmabuf(&mut self, sample: &Dmabuf) -> bool {
+        use crate::backend::allocator::Modifier;
+
+        let format = sample.format();
+        if format.modifier != Modifier::Linear
+            || sample.num_planes() != 1
+            || !sample.flags().is_empty()
+            || self.has_dmabuf_format(format)
+            || !self.egl.dmabuf_render_formats().contains(&Format {
+                code: format.code,
+                modifier: Modifier::Invalid,
+            })
+        {
+            return false;
+        }
+
+        // Use the same EGL image creation and texture target as future
+        // imports. Require a complete 2D framebuffer, not just an image.
+        self.probed_linear_formats.push(format);
+        let accepted = self
+            .import_dmabuf(sample, None)
+            .is_ok_and(|texture| self.bind_texture(&texture).is_ok());
+        self.dmabuf_cache.remove(&sample.weak());
+        if !accepted {
+            self.probed_linear_formats.pop();
+        }
+        accepted
+    }
+
+    /// Extra linear layouts proven for client import on this renderer.
+    pub fn probed_linear_formats(&self) -> &[Format] {
+        &self.probed_linear_formats
+    }
+
     #[profiling::function]
     fn existing_dmabuf_texture(&self, buffer: &Dmabuf) -> Result<Option<GlesTexture>, GlesError> {
         let Some(texture) = self.dmabuf_cache.get(&buffer.weak()) else {

@@ -959,9 +959,12 @@ fn get_dmabuf_formats(
             }
         };
 
-        if num != 0 {
-            let mut mods: Vec<u64> = Vec::with_capacity(num as usize);
-            let mut external: Vec<ffi::egl::types::EGLBoolean> = Vec::with_capacity(num as usize);
+        if num > 0 {
+            // Some drivers return success but leave external_only untouched.
+            // An unwritten entry proves neither renderability nor an explicit
+            // external-only restriction. Let the renderer probe linear RGB.
+            let mut mods = vec![u64::MAX; num as usize];
+            let mut external = vec![ffi::egl::types::EGLBoolean::MAX; num as usize];
 
             wrap_egl_call_bool(|| unsafe {
                 ffi::egl::QueryDmaBufModifiersEXT(
@@ -974,12 +977,10 @@ fn get_dmabuf_formats(
                 )
             })?;
 
-            unsafe {
-                mods.set_len(num as usize);
-                external.set_len(num as usize);
-            }
-
-            for (modifier, external_only) in mods.into_iter().zip(external) {
+            for (modifier, external_only) in mods.into_iter().zip(external).take(num.max(0) as usize) {
+                if modifier == u64::MAX || !matches!(external_only, 0 | 1) {
+                    continue;
+                }
                 let format = DrmFormat {
                     code: fourcc,
                     modifier: Modifier::from(modifier),

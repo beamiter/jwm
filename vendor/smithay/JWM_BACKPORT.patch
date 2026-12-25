@@ -68,7 +68,7 @@ index c1ffc8d..5dfb277 100644
                      .age
                      .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |age| {
 diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
-index 3f471cf..e9e54db 100644
+index 3f471cf..195a57d 100644
 --- a/src/backend/drm/compositor/mod.rs
 +++ b/src/backend/drm/compositor/mod.rs
 @@ -175,7 +175,7 @@ use crate::{
@@ -123,7 +123,15 @@ index 3f471cf..e9e54db 100644
          )
      }
  
-@@ -944,6 +964,7 @@ impl From<&PlaneInfo> for PlaneAssignment {
+@@ -818,6 +838,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+                     fence: config
+                         .sync
+                         .as_ref()
++                        .filter(|_| supports_fencing)
+                         .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd())),
+                 }),
+             })
+@@ -944,6 +965,7 @@ impl From<&PlaneInfo> for PlaneAssignment {
  struct PendingFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
      frame: CompositorFrameState<A, F>,
      user_data: U,
@@ -131,7 +139,7 @@ index 3f471cf..e9e54db 100644
  }
  
  impl<A, F, U> std::fmt::Debug for PendingFrame<A, F, U>
-@@ -965,6 +986,7 @@ where
+@@ -965,6 +987,7 @@ where
  struct QueuedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
      prepared_frame: PreparedFrame<A, F>,
      user_data: U,
@@ -139,7 +147,7 @@ index 3f471cf..e9e54db 100644
  }
  
  impl<A, F, U> std::fmt::Debug for QueuedFrame<A, F, U>
-@@ -989,6 +1011,10 @@ enum PreparedFrameKind {
+@@ -989,6 +1012,10 @@ enum PreparedFrameKind {
      Partial,
  }
  
@@ -150,7 +158,16 @@ index 3f471cf..e9e54db 100644
  struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> {
      frame: CompositorFrameState<A, F>,
      kind: PreparedFrameKind,
-@@ -1205,7 +1231,22 @@ where
+@@ -1068,6 +1095,8 @@ where
+ 
+     current_frame: CompositorFrameState<A, F>,
+     pending_frame: Option<PendingFrame<A, F, U>>,
++    // An event was lost. KMS may still be reading either side of this flip.
++    held_for_reset: Option<Box<CompositorFrameState<A, F>>>,
+     queued_frame: Option<QueuedFrame<A, F, U>>,
+     next_frame: Option<PreparedFrame<A, F>>,
+ 
+@@ -1205,7 +1234,22 @@ where
              && plane_has_property(&*surface, surface.plane(), "IN_FENCE_FD")?
              && !(is_nvidia && nvidia_drm_version().unwrap_or((0, 0, 0)) < (560, 35, 3));
  
@@ -174,7 +191,15 @@ index 3f471cf..e9e54db 100644
              debug!("Testing color format: {}", format);
              match Self::find_supported_format(
                  surface.clone(),
-@@ -1280,7 +1321,7 @@ where
+@@ -1251,6 +1295,7 @@ where
+                         signaled_fence,
+                         current_frame,
+                         pending_frame: None,
++                        held_for_reset: None,
+                         queued_frame: None,
+                         next_frame: None,
+                         swapchain,
+@@ -1280,7 +1325,7 @@ where
                  }
              }
          }
@@ -183,7 +208,15 @@ index 3f471cf..e9e54db 100644
      }
  
      /// Initialize a new [`DrmCompositor`] with a pre-selected format.
-@@ -1495,6 +1536,43 @@ where
+@@ -1433,6 +1478,7 @@ where
+             signaled_fence,
+             current_frame,
+             pending_frame: None,
++            held_for_reset: None,
+             queued_frame: None,
+             next_frame: None,
+             swapchain,
+@@ -1495,6 +1541,43 @@ where
              return Err((allocator, FrameError::NoSupportedPlaneFormat));
          }
  
@@ -227,7 +260,7 @@ index 3f471cf..e9e54db 100644
          let mode = drm.pending_mode();
  
          let mut swapchain: Swapchain<A> = Swapchain::new(
-@@ -1518,7 +1596,6 @@ where
+@@ -1518,7 +1601,6 @@ where
              }
          };
  
@@ -235,7 +268,7 @@ index 3f471cf..e9e54db 100644
          let fb_buffer = match framebuffer_exporter.add_framebuffer(
              drm.device_fd(),
              ExportBuffer::Allocator(&buffer),
-@@ -1631,38 +1708,28 @@ where
+@@ -1631,38 +1713,28 @@ where
              return Err((allocator, FrameError::NoSupportedRendererFormat));
          }
  
@@ -293,7 +326,7 @@ index 3f471cf..e9e54db 100644
  
          let (swapchain, use_opaque) = Self::test_format(
              &drm,
-@@ -2288,6 +2355,21 @@ where
+@@ -2288,6 +2360,21 @@ where
                      let primary_plane_state = next_frame_state.plane_state_mut(self.surface.plane()).unwrap();
                      let config = primary_plane_state.config.as_mut().unwrap();
  
@@ -315,7 +348,7 @@ index 3f471cf..e9e54db 100644
                      if !had_direct_scan_out {
                          if let Some(render_damage) = render_output_result.damage {
                              trace!("rendering damage: {:?}", render_damage);
-@@ -2313,7 +2395,7 @@ where
+@@ -2313,7 +2400,7 @@ where
                              )
                              .ok()
                              .flatten();
@@ -324,7 +357,7 @@ index 3f471cf..e9e54db 100644
                          } else {
                              trace!("skipping primary plane, no damage");
  
-@@ -2334,7 +2416,7 @@ where
+@@ -2334,7 +2421,7 @@ where
                                  &output_geometry.size.to_logical(1),
                              )]);
  
@@ -333,7 +366,7 @@ index 3f471cf..e9e54db 100644
                      }
                  }
                  Err(err) => {
-@@ -2351,10 +2433,22 @@ where
+@@ -2351,10 +2438,22 @@ where
              let _ = renderer.cleanup_texture_cache();
          }
  
@@ -358,7 +391,7 @@ index 3f471cf..e9e54db 100644
                  (
                      config.buffer.clone(),
                      config
-@@ -2408,7 +2502,7 @@ where
+@@ -2408,7 +2507,7 @@ where
              cursor_element: cursor_plane_element,
              states: render_element_states,
              primary_plane_element_id: self.primary_plane_element_id.clone(),
@@ -367,7 +400,7 @@ index 3f471cf..e9e54db 100644
          };
  
          // We only store the next frame if it actually contains any changes or if a commit is pending
-@@ -2439,6 +2533,34 @@ where
+@@ -2439,6 +2538,34 @@ where
      /// `user_data` can be used to attach some data to a specific buffer and later retrieved with [`DrmCompositor::frame_submitted`]
      #[profiling::function]
      pub fn queue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
@@ -402,7 +435,7 @@ index 3f471cf..e9e54db 100644
          if !self.surface.is_active() {
              return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
          }
-@@ -2448,6 +2570,15 @@ where
+@@ -2448,6 +2575,15 @@ where
              return Err(FrameErrorType::<A, F>::EmptyFrame);
          }
  
@@ -418,7 +451,7 @@ index 3f471cf..e9e54db 100644
          if let Some(plane_state) = prepared_frame.frame.plane_state(self.surface.plane()) {
              if !plane_state.skip {
                  let slot = plane_state.buffer().and_then(|config| match &config.buffer {
-@@ -2464,11 +2595,13 @@ where
+@@ -2464,11 +2600,13 @@ where
          self.queued_frame = Some(QueuedFrame {
              prepared_frame,
              user_data,
@@ -434,7 +467,63 @@ index 3f471cf..e9e54db 100644
      }
  
      /// Commits the current frame for scan-out.
-@@ -2538,21 +2671,46 @@ where
+@@ -2507,16 +2645,54 @@ where
+             }
+         }
+ 
+-        let flip = prepared_frame
++        let mut flip = prepared_frame
+             .frame
+             .commit(&self.surface, self.supports_fencing, false, false);
+ 
++        // Initial modesets and recovery barriers cannot use the queued
++        // frame retry path. A rejected input fence must not strand a CRTC
++        // before its first flip. Only retry a lone swapchain primary, with
++        // the same storage and a completed rendering sync point.
++        let refused = match &flip {
++            Err(DrmError::TestFailed(_)) => true,
++            Err(DrmError::Access(err)) => matches!(
++                err.source.raw_os_error(),
++                Some(libc::EINVAL | libc::ERANGE | libc::ENOSPC | libc::EOPNOTSUPP)
++            ),
++            _ => false,
++        };
++        let primary = self.surface.plane();
++        if self.supports_fencing
++            && refused
++            && prepared_frame
++                .frame
++                .planes
++                .iter()
++                .all(|(handle, plane)| *handle == primary || plane.config.is_none())
++            && let Some(plane) = prepared_frame.frame.plane_state(primary)
++            && !plane.skip
++            && let Some(config) = &plane.config
++            && matches!(config.buffer.buffer, ScanoutBuffer::Swapchain(_))
++            && let Some((sync, Some(_))) = &config.sync
++            && sync.wait().is_ok()
++        {
++            flip = prepared_frame.frame.commit(&self.surface, false, false, false);
++            if flip.is_ok() {
++                self.supports_fencing = false;
++                warn!(
++                    "CRTC {:?} accepted the blocking frame after a render wait",
++                    self.crtc()
++                );
++            }
++        }
++
+         let res = self.handle_flip(&prepared_frame, flip);
+ 
+         if res.is_ok() {
+             self.queued_frame = None;
+             self.pending_frame = None;
+             self.current_frame = prepared_frame.frame;
++            self.held_for_reset = None;
+         }
+ 
+         res
+@@ -2538,21 +2714,46 @@ where
      }
  
      #[profiling::function]
@@ -486,7 +575,7 @@ index 3f471cf..e9e54db 100644
          };
  
          let res = self.handle_flip(&prepared_frame, flip);
-@@ -2561,17 +2719,18 @@ where
+@@ -2561,17 +2762,18 @@ where
              self.pending_frame = Some(PendingFrame {
                  frame: prepared_frame.frame,
                  user_data,
@@ -508,10 +597,30 @@ index 3f471cf..e9e54db 100644
          match flip {
              Ok(_) => {
                  if prepared_frame.kind == PreparedFrameKind::Full {
-@@ -2609,6 +2768,28 @@ where
+@@ -2609,6 +2811,49 @@ where
          flip.map_err(FrameError::DrmError)
      }
  
++    /// Discard the pending feedback while keeping the current and pending
++    /// buffers pinned. A missing event cannot authorize wl_buffer.release or
++    /// signaling the client's release point. Callers must complete a blocking
++    /// replacement, clear or reset the device before submitting another flip.
++    pub fn cancel_for_reset(&mut self) -> Option<U> {
++        let pending = self.pending_frame.take()?;
++        self.held_for_reset = Some(Box::new(pending.frame));
++        self.queued_frame = None;
++        self.next_frame = None;
++        self.reset_pending = true;
++        Some(pending.user_data)
++    }
++
++    /// Use renderer waits for future swapchain frames on this CRTC after
++    /// a driver rejected a native input fence. Call between submissions.
++    pub fn require_render_wait(&mut self) {
++        self.supports_fencing = false;
++        self.prepare_color_transition();
++    }
++
 +    /// Retire a completed blocking atomic commit whose presentation event
 +    /// could not be verified. The ioctl itself ordered the buffer exchange.
 +    /// Never do this for nonblocking page flips, legacy KMS or a successor
@@ -531,26 +640,28 @@ index 3f471cf..e9e54db 100644
 +        }
 +        let pending = self.pending_frame.take()?;
 +        self.current_frame = pending.frame;
++        self.held_for_reset = None;
 +        Some(pending.user_data)
 +    }
 +
      /// Marks the current frame as submitted.
      ///
      /// *Note*: Needs to be called, after the vblank event of the matching [`DrmDevice`](super::DrmDevice)
-@@ -2616,10 +2797,10 @@ where
+@@ -2616,10 +2861,11 @@ where
      /// Otherwise the underlying swapchain will run out of buffers eventually.
      #[profiling::function]
      pub fn frame_submitted(&mut self) -> FrameResult<Option<U>, A, F> {
 -        if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
 +        if let Some(PendingFrame { mut frame, user_data, .. }) = self.pending_frame.take() {
              std::mem::swap(&mut frame, &mut self.current_frame);
++            self.held_for_reset = None;
              if self.queued_frame.is_some() {
 -                self.submit()?;
 +                self.submit(false)?;
              }
              Ok(Some(user_data))
          } else {
-@@ -2632,6 +2813,12 @@ where
+@@ -2632,6 +2878,12 @@ where
          self.swapchain.reset_buffers();
      }
  
@@ -563,7 +674,7 @@ index 3f471cf..e9e54db 100644
      /// Reset the age for all buffers.
      ///
      /// This can be used to efficiently clear the damage history without having to
-@@ -2766,6 +2953,16 @@ where
+@@ -2766,6 +3018,26 @@ where
          &self.surface
      }
  
@@ -577,10 +688,20 @@ index 3f471cf..e9e54db 100644
 +        }
 +    }
 +
++    /// Return the active primary plane's Wayland framebuffer. Never include
++    /// a prepared frame, a swapchain allocation or an unresolved flip.
++    pub fn current_client_framebuffer(&self) -> Option<&F::Framebuffer> {
++        let buffer = self.current_frame.plane_buffer(self.surface.plane())?;
++        match (&buffer.buffer, &*buffer.fb.0) {
++            (ScanoutBuffer::Wayland(_), DrmFramebuffer::Exporter(fb)) => Some(fb),
++            _ => None,
++        }
++    }
++
      /// Get the format of the underlying swapchain
      pub fn format(&self) -> DrmFourcc {
          self.swapchain.format()
-@@ -2776,6 +2973,46 @@ where
+@@ -2776,6 +3048,46 @@ where
          self.swapchain.modifiers()
      }
  
@@ -627,7 +748,15 @@ index 3f471cf..e9e54db 100644
      /// Reset the underlying swapchain and assign a new color format.
      pub fn set_format(
          &mut self,
-@@ -4443,3 +4680,23 @@ fn drm_compositor_is_send() {
+@@ -4090,6 +4402,7 @@ where
+             .iter_mut()
+             .for_each(|(_, state)| *state = Default::default());
+         self.pending_frame = None;
++        self.held_for_reset = None;
+         self.queued_frame = None;
+         self.next_frame = None;
+ 
+@@ -4443,3 +4756,23 @@ fn drm_compositor_is_send() {
      is_send::<DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>>(
      );
  }
@@ -2038,6 +2167,43 @@ index 70c1f73..21d02b5 100644
              }
          }
      }
+diff --git a/src/backend/egl/display.rs b/src/backend/egl/display.rs
+index 0b0ce91..4fa40f9 100644
+--- a/src/backend/egl/display.rs
++++ b/src/backend/egl/display.rs
+@@ -959,9 +959,12 @@ fn get_dmabuf_formats(
+             }
+         };
+ 
+-        if num != 0 {
+-            let mut mods: Vec<u64> = Vec::with_capacity(num as usize);
+-            let mut external: Vec<ffi::egl::types::EGLBoolean> = Vec::with_capacity(num as usize);
++        if num > 0 {
++            // Some drivers return success but leave external_only untouched.
++            // An unwritten entry proves neither renderability nor an explicit
++            // external-only restriction. Let the renderer probe linear RGB.
++            let mut mods = vec![u64::MAX; num as usize];
++            let mut external = vec![ffi::egl::types::EGLBoolean::MAX; num as usize];
+ 
+             wrap_egl_call_bool(|| unsafe {
+                 ffi::egl::QueryDmaBufModifiersEXT(
+@@ -974,12 +977,10 @@ fn get_dmabuf_formats(
+                 )
+             })?;
+ 
+-            unsafe {
+-                mods.set_len(num as usize);
+-                external.set_len(num as usize);
+-            }
+-
+-            for (modifier, external_only) in mods.into_iter().zip(external) {
++            for (modifier, external_only) in mods.into_iter().zip(external).take(num.max(0) as usize) {
++                if modifier == u64::MAX || !matches!(external_only, 0 | 1) {
++                    continue;
++                }
+                 let format = DrmFormat {
+                     code: fourcc,
+                     modifier: Modifier::from(modifier),
 diff --git a/src/backend/libinput/mod.rs b/src/backend/libinput/mod.rs
 index 4ab39dd..cdc38bd 100644
 --- a/src/backend/libinput/mod.rs
@@ -2067,7 +2233,7 @@ index 4ab39dd..cdc38bd 100644
      fn process_events<F>(&mut self, _: Readiness, token: Token, mut callback: F) -> io::Result<PostAction>
      where
 diff --git a/src/backend/renderer/gles/mod.rs b/src/backend/renderer/gles/mod.rs
-index 28b4458..7518d19 100644
+index 28b4458..f05a2b8 100644
 --- a/src/backend/renderer/gles/mod.rs
 +++ b/src/backend/renderer/gles/mod.rs
 @@ -324,7 +324,7 @@ impl Default for GlesCleanup {
@@ -2111,7 +2277,23 @@ index 28b4458..7518d19 100644
      }
  }
  
-@@ -816,7 +828,7 @@ impl GlesRenderer {
+@@ -395,6 +407,7 @@ pub struct GlesRenderer {
+     // caches
+     buffers: Vec<GlesBuffer>,
+     dmabuf_cache: HashMap<WeakDmabuf, GlesTexture>,
++    probed_linear_formats: Vec<Format>,
+     vbos: [ffi::types::GLuint; 2],
+     vertices: Vec<f32>,
+     non_opaque_damage: Vec<Rectangle<i32, Physical>>,
+@@ -736,6 +749,7 @@ impl GlesRenderer {
+ 
+             buffers: Vec::new(),
+             dmabuf_cache: std::collections::HashMap::new(),
++            probed_linear_formats: Vec::new(),
+             vertices: Vec::with_capacity(6 * 16),
+             non_opaque_damage: Vec::with_capacity(16),
+             opaque_damage: Vec::with_capacity(16),
+@@ -816,7 +830,7 @@ impl GlesRenderer {
              self.egl.make_current()?;
          }
          unsafe { self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0) };
@@ -2120,7 +2302,7 @@ index 28b4458..7518d19 100644
          self.egl.unbind()?;
          Ok(())
      }
-@@ -826,10 +838,11 @@ impl GlesRenderer {
+@@ -826,10 +840,11 @@ impl GlesRenderer {
      }
  
      #[profiling::function]
@@ -2134,7 +2316,83 @@ index 28b4458..7518d19 100644
      }
  
      /// Returns the supported [`Capabilities`](Capability) of this renderer.
-@@ -2353,22 +2366,14 @@ impl Renderer for GlesRenderer {
+@@ -1275,7 +1290,8 @@ impl ImportDma for GlesRenderer {
+         }
+ 
+         self.existing_dmabuf_texture(buffer)?.map(Ok).unwrap_or_else(|| {
+-            let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format());
++            let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format())
++                && !self.probed_linear_formats.contains(&buffer.format());
+             let image = self
+                 .egl
+                 .display()
+@@ -1312,11 +1328,19 @@ impl ImportDma for GlesRenderer {
+     }
+ 
+     fn dmabuf_formats(&self) -> FormatSet {
+-        self.egl.dmabuf_texture_formats().clone()
++        if self.probed_linear_formats.is_empty() {
++            return self.egl.dmabuf_texture_formats().clone();
++        }
++        self.egl
++            .dmabuf_texture_formats()
++            .iter()
++            .chain(&self.probed_linear_formats)
++            .copied()
++            .collect()
+     }
+ 
+     fn has_dmabuf_format(&self, format: Format) -> bool {
+-        self.egl.dmabuf_texture_formats().contains(&format)
++        self.egl.dmabuf_texture_formats().contains(&format) || self.probed_linear_formats.contains(&format)
+     }
+ }
+ 
+@@ -1324,6 +1348,43 @@ impl ImportDma for GlesRenderer {
+ impl ImportDmaWl for GlesRenderer {}
+ 
+ impl GlesRenderer {
++    /// Probe an explicitly linear, freshly allocated RGB sample before
++    /// advertising it to clients. Some drivers report only implicit layouts.
++    /// Never override an external-only texture format reported by EGL.
++    pub fn probe_linear_dmabuf(&mut self, sample: &Dmabuf) -> bool {
++        use crate::backend::allocator::Modifier;
++
++        let format = sample.format();
++        if format.modifier != Modifier::Linear
++            || sample.num_planes() != 1
++            || !sample.flags().is_empty()
++            || self.has_dmabuf_format(format)
++            || !self.egl.dmabuf_render_formats().contains(&Format {
++                code: format.code,
++                modifier: Modifier::Invalid,
++            })
++        {
++            return false;
++        }
++
++        // Use the same EGL image creation and texture target as future
++        // imports. Require a complete 2D framebuffer, not just an image.
++        self.probed_linear_formats.push(format);
++        let accepted = self
++            .import_dmabuf(sample, None)
++            .is_ok_and(|texture| self.bind_texture(&texture).is_ok());
++        self.dmabuf_cache.remove(&sample.weak());
++        if !accepted {
++            self.probed_linear_formats.pop();
++        }
++        accepted
++    }
++
++    /// Extra linear layouts proven for client import on this renderer.
++    pub fn probed_linear_formats(&self) -> &[Format] {
++        &self.probed_linear_formats
++    }
++
+     #[profiling::function]
+     fn existing_dmabuf_texture(&self, buffer: &Dmabuf) -> Result<Option<GlesTexture>, GlesError> {
+         let Some(texture) = self.dmabuf_cache.get(&buffer.weak()) else {
+@@ -2353,22 +2414,14 @@ impl Renderer for GlesRenderer {
  
      #[profiling::function]
      fn cleanup_texture_cache(&mut self) -> Result<(), Self::Error> {
@@ -2159,7 +2417,7 @@ index 28b4458..7518d19 100644
      }
  }
  
-@@ -2570,7 +2575,7 @@ impl GlesFrame<'_, '_> {
+@@ -2570,7 +2623,7 @@ impl GlesFrame<'_, '_> {
                  .renderer
                  .profiler
                  .enter(gpu_span_location!("cleanup"), &self.renderer.gl);
@@ -2168,7 +2426,7 @@ index 28b4458..7518d19 100644
              self.renderer.profiler.exit(&self.renderer.gl, scope);
          }
  
-@@ -3611,3 +3616,59 @@ mod tests {
+@@ -3611,3 +3664,59 @@ mod tests {
          assert_eq!(tex_mat * bottom_left, Vec3::new(0f32, 1f32, 1f32));
      }
  }
@@ -2241,6 +2499,127 @@ index 77fd618..1b0ece4 100644
  #endif
  
  uniform float alpha;
+diff --git a/src/backend/renderer/utils/wayland.rs b/src/backend/renderer/utils/wayland.rs
+index ef9f5ed..9b72997 100644
+--- a/src/backend/renderer/utils/wayland.rs
++++ b/src/backend/renderer/utils/wayland.rs
+@@ -59,21 +59,29 @@ unsafe impl Sync for RendererSurfaceState {}
+ #[derive(Debug)]
+ struct InnerBuffer {
+     buffer: WlBuffer,
+-    #[cfg(feature = "backend_drm")]
+-    acquire_point: Option<DrmSyncPoint>,
+-    #[cfg(feature = "backend_drm")]
+-    release_point: Option<DrmSyncPoint>,
+ }
+ 
+ impl Drop for InnerBuffer {
+     #[inline]
+     fn drop(&mut self) {
+         self.buffer.release();
+-        #[cfg(feature = "backend_drm")]
+-        if let Some(release_point) = &self.release_point {
+-            if let Err(err) = release_point.signal() {
+-                tracing::error!("Failed to signal syncobj release point: {}", err);
+-            }
++    }
++}
++
++// Each attachment owns its own timeline points. A plane may still hold an
++// earlier attachment of the same wl_buffer until its replacement flips.
++#[cfg(feature = "backend_drm")]
++#[derive(Debug)]
++struct AttachmentSync {
++    acquire: DrmSyncPoint,
++    release: DrmSyncPoint,
++}
++
++#[cfg(feature = "backend_drm")]
++impl Drop for AttachmentSync {
++    fn drop(&mut self) {
++        if let Err(err) = self.release.signal() {
++            tracing::error!("Failed to signal syncobj release point: {}", err);
+         }
+     }
+ }
+@@ -82,19 +90,17 @@ impl Drop for InnerBuffer {
+ #[derive(Debug, Clone)]
+ pub struct Buffer {
+     inner: Arc<InnerBuffer>,
++    #[cfg(feature = "backend_drm")]
++    sync: Option<Arc<AttachmentSync>>,
+ }
+ 
+ impl Buffer {
+     /// Create a buffer with implicit sync
+     pub fn with_implicit(buffer: WlBuffer) -> Self {
+         Self {
+-            inner: Arc::new(InnerBuffer {
+-                buffer,
+-                #[cfg(feature = "backend_drm")]
+-                acquire_point: None,
+-                #[cfg(feature = "backend_drm")]
+-                release_point: None,
+-            }),
++            inner: Arc::new(InnerBuffer { buffer }),
++            #[cfg(feature = "backend_drm")]
++            sync: None,
+         }
+     }
+ 
+@@ -102,18 +108,19 @@ impl Buffer {
+     #[cfg(feature = "backend_drm")]
+     pub fn with_explicit(buffer: WlBuffer, acquire_point: DrmSyncPoint, release_point: DrmSyncPoint) -> Self {
+         Self {
+-            inner: Arc::new(InnerBuffer {
+-                buffer,
+-                acquire_point: Some(acquire_point),
+-                release_point: Some(release_point),
+-            }),
++            inner: Arc::new(InnerBuffer { buffer }),
++            sync: Some(Arc::new(AttachmentSync {
++                acquire: acquire_point,
++                release: release_point,
++            })),
+         }
+     }
+ 
++    /// Acquire point for this attachment, including reuse of a cached wl_buffer.
++    /// An implicit-sync attachment has no explicit point.
+     #[cfg(feature = "backend_drm")]
+-    #[allow(dead_code)]
+-    pub(crate) fn acquire_point(&self) -> Option<&DrmSyncPoint> {
+-        self.inner.acquire_point.as_ref()
++    pub fn acquire_point(&self) -> Option<&DrmSyncPoint> {
++        self.sync.as_ref().map(|sync| &sync.acquire)
+     }
+ }
+ 
+@@ -166,15 +173,15 @@ impl RendererSurfaceState {
+                 self.buffer_transform = attrs.buffer_transform.into();
+ 
+                 if !self.buffer.as_ref().is_some_and(|b| b == buffer) {
+-                    self.buffer = Some(Buffer {
+-                        inner: Arc::new(InnerBuffer {
+-                            buffer,
+-                            #[cfg(feature = "backend_drm")]
+-                            acquire_point: syncobj_state.acquire_point.take(),
+-                            #[cfg(feature = "backend_drm")]
+-                            release_point: syncobj_state.release_point.take(),
+-                        }),
+-                    });
++                    self.buffer = Some(Buffer::with_implicit(buffer));
++                }
++                #[cfg(feature = "backend_drm")]
++                if let Some(attachment) = &mut self.buffer {
++                    attachment.sync = syncobj_state
++                        .acquire_point
++                        .take()
++                        .zip(syncobj_state.release_point.take())
++                        .map(|(acquire, release)| Arc::new(AttachmentSync { acquire, release }));
+                 }
+ 
+                 self.textures.clear();
 diff --git a/src/backend/session/libseat.rs b/src/backend/session/libseat.rs
 index 8a47aaa..a685109 100644
 --- a/src/backend/session/libseat.rs

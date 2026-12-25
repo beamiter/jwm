@@ -6,6 +6,35 @@ License: MIT, preserved in LICENSE.txt. Package version is unchanged. This tree 
 
 `JWM_BACKPORT.patch` is the complete difference from the base revision (`git diff d33a9c98..` of the vendored tree, excluding these two notes). Applying it to a pristine checkout of the base reproduces this directory.
 
+## Synchronizing imported primary planes
+
+The renderer exposes a Wayland buffer's acquire point so JWM can check
+each attachment before cross-device scanout. Consecutive attachments of
+the same object share the final Wayland buffer release. Each has its own
+acquire and release points, including when an earlier attachment remains
+on a plane. Switching to implicit synchronization clears the new
+attachment's points without signaling an in-use predecessor.
+
+The DRM compositor exposes
+the current client framebuffer separately from swapchain storage.
+`cancel_for_reset` retains both sides of an unresolved flip to prevent
+early buffer release. A subsequent blocking replacement, confirmed
+post-reset flip or clear retires the extra reference. After a rejected
+native input fence, `require_render_wait` makes future swapchain frames
+on that compositor request renderer synchronization from the caller.
+For initialization and blocking reset commits, a rejected lone swapchain
+primary can retry once without the input fence after a successful render
+wait. Only a successful retry switches that CRTC to renderer waits.
+
+The EGL modifier query initializes both output arrays and ignores missing
+or invalid entries. On some software drivers a successful query leaves
+the external-only array untouched. The GLES renderer can opt into an
+explicit linear layout using a private GBM sample if no texture capability
+was reported for it. The sample must import as a 2D texture and produce a
+complete framebuffer before the format joins the client advertisement.
+This preserves known external-only restrictions and keeps the KMS
+swapchain format selection independent of the client probe.
+
 ## Retiring a blocking atomic commit without timing feedback
 
 `DrmCompositor` records the ioctl path alongside each successful pending

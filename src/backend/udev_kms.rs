@@ -10,7 +10,7 @@ mod kms_flip;
 mod kms_layout;
 #[path = "kms_pacing.rs"]
 mod kms_pacing;
-pub(super) use kms_pacing::Pacing;
+pub(super) use kms_pacing::{AnimationClock, Pacing};
 #[path = "kms_scanout.rs"]
 mod kms_scanout;
 use kms_scanout::{ScanoutAllocator, ScanoutExporter};
@@ -319,6 +319,7 @@ struct KmsOutputState {
     /// Smithay also advances current_frame when retiring a canceled flip.
     /// Only a synchronous commit or this head's matching event is evidence.
     storage_confirmed: bool,
+    scanout_sync: Option<&'static str>,
     decision: kms_flip::Decision,
     frame_pending_boundary: Option<FrameQueueBoundary>,
     presentation_output_generation: u64,
@@ -671,7 +672,9 @@ impl KmsOutputState {
     fn cancel_pending_frame(&mut self, watchdog: bool) {
         self.flips.cancel(watchdog);
         // Take and drop the exact callbacks from the canceled frame.
-        let _ = self.drm_output.frame_submitted();
+        // Hold both plane buffers until a replacement or reset. Either
+        // client may still be scanned out when its flip event was lost.
+        let _ = self.drm_output.with_compositor(|c| c.cancel_for_reset());
         self.color_delivery_observation_uncertain = true;
         self.presentation_uncertain = true;
         self.invalidate_unobserved_frame();
@@ -2789,6 +2792,7 @@ struct QueuedFrameData {
     /// Actual client plane assignment for this specific framebuffer.
     scanout_window: Option<u64>,
     scanout_fallback: Option<&'static str>,
+    scanout_sync: Option<&'static str>,
     presentation: Option<PresentationBatch<PresentationFeedbackCallback>>,
     presentation_generation: Option<u64>,
     color_transaction: Option<FrameColorTransaction>,
@@ -3251,8 +3255,8 @@ pub(super) const fn presentation_plan(e: &PresentationEvidence) -> PresentationP
     PresentationPlan { vrr, blocker }
 }
 
-/// A cross-device target requires composition into a scanout allocation.
-/// The render card's async capability says nothing about the other driver.
+/// The render card's async capability says nothing about the receiving
+/// driver, even when its primary plane accepts a client buffer directly.
 const fn async_submission_available(atomic: bool, cross_device: bool) -> bool {
     atomic && !cross_device
 }
@@ -3301,7 +3305,7 @@ fn imported_primary_format(
     elements: &[KmsRenderElement],
     surface: &WlSurface,
     node: Option<DrmNode>,
-) -> Option<Fourcc> {
+) -> Option<(Fourcc, &'static str)> {
     use smithay::backend::allocator::Buffer as _;
     let node = node?;
     let id = Id::from_wayland_resource(surface);
@@ -3313,7 +3317,12 @@ fn imported_primary_format(
     if dmabuf.node().is_none() {
         dmabuf.set_node(node);
     }
-    (dmabuf.node() == Some(node)).then(|| dmabuf.format().code)
+    let sync = if buffer.acquire_point().is_some() {
+        "client_acquire"
+    } else {
+        "client_implicit"
+    };
+    (dmabuf.node() == Some(node)).then(|| (dmabuf.format().code, sync))
 }
 
 /// Whether a `use_vrr` that reported success got there through Smithay's
@@ -3430,8 +3439,8 @@ fn committed_primary_blocker(
 ) -> Option<&'static str> {
     use smithay::backend::allocator::Buffer as _;
     const GEOMETRY: Option<&str> = Some("committed opaque surface does not match output");
-    if output.cross_device {
-        return Some("cross-device composition required");
+    if output.cross_device && (!output.stable_sdr() || output.redraw.retry.retrying()) {
+        return Some("secondary scanout needs stable SDR and a healthy queue");
     }
     let Some(node) = node else {
         return Some("scanout device is unknown");
@@ -3474,9 +3483,17 @@ fn committed_primary_blocker(
         }
         // Stay on the effects compositor for shared memory, incompatible
         // color depth and foreign buffers, before selecting the raw path.
-        let Some(dmabuf) = data.buffer().and_then(|buffer| get_dmabuf(buffer).ok()) else {
+        let Some((buffer, dmabuf)) = data
+            .buffer()
+            .and_then(|buffer| get_dmabuf(buffer).ok().map(|image| (buffer, image)))
+        else {
             return Some("fullscreen surface has no DMA-BUF");
         };
+        if output.cross_device
+            && let Some(reason) = kms_scanout::client_blocker(buffer, dmabuf, output.mode_size)
+        {
+            return Some(reason);
+        }
         if dmabuf.node().is_some_and(|source| source != node) {
             return Some("fullscreen DMA-BUF belongs to another device");
         }
@@ -4896,6 +4913,7 @@ impl KmsState {
                 Ok(()) => {
                     out.presentation_uncertain = false;
                     out.storage_confirmed = true;
+                    out.scanout_sync = None;
                     out.color_delivery_observation_uncertain = false;
                     // The black frame establishes ordering; the normal
                     // software scene and color state still need a new flip.
@@ -9714,7 +9732,22 @@ impl KmsState {
                 .map(|o| {
                     let watchdog = frame_watchdog_timeout(o.refresh_interval);
                     let card = &self.cards.by_id[&o.card];
-                    let storage = o.committed_storage();
+                    // A client primary never establishes the compositor's
+                    // HDR storage. Only expose it to timing diagnostics.
+                    let storage = o.committed_storage().or_else(|| {
+                        (o.cross_device
+                            && o.storage_confirmed
+                            && !o.dpms_off
+                            && !o.drm_mode_uncertain
+                            && !o.presentation_uncertain
+                            && o.confirmed_scanout.window().is_some())
+                        .then(|| {
+                            o.drm_output.with_compositor(|c| {
+                                c.current_client_framebuffer().map(|fb| fb.storage())
+                            })
+                        })
+                        .flatten()
+                    });
                     crate::backend::api::PresentationTimingOutputStatus {
                         output_name: o.output_name.clone(),
                         render_device: Some(
@@ -9725,6 +9758,15 @@ impl KmsState {
                         ),
                         scanout_device: Some(card.path.display().to_string()),
                         scanout_buffer_path: storage.map(|fb| fb.path),
+                        scanout_sync: storage.and_then(|fb| match fb.path {
+                            crate::backend::api::ScanoutBufferPath::CpuCopy => {
+                                Some("cpu_copy".to_owned())
+                            }
+                            crate::backend::api::ScanoutBufferPath::Prime => {
+                                o.scanout_sync.map(str::to_owned)
+                            }
+                            _ => None,
+                        }),
                         scanout_fourcc: storage.map(kms_scanout::Storage::fourcc),
                         scanout_modifier: storage.and_then(kms_scanout::Storage::modifier),
                         output_generation: o.presentation_output_generation,
@@ -9791,6 +9833,7 @@ impl KmsState {
             .egl_context()
             .dmabuf_render_formats()
             .iter()
+            .chain(self.renderer.probed_linear_formats())
             .copied()
             .collect()
     }
@@ -9855,6 +9898,9 @@ impl KmsState {
             .map_err(KmsInitError::EglInit)?;
         let mut renderer = unsafe { GlesRenderer::new(context).map_err(KmsInitError::GlesInit)? };
 
+        if super::env_flag("JWM_DMABUF") {
+            kms_scanout::probe_client_formats(&gbm, &mut renderer);
+        }
         let allocator = ScanoutAllocator::Local(GbmAllocator::new(
             gbm.clone(),
             GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
@@ -10385,6 +10431,7 @@ impl KmsState {
                 confirmed_scanout: Default::default(),
                 // initialize_output synchronously committed the first image.
                 storage_confirmed: true,
+                scanout_sync: None,
                 decision: Default::default(),
                 frame_pending_boundary: None,
                 presentation_output_generation: next_presentation_identity(),
@@ -10788,6 +10835,7 @@ impl KmsState {
         cursor_motion: bool,
         primary_repaint: Option<PrimaryRepaint>,
         compositor: Option<&super::super::compositor::WaylandCompositor>,
+        deferred_fbo: &mut Option<super::fbo_presentation::Prepared>,
         builtin_session_lock_shield: bool,
     ) {
         crate::backend::compositor_common::companion_scene::presentation_route(
@@ -10873,6 +10921,13 @@ impl KmsState {
         let mut any_failed = false;
         let single_presentation_output = self.outputs.len() == 1;
         let direct_presentation_roots = self.direct_presentation_roots(state, compositor.is_none());
+        let deferred_route = deferred_fbo.as_ref().and_then(|prepared| {
+            self.fbo_presentation_output(
+                state,
+                prepared.candidate().rect,
+                compositor?.screen_size(),
+            )
+        });
         // Take ownership once. Any skipped output/render error drops callbacks;
         // no cached texture or subsequent client commit can reacquire them.
         let mut fbo_presentation = self.fbo_presentation.take().filter(|proof| {
@@ -11298,6 +11353,14 @@ impl KmsState {
                     )
                 } else if system_ui_active {
                     (false, "JWM system UI requires composition")
+                } else if out.cross_device
+                    && (self.capture_readback_pending()
+                        || compositor.is_some_and(|c| c.scene_linear_color_path_active()))
+                {
+                    (
+                        false,
+                        "secondary color processing or capture requires composition",
+                    )
                 } else if !direct_scanout_enabled {
                     (false, "direct_scanout_enabled disabled")
                 } else if !fullscreen_unredirect {
@@ -12048,13 +12111,17 @@ impl KmsState {
             let frame_flags = frame_flags_for_color_delivery(
                 color_delivery_retry_required,
                 manual_surface_path,
-                approved_primary,
+                approved_primary.map(|(format, _)| format),
                 out.swapchain_fourcc,
             );
             let frame_flags =
                 presentation_proof_frame_flags(frame_flags, fbo_for_output || direct_for_output);
             let frame_flags = if out.cross_device {
-                FrameFlags::empty()
+                // Never hand the render card's cursor or overlay allocations
+                // to a different device. Only the approved root may bypass.
+                frame_flags
+                    & (FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+                        | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY)
             } else {
                 frame_flags
             };
@@ -12085,6 +12152,9 @@ impl KmsState {
                         any_failed = true;
                         continue;
                     }
+                    let fenced_swapchain = out.cross_device
+                        && !res.needs_sync()
+                        && matches!(res.primary_element, PrimaryPlaneElement::Swapchain(_));
                     // Render and callback extraction occur without dispatching
                     // another client commit. Direct surfaces use actual element
                     // states; the narrow FBO route consumes only the earlier
@@ -12172,6 +12242,19 @@ impl KmsState {
                             state,
                             surface,
                             output_generation,
+                        ));
+                    }
+                    if direct_rendered
+                        && client_direct_scanout
+                        && let Some(route) =
+                            deferred_route.filter(|r| r.generation == output_generation)
+                        && let Some(surface) = covering_surface.as_ref()
+                    {
+                        callbacks.extend(super::fbo_presentation::Prepared::take_direct_callbacks(
+                            deferred_fbo,
+                            state,
+                            surface,
+                            route,
                         ));
                     }
                     let desktop_visible = || {
@@ -12373,6 +12456,15 @@ impl KmsState {
                             .filter(|_| client_direct_scanout)
                             .map(|id| id.raw()),
                         scanout_fallback,
+                        scanout_sync: if !out.cross_device {
+                            None
+                        } else if client_direct_scanout {
+                            approved_primary.map(|(_, sync)| sync)
+                        } else if fenced_swapchain {
+                            Some("in_fence_fd")
+                        } else {
+                            Some("render_complete")
+                        },
                         presentation: Some(presentation),
                         presentation_generation: state.presentation_generation,
                         color_transaction: Some(FrameColorTransaction {
@@ -12382,6 +12474,7 @@ impl KmsState {
                         color_delivery,
                         companion,
                     };
+                    let color_commit = !properties.is_empty();
                     let result = if request.is_ok() {
                         out.drm_output.queue_frame_prefer_async(frame_data)
                     } else {
@@ -12411,6 +12504,27 @@ impl KmsState {
                                 }
                                 _ => (false, false),
                             };
+                            // Retry one rejected native producer fence with a
+                            // render wait before blaming PRIME storage or
+                            // combined color/VRR properties. Other heads keep
+                            // their own synchronization and deadlines.
+                            if driver_rejected
+                                && local_retry
+                                && fenced_swapchain
+                                && !(out.scanout_sync == Some("in_fence_fd")
+                                    && (color_commit || out.vrr.needs_frame()))
+                            {
+                                out.drm_output.with_compositor(|c| c.require_render_wait());
+                                out.defer_output_retry(
+                                    state.session_locked.then_some(state.session_lock_epoch),
+                                    false,
+                                );
+                                log::warn!(
+                                    "[kms] {}: retrying PRIME after waiting for the producer",
+                                    out.output_name
+                                );
+                                continue;
+                            }
                             let rolled_back = out.rollback_rejected_vrr(driver_rejected);
                             if driver_rejected
                                 && !rolled_back
@@ -12430,6 +12544,7 @@ impl KmsState {
                                 // A rejected VRR or colour transition is not
                                 // evidence against the underlying import.
                                 let storage_refused = driver_rejected
+                                    && !client_direct_scanout
                                     && !rolled_back
                                     && out.desired_color_generation == out.applied_color_generation;
                                 out.defer_output_retry(
@@ -12447,6 +12562,9 @@ impl KmsState {
                         }
                         Ok(outcome) => {
                             out.redraw.retry.submitted();
+                            if color_commit && out.vrr_property.is_some() {
+                                out.vrr.color_commit_queued();
+                            }
                             state.submit_ime_regions(output_rect_global, ime_regions);
                             if let Some(feedback) = x11_feedback {
                                 feedback.queued(x11_frames, queue_boundary.monotonic);
@@ -12702,6 +12820,10 @@ impl KmsState {
                 fallback,
             );
             out.storage_confirmed = hardware_frame_matched;
+            out.scanout_sync = submitted_frame
+                .as_ref()
+                .filter(|_| hardware_frame_matched)
+                .and_then(|frame| frame.scanout_sync);
             // The first SDR flip can establish this output's storage or
             // finish moving the desktop off the CRTC pair. Re-run the
             // compositor's color policy, not just the KMS blit of the old
@@ -16640,6 +16762,7 @@ mod compositor_texture_ownership_tests {
         let queued = || QueuedFrameData {
             scanout_window: None,
             scanout_fallback: None,
+            scanout_sync: None,
             presentation: None,
             presentation_generation: None,
             color_transaction: None,

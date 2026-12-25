@@ -234,9 +234,9 @@ class RecoveryTests(unittest.TestCase):
                 refusals = []
                 for i, row in enumerate(state["presentation_timing"]["outputs"]):
                     row.update(render_device="/dev/dri/card0", scanout_device=f"/dev/dri/card{i}",
-                               scanout_buffer_path="cpu_copy" if i else "local")
+                               scanout_buffer_path="cpu_copy" if i else "local", scanout_sync="cpu_copy" if i else None)
                     if prime and i:
-                        row.update(scanout_buffer_path="prime", scanout_fourcc="XR24")
+                        row.update(scanout_buffer_path="prime", scanout_fourcc="XR24", scanout_sync="render_complete")
                         if label in ("lower", "upper"):
                             count = 3 if label == "lower" else 4
                             row["flips"].update(queued=count, completed=count)
@@ -253,7 +253,7 @@ class RecoveryTests(unittest.TestCase):
                 state["outputs"].pop()
                 monitors.pop()
                 delivery[1].update(participating=False, last_success=None)
-                for key in ("scanout_buffer_path", "scanout_fourcc", "scanout_modifier"):
+                for key in ("scanout_buffer_path", "scanout_fourcc", "scanout_modifier", "scanout_sync"):
                     state["presentation_timing"]["outputs"][1].pop(key, None)
             if label == "awakened":
                 state["presentation_timing"]["outputs"][1]["flips"].update(queued=3, completed=3)
@@ -331,7 +331,7 @@ class RecoveryTests(unittest.TestCase):
         self.make_snapshots(multi_gpu=True)
         state = self.data["post_vt"]["wayland_status"]
         rows = state["presentation_timing"]["outputs"]
-        rows[1]["scanout_buffer_path"] = "prime"
+        rows[1].update(scanout_buffer_path="prime", scanout_sync="in_fence_fd")
         result = KMS.validate_recovery(self.data.__getitem__, True)
         self.assertEqual(result["scanout_paths"]["post_vt"]["card1-Virtual-2"], "prime")
         for idx, key, bad in [(0, "scanout_buffer_path", "cpu_copy"), (1, "scanout_buffer_path", "local"),
@@ -398,13 +398,25 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "missing frame"):
             KMS.validate_recovery(self.data.__getitem__, prime=True)
 
+    def test_composited_frames_require_matching_producer_sync(self):
+        for prime in (True, False):
+            self.make_snapshots(multi_gpu=True, prime=prime)
+            rows = self.data["post_vt"]["wayland_status"]["presentation_timing"]["outputs"]
+            for i, bad in [(0, "client_implicit"), (1, "client_acquire"), (1, None),
+                           (1, "cpu_copy" if prime else "render_complete")]:
+                old, rows[i]["scanout_sync"] = rows[i]["scanout_sync"], bad
+                with self.subTest(prime=prime, i=i, bad=bad), self.assertRaisesRegex(
+                        RuntimeError, "post_vt invalid scanout synchronization"):
+                    KMS.validate_recovery(self.data.__getitem__, multi_gpu=True, prime=prime)
+                rows[i]["scanout_sync"] = old
+
     def test_dark_secondary_must_withdraw_all_scanout_storage_evidence(self):
         for options in ({}, {"multi_gpu": True}, {"prime": True}):
             self.make_snapshots(**options)
             for label in (("blanked", "dark_motion") if options else ("blanked",)):
                 row = self.data[label]["wayland_status"]["presentation_timing"]["outputs"][1]
                 for key, stale in (("scanout_buffer_path", "prime"), ("scanout_fourcc", "XR24"),
-                                   ("scanout_modifier", 0)):
+                                   ("scanout_modifier", 0), ("scanout_sync", "in_fence_fd")):
                     row[key] = stale
                     with self.subTest(options=options, label=label, key=key), self.assertRaisesRegex(
                             RuntimeError, "dark secondary"):
@@ -535,7 +547,8 @@ class TripleTests(unittest.TestCase):
             for i, name in enumerate(names):
                 head, row = state["outputs"][i], timing["outputs"][i]
                 row.update(output_name=name, render_device="/dev/dri/card0", scanout_device=f"/dev/dri/card{i}",
-                           scanout_buffer_path=("local", "cpu_copy", "prime")[i], scanout_fourcc="XR24")
+                           scanout_buffer_path=("local", "cpu_copy", "prime")[i], scanout_fourcc="XR24",
+                           scanout_sync=(None, "cpu_copy", "render_complete")[i])
                 row["flips"].update(queued=frame, completed=frame,
                                     modesets=int(i == 1 and label != "initial" and not reattached))
                 if i == 1 and label.startswith("pair"):

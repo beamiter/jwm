@@ -59,21 +59,29 @@ unsafe impl Sync for RendererSurfaceState {}
 #[derive(Debug)]
 struct InnerBuffer {
     buffer: WlBuffer,
-    #[cfg(feature = "backend_drm")]
-    acquire_point: Option<DrmSyncPoint>,
-    #[cfg(feature = "backend_drm")]
-    release_point: Option<DrmSyncPoint>,
 }
 
 impl Drop for InnerBuffer {
     #[inline]
     fn drop(&mut self) {
         self.buffer.release();
-        #[cfg(feature = "backend_drm")]
-        if let Some(release_point) = &self.release_point {
-            if let Err(err) = release_point.signal() {
-                tracing::error!("Failed to signal syncobj release point: {}", err);
-            }
+    }
+}
+
+// Each attachment owns its own timeline points. A plane may still hold an
+// earlier attachment of the same wl_buffer until its replacement flips.
+#[cfg(feature = "backend_drm")]
+#[derive(Debug)]
+struct AttachmentSync {
+    acquire: DrmSyncPoint,
+    release: DrmSyncPoint,
+}
+
+#[cfg(feature = "backend_drm")]
+impl Drop for AttachmentSync {
+    fn drop(&mut self) {
+        if let Err(err) = self.release.signal() {
+            tracing::error!("Failed to signal syncobj release point: {}", err);
         }
     }
 }
@@ -82,19 +90,17 @@ impl Drop for InnerBuffer {
 #[derive(Debug, Clone)]
 pub struct Buffer {
     inner: Arc<InnerBuffer>,
+    #[cfg(feature = "backend_drm")]
+    sync: Option<Arc<AttachmentSync>>,
 }
 
 impl Buffer {
     /// Create a buffer with implicit sync
     pub fn with_implicit(buffer: WlBuffer) -> Self {
         Self {
-            inner: Arc::new(InnerBuffer {
-                buffer,
-                #[cfg(feature = "backend_drm")]
-                acquire_point: None,
-                #[cfg(feature = "backend_drm")]
-                release_point: None,
-            }),
+            inner: Arc::new(InnerBuffer { buffer }),
+            #[cfg(feature = "backend_drm")]
+            sync: None,
         }
     }
 
@@ -102,18 +108,19 @@ impl Buffer {
     #[cfg(feature = "backend_drm")]
     pub fn with_explicit(buffer: WlBuffer, acquire_point: DrmSyncPoint, release_point: DrmSyncPoint) -> Self {
         Self {
-            inner: Arc::new(InnerBuffer {
-                buffer,
-                acquire_point: Some(acquire_point),
-                release_point: Some(release_point),
-            }),
+            inner: Arc::new(InnerBuffer { buffer }),
+            sync: Some(Arc::new(AttachmentSync {
+                acquire: acquire_point,
+                release: release_point,
+            })),
         }
     }
 
+    /// Acquire point for this attachment, including reuse of a cached wl_buffer.
+    /// An implicit-sync attachment has no explicit point.
     #[cfg(feature = "backend_drm")]
-    #[allow(dead_code)]
-    pub(crate) fn acquire_point(&self) -> Option<&DrmSyncPoint> {
-        self.inner.acquire_point.as_ref()
+    pub fn acquire_point(&self) -> Option<&DrmSyncPoint> {
+        self.sync.as_ref().map(|sync| &sync.acquire)
     }
 }
 
@@ -166,15 +173,15 @@ impl RendererSurfaceState {
                 self.buffer_transform = attrs.buffer_transform.into();
 
                 if !self.buffer.as_ref().is_some_and(|b| b == buffer) {
-                    self.buffer = Some(Buffer {
-                        inner: Arc::new(InnerBuffer {
-                            buffer,
-                            #[cfg(feature = "backend_drm")]
-                            acquire_point: syncobj_state.acquire_point.take(),
-                            #[cfg(feature = "backend_drm")]
-                            release_point: syncobj_state.release_point.take(),
-                        }),
-                    });
+                    self.buffer = Some(Buffer::with_implicit(buffer));
+                }
+                #[cfg(feature = "backend_drm")]
+                if let Some(attachment) = &mut self.buffer {
+                    attachment.sync = syncobj_state
+                        .acquire_point
+                        .take()
+                        .zip(syncobj_state.release_point.take())
+                        .map(|(acquire, release)| Arc::new(AttachmentSync { acquire, release }));
                 }
 
                 self.textures.clear();

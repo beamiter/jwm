@@ -64,6 +64,7 @@ pub(crate) struct Prepared {
     callbacks: Vec<PresentationFeedbackCallback>,
     expires: Instant,
     retry_at: Instant,
+    deferred_output: Option<OutputRoute>,
 }
 impl Drop for Prepared {
     fn drop(&mut self) {
@@ -98,17 +99,43 @@ impl Prepared {
         }
     }
 
-    pub(crate) fn defer(mut self, state: &JwmWaylandState, retry_draw: bool) -> Option<Self> {
+    pub(crate) fn defer(
+        mut self,
+        state: &JwmWaylandState,
+        output: Option<OutputRoute>,
+    ) -> Option<Self> {
         let now = Instant::now();
         if !self.may_retry(state, now) {
             return None;
         }
-        self.retry_at = if retry_draw {
+        self.deferred_output = output;
+        self.retry_at = if output.is_some() {
             now + RETRY_INTERVAL
         } else {
             self.expires
         };
         Some(self)
+    }
+
+    /// A fullscreen primary can bypass the desktop before the compositor
+    /// produces a receipt. Only a proven direct assignment may claim this
+    /// attachment. Other heads and ordinary desktop draws leave it parked.
+    pub(crate) fn take_direct_callbacks(
+        pending: &mut Option<Self>,
+        state: &JwmWaylandState,
+        surface: &WlSurface,
+        route: OutputRoute,
+    ) -> Vec<PresentationFeedbackCallback> {
+        pending
+            .take_if(|prepared| {
+                prepared.deferred_output == Some(route)
+                    && prepared.candidate.rect == route.desktop_rect
+                    && &prepared.surface == surface
+                    && prepared.may_retry(state, Instant::now())
+                    && get_children(surface).is_empty()
+            })
+            .map(|mut prepared| std::mem::take(&mut prepared.callbacks))
+            .unwrap_or_default()
     }
 
     pub(crate) fn resume(
@@ -309,6 +336,7 @@ pub(crate) fn prepare(
         callbacks,
         expires: now + MAX_RETRY_AGE,
         retry_at: now,
+        deferred_output: None,
     })
 }
 

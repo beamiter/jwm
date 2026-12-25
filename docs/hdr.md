@@ -75,6 +75,10 @@ the card prefix. Check the output's `scanout_buffer_path` under
 `wayland_status.presentation_timing.outputs`. Both `prime` and `cpu_copy`
 can carry 8-bit SDR. JWM requires evidence for the 10-bit framebuffer on that
 specific CRTC, even if a different output on the card already uses HDR.
+The evidence must come from the compositor swapchain. A directly scanned
+client on a secondary GPU must return to composition to establish the
+10-bit storage used by the color pipeline. After an HDR property change,
+check the new VRR readback on that same CRTC as well.
 When the primary plane takes an opaque XRGB view of an ARGB allocation,
 JWM checks the framebuffer format that the plane actually receives.
 

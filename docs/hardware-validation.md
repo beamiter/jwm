@@ -186,6 +186,11 @@ jwm-tool wayland-status --json | jq '.wayland_status | {
    `frame_pending` and `redraw_deferred` clear and inspect any new
    `queue_failures`, `cancelled`, `stale_events` or `unmeasured` under
    `flips`. Mode timings alone cannot establish smooth delivery.
+   For a high-refresh panel, also try 240 Hz or higher alongside a
+   fractional rate such as 59.94 Hz. Record each head's presentation
+   deltas separately, including the 95th percentile and skipped periods.
+   Repeat with animation that does enough work to occupy half a fast
+   period. Distinguish timer wakeups from completed hardware flips.
 3. Disable the secondary, move the pointer on the primary, then restore
    the secondary. Check the primary keeps presenting, the disabled head's
    counter stays still while dark and both patterns return on the correct
@@ -196,6 +201,32 @@ jwm-tool wayland-status --json | jq '.wayland_status | {
    the session log.
    If JWM cannot drive the second card, record the failure and whether
    the primary stayed usable. This only tests fallback on that GPU pair.
+
+### Fullscreen DMA-BUF on the secondary GPU
+
+With `JWM_DMABUF=1` and `JWM_DMABUF_FEEDBACK=1`, enable `direct_scanout_enabled` and
+`fullscreen_unredirect`. Keep both heads in SDR without capture or
+effects. Present an opaque, mode-sized, explicitly linear RGB buffer on
+the secondary with the pointer on the primary.
+
+* Match the client's DMA-BUF inode to the active primary plane's buffer
+  on the receiving card. Check the same output's completed flip,
+  `direct_scanout.kms_outputs[].active`, `scanout_buffer_path=prime`,
+  `scanout_sync` and the client's zero-copy presentation feedback.
+  Compare patterns on both heads. Repeat with a mutually supported
+  non-linear modifier if available.
+* Delay an implicit writer, then enable `JWM_EXPLICIT_SYNC=1` on a
+  supported render card and repeat with an explicit acquire point.
+  Submit alternating patterns and reuse buffers after release. Check
+  that the old image stays intact before acquisition, the client cannot
+  reuse a buffer still being scanned out, and the other head keeps
+  presenting. Expect `client_implicit` or `client_acquire` respectively
+  after a successful direct flip.
+* Move the pointer onto the client, then back without a new client
+  commit. Verify composition includes the pointer and direct scanout
+  resumes with the same image. An implicit layout must stay composited.
+  Repeat across a VT cycle. Verify the old framebuffer is no longer
+  reported while the output is unconfirmed.
 
 ### Independent VRR and HDR
 
@@ -261,6 +292,11 @@ jwm-tool msg set_hdr_metadata --args '{"output":"DP-1","enabled":false}'
   `scanout_chain_cross_device` on that output and confirm that a sibling
   output keeps its own color state.
 * Toggle VRR while HDR is active and compare both observations again.
+  Then leave VRR on and switch HDR off and on. After each color flip,
+  compare the same CRTC's `VRR_ENABLED` to JWM and wlr-randr. If the
+  driver silently clears VRR, check that JWM reports a mismatch. If the
+  driver refuses a toggle, verify the HDR metadata and pixel values
+  survive rollback.
   Record any driver refusal or fallback. Use described PQ or HLG test
   patterns to check highlights and diffuse white. A screenshot uses the
   sRGB capture path. Quantitative luminance or colour accuracy claims

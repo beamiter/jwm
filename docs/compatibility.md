@@ -265,8 +265,9 @@ they do depends on the backend:
   eligible frame. After a change, JWM waits for a matching page flip on
   that output and reads back the CRTC's `VRR_ENABLED` property. This value
   drives `current_enabled`, `render_decisions.vrr`, the HUD and the
-  wlr-output-management adaptive sync state. A missing read keeps the last
-  observation. A missed read after a toggle schedules one additional
+  wlr-output-management adaptive sync state. An accepted KMS color
+  commit also triggers a fresh VRR read after its flip. A missing read
+  keeps the last observation. A missed read after a change schedules one additional
   synchronous frame. Powered-off and disabled heads and an
   inactive VT never count as active. The value reports the programmed
   setting. Actual panel refresh intervals can still vary.
@@ -295,7 +296,7 @@ they do depends on the backend:
   same eligible fullscreen surface. `jwm-tool msg get_tearing_hints` and
   `render_decisions.tearing` distinguish client demand, blockers and accepted
   async submissions. `submission_cannot_request_async_flip` applies to legacy
-  KMS and cross-device composition. Driver refusals and synchronous retries
+  KMS and all cross-device outputs. Driver refusals and synchronous retries
   are reported separately.
 
   `wayland_mixed_refresh` (default false) lets a ready fast output advance

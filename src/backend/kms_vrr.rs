@@ -91,6 +91,8 @@ pub(super) struct VrrApplyRecord {
     applied: bool,
     /// Value to restore if the pending synchronous submission is rejected.
     change_from: Option<bool>,
+    /// A color commit can reprogram this CRTC without a VRR policy change.
+    color_readback: bool,
     /// One extra synchronous submission on a quiet desktop after a missed
     /// read. A permanently unreadable property must not drive a repaint loop.
     retry_readback: bool,
@@ -251,6 +253,14 @@ impl VrrApplyRecord {
         Some(previous)
     }
 
+    /// HDR and CRTC color properties travel with Smithay's cached VRR bit.
+    /// Invalidate confirmation only after the driver accepts the request.
+    /// This is not a staged VRR toggle and has no VRR value to roll back.
+    pub(super) fn color_commit_queued(&mut self) {
+        self.verify = true;
+        self.color_readback = true;
+    }
+
     /// Only a missed read on a real change warrants an extra frame. Further
     /// misses wait for natural flips. Steady-state frames avoid the ioctl.
     pub(super) fn presented(&mut self, matched: bool, read: impl FnOnce() -> Option<bool>) {
@@ -258,12 +268,13 @@ impl VrrApplyRecord {
             return;
         }
         let changed = self.change_from.take().is_some();
+        let color_changed = std::mem::take(&mut self.color_readback);
         self.retry_readback = false;
         if let Some(value) = read() {
             self.applied = value;
             self.verify = false;
         } else {
-            self.retry_readback = changed;
+            self.retry_readback = changed || color_changed;
         }
     }
 }
@@ -463,6 +474,73 @@ mod tests {
             assert_eq!(status.applied, !original);
             assert!(!status.needs_frame());
             status.presented(true, || panic!("no property query per frame"));
+        }
+    }
+
+    #[test]
+    fn color_commit_rechecks_vrr_even_when_the_override_stays_the_same() {
+        for active in [false, true] {
+            let mut vrr = VrrApplyRecord::new(active);
+            vrr.record(active, Some(active));
+            vrr.presented(true, || Some(active));
+            assert_eq!(
+                vrr.confirmed_override(Some(active), true, true),
+                Some(active)
+            );
+            vrr.color_commit_queued();
+            assert_eq!(vrr.confirmed_override(Some(active), true, true), None);
+            assert!(!vrr.confirmed_adaptive() && !vrr.confirmed_fixed());
+            assert!(!vrr.needs_frame() && !vrr.should_attempt(active));
+            assert_eq!(vrr.queue_rejected(true), None);
+            vrr.presented(false, || panic!("stale color frame"));
+            vrr.presented(true, || Some(!active));
+            assert_eq!(vrr.observed(true, true, true), Some(!active));
+            assert_eq!(
+                vrr.control_status(Some(active), true, true).state,
+                VrrControlState::Mismatch
+            );
+            vrr.presented(true, || panic!("steady state"));
+
+            // An explicit retry can be rejected with Smithay still caching
+            // the target. Restore the post-color readback in that case.
+            let mut policy = Some(active);
+            let mode = VrrMode::from_override(policy);
+            vrr.request(&mut policy, mode, true).unwrap();
+            assert!(vrr.should_attempt(active));
+            vrr.record(active, Some(active));
+            assert_eq!(vrr.queue_rejected(true), Some(!active));
+            vrr.presented(true, || Some(!active));
+            assert_eq!(
+                vrr.control_status(policy, true, true).state,
+                VrrControlState::Rejected
+            );
+            assert_eq!(vrr.observed(true, true, true), Some(!active));
+        }
+    }
+
+    #[test]
+    fn color_readback_miss_keeps_the_last_observation_and_retries_only_once() {
+        for toggle in [false, true] {
+            let mut vrr = VrrApplyRecord::new(true);
+            vrr.record(true, Some(true));
+            vrr.presented(true, || Some(true));
+            if toggle {
+                vrr.record(false, Some(true));
+            }
+            vrr.color_commit_queued();
+            vrr.presented(true, || None);
+            assert!(vrr.needs_frame());
+            assert_eq!(vrr.observed(true, true, true), Some(true));
+            assert_eq!(
+                vrr.control_status(Some(!toggle), true, true).state,
+                VrrControlState::AwaitingReadback
+            );
+            vrr.presented(true, || None);
+            assert!(!vrr.needs_frame());
+            assert!(!vrr.confirmed_adaptive() && !vrr.confirmed_fixed());
+            vrr.presented(true, || Some(!toggle));
+            assert_eq!(vrr.confirmed_adaptive(), !toggle);
+            assert_eq!(vrr.confirmed_fixed(), toggle);
         }
     }
 

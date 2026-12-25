@@ -565,7 +565,7 @@ def validate_power_cycle(snapshots, generations, secondary="Virtual-2"):
         disabled = label in ("blanked", "dark_motion")
         if disabled:
             require(all(rows[1].get(key) is None for key in
-                        ("scanout_buffer_path", "scanout_fourcc", "scanout_modifier")),
+                        ("scanout_buffer_path", "scanout_fourcc", "scanout_modifier", "scanout_sync")),
                     f"{label} dark secondary still reports a scanout framebuffer")
         require(tx and tx["success"] and not tx["failed_outputs"] and not tx["rollback_attempted"]
                 and management["soft_disabled_outputs"] == ([secondary] if disabled else [])
@@ -598,6 +598,13 @@ def validate_scanout_devices(status, label, rows, disabled=(), cards=(0, 1)):
         require(row["render_device"] == "/dev/dri/card0" and row["scanout_device"] == f"/dev/dri/card{cards[i]}"
                 and (path in routes or (name in disabled and path is None)),
                 f"{label} invalid scanout route on {name}")
+        # These guests draw the compositor desktop. A direct client's
+        # acquire signal cannot account for that framebuffer.
+        if name not in disabled:
+            allowed = {"local": (None,), "cpu_copy": ("cpu_copy",),
+                       "prime": ("render_complete", "in_fence_fd")}
+            require(row.get("scanout_sync") in allowed[path],
+                    f"{label} invalid scanout synchronization on {name}")
         reason = next(r["refusal"] for r in refusals if r["output"] == name)
         require((reason == "scanout_chain_cross_device") == bool(i),
                 f"{label} incorrect cross-device HDR refusal on {name}")

@@ -423,7 +423,7 @@ fn fbo_provenance_hidden_clipped_overlay_and_cached_redraw_never_certify_old_can
 #[cfg(feature = "backend-wayland-udev")]
 mod native {
     use super::*;
-    use crate::backend::wayland_udev::backend::fbo_presentation;
+    use crate::backend::wayland_udev::backend::fbo_presentation::{self, OutputRoute, Prepared};
     use crate::backend::wayland_udev::image_copy_capture::{
         authority_tests::App, wire_test_client::Server,
     };
@@ -587,7 +587,11 @@ mod native {
         let scene = [(app.window.raw(), 8, 6, 16, 12)];
         let prepared = fbo_presentation::prepare(&server.state, &mut gl.renderer, &scene).unwrap();
         let candidate = prepared.candidate();
-        let deferred = prepared.defer(&server.state, true).unwrap();
+        let route = OutputRoute {
+            generation: 41,
+            desktop_rect: candidate.rect,
+        };
+        let deferred = prepared.defer(&server.state, Some(route)).unwrap();
         assert!(deferred.may_retry(&server.state, deferred.next_wakeup(true)));
         assert!(!deferred.may_retry(&server.state, deferred.next_wakeup(false)));
         let resumed = deferred
@@ -602,7 +606,7 @@ mod native {
                 .all(|event| event.sender != first)
         );
 
-        let deferred = resumed.defer(&server.state, false).unwrap();
+        let deferred = resumed.defer(&server.state, None).unwrap();
         assert_eq!(deferred.next_wakeup(true), deferred.next_wakeup(false));
         let second = commit(&mut server, &mut app, [255, 0, 0, 255], 1);
         assert!(
@@ -630,6 +634,90 @@ mod native {
                 .count(),
             1,
         );
+    }
+
+    #[test]
+    fn fbo_provenance_first_draw_without_receipt_transfers_only_matching_direct_feedback() {
+        let Some(mut gl) = HeadlessSmithayGles::new() else {
+            return;
+        };
+        for mode in [
+            "match",
+            "wrong-output",
+            "wrong-surface",
+            "partial",
+            "late-commit",
+        ] {
+            let (mut server, mut app) = setup();
+            let other = (mode == "wrong-surface")
+                .then(|| App::with_size_color(&mut server, [0, 255, 0, 255], 16, 12));
+            let feedback = commit(&mut server, &mut app, [0, 0, 255, 255], 1);
+            let scene = [(app.window.raw(), 16, 0, 16, 12)];
+            let prepared =
+                fbo_presentation::prepare(&server.state, &mut gl.renderer, &scene).unwrap();
+            // The first import owns the feedback, but no FBO draw has issued a receipt.
+            let route = OutputRoute {
+                generation: 41,
+                desktop_rect: if mode == "partial" {
+                    (16, 0, 32, 12)
+                } else {
+                    prepared.candidate().rect
+                },
+            };
+            let mut pending = prepared.defer(&server.state, Some(route));
+            assert!(pending.is_some(), "{mode}");
+            let target = if mode == "wrong-output" {
+                OutputRoute {
+                    generation: 42,
+                    ..route
+                }
+            } else {
+                route
+            };
+            let window = other.as_ref().map_or(app.window, |other| other.window);
+            let surface = server.state.surface_for_window(window).unwrap();
+            let next =
+                (mode == "late-commit").then(|| commit(&mut server, &mut app, [0, 255, 0, 255], 1));
+            let callbacks =
+                Prepared::take_direct_callbacks(&mut pending, &server.state, &surface, target);
+            assert_eq!(callbacks.len(), usize::from(mode == "match"), "{mode}");
+            assert_eq!(pending.is_none(), mode == "match", "{mode}");
+            assert!(
+                Prepared::take_direct_callbacks(&mut pending, &server.state, &surface, target)
+                    .is_empty(),
+                "{mode}"
+            );
+            assert_eq!(pending.is_none(), mode == "match", "{mode}");
+
+            // This is an ownership check without a real page flip.
+            for callback in callbacks {
+                callback.discarded();
+            }
+            drop(pending);
+            server.roundtrip();
+            let events = app.client.events();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.sender == feedback && event.opcode == 2)
+                    .count(),
+                1,
+                "{mode}"
+            );
+            if let Some(next) = next {
+                assert!(events.iter().all(|event| event.sender != next));
+                drop(fbo_presentation::prepare(&server.state, &mut gl.renderer, &scene).unwrap());
+                server.roundtrip();
+                assert_eq!(
+                    app.client
+                        .events()
+                        .iter()
+                        .filter(|event| event.sender == next && event.opcode == 2)
+                        .count(),
+                    1
+                );
+            }
+        }
     }
 
     #[test]

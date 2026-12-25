@@ -582,6 +582,9 @@ pub struct PresentationTimingOutputStatus {
     pub scanout_device: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanout_buffer_path: Option<ScanoutBufferPath>,
+    /// Synchronization used by a confirmed cross-device primary plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanout_sync: Option<String>,
     /// DRM fourcc on the primary plane, including any opaque substitution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanout_fourcc: Option<String>,
