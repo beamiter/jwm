@@ -118,6 +118,9 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- In **Ctrl+Alt+V**, select multiline text and use **F1** to join lines
+  or **F2** to remove shared indentation. **Enter** copies the original.
+  The picker respects custom panel bindings for its function keys.
 - In **Ctrl+Alt+W**, switch among images, live scenes, display controls
   and motion settings with **Ctrl+Tab**. Search and refresh keep the chosen
   category and screen. The preview resizes with the space beside the list.

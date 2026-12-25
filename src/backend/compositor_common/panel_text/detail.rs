@@ -174,7 +174,7 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
             row.put(value, right, row_h * 0.5);
             slots[i + 1] = row.image;
         }
-        // Link previews use the third, unbound slot for the host and the
+        // Links and multiline text use the third, unbound slot for the
         // original excerpt. The other slots remain independent button labels.
         if preview.actions[2].is_none() {
             let count = preview.actions.iter().flatten().count() as f32;
@@ -185,7 +185,14 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
             let limit = ((room - title_h - TEXT_GAP - 4.) / pitch)
                 .floor()
                 .clamp(0., 10.) as usize;
-            let text = link_excerpt(&detail.body, desc, size, inner, limit);
+            let text = if matches!(
+                preview.actions[0],
+                Some((crate::backend::api::ClipboardAction::JoinLines, _))
+            ) {
+                excerpt(&detail.body, desc, size, inner, limit)
+            } else {
+                link_excerpt(&detail.body, desc, size, inner, limit)
+            };
             let body = font::render_ui_rows(&text, desc, size, scale, ui.hint_ink, pitch);
             let body_h = body.2 as f32 / scale;
             let original_h = (title_h + TEXT_GAP + body_h).ceil();
@@ -627,6 +634,45 @@ mod tests {
                     } else {
                         panel::Hit::Panel
                     }
+                );
+            }
+            // Joining lines is the first action even if there is no
+            // indentation to remove. Keep the second slot inert.
+            {
+                use crate::backend::api::{ClipboardAction::JoinLines, ClipboardPreview};
+                let mut text = overlay.clone();
+                text.picker_detail = Some(PickerDetail {
+                    category: "Text",
+                    title: "Original".into(),
+                    body: "First\n  Second".into(),
+                    caption: "14B".into(),
+                    clipboard: Some(Box::new(ClipboardPreview {
+                        id: 9,
+                        swatch: None,
+                        cleaned_link: None,
+                        actions: [Some((JoinLines, "2 lines → 1".into())), None, None],
+                        shortcuts: [true; 3],
+                    })),
+                });
+                let sizes = rasterize(&text, viewport, scale)
+                    .map(|(_, w, h)| (w as f32 / scale, h as f32 / scale));
+                let view = Detail::layout(
+                    &layout,
+                    &text,
+                    &style,
+                    sizes,
+                    false,
+                    false,
+                    Default::default(),
+                );
+                assert!(view.positions[3].is_some());
+                assert!(view.controls[5].is_none());
+                let hit = panel::HitGeometry::new(card, &layout, 3)
+                    .with_clipboard_buttons(view.clipboard_buttons);
+                let [x, y, w, h] = view.controls[4].as_ref().unwrap().rect;
+                assert_eq!(
+                    hit.hit_test((x + w * 0.5) as f64, (y + h * 0.5) as f64),
+                    panel::Hit::CopyClipboard(9, JoinLines)
                 );
             }
             let blank = Detail::layout(

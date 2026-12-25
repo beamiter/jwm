@@ -210,6 +210,22 @@ mv "$HOME/args.tmp" "$HOME/args"
         assert copies()[0]["preview"] == expected, query
         previous = expected
 
+    # Check the actual X selection. IPC previews collapse whitespace, so they
+    # cannot distinguish a dedented copy from the original.
+    paragraph = "  桌面\r\n    体验\n  Project notes\n"
+    for chord, expected in [
+        ("F1", "桌面体验 Project notes"),
+        ("F2", "桌面\r\n  体验\nProject notes\n"),
+        ("Return", paragraph),
+    ]:
+        FIXTURE.command(ipc, "clipboard_record", {"text": paragraph})
+        key("ctrl+alt+v")
+        wait(lambda: panel() == "clipboard_picker", "multiline clipboard")
+        type_text("is:multiline")
+        key(chord)
+        wait(lambda: not panel(), f"close clipboard after {chord}")
+        wait(lambda: selection_owned(expected), f"multiline clipboard {chord}")
+
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
         client.connect(str(ipc))

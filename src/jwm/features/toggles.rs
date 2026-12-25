@@ -2566,19 +2566,19 @@ impl Jwm {
                         }
                         ClipboardAction::CleanLink => "Clean link copied".into(),
                         ClipboardAction::Host => "Host copied".into(),
+                        ClipboardAction::JoinLines => "Copied as one line".into(),
+                        ClipboardAction::Dedent => "Copied without shared indentation".into(),
                     },
                     timeout_ms: 1800,
                     ..Default::default()
                 },
             );
         } else {
-            self.features.system_ui.set_clipboard_message(
-                if matches!(action, ClipboardAction::Color(_)) {
-                    "Could not copy color"
-                } else {
-                    "Could not copy link"
-                },
-            );
+            self.features.system_ui.set_clipboard_message(match action {
+                ClipboardAction::Color(_) => "Could not copy color",
+                ClipboardAction::CleanLink | ClipboardAction::Host => "Could not copy link",
+                ClipboardAction::JoinLines | ClipboardAction::Dedent => "Could not copy text",
+            });
             self.sync_system_ui(backend);
         }
     }

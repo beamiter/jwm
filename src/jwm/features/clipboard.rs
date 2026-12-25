@@ -16,6 +16,7 @@
 //! decoder for those formats.
 
 mod link;
+mod multiline;
 use crate::backend::api::{ClipboardAction, ClipboardPreview, ClipboardScope, ColorFormat};
 use crate::config::CONFIG;
 use std::collections::VecDeque;
@@ -268,6 +269,14 @@ impl ClipboardHistory {
                     }
                 } else if let Some(link) = link::Link::parse(text) {
                     link.detail(id, text, start, caption)
+                } else if let Some(lines) = multiline::Multiline::parse(text) {
+                    PickerDetail {
+                        category: "Text",
+                        title: "Original".into(),
+                        body: detail_text(text.get(start..)?, start > 0),
+                        caption,
+                        clipboard: Some(Box::new(lines.preview(id))),
+                    }
                 } else {
                     let link = web_link(text);
                     let credentials =
@@ -658,6 +667,9 @@ pub(super) fn variant(text: &str, action: ClipboardAction) -> Option<String> {
     match action {
         ClipboardAction::Color(format) => Some(color_literal(parse_color_literal(text)?, format)),
         ClipboardAction::CleanLink | ClipboardAction::Host => link::Link::parse(text)?.copy(action),
+        ClipboardAction::JoinLines | ClipboardAction::Dedent => {
+            multiline::Multiline::parse(text)?.copy(action)
+        }
     }
 }
 

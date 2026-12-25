@@ -71,6 +71,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Look up a shortcut](docs/keyboard-shortcuts.md) | Open **Alt+Shift+/** and type `ctrl+alt+v`, `alt record` or `剪贴板`. |
 | [Pin a favorite app](docs/launcher.md#pin-an-application) | In **Alt+R**, highlight an application and press **Ctrl+P** or right-click it. From All, press **Ctrl+Shift+Tab** for Pinned. |
 | [Filter open windows](docs/window-switcher.md#find-a-window-while-switching) | Hold **Alt** after **Alt+Tab** and type a title or app name. Release **Alt** to switch. With no matches, focus stays put. |
+| [Join lines or remove indentation](docs/clipboard.md#join-lines-or-remove-shared-indentation) | In **Ctrl+Alt+V**, choose multiline text. **F1** joins lines, **F2** removes shared indentation when available and **Enter** copies the original. |
 | [Copy a clean link](docs/clipboard.md#copy-a-clean-link-or-host) | Select a web link in **Ctrl+Alt+V**. **F1** removes recognized tracking fields when available. **F2** copies the host. **Enter** keeps the original. |
 | [Browse wallpapers](docs/wallpaper.md#browse-by-category) | Open **Ctrl+Alt+W** and press **Ctrl+Tab** for Images, then again for Scenes. Type to filter the current category. |
 | [Count days or shift a date](docs/launcher.md#calendar-dates) | Press **Alt+R** and enter `date: today + 2w` or `日期：今天到明天`. **Enter** copies the result. |

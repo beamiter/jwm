@@ -5163,6 +5163,35 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_multiline_clicks_match_on_release_and_keep_the_original() {
+        use crate::backend::api::ClipboardAction::{Dedent, JoinLines};
+        use crate::jwm::features::{ClipboardEntry, SystemUiState};
+        let raw = "  first\n    second\n";
+        for (action, expected) in [(JoinLines, "first second"), (Dedent, "first\n  second\n")] {
+            let mut jwm = empty_jwm();
+            let mut backend = RenderSpyBackend::new();
+            jwm.features.clipboard.record(raw, 1);
+            jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+            jwm.sync_system_ui(&mut backend);
+            let overlay = backend.system_ui_updates.last().unwrap().as_ref().unwrap();
+            assert!(overlay.hint.contains("F1 Join lines") && overlay.hint.contains("F2 Dedent"));
+            let (id, _) = jwm.features.system_ui.clipboard_target().unwrap();
+            backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(id, JoinLines);
+            capture_press(&mut jwm, &mut backend, 60., 10.);
+            backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(id, Dedent);
+            capture_release(&mut jwm, &mut backend, 60., 50.);
+            assert!(backend.clipboard_offers.is_empty());
+            backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(id, action);
+            capture_press(&mut jwm, &mut backend, 60., 10.);
+            capture_release(&mut jwm, &mut backend, 60., 10.);
+            assert_eq!(backend.clipboard_offers, [expected]);
+            assert!(!jwm.features.system_ui.is_active());
+            assert!(matches!(jwm.features.clipboard.get(1),
+                Some(ClipboardEntry::Text { text, .. }) if text == raw));
+        }
+    }
+
+    #[test]
     fn clipboard_color_hides_reserved_shortcuts_and_preserves_the_pointer_action() {
         use crate::jwm::{features::SystemUiState, types::WMKey};
         let mut jwm = empty_jwm();

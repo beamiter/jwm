@@ -1565,6 +1565,8 @@ pub enum ClipboardAction {
     Color(ColorFormat),
     CleanLink,
     Host,
+    JoinLines,
+    Dedent,
 }
 
 impl ClipboardAction {
@@ -1573,6 +1575,8 @@ impl ClipboardAction {
             Self::Color(f) => f.name(),
             Self::CleanLink => "Clean link",
             Self::Host => "Host",
+            Self::JoinLines => "Join lines",
+            Self::Dedent => "Dedent",
         }
     }
 }

@@ -4244,10 +4244,12 @@ impl Jwm {
             // table is consulted here first: the opener sees its own panel on
             // screen and closes it (see `Jwm::toggle_off_system_ui`).
             //
-            // Only bindings carrying a modifier qualify. A bare key belongs to
-            // whatever the panel is typing into — the launcher query, a Wi-Fi
-            // passphrase — and must not be stolen from it.
-            if !locked && !(clean_state & key_mods).is_empty() {
+            // A bare printable key belongs to the panel's input field.
+            // Clipboard function keys are nonprinting and the picker already
+            // hides shortcuts reserved for a panel toggle.
+            let clipboard_action_key = self.features.system_ui.is_clipboard_picker()
+                && matches!(keysym, keys::KEY_F1 | keys::KEY_F2 | keys::KEY_F3);
+            if !locked && (clipboard_action_key || !(clean_state & key_mods).is_empty()) {
                 let toggle = self
                     .key_bindings
                     .iter()
@@ -4721,10 +4723,7 @@ impl Jwm {
                     if !repeat {
                         self.copy_selected_clipboard(backend);
                     }
-                } else if plain
-                    && !repeat
-                    && matches!(keysym, keys::KEY_F1 | keys::KEY_F2 | keys::KEY_F3)
-                {
+                } else if plain && !repeat && clipboard_action_key {
                     let slot = (keysym - keys::KEY_F1) as usize;
                     if let Some(preview) = self
                         .features
@@ -9246,6 +9245,56 @@ mod tests {
             }
             dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::empty(), false);
             assert!(attempted(&jwm));
+            assert_eq!(before, jwm.clipboard_json());
+        }
+    }
+
+    #[test]
+    fn clipboard_multiline_respects_panel_function_keys_and_unicode_input() {
+        use crate::jwm::{features::SystemUiState, types::WMKey};
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        jwm.features.clipboard.record("  中文\n  段落", 4);
+        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        let before = jwm.clipboard_json();
+        for key in [0x0100_4e2d, keys::KEY_F2] {
+            jwm.key_bindings.push(WMKey::new(
+                Mods::empty(),
+                key,
+                Some(Jwm::clipboard_picker),
+                WMArgEnum::Int(0),
+            ));
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::empty(), false);
+            if key == 0x0100_4e2d {
+                assert_eq!(jwm.features.system_ui.clipboard_query(), Some("中"));
+                assert_eq!(jwm.features.system_ui.selected_clipboard(), Some(0));
+            }
+        }
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(before, jwm.clipboard_json());
+    }
+
+    #[test]
+    fn clipboard_multiline_keys_only_dispatch_available_actions() {
+        use crate::jwm::features::SystemUiState;
+        for (text, key, expected) in [
+            ("one\ntwo", keys::KEY_F1, true),
+            ("one\ntwo", keys::KEY_F2, false),
+            ("  one\n  two", keys::KEY_F2, true),
+            ("  one\n  two", keys::KEY_F3, false),
+        ] {
+            let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+            jwm.features.clipboard.record(text, 4);
+            jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+            jwm.sync_system_ui(&mut backend);
+            let before = jwm.clipboard_json();
+            // This backend refuses offers. Only an available shortcut should
+            // reach it and display a retryable error.
+            dispatch_shell_test_key(&mut jwm, &mut backend, &input, key, Mods::empty(), false);
+            assert_eq!(
+                matches!(&jwm.features.system_ui, SystemUiState::ListPanel { message, .. }
+                    if message == "Could not copy text"),
+                expected
+            );
             assert_eq!(before, jwm.clipboard_json());
         }
     }
