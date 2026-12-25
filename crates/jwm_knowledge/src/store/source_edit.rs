@@ -12,6 +12,7 @@ impl Store {
         &mut self,
         space: SpaceId,
         authorization: i64,
+        expected_document: Option<&str>,
         previous: &[u8],
         observation: FileObservation<'_>,
         verify: impl FnOnce() -> Result<()>,
@@ -53,6 +54,18 @@ impl Store {
                 },
             )
             .optional()?;
+        if let Some(expected) = expected_document {
+            // A registered handoff is scoped to the original document and
+            // its membership, not merely whatever currently occupies a path.
+            if !existing.as_ref().is_some_and(|(id, _, key)| id == expected && key == previous)
+                || !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM space_documents WHERE space_id=? AND document_id=?)",
+                    params![space.0, expected], |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(StoreError::SourceChanged);
+            }
+        }
         if let Some((document, notes_id, identity)) = existing {
             if identity != previous && identity != observation.source_identity {
                 return Err(StoreError::SourceChanged);

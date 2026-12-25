@@ -13,7 +13,7 @@ use crate::{
         self, FINGERPRINT_BYTES, LocalIdentity, LocalSourceError, LocalText, METADATA_BYTES,
     },
     markdown,
-    notes_member::NotesMemberVersion,
+    notes_member::{NotesMemberVersion, RegisteredNotesRoute},
     store::{
         CollectionId, Excerpt, FileObservation, RenameBinding, Root, SpaceId, Store, StoreError,
         VersionId,
@@ -114,10 +114,92 @@ pub fn save_edited_text(
     max_bytes: usize,
     cancel: &Cancellation,
 ) -> Result<LocalText> {
+    save_bound_text(
+        store, space, root, relative, expected, original, edited, max_bytes, cancel, None,
+    )
+}
+
+/// Save the same registered Notes document that Files explicitly handed off.
+/// This does not adopt a replacement based only on its name or embedded ID.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The exact route, path, revision and bytes are separate witnesses"
+)]
+pub fn save_registered_note(
+    store: &mut Store,
+    route: &RegisteredNotesRoute,
+    notebook: &Path,
+    file: &Path,
+    expected: FileVersion,
+    original: &str,
+    edited: &str,
+    cancel: &Cancellation,
+) -> Result<LocalText> {
+    let space = SpaceId::from_raw(route.space);
+    let (path, identity, root) = saved_source(store, space, &route.document_id)?;
+    if path != file || root.path != notebook || !supports_text(file) {
+        return Err(TextWorkspaceError::Unavailable(
+            SourceUnavailable::Unverified,
+        ));
+    }
+    let relative = path
+        .strip_prefix(&root.path)
+        .map_err(|_| TextWorkspaceError::Unavailable(SourceUnavailable::Unverified))?;
+    let root_identity = verify_root(&root)?;
+    let (identity_key, fallback) = local_source::split_source_key(&identity).ok_or(
+        TextWorkspaceError::Unavailable(SourceUnavailable::Unverified),
+    )?;
+    let baseline = local_source::read_bound_text(
+        &root.path,
+        root_identity,
+        relative,
+        identity_key,
+        fallback.map(|f| &f[..METADATA_BYTES]),
+        MAX_TEXT_BYTES,
+        cancel,
+    )
+    .map_err(classify_read_error)?;
+    if baseline.version != expected
+        || baseline.text != original
+        || text_binding(&baseline).0 != identity
+    {
+        return Err(TextWorkspaceError::Unavailable(SourceUnavailable::Replaced));
+    }
+    save_bound_text(
+        store,
+        space,
+        &root,
+        relative,
+        expected,
+        original,
+        edited,
+        MAX_TEXT_BYTES,
+        cancel,
+        Some(route),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the editor save witnesses together with the optional registered route"
+)]
+fn save_bound_text(
+    store: &mut Store,
+    space: SpaceId,
+    root: &Root,
+    relative: &Path,
+    expected: FileVersion,
+    original: &str,
+    edited: &str,
+    max_bytes: usize,
+    cancel: &Cancellation,
+    registered: Option<&RegisteredNotesRoute>,
+) -> Result<LocalText> {
     require_readable(relative)?;
     let root_identity = verify_root(root)?;
     let (authorization, roots) = store.root_authorization(space)?;
-    if !roots.contains(root) {
+    if !roots.contains(root) || registered.is_some_and(|route| route.root_revision != authorization)
+    {
         return Err(StoreError::RootNotAuthorized.into());
     }
     let root_key = root_identity.key_bytes();
@@ -139,6 +221,7 @@ pub fn save_edited_text(
                 .rebind_edited_source(
                     space,
                     authorization,
+                    registered.map(|route| route.document_id.as_str()),
                     &old_key,
                     FileObservation {
                         root_path: &root.path,
@@ -233,6 +316,7 @@ pub struct NotesLaunch {
     pub root: PathBuf,
     pub file: PathBuf,
     pub verification: NotesMemberVersion,
+    pub registered_route: RegisteredNotesRoute,
 }
 
 /// Authorize an explicit editor launch only for the revision still shown in Files.
@@ -246,6 +330,10 @@ pub fn prepare_notes_launch(
         return Err(TextWorkspaceError::Unavailable(
             SourceUnavailable::Unverified,
         ));
+    }
+    let (root_revision, roots) = store.root_authorization(opened.space)?;
+    if !roots.contains(&root) {
+        return Err(StoreError::RootNotAuthorized.into());
     }
     let expected_root = verify_root(&root)?;
     let relative = path
@@ -269,7 +357,11 @@ pub fn prepare_notes_launch(
     pinned.verify(cancel)?;
     let (current_path, current_key, current_root) =
         saved_source(store, opened.space, opened.document_id())?;
-    if current_path != path || current_key != identity || current_root != root {
+    if current_path != path
+        || current_key != identity
+        || current_root != root
+        || store.root_authorization(opened.space)?.0 != root_revision
+    {
         return Err(TextWorkspaceError::Unavailable(
             SourceUnavailable::Unverified,
         ));
@@ -282,6 +374,11 @@ pub fn prepare_notes_launch(
         root: root.path.clone(),
         file: path,
         verification: version,
+        registered_route: RegisteredNotesRoute {
+            space: opened.space.as_i64(),
+            root_revision,
+            document_id: opened.document_id().to_owned(),
+        },
     })
 }
 
@@ -831,6 +928,252 @@ mod tests {
                 .unwrap()
                 .captured_path,
             file
+        );
+    }
+
+    #[test]
+    fn registered_notes_save_preserves_exact_document_versions_and_citations() {
+        let fixture = Fixture::new();
+        let root = fixture.source_dir();
+        let file = root.join("note.md");
+        let before = format!("\u{feff}# 研究\r\n证据\r\n<!-- jwm-document-id: {NOTE_ID} -->\r\n");
+        fs::write(&file, &before).unwrap();
+        let cancel = Cancellation::default();
+        let mut store = fixture.store();
+        let space = store.create_space("Review").unwrap();
+        attach_root(&mut store, space, &root).unwrap();
+        let opened =
+            register_text(&mut store, space, &root, Path::new("note.md"), &cancel).unwrap();
+        assert_eq!(opened.document_id(), NOTE_ID);
+        assert_eq!(opened.text(), before);
+        let first_version = opened.version();
+        let start = before.find("证据").unwrap();
+        let captured = capture_selection(
+            &mut store,
+            space,
+            &opened,
+            CaptureSelection {
+                request_id: CAPTURE_ID,
+                range: start..start + "证据".len(),
+                comment: "saved citation",
+                markdown_hint: None,
+            },
+        )
+        .unwrap();
+        let handoff = prepare_notes_launch(&store, &opened, &cancel).unwrap();
+        let route = RegisteredNotesRoute::decode(&handoff.registered_route.encode()).unwrap();
+        assert_eq!(route, handoff.registered_route);
+        let mut current = before;
+        for index in 0..3 {
+            let expected = FileVersion::from(&fs::metadata(&file).unwrap());
+            let next = format!("{current}New {index}\r\n");
+            let saved = save_registered_note(
+                &mut store, &route, &root, &file, expected, &current, &next, &cancel,
+            )
+            .unwrap();
+            assert_ne!(expected.identity(), saved.version.identity());
+            assert_eq!(fs::read(&file).unwrap(), next.as_bytes());
+            let reopened = open_text(&mut store, space, NOTE_ID, &cancel).unwrap();
+            assert_eq!(reopened.text(), next);
+            assert_ne!(reopened.version(), first_version);
+            assert_eq!(store.documents(space, None).unwrap().len(), 1);
+            assert_eq!(
+                store.excerpts(space, NOTE_ID).unwrap(),
+                vec![captured.clone()]
+            );
+            current = next;
+        }
+        assert_eq!(
+            store.version(first_version).unwrap().unwrap().captured_path,
+            file
+        );
+        let reopened = reopen_excerpt(&mut store, space, &captured, &cancel).unwrap();
+        assert!(matches!(
+            reopened.resolution,
+            AnchorResolution::Exact(_) | AnchorResolution::Updated(_)
+        ));
+        assert_eq!(reopened.source.unwrap().text(), current);
+        drop(store);
+        let mut store = fixture.store();
+        assert_eq!(
+            open_text(&mut store, space, NOTE_ID, &cancel)
+                .unwrap()
+                .text(),
+            current
+        );
+    }
+
+    #[test]
+    fn registered_notes_save_rejects_stale_revision_membership_and_replacement() {
+        let fixture = Fixture::new();
+        let root = fixture.source_dir();
+        let file = root.join("note.md");
+        let before = format!("<!-- jwm-document-id: {NOTE_ID} -->\noriginal\n");
+        let after = format!("{before}edit\n");
+        fs::write(&file, &before).unwrap();
+        let cancel = Cancellation::default();
+        let mut store = fixture.store();
+        let space = store.create_space("Review").unwrap();
+        attach_root(&mut store, space, &root).unwrap();
+        let opened =
+            register_text(&mut store, space, &root, Path::new("note.md"), &cancel).unwrap();
+        let route = prepare_notes_launch(&store, &opened, &cancel)
+            .unwrap()
+            .registered_route;
+        let stamp = FileVersion::from(&fs::metadata(&file).unwrap());
+        let other = root.join("other.md");
+        fs::write(&other, &before).unwrap();
+        assert!(
+            save_registered_note(
+                &mut store,
+                &route,
+                &root,
+                &other,
+                FileVersion::from(&fs::metadata(&other).unwrap()),
+                &before,
+                &after,
+                &cancel
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&other).unwrap(), before);
+        let saved = save_registered_note(
+            &mut store, &route, &root, &file, stamp, &before, &after, &cancel,
+        )
+        .unwrap();
+        assert!(
+            save_registered_note(
+                &mut store, &route, &root, &file, stamp, &before, "stale", &cancel
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), after);
+        // A root revoked and reattached is not the grant that launched this editor.
+        store.revoke_root(space, &root).unwrap();
+        attach_root(&mut store, space, &root).unwrap();
+        assert!(
+            save_registered_note(
+                &mut store,
+                &route,
+                &root,
+                &file,
+                saved.version,
+                &after,
+                "revoked",
+                &cancel
+            )
+            .is_err()
+        );
+        let reopened = open_text(&mut store, space, NOTE_ID, &cancel).unwrap();
+        let route = prepare_notes_launch(&store, &reopened, &cancel)
+            .unwrap()
+            .registered_route;
+        // A byte-identical clone of the original Notes ID is still a foreign inode.
+        fs::write(&other, &after).unwrap();
+        fs::rename(&other, &file).unwrap();
+        let foreign_stamp = FileVersion::from(&fs::metadata(&file).unwrap());
+        assert_ne!(foreign_stamp.identity(), saved.version.identity());
+        assert!(
+            save_registered_note(
+                &mut store,
+                &route,
+                &root,
+                &file,
+                foreign_stamp,
+                &after,
+                "foreign",
+                &cancel
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), after);
+        assert!(open_text(&mut store, space, NOTE_ID, &cancel).is_err());
+        store.remove_document(space, NOTE_ID).unwrap();
+        assert!(
+            save_registered_note(
+                &mut store,
+                &route,
+                &root,
+                &file,
+                foreign_stamp,
+                &after,
+                "no membership",
+                &cancel
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), after);
+    }
+
+    #[test]
+    fn registered_publication_rechecks_membership_and_rolls_back_rejected_metadata() {
+        let fixture = Fixture::new();
+        let root = fixture.source_dir();
+        let file = root.join("note.md");
+        let before = format!("<!-- jwm-document-id: {NOTE_ID} -->\noriginal\n");
+        fs::write(&file, &before).unwrap();
+        let cancel = Cancellation::default();
+        let mut store = fixture.store();
+        let space = store.create_space("Review").unwrap();
+        let other_space = store.create_space("Other").unwrap();
+        for scope in [space, other_space] {
+            attach_root(&mut store, scope, &root).unwrap();
+            register_text(&mut store, scope, &root, Path::new("note.md"), &cancel).unwrap();
+        }
+        let opened = open_text(&mut store, space, NOTE_ID, &cancel).unwrap();
+        let route = prepare_notes_launch(&store, &opened, &cancel)
+            .unwrap()
+            .registered_route;
+        let root_record = store.roots(space).unwrap().remove(0);
+        let binding = store.document_binding(space, NOTE_ID).unwrap().unwrap();
+        let stamp = FileVersion::from(&fs::metadata(&file).unwrap());
+        let changed = before.replace(NOTE_ID, BLOCK_ID);
+        assert!(
+            save_registered_note(
+                &mut store, &route, &root, &file, stamp, &before, &changed, &cancel
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        assert_eq!(
+            FileVersion::from(&fs::metadata(&file).unwrap()).identity(),
+            stamp.identity()
+        );
+        assert_eq!(
+            store.document_binding(space, NOTE_ID).unwrap().unwrap(),
+            binding
+        );
+        // Simulate membership disappearing after the public preflight.
+        // The other space still holds the exact document and path.
+        store.remove_document(space, NOTE_ID).unwrap();
+        let stamp = FileVersion::from(&fs::metadata(&file).unwrap());
+        assert!(
+            save_bound_text(
+                &mut store,
+                space,
+                &root_record,
+                Path::new("note.md"),
+                stamp,
+                &before,
+                "would corrupt the other space",
+                MAX_TEXT_BYTES,
+                &cancel,
+                Some(&route)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        assert_eq!(
+            FileVersion::from(&fs::metadata(&file).unwrap()).identity(),
+            stamp.identity()
+        );
+        assert!(store.document_binding(space, NOTE_ID).unwrap().is_none());
+        assert_eq!(
+            store
+                .document_binding(other_space, NOTE_ID)
+                .unwrap()
+                .unwrap(),
+            binding
         );
     }
 

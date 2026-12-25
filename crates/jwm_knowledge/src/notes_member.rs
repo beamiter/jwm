@@ -44,9 +44,78 @@ impl NotesMemberVersion {
     }
 }
 
+/// Routing witness for the explicitly collected document opened by Files.
+/// The receiving editor must revalidate this against the live store and
+/// the exact bound file version; a token itself grants no authority.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegisteredNotesRoute {
+    pub(crate) space: i64,
+    pub(crate) root_revision: i64,
+    pub(crate) document_id: String,
+}
+
+impl RegisteredNotesRoute {
+    const PREFIX: &'static str = "jwm-notes-route-v1:";
+
+    pub fn encode(&self) -> String {
+        format!(
+            "{}{}/{}:{}",
+            Self::PREFIX,
+            self.space,
+            self.root_revision,
+            self.document_id
+        )
+    }
+
+    pub fn decode(token: &str) -> Option<Self> {
+        if token.len() > 128 {
+            return None;
+        }
+        let (scope, id) = token.strip_prefix(Self::PREFIX)?.split_once(':')?;
+        let (space, revision) = scope.split_once('/')?;
+        if !space.bytes().all(|b| b.is_ascii_digit())
+            || !revision.bytes().all(|b| b.is_ascii_digit())
+            || !crate::markdown::valid_id(id)
+        {
+            return None;
+        }
+        let space = space.parse().ok()?;
+        let root_revision = revision.parse().ok()?;
+        if space <= 0 || root_revision < 0 {
+            return None;
+        }
+        Some(Self {
+            space,
+            root_revision,
+            document_id: id.to_owned(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_route_token_is_bounded_and_strict() {
+        let route = RegisteredNotesRoute {
+            space: 12,
+            root_revision: 7,
+            document_id: "0123456789abcdef0123456789abcdef".into(),
+        };
+        let encoded = route.encode();
+        assert_eq!(RegisteredNotesRoute::decode(&encoded), Some(route));
+        for bad in [
+            encoded.replace("12/7", "0/7"),
+            encoded.replace("12/7", "12/-1"),
+            encoded.replace("12/7", "99999999999999999999/7"),
+            encoded.replace("route-v1", "route-v2"),
+            format!("{encoded}0"),
+            encoded.replace("abcdef", "ABCDEF"),
+        ] {
+            assert!(RegisteredNotesRoute::decode(&bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn notes_member_token_binds_root_and_full_version() {
