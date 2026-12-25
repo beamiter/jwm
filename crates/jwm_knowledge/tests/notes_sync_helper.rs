@@ -1386,3 +1386,117 @@ fn selected_pull_owns_ordered_locks_and_refuses_changed_or_cancelled_offer() {
         }
     }
 }
+
+#[test]
+fn selectable_preview_binds_exact_offer_and_never_selects_conflict_or_nested_note() {
+    use jwm_knowledge::notes_sync::{
+        FirstSyncKind, LocalRootWitness, ManifestEntry, ReplicaIdentity, ReplicaLock,
+        SelectedNotePull, SelectedPullError, preview_child_pair_offers, pull_selected_note,
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        os::unix::fs::MetadataExt,
+        time::{Duration, Instant},
+    };
+    for reverse in [false, true] {
+        let destination = Sandbox::new();
+        let source = Sandbox::new();
+        let (a, b) = if reverse {
+            ((3, 4), (1, 2))
+        } else {
+            ((1, 2), (3, 4))
+        };
+        let ids = (
+            ReplicaIdentity::decode(&provision(&destination.0, a.0, a.1)).unwrap(),
+            ReplicaIdentity::decode(&provision(&source.0, b.0, b.1)).unwrap(),
+        );
+        let name = "研究 note.md";
+        let original = b"\xef\xbb\xbfsource\r\n";
+        fs::write(source.0.join(name), original).unwrap();
+        fs::write(source.0.join("different.md"), b"remote").unwrap();
+        fs::write(destination.0.join("different.md"), b"local").unwrap();
+        fs::write(source.0.join("same.md"), b"same").unwrap();
+        fs::write(destination.0.join("same.md"), b"same").unwrap();
+        fs::create_dir(source.0.join("nested")).unwrap();
+        fs::write(source.0.join("nested/child.md"), b"nested").unwrap();
+        fs::create_dir(destination.0.join("conflict.md")).unwrap();
+        fs::write(destination.0.join("conflict.md/child.md"), b"local child").unwrap();
+        fs::write(source.0.join("conflict.md"), b"remote").unwrap();
+        let root = fs::File::open(&destination.0).unwrap();
+        let peer_root = fs::File::open(&source.0).unwrap();
+        let peer_meta = peer_root.metadata().unwrap();
+        let peer = || {
+            Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-lock"))
+                .arg(&source.0)
+                .arg("--expect-root")
+                .arg(peer_meta.dev().to_string())
+                .arg(peer_meta.ino().to_string())
+                .arg("--allow-body-read")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let deadline = || Instant::now() + Duration::from_secs(10);
+        let preview =
+            preview_child_pair_offers(pair_child(&destination.0), peer(), ids, deadline()).unwrap();
+        assert_eq!(preview.offers.len(), 1);
+        let offer = &preview.offers[0];
+        assert_eq!(offer.path, name);
+        assert_eq!(
+            offer.offered,
+            ManifestEntry {
+                bytes: original.len() as u64,
+                digest: Sha256::digest(original).into()
+            }
+        );
+        assert!(
+            preview
+                .entries
+                .iter()
+                .any(|entry| entry.path == "nested/child.md"
+                    && entry.kind == FirstSyncKind::PeerOnly)
+        );
+        assert!(
+            preview
+                .entries
+                .iter()
+                .any(|entry| entry.path == "conflict.md"
+                    && entry.kind == FirstSyncKind::PathConflict)
+        );
+        assert!(!destination.0.join(name).exists());
+        assert!(ReplicaLock::try_acquire(&root).is_ok());
+        assert!(ReplicaLock::try_acquire(&peer_root).is_ok());
+        assert!(
+            preview_child_pair_offers(
+                pair_child(&destination.0),
+                pair_child(&source.0),
+                ids,
+                deadline()
+            )
+            .is_err()
+        );
+        // The original selection must survive UI delays unchanged. Even a
+        // same-length new revision must be refused instead of silently read.
+        fs::write(source.0.join(name), b"\xef\xbb\xbfchange\r\n").unwrap();
+        let result = pull_selected_note(
+            peer(),
+            SelectedNotePull {
+                local_root: &destination.0,
+                local_witness: LocalRootWitness::from_file(&root).unwrap(),
+                identities: ids,
+                name: &offer.path,
+                offered: &offer.offered,
+            },
+            deadline(),
+            || Ok(()),
+        );
+        assert!(matches!(result, Err(SelectedPullError::OfferChanged)));
+        assert!(!destination.0.join(name).exists());
+        assert_eq!(
+            fs::read(source.0.join(name)).unwrap(),
+            b"\xef\xbb\xbfchange\r\n"
+        );
+    }
+}

@@ -3,7 +3,8 @@
 mod linux {
     use jwm_knowledge::notes_sync::{
         FirstSyncKind, LocalRootWitness, ReplicaIdentity, encode_preview_summary,
-        open_notebook_root, preview_child_pair, read_replica_identity, verify_identity_pair,
+        open_notebook_root, preview_child_pair, preview_child_pair_offers, read_replica_identity,
+        verify_identity_pair,
     };
     use serde::Deserialize;
     use std::{
@@ -28,7 +29,28 @@ mod linux {
         peer_helper: String,
         known_hosts: PathBuf,
         identity_file: PathBuf,
+        #[serde(default)]
+        peer_body_read: Option<PeerBodyRead>,
     }
+
+    /// Presence is an explicit operator opt-in for the fixed v4 root.
+    /// Ordinary previews continue negotiating v3 even when this is present.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PeerBodyRead {
+        device: u64,
+        inode: u64,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Output {
+        Entries,
+        Summary,
+        Offers,
+    }
+
+    const MAX_SELECTABLE_OFFERS: usize = 128;
+    const MAX_OFFERS_JSON_BYTES: usize = 4 * 1024 * 1024;
 
     fn identity(hex: &str) -> Result<ReplicaIdentity, &'static str> {
         if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -86,7 +108,7 @@ mod linux {
                 .all(|b| b.is_ascii_alphanumeric() || allowed.contains(&b))
     }
 
-    fn ssh_command(pair: &Pair) -> Result<Command, &'static str> {
+    fn ssh_command(pair: &Pair, body_read: bool) -> Result<Command, &'static str> {
         if !token(&pair.peer_host, b".-:", 253)
             || !token(&pair.peer_user, b"._-", 64)
             || pair.peer_port == 0
@@ -95,11 +117,21 @@ mod linux {
         }
         let known = ssh_file(&pair.known_hosts)?;
         let key = ssh_file(&pair.identity_file)?;
-        let command = format!(
+        let mut command = format!(
             "{} {}",
             remote_word(&pair.peer_helper)?,
             remote_word(&pair.peer_root)?
         );
+        if body_read {
+            let root = pair
+                .peer_body_read
+                .as_ref()
+                .ok_or("Pair has no explicit v4 body-read root")?;
+            command.push_str(&format!(
+                " --expect-root {} {} --allow-body-read",
+                root.device, root.inode
+            ));
+        }
         let mut ssh = Command::new("/usr/bin/ssh");
         ssh.args([
             "-F",
@@ -163,7 +195,7 @@ mod linux {
     fn preview(
         pair: Pair,
         local_scope: Option<(&Path, LocalRootWitness)>,
-        summary: bool,
+        output: Output,
     ) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(30);
         let expected = (
@@ -188,7 +220,10 @@ mod linux {
                 return Err("Current notebook replica identity changed".into());
             }
         }
-        let mut ssh = ssh_command(&pair)?;
+        if output == Output::Offers && local_scope.is_none() {
+            return Err("Selectable preview needs the current local notebook witness".into());
+        }
+        let mut ssh = ssh_command(&pair, output == Output::Offers)?;
         let helper = std::env::current_exe()
             .map_err(|_| "Could not locate local helper")?
             .with_file_name("jwm-notes-sync-lock");
@@ -220,9 +255,44 @@ mod linux {
                 return Err("Could not start SSH client".into());
             }
         };
+        if output == Output::Offers {
+            let preview = preview_child_pair_offers(local, peer, expected, deadline)
+                .map_err(|e| format!("Pair preview rejected: {e:?}"))?;
+            // Both locks are released. Check the current local route again,
+            // but do not interpret the observations as publication authority.
+            let (path, witness) = local_scope.expect("required scope");
+            let opened = open_notebook_root(path, Some(witness))
+                .map_err(|_| "Current notebook directory changed")?;
+            if read_replica_identity(&opened).ok() != Some(expected.0) {
+                return Err("Current notebook replica identity changed".into());
+            }
+            let total = preview.offers.len();
+            let summary =
+                encode_preview_summary(&preview.entries).map_err(|_| "Invalid preview summary")?;
+            let counts = jwm_knowledge::notes_sync::decode_preview_summary(&summary)
+                .map_err(|_| "Invalid preview summary")?;
+            let offers: Vec<_> = preview.offers.into_iter().take(MAX_SELECTABLE_OFFERS)
+                .map(|entry| {
+                    let digest: String = entry.offered.digest.iter().map(|b| format!("{b:02x}")).collect();
+                    serde_json::json!({"path":entry.path,"bytes":entry.offered.bytes,"sha256":digest})
+                }).collect();
+            let mut bytes = serde_json::to_vec(&serde_json::json!({
+                "schema":1,"preview_only":true,"counts":counts,"offers_total":total,
+                "offers_omitted":total-offers.len(),"offers":offers
+            }))
+            .map_err(|_| "Could not encode selectable preview")?;
+            bytes.push(b'\n');
+            if bytes.len() > MAX_OFFERS_JSON_BYTES || Instant::now() >= deadline {
+                return Err("Selectable preview exceeds output or deadline bound".into());
+            }
+            return std::io::stdout()
+                .lock()
+                .write_all(&bytes)
+                .map_err(|_| "Could not write selectable preview".into());
+        }
         let entries = preview_child_pair(local, peer, expected, deadline)
             .map_err(|e| format!("Pair preview rejected: {e:?}"))?;
-        if summary {
+        if output == Output::Summary {
             let bytes = encode_preview_summary(&entries).map_err(|_| "Invalid preview summary")?;
             return std::io::stdout()
                 .lock()
@@ -256,9 +326,9 @@ mod linux {
 
     pub fn run() -> Result<(), String> {
         let mut args = std::env::args_os().skip(1);
-        const USAGE: &str = "Usage: jwm-notes-sync-preview <pair.json> [--expect-local-root <path> <device> <inode> [--summary-json]]";
+        const USAGE: &str = "Usage: jwm-notes-sync-preview <pair.json> [--expect-local-root <path> <device> <inode> [--summary-json|--offers-json]]";
         let config = args.next().ok_or(USAGE)?;
-        let mut summary = false;
+        let mut output = Output::Entries;
         let scope = match args.next() {
             None => None,
             Some(flag) if flag == "--expect-local-root" => {
@@ -268,7 +338,10 @@ mod linux {
                 match args.next() {
                     None => {}
                     Some(flag) if flag == "--summary-json" && args.next().is_none() => {
-                        summary = true
+                        output = Output::Summary
+                    }
+                    Some(flag) if flag == "--offers-json" && args.next().is_none() => {
+                        output = Output::Offers
                     }
                     Some(_) => return Err(USAGE.into()),
                 }
@@ -285,7 +358,7 @@ mod linux {
             scope
                 .as_ref()
                 .map(|(path, witness)| (path.as_path(), *witness)),
-            summary,
+            output,
         )
     }
 
@@ -317,8 +390,9 @@ mod linux {
                 peer_helper: "/opt/bin/jwm-notes-sync-lock".into(),
                 known_hosts: "/tmp/known".into(),
                 identity_file: "/tmp/key".into(),
+                peer_body_read: None,
             };
-            let command = ssh_command(&pair).unwrap();
+            let command = ssh_command(&pair, false).unwrap();
             let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
             assert_eq!(command.get_program(), "/usr/bin/ssh");
             for required in [
@@ -355,9 +429,29 @@ mod linux {
                 )
                 .is_ok()
             );
+            assert!(ssh_command(&pair, true).is_err());
+            pair.peer_body_read = Some(PeerBodyRead {
+                device: 12,
+                inode: 34,
+            });
+            let command = ssh_command(&pair, true).unwrap();
+            assert_eq!(
+                command.get_args().last().unwrap(),
+                "'/opt/bin/jwm-notes-sync-lock' '/peer/it'\\''s fine' --expect-root 12 34 --allow-body-read"
+            );
+            assert!(
+                !ssh_command(&pair, false)
+                    .unwrap()
+                    .get_args()
+                    .last()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .contains("--allow-body-read")
+            );
             for bad in ["-proxy", "host;command", "user@host", "host name"] {
                 pair.peer_host = bad.into();
-                assert!(ssh_command(&pair).is_err());
+                assert!(ssh_command(&pair, false).is_err());
             }
         }
     }

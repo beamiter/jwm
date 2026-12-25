@@ -35,8 +35,9 @@ pub use identity::{IdentityError, ReplicaIdentity, verify_identity_pair};
 mod pair_transport;
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use pair_transport::{
-    OwnedFirstSyncEntry, PairPreviewError, SelectedNotePull, SelectedPullError, SelectedPullResult,
-    preview_child_pair, pull_selected_note,
+    OwnedFirstSyncEntry, PairPreviewError, SelectableNoteOffer, SelectablePairPreview,
+    SelectedNotePull, SelectedPullError, SelectedPullResult, preview_child_pair,
+    preview_child_pair_offers, pull_selected_note,
 };
 
 #[cfg(all(target_os = "linux", feature = "local"))]

@@ -1,4 +1,4 @@
-//! Own two already-spawned v3 helper channels through a read-only preview.
+//! Own authenticated helper channels for paired preview and selected pull.
 //! The caller is responsible for authenticated, non-PTY SSH setup. This
 //! module neither constructs a remote command nor accepts host identities
 //! from untrusted transport output.
@@ -265,6 +265,42 @@ pub fn preview_child_pair(
     expected: (ReplicaIdentity, ReplicaIdentity),
     deadline: Instant,
 ) -> Result<Vec<OwnedFirstSyncEntry>, PairPreviewError> {
+    Ok(preview_pair(local, peer, expected, deadline, false)?.entries)
+}
+
+/// A peer-only leaf from the exact complete locked observation. This is a
+/// selectable offer, not proof the destination path is vacant or writable.
+#[derive(Debug, Eq, PartialEq)]
+pub struct SelectableNoteOffer {
+    pub path: String,
+    pub offered: ManifestEntry,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct SelectablePairPreview {
+    pub entries: Vec<OwnedFirstSyncEntry>,
+    pub offers: Vec<SelectableNoteOffer>,
+}
+
+/// The peer must be explicitly provisioned for v4 with a fixed root witness.
+/// Negotiate v4 to verify that capability without requesting any note body.
+/// Legacy inventory-only callers must keep using preview_child_pair.
+pub fn preview_child_pair_offers(
+    local: Child,
+    peer: Child,
+    expected: (ReplicaIdentity, ReplicaIdentity),
+    deadline: Instant,
+) -> Result<SelectablePairPreview, PairPreviewError> {
+    preview_pair(local, peer, expected, deadline, true)
+}
+
+fn preview_pair(
+    local: Child,
+    peer: Child,
+    expected: (ReplicaIdentity, ReplicaIdentity),
+    deadline: Instant,
+    offers: bool,
+) -> Result<SelectablePairPreview, PairPreviewError> {
     let mut local = Channel::new(local, Side::Local);
     let mut peer = Channel::new(peer, Side::Peer);
     let deadline = deadline.min(Instant::now() + MAX_SESSION);
@@ -272,7 +308,7 @@ pub fn preview_child_pair(
     peer.prepare()?;
     verify_identity_pair(expected, expected).map_err(PairPreviewError::Identity)?;
     local.send(b"JWMNS\x03", deadline)?;
-    peer.send(b"JWMNS\x03", deadline)?;
+    peer.send(if offers { b"JWMNS\x04" } else { b"JWMNS\x03" }, deadline)?;
     let observed = (local.identity(deadline)?, peer.identity(deadline)?);
     let (a, b) = verify_identity_pair(expected, observed).map_err(PairPreviewError::Identity)?;
     if a < b {
@@ -295,7 +331,7 @@ pub fn preview_child_pair(
         )
     });
     let (left, right) = (left?, right?);
-    let result = preview_first_sync(expected, observed, &left, &right)
+    let entries: Vec<_> = preview_first_sync(expected, observed, &left, &right)
         .map_err(PairPreviewError::Identity)?
         .into_iter()
         .map(|e| OwnedFirstSyncEntry {
@@ -303,11 +339,27 @@ pub fn preview_child_pair(
             kind: e.kind,
         })
         .collect();
+    let offers = if offers {
+        entries
+            .iter()
+            .filter(|entry| entry.kind == FirstSyncKind::PeerOnly && valid_leaf(&entry.path))
+            .map(|entry| SelectableNoteOffer {
+                path: entry.path.clone(),
+                offered: right
+                    .entries()
+                    .get(&entry.path)
+                    .expect("peer-only observation")
+                    .clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     local.send(b"Q", deadline)?;
     peer.send(b"Q", deadline)?;
     local.finish(deadline)?;
     peer.finish(deadline)?;
-    Ok(result)
+    Ok(SelectablePairPreview { entries, offers })
 }
 
 /// Immutable target and offer chosen by the caller. The root witness and both

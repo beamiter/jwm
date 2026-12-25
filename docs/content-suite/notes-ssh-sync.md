@@ -363,6 +363,32 @@ eligibility; this library API alone is not a desktop action or trusted
 SSH configuration mechanism. Existing inventory-only routes and desktop
 preview remain read-only.
 
+## Explicit selectable preview (development checkpoint)
+
+A body-enabled pairing can additionally declare `"peer_body_read":
+{"device": 123, "inode": 456}`, with the trusted peer root device and
+inode provisioned independently of the remote manifest. The ordinary v3
+preview and desktop summary remain unchanged even with this field present.
+An explicit scoped CLI invocation with `--offers-json` instead of
+`--summary-json` requires that field and negotiates v4 on the peer helper
+using the configured fixed root witness. It requests only the inventory,
+never a note body or write.
+
+The result includes counts and at most 128 sorted peer-only, top-level
+visible Markdown/text offers, each with exact path, byte size and SHA-256.
+It reports the total and number omitted; unlisted entries are never
+interpreted as absent. Different contents, ancestor conflicts and nested
+notes are excluded from selection. Observed peer-only does not prove a
+vacant local filename (e.g. empty directories are not inventoried).
+Output requires complete authenticated inventories, both lock releases,
+successful child exits, and the original local root and identity still
+matching. The desktop does not consume this JSON yet; later confirmation
+must bind the selected offer and the original trusted pairing, not refresh
+or replace either automatically. The selected-pull coordinator reacquires
+locks and rejects stale offers. A future desktop decoder must reject partial,
+oversized, duplicate or inconsistent selection receipts, and require
+explicit re-selection if the pairing configuration changes.
+
 ## Required acceptance before enabling writes
 
 On two independent Linux replicas over real OpenSSH: simultaneous opposite
