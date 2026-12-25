@@ -370,6 +370,40 @@ class PictureReceipt(unittest.TestCase):
         self.assertIsNone(select(windows=prior))
         self.assertIsNone(select(windows=prior - {"11"} | {"2097322"}))
 
+    def test_mixed_replacement_route_only_allows_one_proven_menu_each_side(self):
+        import copy
+        prior = {"2097357", "2097303", "11", "12", "13", "14"}
+        current = prior - {"2097357"} | {"2097362", "2097375"}
+        def row(window, kind="NORMAL", redirect=False):
+            return {"window": int(window), "root": 543, "parent": 543,
+                    "types": [kind], "override_redirect": redirect,
+                    "owner_matches": True, "owner_matches_after": True,
+                    "geometry": {"width": 1120, "height": 720, "map_state": "IsViewable"}}
+        before = {"new_count": 6, "windows": [row(v) for v in sorted(prior - {"2097357"})]
+                  + [row("2097357", "MENU", True)]}
+        after = {"new_count": 2, "windows": [row("2097362"), row("2097375", "MENU", True)]}
+        def select(old=before, new=after, windows=current, allow=True):
+            return exact_mixed_video_window(prior, windows, old, new, "2097303", allow_new_menu=allow)
+        self.assertEqual(select(), "2097362")
+        self.assertIsNone(select(allow=False))
+        self.assertEqual(select(windows=current | {"2097357"}), "2097362")
+        for change in [{"types": ["NORMAL"], "override_redirect": False},
+                       {"types": ["TOOLTIP"]}, {"types": ["MENU", "NORMAL"]},
+                       {"owner_matches": False}, {"owner_matches_after": False},
+                       {"root": 99, "parent": 99}, {"error_type": "TimeoutExpired"}]:
+            for report, where in [(before, "old"), (after, "new")]:
+                with self.subTest(change=change, where=where):
+                    invalid = copy.deepcopy(report)
+                    invalid["windows"][-1].update(change)
+                    self.assertIsNone(select(**{where: invalid}))
+        self.assertIsNone(select(windows=current - {"2097303"}))
+        self.assertIsNone(select(windows=current - {"11"}))
+        self.assertIsNone(select(windows=current | {"99"}))
+        self.assertIsNone(select(old={}))
+        self.assertIsNone(select(new={**after, "windows": after["windows"][:1]}))
+        self.assertIsNone(select(new={**after, "windows": list(reversed([row("2097362", "MENU", True),
+                                                                       row("2097375", "MENU", True)]))}))
+
     def test_original_picture_requires_exact_alt_text_role_and_unique_owner(self):
         from types import SimpleNamespace
         atspi = SimpleNamespace(Role=SimpleNamespace(IMAGE=1), StateType=SimpleNamespace(SHOWING=2))

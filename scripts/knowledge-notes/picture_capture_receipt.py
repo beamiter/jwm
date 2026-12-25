@@ -359,18 +359,20 @@ def exact_picture_reader_window(prior, current, expected_pid, owner, *, snapshot
 
 
 
-def exact_mixed_video_window(prior, current, prior_report, new_report, picture_window):
+def exact_mixed_video_window(prior, current, prior_report, new_report, picture_window, *, allow_new_menu=False):
     """Require one fresh NORMAL reader; only a witnessed prior MENU may disappear.
 
     A real mixed fixture saw one old XID disappear and one new Files NORMAL
     appear, with the original Picture reader still visible. The lost XID's
     type was not recorded. Do not assume it was a menu: only a complete,
-    pre-input topology observation can prove the narrow exception.
+    pre-input topology observation can prove the narrow exception. The
+    replacement-refusal stage additionally permits one proven new MENU;
+    the actual new NORMAL and visible refusal must still be verified.
     """
     lost, added = prior - current, current - prior
     if picture_window not in prior or picture_window not in current:
         return None
-    if len(added) != 1 or len(lost) > 1:
+    if len(added) not in ((1, 2) if allow_new_menu else (1,)) or len(lost) > 1:
         return None
 
     def rows_for(report, ids):
@@ -392,9 +394,13 @@ def exact_mixed_video_window(prior, current, prior_report, new_report, picture_w
     fresh = rows_for(new_report, added)
     if fresh is None:
         return None
-    new_id = next(iter(added))
+    normals = [key for key, row in fresh.items() if root_client(row, "NORMAL", False)]
+    menus = [row for row in fresh.values() if root_client(row, "MENU", True)]
+    if len(normals) != 1 or len(menus) != len(added) - 1:
+        return None
+    new_id = normals[0]
     reader = fresh[new_id]
-    if not root_client(reader, "NORMAL", False):
+    if any(menu["root"] != reader["root"] for menu in menus):
         return None
     if lost:
         before = rows_for(prior_report, prior)
