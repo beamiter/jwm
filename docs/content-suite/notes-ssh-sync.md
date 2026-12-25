@@ -273,6 +273,33 @@ remains available unchanged.
 There is no automatic pairing, note body transfer, write, delete,
 or durable common receipt yet.
 
+## Non-overwriting local import primitive (development checkpoint)
+
+The Linux knowledge library now has an isolated local destination primitive
+for one explicitly selected **top-level** visible Markdown/text note (up to
+the existing 8 MiB bound). It is not wired into the SSH helper, CLI or Notes UI.
+The future coordinator must retain both authenticated ordered locks, a trusted
+root witness and identity, and recheck the offered source version/digest and
+draft eligibility at the final callback. The primitive verifies the exact
+offered bytes, uses anonymous private same-directory staging, fsyncs and rereads
+the stage, then reauthorizes the destination before a kernel no-replace link.
+It syncs the file and directory and rechecks the named file and root before
+reporting a new publication. Unsupported anonymous staging or link support
+fails closed; there is no overwriting fallback.
+
+A late external create (even after staging), directory, symlink, hard-linked
+target, differing existing bytes, wrong root, or cancellation cannot authorize
+replacement. Existing matching bytes are re-observed, not overwritten or
+duplicated. This is useful after a lost acknowledgement, but does not prove
+the operation created those bytes and does not advance a common base. A link
+followed by a failed durability or identity check is explicitly uncertain;
+never delete the potentially published file to manufacture rollback. A process
+killed before linking leaves no named partial note; after a durable publication
+but before acknowledgement, exact reread can reconcile one existing note.
+External writers can still edit or rename a root after any observation; no
+claim of cross-host atomicity, durable journal, nested-path write support,
+same-UID/root attacker isolation, or physical-device acceptance is made. The product preview remains read-only.
+
 ## Required acceptance before enabling writes
 
 On two independent Linux replicas over real OpenSSH: simultaneous opposite

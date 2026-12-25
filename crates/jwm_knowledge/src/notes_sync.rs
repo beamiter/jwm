@@ -16,6 +16,11 @@ pub use replica_lock::{ReplicaLock, ReplicaLockError};
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use root::{LocalRootWitness, open_notebook_root};
 
+#[cfg(all(target_os = "linux", feature = "local"))]
+mod import;
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub use import::{NewNoteError, NewNoteOutcome, NewNoteTarget, import_new_note};
+
 mod identity;
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use identity::read_replica_identity;
