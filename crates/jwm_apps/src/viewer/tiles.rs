@@ -10,6 +10,12 @@ use std::{
 const MAX_CELLS: usize = 48;
 static TILE_CREDIT: LazyLock<ByteBudget> = LazyLock::new(|| ByteBudget::new(128 * 1024 * 1024));
 
+// TIFF packets use the same resident pixel credit as PPM/BMP. Codec
+// address-space admission is separate and stays with the child slot.
+pub(super) fn reserve_tiff_packet(bytes: u64) -> Option<ByteLease> {
+    TILE_CREDIT.reserve(&[bytes])
+}
+
 struct Cell {
     key: Plan,
     extent: Plan,

@@ -10,6 +10,7 @@ use jwm_content_core::FileVersion;
 use jwm_content_image::disk_cache::MAX_RASTER_BYTES;
 #[cfg(not(test))]
 use jwm_content_image::disk_cache::RasterCache;
+use jwm_content_image::region_credit::ByteBudget;
 use jwm_content_image::{
     IMAGE_PREVIEW_BYTE_LIMIT, ImageSamples, PreviewFormat, SampleLayout, decode_viewer_samples,
     decode_viewer_thumbnail,
@@ -23,7 +24,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, ExitStatus, Stdio},
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -44,6 +48,12 @@ const MAX_WORKERS: usize = 8;
 const BACKGROUND_WORKERS: usize = 6;
 const THUMBNAIL_EDGE: u32 = 192;
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+// The codec's entire address-space ceiling is charged, not an optimistic
+// estimate from compressed size or the output rectangle. This admits one
+// TIFF probe/decode at a time across all Viewer instances in this process.
+const TIFF_CODEC_BYTES: u64 = 256 * 1024 * 1024;
+static TIFF_CODEC_CREDIT: LazyLock<ByteBudget> =
+    LazyLock::new(|| ByteBudget::new(TIFF_CODEC_BYTES));
 
 #[derive(Clone, Copy, PartialEq)]
 enum Purpose {
@@ -58,6 +68,17 @@ enum Purpose {
 }
 
 impl Purpose {
+    fn is_tiff(self) -> bool {
+        matches!(self, Self::TiffProbe | Self::TiffRegion(_))
+    }
+
+    fn tiff_packet_credit(self) -> Option<u64> {
+        if !self.is_tiff() || matches!(self, Self::TiffRegion(plan) if !plan.valid()) {
+            return None;
+        }
+        Some(HEADER_BYTES + self.output_bytes(None).max(MAX_ERROR_BYTES as u64))
+    }
+
     fn output_bytes(self, budget: Option<u64>) -> u64 {
         if let Self::Region(plan) | Self::TiffRegion(plan) = self {
             let (w, h) = plan.dimensions();
@@ -304,10 +325,17 @@ fn region_crop(
     .apply(&image)
 }
 
-struct WorkerSlot;
+struct WorkerSlot {
+    // Kept alongside the global worker slot until wait/reap completes.
+    _codec: Option<ByteLease>,
+}
 
 impl WorkerSlot {
     fn acquire(background: bool) -> Result<Self, String> {
+        Self::acquire_with_codec(background, None)
+    }
+
+    fn acquire_with_codec(background: bool, codec: Option<ByteLease>) -> Result<Self, String> {
         let limit = if background {
             BACKGROUND_WORKERS
         } else {
@@ -321,7 +349,7 @@ impl WorkerSlot {
             (active < limit).then_some(active + 1)
         });
         acquired
-            .map(|_| Self)
+            .map(|_| Self { _codec: codec })
             .map_err(|_| "图片解码器繁忙，请稍后重试。".into())
     }
 }
@@ -490,7 +518,31 @@ fn decode_isolated_credited(
     cancelled: &AtomicBool,
     mut credit: Option<ByteLease>,
 ) -> Result<Frame, String> {
-    let slot = WorkerSlot::acquire(speculative_budget.is_some() || purpose == Purpose::Thumbnail)?;
+    let background = speculative_budget.is_some() || purpose == Purpose::Thumbnail;
+    let slot = if purpose.is_tiff() {
+        if speculative_budget.is_some() {
+            return Err("TIFF region plan invalid".into());
+        }
+        let packet_bytes = purpose
+            .tiff_packet_credit()
+            .ok_or("TIFF region plan invalid")?;
+        // Even a failed probe/region may publish a bounded ERR1 packet.
+        // Require central admission rather than trusting a caller's lease
+        // (which may belong to a different byte budget).
+        if credit.is_some() {
+            return Err("TIFF requires shared packet admission".into());
+        }
+        credit = Some(
+            super::tiles::reserve_tiff_packet(packet_bytes)
+                .ok_or("TIFF region output budget busy")?,
+        );
+        let codec = TIFF_CODEC_CREDIT
+            .reserve(&[TIFF_CODEC_BYTES])
+            .ok_or("TIFF codec budget busy")?;
+        WorkerSlot::acquire_with_codec(background, Some(codec))?
+    } else {
+        WorkerSlot::acquire(background)?
+    };
     let clone_source = source.try_clone().map_err(|error| error.to_string())?;
     let mut output = output_file().map_err(|error| format!("无法建立解码缓冲区：{error}"))?;
     let child_output = output.try_clone().map_err(|error| error.to_string())?;
@@ -1192,17 +1244,13 @@ fn restrict_worker(parent: libc::pid_t, budget: Option<u64>, purpose: Purpose) -
     )?;
     lower_limit(
         libc::RLIMIT_AS,
-        if budget.is_some()
-            || matches!(
-                purpose,
-                Purpose::Region(_) | Purpose::TiffProbe | Purpose::TiffRegion(_)
-            )
-        {
-            256
+        if purpose.is_tiff() {
+            TIFF_CODEC_BYTES
+        } else if budget.is_some() || matches!(purpose, Purpose::Region(_)) {
+            256 * 1024 * 1024
         } else {
-            512
-        } * 1024
-            * 1024,
+            512 * 1024 * 1024
+        },
     )?;
     lower_limit(
         libc::RLIMIT_CPU,
@@ -1501,6 +1549,106 @@ mod tests {
         reaper.join().unwrap();
         assert_eq!(budget.used(), 0);
         assert!(budget.reserve(&[32]).is_some());
+    }
+
+    #[test]
+    fn tiff_packet_credit_includes_error_and_exact_pixel_bounds() {
+        assert_eq!(Purpose::TiffProbe.tiff_packet_credit(), Some(1036));
+        assert_eq!(Purpose::Display.tiff_packet_credit(), None);
+        let mut plan = super::super::region::Plan {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            step: 1,
+        };
+        assert_eq!(Purpose::TiffRegion(plan).tiff_packet_credit(), Some(1036));
+        plan.width = 1024;
+        plan.height = 1024;
+        assert_eq!(
+            Purpose::TiffRegion(plan).tiff_packet_credit(),
+            Some(4 * 1024 * 1024 + 12)
+        );
+    }
+
+    #[test]
+    fn tiff_parent_refuses_unadmitted_jobs_before_launch() {
+        let source = output_file().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let run = |purpose, budget, credit| {
+            decode_isolated_credited(
+                &source,
+                std::ffi::OsStr::new(""),
+                budget,
+                purpose,
+                &cancelled,
+                credit,
+            )
+            .err()
+            .expect("must not launch the test executable as a worker")
+        };
+        let held = TIFF_CODEC_CREDIT.reserve(&[TIFF_CODEC_BYTES]).unwrap();
+        assert_eq!(
+            run(Purpose::TiffProbe, None, None),
+            "TIFF codec budget busy"
+        );
+        assert_eq!(
+            run(Purpose::TiffProbe, Some(4096), None),
+            "TIFF region plan invalid"
+        );
+        let foreign = ByteBudget::new(1036);
+        assert_eq!(
+            run(Purpose::TiffProbe, None, foreign.reserve(&[1036])),
+            "TIFF requires shared packet admission"
+        );
+        assert_eq!(foreign.used(), 0);
+        let bad = super::super::region::Plan {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            step: 0,
+        };
+        assert_eq!(
+            run(Purpose::TiffRegion(bad), None, None),
+            "TIFF region plan invalid"
+        );
+        let overflow = super::super::region::Plan {
+            width: u32::MAX,
+            height: u32::MAX,
+            step: 1,
+            ..bad
+        };
+        assert_eq!(
+            run(Purpose::TiffRegion(overflow), None, None),
+            "TIFF region plan invalid"
+        );
+        drop(held);
+        assert_eq!(TIFF_CODEC_CREDIT.used(), 0);
+    }
+
+    #[test]
+    fn detached_tiff_codec_and_output_remain_charged_until_reap() {
+        use std::sync::mpsc;
+        let codec = ByteBudget::new(TIFF_CODEC_BYTES);
+        let output = ByteBudget::new(1036);
+        let slot =
+            WorkerSlot::acquire_with_codec(false, codec.reserve(&[TIFF_CODEC_BYTES])).unwrap();
+        let (started, running) = mpsc::sync_channel(0);
+        let (release, blocked) = mpsc::sync_channel(0);
+        let reaper = reap_decoder_later(slot, output.reserve(&[1036]), move || {
+            started.send(()).unwrap();
+            blocked.recv().unwrap();
+        });
+        running.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(codec.used(), TIFF_CODEC_BYTES);
+        assert_eq!(output.used(), 1036);
+        assert!(codec.reserve(&[1]).is_none());
+        assert!(output.reserve(&[1]).is_none());
+        release.send(()).unwrap();
+        reaper.join().unwrap();
+        assert_eq!(codec.used(), 0);
+        assert_eq!(output.used(), 0);
     }
 
     #[test]

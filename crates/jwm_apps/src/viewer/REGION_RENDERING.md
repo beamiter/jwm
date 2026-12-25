@@ -113,3 +113,12 @@ before and after, reserve codec working bytes plus output across all workers,
 retain generation/cancellation and existing resource limits, and provide a
 truthful unavailable or independently validated bounded fit. Do not silently
 substitute a coarsened overview or unbounded full decode.
+
+Parent dispatch now charges the complete TIFF child address-space ceiling
+(256 MiB), allowing at most one TIFF probe or region child per Viewer process
+in addition to the existing global worker-slot limit. The output packet,
+including the worst-case bounded error, uses the existing shared 128 MiB
+tile credit. This is conservative admission, not a measured RSS cap across
+separate Viewer processes. Both leases survive detached cleanup until reap;
+a successful mapped Cairo surface retains its exact packet credit until its
+last owner releases it. Ordinary PPM/BMP and other decoder limits are unchanged.
