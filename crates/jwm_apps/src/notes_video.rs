@@ -32,7 +32,7 @@ fn parse_reply(bytes: &[u8], expected: &str) -> Result<MediaAnchor, String> {
         return Err("Video 返回的片段数据过大。".into());
     }
     let reply: serde_json::Value = serde_json::from_slice(bytes).map_err(text)?;
-    if !reply.as_object().is_some_and(|fields| fields.len() == 3)
+    if reply.as_object().is_none_or(|fields| fields.len() != 3)
         || reply["protocol"].as_u64() != Some(1)
         || reply["source_version"].as_str() != Some(expected)
     {

@@ -1,5 +1,5 @@
 //! Native JWM applications: Cairo/Pango scenes on X11 and Wayland software surfaces.
-use jwm_knowledge::notes_member::NotesMemberVersion;
+use jwm_knowledge::notes_member::{NotesMemberVersion, RegisteredNotesRoute};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -27,7 +27,9 @@ pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
     {
         let result = picture_capture::CaptureReply::parse(&arguments)
             .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
-            .and_then(|(reply, path)| host::run(id, false, vec![path], None, None, Some(reply)));
+            .and_then(|(reply, path)| {
+                host::run(id, false, vec![path], None, None, None, Some(reply))
+            });
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -48,6 +50,7 @@ pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
         notebook,
         paths,
         verification,
+        registered_route,
     } = launch
     else {
         match launch {
@@ -65,7 +68,15 @@ pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
             .as_deref()
             .map(notes_scope::NotebookScope::open)
             .transpose()?;
-        host::run(id, notes, paths, scope, verification, None)
+        host::run(
+            id,
+            notes,
+            paths,
+            scope,
+            verification,
+            registered_route,
+            None,
+        )
     })();
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -82,6 +93,7 @@ enum Launch {
         notebook: Option<PathBuf>,
         paths: Vec<PathBuf>,
         verification: Option<NotesMemberVersion>,
+        registered_route: Option<RegisteredNotesRoute>,
     },
     Help,
     Version,
@@ -95,6 +107,7 @@ fn parse_launch(
     let mut paths = Vec::new();
     let mut notebook = None;
     let mut verification = None;
+    let mut registered_route = None;
     let mut literal = false;
     while let Some(argument) = arguments.next() {
         if !literal && argument == "--" {
@@ -131,6 +144,18 @@ fn parse_launch(
             );
             continue;
         }
+        if notes && !literal && argument == "--registered-note-route" {
+            if registered_route.is_some() {
+                return Err("specify --registered-note-route only once");
+            }
+            registered_route = Some(
+                arguments
+                    .next()
+                    .and_then(|token| RegisteredNotesRoute::decode(token.to_str()?))
+                    .ok_or("--registered-note-route requires a valid registered route")?,
+            );
+            continue;
+        }
         paths.push(PathBuf::from(argument));
     }
     if notebook.is_some() && paths.len() > 1 {
@@ -139,10 +164,14 @@ fn parse_launch(
     if verification.is_some() && (notebook.is_none() || paths.len() != 1) {
         return Err("--expect-member requires --notebook and one file");
     }
+    if registered_route.is_some() && verification.is_none() {
+        return Err("--registered-note-route requires --expect-member");
+    }
     Ok(Launch::Open {
         notebook,
         paths,
         verification,
+        registered_route,
     })
 }
 
@@ -264,6 +293,7 @@ mod tests {
                 notebook: Some(PathBuf::from("research")),
                 paths: vec![PathBuf::from(raw)],
                 verification: None,
+                registered_route: None,
             }
         );
         assert_eq!(
@@ -272,6 +302,7 @@ mod tests {
                 notebook: None,
                 paths: vec![PathBuf::from("--notebook")],
                 verification: None,
+                registered_route: None,
             }
         );
         assert_eq!(
@@ -280,6 +311,7 @@ mod tests {
                 notebook: None,
                 paths: vec![PathBuf::from("--notebook")],
                 verification: None,
+                registered_route: None,
             }
         );
         assert!(parse_launch(true, ["--notebook".into(), "--".into()]).is_err());
@@ -321,6 +353,7 @@ mod tests {
                 notebook: Some(PathBuf::from("research")),
                 paths: vec![PathBuf::from("note.md")],
                 verification: Some(verification),
+                registered_route: None,
             }
         );
         assert!(
@@ -343,6 +376,65 @@ mod tests {
                     "--expect-member".into(),
                     token.into()
                 ]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn registered_notes_route_requires_verified_member_and_is_not_a_path() {
+        let route = "jwm-notes-route-v1:12/7:0123456789abcdef0123456789abcdef";
+        let token = NotesMemberVersion {
+            root: (3, 5),
+            file: [6; 56],
+        }
+        .encode();
+        let args = [
+            "--notebook",
+            "research",
+            "--expect-member",
+            &token,
+            "--registered-note-route",
+            route,
+            "--",
+            "note.md",
+        ];
+        let Launch::Open {
+            registered_route, ..
+        } = parse_launch(true, args.map(OsString::from)).unwrap()
+        else {
+            panic!("expected launch")
+        };
+        assert_eq!(registered_route.unwrap().encode(), route);
+        assert!(
+            parse_launch(
+                true,
+                [
+                    "--notebook",
+                    "research",
+                    "--registered-note-route",
+                    route,
+                    "--",
+                    "note.md"
+                ]
+                .map(OsString::from)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_launch(
+                true,
+                [
+                    "--notebook",
+                    "research",
+                    "--expect-member",
+                    &token,
+                    "--registered-note-route",
+                    "malformed",
+                    "--",
+                    "note.md"
+                ]
+                .map(OsString::from)
             )
             .is_err()
         );

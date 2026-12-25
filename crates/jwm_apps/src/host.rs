@@ -6,7 +6,7 @@ use crate::{
     notes_scope::NotebookScope,
 };
 use gio::prelude::*;
-use jwm_knowledge::notes_member::NotesMemberVersion;
+use jwm_knowledge::notes_member::{NotesMemberVersion, RegisteredNotesRoute};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
@@ -80,6 +80,7 @@ struct Host {
 struct OpenRequest {
     paths: Vec<PathBuf>,
     expected: Option<[u8; 56]>,
+    registered_route: Option<RegisteredNotesRoute>,
 }
 
 enum FilesDisplay {
@@ -169,6 +170,7 @@ pub(crate) fn run(
     mut paths: Vec<PathBuf>,
     notebook: Option<NotebookScope>,
     verification: Option<NotesMemberVersion>,
+    registered_route: Option<RegisteredNotesRoute>,
     picture_reply: Option<crate::picture_capture::CaptureReply>,
 ) -> Result<(), Error> {
     let expected = if let (Some(scope), Some(path)) = (&notebook, paths.first_mut()) {
@@ -202,12 +204,13 @@ pub(crate) fn run(
     });
     application.connect_open(move |_, files, hint| {
         if scoped_id.is_some() {
-            if let ([file], Some(expected)) = (files, decode_version(hint))
+            if let ([file], Some((expected, registered_route))) = (files, decode_open_hint(hint))
                 && let Some(path) = file.path()
             {
                 let _ = sender.send(OpenRequest {
                     paths: vec![path],
                     expected: Some(expected),
+                    registered_route,
                 });
             }
             return;
@@ -215,6 +218,7 @@ pub(crate) fn run(
         let _ = sender.send(OpenRequest {
             paths: files.iter().filter_map(|file| file.path()).collect(),
             expected: None,
+            registered_route: None,
         });
     });
     let registered = application.register(gio::Cancellable::NONE).is_ok();
@@ -224,7 +228,9 @@ pub(crate) fn run(
         } else {
             application.open(
                 &paths.iter().map(gio::File::for_path).collect::<Vec<_>>(),
-                &expected.map_or_else(String::new, encode_version),
+                &expected.map_or_else(String::new, |version| {
+                    encode_open_hint(version, registered_route.as_ref())
+                }),
             );
         }
         // GApplication queues secondary activation asynchronously. Its normal
@@ -261,7 +267,11 @@ pub(crate) fn run(
         theme: crate::theme::ThemeWatcher::start(),
         notes,
         notebook,
-        initial: Some(OpenRequest { paths, expected }),
+        initial: Some(OpenRequest {
+            paths,
+            expected,
+            registered_route,
+        }),
         windows: HashMap::new(),
         clipboard: arboard::Clipboard::new().ok(),
         failure: None,
@@ -299,6 +309,25 @@ fn decode_version(hint: &str) -> Option<[u8; 56]> {
     }
     Some(version)
 }
+fn encode_open_hint(version: [u8; 56], route: Option<&RegisteredNotesRoute>) -> String {
+    let mut hint = encode_version(version);
+    if let Some(route) = route {
+        hint.push('|');
+        hint.push_str(&route.encode());
+    }
+    hint
+}
+
+fn decode_open_hint(hint: &str) -> Option<([u8; 56], Option<RegisteredNotesRoute>)> {
+    match hint.split_once('|') {
+        Some((version, route)) => Some((
+            decode_version(version)?,
+            Some(RegisteredNotesRoute::decode(route)?),
+        )),
+        None => Some((decode_version(hint)?, None)),
+    }
+}
+
 fn canonical_note_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -399,6 +428,7 @@ impl Host {
         notes: bool,
         paths: Vec<PathBuf>,
         expected: Option<[u8; 56]>,
+        registered_route: Option<RegisteredNotesRoute>,
     ) -> Result<(), Error> {
         let scoped_version = if let (Some(scope), Some(path)) = (&self.notebook, paths.first()) {
             let version = Notes::scoped_member_version(scope, path)?;
@@ -415,14 +445,21 @@ impl Host {
             && let Some(existing) = self.open_note_owner(&canonical_note_path(path), None)
         {
             existing.window.focus_window();
+            let existing_id = existing.window.id();
             if scoped_version.is_some_and(|version| {
                 matches!(&existing.app.document, crate::app::Document::Notes(notes) if notes.open_version() != Some(version))
             }) {
-                let id = existing.window.id();
-                if let Some(window) = self.windows.get_mut(&id) {
+                if let Some(window) = self.windows.get_mut(&existing_id) {
                     window.app.show_error("笔记已在窗口中打开，但磁盘版本已改变。请先处理现有编辑内容。".into());
                     window.window.request_redraw();
                 }
+            } else if let Some(route) = registered_route
+                && let Some(window) = self.windows.get_mut(&existing_id)
+                && let crate::app::Document::Notes(notes) = &mut window.app.document
+                && let Err(error) = notes.bind_registered_route(route)
+            {
+                window.app.show_error(error);
+                window.window.request_redraw();
             }
             return Ok(());
         }
@@ -444,6 +481,12 @@ impl Host {
                 None => App::new(notes, paths)?,
             }
         };
+        if let Some(route) = registered_route {
+            let crate::app::Document::Notes(notes) = &mut app.document else {
+                return Err("Registered note route requires a Notes window".into());
+            };
+            notes.bind_registered_route(route)?;
+        }
         let identity = if notes {
             "org.jwm.Notes"
         } else {
@@ -508,7 +551,7 @@ impl Host {
         for effect in effects {
             match effect {
                 Effect::OpenNote(path) => {
-                    if let Err(error) = self.open(event_loop, true, vec![path], None)
+                    if let Err(error) = self.open(event_loop, true, vec![path], None, None)
                         && let Some(native) = self.windows.get_mut(&id)
                     {
                         native.app.show_error(error.to_string());
@@ -539,7 +582,7 @@ impl Host {
                 Effect::SaveAs(path, close) => self.save_as(id, &path, close),
                 Effect::KeepConflictCopy(revision) => self.keep_conflict_copy(id, revision),
                 Effect::Notebook => {
-                    if let Err(error) = self.open(event_loop, true, vec![], None) {
+                    if let Err(error) = self.open(event_loop, true, vec![], None, None) {
                         eprintln!("new notebook: {error}");
                     }
                 }
@@ -638,16 +681,29 @@ impl ApplicationHandler<UserEvent> for Host {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(OpenRequest { paths, expected }) = self.initial.take() else {
+        let Some(OpenRequest {
+            paths,
+            expected,
+            registered_route,
+        }) = self.initial.take()
+        else {
             return;
         };
         if self.notes && !paths.is_empty() {
             for path in paths {
-                if let Err(error) = self.open(event_loop, true, vec![path], expected) {
+                if let Err(error) = self.open(
+                    event_loop,
+                    true,
+                    vec![path],
+                    expected,
+                    registered_route.clone(),
+                ) {
                     self.failure = Some(error.to_string());
                 }
             }
-        } else if let Err(error) = self.open(event_loop, self.notes, paths, expected) {
+        } else if let Err(error) =
+            self.open(event_loop, self.notes, paths, expected, registered_route)
+        {
             self.failure = Some(error.to_string());
         }
         if self.windows.is_empty() {
@@ -768,7 +824,12 @@ impl ApplicationHandler<UserEvent> for Host {
             }
             context.iteration(false);
         }
-        while let Ok(OpenRequest { paths, expected }) = self.requests.try_recv() {
+        while let Ok(OpenRequest {
+            paths,
+            expected,
+            registered_route,
+        }) = self.requests.try_recv()
+        {
             let notes = self.notes;
             if paths.is_empty() && let Some(native) = self.windows.values().find(|native| {
                 !notes
@@ -794,7 +855,8 @@ impl ApplicationHandler<UserEvent> for Host {
                 vec![paths]
             };
             for paths in groups {
-                if let Err(error) = self.open(event_loop, notes, paths, expected)
+                if let Err(error) =
+                    self.open(event_loop, notes, paths, expected, registered_route.clone())
                     && let Some(native) = self.windows.values_mut().next()
                 {
                     native.app.show_error(error.to_string());
@@ -923,6 +985,24 @@ impl NativeWindow {
 mod files_display_tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn registered_open_hint_roundtrips_and_rejects_invalid_route() {
+        let version = [7; 56];
+        let route = RegisteredNotesRoute::decode(
+            "jwm-notes-route-v1:12/7:0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        assert_eq!(
+            decode_open_hint(&encode_open_hint(version, Some(&route))),
+            Some((version, Some(route)))
+        );
+        assert_eq!(
+            decode_open_hint(&encode_open_hint(version, None)),
+            Some((version, None))
+        );
+        assert!(decode_open_hint(&format!("{}|invalid", encode_version(version))).is_none());
+    }
 
     #[test]
     fn refuses_renamed_wayland_socket_after_display_capture() {

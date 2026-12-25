@@ -135,6 +135,48 @@ pub fn save_registered_note(
     edited: &str,
     cancel: &Cancellation,
 ) -> Result<LocalText> {
+    let (space, root) =
+        registered_notes_baseline(store, route, notebook, file, expected, original, cancel)?;
+    let relative = file
+        .strip_prefix(&root.path)
+        .map_err(|_| TextWorkspaceError::Unavailable(SourceUnavailable::Unverified))?;
+    save_bound_text(
+        store,
+        space,
+        &root,
+        relative,
+        expected,
+        original,
+        edited,
+        MAX_TEXT_BYTES,
+        cancel,
+        Some(route),
+    )
+}
+
+/// Validate a native editor's route against its exact currently loaded bytes.
+/// This is read-only: no file or knowledge store is changed.
+pub fn validate_registered_note(
+    store: &Store,
+    route: &RegisteredNotesRoute,
+    notebook: &Path,
+    file: &Path,
+    expected: FileVersion,
+    original: &str,
+    cancel: &Cancellation,
+) -> Result<()> {
+    registered_notes_baseline(store, route, notebook, file, expected, original, cancel).map(|_| ())
+}
+
+fn registered_notes_baseline(
+    store: &Store,
+    route: &RegisteredNotesRoute,
+    notebook: &Path,
+    file: &Path,
+    expected: FileVersion,
+    original: &str,
+    cancel: &Cancellation,
+) -> Result<(SpaceId, Root)> {
     let space = SpaceId::from_raw(route.space);
     let (path, identity, root) = saved_source(store, space, &route.document_id)?;
     if path != file || root.path != notebook || !supports_text(file) {
@@ -165,18 +207,11 @@ pub fn save_registered_note(
     {
         return Err(TextWorkspaceError::Unavailable(SourceUnavailable::Replaced));
     }
-    save_bound_text(
-        store,
-        space,
-        &root,
-        relative,
-        expected,
-        original,
-        edited,
-        MAX_TEXT_BYTES,
-        cancel,
-        Some(route),
-    )
+    let (revision, roots) = store.root_authorization(space)?;
+    if revision != route.root_revision || !roots.contains(&root) {
+        return Err(StoreError::RootNotAuthorized.into());
+    }
+    Ok((space, root))
 }
 
 #[expect(

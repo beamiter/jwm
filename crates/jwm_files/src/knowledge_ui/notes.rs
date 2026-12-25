@@ -248,12 +248,15 @@ fn spawn_notes(
         }
     });
     let version = handoff.verification.encode();
+    let route = handoff.registered_route.encode();
     launcher.spawn(&[
         program.as_os_str(),
         OsStr::new("--notebook"),
         handoff.root.as_os_str(),
         OsStr::new("--expect-member"),
         OsStr::new(&version),
+        OsStr::new("--registered-note-route"),
+        OsStr::new(&route),
         OsStr::new("--"),
         handoff.file.as_os_str(),
     ])?;

@@ -27,7 +27,7 @@ pub(crate) fn parse_reply(
         return Err("Picture 返回数据过大。".into());
     }
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    if !value.as_object().is_some_and(|object| object.len() == 4)
+    if value.as_object().is_none_or(|object| object.len() != 4)
         || value["protocol"].as_u64() != Some(1)
         || value["source_version"].as_str() != Some(&version_text(expected))
     {

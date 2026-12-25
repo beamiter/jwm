@@ -1811,24 +1811,26 @@ os.rename(location + ".new", location)
     let check_receipt = |expected: &text_workspace::NotesLaunch| {
         let raw = fs::read(&receipt).unwrap();
         let fields: Vec<_> = raw.split(|byte| *byte == 0).collect();
-        assert_eq!(fields.len(), 10);
+        assert_eq!(fields.len(), 12);
         assert_eq!(fields[0], b"--notebook");
         assert_eq!(fields[1], source.as_os_str().as_bytes());
         assert_eq!(fields[2], b"--expect-member");
         assert_eq!(fields[3], expected.verification.encode().as_bytes(),);
-        assert_eq!(fields[4], b"--");
-        assert_eq!(fields[5], file.as_os_str().as_bytes());
+        assert_eq!(fields[4], b"--registered-note-route");
+        assert_eq!(fields[5], expected.registered_route.encode().as_bytes());
+        assert_eq!(fields[6], b"--");
+        assert_eq!(fields[7], file.as_os_str().as_bytes());
         let expected_display = display.name();
         if display.type_().name() == "GdkX11Display" {
-            assert_eq!(fields[6], expected_display.as_bytes());
-            assert!(fields[7].is_empty());
+            assert_eq!(fields[8], expected_display.as_bytes());
+            assert!(fields[9].is_empty());
         } else {
-            assert!(fields[6].is_empty());
-            assert_eq!(fields[7], expected_display.as_bytes());
+            assert!(fields[8].is_empty());
+            assert_eq!(fields[9], expected_display.as_bytes());
         }
-        assert!(fields[8].is_empty());
+        assert!(fields[10].is_empty());
         assert_eq!(
-            fields[9],
+            fields[11],
             std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
                 .unwrap_or_default()
                 .as_bytes()

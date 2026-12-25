@@ -23,7 +23,9 @@ use crate::{
 };
 use gio::{self, glib, prelude::*};
 use jwm_content_core::FileVersion;
-use jwm_knowledge::{blocks, markdown as knowledge};
+use jwm_knowledge::{
+    blocks, markdown as knowledge, notes_member::RegisteredNotesRoute, store::Store, text_workspace,
+};
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -612,6 +614,7 @@ impl HistoryView {
 
 pub(crate) struct Notes {
     notebook: Option<NotebookScope>,
+    registered_routes: HashMap<PathBuf, RegisteredNotesRoute>,
     pub document: Option<TextFile>,
     history_scope: Option<(PathBuf, (u64, u64))>,
     pub editor: Editor,
@@ -675,6 +678,7 @@ impl Notes {
         );
         let mut this = Self {
             document: None,
+            registered_routes: HashMap::new(),
             history_scope: None,
             editor: Editor::default(),
             preview: crate::preview::Preview::default(),
@@ -974,7 +978,7 @@ impl Notes {
                 .capture(&primary, &legacy, &source.bytes, reason)
                 .map_err(SaveError::Other)?;
             // Pin the predecessor inode through the final publication guard.
-            let result = self.save_managed_encoded(&encoded);
+            let result = self.save_managed_encoded(&encoded, &source);
             drop(source.file);
             result?;
         } else {
@@ -994,12 +998,69 @@ impl Notes {
         Ok(true)
     }
 
-    fn save_managed_encoded(&mut self, encoded: &str) -> Result<(), SaveError> {
+    pub(crate) fn bind_registered_route(
+        &mut self,
+        route: RegisteredNotesRoute,
+    ) -> Result<(), String> {
+        let scope = self.notebook.as_ref().ok_or("缺少原始笔记本。")?;
+        let source = self.history_source().map_err(SaveError::message)?;
+        let document = self.document.as_ref().ok_or("没有打开的笔记。")?;
+        let original = std::str::from_utf8(&source.bytes).map_err(|e| e.to_string())?;
+        let store = Store::from_environment().map_err(|e| e.to_string())?;
+        text_workspace::validate_registered_note(
+            &store,
+            &route,
+            scope.root(),
+            &source.path,
+            document.stamp,
+            original,
+            &jwm_file_core::Cancellation::default(),
+        )
+        .map_err(|e| e.to_string())?;
+        self.registered_routes.insert(source.path, route);
+        Ok(())
+    }
+
+    fn save_managed_encoded(
+        &mut self,
+        encoded: &str,
+        source: &HistorySource,
+    ) -> Result<(), SaveError> {
         let document = self.document.as_mut().expect("document");
         let Some(scope) = &self.notebook else {
             return document.save_encoded(encoded, sync_saved_note);
         };
         let path = document.file.path().ok_or(SaveError::Conflict)?;
+        if let Some(route) = self.registered_routes.get(&path) {
+            let original = std::str::from_utf8(&source.bytes).map_err(|_| SaveError::Conflict)?;
+            let mut store =
+                Store::from_environment().map_err(|error| SaveError::Other(error.to_string()))?;
+            let saved = text_workspace::save_registered_note(
+                &mut store,
+                route,
+                scope.root(),
+                &path,
+                document.stamp,
+                original,
+                encoded,
+                &jwm_file_core::Cancellation::default(),
+            )
+            .map_err(|error| match error {
+                text_workspace::TextWorkspaceError::Unavailable(_)
+                | text_workspace::TextWorkspaceError::Source(
+                    jwm_knowledge::local_source::LocalSourceError::Changed,
+                )
+                | text_workspace::TextWorkspaceError::Store(
+                    jwm_knowledge::store::StoreError::RootNotAuthorized,
+                ) => SaveError::Conflict,
+                error => SaveError::Other(format!("已保留未保存的编辑内容：{error}")),
+            })?;
+            document.stamp = saved.version;
+            // The verified route remains attached to this exact path. Its
+            // future saves use the full file witness rather than a GIO etag.
+            document.etag = None;
+            return Ok(());
+        }
         let name = path.file_name().ok_or(SaveError::Conflict)?;
         let parent = scope
             .member_parent(&path)
@@ -2565,6 +2626,106 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn registered_native_notes_save_preserves_the_files_binding() {
+        let fixture = ScopedNotebookFixture::new();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "notes::tests::registered_native_save_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XDG_DATA_HOME", &fixture.0)
+            .env("JWM_REGISTERED_NOTES_TEST", &fixture.0)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("registered native Notes save verified")
+        );
+    }
+
+    #[test]
+    #[ignore = "invoked in an isolated XDG profile by registered_native_notes_save_preserves_the_files_binding"]
+    fn registered_native_save_child() {
+        let data = PathBuf::from(
+            std::env::var_os("JWM_REGISTERED_NOTES_TEST").expect("isolated test child"),
+        );
+        assert_eq!(
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+            Some(data.as_os_str())
+        );
+        let root = data.join("notebook");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("note.md");
+        let original =
+            "\u{feff}# Note\r\n<!-- jwm-document-id: 0123456789abcdef0123456789abcdef -->\r\n";
+        std::fs::write(&path, original).unwrap();
+        let cancel = jwm_file_core::Cancellation::default();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Review").unwrap();
+        text_workspace::attach_root(&mut store, space, &root).unwrap();
+        let opened =
+            text_workspace::register_text(&mut store, space, &root, Path::new("note.md"), &cancel)
+                .unwrap();
+        let handoff = text_workspace::prepare_notes_launch(&store, &opened, &cancel).unwrap();
+        let mut notes = Notes::new_scoped(
+            NotebookScope::open(&root).unwrap(),
+            Some(path.clone()),
+            Some(handoff.verification.file),
+        )
+        .unwrap();
+        notes
+            .bind_registered_route(handoff.registered_route)
+            .unwrap();
+        for suffix in ["First\n", "Second\n"] {
+            let end = notes.editor.text.len();
+            notes.editor.select(end..end);
+            notes.editor.insert(suffix);
+            notes.edited();
+            notes.persist().unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.starts_with("\u{feff}"));
+            assert!(saved.ends_with(&suffix.replace('\n', "\r\n")));
+            assert_eq!(
+                text_workspace::open_text(&mut store, space, opened.document_id(), &cancel)
+                    .unwrap()
+                    .text(),
+                saved
+            );
+            // Loading another member must not lend it this registered route.
+            // Returning to the original path must retain the verified binding.
+            let other = root.join("other.md");
+            if !other.exists() {
+                std::fs::write(&other, "# Other\n").unwrap();
+            }
+            notes.load(other.clone()).unwrap();
+            assert!(!notes.registered_routes.contains_key(&other));
+            notes.load(path.clone()).unwrap();
+        }
+        assert_eq!(notes.history_view().unwrap().versions.len(), 2);
+        let saved = std::fs::read(&path).unwrap();
+        let replacement = root.join("replace.md");
+        std::fs::write(&replacement, &saved).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        notes.editor.insert("not saved");
+        notes.edited();
+        assert!(matches!(notes.persist(), Err(SaveError::Conflict)));
+        assert!(notes.dirty);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert!(
+            text_workspace::open_text(&mut store, space, opened.document_id(), &cancel).is_err()
+        );
+        println!("registered native Notes save verified");
     }
 
     #[test]

@@ -561,6 +561,19 @@ def main():
         activate(control("在 Notes 中编辑", {roles.PUSH_BUTTON}, require_action=True))
         print("Files accepted the scoped Notes handoff action", flush=True)
 
+        route_db = data / "jwm" / "knowledge" / "knowledge.sqlite"
+        with sqlite3.connect(route_db.as_uri() + "?mode=ro", uri=True) as db:
+            routes = db.execute(
+                "SELECT sd.space_id, s.root_revision, d.id FROM documents d "
+                "JOIN space_documents sd ON sd.document_id=d.id "
+                "JOIN spaces s ON s.id=sd.space_id WHERE d.current_path=?",
+                (os.fsencode(note),),
+            ).fetchall()
+        if len(routes) != 1:
+            raise RuntimeError("original registered note route is ambiguous")
+        scope, revision, document = routes[0]
+        expected_registered_route = f"jwm-notes-route-v1:{scope}/{revision}:{document}".encode("ascii")
+
         def observed_editor():
             # Winit puts Unicode in _NET_WM_NAME, not xdotool's legacy name.
             candidates = xsearch("--class", "org.jwm")
@@ -579,8 +592,10 @@ def main():
                     ["xprop", "-id", w, "_NET_WM_NAME"], check=True,
                     capture_output=True, encoding="utf-8", errors="replace", timeout=3,
                 ).stdout
-                if (' — JWM 备忘录"' in title and len(argv) == 7 and argv[1:3] == [b"--notebook", os.fsencode(expected_root)]
+                if (' — JWM 备忘录"' in title and len(argv) == 9 and argv[1:3] == [b"--notebook", os.fsencode(expected_root)]
                         and argv[3] == b"--expect-member" and argv[4]
+                        and argv[5] == b"--registered-note-route"
+                        and argv[6] == expected_registered_route
                         and argv[-2:] == [b"--", os.fsencode(note)]):
                     matches.append((w, pid))
             return matches[0] if len(matches) == 1 else None
