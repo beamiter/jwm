@@ -27,7 +27,11 @@ mod pair_transport;
 pub use pair_transport::{OwnedFirstSyncEntry, PairPreviewError, preview_child_pair};
 
 #[cfg(all(target_os = "linux", feature = "local"))]
+mod desktop_preview;
+#[cfg(all(target_os = "linux", feature = "local"))]
 mod summary;
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub use desktop_preview::{DesktopPreviewError, run_desktop_preview};
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use summary::{
     MAX_PREVIEW_SUMMARY_BYTES, PreviewCounts, PreviewSummaryError, decode_preview_summary,

@@ -251,8 +251,16 @@ desktop-oriented result, e.g.
 This is a single newline-terminated JSON object of at most 512 bytes; it
 contains counts rather than note paths or contents. Both inventories
 must still be complete and both lock sessions must close successfully.
-A future desktop caller must require EOF and successful child exit as well as
-strict schema validation, and discard stale scope results. Counts classify
+The Linux `run_desktop_preview` worker boundary requires EOF, successful
+child exit, strict schema validation, and the same opened notebook before
+and after the child. It invokes only the fixed installed helper path,
+bounds the output and observes a 30-second deadline and cancellation. It
+owns a separate local process group and signals it before reaping the
+leader, so a failed preview does not leave its ordinary local helper or
+SSH client running. This does not bound uninterruptible filesystem calls,
+prove a remote host has exited, or protect against an untrusted executable
+escaping the group. The future desktop event-loop caller must run it off
+thread and discard results for superseded notebook generations. Counts classify
 observed note paths, not writes or deletes; an empty successful result is
 distinct from a failure or partial result. The original path-level output
 remains available unchanged.
