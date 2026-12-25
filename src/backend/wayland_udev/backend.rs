@@ -2877,6 +2877,21 @@ impl UdevBackend {
     }
 
     fn reprobe_connectors(&mut self, master_removed: bool) -> Result<(), BackendError> {
+        // Other devices on a removed render GPU's desktop may become
+        // the next render card. Return their seat handles before probing.
+        if master_removed {
+            self.drop_kms();
+            self.state.soft_disabled_outputs.clear();
+            let mut retired = OutputInventory::published(&self.shared);
+            retired.outputs.clear();
+            let changed =
+                retired.publish(&self.shared, &self.pending_events, Some(&HashSet::new()));
+            self.sync_wayland_state_from_kms(false);
+            if changed {
+                self.notify_connector_change(false);
+            }
+            self.release_retired_kms_devices();
+        }
         let live = self.kms.clone().filter(|kms| {
             let shared = self.shared.lock_safe();
             !shared.kms_needs_reinit && shared.device_paths.contains_key(&kms.borrow().dev_t())
@@ -2902,6 +2917,7 @@ impl UdevBackend {
         self.release_retired_kms_devices();
         let mut scan = OutputInventory::discover(
             &self.shared,
+            &mut self.session,
             live.as_ref().map(|kms| kms.borrow()).as_deref(),
         )?;
         // Keep the rendering context and all unaffected CRTCs when only
@@ -2915,23 +2931,6 @@ impl UdevBackend {
                 .is_some_and(|path| kms.active_card(kms.dev_t(), path).is_some())
         });
         let Some(kms) = same_device else {
-            // Keep a working layout during a card handoff. A departed card
-            // or a disconnected last head has nothing to fall back to. End
-            // capture sessions and retire layers even if opening the next
-            // master fails. The no-device path below also handles full loss.
-            if master_removed {
-                self.drop_kms();
-                self.state.soft_disabled_outputs.clear();
-                let mut retired = OutputInventory::published(&self.shared);
-                retired.outputs.clear();
-                let changed =
-                    retired.publish(&self.shared, &self.pending_events, Some(&HashSet::new()));
-                self.sync_wayland_state_from_kms(false);
-                if changed {
-                    self.notify_connector_change(false);
-                }
-                self.release_retired_kms_devices();
-            }
             self.pending_kms_inventory = Some(scan);
             queue_kms_reinit(&self.shared);
             return Ok(());
@@ -3601,6 +3600,9 @@ impl UdevBackend {
         {
             let mut shared_guard = shared.lock_safe();
             for (device_id, path) in udev_backend.device_list() {
+                if !is_kms_card_path(path) {
+                    continue;
+                }
                 shared_guard
                     .device_paths
                     .insert(device_id, path.to_path_buf());
@@ -3609,7 +3611,7 @@ impl UdevBackend {
         refresh_preferred_device_id(&shared, &seat_name);
         let mut pending_kms_inventory = None;
         let kms = if session_active_at_start {
-            let mut scan = OutputInventory::discover(&shared, None).backend_context(
+            let mut scan = OutputInventory::discover(&shared, &mut session, None).backend_context(
                 "wayland-udev",
                 ErrorBoundary::Device,
                 "scan DRM/KMS outputs",
@@ -4504,6 +4506,17 @@ impl UdevBackend {
                 .insert_source(udev_backend, move |event, _, state| {
                     let lifecycle = {
                         let mut shared = shared.lock_safe();
+                        // A PCI rebind can emit events for the render node
+                        // as well as the KMS card. Only the latter owns heads.
+                        match &event {
+                            UdevEvent::Added { path, .. } if !is_kms_card_path(path) => return,
+                            UdevEvent::Removed { device_id } | UdevEvent::Changed { device_id }
+                                if !shared.device_paths.contains_key(device_id) =>
+                            {
+                                return;
+                            }
+                            _ => {}
+                        }
                         shared.kms_connectors_need_probe = true;
                         match event {
                             UdevEvent::Added { device_id, path } => {
@@ -10337,6 +10350,55 @@ mod udev_backend_selection_tests {
     }
 
     #[test]
+    fn seat_only_card_probe_returns_its_fd_even_on_ioctl_failure() {
+        use smithay::reexports::rustix::fs::OFlags;
+        use std::os::fd::OwnedFd;
+        #[derive(Default)]
+        struct ProbeSeat {
+            opened: usize,
+            closed: usize,
+        }
+        impl Session for ProbeSeat {
+            type Error = ();
+            fn open(&mut self, path: &Path, _: OFlags) -> Result<OwnedFd, ()> {
+                assert_eq!(path, Path::new("/dev/dri/card12"));
+                self.opened += 1;
+                Ok(std::fs::File::open("/dev/null").unwrap().into())
+            }
+            fn close(&mut self, _: OwnedFd) -> Result<(), ()> {
+                self.closed += 1;
+                Ok(())
+            }
+            fn is_active(&self) -> bool {
+                true
+            }
+            fn change_vt(&mut self, _: i32) -> Result<(), ()> {
+                unreachable!()
+            }
+            fn seat(&self) -> String {
+                "seat0".into()
+            }
+        }
+        let mut seat = ProbeSeat::default();
+        for path in [
+            "renderD129",
+            "controlD64",
+            "card",
+            "card1-Virtual-2",
+            "card1x",
+            "card12",
+        ] {
+            let denied = Err(io::ErrorKind::PermissionDenied.into());
+            assert!(
+                scan_drm_outputs(1, &Path::new("/dev/dri").join(path), denied, &mut seat).is_err()
+            );
+        }
+        let missing = Err(io::ErrorKind::NotFound.into());
+        assert!(scan_drm_outputs(1, Path::new("/dev/dri/card12"), missing, &mut seat).is_err());
+        assert_eq!((seat.opened, seat.closed), (1, 1));
+    }
+
+    #[test]
     fn identical_connector_handles_and_names_remain_distinct_across_cards() {
         use crate::backend::wayland_udev::image_copy_capture::wire_test_client::test_output as wire_output;
         let primary = libc::makedev(226, 2);
@@ -11358,6 +11420,7 @@ impl OutputInventory {
 
     fn discover(
         shared: &Arc<Mutex<SharedState>>,
+        session: &mut LibSeatSession,
         live: Option<&KmsState>,
     ) -> Result<Self, BackendError> {
         let (device_paths, key_to_id, next_raw) = {
@@ -11378,7 +11441,11 @@ impl OutputInventory {
                 // must never be treated as a successful unplug of every head.
                 scan_card_outputs(dev_id, card)?
             } else {
-                match scan_drm_outputs(dev_id, &path) {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path);
+                match scan_drm_outputs(dev_id, &path, file, session) {
                     Ok(scanned) => scanned,
                     Err(err) => {
                         log::warn!("[udev] failed to scan DRM outputs for {:?}: {err:?}", path);
@@ -11571,12 +11638,26 @@ fn drm_refresh_millihz(mode: &drm::control::Mode) -> u32 {
     mode.vrefresh().saturating_mul(1000)
 }
 
-fn scan_drm_outputs(dev_id: u64, path: &Path) -> Result<Vec<(u64, OutputInfo)>, BackendError> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|e| BackendError::Other(Box::new(e)))?;
+fn is_kms_card_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("card"))
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Ordinary open can fail even for the active user of a seatd session.
+/// Only use a temporary seat fd for an inaccessible, unowned KMS card.
+/// Discovery must return it even if GETRESOURCES or the connector scan fails.
+fn scan_drm_outputs<S: Session>(
+    dev_id: u64,
+    path: &Path,
+    direct: io::Result<std::fs::File>,
+    session: &mut S,
+) -> Result<Vec<(u64, OutputInfo)>, BackendError>
+where
+    S::Error: std::fmt::Debug,
+{
+    use smithay::reexports::rustix::fs::OFlags;
 
     #[derive(Debug)]
     struct DrmCard(std::fs::File);
@@ -11588,7 +11669,26 @@ fn scan_drm_outputs(dev_id: u64, path: &Path) -> Result<Vec<(u64, OutputInfo)>, 
     impl drm::Device for DrmCard {}
     impl drm::control::Device for DrmCard {}
 
-    scan_card_outputs(dev_id, &DrmCard(file))
+    match direct {
+        Ok(file) => scan_card_outputs(dev_id, &DrmCard(file)),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && is_kms_card_path(path) => {
+            let fd = session
+                .open(
+                    path,
+                    OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
+                )
+                .map_err(|e| {
+                    BackendError::Message(format!("seat open {}: {e:?}", path.display()))
+                })?;
+            let card = DrmCard(fd.into());
+            let result = scan_card_outputs(dev_id, &card);
+            session.close(card.0.into()).map_err(|e| {
+                BackendError::Message(format!("seat close {}: {e:?}", path.display()))
+            })?;
+            result
+        }
+        Err(error) => Err(BackendError::Other(Box::new(error))),
+    }
 }
 
 fn scan_card_outputs<D: drm::control::Device>(

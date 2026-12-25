@@ -163,7 +163,12 @@ jwm-tool wayland-status --json | jq '.wayland_status | {
    menus. Check `get_monitors` geometry and the matching `outputs[]` entries.
    The expected `refresh_rate_hz` is `refresh_mhz / 1000`. For each
    `timing.outputs[]` entry, `refresh_interval_ms` should agree with
-   `1000000 / refresh_mhz` at fixed refresh.
+   `1000000 / refresh_mhz` at fixed refresh. Record `render_device`,
+   `scanout_device` and `scanout_buffer_path` from each timing row.
+   On the second card, keep separate results for `prime` and `cpu_copy`.
+   If the user lacks direct card access, verify that the session can still
+   acquire both cards through its seat and that render nodes never appear
+   in the list of scanout devices.
 2. Start in SDR with managed colour, VRR and async flips off. Compare
    `behavior.wayland_mixed_refresh` off and on with the same workloads.
    Show distinct moving patterns on both panels. Move a window and pointer
