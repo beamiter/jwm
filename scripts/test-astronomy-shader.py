@@ -1117,7 +1117,7 @@ void main() {
  } else if(i<26) {
     // A bright background star behind the unlit edge of a thick deck.
     vec4 deck=cloud_limb(vec3(1.,0.,0.),vec3(0.,0.,1.),vec3(-1.,0.,0.),
-                         vec4(0.,1.,0.,1.),.0019,.00014);
+                         vec3(0.,1.,0.),.0019,.00014);
     value=earth_air(vec3(1.),0.,-1.,0.,.0019,false,i==24?vec4(0.):deck,0.);
  } else if(i<31) {
     // R, G and B encode the upper, middle and lower cloud strata.
@@ -1148,7 +1148,7 @@ void main() {
     float mu=i==54?-.035:-.087;
     vec3 fill,sunlight;
     cloud_lighting(vec3(0.,0.,1.),vec3(0.,0.,1.),vec3(sqrt(1.-mu*mu),0.,mu),mu,
-                   vec2(0.),vec4(0.,1.,0.,1.),fill,sunlight);
+                   vec2(0.),vec3(0.,1.,0.),fill,sunlight);
     value=12.*(fill+sunlight);
  }
  frag_color=vec4(value,1.);
@@ -1296,7 +1296,7 @@ void main() {
  vec2 gx=equirect_gradient(n,dx),gy=equirect_gradient(n,dy);
  bool ok=length(gx-vec2(.001/(2.*PI),0.))<.000001;
  ok=ok&&length(gy-vec2(0.,-.001/PI))<.000001;
- vec2 uv=vec2(.5+atan(n.x,n.z)/(2.*PI),.5-asin(clamp(n.y,-1.,1.))/PI);
+ vec2 uv=planet_uv(n);
  ok=ok&&textureGrad(earth_map,uv,gx,gy).r>.85;
  frag_color=ok?vec4(0,1,0,1):vec4(1,0,0,1);
 }

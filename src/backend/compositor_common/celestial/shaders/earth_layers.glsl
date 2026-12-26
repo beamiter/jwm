@@ -48,10 +48,9 @@ float earth_cloud_shadow(vec3 n, vec3 sun, vec3 dx, vec3 dy) {
 }
 
 // Estimate cloud-top gradients from the observed coverage, not from screen
-// derivatives. The spin axis points north. Its fourth component gives the
-// handedness of increasing map longitude in the two projections.
-float cloud_incidence(vec3 n, vec3 sun, float light, vec2 slope, vec4 axis) {
-    vec3 east = cross(axis.xyz,n);
+// derivatives. The spin axis points north in both projections.
+float cloud_incidence(vec3 n, vec3 sun, float light, vec2 slope, vec3 axis) {
+    vec3 east = cross(axis,n);
     float lat_cos = length(east);
     vec3 south = cross(east,n);
     // The central difference spans two samples, each about 19.5 km
@@ -59,7 +58,7 @@ float cloud_incidence(vec3 n, vec3 sun, float light, vec2 slope, vec4 axis) {
     // and fade the entire estimate where longitude is poorly defined.
     float spacing = max(lat_cos,0.35);
     float scale = (CLOUD_TOP-CLOUD_BASE)/CLOUD_TEXEL;
-    vec3 tilt = (axis.w*east*(slope.x/spacing) + south*slope.y)
+    vec3 tilt = (east*(slope.x/spacing) + south*slope.y)
               * (scale/spacing);
     float incidence = (light-dot(tilt,sun))*inversesqrt(1.0+dot(tilt,tilt));
     return mix(light,max(incidence,0.0),smoothstep(0.0,0.12,light));
@@ -92,7 +91,7 @@ vec3 cloud_sources(float column, float beam) {
 // across the limb, with optical depth still supplied by the cloud map.
 const vec3 CLOUD_NIGHT = vec3(0.00145,0.00265,0.0051);
 void cloud_lighting(vec3 normal, vec3 view, vec3 sun, float light, vec2 slope,
-                    vec4 axis, out vec3 fill, out vec3 sunlight) {
+                    vec3 axis, out vec3 fill, out vec3 sunlight) {
     // At sunset the top of the deck still sees the Sun. Integrate the
     // fraction above the spherical shadow and give the long, reddened
     // beam a separate colour from the diffuse skylight.
@@ -114,7 +113,7 @@ void cloud_lighting(vec3 normal, vec3 view, vec3 sun, float light, vec2 slope,
 // A ray that misses the ground can still graze the upper deck. Intersect
 // the near side of its spherical shell and sample the same front stratum
 // as the surface path. Only this thin annulus needs an extra sky lookup.
-vec4 cloud_limb(vec3 tangent, vec3 view, vec3 sun, vec4 axis,
+vec4 cloud_limb(vec3 tangent, vec3 view, vec3 sun, vec3 axis,
                 float altitude, float pitch) {
     if (altitude >= CLOUD_TOP) return vec4(0.0);
     float outer = sqrt((CLOUD_TOP-altitude)*(2.0+CLOUD_TOP+altitude));
@@ -152,7 +151,7 @@ vec4 cloud_limb(vec3 tangent, vec3 view, vec3 sun, vec4 axis,
 // The three strata share a sample when their parallax is below both
 // the screen and source resolution. No noise, wind or temporal jitter.
 vec3 earth_cloud_volume(vec3 ground, vec3 n, vec3 view, vec3 sun,
-                        vec3 dx, vec3 dy, vec3 dvx, vec3 dvy, vec4 axis,
+                        vec3 dx, vec3 dy, vec3 dvx, vec3 dvy, vec3 axis,
                         out vec4 upper_cloud) {
     upper_cloud = vec4(0.0);
     float mu = clamp(dot(n,view),0.0,1.0);

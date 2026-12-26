@@ -40,15 +40,6 @@ const float PI = 3.141592653589793;
 // JWM_COSMIC_SKY_INCLUDE
 // JWM_PLANET_SURFACE_INCLUDE
 // JWM_EARTH_LAYERS_INCLUDE
-// Analytic gradients of an equirectangular lookup. Taking dFdx(atan(...))
-// mistakes the longitude wrap for a full-texture jump and blurs a visible seam.
-// Analytic ray/sphere differentials also remain defined in silhouette branches.
-vec2 equirect_gradient(vec3 n, vec3 dn) {
-    float longitude_scale = max(dot(n.xz,n.xz), 0.00000001);
-    float latitude_scale = max(length(n.xz), 0.0001);
-    return vec2((n.z*dn.x-n.x*dn.z)/(2.0*PI*longitude_scale),
-                -dn.y/(PI*latitude_scale));
-}
 // Original decorative fallback, not an observed star catalogue.
 // Coherent slow drift only: no twinkle, extra textures or sample loops.
 float sky_hash(vec2 p) {
@@ -216,13 +207,6 @@ float raster_pitch() {
     return max(pitch.x,pitch.y);
 }
 
-// Keep longitude arbitrary but finite at an exact geographic pole.
-vec2 earth_uv(vec3 direction) {
-    float longitude = dot(direction.xz,direction.xz) > 1e-12
-        ? atan(direction.x, direction.z) : 0.0;
-    return vec2(0.5 + longitude/(2.0*PI),0.5 - asin(clamp(direction.y,-1.0,1.0))/PI);
-}
-
 // Apply aerial extinction to the stars as well as lighting the limb.
 vec3 earth_sky(vec3 background, vec2 p, float radius2) {
     if (radius2 >= (1.0+AIR_TOP)*(1.0+AIR_TOP)) return background;
@@ -230,7 +214,7 @@ vec3 earth_sky(vec3 background, vec2 p, float radius2) {
     vec3 light = normalize(sun_direction);
     float altitude = max(0.0,sqrt(radius2)-1.0);
     vec4 deck = clouds_enabled
-        ? cloud_limb(limb,view_to_body[2],light,vec4(0.0,1.0,0.0,1.0),
+        ? cloud_limb(limb,view_to_body[2],light,vec3(0.0,1.0,0.0),
                      altitude,raster_pitch()/max(sphere_radius,1.0))
         : vec4(0.0);
     vec3 air = earth_air(pow(background,vec3(2.2)),0.0,dot(limb,light),
@@ -239,7 +223,7 @@ vec3 earth_sky(vec3 background, vec2 p, float radius2) {
 }
 
 vec3 earth_clouds(vec3 q, vec3 dx, vec3 dy) {
-    vec2 uv = earth_uv(q);
+    vec2 uv = planet_uv(q);
     // Test the actual projected footprint before computing either gradient.
     // Both axes use the same angular pitch. Multiply the squared footprint
     // and the texel area by cos^4(latitude) to avoid divisions at this step.
@@ -264,7 +248,7 @@ const float MOON_HEIGHT_SCALE = 255.0 * 88.0 / MOON_RADIUS_M;
 // All legal height codes (0..254) lie within 0.0065 reference radii.
 const float MOON_MAX_R2 = 1.0065 * 1.0065;
 float lunar_height(vec3 n, float lod) {
-    return textureLod(earth_map, earth_uv(n), lod).a;
+    return textureLod(earth_map, planet_uv(n), lod).a;
 }
 float lunar_radius(float height, float scale) {
     return 1.0 + (height - 128.0 / 255.0) * scale;
@@ -375,7 +359,7 @@ float lunar_visibility(vec3 n, vec3 sun, float mu, float height, float step_angl
         if ((254.25 / 255.0 - height) * MOON_HEIGHT_SCALE <= distance * (solar_slope + 0.5 * distance)
             || shadow >= 1.0) break;
         vec3 q = normalize(n + tangent * distance);
-        float h = textureLod(earth_map, earth_uv(q), lod + 0.42 * float(i)).a;
+        float h = textureLod(earth_map, planet_uv(q), lod + 0.42 * float(i)).a;
         float slope = (h - height) * MOON_HEIGHT_SCALE / distance - 0.5 * distance;
         shadow = max(shadow,smoothstep(0.0,2.0*width,slope-solar_slope));
         distance *= 1.60;
@@ -547,7 +531,7 @@ void main() {
         normal_dx = earth_normal(vec3(inverse_radius,0.0,-p.x*inverse_radius/normal_z));
         normal_dy = earth_normal(vec3(0.0,inverse_radius,-p.y*inverse_radius/normal_z));
     }
-    vec2 uv = earth_uv(earth_n);
+    vec2 uv = planet_uv(earth_n);
     vec2 uv_dx = equirect_gradient(earth_n,normal_dx);
     vec2 uv_dy = equirect_gradient(earth_n,normal_dy);
     if (body != 3 && body != 9) {
@@ -620,7 +604,7 @@ void main() {
     if (clouds_enabled) {
         color_linear = earth_cloud_volume(color_linear,earth_n,view_to_body[2],sun,
                                           normal_dx,normal_dy,vec3(0.0),vec3(0.0),
-                                          vec4(0.0,1.0,0.0,1.0),upper_cloud);
+                                          vec3(0.0,1.0,0.0),upper_cloud);
     }
 
     color_linear = earth_air(color_linear,view_cos,light,-dot(view_to_body[2],sun),

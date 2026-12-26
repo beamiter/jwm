@@ -41,14 +41,6 @@ uniform int uranus_enabled;
 uniform sampler2D neptune_map;
 uniform int neptune_enabled;
 const float PI=3.14159265359;
-const float TAU=6.28318530718;
-// Explicit spherical lookup derivatives preserve longitude wrap continuity and
-// remain defined inside ray-hit branches and adaptive antialiasing samples.
-vec2 equirect_gradient(vec3 n,vec3 dn){
- float longitude_scale=max(dot(n.xz,n.xz),.00000001);
- float latitude_scale=max(length(n.xz),.0001);
- return vec2((n.x*dn.z-n.z*dn.x)/(TAU*longitude_scale),-dn.y/(PI*latitude_scale));
-}
 const float orbit[8]=float[8](2.5,3.6,4.8,6.0,7.5,9.3,11.0,12.7);
 const float radius[9]=float[9](1.12,.23,.40,.46,.33,.90,.76,.58,.55);
 // JWM_PLANET_SURFACE_INCLUDE
@@ -152,7 +144,7 @@ float saturn_sun_angle(vec3 saturn){
 vec3 material(int body,vec3 n,vec3 normal_dx,vec3 normal_dy){
  vec3 q=surface_point(body,n); // Body-fixed clouds and surface, no boiling noise.
  float footprint=max(length(normal_dx),length(normal_dy));
- vec2 mapped_uv=vec2(atan(q.z,q.x)/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
+ vec2 mapped_uv=planet_uv(q);
  vec2 mapped_dx=equirect_gradient(q,surface_point(body,normal_dx));
  vec2 mapped_dy=equirect_gradient(q,surface_point(body,normal_dy));
  // Observed maps take precedence over either optional display material.
@@ -179,10 +171,7 @@ vec3 material(int body,vec3 n,vec3 normal_dx,vec3 normal_dy){
  float fine=body==1?fbm(q*12.):0.;
  if(body==1){float rocks=fbm(q*5.);float craters=crater_detail(q,footprint);return mix(vec3(.20,.18,.17),vec3(.55,.50,.43),rocks)*(.88+.18*fine+.27*detail+.45*craters);}
  if(body==3){
-  vec2 uv=vec2(atan(q.z,q.x)/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
-  vec2 uv_dx=equirect_gradient(q,surface_point(body,normal_dx));
-  vec2 uv_dy=equirect_gradient(q,surface_point(body,normal_dy));
-  vec3 base=earth_enabled!=0?textureGrad(earth_map,uv,uv_dx,uv_dy).rgb:scientific_mode!=0?vec3(.04,.16,.28):mix(vec3(.025,.13,.32),vec3(.13,.27,.10),smoothstep(.48,.57,fbm(q*5.)));
+  vec3 base=earth_enabled!=0?textureGrad(earth_map,mapped_uv,mapped_dx,mapped_dy).rgb:scientific_mode!=0?vec3(.04,.16,.28):mix(vec3(.025,.13,.32),vec3(.13,.27,.10),smoothstep(.48,.57,fbm(q*5.)));
   // Clouds are intersected and lit above this surface, with their own shadow.
   return base*(1.+.06*detail);
  }
@@ -195,8 +184,7 @@ vec3 material(int body,vec3 n,vec3 normal_dx,vec3 normal_dy){
 vec3 earth_clouds(vec3 direction,vec3 direction_dx,vec3 direction_dy){
  vec3 q=surface_point(3,direction);
  if(cloud_enabled!=0){
-  float longitude=dot(q.xz,q.xz)>1e-12?atan(q.z,q.x):0.;
-  vec2 uv=vec2(longitude/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
+  vec2 uv=planet_uv(q);
   vec2 dx=equirect_gradient(q,surface_point(3,direction_dx));
   vec2 dy=equirect_gradient(q,surface_point(3,direction_dy));
   vec4 layers=textureGrad(cloud_map,uv,dx,dy);
@@ -226,15 +214,14 @@ vec3 earth_layers(vec3 color,vec3 encoded,vec3 point,vec3 normal,vec3 light,
  }
  if(earth_enabled!=0 && cloud_enabled!=0 && dot(normal,light)<-.018){
   vec3 q=surface_point(3,direction);
-  float longitude=dot(q.xz,q.xz)>1e-12?atan(q.z,q.x):0.;
-  vec2 uv=vec2(longitude/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
+  vec2 uv=planet_uv(q);
   vec2 dx=equirect_gradient(q,surface_point(3,direction_dx));
   vec2 dy=equirect_gradient(q,surface_point(3,direction_dy));
   color+=earth_mapped_lights(uv,dx,dy,dot(normal,light),dot(normal,-ray));
  }
  if(cloud_enabled==0 && scientific_mode!=0)return color;
  return earth_cloud_volume(color,direction,-ray,light,direction_dx,direction_dy,-ray_dx,-ray_dy,
-                           vec4(body_axis(3),-1.),upper_cloud);
+                           body_axis(3),upper_cloud);
 }
 
 void atmosphere_parameters(int body,out float extent,out float scale_height,
@@ -277,7 +264,7 @@ vec3 aerial_perspective(vec3 color,vec3 ray,float visible_depth,float angular_pi
   vec3 n=ground?tangent-ray*z:tangent/impact;
   float altitude=max(0.,impact-1.);
   if(!ground && (cloud_enabled!=0 || scientific_mode==0)){
-   upper_cloud=cloud_limb(n,-ray,light,vec4(body_axis(3),-1.),altitude,
+   upper_cloud=cloud_limb(n,-ray,light,body_axis(3),altitude,
                           angular_pixel*max(0.,-dot(ray,eye)));
   }
   return earth_air(color,z,dot(n,light),dot(ray,light),altitude,ground,upper_cloud,ground?cloud_shadow:0.);

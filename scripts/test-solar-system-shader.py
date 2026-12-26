@@ -692,14 +692,21 @@ void main(){
  float longitude=PI+(gl_FragCoord.x-3.3)*.001;
  float latitude=gl_FragCoord.x<2.?-1.56:gl_FragCoord.x>6.?1.56:0.;
  float sl=sin(longitude),cl=cos(longitude),sp=sin(latitude),cp=cos(latitude);
- vec3 n=vec3(cp*cl,sp,cp*sl);
- vec3 dx=vec3(-cp*sl,0.,cp*cl)*.001;
- vec3 dy=vec3(-sp*cl,cp,-sp*sl)*.001;
+ vec3 n=vec3(cp*sl,sp,cp*cl);
+ vec3 dx=cross(vec3(0,1,0),n)*.001;
+ vec3 dy=vec3(-sp*sl,cp,-sp*cl)*.001;
  vec2 gx=equirect_gradient(n,dx),gy=equirect_gradient(n,dy);
- bool ok=length(gx-vec2(.001/TAU,0.))<.000001;
+ bool ok=length(gx-vec2(.001/(2.*PI),0.))<.000001;
  ok=ok&&length(gy-vec2(0.,-.001/PI))<.000001;
- vec2 uv=vec2(.5+atan(n.z,n.x)/TAU,.5-asin(clamp(n.y,-1.,1.))/PI);
+ vec2 uv=planet_uv(n);
  ok=ok&&textureGrad(earth_map,uv,gx,gy).r>.85;
+ // A symmetric seam fixture alone cannot catch a reversed continent. With
+ // zero spin, the red channel is darker east of the central meridian.
+ int body=int(gl_FragCoord.x)+1;
+ vec3 east=normalize(cross(body_axis(body),vec3(0,0,1)));
+ vec3 zero=vec3(0);
+ ok=ok&&material(body,east,zero,zero).r<.38&&material(body,-east,zero,zero).r>.62;
+ if(body==3)ok=ok&&earth_clouds(east,zero,zero).x<.35&&earth_clouds(-east,zero,zero).x>.65;
  frag_color=ok?vec4(0,1,0,1):vec4(1,0,0,1);
 }
 """
@@ -708,17 +715,21 @@ void main(){
   wrap_texture=U();gl('glGenTextures',None,[I,C.POINTER(U)])(1,C.byref(wrap_texture))
   gl('glBindTexture',None,[U,U])(0x0DE1,wrap_texture)
   for key,val in ((0x2801,0x2703),(0x2800,0x2601),(0x2802,0x2901),(0x2803,0x812F)):param(0x0DE1,key,val)
-  wrap_row=bytes(v for x in range(1024) for v in (round(128+100*math.cos(2*math.pi*(x+.5)/1024)),0,0,255))
+  angles=(2*math.pi*(x+.5)/1024 for x in range(1024))
+  wrap_row=bytes(v for a in angles for v in (round(128+96*math.cos(a)+48*math.sin(a)),128,128,255))
   data=C.create_string_buffer(wrap_row*512)
   gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x8058,1024,512,0,0x1908,0x1401,data)
   gl('glGenerateMipmap',None,[U])(0x0DE1)
-  unif1i(loc(gradient_program,b'earth_map'),0)
+  for key in material_files:
+   unif1i(loc(gradient_program,(key+'_map').encode()),0)
+   unif1i(loc(gradient_program,(key+'_enabled').encode()),1)
   gl('glViewport',None,[I,I,I,I])(0,0,8,1);gl('glDrawArrays',None,[U,I,I])(4,0,3)
   pixels=(C.c_ubyte*32)();gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,8,1,0x1908,0x1401,pixels)
-  assert list(pixels)==[0,255,0,255]*8, ('seam/pole explicit texture gradients',list(pixels))
+  assert list(pixels)==[0,255,0,255]*8, ('seam, poles and eastward map orientation',list(pixels))
   assert gl('glGetError',U,[])()==0
   gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(wrap_texture))
   results[kind]['gradient_wrap_probes']=8
+  results[kind]['eastward_material_probes']=8
 
  current(d,None,None,None)
  egl('eglDestroySurface',U,[P,P])(d,surf);egl('eglDestroyContext',U,[P,P])(d,ctx)

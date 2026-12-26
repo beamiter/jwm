@@ -9,6 +9,24 @@
 // distances/radii remain compressed; flattening itself is not exaggerated.
 const float polar_ratio[9]=float[9](1.,1.,1.,1.,1.,.9351256,.90203756,.97707266,.98291874);
 
+// Both cameras use the same north-up map frame. The central meridian is
+// +Z and east is north crossed with +Z, hence +X. Keep longitude arbitrary
+// but finite at an exact pole. Surface, clouds and lights share this lookup.
+vec2 planet_uv(vec3 direction) {
+    float longitude = dot(direction.xz,direction.xz) > 1e-12
+        ? atan(direction.x, direction.z) : 0.0;
+    return vec2(0.5 + longitude/(2.0*PI),0.5 - asin(clamp(direction.y,-1.0,1.0))/PI);
+}
+
+// Analytic gradients avoid a full-texture jump at the longitude wrap and
+// remain defined inside ray-hit branches and adaptive antialiasing samples.
+vec2 equirect_gradient(vec3 n, vec3 dn) {
+    float longitude_scale = max(dot(n.xz,n.xz), 0.00000001);
+    float latitude_scale = max(length(n.xz), 0.0001);
+    return vec2((n.z*dn.x-n.x*dn.z)/(2.0*PI*longitude_scale),
+                -dn.y/(PI*latitude_scale));
+}
+
 vec3 planet_neutral_albedo(int body) {
     vec3 rgb = vec3(0.50,0.48,0.46);
     if (body == 0) rgb = vec3(1.0,0.98,0.93);

@@ -212,7 +212,9 @@ Sidereal spin periods and obliquities follow the
 Venus and Uranus rotate retrograde; their full obliquities encode that direction
 once. Saturn’s rings share its equatorial plane. Surface patterns, Earth’s map,
 clouds and storms stay attached to each body, while sunlight and shadows remain
-in the world frame. Axis azimuths and starting surface longitudes remain
+in the world frame. The globe and Solar System use the same north-up map frame.
+With north at the top, east is to the right for the surface, clouds and city
+lights. Axis azimuths and starting surface longitudes remain
 presentation choices, not an IAU pole/prime-meridian solution for the orbital
 date. The date-derived orbital centres do not make those surface phases a
 geographic prediction.
