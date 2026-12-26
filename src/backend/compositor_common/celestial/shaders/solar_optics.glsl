@@ -127,7 +127,8 @@ vec3 solar_corona(vec3 origin,vec3 ray,vec3 sun_center,float sun_radius,
     // A foreground opaque object masks the envelope entirely. The caller
     // composites a nearer translucent ring after this pass using its alpha.
     if(along<=0.0 || visible_depth<=along || sun_radius<=0.0)return vec3(0.0);
-    float impact2=max(0.0,dot(offset,offset)-along*along)/(sun_radius*sun_radius);
+    vec3 miss=cross(offset,ray);
+    float impact2=dot(miss,miss)/(sun_radius*sun_radius);
     const float extent=3.8;
     if(impact2>=extent*extent || impact2<1.0)return vec3(0.0);
     float impact=sqrt(impact2);
@@ -157,7 +158,8 @@ vec3 solar_imaging_glow(vec3 origin,vec3 ray,vec3 sun_center,float sun_radius,
     vec3 offset=sun_center-origin;
     float along=dot(offset,ray),distance2=dot(offset,offset);
     if(along<=0.0 || visible_depth<=along || sun_radius<=0.0)return vec3(0.0);
-    float impact2=max(0.0,distance2-along*along);
+    vec3 miss=cross(offset,ray);
+    float impact2=dot(miss,miss);
     float distance=sqrt(distance2);
     float bound=sun_radius+min(sun_radius*1.8,distance*0.10);
     if(impact2<sun_radius*sun_radius || impact2>bound*bound)return vec3(0.0);

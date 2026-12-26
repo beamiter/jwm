@@ -376,15 +376,50 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
      use(unculled)
    results[kind]['unculled_reference_frames']=len(exploration_values)
 
+  # A ray parallel to -Z at projected x = f times the half-width hits
+  # exactly when |f| < 1. Its half-chord follows directly from that ellipse.
+  # Vary camera distance independently: near the limb b² - ac used to lose
+  # the small difference between two large squared eye distances.
+  # Older revisions supplied through SOLAR_SHADER use a different signature.
+  stable_projection='SOLAR_SHADER' not in os.environ or 'out float along,out float impact2' in source
+  if stable_projection:
+   diagnostic_program(source[:source.index('void main(){')]+r"""
+void main(){
+ int row=int(gl_FragCoord.y);
+ int id=int[6](1,2,5,6,7,8)[row%6];
+ float r=radius[id],k=polar_ratio[id];
+ float distance=float[3](27.5,35.,60.)[row/18];
+ float angle=float[3](0.,.75,1.57)[(row/6)%3];
+ vec3 axis=vec3(sin(angle),0.,cos(angle));
+ float scale=sqrt(k*k+(1.-k*k)*axis.z*axis.z);
+ float f=1.+(gl_FragCoord.x-48.)*.0002;
+ vec3 q=vec3(r*scale*f,0.,distance);
+ float along,impact2;
+ vec2 interval=spheroid_interval(q,vec3(0,0,-1),vec3(0),r,axis,k,along,impact2);
+ bool hit=interval.x<interval.y;
+ float expected=r*k*sqrt(max(0.,1.-f*f))/scale;
+ float half_chord=hit?(interval.y-interval.x)*.5:0.;
+ bool valid=(f<1.)==hit && abs(expected-half_chord)<.0001;
+ frag_color=valid?vec4(0,1,0,1):vec4(1,0,0,1);
+}
+""")
+   gl('glViewport',None,[I,I,I,I])(0,0,96,54)
+   gl('glDrawArrays',None,[U,I,I])(4,0,3)
+   pixels=(C.c_ubyte*(96*54*4))();gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,96,54,0x1908,0x1401,pixels)
+   assert gl('glGetError',U,[])()==0,'GL error during distant limb probes'
+   assert bytes(pixels)==bytes([0,255,0,255])*(96*54),('inaccurate distant limb intersections',sum(pixels[::4])//255)
+   results[kind]['distant_limb_probes']=96*54
+
   # CPU hit tests and the actual GLSL ray/sphere/ring functions must agree for
   # the complete 360-degree camera, close-up tracking, lens and polar poses.
   hit_call='body_intersection(i,camera_eye,ray)' if 'float body_intersection(' in source else 'sphere(camera_eye,ray,center(i),radius[i])'
+  if stable_projection:hit_call='body_intersection(i,camera_eye,ray,along,impact2)'
   picking=diagnostic_program(source[:source.index('void main(){')]+r"""
 void main(){
  vec2 pixel=gl_FragCoord.xy*resolution/vec2(9.,5.);
  float inverse_length;vec3 right,up;
  vec3 ray=solar_ray(pixel,inverse_length,right,up);
- float nearest=1e5;int body=-1;
+ float nearest=1e5,along,impact2;int body=-1;
  for(int i=0;i<9;i++){if(focus_enabled!=0&&focused_body!=i)continue;float distance=BODY_INTERSECTION_CALL;if(distance<nearest){nearest=distance;body=i;}}
  vec3 normal=body_axis(6),saturn=center(6);float denominator=dot(ray,normal);
  if((focus_enabled==0||focused_body==6)&&abs(denominator)>.0001){float distance=dot(saturn-camera_eye,normal)/denominator;

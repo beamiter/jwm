@@ -103,20 +103,26 @@ vec3 center(int i){
  float a=orbit_phase[planet];
  return vec3(cos(a)*orbit[planet],sin(a)*.025*float(i),sin(a)*orbit[planet]);
 }
-float sphere(vec3 ro,vec3 rd,vec3 c,float r){vec3 q=ro-c;float b=dot(q,rd),d=b*b-dot(q,q)+r*r;if(d<0.)return 1e5;float t=-b-sqrt(d);if(t>0.)return t;t=-b+sqrt(d);return t>0.?t:1e5;}
 vec3 spheroid_metric(vec3 v,vec3 axis,float ratio){
  return v+axis*((1./(ratio*ratio)-1.)*dot(v,axis));
 }
-vec2 spheroid_interval(vec3 ro,vec3 rd,vec3 c,float r,vec3 axis,float ratio){
+// Complete the square at the closest point in the ellipsoid metric.
+// Subtracting squared eye distances loses most of the limb precision
+// for a small planet near the far end of an orbit.
+vec2 spheroid_interval(vec3 ro,vec3 rd,vec3 c,float r,vec3 axis,float ratio,
+                       out float along,out float impact2){
  vec3 q=ro-c,md=spheroid_metric(rd,axis,ratio);
- float a=dot(rd,md),b=dot(q,md),cc=dot(q,spheroid_metric(q,axis,ratio))-r*r;
- float d=b*b-a*cc;
+ float inv_a=1./dot(rd,md);
+ along=-dot(q,md)*inv_a;
+ vec3 tangent=q+rd*along;
+ impact2=dot(tangent,spheroid_metric(tangent,axis,ratio));
+ float d=(r*r-impact2)*inv_a;
  if(d<0.)return vec2(1e5,-1e5);
- float root=sqrt(max(d,0.));
- return vec2(-b-root,-b+root)/a;
+ float half_chord=sqrt(max(d,0.));
+ return vec2(along-half_chord,along+half_chord);
 }
-float body_intersection(int body,vec3 ro,vec3 rd){
- vec2 interval=spheroid_interval(ro,rd,center(body),radius[body],body_axis(body),polar_ratio[body]);
+float body_intersection(int body,vec3 ro,vec3 rd,out float along,out float impact2){
+ vec2 interval=spheroid_interval(ro,rd,center(body),radius[body],body_axis(body),polar_ratio[body],along,impact2);
  return interval.x>0.?interval.x:(interval.y>0.?interval.y:1e5);
 }
 // Decode image albedo once. Lighting, atmosphere and ring compositing remain
@@ -242,7 +248,8 @@ vec3 aerial_perspective(vec3 color,vec3 ray,float visible_depth,float angular_pi
   atmosphere_parameters(i,extent,h,beta,tint);
   float outer_radius=radius[i]*(1.+extent);
   float outer_ratio=(polar_ratio[i]+extent)/(1.+extent);
-  vec2 interval=spheroid_interval(camera_eye,ray,center(i),outer_radius,body_axis(i),outer_ratio);
+  float along,impact2;
+  vec2 interval=spheroid_interval(camera_eye,ray,center(i),outer_radius,body_axis(i),outer_ratio,along,impact2);
   float start=max(0.,interval.x),finish=min(visible_depth,interval.y);
   if(finish>start&&start<first){atmosphere_body=i;first=start;last=finish;}
  }
@@ -351,7 +358,7 @@ bool body_candidate(int body,vec3 offset,vec3 ray,float angular_pixel){
  float distance2=dot(offset,offset);
  float bound=radius[body]*1.02+angular_pixel*sqrt(distance2)/(ratio*ratio);
  // Use the cross product rather than subtracting two nearly equal squares.
- // Leave roundoff headroom for the exact quadratic at grazing incidence.
+ // Leave roundoff headroom at grazing incidence.
  vec3 miss=cross(offset,ray);
  return dot(miss,miss)<=bound*bound+2e-5*distance2;
 }
@@ -405,11 +412,10 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
  for(int i=first;i<last;i++){
   if(!body_candidate(i,camera_eye-center(i),ray,angular_pixel))continue;
   if(i>=2)candidates|=1<<i;
-  float t=body_intersection(i,camera_eye,ray);if(t<nearest){nearest=t;body=i;}
+  float along,impact2;
+  float t=body_intersection(i,camera_eye,ray,along,impact2);
+  if(t<nearest){nearest=t;body=i;}
   if(!classify)continue;
-  vec3 axis=body_axis(i),offset=camera_eye-center(i),md=spheroid_metric(ray,axis,polar_ratio[i]);
-  float a=dot(ray,md),b=dot(offset,md),along=-b/a;
-  float impact2=dot(offset,spheroid_metric(offset,axis,polar_ratio[i]))-b*b/a;
   float footprint=along*angular_pixel/polar_ratio[i];
   if(along>0.&&abs(impact2-radius[i]*radius[i])<2.*radius[i]*footprint+footprint*footprint)needs_aa=true;
  }
