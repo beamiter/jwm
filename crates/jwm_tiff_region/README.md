@@ -99,9 +99,8 @@ strips with odd block boundaries, verifies all pixels and confirms the
 ordinary fit request remains rejected. Geometry tests cover sparse and odd
 tile/strip shapes; error and cancellation do not return partial pixels.
 
-Viewer Fit is **still unavailable** on navigation-only sources. The next
-integration must keep the existing immediate 1:1 path, execute one isolated
-region child at a time, retain packet and assembled-image credits, check the
-pinned source and generation before and after each child, and use one absolute
-overall deadline. Do not run the whole partition in a single child or treat
-this backend result as native GUI acceptance.
+Viewer now offers explicit Fit on admitted navigation-only sources using the
+same partition plan and isolated region workers, without delaying the initial
+1:1 navigation. See the Viewer region rendering documentation for its
+absolute deadline, source checks and shared credit. The backend benchmark
+remains distinct from actual GUI acceptance.

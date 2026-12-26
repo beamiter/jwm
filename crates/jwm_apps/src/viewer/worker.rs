@@ -499,6 +499,75 @@ pub(super) fn tiff_region(
     Ok(image)
 }
 
+/// Complete a sampled fit image on the caller's background thread.
+pub(super) fn tiff_overview(
+    source: &super::region::Source,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<PreparedImage, String> {
+    let super::region::Geometry::Tiff(info) = source.geometry else {
+        return Err("不是 TIFF 分区源。".into());
+    };
+    let plan = jwm_tiff_region::plan_overview(info).map_err(tiff_error)?;
+    let (width, height) = plan.dimensions();
+    let bytes = u64::from(width) * u64::from(height) * 4;
+    let check = || {
+        if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return Err("整图预览已取消或超时。".into());
+        }
+        verify_image_source(&source.file, &source.path, source.version)
+    };
+    check()?;
+    let credit =
+        super::tiles::reserve_tiff_packet(bytes).ok_or("TIFF region output budget busy")?;
+    let mut pixels = vec![0; bytes as usize];
+    for part in plan.chunks() {
+        check()?;
+        let region = super::region::Plan {
+            x: part.x,
+            y: part.y,
+            width: part.width,
+            height: part.height,
+            step: part.step,
+        };
+        #[cfg(not(test))]
+        let Frame::Cairo(image) = decode_isolated_until(
+            &source.file,
+            std::ffi::OsStr::new(""),
+            None,
+            Purpose::TiffRegion(region),
+            cancelled,
+            None,
+            Some(deadline),
+        )?
+        else {
+            return Err("TIFF region layout invalid".into());
+        };
+        #[cfg(test)]
+        let image = tiff_region(&source.file, region, cancelled)?;
+        check()?;
+        let (w, h) = region.dimensions();
+        let data = image.pixels.as_ref();
+        if (image.width, image.height) != (w, h) || data.len() != (w * h * 4) as usize {
+            return Err("TIFF region reply geometry invalid".into());
+        }
+        for row in 0..h {
+            let dst =
+                (((region.y / region.step + row) * width + region.x / region.step) * 4) as usize;
+            let src = (row * w * 4) as usize;
+            pixels[dst..dst + (w * 4) as usize].copy_from_slice(&data[src..src + (w * 4) as usize]);
+        }
+        // The region packet is dropped before the next independent child.
+    }
+    check()?;
+    Ok(PreparedImage {
+        region: None,
+        width,
+        height,
+        pixels: PreparedPixels::Charged(Box::new((PreparedPixels::Heap(pixels), credit))),
+    })
+}
+
 #[cfg(not(test))]
 pub(super) fn decode_for_view(
     path: &Path,
@@ -655,8 +724,31 @@ fn decode_isolated_credited(
     speculative_budget: Option<u64>,
     purpose: Purpose,
     cancelled: &AtomicBool,
-    mut credit: Option<ByteLease>,
+    credit: Option<ByteLease>,
 ) -> Result<Frame, String> {
+    decode_isolated_until(
+        source,
+        extension,
+        speculative_budget,
+        purpose,
+        cancelled,
+        credit,
+        None,
+    )
+}
+
+fn decode_isolated_until(
+    source: &File,
+    extension: &std::ffi::OsStr,
+    speculative_budget: Option<u64>,
+    purpose: Purpose,
+    cancelled: &AtomicBool,
+    mut credit: Option<ByteLease>,
+    overall: Option<Instant>,
+) -> Result<Frame, String> {
+    if cancelled.load(Ordering::Relaxed) || overall.is_some_and(|d| Instant::now() >= d) {
+        return Err("图片解码已取消或超时。".into());
+    }
     let background = speculative_budget.is_some() || purpose == Purpose::Thumbnail;
     let slot = if purpose.is_tiff() {
         if speculative_budget.is_some() {
@@ -699,6 +791,7 @@ fn decode_isolated_credited(
         8
     };
     let deadline = Instant::now() + Duration::from_secs(duration);
+    let deadline = overall.map_or(deadline, |d| deadline.min(d));
     // The parent's loaded executable remains available after an atomic upgrade.
     let mut command = Command::new("/proc/self/exe");
     command

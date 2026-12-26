@@ -62,12 +62,18 @@ pub(super) struct Tiles {
     visible: Vec<Plan>,
     wanted: usize,
     job: Option<Job>,
+    paused: bool,
+    fit_admitted: bool,
     pub error: Option<String>,
     last_check: Instant,
     check: Option<Receiver<bool>>,
 }
 impl Tiles {
     pub fn new(source: Source) -> Self {
+        let fit_admitted = match source.geometry {
+            region::Geometry::Tiff(info) => jwm_tiff_region::plan_overview(info).is_ok(),
+            _ => false,
+        };
         Self {
             source,
             credit: TILE_CREDIT.clone(),
@@ -76,6 +82,8 @@ impl Tiles {
             visible: Vec::new(),
             wanted: 0,
             job: None,
+            paused: false,
+            fit_admitted,
             error: None,
             last_check: Instant::now(),
             check: None,
@@ -106,8 +114,20 @@ impl Tiles {
             }
         )
     }
+    pub(super) fn can_sample_fit(&self) -> bool {
+        self.fit_admitted && self.error.is_none()
+    }
+    pub(super) fn tiff_source(&self) -> Option<Source> {
+        self.source.geometry.is_tiff().then(|| self.source.clone())
+    }
+    pub(super) fn pause(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+    pub(super) fn idle(&self) -> bool {
+        self.job.is_none()
+    }
     fn start(&mut self) {
-        if self.job.is_some() || self.error.is_some() {
+        if self.paused || self.job.is_some() || self.error.is_some() {
             return;
         }
         let Some(key) = self

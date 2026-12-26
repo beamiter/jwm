@@ -708,7 +708,7 @@ impl App {
                         Icon::Fit,
                         Action::Fit,
                         "适应窗口 (F)",
-                        loaded && v.can_fit(),
+                        loaded && v.can_request_fit(),
                     ),
                     (Icon::Rotate, Action::Rotate, "顺时针旋转 (R)", loaded),
                     (
@@ -719,7 +719,7 @@ impl App {
                         } else {
                             "裁剪 (C)"
                         },
-                        loaded && v.can_fit(),
+                        loaded && v.can_crop(),
                     ),
                     (Icon::Fullscreen, Action::Fullscreen, "全屏 (F11)", true),
                     (
@@ -2404,21 +2404,15 @@ impl App {
                             Action::Last => v.jump_to_endpoint(true),
                             Action::ZoomIn => v.zoom_at(1.25, area.w, area.h, (0., 0.)),
                             Action::ZoomOut => v.zoom_at(0.8, area.w, area.h, (0., 0.)),
-                            Action::Actual => {
-                                v.fit = false;
-                                v.zoom = 1.;
-                                v.pan = (0., 0.);
-                            }
-                            Action::Fit if v.can_fit() => {
-                                v.fit = true;
-                                v.pan = (0., 0.);
-                            }
+                            Action::Actual => v.request_actual(),
+                            Action::Fit => v.request_fit(),
                             Action::Rotate => v.rotate_clockwise(area.w, area.h),
                             Action::Crop => v.toggle_crop(),
                             Action::Mirror(horizontal) if !v.gallery.grid => {
                                 v.mirror(horizontal, area.w, area.h)
                             }
                             Action::Gallery if !v.paths.is_empty() => {
+                                v.cancel_overview();
                                 v.gallery.toggle_grid(v.index, body, v.paths.len())
                             }
                             Action::Filmstrip if !v.paths.is_empty() && !v.gallery.grid => {
@@ -2552,6 +2546,7 @@ impl App {
                         let area = v.gallery.photo_area(body, v.paths.len());
                         v.crop_drag(area, (x, y));
                     } else {
+                        v.cancel_overview();
                         v.pan.0 += x - previous.0;
                         v.pan.1 += y - previous.1;
                     }
@@ -2649,6 +2644,7 @@ impl App {
                     };
                     v.zoom_at(factor, body.w, body.h, anchor);
                 } else {
+                    v.cancel_overview();
                     v.pan.0 += dx * 36.;
                     v.pan.1 += dy * 36.;
                 }

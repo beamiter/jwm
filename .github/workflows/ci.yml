@@ -97,7 +97,7 @@ jobs:
           /usr/bin/python3 crates/jwm_apps/src/viewer/tests/region_native.py \
             --binary target/native-apps/debug/jwm-image-viewer \
             --evidence artifacts/native-apps/regions
-      - name: Exercise oversized TIFF navigation without a full overview
+      - name: Exercise oversized TIFF navigation and sampled fit
         id: picture-tiff
         run: |
           /usr/bin/python3 -m unittest discover -s crates/jwm_apps/src/viewer/tests -p 'test_region*.py' -v

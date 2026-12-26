@@ -107,8 +107,8 @@ current PPM/BMP navigation retain their prior path. An ordinary .tif/.tiff
 open whose full decode fails may recover a supported classic TIFF larger
 than 16 Mi pixels as a verified navigation-only source. No overview pixels
 are fabricated; the initial viewport is 1:1, zoom-in/pan/rotation/mirror
-remain available, and fit, zoom below 1:1, crop and capture are unavailable
-until a genuine complete overview is implemented. The collection status
+remain available. Fit and zoom below 1:1 initially have no sampled surface;
+the explicit Fit path below can generate one. Crop and capture remain unavailable. The collection status
 explicitly identifies this limited display. The original pinned file and
 path version must match before and after probe and every tile; old work is
 cancelled on generation changes. The TIFF tile edge is reduced as needed
@@ -133,3 +133,24 @@ tile credit. This is conservative admission, not a measured RSS cap across
 separate Viewer processes. Both leases survive detached cleanup until reap;
 a successful mapped Cairo surface retains its exact packet credit until its
 last owner releases it. Ordinary PPM/BMP and other decoder limits are unchanged.
+
+### Explicit TIFF Fit
+
+The navigation fallback does not block the first 1:1 view on an overview.
+An explicit Fit request uses the original sample lattice and bounded
+partition planner, waits for the current tile job to finish without
+admitting another tile, and collects exact native-endian Cairo pixels from
+successive existing isolated region children. One six-second absolute
+deadline covers the request, including any outstanding tile; each child
+keeps its original three-second parent and two-second CPU caps. The
+assembled surface and child packets share the existing 128 MiB resident
+credit; the codec's 256 MiB lease still admits only one TIFF child. A failed
+or cancelled request retains navigation and never publishes partial pixels.
+The pinned descriptor and path version are checked before and after every
+region and before publication. No original or capture/crop path is enabled
+by a sampled surface. Returning to 1:1 paints exact tiles rather than
+enlarging sampled pixels. Native CI checks distant exact fit tile interiors,
+the original center/pan gate, 1:1 return, and the unchanged replacement
+refusal gate. Local offscreen tests compare every assembled sample, not
+physical display output. Native acceptance remains dependent on the actual
+workflow result.

@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
+    time::{Duration, Instant},
 };
 
 mod crop;
@@ -350,11 +351,29 @@ struct DeferredNavigation {
 
 pub(crate) type RegionWake = Arc<dyn Fn() + Send + Sync>;
 
+struct TiffOverview {
+    image: ImageSurface,
+    step: u32,
+}
+struct OverviewJob {
+    receiver: Receiver<Result<PreparedImage, String>>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for OverviewJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct Viewer {
     pub paths: Arc<[PathBuf]>,
     pub index: usize,
     pub image: Option<ImageSurface>,
     regions: Option<tiles::Tiles>,
+    overview: Option<TiffOverview>,
+    overview_requested: Option<Instant>,
+    overview_job: Option<OverviewJob>,
+    overview_notice: Option<String>,
     region_wake: Option<RegionWake>,
     pub fit: bool,
     /// Manual zoom in backing pixels per source pixel.
@@ -394,6 +413,10 @@ impl Viewer {
             index: 0,
             image: None,
             regions: None,
+            overview: None,
+            overview_requested: None,
+            overview_job: None,
+            overview_notice: None,
             region_wake: None,
             fit: true,
             zoom: 1.,
@@ -603,6 +626,9 @@ impl Viewer {
         self.reset_crop();
         self.crop_notice = None;
         self.shown_version = None;
+        self.cancel_overview();
+        self.overview = None;
+        self.overview_notice = None;
         self.regions = None;
         if let Some(cancelled) = &self.decode_cancelled {
             cancelled.store(true, Ordering::Relaxed);
@@ -702,8 +728,16 @@ impl Viewer {
             format!(
                 "{status} · {}{}",
                 regions.status(),
-                if self.image.is_none() {
-                    " · 整图预览不可用，分区查看"
+                if self.overview_requested.is_some() || self.overview_job.is_some() {
+                    " · 正在生成整图预览…"
+                } else if let Some(notice) = &self.overview_notice {
+                    notice.as_str()
+                } else if self.overview.is_some() {
+                    " · 整图采样预览"
+                } else if self.image.is_none() && self.can_request_fit() {
+                    " · 整图预览未载入，按 F 生成"
+                } else if self.image.is_none() {
+                    " · 整图预览超出预算，分区查看"
                 } else {
                     ""
                 }
@@ -718,9 +752,12 @@ impl Viewer {
             || self.prefetch.is_some()
             || self.gallery.loading()
             || self.crop_export.is_some()
+            || self.overview_requested.is_some()
+            || self.overview_job.is_some()
     }
     pub fn poll(&mut self) -> bool {
         let region_changed = self.regions.as_mut().is_some_and(tiles::Tiles::poll);
+        let overview_changed = self.poll_overview();
         let decoded = self.poll_decode();
         let scanned = self.poll_scan();
         let thumbnail = self.gallery.poll();
@@ -734,12 +771,140 @@ impl Viewer {
             == Some(CHANGED_IMAGE)
         {
             self.reset_crop();
+            self.cancel_overview();
+            self.overview = None;
             self.regions = None;
             self.image = None;
             self.shown_version = None;
             self.message = CHANGED_IMAGE.into();
         }
-        region_changed || scanned || decoded || thumbnail || exported
+        overview_changed || region_changed || scanned || decoded || thumbnail || exported
+    }
+    pub(crate) fn cancel_overview(&mut self) {
+        let active = self.overview_requested.take().is_some() || self.overview_job.is_some();
+        self.overview_job = None;
+        if active && let Some(regions) = &mut self.regions {
+            regions.pause(false);
+        }
+    }
+    pub(crate) fn request_actual(&mut self) {
+        self.cancel_overview();
+        self.fit = false;
+        self.zoom = 1.;
+        self.pan = (0., 0.);
+    }
+    pub(crate) fn can_request_fit(&self) -> bool {
+        self.can_fit()
+            || self
+                .regions
+                .as_ref()
+                .is_some_and(tiles::Tiles::can_sample_fit)
+    }
+    pub(crate) fn request_fit(&mut self) {
+        if self.gallery.grid || self.overview_requested.is_some() || self.overview_job.is_some() {
+            return;
+        }
+        if self.can_fit() {
+            self.fit = true;
+            self.pan = (0., 0.);
+        } else if self.can_request_fit() {
+            self.overview_notice = None;
+            self.overview_requested = Some(Instant::now() + Duration::from_secs(6));
+            if let Some(regions) = &mut self.regions {
+                // Existing tile may finish, but it must not start another
+                // child ahead of the explicit fit request.
+                regions.pause(true);
+            }
+            self.poll_overview();
+        }
+    }
+    fn poll_overview(&mut self) -> bool {
+        if let Some(job) = &self.overview_job {
+            let result = match job.receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => Err("整图预览解码器已关闭。".into()),
+            };
+            self.overview_job = None;
+            let source = self.regions.as_ref().and_then(tiles::Tiles::tiff_source);
+            let result = result.and_then(|image| {
+                let source = source.ok_or(CHANGED_IMAGE)?;
+                verify_image_source(&source.file, &source.path, source.version)?;
+                let region::Geometry::Tiff(info) = source.geometry else {
+                    return Err(CHANGED_IMAGE.into());
+                };
+                Ok(TiffOverview {
+                    image: surface(image)?,
+                    step: info.overview().step,
+                })
+            });
+            match result {
+                Ok(overview) => {
+                    self.overview = Some(overview);
+                    self.fit = true;
+                    self.pan = (0., 0.);
+                    self.overview_notice = None;
+                }
+                Err(error) => {
+                    self.overview_notice = Some(format!(" · 整图预览失败：{error}"));
+                    if let Some(regions) = &mut self.regions {
+                        regions.pause(false);
+                        if error == CHANGED_IMAGE {
+                            regions.error = Some(error);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        let Some(deadline) = self.overview_requested else {
+            return false;
+        };
+        let Some(regions) = &mut self.regions else {
+            self.overview_requested = None;
+            return true;
+        };
+        if Instant::now() >= deadline || regions.error.is_some() {
+            self.overview_requested = None;
+            self.overview_notice = Some(" · 整图预览未能启动".into());
+            regions.pause(false);
+            return true;
+        }
+        if !regions.idle() {
+            return false;
+        }
+        let Some(source) = regions.tiff_source() else {
+            self.overview_requested = None;
+            return true;
+        };
+        self.overview_requested = None;
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let wake = self.region_wake.clone();
+        match std::thread::Builder::new()
+            .name("viewer-tiff-overview".into())
+            .spawn(move || {
+                let result = worker::tiff_overview(&source, &flag, deadline);
+                if tx.send(result).is_ok()
+                    && !flag.load(Ordering::Relaxed)
+                    && let Some(wake) = wake
+                {
+                    wake();
+                }
+            }) {
+            Ok(_) => {
+                self.overview_job = Some(OverviewJob {
+                    receiver: rx,
+                    cancel,
+                })
+            }
+            Err(e) => {
+                self.overview_notice = Some(format!(" · 整图预览失败：{e}"));
+                regions.pause(false);
+            }
+        }
+        true
     }
     fn poll_prefetch(&mut self) {
         let Some(worker) = &self.prefetch else {
@@ -947,7 +1112,26 @@ impl Viewer {
     }
 
     pub fn paint_image(&mut self, context: &cairo::Context, area: Rect, transform: Matrix) {
+        let downsampled =
+            !self.actual_pixels() && transform.xx().hypot(transform.yx()) * self.device_scale < 1.;
         if let Some(regions) = &mut self.regions {
+            if let Some(overview) = &self.overview
+                && downsampled
+            {
+                regions.pause(true);
+                let (w, h) = regions.extent();
+                let _ = context.save();
+                context.rectangle(0., 0., w as f64, h as f64);
+                context.clip();
+                context.scale(f64::from(overview.step), f64::from(overview.step));
+                let _ = context.set_source_surface(&overview.image, 0., 0.);
+                context.source().set_extend(cairo::Extend::Pad);
+                context.source().set_filter(cairo::Filter::Bilinear);
+                let _ = context.paint();
+                let _ = context.restore();
+                return;
+            }
+            regions.pause(self.overview_requested.is_some() || self.overview_job.is_some());
             if let Some(image) = &self.image {
                 let _ = context.save();
                 let (w, h) = regions.extent();
@@ -1009,6 +1193,9 @@ impl Viewer {
         self.image_extent().is_some()
     }
     pub(crate) fn can_fit(&self) -> bool {
+        self.image.is_some() || self.overview.is_some()
+    }
+    pub(crate) fn can_crop(&self) -> bool {
         self.image.is_some()
     }
     fn image_extent(&self) -> Option<(u32, u32)> {
@@ -1274,6 +1461,7 @@ impl Viewer {
         if !self.has_navigation_source() || !factor.is_finite() || factor <= 0. {
             return;
         }
+        self.cancel_overview();
         let fit = self.fit_scale(width, height) * self.device_scale;
         if !fit.is_finite() || fit <= 0. {
             return;
@@ -1422,6 +1610,19 @@ mod tests {
                 )
                 .unwrap();
         }
+        let fit_markers = [
+            (1600u32, 1600u32, [31, 92, 157]),
+            (12800, 3200, [211, 73, 19]),
+        ];
+        for (x, y, rgb) in fit_markers {
+            let index = (y / tile) * w.div_ceil(tile) + x / tile;
+            write
+                .write_all_at(
+                    &rgb,
+                    u64::from(data + index * block + ((y % tile) * tile + x % tile) * 3),
+                )
+                .unwrap();
+        }
         drop(write);
         let version = FileVersion::from(&path.metadata().unwrap());
         // Explicit capture must never present a navigation-only result.
@@ -1448,7 +1649,7 @@ mod tests {
         assert_eq!(viewer.shown_version, Some(version));
         assert!(!viewer.fit && !viewer.can_fit() && viewer.actual_pixels());
         assert_eq!(viewer.dimensions(), (w as f64, h as f64));
-        assert!(viewer.collection_status().contains("整图预览不可用"));
+        assert!(viewer.collection_status().contains("整图预览未载入"));
         viewer.toggle_crop();
         assert!(!viewer.cropping() && !viewer.can_export_crop());
         viewer.zoom_by(0.5, 48., 32.);
@@ -1500,6 +1701,64 @@ mod tests {
             }
             assert_eq!(viewer.shown_version, Some(version));
         }
+        assert!(viewer.can_request_fit());
+        let original_source = viewer.regions.as_ref().unwrap().tiff_source().unwrap();
+        assert!(
+            worker::tiff_overview(
+                &original_source,
+                &AtomicBool::new(true),
+                Instant::now() + Duration::from_secs(6)
+            )
+            .is_err()
+        );
+        assert!(
+            worker::tiff_overview(&original_source, &AtomicBool::new(false), Instant::now())
+                .is_err()
+        );
+        viewer.request_fit();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while viewer.overview.is_none() && Instant::now() < deadline && viewer.loading() {
+            viewer.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            viewer.fit && viewer.can_fit(),
+            "{}",
+            viewer.collection_status()
+        );
+        assert!(viewer.image.is_none() && !viewer.can_crop());
+        viewer.toggle_crop();
+        assert!(!viewer.cropping());
+        let overview = viewer.overview.as_mut().unwrap();
+        assert_eq!(overview.step, 16);
+        let (ow, oh) = (w.div_ceil(16), h.div_ceil(16));
+        assert_eq!(
+            (overview.image.width(), overview.image.height()),
+            (ow as i32, oh as i32)
+        );
+        let stride = overview.image.stride() as usize;
+        let pixels = overview.image.data().unwrap();
+        for y in 0..oh {
+            for x in 0..ow {
+                let sx = x * 16;
+                let sy = y * 16;
+                let mut expected = 0xff000000;
+                for (mx, my, [r, g, b]) in samples.into_iter().chain(fit_markers) {
+                    if (sx, sy) == (mx, my) {
+                        expected = u32::from_be_bytes([255, r, g, b]);
+                    }
+                }
+                let at = y as usize * stride + x as usize * 4;
+                assert_eq!(
+                    u32::from_ne_bytes(pixels[at..at + 4].try_into().unwrap()),
+                    expected
+                );
+            }
+        }
+        drop(pixels);
+        viewer.request_actual();
+        assert!(viewer.actual_pixels());
+        assert!(viewer.overview.is_some());
         // Same name and length are not identity. No stale navigation remains.
         let replacement = root.join("replacement");
         fs::write(&replacement, b"changed").unwrap();
@@ -1510,12 +1769,16 @@ mod tests {
             .set_len(version.byte_len())
             .unwrap();
         fs::rename(&replacement, &path).unwrap();
+        assert!(matches!(
+            worker::tiff_overview(&original_source, &AtomicBool::new(false), Instant::now() + Duration::from_secs(6)),
+            Err(error) if error == CHANGED_IMAGE
+        ));
         let deadline = Instant::now() + Duration::from_secs(4);
         while viewer.has_navigation_source() && Instant::now() < deadline {
             viewer.poll();
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!viewer.has_navigation_source());
+        assert!(!viewer.has_navigation_source() && viewer.overview.is_none());
         assert_eq!(viewer.message, CHANGED_IMAGE);
     }
 

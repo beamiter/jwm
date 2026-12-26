@@ -418,6 +418,12 @@ with tempfile.TemporaryDirectory(
             stream.write(struct.pack("<"+"I"*n, *([block]*n)))
             assert stream.tell() == data
             stream.truncate(data+n*block)
+            # Widely separated source tiles, safely away from the exact
+            # center/pan patches. Their interior colors survive fit filtering.
+            fit_tiles = [(8, 3, (217, 41, 103)), (53, 13, (29, 201, 151))]
+            for tx, ty, rgb in fit_tiles:
+                stream.seek(data+(ty*across+tx)*block)
+                stream.write(bytes(rgb)*(tile*tile))
             for cx in (8000, 8600):
                 for y in range(2250-24,2250+24):
                     for x in range(cx-24,cx+24):
@@ -437,10 +443,29 @@ with tempfile.TemporaryDirectory(
         cmd("xdotool","windowfocus","--sync",wid)
         wait(lambda: exact(wid,8000,2250), "TIFF 1:1 center (no full overview)")
         shot(wid,"tiff-center")
-        # Fit is unavailable for navigation-only presentation. F must not
-        # replace the view with a fabricated miniature.
+        # Full sampled fit must show both distinct distant source tiles in
+        # their correct relative positions; a retained 1:1/pan or blank
+        # miniature cannot satisfy these exact color checks.
         keys("f")
-        wait(lambda: exact(wid,8000,2250), "TIFF unsupported fit retains exact center")
+        def fit_exact():
+            frame = shot(wid)
+            fw, fh = frame.size
+            # Same isolated viewer viewport geometry as the 1:1 oracle.
+            top, bottom = 108, fh - 32
+            scale = min(fw / w, (bottom - top) / h)
+            left = (fw - w * scale) / 2
+            origin_y = (top + bottom - h * scale) / 2
+            for tx, ty, rgb in fit_tiles:
+                x = round(left + (tx + .5)*tile*scale)
+                y = round(origin_y + (ty + .5)*tile*scale)
+                if any(frame.getpixel((x+dx,y+dy))[:3] != rgb
+                       for dx in range(-2,3) for dy in range(-2,3)):
+                    return False
+            return True
+        wait(fit_exact, "TIFF full sampled fit distant exact tile interiors")
+        shot(wid,"tiff-fit")
+        keys("1")
+        wait(lambda: exact(wid,8000,2250), "TIFF exact 1:1 return after fit")
         cmd("xdotool","mousemove","--window",wid,800,378,"mousedown",1,
             "mousemove","--window",wid,200,378,"mouseup",1)
         wait(lambda: exact(wid,8600,2250), "TIFF same-window exact pan")
@@ -490,9 +515,9 @@ with tempfile.TemporaryDirectory(
         keys("ctrl+w")
         wait(lambda: proc.poll()==0,"TIFF close")
         report["tiff"]={"source_dimensions":[w,h],"source_bytes":before.st_size,"source_sha256":source_hash,
-            "exact_pixels_per_patch":48*48,"same_window_pan":True,"fit_disabled":True,
+            "exact_pixels_per_patch":48*48,"same_window_pan":True,"fit_exact_distant_tiles":True,"actual_size_return_exact":True,
             "source_version_unchanged_before_replacement":True,"replacement_refused":True,
-            "scope":"native X11 synthetic input; sparse TIFF center/pan patches, no full-image or physical acceptance"}
+            "scope":"native X11 synthetic input; sparse TIFF fit tile interiors and exact center/pan patches, not all-fit-pixel or physical acceptance"}
 
     children = []
     try:

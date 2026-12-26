@@ -934,8 +934,11 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                     ),
                     command(Action::Crop, "切换裁剪模式", &["crop", "裁剪"], Some("C")),
                 ]);
-                if !viewer.can_fit() {
-                    result.retain(|entry| !matches!(entry.id, Action::Fit | Action::Crop));
+                if !viewer.can_request_fit() {
+                    result.retain(|entry| entry.id != Action::Fit);
+                }
+                if !viewer.can_crop() {
+                    result.retain(|entry| entry.id != Action::Crop);
                 }
                 if viewer.cropping() {
                     result.push(command(
