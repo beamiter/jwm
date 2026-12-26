@@ -6,6 +6,8 @@
 //! once; each backend uploads the returned RGBA buffer to a texture in its own
 //! API-specific way.
 
+mod clusters;
+mod color;
 use ab_glyph::{Font, FontArc, GlyphId, ScaleFont, point};
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
@@ -14,6 +16,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 const FONT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 // A title can contain hundreds of unrelated missing glyphs. Resolve those
@@ -63,9 +66,14 @@ static UI_FONTS: LazyLock<Mutex<HashMap<String, Option<FontArc>>>> =
 /// than one per character.
 static FALLBACK_FONTS: LazyLock<Mutex<Vec<FontArc>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
-/// Codepoints no installed font could cover. Remembered so a single missing
-/// glyph does not spawn `fc-match` on every repaint.
-static FALLBACK_MISSES: LazyLock<Mutex<HashSet<u32>>> =
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FallbackRequest {
+    Character(char),
+    ColorBitmap,
+}
+
+/// A missing color face or codepoint must not spawn `fc-match` on every repaint.
+static FALLBACK_MISSES: LazyLock<Mutex<HashSet<FallbackRequest>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 const MAX_FONT_CANDIDATES: usize = 12;
@@ -260,16 +268,16 @@ fn cache_ui_font_entry(
     cache.insert(family, font);
 }
 
-fn remember_fallback_miss_in(cache: &mut HashSet<u32>, codepoint: u32) {
+fn remember_fallback_miss_in(cache: &mut HashSet<FallbackRequest>, request: FallbackRequest) {
     if cache.len() >= MAX_FALLBACK_MISS_CACHE_ENTRIES {
         cache.clear();
     }
-    cache.insert(codepoint);
+    cache.insert(request);
 }
 
-fn remember_fallback_miss(ch: char) {
+fn remember_fallback_miss(request: FallbackRequest) {
     if let Ok(mut misses) = FALLBACK_MISSES.lock() {
-        remember_fallback_miss_in(&mut misses, ch as u32);
+        remember_fallback_miss_in(&mut misses, request);
     }
 }
 
@@ -290,11 +298,6 @@ pub(crate) fn rgba_texture_len(width: u32, height: u32) -> Option<usize> {
 /// tested without knowing which fonts happen to be installed.
 fn charset_pattern(ch: char) -> String {
     format!(":charset={:x}", ch as u32)
-}
-
-/// Load a font covering `ch`, if fontconfig can find one.
-fn load_fallback_font(ch: char, timeout: Duration) -> Result<Option<FontArc>, ()> {
-    load_font_candidates(&charset_pattern(ch), Some(ch), timeout)
 }
 
 /// Which font draws a character.
@@ -328,11 +331,24 @@ fn glyph_for_char(
 }
 
 fn fallback_glyph(ch: char, budget: &mut FontLookupBudget) -> Option<(usize, GlyphId)> {
+    fallback_match(FallbackRequest::Character(ch), budget, |font| {
+        let id = font.glyph_id(ch);
+        (id.0 != 0).then_some(id)
+    })
+}
+
+/// Color presentation and single-codepoint lookup share the same budgets,
+/// stable font indices and miss cache. Probe only metadata under the lock.
+fn fallback_match<T>(
+    request: FallbackRequest,
+    budget: &mut FontLookupBudget,
+    probe: impl Fn(&FontArc) -> Option<T>,
+) -> Option<(usize, T)> {
     let cached = |fonts: &[FontArc]| {
-        fonts.iter().enumerate().find_map(|(index, font)| {
-            let id = font.glyph_id(ch);
-            (id.0 != 0).then_some((index, id))
-        })
+        fonts
+            .iter()
+            .enumerate()
+            .find_map(|(index, font)| probe(font).map(|value| (index, value)))
     };
     let fallback_cache_full = {
         let fonts = FALLBACK_FONTS.lock().ok()?;
@@ -343,7 +359,7 @@ fn fallback_glyph(ch: char, budget: &mut FontLookupBudget) -> Option<(usize, Gly
     };
     if FALLBACK_MISSES
         .lock()
-        .is_ok_and(|misses| misses.contains(&(ch as u32)))
+        .is_ok_and(|misses| misses.contains(&request))
     {
         return None;
     }
@@ -352,21 +368,25 @@ fn fallback_glyph(ch: char, budget: &mut FontLookupBudget) -> Option<(usize, Gly
     // render the primary font's question mark instead of retaining more font
     // files or repeatedly invoking fontconfig.
     if fallback_cache_full {
-        remember_fallback_miss(ch);
+        remember_fallback_miss(request);
         return None;
     }
     // Budget exhaustion is not evidence that no installed font covers this
     // character. Do not poison the persistent miss cache for later labels.
     let timeout = budget.next_timeout()?;
-    let font = match load_fallback_font(ch, timeout) {
-        Ok(Some(font)) => font,
-        Ok(None) => {
-            remember_fallback_miss(ch);
-            return None;
+    let result = match request {
+        FallbackRequest::Character(ch) => {
+            load_font_candidates(&charset_pattern(ch), Some(ch), timeout)
         }
-        // A helper timeout / transient file error is not a persistent miss.
-        Err(()) => return None,
+        FallbackRequest::ColorBitmap => load_font_candidates(":color=true", None, timeout),
     };
+    // A helper timeout or transient file error is not a persistent miss.
+    let font = result.ok()?;
+    let Some(value) = font.as_ref().and_then(&probe) else {
+        remember_fallback_miss(request);
+        return None;
+    };
+    let font = font?;
     let mut fonts = FALLBACK_FONTS.lock().ok()?;
     // Another renderer may have resolved the same script while fontconfig was
     // running. Reuse its entry and re-check the hard limit under the lock.
@@ -375,12 +395,11 @@ fn fallback_glyph(ch: char, budget: &mut FontLookupBudget) -> Option<(usize, Gly
     }
     if fonts.len() >= MAX_FALLBACK_FONT_CACHE_ENTRIES {
         drop(fonts);
-        remember_fallback_miss(ch);
+        remember_fallback_miss(request);
         return None;
     }
-    let id = font.glyph_id(ch);
     fonts.push(font);
-    Some((fonts.len() - 1, id))
+    Some((fonts.len() - 1, value))
 }
 
 /// Resolve the compositor-owned decorations of one panel with one fallback
@@ -418,33 +437,42 @@ struct ResolvedLine {
 }
 
 impl ResolvedLine {
-    fn resolve(
+    fn resolve<'a>(
         &mut self,
         fonts: &mut Vec<FontArc>,
         sources: &mut Vec<GlyphSource>,
         primary: &FontArc,
-        line: &str,
+        line: &'a str,
         budget: &mut FontLookupBudget,
+        shapes: &mut clusters::Shapes<'a>,
     ) {
         self.glyphs.clear();
         if line.len() > self.glyphs.capacity() {
             self.glyphs.reserve(line.chars().count());
         }
-        for ch in line.chars() {
-            let (source, id) = glyph_for_char(primary, ch, budget);
+        let mut append = |(source, id)| {
             // Sources are compared, not font handles: `FontArc` has no pointer
             // identity to compare, and the source *is* the identity.
             let index = if let Some(index) = sources.iter().position(|known| *known == source) {
                 index
             } else {
                 let Some(font) = font_for_source(primary, source) else {
-                    continue;
+                    return;
                 };
                 fonts.push(font);
                 sources.push(source);
                 fonts.len() - 1
             };
             self.glyphs.push((index, id));
+        };
+        if line.is_ascii() {
+            for ch in line.chars() {
+                append(glyph_for_char(primary, ch, budget));
+            }
+        } else {
+            for cluster in line.graphemes(true) {
+                shapes.glyphs(cluster, primary, budget, &mut append);
+            }
         }
     }
 }
@@ -566,7 +594,14 @@ fn width_measurer(
             // Matches the bitmap fallback the rasterizer drops to.
             return text.chars().count() as u32 * GLYPH_W * 2;
         };
-        line.resolve(&mut fonts, &mut sources, font, text, budget);
+        line.resolve(
+            &mut fonts,
+            &mut sources,
+            font,
+            text,
+            budget,
+            &mut clusters::Shapes::default(),
+        );
         (resolved_line_width(&fonts, &line, pixel_size).ceil() as u32).saturating_add(TEXT_PAD * 2)
     }
 }
@@ -576,7 +611,7 @@ fn width_measurer(
 ///
 /// Truncating by character count would cut a proportional face in the wrong
 /// place — `WWWWW` and `iiiii` are not the same width — so the cut is found by
-/// measuring, on character boundaries so a multi-byte glyph is never split.
+/// measuring on grapheme boundaries so a joined character is never split.
 /// Returns an empty string when not even the ellipsis fits.
 ///
 /// The result is always one line: a window title carrying a newline would
@@ -712,11 +747,21 @@ pub(crate) fn wrap_paragraph(
 ) -> Vec<String> {
     let Some(primary) = load_ui_font(font_description) else {
         let columns = (max_width / (GLYPH_W * 2)).clamp(1, 256) as usize;
-        let chars: Vec<_> = text.chars().collect();
-        return chars
-            .chunks(columns)
-            .map(|row| row.iter().collect())
-            .collect();
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        let mut count = 0;
+        clusters::for_wrapping(text, |unit, chars| {
+            if count > 0 && count + chars > columns {
+                lines.push(std::mem::take(&mut line));
+                count = 0;
+            }
+            line.push_str(unit);
+            count += chars;
+        });
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        return lines;
     };
     let mut budget = FontLookupBudget::new();
     let mut fonts: Vec<FontArc> = Vec::new();
@@ -727,31 +772,52 @@ pub(crate) fn wrap_paragraph(
     let mut count = 0;
     let mut width = (TEXT_PAD * 2) as f32;
     let mut previous: Option<(usize, GlyphId)> = None;
-    for ch in text.chars() {
-        let (source, id) = glyph_for_char(&primary, ch, &mut budget);
-        let index = if let Some(index) = sources.iter().position(|known| *known == source) {
-            index
-        } else {
-            let font = font_for_source(&primary, source).unwrap_or_else(|| primary.clone());
-            fonts.push(font);
-            sources.push(source);
-            fonts.len() - 1
-        };
-        let scaled = fonts[index].as_scaled(pixel_size);
-        // Unknown glyphs may resolve on a later frame. Reserve two ems so
-        // font fallback cannot silently omit the tail of a protected value.
-        let advance = if source == GlyphSource::Missing {
-            scaled.h_advance(id).max(pixel_size * 2.0)
-        } else {
-            scaled.h_advance(id)
-        };
-        let kern = previous
-            .filter(|(old, _)| *old == index)
-            .map_or(0.0, |(_, old)| scaled.kern(old, id));
-        if !line.is_empty() && (count >= 256 || width + advance + kern > max_width as f32) {
-            if let Some((at, before, chars)) = word_start
-                .take()
-                .filter(|_| !ch.is_whitespace() && !line.ends_with(char::is_whitespace))
+    let mut shapes = clusters::Shapes::default();
+    clusters::for_wrapping(text, |unit, chars| {
+        let mut last = None;
+        let mut advance = 0.0;
+        let mut kern = 0.0;
+        shapes.glyphs(unit, &primary, &mut budget, |(source, id)| {
+            let index = if let Some(index) = sources.iter().position(|known| *known == source) {
+                index
+            } else {
+                let font = font_for_source(&primary, source).unwrap_or_else(|| primary.clone());
+                fonts.push(font);
+                sources.push(source);
+                fonts.len() - 1
+            };
+            let scaled = fonts[index].as_scaled(pixel_size);
+            // Unknown glyphs may resolve on a later frame. Reserve two ems
+            // so font fallback cannot omit a protected value's tail.
+            advance += if source == GlyphSource::Missing {
+                scaled.h_advance(id).max(pixel_size * 2.0)
+            } else {
+                scaled.h_advance(id)
+            };
+            if let Some((old, prev)) = last.or(previous)
+                && old == index
+            {
+                // Only kerning at the start of the cluster depends on
+                // whether the complete unit wraps to the next line.
+                if last.is_none() {
+                    kern = scaled.kern(prev, id);
+                } else {
+                    advance += scaled.kern(prev, id);
+                }
+            }
+            last = Some((index, id));
+        });
+        let whitespace = unit.starts_with(char::is_whitespace);
+        if !line.is_empty() && (count + chars > 256 || width + advance + kern > max_width as f32) {
+            // Move a word only if it still fits together on the next line.
+            // A long CJK run or URL may already require a cluster break.
+            if let Some((at, before, chars)) =
+                word_start.take().filter(|&(_, before, old_count)| {
+                    !whitespace
+                        && !line.ends_with(char::is_whitespace)
+                        && count - old_count + chars <= 256
+                        && width - before + advance + kern <= max_width as f32
+                })
             {
                 let tail = line.split_off(at);
                 lines.push(std::mem::replace(&mut line, tail));
@@ -762,23 +828,21 @@ pub(crate) fn wrap_paragraph(
                 count = 0;
                 width = (TEXT_PAD * 2) as f32;
                 previous = None;
+                kern = 0.0;
             }
         }
         if prefer_words
-            && !ch.is_whitespace()
+            && !whitespace
             && line.ends_with(char::is_whitespace)
             && !line.trim().is_empty()
         {
             word_start = Some((line.len(), width - (TEXT_PAD * 2) as f32 + kern, count));
         }
-        let kern = previous
-            .filter(|(old, _)| *old == index)
-            .map_or(0.0, |(_, old)| scaled.kern(old, id));
-        line.push(ch);
-        count += 1;
+        line.push_str(unit);
+        count += chars;
         width += advance + kern;
-        previous = Some((index, id));
-    }
+        previous = last.or(previous);
+    });
     if !line.is_empty() {
         lines.push(line);
     }
@@ -807,16 +871,22 @@ fn overflowing_span(
     loop {
         let probe = if text.len() <= count {
             text
+        } else if text.len() <= count.saturating_mul(4) && text.is_ascii() {
+            if keep_tail {
+                &text[text.len() - count..]
+            } else {
+                &text[..count]
+            }
         } else if keep_tail {
             let start = text
-                .char_indices()
+                .grapheme_indices(true)
                 .rev()
                 .nth(count - 1)
                 .map_or(0, |(i, _)| i);
             &text[start..]
         } else {
             let end = text
-                .char_indices()
+                .grapheme_indices(true)
                 .nth(count)
                 .map_or(text.len(), |(i, _)| i);
             &text[..end]
@@ -857,11 +927,14 @@ fn fit_ui_line(
         return text.to_owned();
     };
 
-    let starts: Vec<usize> = text
-        .char_indices()
-        .map(|(index, _)| index)
-        .chain(std::iter::once(text.len()))
-        .collect();
+    let starts: Vec<usize> = if text.is_ascii() {
+        (0..=text.len()).collect()
+    } else {
+        text.grapheme_indices(true)
+            .map(|(index, _)| index)
+            .chain(std::iter::once(text.len()))
+            .collect()
+    };
     let characters = starts.len() - 1;
 
     // Binary search the longest side that still fits once the ellipsis is on
@@ -994,11 +1067,19 @@ pub(crate) fn render_aligned_rows(
     let mut fonts: Vec<FontArc> = Vec::with_capacity(2);
     let mut sources: Vec<GlyphSource> = Vec::with_capacity(2);
     let mut budget = FontLookupBudget::new();
+    let mut shapes = clusters::Shapes::default();
     let resolved: Vec<ResolvedLine> = lines
         .iter()
         .map(|line| {
             let mut resolved = ResolvedLine::default();
-            resolved.resolve(&mut fonts, &mut sources, &font, line, &mut budget);
+            resolved.resolve(
+                &mut fonts,
+                &mut sources,
+                &font,
+                line,
+                &mut budget,
+                &mut shapes,
+            );
             resolved
         })
         .collect();
@@ -1048,7 +1129,7 @@ pub(crate) fn render_aligned_rows(
                 pixel_size * output_scale,
                 point(x * output_scale, baseline * output_scale),
             );
-            if let Some(outlined) = fonts[font_index].outline_glyph(glyph) {
+            if let Some(outlined) = fonts[font_index].outline_glyph(glyph.clone()) {
                 let bounds = outlined.px_bounds();
                 outlined.draw(|gx, gy, coverage| {
                     let px = bounds.min.x as i32 + gx as i32;
@@ -1063,6 +1144,15 @@ pub(crate) fn render_aligned_rows(
                         pixels[offset + 3] = alpha;
                     }
                 });
+            } else {
+                color::draw(
+                    &fonts[font_index],
+                    &glyph,
+                    &mut pixels,
+                    width,
+                    height,
+                    fg[3],
+                );
             }
             x += advance(font_index, id);
             previous = Some((font_index, id));
@@ -1709,6 +1799,93 @@ mod tests {
     }
 
     #[test]
+    fn ellipses_keep_the_complete_cluster_on_either_side_of_the_cut() {
+        let desc = "x".repeat(MAX_FONT_DESCRIPTION_BYTES + 1);
+        for glyph in ["👩🏽‍💻", "🇨🇳", "e\u{301}", "葛\u{e0100}", "한"] {
+            let text = format!("A{glyph}B");
+            let chars = glyph.chars().count() as u32;
+            for columns in 2..chars + 2 {
+                let width = columns * GLYPH_W * 2;
+                assert_eq!(fit_ui_text(&text, &desc, 18., width), "A…");
+                assert_eq!(fit_ui_text_tail(&text, &desc, 18., width), "…B");
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_labels_retain_raw_values_and_never_orphan_joiners_or_accents() {
+        let bitmap = "x".repeat(MAX_FONT_DESCRIPTION_BYTES + 1);
+        for desc in [bitmap.as_str(), "DejaVu Sans 11"] {
+            for words in [true, false] {
+                let text = "A👩🏽‍💻🇨🇳e\u{301}葛\u{e0100}한";
+                let lines = wrap_paragraph(text, desc, 18., 1, words);
+                assert_eq!(lines, text.graphemes(true).collect::<Vec<_>>());
+                assert_eq!(lines.concat(), text);
+                let long = format!("z{}", "\u{301}".repeat(600));
+                let lines = wrap_paragraph(&long, desc, 18., 120, words);
+                assert_eq!(lines.concat(), long);
+                assert!(lines.iter().all(|line| line.chars().count() <= 256));
+            }
+        }
+    }
+
+    #[test]
+    fn wrapping_at_a_word_boundary_must_not_overflow_the_next_line() {
+        let desc = "DejaVu Sans 11";
+        for width in [24, 36, 48, 72, 96] {
+            for text in [
+                "foo 한bar\u{301} 👩🏽‍💻，音乐 世界",
+                "i WWWWW long/path/to/file",
+            ] {
+                let rows = wrap_paragraph(text, desc, 18., width, true);
+                assert_eq!(rows.concat(), text);
+                for row in rows {
+                    assert!(
+                        measure_ui_text_width(&row, desc, 18.) <= width
+                            || row.graphemes(true).count() == 1,
+                        "{width}: {row}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn installed_color_strikes_have_ink_and_use_the_measured_logical_advance() {
+        // The font is optional. Decoder and layout tests do not
+        // require an installed emoji face.
+        let desc = "Noto Color Emoji 11";
+        let Some(font) = load_ui_font(desc) else {
+            return;
+        };
+        let base = font.glyph_id('👩');
+        if base.0 == 0
+            || !matches!(
+                font.glyph_raster_image2(base, 18)
+                    .map(|strike| strike.format),
+                Some(ab_glyph::GlyphImageFormat::Png)
+            )
+        {
+            return;
+        }
+        let fg = [1, 2, 3, 137];
+        for text in ["👩", "👩🏽‍💻", "🇨🇳"] {
+            let logical = measure_ui_text_width(text, desc, 18.);
+            for scale in [1.0, 1.25, 2.0, 4.0] {
+                let (pixels, width, _) =
+                    render_ui_text_to_rgba_at_scale(text, desc, 18., scale, fg);
+                assert_eq!(width, (logical as f32 * scale).ceil() as u32);
+                assert!(
+                    pixels
+                        .chunks_exact(4)
+                        .any(|p| p[3] != 0 && p[..3] != fg[..3])
+                );
+                assert!(pixels.chunks_exact(4).all(|p| p[3] <= fg[3]));
+            }
+        }
+    }
+
+    #[test]
     fn a_fitted_block_keeps_rows_and_leading_alignment() {
         let text = "  first row that is deliberately much too long\n\n    indented second row";
         let budget = measure_ui_text_width("  first row", FIT_FONT, 12.0);
@@ -1772,10 +1949,17 @@ mod tests {
 
         let mut misses = HashSet::new();
         for codepoint in 0..MAX_FALLBACK_MISS_CACHE_ENTRIES as u32 + 2 {
-            remember_fallback_miss_in(&mut misses, codepoint);
+            remember_fallback_miss_in(
+                &mut misses,
+                FallbackRequest::Character(char::from_u32(codepoint).unwrap()),
+            );
         }
+        remember_fallback_miss_in(&mut misses, FallbackRequest::ColorBitmap);
         assert!(misses.len() <= MAX_FALLBACK_MISS_CACHE_ENTRIES);
-        assert!(misses.contains(&(MAX_FALLBACK_MISS_CACHE_ENTRIES as u32 + 1)));
+        assert!(misses.contains(&FallbackRequest::ColorBitmap));
+        assert!(misses.contains(&FallbackRequest::Character(
+            char::from_u32(MAX_FALLBACK_MISS_CACHE_ENTRIES as u32 + 1).unwrap()
+        )));
     }
 
     #[test]
