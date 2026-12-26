@@ -733,6 +733,86 @@ fn benchmark_scrolling_state_steady_sync(c: &mut Criterion) {
     group.finish();
 }
 
+fn benchmark_layouts(c: &mut Criterion) {
+    use jwm::core::layout::{
+        LayoutClient, LayoutParams, ScrollingParams, calculate_centered_master,
+        calculate_scrolling, calculate_three_col,
+    };
+    use jwm::core::types::Rect;
+    use std::hint::black_box;
+
+    let mut group = c.benchmark_group("Layout geometry");
+    let params = LayoutParams {
+        screen_area: Rect::new(-1920, 24, 1920, 1056),
+        n_master: 1,
+        m_fact: 0.55,
+        gap: 8,
+    };
+    for count in [8, 32, 128] {
+        let clients: Vec<_> = (0..count)
+            .map(|key| LayoutClient {
+                key,
+                factor: 1.0 + (key % 3) as f32 * 0.25,
+                border_w: 2,
+            })
+            .collect();
+        let columns: Vec<_> = clients.chunks(4).map(<[_]>::to_vec).collect();
+        let scrolling = ScrollingParams {
+            screen_area: params.screen_area,
+            column_width_ratio: 0.5,
+            column_width_factors: vec![1.0; columns.len()],
+            gap: params.gap,
+            viewport_x: 0.0,
+        };
+        group.bench_function(BenchmarkId::new("centered_master", count), |b| {
+            b.iter(|| calculate_centered_master(black_box(&params), black_box(&clients)));
+        });
+        group.bench_function(BenchmarkId::new("three_col", count), |b| {
+            b.iter(|| calculate_three_col(black_box(&params), black_box(&clients)));
+        });
+        group.bench_function(BenchmarkId::new("scrolling_last", count), |b| {
+            b.iter(|| {
+                calculate_scrolling(
+                    black_box(&scrolling),
+                    black_box(&columns),
+                    columns.len() - 1,
+                )
+            });
+        });
+    }
+    group.finish();
+}
+
+fn benchmark_damage(c: &mut Criterion) {
+    #[cfg(feature = "x11-backends")]
+    {
+        use jwm::backend::x11::compositor::dirty_region::{DirtyRect, DirtyRegionTracker};
+        use std::hint::black_box;
+
+        let mut group = c.benchmark_group("X11 sparse damage");
+        // Cover both sides of the 16-rectangle swap-with-damage budget.
+        for count in [1, 8, 16, 17, 32] {
+            let regions: Vec<_> = (0..count)
+                .map(|i| DirtyRect::new(i % 8 * 230, i / 8 * 300, 10, 10))
+                .collect();
+            let mut tracker = DirtyRegionTracker::new(1920, 1080);
+            group.bench_function(BenchmarkId::from_parameter(count), |b| {
+                b.iter(|| {
+                    tracker.clear();
+                    for &rect in black_box(&regions) {
+                        tracker.mark_dirty(rect);
+                    }
+                    black_box(tracker.merged());
+                    black_box(tracker.iter().map(|rect| rect.area()).sum::<u64>())
+                });
+            });
+        }
+        group.finish();
+    }
+    #[cfg(not(feature = "x11-backends"))]
+    let _ = c;
+}
+
 fn benchmark_wallpaper_selection(c: &mut Criterion) {
     use jwm::jwm::features::wallpaper::{EntryKind, select_wallpapers};
     use std::path::PathBuf;
@@ -854,6 +934,8 @@ criterion_group!(
     benchmark_update_clients,
     benchmark_swap_clients,
     benchmark_scrolling_state_steady_sync,
+    benchmark_layouts,
+    benchmark_damage,
     benchmark_wallpaper_selection,
     benchmark_launcher,
     benchmark_picker_filtering

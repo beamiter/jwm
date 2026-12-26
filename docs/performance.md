@@ -252,6 +252,28 @@ animation for the duration of the benchmark window, or uses the one already
 running (visible on screen either way; see Recording for when it is
 unavailable).
 
+## Layout and damage microbenchmarks
+
+Run the CPU benchmarks on the same host and toolchain for both revisions.
+
+```sh
+cargo bench --locked --bench wm_benchmark -- 'Layout geometry'
+cargo bench --locked --bench wm_benchmark -- 'X11 sparse damage'
+```
+
+The layout cases place 8, 32 or 128 weighted clients on an output left of the
+origin. They measure centered master, three columns and scrolling with the
+last column focused. Each iteration includes allocating the layout result.
+The input columns and client lists are prepared before timing.
+
+With X11 enabled, the damage cases submit 1, 8, 16, 17 or 32 disjoint 10×10
+rectangles to a 1920×1080 tracker. They measure tracking, the repair bounding
+box and summing the submitted rectangle areas. The tracker keeps up to 16
+rectangles. Beyond that limit it chooses the rectangle that adds the least
+area when extended to cover the change. This trades CPU work for a smaller
+swap region. The driver may handle these regions differently. Use a live
+`damage_redraw` recording to assess the effect on the desktop.
+
 ## Wallpaper selection microbenchmark
 
 The wallpaper picker retains at most 400 candidates while selecting the first
