@@ -116,7 +116,14 @@ impl TaskProgress {
                 .any(|spec| spec.canonical_name == self.action)
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HiddenOverlay {
+    suppress_animation: bool,
+    motion_enabled: bool,
+}
+
 pub(crate) struct EvaRuntime {
+    last_hidden_overlay: Option<HiddenOverlay>,
     instance: String,
     generation: u64,
     confirmation_generation: u64,
@@ -169,6 +176,7 @@ pub(crate) struct EvaRuntime {
 impl Default for EvaRuntime {
     fn default() -> Self {
         Self {
+            last_hidden_overlay: None,
             instance: format!("wm-{:x}-{:x}", super::wm_session_id(), std::process::id()),
             generation: 0,
             confirmation_generation: 0,
@@ -220,6 +228,34 @@ impl Default for EvaRuntime {
         }
     }
 }
+
+impl EvaRuntime {
+    /// This describes only presentation. Leases, lock publication, status,
+    /// expiry and operation processing always run before the render shortcut.
+    pub(super) fn idle_overlay(&self) -> bool {
+        self.permit.is_none()
+            && self.state == "idle"
+            && self.confirmation.is_none()
+            && self.error_visible_until.is_none()
+            && !self.microphone_active
+            && !self.wake_requested
+            && !self.wake_microphone_active
+            && !self.ui_grab_active
+            && !self.ui_confirmation_grab_active
+            && self.ui_action_grabs.is_empty()
+    }
+
+    pub(super) fn already_hidden(&mut self, suppress_animation: bool) -> bool {
+        let hidden = self.idle_overlay().then(|| HiddenOverlay {
+            suppress_animation,
+            motion_enabled: CONFIG.load().motion_enabled(),
+        });
+        let unchanged = hidden.is_some() && hidden == self.last_hidden_overlay;
+        self.last_hidden_overlay = hidden;
+        unchanged
+    }
+}
+
 fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -768,12 +804,12 @@ impl Jwm {
     /// Page visits belong to one concrete readable layout. Output/font changes
     /// invalidate visits, while status/caption updates and heartbeat keep them.
     /// This is also checked immediately before trusted confirmation input.
-    pub(crate) fn eva_refresh_confirmation_layout(&mut self) {
-        let snapshot = self.eva_overlay_snapshot();
+    pub(crate) fn eva_refresh_confirmation_layout(&mut self) -> Value {
+        let mut snapshot = self.eva_overlay_snapshot();
         if !snapshot["confirmation"].is_object() || snapshot["confirmation"]["approved"] == true {
             self.eva.confirmation_layout_signature = None;
             self.eva.confirmation_ui.update(&snapshot, Instant::now());
-            return;
+            return snapshot;
         }
         self.eva.confirmation_ui.update(&snapshot, Instant::now());
         let signature = self.eva.confirmation_ui.confirmation_layout_signature();
@@ -781,9 +817,10 @@ impl Jwm {
             self.eva.confirmation_layout_signature = signature;
             self.eva.confirmation_detail_page = None;
             self.eva.confirmation_seen_pages.clear();
-            let snapshot = self.eva_overlay_snapshot();
+            snapshot = self.eva_overlay_snapshot();
             self.eva.confirmation_ui.update(&snapshot, Instant::now());
         }
+        snapshot
     }
     pub(crate) fn eva_confirm(&mut self) -> bool {
         if !self.eva_active() || self.eva.state != "confirming" {

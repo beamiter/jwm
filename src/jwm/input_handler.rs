@@ -471,11 +471,11 @@ fn eva_doctor_argv(mut terminal: Vec<String>) -> Option<Vec<String>> {
 }
 
 impl Jwm {
-    fn eva_action_grabs(&self) -> Vec<(Mods, u32)> {
+    fn eva_action_grabs(&self, snapshot: &serde_json::Value) -> Vec<(Mods, u32)> {
         if self.features.system_ui.is_locked() || !self.features.monitor_lock.is_empty() {
             return Vec::new();
         }
-        EvaOverlayState::local_actions(&self.eva_overlay_snapshot())
+        EvaOverlayState::local_actions(snapshot)
             .into_iter()
             .map(eva_action_binding)
             .collect()
@@ -494,13 +494,17 @@ impl Jwm {
     }
     /// The only temporary passive grabs Eva requests: never the whole keyboard.
     pub(crate) fn eva_extend_key_grabs(&self, bindings: &mut Vec<(Mods, u32)>) {
+        if self.eva.idle_overlay() {
+            return;
+        }
+        let snapshot = self.eva_overlay_snapshot();
         if self.eva_active() {
             let mut requested = vec![
                 (Mods::empty(), keys::KEY_Escape),
                 (Mods::ALT | Mods::CONTROL, keys::KEY_Return),
             ];
-            if self.eva_overlay_snapshot()["confirmation"].is_object()
-                && self.eva_overlay_snapshot()["confirmation"]["approved"].as_bool() != Some(true)
+            if snapshot["confirmation"].is_object()
+                && snapshot["confirmation"]["approved"].as_bool() != Some(true)
             {
                 requested.extend([
                     (Mods::ALT | Mods::CONTROL, keys::KEY_d),
@@ -514,7 +518,7 @@ impl Jwm {
                 }
             }
         }
-        for binding in self.eva_action_grabs() {
+        for binding in self.eva_action_grabs(&snapshot) {
             if !bindings.contains(&binding) {
                 bindings.push(binding);
             }
@@ -522,25 +526,23 @@ impl Jwm {
     }
 
     pub(crate) fn eva_sync_ui(&mut self, backend: &mut dyn Backend) {
-        crate::backend::compositor_common::companion_desktop::publish_locked(
-            self.features.system_ui.is_locked()
-                || !self.features.monitor_lock.is_empty()
-                || backend.compositor_session_locked(),
-        );
-        self.eva_refresh_confirmation_layout();
-        let active = self.eva_active();
-        let mut snapshot = self.eva_overlay_snapshot();
-        if self.features.system_ui.is_locked()
+        let locked = self.features.system_ui.is_locked()
             || !self.features.monitor_lock.is_empty()
-            || backend.compositor_session_locked()
-            || !self.running.load(std::sync::atomic::Ordering::SeqCst)
-        {
+            || backend.compositor_session_locked();
+        crate::backend::compositor_common::companion_desktop::publish_locked(locked);
+        let suppress_animation = locked || !self.running.load(std::sync::atomic::Ordering::SeqCst);
+        if self.eva.already_hidden(suppress_animation) {
+            return;
+        }
+        let mut snapshot = self.eva_refresh_confirmation_layout();
+        let active = self.eva_active();
+        if suppress_animation {
             snapshot["suppress_animation"] = serde_json::json!(true);
         }
         let confirming = active
             && snapshot["confirmation"].is_object()
             && snapshot["confirmation"]["approved"].as_bool() != Some(true);
-        let action_grabs = self.eva_action_grabs();
+        let action_grabs = self.eva_action_grabs(&snapshot);
         if active != self.eva.ui_grab_active
             || confirming != self.eva.ui_confirmation_grab_active
             || action_grabs != self.eva.ui_action_grabs
@@ -4382,8 +4384,7 @@ impl Jwm {
                 }
                 return Ok(());
             }
-            self.eva_refresh_confirmation_layout();
-            let confirmation = self.eva_overlay_snapshot();
+            let confirmation = self.eva_refresh_confirmation_layout();
             if confirmation["confirmation"].is_object()
                 && confirmation["confirmation"]["approved"].as_bool() != Some(true)
                 && ((keysym == keys::KEY_d && clean_state == (Mods::ALT | Mods::CONTROL))
@@ -8336,6 +8337,7 @@ mod tests {
         /// Every toast pushed past the DND gate, in order (titles only).
         toast_log: std::sync::Arc<Mutex<Vec<String>>>,
         toast_click: Option<crate::backend::api::ToastClick>,
+        eva_frames: Vec<(bool, bool)>,
         /// The expose grid the session last published, entry ids in order
         /// (empty while expose is off), and the highlighted entry.
         expose_windows: Vec<WindowId>,
@@ -8366,6 +8368,7 @@ mod tests {
                 osd_log: std::sync::Arc::new(Mutex::new(Vec::new())),
                 toast_log: std::sync::Arc::new(Mutex::new(Vec::new())),
                 toast_click: None,
+                eva_frames: Vec::new(),
                 expose_windows: Vec::new(),
                 expose_search: None,
                 expose_size: None,
@@ -8394,6 +8397,13 @@ mod tests {
         }
     }
     impl CompositorWorkspaceEffects for ConfigureReplyBackend {
+        fn compositor_set_eva_overlay(&mut self, snapshot: serde_json::Value) {
+            self.eva_frames.push((
+                snapshot["visible"] == true,
+                snapshot["suppress_animation"] == true,
+            ));
+        }
+
         fn compositor_system_ui_has_preview_buttons(&self) -> bool {
             self.preview_buttons_visible
         }
@@ -8627,6 +8637,36 @@ mod tests {
     }
 
     #[test]
+    fn eva_idle_polls_still_publish_lock_changes_and_dismiss_the_last_active_frame() {
+        let (mut jwm, mut backend, _) = repeat_dispatch_fixture();
+        jwm.eva_sync_ui(&mut backend);
+        backend.eva_frames.clear();
+        for _ in 0..50 {
+            jwm.eva_sync_ui(&mut backend);
+        }
+        assert!(backend.eva_frames.is_empty());
+        backend.session_locked = true;
+        jwm.eva_sync_ui(&mut backend);
+        jwm.eva_sync_ui(&mut backend);
+        backend.session_locked = false;
+        jwm.eva_sync_ui(&mut backend);
+        assert_eq!(backend.eva_frames, [(false, true), (false, false)]);
+        jwm.eva_toggle(&mut backend, &WMArgEnum::Int(0)).unwrap();
+        assert_eq!(backend.eva_frames.last(), Some(&(true, false)));
+        assert!(jwm.eva.ui_grab_active);
+        jwm.eva_cancel("test");
+        jwm.eva_sync_ui(&mut backend);
+        assert!(!jwm.eva.ui_grab_active);
+        assert_eq!(backend.eva_frames.last(), Some(&(false, false)));
+        // Teardown removes the temporary grabs on the first hidden frame.
+        // Steady idle thereafter must not serialize another snapshot per tick.
+        jwm.eva_sync_ui(&mut backend);
+        let count = backend.eva_frames.len();
+        jwm.eva_sync_ui(&mut backend);
+        assert_eq!(backend.eva_frames.len(), count);
+    }
+
+    #[test]
     fn eva_cancel_grabs_exist_only_while_active_and_escape_revokes_first() {
         let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
         assert!(
@@ -8773,7 +8813,7 @@ mod tests {
     #[test]
     fn eva_retry_undo_and_diagnostics_are_real_local_scoped_commands() {
         let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
-        assert!(jwm.eva_action_grabs().is_empty());
+        assert!(jwm.eva_action_grabs(&jwm.eva_overlay_snapshot()).is_empty());
         jwm.eva_toggle(&mut backend, &WMArgEnum::Int(0)).unwrap();
         let permit = jwm.eva_overlay_snapshot()["assistant_permit"].clone();
         assert!(jwm.eva_set_status(&mut backend,&serde_json::json!({"assistant_permit":permit,"state":"responding","undo_available":true})).success);
