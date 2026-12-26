@@ -98,6 +98,8 @@ struct StoredCopy {
     // timestamp. Keep the small, content-derived facts with the original
     // until eviction. Never retain another copy of the text or image.
     row_info: OnceLock<RowInfo>,
+    link: OnceLock<bool>,
+    multiline: OnceLock<bool>,
 }
 
 #[derive(Debug)]
@@ -107,6 +109,20 @@ struct RowInfo {
 }
 
 impl StoredCopy {
+    // Keep only the answers. Both predicates can scan a large copy, even
+    // one rejected before any preview or row metadata would be requested.
+    fn is_link(&self) -> bool {
+        *self.link.get_or_init(
+            || matches!(&self.payload, ClipboardEntry::Text { text, .. } if web_link(text)),
+        )
+    }
+
+    fn is_multiline(&self) -> bool {
+        *self.multiline.get_or_init(|| {
+            matches!(&self.payload, ClipboardEntry::Text { text, .. } if text.lines().nth(1).is_some())
+        })
+    }
+
     fn row_info(&self) -> &RowInfo {
         self.row_info.get_or_init(|| match &self.payload {
             ClipboardEntry::Text { text, .. } => RowInfo {
@@ -201,6 +217,8 @@ impl ClipboardHistory {
             pinned: false,
             payload,
             row_info: OnceLock::new(),
+            link: OnceLock::new(),
+            multiline: OnceLock::new(),
         });
     }
 
@@ -315,7 +333,7 @@ impl ClipboardHistory {
                         clipboard: Some(Box::new(lines.preview(id))),
                     }
                 } else {
-                    let link = web_link(text);
+                    let link = copy.is_link();
                     let credentials =
                         link && link::authority(text).is_some_and(|a| a.contains('@'));
                     PickerDetail {
@@ -735,6 +753,50 @@ enum ClipboardField {
     Multiline,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ClipboardCondition {
+    field: ClipboardField,
+    excluded: bool,
+}
+
+impl ClipboardCondition {
+    fn parse(word: &str) -> Option<Self> {
+        use ClipboardField::{Color, Image, Link, Multiline, Pinned};
+        // Only recognized fields are operators. A leading dash on ordinary
+        // text, an unknown field or a second dash stays in the phrase.
+        let stripped = word.strip_prefix(['-', '－']);
+        let field = match stripped.unwrap_or(word).split_once([':', '：'])? {
+            ("is" | "状态", "pinned" | "置顶") => Pinned(true),
+            ("is" | "状态", "unpinned" | "未置顶") => Pinned(false),
+            ("type" | "类型", "image" | "图片") => Image(true),
+            ("type" | "类型", "text" | "文本") => Image(false),
+            ("type" | "类型", "color" | "颜色") => Color,
+            ("type" | "类型", "link" | "链接") => Link,
+            ("is" | "状态", "multiline" | "多行") => Multiline,
+            _ => return None,
+        };
+        Some(Self {
+            field,
+            excluded: stripped.is_some(),
+        })
+    }
+
+    fn matches(&self, copy: &StoredCopy) -> bool {
+        let found = match self.field {
+            ClipboardField::Pinned(value) => value == copy.pinned,
+            ClipboardField::Image(value) => {
+                value == matches!(copy.payload, ClipboardEntry::Png { .. })
+            }
+            ClipboardField::Color => {
+                matches!(&copy.payload, ClipboardEntry::Text { text, .. } if parse_color_literal(text).is_some())
+            }
+            ClipboardField::Link => copy.is_link(),
+            ClipboardField::Multiline => copy.is_multiline(),
+        };
+        found != self.excluded
+    }
+}
+
 // A local shape check only. Never open, resolve or fetch copied content.
 fn web_link(text: &str) -> bool {
     let text = text.trim();
@@ -752,7 +814,7 @@ fn web_link(text: &str) -> bool {
 /// Parse once per edit. A metadata mismatch skips both the full-text scan
 /// and any thumbnail work. Unknown fields remain part of the original phrase.
 pub(super) struct ClipboardQuery {
-    fields: Vec<ClipboardField>,
+    fields: Vec<ClipboardCondition>,
     phrase: String,
 }
 
@@ -765,7 +827,11 @@ impl ClipboardQuery {
             return Some((ClipboardScope::All, query));
         }
         let (first, rest) = query.split_once(preview_separator).unwrap_or((query, ""));
-        let (scope, phrase) = match Self::parse(first).fields.pop() {
+        let leading = ClipboardCondition::parse(&first.to_lowercase());
+        if leading.as_ref().is_some_and(|condition| condition.excluded) {
+            return None;
+        }
+        let (scope, phrase) = match leading.map(|condition| condition.field) {
             None => (ClipboardScope::All, query),
             Some(Pinned(true)) => (ClipboardScope::Pinned, rest),
             Some(Pinned(false)) => (ClipboardScope::Unpinned, rest),
@@ -827,25 +893,10 @@ impl ClipboardQuery {
         // leading and trailing separators on the user's search phrase.
         let mut words = Vec::new();
         for word in phrase.split(' ') {
-            match word.split_once([':', '：']) {
-                Some(("is" | "状态", "pinned" | "置顶")) => {
-                    fields.push(ClipboardField::Pinned(true))
-                }
-                Some(("is" | "状态", "unpinned" | "未置顶")) => {
-                    fields.push(ClipboardField::Pinned(false))
-                }
-                Some(("type" | "类型", "image" | "图片")) => {
-                    fields.push(ClipboardField::Image(true))
-                }
-                Some(("type" | "类型", "text" | "文本")) => {
-                    fields.push(ClipboardField::Image(false))
-                }
-                Some(("type" | "类型", "color" | "颜色")) => fields.push(ClipboardField::Color),
-                Some(("type" | "类型", "link" | "链接")) => fields.push(ClipboardField::Link),
-                Some(("is" | "状态", "multiline" | "多行")) => {
-                    fields.push(ClipboardField::Multiline)
-                }
-                _ => words.push(word),
+            if let Some(condition) = ClipboardCondition::parse(word) {
+                fields.push(condition);
+            } else {
+                words.push(word);
             }
         }
         // Repeating a field, including in another language, must not
@@ -861,19 +912,7 @@ impl ClipboardQuery {
     fn picker_row(&self, copy: &StoredCopy, index: usize) -> Option<ClipboardRow> {
         let entry = &copy.payload;
         let pinned = copy.pinned;
-        if !self.fields.iter().all(|field| match field {
-            ClipboardField::Pinned(value) => *value == pinned,
-            ClipboardField::Image(value) => *value == matches!(entry, ClipboardEntry::Png { .. }),
-            ClipboardField::Color => {
-                matches!(entry, ClipboardEntry::Text { text, .. } if parse_color_literal(text).is_some())
-            }
-            ClipboardField::Link => {
-                matches!(entry, ClipboardEntry::Text { text, .. } if web_link(text))
-            }
-            ClipboardField::Multiline => {
-                matches!(entry, ClipboardEntry::Text { text, .. } if text.lines().nth(1).is_some())
-            }
-        }) {
+        if !self.fields.iter().all(|condition| condition.matches(copy)) {
             return None;
         }
         let mut detail_start = 0;
@@ -900,7 +939,7 @@ impl ClipboardQuery {
                 // Retain the pin even when the trailing column cannot fit.
                 let glyph = if pinned {
                     '\u{f08d}'
-                } else if self.fields.contains(&ClipboardField::Link) || web_link(text) {
+                } else if copy.is_link() {
                     '\u{f0c1}'
                 } else {
                     '\u{f0ea}'
@@ -1263,6 +1302,8 @@ mod tests {
             pinned,
             payload: entry.clone(),
             row_info: OnceLock::new(),
+            link: OnceLock::new(),
+            multiline: OnceLock::new(),
         }
     }
 
@@ -1899,6 +1940,97 @@ mod tests {
             assert!(!filter.matches(&text, false));
             assert!(!filter.matches(image, true));
         }
+    }
+
+    #[test]
+    fn excluded_clipboard_fields_keep_phrase_order_literal_dashes_and_custom_scope() {
+        let mut history = ClipboardHistory::new();
+        for text in [
+            "Task draft",
+            "Task\nDraft",
+            "https://example.org/task",
+            "#ABC",
+            "-task -kind:demo",
+            "-type:link",
+            "--type:link",
+        ] {
+            assert!(history.record(text, 1));
+        }
+        assert!(history.record_png(&sample_png(80, 40, 0), 2));
+        assert!(history.toggle_pin(7).unwrap());
+        let indices = |query| {
+            history
+                .picker_rows(query)
+                .map(|(i, _, _)| i)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices("task -IS:Multiline draft"), [7]);
+        assert_eq!(
+            indices("类型：文本 －类型：链接 -type:color -is:multiline task"),
+            [7, 3]
+        );
+        assert_eq!(indices("type:text -is:pinned task draft"), [6]);
+        assert_eq!(indices("-状态：未置顶"), [7]);
+        assert_eq!(indices("-type:text"), [0]);
+        assert_eq!(indices("-type:image type:link"), [5]);
+        assert!(indices("-type:link type:link").is_empty());
+        assert!(indices("-type:color type:color").is_empty());
+        assert_eq!(indices("-task -kind:demo"), [3]);
+        assert_eq!(indices("--type:link"), [1]);
+        assert_eq!(indices("原文：-type:link"), [2, 1]);
+        assert_eq!(
+            ClipboardQuery::parse("-type:link －类型：链接")
+                .fields
+                .len(),
+            1
+        );
+        for query in [
+            "-type:link",
+            "－类型：链接",
+            "type:text -type:link",
+            "task -is:multiline",
+        ] {
+            assert_eq!(ClipboardQuery::scope(query), None);
+            assert!(ClipboardQuery::with_scope(query, |_| ClipboardScope::All).is_err());
+        }
+        assert_eq!(
+            ClipboardQuery::scope("-unknown:word"),
+            Some((ClipboardScope::All, "-unknown:word"))
+        );
+    }
+
+    #[test]
+    fn clipboard_shape_filters_cache_rejections_and_follow_the_same_copy() {
+        let mut history = ClipboardHistory::new();
+        let link = format!("https://example.org/{}", "a".repeat(10000));
+        assert!(history.record(&link, 1));
+        assert!(history.record("one\ntwo", 2));
+        assert_eq!(
+            history
+                .picker_rows("type:image -type:link -is:multiline")
+                .count(),
+            0
+        );
+        assert!(
+            history
+                .entries
+                .iter()
+                .all(|copy| copy.link.get().is_none() && copy.multiline.get().is_none())
+        );
+        assert_eq!(history.picker_rows("-type:link -is:multiline").count(), 0);
+        assert_eq!(history.entries[1].link.get(), Some(&true));
+        assert_eq!(history.entries[1].multiline.get(), None);
+        assert_eq!(history.entries[0].multiline.get(), Some(&true));
+        assert!(
+            history
+                .entries
+                .iter()
+                .all(|copy| copy.row_info.get().is_none())
+        );
+        assert!(history.record(&link, 3));
+        assert_eq!(history.entries[0].link.get(), Some(&true));
+        assert_eq!(history.picker_rows("type:link -is:multiline").count(), 1);
+        assert_eq!(history.entries[0].multiline.get(), Some(&false));
     }
 
     #[test]
