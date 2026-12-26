@@ -154,7 +154,7 @@ vec3 earth_cloud_volume(vec3 ground, vec3 n, vec3 view, vec3 sun,
     float mid = (t1 + t0) * 0.5;
     vec3 p = n + mid*view;
     vec3 center = cloud_sample(p,view,dx+mid*dvx,dy+mid*dvy);
-    float pixel = max(length(dx),length(dy));
+    float pixel = sqrt(max(dot(dx,dx),dot(dy,dy)));
     float footprint = max(CLOUD_TEXEL,pixel);
     float parallax = span * sqrt(max(0.0,1.0-mu*mu));
     // Each outer tap is only one third of the span from the centre.
@@ -237,8 +237,10 @@ vec3 earth_cloud_volume(vec3 ground, vec3 n, vec3 view, vec3 sun,
 vec3 earth_mapped_lights(vec2 uv, vec2 dx, vec2 dy, float mu, float view_cos) {
     float inverse_lights = textureGrad(cloud_map, uv, dx, dy).a;
     vec2 size = vec2(textureSize(cloud_map, 0));
-    float footprint = max(length(dx * size), length(dy * size));
-    float lod = max(2.4, 1.35 + log2(max(footprint, 1.0)));
+    vec2 x = dx*size, y = dy*size;
+    // Reuse squared lengths for the spill radius without two square roots.
+    float footprint2 = max(dot(x,x),dot(y,y));
+    float lod = max(2.4, 1.35 + 0.5*log2(max(footprint2,1.0)));
     float spill = max(0.0, 1.0 - textureLod(cloud_map, uv, lod).a - 0.009);
     float fade = (1.0 - smoothstep(-0.208, -0.018, mu)) * smoothstep(0.0, 0.32, view_cos);
     return earth_night_emission(inverse_lights, mu, view_cos)
@@ -274,10 +276,13 @@ const vec3 AIR_R = vec3(0.0464, 0.108, 0.2648);
 const vec3 AIR_TAU = AIR_R + vec3(0.009) + vec3(0.050,0.036,0.005);
 const vec3 AIR_SCATTER = AIR_R + vec3(0.0081);
 
-// Interpolate the plane-parallel secant and the finite tangent half column
-// sqrt(pi R / 2H) of an exponential density on a sphere.
-float air_mass(float cosine) {
-    return 2.0 / (cosine + sqrt(cosine*cosine + 8.0*AIR_H/PI));
+// Vertical-column units for an exponential spherical atmosphere. A
+// rational fit to the integral of exp((1-sqrt(1+2*mu*t+t*t))/AIR_H)
+// over t >= 0, normalized by AIR_H. Constrained at tangent and zenith,
+// max relative error < 0.1% for 8 km / 6371 km. Evaluate in Horner form.
+float air_mass(float mu) {
+    return (mu*(mu+0.097530913)+0.002959443)
+         / (mu*(mu*(mu+0.095732043)+0.004674678)+0.00008363477);
 }
 
 // Split the exponential column at ~11 km. The upper quarter of its mass

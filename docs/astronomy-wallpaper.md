@@ -830,9 +830,20 @@ visibility, textures or cache precision rebuild the visible regions.
 
 With a stationary sky, native Earth and Moon updates can also reuse the
 background within one display. The repair rectangle includes both the old
-and new globe sizes, air glow, terrain and edge smoothing. A moving sky
-or a transition from the lower-resolution interaction grid refreshes the
-whole visible clip. The optimization requires a reusable frame cache.
+and new globe sizes, air glow, terrain and edge smoothing.
+
+The converse also works. With a moving sky and a stationary Earth or Moon,
+JWM skips rectangular strips inside the opaque disc between light updates.
+The shader still redraws the air glow and the filtered edge, including the
+possible depth of lunar valleys. A magnified globe that covers the entire clip can
+skip the sky update altogether. A faster display or sky tour does not
+restart the lighting clock. JWM reuses a sample only within the same UTC
+second and only while the projected shift stays within a quarter pixel.
+
+Both optimizations require a valid native cache. After a lower-resolution
+interaction frame or an overlapping repaint from below, JWM redraws the
+whole affected clip. A change in globe orientation or zoom always requests
+fresh lighting.
 
 Transparent bars see the actual globe. Bars using sampled-wallpaper fallback
 continue to show their static sample. Frosted bars invalidate their blur cache

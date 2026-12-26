@@ -265,8 +265,10 @@ The Astronomy Moon globe samples [LOLA heights](../assets/astronomy/README.md#mo
 in the same lunar coordinates as the LROC colour mosaic. Central differences
 estimate east and north slopes relative to the 1,737.4 km reference sphere.
 Sampling follows the screen footprint and accounts for the convergence of
-meridians near the poles. A higher resolution colour map cannot add spatial
-information to the 4096 × 2048 height grid.
+meridians near the poles. When the footprint fits within one texel, all
+four slope taps use bilinear filtering at the base level. Larger footprints
+still use the selected mip levels. A higher resolution colour map cannot
+add spatial information to the 4096 × 2048 height grid.
 
 The loader resamples the height grid into the alpha channel after sizing
 the colour map. Both the 2K and 8K maps use the same encoding. A height
@@ -385,7 +387,12 @@ receive direct sunlight when the lower layer is in shadow. The renderer
 uses the local solar angle at each layer and integrates the two sources
 in viewing order. An unobstructed tangent ray crosses both halves of the
 column and attenuates the stars behind it. The path stays finite at the
-horizon.
+horizon. The renderer estimates the column from the zenith cosine
+using a rational fit to the radial density integral on a sphere. For
+an 8 km scale height and 6371 km radius the maximum relative error in
+the fitted column is below 0.1% over 20,001 evenly spaced cosines from
+tangent to zenith. This measures the column approximation alone. The
+two-layer lighting model still approximates the variation along a ray.
 
 When a ray passes entirely above the split, the lower air can still
 illuminate the upper layer indirectly. Each half of the ray estimates

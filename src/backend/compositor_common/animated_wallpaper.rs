@@ -2662,6 +2662,65 @@ pub(crate) struct AstronomyDraw {
 }
 
 impl AstronomyDraw {
+    /// Visit the visible sky outside a cached opaque globe. Inscribe a
+    /// staircase in the disc so the driver can reject whole tiles before
+    /// running the surface shader. Keep the deepest lunar valley (0.9935 R)
+    /// and four pixels of filtering margin outside the excluded region.
+    pub(crate) fn sky_repairs(&self, zoom: f32, mut draw: impl FnMut((i32, i32, i32, i32))) {
+        let (x, y, w, h) = self.clip;
+        let right = x + w;
+        let top = y + h;
+        let cx = f64::from(self.origin[0]) + f64::from(self.size[0]) * 0.5;
+        let cy = f64::from(self.origin[1]) + f64::from(self.size[1]) * 0.5;
+        let radius = f64::from(self.radius * zoom) * 0.9935 - 4.;
+        // A tiny or entirely off-screen disc cannot justify extra draws.
+        if radius < 48.
+            || cx + radius <= f64::from(x)
+            || cx - radius >= f64::from(right)
+            || cy + radius <= f64::from(y)
+            || cy - radius >= f64::from(top)
+        {
+            draw(self.clip);
+            return;
+        }
+        let mut bottom = y;
+        // Use narrower bands where the edge bends most. Clip the vertical
+        // interval first, including the two caps, then evaluate the smaller
+        // of its end chords. Round both ends of the saved interval inward.
+        let bands = [
+            -0.97, -0.88, -0.73, -0.52, -0.25, 0.25, 0.52, 0.73, 0.88, 0.97,
+        ];
+        for end in bands
+            .into_iter()
+            .map(|v| ((cy + radius * v).round() as i32).min(top))
+            .chain(std::iter::once(top))
+        {
+            if end <= bottom {
+                continue;
+            }
+            let dy = (f64::from(bottom) - cy)
+                .abs()
+                .max((f64::from(end) - cy).abs());
+            let half = (radius * radius - dy * dy).max(0.).sqrt();
+            let lo = ((cx - half).ceil() as i32).clamp(x, right);
+            let hi = ((cx + half).floor() as i32).clamp(x, right);
+            if lo >= hi {
+                draw((x, bottom, w, end - bottom));
+            } else {
+                if lo > x {
+                    draw((x, bottom, lo - x, end - bottom));
+                }
+                if hi < right {
+                    draw((hi, bottom, right - hi, end - bottom));
+                }
+            }
+            bottom = end;
+            if bottom == top {
+                break;
+            }
+        }
+    }
+
     /// Intersection used by the production draw loop without allocating.
     pub(crate) fn repair_clip(
         &self,
@@ -2746,6 +2805,66 @@ pub(crate) fn astronomy_draw_plan(
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    #[test]
+    fn sky_repairs_cover_every_exposed_pixel_once() {
+        for (origin, clip) in [
+            ([0., 0.], (0, 0, 321, 179)),
+            ([-85., 18.], (0, 29, 187, 100)),
+            ([112., -81.], (112, 0, 152, 98)),
+            ([-309., 0.], (0, 0, 12, 179)),
+        ] {
+            let canvas = AstronomyDraw {
+                origin,
+                size: [321., 179.],
+                radius: 179. * 0.42,
+                clip,
+            };
+            let (x, y, w, h) = clip;
+            for zoom in [0.5, 1., 1.5, 2.25, 8.] {
+                let mut drawn = vec![false; (w * h) as usize];
+                let mut draws = 0;
+                canvas.sky_repairs(zoom, |(left, bottom, width, height)| {
+                    draws += 1;
+                    assert!(width > 0 && height > 0);
+                    assert!(
+                        left >= x
+                            && bottom >= y
+                            && left + width <= x + w
+                            && bottom + height <= y + h
+                    );
+                    for j in bottom..bottom + height {
+                        for i in left..left + width {
+                            let pixel = &mut drawn[((j - y) * w + i - x) as usize];
+                            assert!(!*pixel);
+                            *pixel = true;
+                        }
+                    }
+                });
+                assert!(draws <= 22);
+                let radius = f64::from(canvas.radius * zoom) * 0.9935 - 4.;
+                let mut skipped = 0;
+                for j in y..y + h {
+                    for i in x..x + w {
+                        if !drawn[((j - y) * w + i - x) as usize] {
+                            skipped += 1;
+                            // The farthest corner must be inside the guaranteed opaque core.
+                            let dx = (f64::from(i) - f64::from(origin[0]) - 160.).abs() + 0.5;
+                            let dy = (f64::from(j) - f64::from(origin[1]) - 89.).abs() + 0.5;
+                            assert!(dx.hypot(dy) <= radius);
+                        }
+                    }
+                }
+                if zoom == 0.5 {
+                    assert_eq!(skipped, 0);
+                } else if zoom == 8. {
+                    assert_eq!(draws, 0);
+                } else if origin == [0., 0.] {
+                    assert!(skipped > w * h / 5);
+                }
+            }
+        }
+    }
+
     #[test]
     fn span_and_missing_geometry_preserve_root_canvas() {
         let span = astronomy_draw_plan((5120, 1440), &[], false, None);

@@ -232,7 +232,11 @@ These are historical multi-filter observations, including infrared images and
 assigned-colour composites; their colours are not a naked-eye simulation.
 
 The renderer takes up to 24 samples along each ray through the model.
-Rays that graze the edge or meet dense dust need fewer samples.
+Rays that graze the edge or meet dense dust can use fewer samples.
+Inside a dark pillar the renderer follows the light until the least
+absorbed channel transmits less than two parts per million or the ray
+ends. This avoids a visible brightness step when adjacent rays reach
+different depths while orbiting a silhouette.
 Dust attenuates blue light more strongly than red. The same estimated
 extinction applies to glowing gas, embedded points of light and the
 star map behind the cloud. In nebulae with an available atlas, dust

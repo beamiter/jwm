@@ -1079,6 +1079,7 @@ struct AstronomyFrame {
     group: String,
     basis: [f32; 9],
     light: [f32; 3],
+    light_at: f64,
     sky: PanoramaView,
     zoom: f32,
     galaxy_focus: Option<u8>,
@@ -1089,6 +1090,44 @@ struct AstronomyFrame {
 type FrameClip = (i32, i32, i32, i32);
 
 impl AstronomyFrame {
+    fn same_native_disc(&self, old: &Self) -> bool {
+        !self.moving
+            && !old.moving
+            && self.canvas == old.canvas
+            && self.body == old.body
+            && matches!(self.body, CelestialBody::Earth | CelestialBody::Moon)
+            && self.group == old.group
+            && self.observer == old.observer
+            && self.basis == old.basis
+            && self.zoom == old.zoom
+    }
+
+    // Fast panoramas and neighbouring outputs can tick much faster than
+    // the one-second physical light clock. Reuse the actual last sample,
+    // never the previous compositor tick. Cap projected terminator drift
+    // at a quarter pixel even on very large or highly magnified canvases.
+    fn retain_light(&mut self, old: &Self) {
+        // A refinement between scheduled ticks must not postpone the next
+        // second's sample, even when the two draws are less than a second apart.
+        if self.light_at < old.light_at
+            || self.light_at.floor() != old.light_at.floor()
+            || !self.same_native_disc(old)
+        {
+            return;
+        }
+        let shift2: f32 = self
+            .light
+            .iter()
+            .zip(old.light)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        let radius = self.canvas.radius * self.zoom;
+        if shift2 * radius * radius <= 0.25 * 0.25 {
+            self.light = old.light;
+            self.light_at = old.light_at;
+        }
+    }
+
     // With a stationary panorama only the disc and its immediate surroundings
     // can change. Include the old radius for zoom-outs, Earth's atmosphere
     // (1.018 R), the full lunar relief envelope and filtered edge coverage.
@@ -1126,20 +1165,35 @@ impl AstronomyFrame {
 fn changed_frames<'a>(
     frames: &'a [AstronomyFrame],
     previous: &'a [AstronomyFrame],
-) -> impl Iterator<Item = (&'a AstronomyFrame, FrameClip)> {
+) -> impl Iterator<Item = (&'a AstronomyFrame, FrameClip, bool)> {
     // A legacy layout can overlap. A changed lower layer also damages any
     // unchanged clip above it. Accumulate a conservative bounding box in
     // painter order, keeping the check linear in the number of fragments.
     let mut damage = None;
     frames.iter().enumerate().filter_map(move |(index, frame)| {
         let mut clip = frame.canvas.clip;
+        let mut preserve_disc = false;
         if let Some(old) = previous.get(index)
             && !damage.is_some_and(|rect| frame.canvas.repair_clip(Some(rect)).is_some())
         {
             if old == frame {
                 return None;
             }
-            clip = frame.native_repair(old)?;
+            if frame.light == old.light && frame.same_native_disc(old) {
+                // Only the sky (including partially covered limb pixels) can
+                // have changed. Still record the new camera for hit testing.
+                if frame.sky == old.sky
+                    || AstronomyWallpaper::globe_covers_clip(
+                        &frame.canvas,
+                        frame.canvas.radius * frame.zoom,
+                    )
+                {
+                    return None;
+                }
+                preserve_disc = true;
+            } else {
+                clip = frame.native_repair(old)?;
+            }
         }
         // Clips lie inside the GL viewport (non-negative, at most i32::MAX).
         let (x, y, w, h) = clip;
@@ -1152,7 +1206,7 @@ fn changed_frames<'a>(
             (x + w).max(a + c) - left,
             (y + h).max(b + d) - bottom,
         ));
-        Some((frame, clip))
+        Some((frame, clip, preserve_disc))
     })
 }
 
@@ -3340,6 +3394,11 @@ impl AstronomyWallpaper {
                 group,
                 basis,
                 light,
+                light_at: if matches!(body, CelestialBody::Earth | CelestialBody::Moon) {
+                    self.sample_unix
+                } else {
+                    0.
+                },
                 sky,
                 zoom: self.body_zoom(body).scale(),
                 galaxy_focus: (body == CelestialBody::Galaxy)
@@ -4137,7 +4196,12 @@ impl CelestialWallpapers {
             }
             return;
         }
-        let frames = a.material_frames();
+        let mut frames = a.material_frames();
+        if reusable {
+            for (frame, old) in frames.iter_mut().zip(&a.cached_frames) {
+                frame.retain_light(old);
+            }
+        }
         for frame in &frames {
             if let Err(error) = unsafe { a.programs.ensure(gl, frame.body) } {
                 unsafe {
@@ -4177,7 +4241,7 @@ impl CelestialWallpapers {
             } else {
                 &[]
             };
-            for (frame, clip) in changed_frames(&frames, previous) {
+            for (frame, clip, preserve_disc) in changed_frames(&frames, previous) {
                 let slot = a.programs.slot(frame.body);
                 let program = a.programs.slots[slot]
                     .as_ref()
@@ -4290,7 +4354,12 @@ impl CelestialWallpapers {
                         frame.zoom
                     },
                 );
-                if let Some(texture) = motion_texture.filter(|_| frame.moving)
+                if preserve_disc {
+                    canvas.sky_repairs(frame.zoom, |(x, y, w, h)| {
+                        gl.scissor(x, y, w, h);
+                        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                    });
+                } else if let Some(texture) = motion_texture.filter(|_| frame.moving)
                     && let Some(grid) = if frame.body == CelestialBody::Galaxy {
                         sky_motion::observer_grid(
                             clip,
@@ -6779,7 +6848,7 @@ mod tests {
         old[0].zoom = 1.5;
         new[1].zoom = 0.5;
         let repairs = changed_frames(&new, &old)
-            .map(|(_, clip)| clip)
+            .map(|(_, clip, _)| clip)
             .collect::<Vec<_>>();
         assert_eq!(repairs.len(), 2);
         let (x, y, w, h) = repairs[0];
@@ -6799,6 +6868,87 @@ mod tests {
             f.canvas.clip = (1920, 0, 128, 1080);
         }
         assert!(new[1].native_repair(&old[1]).is_none());
+    }
+
+    #[test]
+    fn a_faster_output_cannot_restart_a_stationary_globes_light_clock() {
+        let mut a = cadence_pair(CelestialBody::Earth, CelestialBody::Moon);
+        a.moon_view.rotating = false;
+        a.earth_view.rotating = false;
+        let mut old = a.material_frames();
+        for tick in 1..=16 {
+            a.sample_unix = 1000. + f64::from(tick) / 16.;
+            let mut frames = a.material_frames();
+            for (frame, last) in frames.iter_mut().zip(&old) {
+                frame.retain_light(last);
+                assert_eq!(frame.light_at, if tick < 16 { 1000. } else { 1001. });
+            }
+            let draws = changed_frames(&frames, &old).count();
+            assert_eq!(draws, if tick < 16 { 0 } else { 2 });
+            old = frames;
+        }
+    }
+
+    #[test]
+    fn refinement_between_ticks_does_not_skip_the_next_light_sample() {
+        let mut a = cadence_pair(CelestialBody::Earth, CelestialBody::Moon);
+        a.earth_view.rotating = false;
+        a.moon_view.rotating = false;
+        a.sample_unix = 1000.2;
+        let refined = a.material_frames();
+        a.sample_unix = 1001.;
+        let mut scheduled = a.material_frames();
+        for (frame, last) in scheduled.iter_mut().zip(&refined) {
+            frame.retain_light(last);
+            assert_eq!(frame.light_at, 1001.);
+        }
+        assert_eq!(changed_frames(&scheduled, &refined).count(), 2);
+    }
+
+    #[test]
+    fn native_sky_refresh_obeys_pose_edge_clock_and_overlapping_damage() {
+        let mut a = cadence_pair(CelestialBody::Earth, CelestialBody::Moon);
+        a.earth_view.rotating = false;
+        a.moon_view.rotating = false;
+        a.sky_period = 1;
+        let mut old = a.material_frames();
+        a.sample_unix += 0.125;
+        let mut frames = a.material_frames();
+        for (f, last) in frames.iter_mut().zip(&old) {
+            f.retain_light(last);
+            assert_ne!(f.sky, last.sky);
+        }
+        let draws = changed_frames(&frames, &old).collect::<Vec<_>>();
+        assert_eq!(draws.len(), 2);
+        assert!(
+            draws
+                .iter()
+                .all(|(f, clip, keep)| *keep && *clip == f.canvas.clip)
+        );
+        assert!(changed_frames(&frames, &[]).all(|(_, _, keep)| !keep));
+        // An earlier draw touching an upper canvas must repair that whole canvas.
+        old[1].canvas.clip.0 -= 1;
+        frames[1].canvas.clip.0 -= 1;
+        assert!(!changed_frames(&frames, &old).nth(1).unwrap().2);
+        for pair in [&mut old, &mut frames] {
+            pair[0].zoom = 8.;
+            pair[1].zoom = 8.;
+        }
+        assert_eq!(changed_frames(&frames, &old).count(), 0);
+        frames[0].basis[0] += 0.01;
+        assert!(!changed_frames(&frames, &old).next().unwrap().2);
+        let last = &old[1];
+        let f = &mut frames[1];
+        // A clock step backwards, a resolved terminator shift or a low-res
+        // gesture invalidates the cached sample even before one second.
+        for (delta, drift, motion) in [(-0.5, 0., false), (0.5, 0.001, false), (0.5, 0., true)] {
+            f.light_at = last.light_at + delta;
+            f.light = last.light;
+            f.light[0] += drift;
+            f.moving = motion;
+            f.retain_light(last);
+            assert_ne!(f.light_at, last.light_at);
+        }
     }
 
     #[test]

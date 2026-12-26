@@ -382,6 +382,12 @@ float lunar_visibility(vec3 n, vec3 sun, float mu, float height, float step_angl
     return 1.0 - 0.93 * shadow * (1.0 - smoothstep(0.24, 0.38, mu));
 }
 
+vec2 lunar_slopes(vec2 uv, vec2 u, vec2 v, float lod) {
+    float east = textureLod(earth_map, uv+u, lod).a - textureLod(earth_map, uv-u, lod).a;
+    float south = textureLod(earth_map, uv+v, lod).a - textureLod(earth_map, uv-v, lod).a;
+    return vec2(east,south);
+}
+
 float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
                     vec2 uv, vec2 dx, vec2 dy) {
     float visibility = 1.0;
@@ -400,12 +406,13 @@ float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
         vec2 step_uv = vec2(texels) / size;
         float lod = log2(max(1.0, footprint));
         vec2 u = vec2(step_uv.x / polar, 0.0), v = vec2(0.0, step_uv.y);
-        float east = textureLod(earth_map, uv+u, lod).a - textureLod(earth_map, uv-u, lod).a;
-        float south = textureLod(earth_map, uv+v, lod).a - textureLod(earth_map, uv-v, lod).a;
+        // Magnified terrain has four bilinear taps at level zero. Keep
+        // that level literal so the sampler can bypass mip selection.
+        vec2 slope = lod == 0.0 ? lunar_slopes(uv,u,v,0.0) : lunar_slopes(uv,u,v,lod);
         float angle = 2.0 * PI * step_uv.x;
         vec3 e = vec3(n.z,0.0,-n.x) / latitude_cos;
         vec3 north = cross(n,e);
-        vec3 tilt = (south * north - (east * polar / latitude_cos) * e) * (0.5 * MOON_HEIGHT_SCALE / angle);
+        vec3 tilt = (slope.y * north - (slope.x * polar / latitude_cos) * e) * (0.5 * MOON_HEIGHT_SCALE / angle);
         // At the pole longitude is undefined, and unresolved features
         // disappear as the footprint grows. Keep silhouette coverage fixed.
         float resolved = smoothstep(0.01,0.10,latitude_cos) * smoothstep(0.0,0.12,view_cos)
@@ -550,7 +557,7 @@ void main() {
     if (clouds_enabled && light < -0.018) {
         color_linear += earth_mapped_lights(uv,uv_dx,uv_dy,light,view_cos);
     }
-    float footprint = max(length(normal_dx),length(normal_dy));
+    float footprint = sqrt(max(dot(normal_dx,normal_dx),dot(normal_dy,normal_dy)));
     float glint = earth_ocean_reflection(earth_n,sun,view_to_body[2],footprint);
     // Compress the GGX peak before the globe's gamma transfer.
     color_linear += vec3(0.96,0.94,0.88) * direct_tint * glint/(1.0+glint)

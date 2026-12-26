@@ -95,6 +95,15 @@ planner=ROOT/'astronomy_plan.rs'
 planner.write_text('#[path = '+json.dumps(str(REPO/'src/backend/compositor_common/animated_wallpaper.rs'))+'] mod astronomy;\n'+r"""
 fn main() {
  let a:Vec<String>=std::env::args().skip(1).collect();
+ if a[0]=="sky" {
+  let v:Vec<f32>=a[1..].iter().map(|x|x.parse().unwrap()).collect();
+  let canvas=astronomy::AstronomyDraw{origin:[v[0],v[1]],size:[v[2],v[3]],radius:v[4],
+    clip:(v[5] as i32,v[6] as i32,v[7] as i32,v[8] as i32)};
+  let mut bands=Vec::new();
+  canvas.sky_repairs(v[9],|(x,y,w,h)|bands.push([x,y,w,h]));
+  println!("{bands:?}");
+  return;
+ }
  let n:Vec<i64>=a.iter().map(|x|x.parse().unwrap()).collect();
  let outputs:Vec<_>=n[7..].chunks_exact(4).map(|v|(v[0] as i32,v[1] as i32,v[2] as u32,v[3] as u32)).collect();
  let repair=if n[3]<0 {None} else {Some((n[3] as i32,n[4] as i32,n[5] as i32,n[6] as i32))};
@@ -108,6 +117,9 @@ fn main() {
 }
 """)
 subprocess.run([RUSTC,'--edition=2024',str(planner),'-Awarnings','-o',str(ROOT/'astronomy_plan')],check=True)
+def sky_repairs(plan,zoom):
+ args=[*plan['origin'],*plan['size'],plan['radius'],*plan['clip'],zoom]
+ return json.loads(subprocess.check_output([str(ROOT/'astronomy_plan'),'sky',*map(str,args)]))
 def layout_plan(width,height,outputs,per_output=True,repair=None):
  args=[width,height,int(per_output),*(repair if repair is not None else (-1,0,0,0)),*(v for output in outputs for v in output)]
  return json.loads(subprocess.check_output([str(ROOT/'astronomy_plan'),*map(str,args)]))
@@ -470,7 +482,7 @@ for es in (False,True):
  enable=gl('glEnable',None,[U]); disable=gl('glDisable',None,[U])
  scissor=gl('glScissor',None,[I,I,I,I]); clear=gl('glClear',None,[U])
  clear_color=gl('glClearColor',None,[F,F,F,F]); read=gl('glReadPixels',None,[I,I,I,I,U,U,P])
- def layout_image(width,height,outputs,repair=None,materials=None,instant=BASE+120,clouds_enabled=True,earth_minutes=1440,moon_minutes=39343,offset_seconds=0,sky_enabled=None,earth_rotating=False,earth_latitude=DEFAULT_LATITUDE,earth_longitude=DEFAULT_LONGITUDE,frozen_sun=None,legacy_earth=False,sky_minutes=0,sky_seconds=None,earth_roll=0,earth_axis=(0,1,0),moon_latitude=math.degrees(0.18),moon_longitude=0,moon_roll=0,moon_axis=(0,1,0),moon_rotating=True,body_frames=None,panorama=None,body_zoom=1.0,detail=None,motion=False):
+ def layout_image(width,height,outputs,repair=None,materials=None,instant=BASE+120,clouds_enabled=True,earth_minutes=1440,moon_minutes=39343,offset_seconds=0,sky_enabled=None,earth_rotating=False,earth_latitude=DEFAULT_LATITUDE,earth_longitude=DEFAULT_LONGITUDE,frozen_sun=None,legacy_earth=False,sky_minutes=0,sky_seconds=None,earth_roll=0,earth_axis=(0,1,0),moon_latitude=math.degrees(0.18),moon_longitude=0,moon_roll=0,moon_axis=(0,1,0),moon_rotating=True,body_frames=None,panorama=None,body_zoom=1.0,detail=None,motion=False,refresh_sky=None):
   target=surface(d,cfg,attrs(0x3057,width,0x3056,height,0x3038));assert target
   assert current(d,target,target,ctx)
   gl('glViewport',None,[I,I,I,I])(0,0,width,height)
@@ -530,6 +542,18 @@ for es in (False,True):
     scissor(x,y,w,h)
     unif1i(loc(prog,b'motion_pass'),2)
    gl('glDrawArrays',None,[U,I,I])(4,0,3)
+   if refresh_sky is not None:
+    # Keep the first draw in the same target. Repaint only the background
+    # and mixed edge samples using the camera from the next frame.
+    assert not motion and panorama is not None
+    fov,orientation=refresh_sky
+    unif1f(loc(prog,b'panorama_fov'),fov)
+    gl('glUniformMatrix3fv',None,[I,I,C.c_ubyte,C.POINTER(F)])(loc(prog,b'panorama_view'),1,0,(F*9)(*orientation))
+    bands=sky_repairs(draw_plan,body_zoom)
+    assert 0<sum(w*h for x,y,w,h in bands)<width*height
+    for area in bands:
+     scissor(*area)
+     gl('glDrawArrays',None,[U,I,I])(4,0,3)
    if motion:
     unif1i(loc(prog,b'motion_pass'),0)
     gl('glDeleteTextures',None,[I,C.POINTER(U)])(1,C.byref(scratch))
@@ -582,11 +606,17 @@ for es in (False,True):
   globe_errors[body]=peak
   # With a fixed panorama all changed pixels must fit the cache repair,
   # including the old limb when zooming out and the atmospheric halo.
-  def stationary_globe(zoom):
+  def stationary_globe(zoom,sky=None,refresh=None):
    image,plan=layout_image(731,409,[(0,0,731,409)],materials={(0,0):body},
-     moon_rotating=False,body_zoom=zoom,panorama=panorama_frame(0,0,0,731,409))
+     moon_rotating=False,body_zoom=zoom,panorama=sky or panorama_frame(0,0,0,731,409),
+     refresh_sky=refresh)
    return image.convert('RGB'),plan[0]['radius']*zoom
   large,radius=stationary_globe(1.02)
+  new_sky=panorama_frame(0,178,-36,731,409)
+  next_full,_=stationary_globe(1.02,sky=new_sky)
+  next_cached,_=stationary_globe(1.02,refresh=new_sky)
+  assert not sky_available or ImageChops.difference(large,next_full).getbbox()
+  assert ImageChops.difference(next_cached,next_full).getbbox() is None,(kind,body,'sky repair')
   small,_=stationary_globe(.53)
   x,y,right,bottom=ImageChops.difference(large,small).getbbox()
   reach=math.ceil(radius*1.02+3)
@@ -977,13 +1007,15 @@ void main() {
     value=i==31?low*16.:high;
  } else if(i<35) {
     value=earth_air(vec3(0.),.6,.8,0.,0.,true,vec4(0.),i==33?0.:1.)*4.;
- } else {
+ } else if(i<38) {
     // Isolate light diffusing up from below a 24 km tangent.
     float along=float(i-36)*.9;
     air_sources(.04,0.,along,3.*AIR_H,exp(-3.),vec3(0.),1.,low,high);
     vec3 unused,blocked;
     air_sources(.04,0.,along,3.*AIR_H,exp(-3.),vec3(0.),0.,unused,blocked);
     value=(high-blocked)*12.;
+ } else {
+    value=vec3(air_mass(.01*float(i-38))/36.);
  }
  frag_color=vec4(value,1.);
 }
@@ -996,7 +1028,7 @@ void main() {
  disable(0x0C11)
  change_layers(Image.new('RGBA',(1,1),(255,128,128,255)))
  unif1i(loc(atm_program,b'cloud_map'),1)
- probe_count=38
+ probe_count=49
  gl('glViewport',None,[I,I,I,I])(0,0,probe_count,1);gl('glDrawArrays',None,[U,I,I])(4,0,3)
  pixels=(C.c_ubyte*(4*probe_count))();read(0,0,probe_count,1,0x1908,0x1401,pixels)
  air=[list(pixels[4*i:4*i+3]) for i in range(probe_count)]
@@ -1040,16 +1072,26 @@ void main() {
    dl+=low
    dh+=high
   return dl,dh
+ # Independent Simpson quadrature of a spherical exponential atmosphere.
+ # At 0.4 radii along a tangent the density is already below 1e-26.
+ def column_mass(cos):
+  scale=8/6371
+  step=.4/1024
+  def sample(i):
+   t=i*step
+   return math.exp((1-math.sqrt(1+t*(2*cos+t)))/scale)
+  return step/(3*scale)*(sample(0)+sample(1024)+sum((2+2*(i%2))*sample(i) for i in range(1,1024)))
+ for i,channels in enumerate(air[38:49]):
+  want=255*column_mass(.01*i)/36
+  assert all(abs(v-want)<1.5 for v in channels),('spherical column',i,channels,want)
  def sunlight(mu,density,tau):
   scale=8/6371
-  def mass(cos):
-   return 2/(cos+math.sqrt(cos*cos+8*scale/math.pi))
   height=-math.log(density)*scale
   cos=mu/(1+height)
   t=max(0,min(1,(cos+math.sqrt(2*height)+.022)/.044))
-  column=density*mass(abs(cos))
+  column=density*column_mass(abs(cos))
   if cos<0:
-   column=2*math.exp(-max(0,height-.5*cos*cos)/scale)*mass(0)-column
+   column=2*math.exp(-max(0,height-.5*cos*cos)/scale)*column_mass(0)-column
   return t*t*(3-2*t)*math.exp(-column*tau)
  for c,(r,o) in enumerate(zip((.0464,.108,.2648),(.05,.036,.005))):
   tau=r+.009+o
@@ -1094,13 +1136,13 @@ void main() {
  scale=8/6371
  for c,tau in enumerate((.1054,.153,.2788)):
   for j,cos,density in [(20,math.sqrt(.12**2+2*math.log(4)*scale),.25),(22,.12,1)]:
-   mass=density*2/(cos+math.sqrt(cos*cos+8*scale/math.pi))
+   mass=density*column_mass(cos)
    assert abs(air[j+1][c]-air[j][c]-127.5*math.exp(-mass*tau))<1.5,('cloud air order',air)
  gl('glDeleteProgram',None,[U])(atm_program);gl('glDeleteShader',None,[U])(atm_fragment)
  gl('glUseProgram',None,[U])(prog)
  results[kind]['atmosphere']={'multiple':air[:4],'day':air[4:6],'twilight_scaled':air[6:8],
    'limb_shadow_vacuum_nadir':air[8:12],'layer_boundary':air[12:18],'sunset':air[18:20],'cloud_air_order':air[20:24],'night_cloud_extinction':air[24:26],
-   'cloud_multiple_half':air[26:31],'shadowed_sources':air[31:33],'air_shadow':air[33:35],'tangent_exchange':air[35:38]}
+   'cloud_multiple_half':air[26:31],'shadowed_sources':air[31:33],'air_shadow':air[33:35],'tangent_exchange':air[35:38],'spherical_column':air[38:49]}
  # A smooth longitude pattern must remain sharp where atan wraps. This probe
  # executes the production analytic function on both sides of the seam and at
  # high north/south latitudes; an implicit derivative selects the wrong mip.

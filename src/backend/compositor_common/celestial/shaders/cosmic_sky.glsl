@@ -721,18 +721,20 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         float step_size=span*length_scale;
         vec3 q=closest+direction*offset;
         vec4 field=cosmic_nebula_field(q,target);
-        // A hollow cell can still contain a star. Its contribution uses
-        // only the transmission accumulated in front of this cell.
-        float depth=(closest_t+offset)*length_scale;
-        if (field.x==0.0 && field.y==0.0) {
-            if (deep_sky_mapped && embedded_sources)
-                emission+=transmission*nebula_stars(q,extent,ray,step_size,depth,
-                                                     angular_pixel,vec3(0.0),target);
-            continue;
-        }
         // Neutral absorption by the gas plus stronger blue extinction
         // by the dust. These broad-band coefficients are display estimates.
         vec3 extinction=field.x*1.6+field.y*DUST_CROSS_SECTION;
+        // Evaluate the star kernel at one site, even in hollow cells.
+        // A zero extinction then leaves only the foreground attenuation.
+        vec3 light=vec3(0.0);
+        if (deep_sky_mapped && embedded_sources) {
+            float depth=(closest_t+offset)*length_scale;
+            light=nebula_stars(q,extent,ray,step_size,depth,angular_pixel,extinction,target);
+        }
+        if (field.x==0.0 && field.y==0.0) {
+            emission+=transmission*light;
+            continue;
+        }
         vec3 through=exp(-extinction*step_size);
         vec3 tint=mix(warm,cool,smoothstep(0.15,0.82,field.z));
         tint=mix(tint,middle,field.w*0.23);
@@ -755,14 +757,14 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         // Integrate uniform emission within the cell with the same
         // wavelength-dependent extinction as the sources behind it.
         vec3 source=tint*illumination*(6.1*field.x)+reflection;
-        vec3 light=source*((1.0-through)/max(extinction,vec3(0.0001)));
-        if (deep_sky_mapped && embedded_sources) {
-            light+=nebula_stars(q,extent,ray,step_size,depth,angular_pixel,extinction,target);
-        }
+        light+=source*((1.0-through)/max(extinction,vec3(0.0001)));
         emission+=transmission*light;
         transmission*=through;
-        // Red is the least absorbed channel.
-        if (transmission.r < 0.012) break;
+        // Red is the least absorbed channel. A percent of residual
+        // linear light is still conspicuous against a dark silhouette.
+        // Stop below one 8-bit display step for a unit background
+        // (pow(1.0/255.0,2.2) is about 5e-6).
+        if (transmission.r < 0.000002) break;
     }
     // A soft shoulder protects bright star cores before the shared display transfer.
     return emission/(1.0+emission)+background*transmission;
