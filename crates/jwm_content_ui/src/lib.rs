@@ -3,6 +3,7 @@
 pub mod accessibility;
 pub mod forms;
 pub mod menu;
+pub mod results;
 pub mod theme_bridge;
 
 use gtk::{gdk, glib, prelude::*};
