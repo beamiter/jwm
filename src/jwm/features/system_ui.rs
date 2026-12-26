@@ -3054,30 +3054,16 @@ impl SystemUiState {
 
     // --- Clipboard picker ---
 
-    /// The picker's rows under `query`, plus a parallel icon band: PNG
-    /// entries register their bytes under a `jwm-mem:` key (never a file)
-    /// so the compositor can decode a thumbnail; text rows stay `None`.
+    /// Keep each thumbnail key aligned with its filtered row. Only visible
+    /// rows will publish their image bytes to the compositor.
     fn clipboard_rows(
         history: &crate::jwm::features::ClipboardHistory,
         query: &str,
     ) -> (Vec<ListRow>, Vec<Option<String>>) {
-        use crate::backend::compositor_common::row_icons::memory_icon_key;
-        use crate::jwm::features::ClipboardEntry;
-
-        let filter = crate::jwm::features::clipboard::ClipboardQuery::parse(query);
         let mut rows = Vec::new();
         let mut row_icons = Vec::new();
-        for (index, id, pinned, entry) in history.picker_entries() {
-            let Some(row) = filter.picker_row(entry, index, pinned) else {
-                continue;
-            };
-            let icon = match entry {
-                ClipboardEntry::Png { bytes, .. } if !bytes.is_empty() => {
-                    Some(memory_icon_key(bytes))
-                }
-                _ => None,
-            };
-            row_icons.push(icon);
+        for (index, id, row) in history.picker_rows(query) {
+            row_icons.push(row.icon);
             rows.push(ListRow {
                 key: id.to_string(),
                 text: row.text,

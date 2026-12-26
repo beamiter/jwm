@@ -219,7 +219,7 @@ mod tests {
         for data in [long.as_str(), "one\r\n  two ", secret_link] {
             assert!(history.record(data, 1));
         }
-        let ids: Vec<_> = history.picker_entries().map(|(_, id, _, _)| id).collect();
+        let ids: Vec<_> = history.picker_entries().map(|(_, copy)| copy.id).collect();
         let mut selection = ClipboardSelection::default();
         for &id in &[ids[1], ids[0], ids[2]] {
             selection.toggle(id, &history).unwrap();
@@ -254,7 +254,7 @@ mod tests {
         for text in ["  Red ", "Blue\r\nSky", "https://example.org/?private"] {
             assert!(history.record(text, 1));
         }
-        let ids: Vec<_> = history.picker_entries().map(|(_, id, _, _)| id).collect();
+        let ids: Vec<_> = history.picker_entries().map(|(_, copy)| copy.id).collect();
         let mut selection = ClipboardSelection::default();
         for &id in ids.iter().rev() {
             selection.toggle(id, &history).unwrap();
@@ -290,7 +290,7 @@ mod tests {
         for value in ["Tokyo", "Paris", "Lima"] {
             assert!(history.record(value, 1));
         }
-        let ids: Vec<_> = history.picker_entries().map(|(_, id, _, _)| id).collect();
+        let ids: Vec<_> = history.picker_entries().map(|(_, copy)| copy.id).collect();
         let mut marks = ClipboardSelection::default();
         for &id in &ids {
             marks.toggle(id, &history).unwrap();
@@ -334,7 +334,7 @@ mod tests {
         assert!(history.record("界", 2));
         assert!(history.record("b", 3));
         assert!(history.record_png(b"\x89PNG\r\n\x1a\n", 4));
-        let ids: Vec<_> = history.picker_entries().map(|(_, id, _, _)| id).collect();
+        let ids: Vec<_> = history.picker_entries().map(|(_, copy)| copy.id).collect();
         let mut selection = ClipboardSelection::default();
         assert!(selection.toggle(ids[0], &history).is_err());
         selection.toggle(ids[3], &history).unwrap();

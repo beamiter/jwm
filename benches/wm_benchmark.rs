@@ -888,6 +888,42 @@ fn benchmark_launcher(c: &mut Criterion) {
     group.finish();
 }
 
+// Each edit hits the same entries. Set up history and open the picker
+// outside the timing loop to isolate row rebuilding from clipboard capture,
+// image decoding and the initial inspection of each payload.
+fn benchmark_clipboard(c: &mut Criterion) {
+    use jwm::jwm::features::{
+        ClipboardHistory, SystemUiState,
+        clipboard::{MAX_ENTRIES, MAX_HISTORY_BYTES, MAX_IMAGE_HISTORY_BYTES},
+    };
+    use std::hint::black_box;
+
+    let mut group = c.benchmark_group("Clipboard filtering");
+    for (case, lines) in [("short", 1), ("multiline", 25_000), ("image", 0)] {
+        let mut history = ClipboardHistory::new();
+        if lines == 0 {
+            // Only the encoded length and thumbnail key are needed for list rows.
+            for i in 0..MAX_HISTORY_BYTES / MAX_IMAGE_HISTORY_BYTES {
+                assert!(history.record_png(&vec![i as u8; MAX_IMAGE_HISTORY_BYTES], 0));
+            }
+        } else {
+            let body = "ab 中文\n".repeat(lines);
+            for i in 0..MAX_ENTRIES {
+                assert!(history.record(&format!("project {i} {body}"), 0));
+            }
+        }
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        group.bench_function(case, |b| {
+            b.iter(|| {
+                panel.push_clipboard_query(black_box('p'), &history);
+                panel.pop_clipboard_query(&history);
+                black_box(&panel);
+            });
+        });
+    }
+    group.finish();
+}
+
 fn benchmark_picker_filtering(c: &mut Criterion) {
     use jwm::jwm::features::{
         SystemUiState,
@@ -941,6 +977,7 @@ criterion_group!(
     benchmark_damage,
     benchmark_wallpaper_selection,
     benchmark_launcher,
+    benchmark_clipboard,
     benchmark_picker_filtering
 );
 criterion_main!(benches);

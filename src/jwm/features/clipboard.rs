@@ -22,6 +22,7 @@ use crate::backend::api::{ClipboardAction, ClipboardPreview, ClipboardScope, Col
 use crate::config::CONFIG;
 pub use selection::ClipboardSelection;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 
 /// Entries kept before the oldest is dropped.
 pub const MAX_ENTRIES: usize = 50;
@@ -93,6 +94,32 @@ struct StoredCopy {
     id: u64,
     pinned: bool,
     payload: ClipboardEntry,
+    // The payload never changes. Recopying only moves it and updates its
+    // timestamp. Keep the small, content-derived facts with the original
+    // until eviction. Never retain another copy of the text or image.
+    row_info: OnceLock<RowInfo>,
+}
+
+#[derive(Debug)]
+struct RowInfo {
+    shape: String,
+    icon: Option<String>,
+}
+
+impl StoredCopy {
+    fn row_info(&self) -> &RowInfo {
+        self.row_info.get_or_init(|| match &self.payload {
+            ClipboardEntry::Text { text, .. } => RowInfo {
+                shape: text_shape(text, false),
+                icon: None,
+            },
+            ClipboardEntry::Png { bytes, .. } => RowInfo {
+                shape: format_byte_size(bytes.len()),
+                icon: (!bytes.is_empty())
+                    .then(|| crate::backend::compositor_common::row_icons::memory_icon_key(bytes)),
+            },
+        })
+    }
 }
 
 /// Clearing always applies to the full history, independent of the picker filter.
@@ -173,6 +200,7 @@ impl ClipboardHistory {
             id: self.next_id,
             pinned: false,
             payload,
+            row_info: OnceLock::new(),
         });
     }
 
@@ -221,16 +249,23 @@ impl ClipboardHistory {
         self.entries.get(index).map(|copy| &copy.payload)
     }
 
-    pub(crate) fn picker_entries(
-        &self,
-    ) -> impl Iterator<Item = (usize, u64, bool, &ClipboardEntry)> {
+    fn picker_entries(&self) -> impl Iterator<Item = (usize, &StoredCopy)> {
         [true, false].into_iter().flat_map(|pinned| {
             self.entries
                 .iter()
                 .enumerate()
-                .filter_map(move |(index, copy)| {
-                    (copy.pinned == pinned).then_some((index, copy.id, pinned, &copy.payload))
-                })
+                .filter(move |(_, copy)| copy.pinned == pinned)
+        })
+    }
+
+    pub(super) fn picker_rows(
+        &self,
+        query: &str,
+    ) -> impl Iterator<Item = (usize, u64, ClipboardRow)> {
+        let filter = ClipboardQuery::parse(query);
+        self.picker_entries().filter_map(move |(index, copy)| {
+            let row = filter.picker_row(copy, index)?;
+            Some((index, copy.id, row))
         })
     }
 
@@ -539,6 +574,7 @@ pub(super) struct ClipboardRow {
     pub(super) detail_start: usize,
     pub(super) text: String,
     pub(super) details: String,
+    pub(super) icon: Option<String>,
 }
 
 /// Parse a standalone CSS/design color literal (`#RGB`, `#RGBA`, `#RRGGBB`,
@@ -818,12 +854,9 @@ impl ClipboardQuery {
         }
     }
 
-    pub(super) fn picker_row(
-        &self,
-        entry: &ClipboardEntry,
-        index: usize,
-        pinned: bool,
-    ) -> Option<ClipboardRow> {
+    fn picker_row(&self, copy: &StoredCopy, index: usize) -> Option<ClipboardRow> {
+        let entry = &copy.payload;
+        let pinned = copy.pinned;
         if !self.fields.iter().all(|field| match field {
             ClipboardField::Pinned(value) => *value == pinned,
             ClipboardField::Image(value) => *value == matches!(entry, ClipboardEntry::Png { .. }),
@@ -855,7 +888,7 @@ impl ClipboardQuery {
             ClipboardEntry::Png { .. } if matches_normalized_query(entry, &self.phrase) => None,
             _ => return None,
         };
-        let (text, shape) = match entry {
+        let text = match entry {
             ClipboardEntry::Text { text, .. } => {
                 // Retain the pin even when the trailing column cannot fit.
                 let glyph = if pinned {
@@ -866,37 +899,27 @@ impl ClipboardQuery {
                     '\u{f0ea}'
                 };
                 let label = excerpt.unwrap_or_else(|| preview(text));
-                (format!("{glyph}  {label}"), text_shape(text, false))
+                format!("{glyph}  {label}")
             }
-            ClipboardEntry::Png {
-                bytes,
-                width,
-                height,
-                ..
-            } => {
+            ClipboardEntry::Png { width, height, .. } => {
                 // Only the leading image glyph is replaced by a thumbnail.
                 let pin = if pinned { "\u{f08d}  " } else { "" };
                 let label = match (width, height) {
                     (Some(w), Some(h)) => format!("PNG {w}×{h}"),
                     _ => "PNG".into(),
                 };
-                (
-                    format!("\u{f1c5}  {pin}{label}"),
-                    format_byte_size(bytes.len()),
-                )
+                format!("\u{f1c5}  {pin}{label}")
             }
         };
         let marker = if pinned { "Pinned  ·  " } else { "" };
+        // Reject filtered copies before hashing a screenshot or counting lines.
+        let info = copy.row_info();
         Some(ClipboardRow {
             detail_start,
             text,
-            details: format!("{marker}{}  ·  {shape}", index + 1),
+            details: format!("{marker}{}  ·  {}", index + 1, info.shape),
+            icon: info.icon.clone(),
         })
-    }
-
-    #[cfg(test)]
-    fn matches(&self, entry: &ClipboardEntry, pinned: bool) -> bool {
-        self.picker_row(entry, 0, pinned).is_some()
     }
 }
 
@@ -1214,6 +1237,21 @@ impl crate::jwm::Jwm {
 mod tests {
     use super::*;
 
+    impl ClipboardQuery {
+        fn matches(&self, entry: &ClipboardEntry, pinned: bool) -> bool {
+            self.picker_row(&copy(entry, pinned), 0).is_some()
+        }
+    }
+
+    fn copy(entry: &ClipboardEntry, pinned: bool) -> StoredCopy {
+        StoredCopy {
+            id: 1,
+            pinned,
+            payload: entry.clone(),
+            row_info: OnceLock::new(),
+        }
+    }
+
     fn text_entry(text: &str) -> ClipboardEntry {
         ClipboardEntry::Text {
             text: text.to_string(),
@@ -1248,13 +1286,62 @@ mod tests {
     }
 
     #[test]
+    fn row_metadata_is_lazy_and_follows_the_payload_across_recopies() {
+        let mut history = ClipboardHistory::new();
+        let png = sample_png(320, 240, 100);
+        history.record_png(&png, 1);
+        history.record("one\ntwo", 2);
+        assert_eq!(history.picker_rows("absent").count(), 0);
+        assert!(
+            history
+                .entries
+                .iter()
+                .all(|copy| copy.row_info.get().is_none())
+        );
+
+        let (_, text_id, text_row) = history.picker_rows("type:text").next().unwrap();
+        assert_eq!(text_row.details, "1  ·  2 lines");
+        assert!(text_row.icon.is_none());
+        assert!(history.entries[1].row_info.get().is_none());
+        let (_, image_id, image_row) = history.picker_rows("type:image").next().unwrap();
+        let key = crate::backend::compositor_common::row_icons::memory_icon_key(&png);
+        assert_eq!(image_row.icon.as_ref(), Some(&key));
+        let original_key = history.entries[1]
+            .row_info()
+            .icon
+            .as_ref()
+            .unwrap()
+            .as_ptr();
+
+        assert!(history.toggle_pin(0).unwrap());
+        assert!(history.record_png(&png, 3));
+        let mut rows = history.picker_rows("");
+        let (index, id, text_row) = rows.next().unwrap();
+        assert_eq!((index, id), (1, text_id));
+        assert_eq!(text_row.details, "Pinned  ·  2  ·  2 lines");
+        let (index, id, image_row) = rows.next().unwrap();
+        assert_eq!((index, id), (0, image_id));
+        assert_eq!(image_row.icon, Some(key));
+        assert_eq!(
+            history.entries[0]
+                .row_info()
+                .icon
+                .as_ref()
+                .unwrap()
+                .as_ptr(),
+            original_key
+        );
+    }
+
+    #[test]
     fn pin_survives_recopies_and_evicts_the_oldest_unpinned_copy() {
         let mut history = ClipboardHistory::new();
         for i in 0..MAX_ENTRIES {
             assert!(history.record(&format!("item {i}"), 1));
         }
         assert!(history.toggle_pin(MAX_ENTRIES - 1).unwrap());
-        let id = history.picker_entries().next().unwrap().1;
+        let (_, pinned) = history.picker_entries().next().unwrap();
+        let id = pinned.id;
         assert!(history.record("incoming", 1));
         assert_eq!(history.len(), MAX_ENTRIES);
         assert!(
@@ -1263,8 +1350,8 @@ mod tests {
                 .all(|e| !matches!(e, ClipboardEntry::Text { text, .. } if text == "item 1"))
         );
         assert!(history.record("item 0", 2));
-        let (position, after, pinned, _) = history.picker_entries().next().unwrap();
-        assert_eq!((position, after, pinned), (0, id, true));
+        let (position, after) = history.picker_entries().next().unwrap();
+        assert_eq!((position, after.id, after.pinned), (0, id, true));
         assert!(!history.toggle_pin(0).unwrap());
         for index in 0..MAX_ENTRIES - 1 {
             assert!(history.toggle_pin(index).unwrap());
@@ -1676,10 +1763,10 @@ mod tests {
         assert!(row.contains("PNG \u{00b7} 4B"));
 
         let filter = ClipboardQuery::parse("type:image");
-        let row = filter.picker_row(&entry, 3, true).unwrap();
+        let row = filter.picker_row(&copy(&entry, true), 3).unwrap();
         assert_eq!(row.text, "\u{f1c5}  \u{f08d}  PNG 1920×1080");
         assert_eq!(row.details, "Pinned  ·  4  ·  133B");
-        let row = filter.picker_row(&unknown, 0, false).unwrap();
+        let row = filter.picker_row(&copy(&unknown, false), 0).unwrap();
         assert_eq!(row.text, "\u{f1c5}  PNG");
         assert_eq!(row.details, "1  ·  4B");
     }
@@ -1866,7 +1953,7 @@ mod tests {
             assert!(!excerpt.contains(char::is_control));
             assert!(
                 filter
-                    .picker_row(&entry, 0, true)
+                    .picker_row(&copy(&entry, true), 0)
                     .unwrap()
                     .text
                     .ends_with(&excerpt)
@@ -1885,7 +1972,7 @@ mod tests {
         let entry = text_entry(&text);
         for query in ["visible", "type:text", ""] {
             let row = ClipboardQuery::parse(query)
-                .picker_row(&entry, 0, false)
+                .picker_row(&copy(&entry, false), 0)
                 .unwrap();
             assert_eq!(row.text, format!("\u{f0ea}  {}", preview(&text)));
             assert_eq!(row.details, format!("1  ·  {} chars", text.chars().count()));
@@ -1894,7 +1981,7 @@ mod tests {
         let filter = ClipboardQuery::parse(&query);
         assert!(
             filter
-                .picker_row(&entry, 0, false)
+                .picker_row(&copy(&entry, false), 0)
                 .unwrap()
                 .text
                 .ends_with(&"Y".repeat(67))
