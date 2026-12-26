@@ -16,6 +16,7 @@ pub mod audio_recording;
 pub mod calendar;
 pub mod capture;
 pub mod capture_plan;
+mod capture_region;
 pub mod clipboard;
 pub mod connectivity;
 pub mod deferred_grab;
