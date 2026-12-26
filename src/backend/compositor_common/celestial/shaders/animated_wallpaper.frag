@@ -226,7 +226,7 @@ vec3 earth_sky(vec3 background, vec2 p, float radius2) {
                      altitude,raster_pitch()/max(sphere_radius,1.0))
         : vec4(0.0);
     vec3 air = earth_air(pow(background,vec3(2.2)),0.0,dot(limb,light),
-                         -dot(view_to_body[2],light),altitude,false,deck);
+                         -dot(view_to_body[2],light),altitude,false,deck,0.0);
     return pow(max(air,vec3(0.0)),vec3(1.0/2.2));
 }
 
@@ -337,7 +337,6 @@ void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float 
 // The finite taps soften at distance to avoid flickering between ridges.
 float lunar_visibility(vec3 n, vec3 sun, float mu, float height, float step_angle,
                        float lod) {
-    if (mu >= 0.38) return 1.0;
     vec3 tangent = normalize(sun - n * mu);
     float solar_slope = mu * inversesqrt(1.0 - mu * mu);
     float distance = step_angle * 1.5;
@@ -375,7 +374,6 @@ float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
         float texels = max(max(1.0, size.x / 4096.0), footprint);
         vec2 step_uv = vec2(texels) / size;
         float lod = log2(max(1.0, footprint));
-        if (polar < 1.0 && mu < 0.38) height = textureLod(earth_map, uv, lod).a;
         vec2 u = vec2(step_uv.x / polar, 0.0), v = vec2(0.0, step_uv.y);
         float east = textureLod(earth_map, uv+u, lod).a - textureLod(earth_map, uv-u, lod).a;
         float south = textureLod(earth_map, uv+v, lod).a - textureLod(earth_map, uv-v, lod).a;
@@ -392,7 +390,13 @@ float lunar_diffuse(vec3 n, vec3 sun, float mu, float view_cos, float height,
         float local_mu = clamp((mu + dot(tilt,sun)) * norm,0.0,1.0);
         incidence = mix(mu,local_mu,smoothstep(0.0,0.018,mu));
         emission = clamp((view_cos + dot(tilt,view_to_body[2])) * norm,0.0,1.0);
-        visibility = mix(1.0,lunar_visibility(n,sun,mu,height,angle,lod),resolved);
+        // Both reflectance terms vanish on a back-facing slope. Skip the
+        // horizon march (and its polar height correction) there and where
+        // the footprint has already faded out terrain shadows.
+        if (mu < 0.38 && incidence > 0.0 && resolved > 0.0) {
+            if (polar < 1.0) height = textureLod(earth_map, uv, lod).a;
+            visibility = mix(1.0,lunar_visibility(n,sun,mu,height,angle,lod),resolved);
+        }
     }
     float lommel = incidence / max(incidence + emission,0.08);
     return visibility * (0.48 * incidence + 0.52 * lommel);
@@ -535,7 +539,7 @@ void main() {
     }
 
     color_linear = earth_air(color_linear,view_cos,light,-dot(view_to_body[2],sun),
-                              0.0,true,upper_cloud);
+                              0.0,true,upper_cloud,shadow);
     vec3 color = pow(max(color_linear, vec3(0.0)), vec3(1.0/2.2));
     if (coverage < 1.0) color = mix(background,color,coverage);
     frag_color = vec4(color, 1.0);

@@ -1076,6 +1076,7 @@ pub(super) struct AstronomyWallpaper {
     sky_pending: Option<wallpaper::DeferredWallpaperLoad>,
     sky_texture: Option<glow::Texture>,
     sky_path: String,
+    sky_attempted: bool,
     dual_material: bool,
     earth_material: bool,
     sky_period: u32,
@@ -2724,6 +2725,17 @@ impl AstronomyWallpaper {
         }
     }
 
+    /// A spanning canvas can expose only its central clip. Test its farthest
+    /// corner in GL coordinates, allowing for lunar relief and a filtered limb.
+    fn globe_covers_clip(canvas: &AstronomyDraw, radius: f32) -> bool {
+        let (x, y, w, h) = canvas.clip;
+        let farthest = |axis: usize, start: i32, extent: i32| {
+            let offset = start as f32 - canvas.origin[axis] - 0.5 * canvas.size[axis];
+            offset.abs().max((offset + extent as f32).abs())
+        };
+        radius * 0.9935 > farthest(0, x, w).hypot(farthest(1, y, h)) + 4.
+    }
+
     /// Only visible, uncaptured motion contributes. Compute each canvas before
     /// taking the minimum so a covered fast Moon or unrelated large zoom cannot
     /// raise the cadence of the Earth that is actually visible.
@@ -2748,14 +2760,11 @@ impl AstronomyWallpaper {
                         .get(group)
                         .is_some_and(|n| n.galaxy_focus.is_some())
                 };
-                // No sky pixel survives a sufficiently deep zoom. Leave
-                // room for the entire displaced Moon and a filtered limb.
                 let radius = canvas.radius * self.canvas_zoom_scale(index, false);
-                let covers_sky = matches!(body, CelestialBody::Earth | CelestialBody::Moon)
-                    && radius * 0.9935 > 0.5 * canvas.size[0].hypot(canvas.size[1]) + 4.;
-                let moving_sky = !covers_sky
+                let moving_sky = self.sky_period != 0
                     && !focused
-                    && !self.sky_drag.as_ref().is_some_and(|d| d.group == group);
+                    && !self.sky_drag.as_ref().is_some_and(|d| d.group == group)
+                    && (body == CelestialBody::Galaxy || !Self::globe_covers_clip(canvas, radius));
                 let period = if captured || body == CelestialBody::Galaxy {
                     None
                 } else if body == CelestialBody::Moon {
@@ -2771,11 +2780,13 @@ impl AstronomyWallpaper {
                             1.0
                         },
                     period,
-                    moving_sky.then_some((
-                        canvas.size,
-                        self.canvas_panorama(index).fov_degrees(),
-                        self.sky_period,
-                    )),
+                    moving_sky.then(|| {
+                        (
+                            canvas.size,
+                            self.canvas_panorama(index).fov_degrees(),
+                            self.sky_period,
+                        )
+                    }),
                     matches!(body, CelestialBody::Earth | CelestialBody::Moon),
                 )
             })
@@ -2985,6 +2996,49 @@ impl AstronomyWallpaper {
         self.powered = powered;
         self.last_power_query = Some(now);
         changed
+    }
+
+    /// Reserve worker slots only when their first consumer becomes visible.
+    /// Keep pending and resident maps across transient occlusion or DPMS sleep.
+    fn request_base_maps(&mut self) -> Result<(), &'static str> {
+        if !self.enabled || self.failed || !self.powered {
+            return Ok(());
+        }
+        let earth = self.earth_material
+            && self.texture.is_none()
+            && self.pending.is_none()
+            && self.body_visible(CelestialBody::Earth);
+        if earth {
+            self.path = resolve_earth_texture(&self.configured_path).ok_or("Earth")?;
+            self.pending = Some(CelestialWallpapers::load_celestial_map_async(
+                self.path.clone(),
+                4096,
+            ));
+        }
+        if self.dual_material
+            && self.moon_texture.is_none()
+            && self.moon_pending.is_none()
+            && self.body_visible(CelestialBody::Moon)
+        {
+            let path = resolve_moon_texture(&self.moon_configured_path).ok_or("Moon")?;
+            self.moon_pending = Some(load_moon_map(path, 2048, &self.moon_configured_path));
+        }
+        // A custom Earth texture owns both hemispheres. Optional layers
+        // are attempted once per material, including missing or failed maps.
+        if earth && self.configured_path.is_empty() {
+            self.cloud_pending = CelestialWallpapers::load_earth_layers_async();
+        }
+        if !self.sky_attempted && self.any_canvas_visible() {
+            self.sky_attempted = true;
+            if let Some(path) = resolve_sky_texture() {
+                self.sky_path = path.clone();
+                self.sky_pending = Some(CelestialWallpapers::load_astronomy_sky_async(
+                    path,
+                    self.max_texture_edge,
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Request each optional high-resolution image at most once per material.
@@ -3570,7 +3624,7 @@ impl CelestialWallpapers {
         }
         a.earth_period = behavior.wallpaper_earth_rotation_minutes;
         a.moon_period = behavior.wallpaper_moon_rotation_minutes;
-        let changed = a.enabled != enabled
+        let mut changed = a.enabled != enabled
             || a.configured_path != *configured
             || a.moon_configured_path != *moon_configured
             || a.dual_material != dual
@@ -3599,52 +3653,33 @@ impl CelestialWallpapers {
             a.sky_pending = None;
             a.retired.extend(a.sky_texture.take());
             a.sky_path.clear();
+            a.sky_attempted = false;
             a.retired.extend(a.earth_detail.texture.take());
             a.retired.extend(a.moon_detail.texture.take());
             a.earth_detail = AstronomyDetail::default();
             a.moon_detail = AstronomyDetail::default();
             a.earth_width = 0;
             a.moon_width = 0;
-            a.path = if enabled && earth_required {
-                resolve_earth_texture(configured).unwrap_or_default()
-            } else {
-                String::new()
-            };
+            a.path.clear();
             a.failed = false;
             a.pending = None;
             a.retired.extend(a.texture.take());
             a.last_power_query = None;
             a.clock = WallpaperClock::default();
-            if enabled && !a.path.is_empty() {
-                a.pending = Some(Self::load_celestial_map_async(a.path.clone(), 4096));
-            } else if enabled && a.bodies.contains(&CelestialBody::Earth) {
-                a.failed = true;
-                log::warn!(
-                    "astronomy wallpaper: Earth texture unavailable; keeping static wallpaper"
-                );
-            }
-            // The optional cloud and night composites align with the bundled
-            // Earth map. An explicit user texture owns both hemispheres.
-            if enabled && earth_required && configured.is_empty() {
-                a.cloud_pending = Self::load_earth_layers_async();
-            }
-            // Resolve/decode once per material change; never perform file I/O per frame.
-            if enabled {
-                if let Some(path) = resolve_sky_texture() {
-                    a.sky_path = path.clone();
-                    a.sky_pending = Some(Self::load_astronomy_sky_async(path, a.max_texture_edge));
-                }
-            }
-            if enabled && dual {
-                if let Some(path) = resolve_moon_texture(moon_configured) {
-                    a.moon_pending = Some(load_moon_map(path, 2048, moon_configured));
-                } else {
-                    a.failed = true;
-                    log::warn!(
-                        "astronomy wallpaper: Moon texture unavailable; keeping static wallpaper"
-                    );
-                }
-            }
+        }
+        let power_changed = if a.enabled
+            && !a.failed
+            && a.last_power_query
+                .is_none_or(|last| now.saturating_duration_since(last) >= POWER_QUERY_INTERVAL)
+        {
+            a.observe_power(now, power())
+        } else {
+            false
+        };
+        if let Err(body) = a.request_base_maps() {
+            a.failed = true;
+            changed = true;
+            log::warn!("astronomy wallpaper: {body} texture unavailable; keeping static wallpaper");
         }
         if !a.enabled || a.failed {
             a.destination = None;
@@ -3652,14 +3687,6 @@ impl CelestialWallpapers {
             a.clear_interaction_wake();
             return changed || layout_changed || bodies_changed || periods_changed || view_changed;
         }
-        let power_changed = if a
-            .last_power_query
-            .is_none_or(|last| now.saturating_duration_since(last) >= POWER_QUERY_INTERVAL)
-        {
-            a.observe_power(now, power())
-        } else {
-            false
-        };
 
         let motion_changed = a.set_reduced_motion(!crate::config::CONFIG.load().motion_enabled());
         let guide_changed = a.request_labels();
@@ -6689,6 +6716,61 @@ mod tests {
             a.moon_zoom = AstronomyZoom::default();
             assert!(a.frame_interval().unwrap() < physical);
         }
+    }
+
+    #[test]
+    fn rotating_sky_needs_a_visible_pixel_on_a_spanning_canvas() {
+        for body in [CelestialBody::Moon, CelestialBody::Mars] {
+            let mut a = cadence_scene(body, (5760, 1080));
+            a.sky_period = 1;
+            a.moon_view.rotating = false;
+            a.earth_view.rotating = false;
+            for zoom in [&mut a.moon_zoom, &mut a.earth_zoom] {
+                assert!(zoom.request(8.));
+                zoom.admit();
+            }
+            // Only the middle of three grouped displays is visible. Its
+            // entire clip is inside the disc, unlike either outer display.
+            a.draw_plan[0].origin = [100., 50.];
+            a.draw_plan[0].clip = (2020, 50, 1920, 1080);
+            let floor = (body == CelestialBody::Moon).then_some(Duration::from_secs(1));
+            assert_eq!(a.frame_interval(), floor);
+            for x in [100, 3940] {
+                a.draw_plan[0].clip.0 = x;
+                assert!(a.frame_interval().unwrap() < Duration::from_secs(1));
+            }
+        }
+    }
+
+    #[test]
+    fn base_maps_wait_for_power_and_their_first_visible_clip() {
+        let mut a = cadence_pair(CelestialBody::Earth, CelestialBody::Moon);
+        a.earth_material = true;
+        a.dual_material = true;
+        // A directory is never a valid override. Resolution of either
+        // invisible body would therefore cause a premature terminal failure.
+        a.configured_path = ".".into();
+        a.moon_configured_path = ".".into();
+        a.powered = false;
+        assert_eq!(a.request_base_maps(), Ok(()));
+        a.powered = true;
+        a.update_visibility(&[(0, 0, 3840, 1080)]);
+        assert_eq!(a.request_base_maps(), Ok(()));
+        assert!(!a.sky_attempted && a.sky_pending.is_none());
+        assert!(a.pending.is_none() && a.cloud_pending.is_none() && a.moon_pending.is_none());
+
+        a.update_visibility(&[(1920, 0, 1920, 1080)]);
+        assert_eq!(a.request_base_maps(), Err("Earth"));
+        // An existing request survives hiding and revealing without
+        // resolving the path again. The sky is optional and attempted once.
+        a.pending = Some(wallpaper::DeferredWallpaperLoad::new(|_| None));
+        a.sky_attempted = true;
+        assert_eq!(a.request_base_maps(), Ok(()));
+        a.update_visibility(&[(0, 0, 1920, 1080)]);
+        assert_eq!(a.request_base_maps(), Err("Moon"));
+        a.update_visibility(&[(1920, 0, 1920, 1080)]);
+        assert_eq!(a.request_base_maps(), Ok(()));
+        assert!(a.pending.is_some() && a.sky_pending.is_none());
     }
 
     #[test]

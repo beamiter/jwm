@@ -275,7 +275,9 @@ for es in (False, True):
     field = "vec4 cosmic_nebula_field(vec3 q, int target) {"
     assert field in probe_source
     probe_source = probe_source.replace(field, field + """
-    return vec4(0.,abs(q.z)<.5 ? .4 : 0.,0.,0.);
+    if (target==0) return vec4(0.,abs(q.z)<.5 ? .4 : 0.,0.,0.);
+    float sheet_density=target==1 ? 1. : 24.;
+    return vec4(0.,q.z>0. && q.z<1./12. ? sheet_density : 0.,0.,0.);
 """) + """
 void main() {
     int i=int(gl_FragCoord.x);
@@ -284,6 +286,12 @@ void main() {
         // A full chord, a ray starting inside and a grazing miss.
         vec3 eye=vec3(i==2 ? 1.1 : 0.,0.,i==1 ? 0.78*.23 : 2.);
         light=nebula_march(eye,vec3(0.,0.,-1.),0,vec3(1.),false);
+    } else if(i>=7) {
+        // A single dust cell against a dark sky. Compare the two sides
+        // of the illuminated sheet, then make the same cell opaque.
+        float side=i==8 ? -1. : 1.;
+        light=16.*nebula_march(vec3(0.,0.,side*2.),vec3(0.,0.,-side),
+                               i==9 ? 2 : 1,vec3(0.),false);
     } else {
         // One bright procedural source in Orion. Compare angular profiles
         // on the same ray at two depths, then add dust within its own cell.
@@ -307,11 +315,18 @@ void main() {
     gl("glGetProgramiv", None, [U, U, C.POINTER(I)])(probe, 0x8B82, C.byref(good))
     assert good.value
     gl("glUseProgram", None, [U])(probe)
-    gl("glViewport", None, [I, I, I, I])(0, 0, 7, 1)
-    gl("glDrawArrays", None, [U, I, I])(4, 0, 3)
-    data = (C.c_ubyte * 28)()
-    gl("glReadPixels", None, [I, I, I, I, U, U, P])(0, 0, 7, 1, 0x1908, 0x1401, data)
-    rgb = [data[i:i+3] for i in range(0, 28, 4)]
+    gl("glViewport", None, [I, I, I, I])(0, 0, 10, 1)
+
+    def screen(mapped):
+        uniform = gl("glGetUniformLocation", I, [U, C.c_char_p])(probe, b"deep_sky_mapped")
+        gl("glUniform1i", None, [I, I])(uniform, int(mapped))
+        gl("glDrawArrays", None, [U, I, I])(4, 0, 3)
+        data = (C.c_ubyte * 40)()
+        gl("glReadPixels", None, [I, I, I, I, U, U, P])(0, 0, 10, 1, 0x1908, 0x1401, data)
+        return [data[i:i+3] for i in range(0, 40, 4)]
+
+    rgb = screen(False)
+    assert rgb[7:] == [[0, 0, 0]] * 3, (api, "unexpected reflection without map", rgb)
     for sample, path in zip(rgb[:3], [1, .73, 0]):
         for value, extinction in zip(sample, (2.25, 3.3, 4.7)):
             assert abs(value - 255 * math.exp(-.4 * extinction * .78 * path)) <= 1, (api, "dust column", rgb)
@@ -319,7 +334,25 @@ void main() {
     for far, near, behind, coeff in zip(rgb[3], rgb[4], rgb[6], (5, 10, 20)):
         assert abs(near - far) <= 1, (api, "near star expanded", rgb)
         assert abs(behind - far * math.exp(-.04 * coeff)) <= 1, (api, "stellar extinction", rgb)
-    metrics[api]["dust_and_stars"] = {"transmission": rgb[:3], "stellar_profile": rgb[3:]}
+    # Integrate one 1/12-wide cell independently. The cluster is offset
+    # from the line of sight, so reversing the ray changes only the phase.
+    reflection = screen(True)[7:]
+    # The light at z=.10 is in front of z=1/24 for a +z observer.
+    # Looking from -z instead puts the sheet between the light and eye.
+    back, forward, shielded = reflection
+    assert all(dense < rear < front for dense, rear, front in zip(shielded, back, forward)), reflection
+    dz = .10 - 1 / 24
+    distance2 = .17**2 + .11**2 + dz**2 + 1 / 18
+    g = .52
+    for sample, side, dust in zip(reflection, (1, -1, 1), (1, 1, 24)):
+        mu = -side * dz / math.sqrt(distance2)
+        phase = (1 - g*g) / (1 + g*g - 2*g*mu)**1.5
+        for value, cross, colour in zip(sample, (2.25, 3.3, 4.7), (.30, .39, .54)):
+            incoming = colour * phase * math.exp(-.16 * dust * cross) / (18 * distance2)
+            radiance = incoming * (1 - math.exp(-dust * cross * .78 / 12))
+            assert abs(value - 16 * 255 * radiance / (1 + radiance)) <= 1, (api, "dust reflection", reflection)
+    metrics[api]["dust_and_stars"] = {"transmission": rgb[:3], "stellar_profile": rgb[3:7],
+                                       "dust_reflection_x16": reflection}
     gl("glUseProgram", None, [U])(program)
     gl("glDeleteProgram", None, [U])(probe)
     gl("glDeleteShader", None, [U])(probe_fragment)

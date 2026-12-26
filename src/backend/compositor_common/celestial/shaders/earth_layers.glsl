@@ -63,16 +63,42 @@ float cloud_incidence(vec3 n, vec3 sun, float light, vec2 slope, vec4 axis) {
     return mix(light,max(incidence,0.0),smoothstep(0.0,0.12,light));
 }
 
+// Two-stream diffuse transport through three equal optical intervals.
+// Direct illumination falls by "beam" per interval. Split each midpoint's
+// outgoing diffuse light equally between the two directions, and sum all
+// subsequent exchanges by solving S = (1,beam,beam^2) + K S.
+// The half-cell path uses cos(theta)=1/sqrt(3) and a reduced optical
+// depth for forward-scattering droplets. Both coefficients are estimates.
+vec3 cloud_sources(float column, float beam) {
+    const float albedo = 0.96;
+    const float transport = 0.33;
+    float t = exp((-0.5*1.7320508*transport/3.0)*column);
+    float a = 1.0-albedo*(1.0-t);
+    float b = 0.5*albedo*t*(1.0-t*t);
+    float c = b*t*t;
+    // I-K has diagonal a, neighbours -b and opposite corners -c.
+    // Solve the symmetric pair and centre separately from the odd mode.
+    float even = 0.5*(1.0+beam*beam);
+    float odd = (1.0-even)/(a+c);
+    float inv = 1.0/(a*(a-c)-2.0*b*b);
+    float mean = (a*even+b*beam)*inv;
+    float middle = ((a-c)*beam+2.0*b*even)*inv;
+    return vec3(mean+odd,middle,mean-odd);
+}
+
 const vec3 CLOUD_NIGHT = vec3(0.00065,0.0011,0.0020);
 void cloud_lighting(vec3 normal, vec3 view, vec3 sun, float light, vec2 slope,
                     vec4 axis, out vec3 fill, out vec3 sunlight) {
     float twilight = smoothstep(-0.066,0.085,light);
     vec3 tint = mix(vec3(1.0,0.35,0.115),vec3(0.92,0.96,1.0),
                     smoothstep(-0.02,0.20,light));
-    float forward = pow(max(0.0,-dot(view,sun)),12.0);
+    // Henyey–Greenstein forward lobe at a backlit edge.
+    const float g = 0.76;
+    float q = 1.0+g*g+2.0*g*clamp(dot(view,sun),-1.0,1.0);
+    float forward = (1.0-g*g)/(q*sqrt(q));
     float face = cloud_incidence(normal,sun,light,slope,axis);
     fill = CLOUD_NIGHT + tint*0.115*twilight;
-    sunlight = tint*(1.20*max(face,0.0) + 0.11*forward*twilight);
+    sunlight = tint*(0.94*max(face,0.0) + 0.009*forward*twilight);
 }
 
 // A ray that misses the ground can still graze the upper deck. Intersect
@@ -98,7 +124,8 @@ vec4 cloud_limb(vec3 tangent, vec3 view, vec3 sun, vec4 axis,
     float step_size = pitch*inv_radius;
     vec3 deck = earth_clouds(q,step_size*dx,step_size*cross(tangent,view));
     if (deck.x <= 0.0) return vec4(0.0);
-    float tau = cloud_depth(deck.x)*cell/(CLOUD_TOP-CLOUD_BASE);
+    float column = cloud_depth(deck.x);
+    float tau = column*cell/(CLOUD_TOP-CLOUD_BASE);
     float alpha = (1.0-exp(-tau))*smoothstep(0.0,max(0.0003,pitch),CLOUD_TOP-altitude);
     // Match the surface integrator's midpoint for lighting. The Sun
     // controls the source term, never the extinction of background stars.
@@ -107,7 +134,8 @@ vec4 cloud_limb(vec3 tangent, vec3 view, vec3 sun, vec4 axis,
     if (light <= -0.066) return vec4(CLOUD_NIGHT*alpha,alpha);
     vec3 fill, sunlight;
     cloud_lighting(normal,view,sun,light,deck.yz,axis,fill,sunlight);
-    return vec4((fill+sunlight)*alpha,alpha);
+    float beam = exp(-column/(3.0*max(light,0.12)));
+    return vec4((fill+sunlight*cloud_sources(column,beam).x)*alpha,alpha);
 }
 
 // Integrate extinction front to back through the spherical layer.
@@ -183,15 +211,16 @@ vec3 earth_cloud_volume(vec3 ground, vec3 n, vec3 view, vec3 sun,
         }
     }
     float beam = exp(-overhead*slant);
-    float direct = dot(weight,vec3(1.0,beam,beam*beam));
+    // An adjacent bank attenuates the incident beam. The diffuse sky
+    // illumination remains even in a deep cast shadow.
+    vec3 sources = cloud_sources(column,beam)*top;
     vec3 fill, sunlight;
     cloud_lighting(normal,view,sun,light,center.yz,axis,fill,sunlight);
-    // Keep an isotropic fraction of the diffuse fill in shadow.
-    float scatter = 0.32*opacity + top*(0.32*opacity + 0.36*direct);
+    float scatter = dot(weight,sources);
     // The ~12 km stratum sits at the split of the two air columns.
     // Retain its premultiplied contribution so haze below it cannot veil
     // its sunlit face.
-    upper_cloud = vec4((fill+sunlight*(0.32+0.68*top))*weight.x,weight.x);
+    upper_cloud = vec4((fill+sunlight*sources.x)*weight.x,weight.x);
     return ground*through.z + fill*opacity + sunlight*scatter;
 }
 
@@ -291,13 +320,13 @@ vec3 air_phase(float phase_cos) {
 // Project the solar zenith onto each layer along one half of a curved
 // sightline. Above the split, retain the lower layer as a diffuse emitter.
 void air_sources(float mu, float view_cos, float along, float altitude,
-                 float density, vec3 phase, out vec3 low, out vec3 high) {
+                 float density, vec3 phase, float low_sun, out vec3 low, out vec3 high) {
     vec2 mid = 0.5*vec2(max(density,AIR_UPPER)+AIR_UPPER, min(density,AIR_UPPER));
     vec2 height = -log(mid)*AIR_H;
     vec2 rise = max(height-altitude,vec2(0.0));
     vec2 distance_to_layer = sqrt(view_cos*view_cos+2.0*rise)-view_cos;
     vec2 zenith = (mu+along*distance_to_layer)/(1.0+rise);
-    vec3 l = air_beam(zenith.x,height.x,mid.x);
+    vec3 l = low_sun*air_beam(zenith.x,height.x,mid.x);
     vec3 h = air_beam(zenith.y,height.y,mid.y);
     vec3 dl, dh;
     air_multiple(l,h,dl,dh);
@@ -310,7 +339,7 @@ void air_sources(float mu, float view_cos, float along, float altitude,
 // mu is the solar zenith cosine at the surface or tangent, phase_cos is
 // dot(camera ray, sunlight direction). Inputs and compositing are linear.
 vec3 earth_air(vec3 color, float view_cos, float mu, float phase_cos,
-               float altitude, bool ground, vec4 upper_cloud) {
+               float altitude, bool ground, vec4 upper_cloud, float ground_shadow) {
     if (altitude >= AIR_TOP) return color;
     float density = exp(-altitude/AIR_H);
     float mass = density*air_mass(view_cos);
@@ -325,12 +354,17 @@ vec3 earth_air(vec3 color, float view_cos, float mu, float phase_cos,
     vec3 phase = air_phase(phase_cos);
     vec3 low, high;
     if (!ground) {
-        air_sources(mu,view_cos,phase_cos,altitude,density,phase,low,high);
+        air_sources(mu,view_cos,phase_cos,altitude,density,phase,1.0,low,high);
         color = mix(high*exposure,color,th);
         color = mix(low*exposure,color,tl);
         color = upper_cloud.rgb + color*(1.0-upper_cloud.a);
     }
-    air_sources(mu,view_cos,-phase_cos,altitude,density,phase,low,high);
+    // The lower air and ground share an approximate solar column.
+    // At grazing angles their intercepts separate by more than a cloud
+    // texel (~19 km for a ~4 km rise), so fade out that approximation.
+    // Shadow only the incident beam. Diffuse exchange from above survives.
+    float low_sun = 1.0-ground_shadow*smoothstep(0.0,0.20,min(mu,view_cos));
+    air_sources(mu,view_cos,-phase_cos,altitude,density,phase,low_sun,low,high);
     // color already contains the entire cloud volume. Restore only the
     // part of the upper deck lost to lower-air extinction and occlude
     // that same fraction of lower-air inscattering. Apply high air last.

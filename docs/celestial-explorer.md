@@ -229,9 +229,17 @@ The renderer takes up to 24 samples along each ray through the model.
 Rays that graze the edge or meet dense dust need fewer samples.
 Dust attenuates blue light more strongly than red. The same estimated
 extinction applies to glowing gas, embedded points of light and the
-star map behind the cloud. A close flyby limits the angular size of
-each modelled point source so it stays compact. These colours and
-source profiles are visual approximations in both presentation modes.
+star map behind the cloud. In nebulae with an available atlas, dust
+also scatters light from a modelled cluster. Orbit the Horsehead to
+see the forward glow change as the viewing angle shifts. A local
+density estimate screens the cluster light inside dense columns.
+This single-scattering approximation uses the existing samples and
+does not trace shadows from distant dust. The two spiral galaxies
+retain their distributed stellar lighting.
+
+A close flyby limits the angular size of each modelled point source
+so it stays compact. These colours and source profiles are visual
+approximations in both presentation modes.
 See [Milky Way geometry](astronomy-science.md#milky-way-geometry) for
 the limits of the observations.
 

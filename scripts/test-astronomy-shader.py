@@ -904,26 +904,36 @@ void main() {
    air_multiple(vec3(i<2?1.:0.),vec3(i<2?0.:1.),low,high);
    value=i%2==0?low:high;
  } else if(i<8) {
-   air_sources(i<6?1.:-.06,1.,0.,0.,1.,air_phase(0.),low,high);
+   air_sources(i<6?1.:-.06,1.,0.,0.,1.,air_phase(0.),1.,low,high);
    value=i%2==0?low:high;
    if(i==6) value*=1024.;
    if(i==7) value*=32.;
- } else if(i==8) value=earth_air(vec3(0.),0.,.8,0.,.002,false,vec4(0.));
- else if(i==9) value=earth_air(vec3(0.),0.,-.8,0.,.002,false,vec4(0.));
- else if(i==10) value=earth_air(vec3(.5),0.,.8,0.,.03,false,vec4(0.));
- else if(i==11) value=earth_air(vec3(0.),1.,.8,0.,0.,true,vec4(0.));
- else if(i<15) value=earth_air(vec3(1.),0.,-.8,0.,AIR_SPLIT+float(i-13)*1e-7,false,vec4(0.));
- else if(i<18) value=earth_air(vec3(0.),0.,.8,0.,AIR_SPLIT+float(i-16)*1e-7,false,vec4(0.));
- else if(i==18) value=earth_air(vec3(0.),0.,-.02,.95,.0005,false,vec4(0.));
- else if(i==19) value=earth_air(vec3(0.),0.,-.01,-.95,.0005,false,vec4(0.));
+ } else if(i==8) value=earth_air(vec3(0.),0.,.8,0.,.002,false,vec4(0.),0.);
+ else if(i==9) value=earth_air(vec3(0.),0.,-.8,0.,.002,false,vec4(0.),0.);
+ else if(i==10) value=earth_air(vec3(.5),0.,.8,0.,.03,false,vec4(0.),0.);
+ else if(i==11) value=earth_air(vec3(0.),1.,.8,0.,0.,true,vec4(0.),0.);
+ else if(i<15) value=earth_air(vec3(1.),0.,-.8,0.,AIR_SPLIT+float(i-13)*1e-7,false,vec4(0.),0.);
+ else if(i<18) value=earth_air(vec3(0.),0.,.8,0.,AIR_SPLIT+float(i-16)*1e-7,false,vec4(0.),0.);
+ else if(i==18) value=earth_air(vec3(0.),0.,-.02,.95,.0005,false,vec4(0.),0.);
+ else if(i==19) value=earth_air(vec3(0.),0.,-.01,-.95,.0005,false,vec4(0.),0.);
  else if(i<24) {
     vec3 emitter=vec3(i%2==0?0.:.5);
-    value=earth_air(emitter,.12,.8,0.,0.,true,i<22?vec4(emitter,1.):vec4(0.));
- } else {
+    value=earth_air(emitter,.12,.8,0.,0.,true,i<22?vec4(emitter,1.):vec4(0.),0.);
+ } else if(i<26) {
     // A bright background star behind the unlit edge of a thick deck.
     vec4 deck=cloud_limb(vec3(1.,0.,0.),vec3(0.,0.,1.),vec3(-1.,0.,0.),
                          vec4(0.,1.,0.,1.),.0019,.00014);
-    value=earth_air(vec3(1.),0.,-1.,0.,.0019,false,i==24?vec4(0.):deck);
+    value=earth_air(vec3(1.),0.,-1.,0.,.0019,false,i==24?vec4(0.):deck,0.);
+ } else if(i<31) {
+    // R, G and B encode the upper, middle and lower cloud strata.
+    float column=i==26?0.:i==27?.3:i==28?1.:3.08;
+    float beam=i==29?0.:i==30?.7:1.;
+    value=.5*cloud_sources(column,beam);
+ } else if(i<33) {
+    air_sources(1.,1.,0.,0.,1.,air_phase(0.),0.,low,high);
+    value=i==31?low*16.:high;
+ } else {
+    value=earth_air(vec3(0.),.6,.8,0.,0.,true,vec4(0.),i==33?0.:1.)*4.;
  }
  frag_color=vec4(value,1.);
 }
@@ -936,12 +946,37 @@ void main() {
  disable(0x0C11)
  change_layers(Image.new('RGBA',(1,1),(255,128,128,255)))
  unif1i(loc(atm_program,b'cloud_map'),1)
- probe_count=26
+ probe_count=35
  gl('glViewport',None,[I,I,I,I])(0,0,probe_count,1);gl('glDrawArrays',None,[U,I,I])(4,0,3)
  pixels=(C.c_ubyte*(4*probe_count))();read(0,0,probe_count,1,0x1908,0x1401,pixels)
  air=[list(pixels[4*i:4*i+3]) for i in range(probe_count)]
  change_layers(clouds)
- assert air[24][0]>35 and max(air[25])<=1,('night cloud extinction',air[24:])
+ assert air[24][0]>35 and max(air[25])<=1,('night cloud extinction',air[24:26])
+ # Walk both directions from each midpoint and accumulate 32 orders
+ # independently of the shader's closed-form three-layer solution.
+ def cloud_orders(column,beam):
+  half=math.exp(-math.sqrt(3)*.33*column/6)
+  source=[1.,beam,beam**2]
+  total=source.copy()
+  for _ in range(32):
+   scattered=[]
+   for i in range(3):
+    incident=0.
+    for sign in (-1,1):
+     incident+=source[i]*(1-half)
+     through=half
+     for j in range(i+sign,3 if sign>0 else -1,sign):
+      incident+=source[j]*through*(1-half**2)
+      through*=half**2
+    scattered.append(.96*.5*incident)
+   source=scattered
+   total=[a+b for a,b in zip(total,source)]
+  return total
+ for i,(column,beam) in enumerate([(0,1),(.3,1),(1,1),(3.08,0),(3.08,.7)],26):
+  for got,want in zip(air[i],cloud_orders(column,beam)):
+   assert abs(got-127.5*want)<1.1,('cloud transport',i,air[i],want)
+ assert air[29][2]>10 and air[29][2]<air[29][1]<air[29][0],('cloud diffuse penetration',air[29])
+ assert air[33][2]>air[34][2]+5,('missing lower air shadow',air[33:35])
  def multiple_orders(low,high,tau,scatter):
   # At each midpoint integrate both outgoing directions through the
   # remaining half slab, then the entire neighbouring slab if present.
@@ -976,6 +1011,11 @@ void main() {
    diffuse=multiple_orders(*beams,tau,scatter)
    for beam,bounce in zip(beams,diffuse):
     expected.append((beam*(.75*r+.0081*mie)+scatter*bounce)/tau)
+  # Removing the lower direct beam still leaves light from above.
+  upper=sunlight(1,.125,tau)
+  dl,dh=multiple_orders(0.,upper,tau,scatter)
+  assert abs(air[31][c]-255*16*dl*scatter/tau)<1.3,('diffuse light in shadow',air[31])
+  assert abs(air[32][c]-255*(upper*(.75*r+.0081*mie)+scatter*dh)/tau)<1.3,('shadowed air',air[32])
   expected[6]*=1024
   expected[7]*=32
   for i,v in enumerate(expected):
@@ -1000,7 +1040,8 @@ void main() {
  gl('glDeleteProgram',None,[U])(atm_program);gl('glDeleteShader',None,[U])(atm_fragment)
  gl('glUseProgram',None,[U])(prog)
  results[kind]['atmosphere']={'multiple':air[:4],'day':air[4:6],'twilight_scaled':air[6:8],
-   'limb_shadow_vacuum_nadir':air[8:12],'layer_boundary':air[12:18],'sunset':air[18:20],'cloud_air_order':air[20:24],'night_cloud_extinction':air[24:]}
+   'limb_shadow_vacuum_nadir':air[8:12],'layer_boundary':air[12:18],'sunset':air[18:20],'cloud_air_order':air[20:24],'night_cloud_extinction':air[24:26],
+   'cloud_multiple_half':air[26:31],'shadowed_sources':air[31:33],'air_shadow':air[33:35]}
  # A smooth longitude pattern must remain sharp where atan wraps. This probe
  # executes the production analytic function on both sides of the seam and at
  # high north/south latitudes; an implicit derivative selects the wrong mip.

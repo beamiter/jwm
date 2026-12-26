@@ -211,13 +211,14 @@ vec3 earth_clouds(vec3 direction,vec3 direction_dx,vec3 direction_dy){
 
 vec3 earth_layers(vec3 color,vec3 encoded,vec3 point,vec3 normal,vec3 light,
                   vec3 ray,vec3 ray_dx,vec3 ray_dy,vec3 direction_dx,vec3 direction_dy,
-                  out vec4 upper_cloud){
+                  out vec4 upper_cloud,out float cloud_shadow){
  upper_cloud=vec4(0.);
+ cloud_shadow=0.;
  vec3 c=center(3),direction=normalize(point-c);
  float footprint=max(length(direction_dx),length(direction_dy));
  float nl=max(dot(normal,light),0.);
  if(nl>0.){
-  float cloud_shadow=earth_cloud_shadow(direction,light,direction_dx,direction_dy);
+  cloud_shadow=earth_cloud_shadow(direction,light,direction_dx,direction_dy);
   color*=1.-.56*cloud_shadow;
   // The bundled Blue Marble map supplies an approximate ocean mask through
   // blue chroma; it is not a separate measured land/water classification map.
@@ -250,7 +251,7 @@ void atmosphere_parameters(int body,out float extent,out float scale_height,
  if(body==7){tint=vec3(.48,.76,.82);}
 }
 
-vec3 aerial_perspective(vec3 color,vec3 ray,float visible_depth,float angular_pixel,int candidates,vec4 upper_cloud){
+vec3 aerial_perspective(vec3 color,vec3 ray,float visible_depth,float angular_pixel,int candidates,vec4 upper_cloud,float cloud_shadow){
  // Pick the nearest visible atmospheric envelope before doing any integration.
  // Each pixel pays at most SIX steps, including multi-body overview pixels.
  int atmosphere_body=-1;float first=1e5,last=0.;
@@ -282,7 +283,7 @@ vec3 aerial_perspective(vec3 color,vec3 ray,float visible_depth,float angular_pi
    upper_cloud=cloud_limb(n,-ray,light,vec4(body_axis(3),-1.),altitude,
                           angular_pixel*max(0.,-dot(ray,eye)));
   }
-  return earth_air(color,z,dot(n,light),dot(ray,light),altitude,ground,upper_cloud);
+  return earth_air(color,z,dot(n,light),dot(ray,light),altitude,ground,upper_cloud,ground?cloud_shadow:0.);
  }
  float extent,height;vec3 beta,tint;
  atmosphere_parameters(body,extent,height,beta,tint);
@@ -420,6 +421,7 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
  // The center sample is discarded for antialiased pixels; skip its material work.
  if(classify&&needs_aa)return vec3(0);
  vec4 upper_cloud=vec4(0.);
+ float cloud_shadow=0.;
  vec3 color=body<0?stars(ray,ray_dx,ray_dy):vec3(0);
  // Each ellipse uses the same date-derived plane, apsides and display scale
  // as its planet. This avoids circular guides beneath inclined true positions.
@@ -483,14 +485,14 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
    vec3 albedo=material(body,direction,direction_dx,direction_dy);
    float ambient=scientific_mode!=0?.0012:.018;
    color=solar_linear(albedo)*(ambient+1.40*diffuse*ring_shadow);
-   if(body==3)color=earth_layers(color,albedo,p,n,light,ray,ray_dx,ray_dy,direction_dx,direction_dy,upper_cloud);
+   if(body==3)color=earth_layers(color,albedo,p,n,light,ray,ray_dx,ray_dy,direction_dx,direction_dy,upper_cloud,cloud_shadow);
   }
  }
  if(focus_enabled==0||focused_body==0){
   color+=solar_corona(camera_eye,ray,center(0),radius[0],nearest,angular_pixel,scientific_mode!=0);
   color+=solar_imaging_glow(camera_eye,ray,center(0),radius[0],nearest,angular_pixel,scientific_mode!=0);
  }
- color=aerial_perspective(color,ray,nearest,angular_pixel,candidates,upper_cloud);
+ color=aerial_perspective(color,ray,nearest,angular_pixel,candidates,upper_cloud,cloud_shadow);
  // The same radial optical-depth model transmits the background and shadows
  // Saturn. Reflection and transmission differ on the lit and unlit ring faces.
  if(ring_t<nearest){

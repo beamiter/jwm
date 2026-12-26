@@ -800,6 +800,19 @@ Overview and transitions do not use that occlusion shortcut. Shader/image
 failures stop animation and preserve static wallpaper until config changes.
 Daily static selection continues in the background and is restored on disable.
 
+Astronomy waits for power and a visible view before requesting the shared
+sky map. Earth and Moon each wait for their own first visible view. For
+example, if a fullscreen app covers the Moon at startup, JWM can load Earth
+and its cloud and night layers without opening the lunar maps. Revealing the
+Moon starts its load and checks its configured path. Covering a view again
+preserves its pending requests and loaded textures.
+
+JWM checks each visible part of a shared canvas when deciding whether
+sky rotation needs animation frames. For example, if a magnified globe
+fills the middle screen and apps cover both outer screens, the hidden sky
+adds no animation ticks. A fixed Mars can then stay still once its textures
+have loaded. Earth and Moon retain their one-second lighting updates.
+
 With several outputs, JWM can reuse individual regions of the Astronomy
 frame cache. For example, a rotating Earth can update while a stationary
 Milky Way on a second display keeps its previous pixels. This saves the

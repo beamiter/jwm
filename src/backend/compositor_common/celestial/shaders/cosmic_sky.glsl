@@ -424,9 +424,15 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
     float middle=nebula_noise(warp*10.7+seed.zxy);
     float fine=nebula_noise(warp*32.3+seed.yzx+(middle-0.5)*vec3(-1.8,2.1,1.75));
     float turbulence=0.55*coarse+0.30*middle+0.15*fine-0.5;
-    float filaments=nebula_ridge((middle+0.29*fine-0.64)*11.5);
     float r2=dot(q,q);
     float boundary=1.0-smoothstep(0.53,NEBULA_RADIUS_SQUARED,r2);
+    if (target<4 || target==6 || target==10) {
+        boundary*=1.0-smoothstep(0.22,0.96,r2+1.09*turbulence+0.21*warp.y);
+    }
+    // The turbulent edge depends only on the common noise. Skip the
+    // target-specific field evaluation outside it, including the pillars.
+    if (boundary<=0.0) return vec4(0.0);
+    float filaments=nebula_ridge((middle+0.29*fine-0.64)*11.5);
     float gas,dust,ionization;
 
     if (target==4 || target==5) {
@@ -551,9 +557,6 @@ vec4 cosmic_nebula_field(vec3 q, int target) {
             if (target==0) gas+=1.5*ionization*ionization*ionization;
         }
     }
-    if (target<4 || target==6 || target==10) {
-        boundary*=1.0-smoothstep(0.22,0.96,r2+1.09*turbulence+0.21*warp.y);
-    }
     return vec4(gas*boundary,dust*boundary,ionization,filaments);
 }
 
@@ -614,6 +617,22 @@ vec3 cosmic_nebula_palette(int target, vec2 uv) {
     return linear/(0.025+luminance)*0.16;
 }
 
+// Single scattering of the cluster light by interstellar dust.
+// Approximate its finite extent by softening the forward lobe near the
+// source. Distances and directions use the same model as the gas light.
+const vec3 DUST_CROSS_SECTION=vec3(2.25,3.3,4.7);
+vec3 nebula_reflection(float dust, float axial, float excitation) {
+    // Light arrives along sample minus cluster, then leaves along -ray.
+    float cosine=clamp(-axial*sqrt(18.0*excitation),-1.0,1.0);
+    // Henyey-Greenstein, g = 0.52, relative to an isotropic source.
+    float q=1.2704-1.04*cosine;
+    float phase=0.7296*inversesqrt(q*q*q);
+    // Estimate shielding over a short path in the local dust. Deep
+    // columns can extinguish light without becoming bright emitters.
+    vec3 shield=exp(-0.16*dust*DUST_CROSS_SECTION);
+    return DUST_CROSS_SECTION*vec3(0.30,0.39,0.54)*(dust*shield*phase*excitation);
+}
+
 // Integrate a soft ellipsoidal volume with independent gas emission and dust
 // extinction. Stable, ray-aligned steps need no frame-dependent jitter, so the
 // wallpaper rests without grain flicker when the pointer stops moving.
@@ -657,7 +676,8 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
     // Expand 1 + 18 * |from_light + offset * direction|^2 once per ray,
     // leaving just a quadratic per sample for softened inverse-square light.
     vec3 from_light=closest-light_centre;
-    vec2 falloff=vec2(1.0+18.0*dot(from_light,from_light),36.0*dot(from_light,direction));
+    float axial=dot(from_light,direction);
+    vec2 falloff=vec2(1.0+18.0*dot(from_light,from_light),36.0*axial);
     // Keep the sampling lattice centred at closest approach, including
     // grazing chords. Moving the first sample with the sphere's edge would
     // sweep rings through thin shock fronts as the camera turns.
@@ -692,14 +712,24 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
         float step_size=span*length_scale;
         vec3 q=closest+direction*offset;
         vec4 field=cosmic_nebula_field(q,target);
+        // A hollow cell can still contain a star. Its contribution uses
+        // only the transmission accumulated in front of this cell.
+        float depth=(closest_t+offset)*length_scale;
+        if (field.x==0.0 && field.y==0.0) {
+            if (deep_sky_mapped && embedded_sources)
+                emission+=transmission*nebula_stars(q,extent,ray,step_size,depth,
+                                                     angular_pixel,vec3(0.0),target);
+            continue;
+        }
         // Neutral absorption by the gas plus stronger blue extinction
         // by the dust. These broad-band coefficients are display estimates.
-        vec3 extinction=field.x*1.6+field.y*vec3(2.25,3.3,4.7);
+        vec3 extinction=field.x*1.6+field.y*DUST_CROSS_SECTION;
         vec3 through=exp(-extinction*step_size);
         vec3 tint=mix(warm,cool,smoothstep(0.15,0.82,field.z));
         tint=mix(tint,middle,field.w*0.23);
-        // Blue light from embedded young stars scatters off the gas, while
-        // colder foreground dust absorbs it independently of source colour.
+        // Diffuse light from the young cluster also reaches a thin
+        // dust lane without any glowing gas in that cell.
+        vec3 reflection=vec3(0.0);
         vec3 illumination=vec3(1.07)+field.z*vec3(1.35,2.00,2.95);
         if (target==4 || target==5) {
             tint=mix(cool,warm,smoothstep(0.04,0.55,field.z));
@@ -707,16 +737,17 @@ vec3 nebula_march(vec3 origin, vec3 ray, int target, vec3 background, bool embed
             if (deep_sky_mapped) tint+=vec3(0.15,0.013,0.042)*smoothstep(0.34,1.0,field.w);
         } else {
             float excitation=1.0/(falloff.x+offset*(falloff.y+18.0*offset));
+            if (deep_sky_mapped && field.y>0.0)
+                reflection=nebula_reflection(field.y,axial+offset,excitation);
             illumination*=vec3(0.58,0.63,0.73)+excitation*vec3(3.7,3.9,4.5);
         }
         // Bound filament contrast while retaining a smooth background glow.
         illumination*=0.49+field.w*((target==4 || target==5) ? 0.96 : 1.86);
         // Integrate uniform emission within the cell with the same
         // wavelength-dependent extinction as the sources behind it.
-        vec3 albedo=field.x/max(extinction,vec3(0.0001));
-        vec3 light=tint*illumination*(albedo*(1.0-through)*6.1);
+        vec3 source=tint*illumination*(6.1*field.x)+reflection;
+        vec3 light=source*((1.0-through)/max(extinction,vec3(0.0001)));
         if (deep_sky_mapped && embedded_sources) {
-            float depth=(closest_t+offset)*length_scale;
             light+=nebula_stars(q,extent,ray,step_size,depth,angular_pixel,extinction,target);
         }
         emission+=transmission*light;

@@ -276,7 +276,9 @@ separately before searching for the nearest ridge.
 At low solar elevations the shader looks toward the Sun along a great circle.
 It samples up to five points at increasing distances, accounting for the
 curvature of the reference sphere. A ridge above this estimated line of sight
-attenuates the direct light. Narrow ridges or distant peaks can be missed.
+attenuates the direct light. The renderer skips the horizon search when
+the slope receives no direct light or the pixel footprint has already
+suppressed terrain shadows. Narrow ridges or distant peaks can be missed.
 
 The orthographic camera ray intersects a radially displaced surface.
 Away from the limb, the renderer projects onto the local height shell
@@ -353,6 +355,16 @@ illuminated cloud face. The estimate wraps at the longitude seam and
 fades near the poles as meridians converge. The layer has no measured
 vertical profile, live weather or simulated wind.
 
+Sunlit clouds have a forward scattering lobe and a diffuse component.
+The latter uses three equal optical intervals in a local column. A
+two-stream model exchanges light between their midpoints, including
+transmission across the middle interval. A closed-form solution sums
+successive exchanges without tracing extra rays. The assumed diffuse
+albedo (0.96) and reduced optical depth (0.33 times the column) approximate
+droplet scattering. The three viewing samples still use their individual
+densities for extinction. The model does not resolve individual droplets
+or lateral diffusion between cloud banks.
+
 A blue-colour mask inferred from the surface image limits GGX ocean
 reflection. The mask and roughness are estimates. The
 [2016 Black Marble grayscale composite](../assets/astronomy/README.md#earth-at-night)
@@ -374,6 +386,11 @@ attenuates its sunlit face. A ray that misses the ground can graze the
 deck up to 14 km above the surface. Within that narrow rim one sample
 estimates extinction and lighting for the near side of the shell.
 Even when the Sun is below the horizon, dense clouds can hide stars.
+
+The estimated ground shadow also reduces the direct beam in the lower
+air layer. Diffuse light from the upper layer can still enter the shadow.
+Near the horizon, the ground and air can see different cloud columns.
+This approximation fades out at grazing solar or viewing angles.
 
 The first scattering event uses Rayleigh and Henyey–Greenstein phase
 functions. Subsequent scattering exchanges light between the two layers.
