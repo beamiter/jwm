@@ -58,6 +58,13 @@ impl HeaderFont {
 }
 
 impl TextMeasurer for &HeaderFont {
+    fn last_text_boundary(&self, text: &str) -> Option<usize> {
+        use unicode_segmentation::UnicodeSegmentation;
+        text.grapheme_indices(true)
+            .next_back()
+            .map(|(index, _)| index)
+    }
+
     fn measure(&self, text: &str, size: f32) -> xbar_core::presentation::Size {
         METRICS.with(|metrics| {
             let mut metrics = metrics.borrow_mut();
@@ -217,7 +224,7 @@ pub fn view(state: &mut XilemBar) -> Box<xilem::AnyWidgetView<XilemBar>> {
         adapt_header_theme(&mut scene, &view, theme, state.auto_theme, alpha);
     }
     if let Some(summary) = state.agent_summary {
-        scene.add_agent_summary(summary, view.theme);
+        scene.add_measured_agent_summary(summary, view.theme, &font);
     }
     let hits = scene.hits.clone();
     let bounds = xbar_core::presentation::Rect::from_size(viewport);
@@ -536,6 +543,16 @@ mod tests {
             );
             assert_eq!(missing.measure(text, 14.0), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn title_truncation_keeps_combining_marks_flags_and_joined_emoji_intact() {
+        let font = &HeaderFont::new("Sans");
+        for grapheme in ["中", "e\u{301}", "نَ", "🇨🇳", "👩‍💻"] {
+            let title = format!("项目{grapheme}");
+            assert_eq!(font.last_text_boundary(&title), Some("项目".len()));
+        }
+        assert_eq!(font.last_text_boundary(""), None);
     }
 
     #[test]

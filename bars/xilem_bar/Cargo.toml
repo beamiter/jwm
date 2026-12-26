@@ -12,6 +12,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 log = "0.4"
 anyhow = "1"
 futures-lite = "2"
+unicode-segmentation = "1"
 raw-window-handle = "0.6"
 # The alpha probe must use the same WGPU API/backend selection as Masonry.
 wgpu = "28"

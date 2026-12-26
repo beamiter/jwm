@@ -1274,6 +1274,47 @@ impl PresentationConfig {
 /// Text metrics supplied by the active renderer/font stack.
 pub trait TextMeasurer {
     fn measure(&self, text: &str, size: f32) -> Size;
+
+    /// Start of the last text unit that can be removed when ellipsizing.
+    /// Renderers with grapheme segmentation can keep multi-codepoint glyphs intact.
+    fn last_text_boundary(&self, text: &str) -> Option<usize> {
+        text.char_indices().next_back().map(|(index, _)| index)
+    }
+}
+
+/// Shared by the layout pass and overlays that reuse an already measured slot.
+pub(crate) fn fit_text(
+    measurer: &impl TextMeasurer,
+    text: &str,
+    available: f32,
+    size: f32,
+) -> String {
+    if !available.is_finite() || available <= 0.0 {
+        return String::new();
+    }
+    // Intersecting a reserved cell and subtracting its padding can lose a
+    // few f32 ULPs. Use the same subpixel tolerance as slot_capacity for
+    // all fit decisions, without changing the clip or hit geometry.
+    let available = available + 0.001;
+    if measurer.measure(text, size).width <= available {
+        return text.to_owned();
+    }
+    if measurer.measure("…", size).width > available {
+        return String::new();
+    }
+    let mut candidate = text.to_owned();
+    while let Some(end) = measurer.last_text_boundary(&candidate) {
+        if end >= candidate.len() || !candidate.is_char_boundary(end) {
+            break;
+        }
+        candidate.truncate(end);
+        candidate.push('…');
+        if measurer.measure(&candidate, size).width <= available {
+            return candidate;
+        }
+        candidate.pop();
+    }
+    "…".into()
 }
 
 /// Deterministic fallback useful for headless operation and tests.
@@ -3092,31 +3133,8 @@ impl<M: TextMeasurer> LayoutPass<'_, M> {
     }
 
     fn fit_text_sized(&self, text: &str, available: f32, outer_padding: f32, size: f32) -> String {
-        let available = (available - 2.0 * finite_non_negative(outer_padding)).max(0.0);
-        if available <= 0.0 {
-            return String::new();
-        }
-        // Intersecting a reserved cell and subtracting its padding can lose a
-        // few f32 ULPs. Use the same subpixel tolerance as slot_capacity for
-        // all fit decisions, without changing the clip or hit geometry.
-        let available = available + 0.001;
-        if self.measurer.measure(text, size).width <= available {
-            return text.to_owned();
-        }
-        let ellipsis = "…";
-        if self.measurer.measure(ellipsis, size).width > available {
-            return String::new();
-        }
-        let mut chars: Vec<char> = text.chars().collect();
-        while !chars.is_empty() {
-            chars.pop();
-            let mut candidate: String = chars.iter().collect();
-            candidate.push('…');
-            if self.measurer.measure(&candidate, size).width <= available {
-                return candidate;
-            }
-        }
-        ellipsis.to_owned()
+        let available = available - 2.0 * finite_non_negative(outer_padding);
+        fit_text(self.measurer, text, available, size)
     }
 
     fn push_network_text(
@@ -5073,6 +5091,22 @@ mod tests {
                 ),
                 Some(UserAction::VolumeUp)
             );
+        }
+    }
+
+    #[test]
+    fn invalid_text_boundaries_fall_back_without_splitting_or_looping() {
+        struct Invalid(usize);
+        impl TextMeasurer for Invalid {
+            fn measure(&self, text: &str, size: f32) -> Size {
+                Size::new(text.chars().count() as f32, size)
+            }
+            fn last_text_boundary(&self, _: &str) -> Option<usize> {
+                Some(self.0)
+            }
+        }
+        for end in [1, "中文".len(), usize::MAX] {
+            assert_eq!(fit_text(&Invalid(end), "中文", 1.0, 14.0), "…");
         }
     }
 
