@@ -14,6 +14,9 @@ monorepo use independent Semantic Versions.
 
 ### Desktop performance
 
+- Live window search now classifies each word once per edit. Mixed Chinese
+  and ASCII terms such as `标题：销售报告A` can skip case conversion on
+  matching titles. Accented searches skip fields that cannot contain a match.
 - Live window pickers can match short ASCII or Chinese terms without
   allocating lowercase copies of each window title, class and instance.
 - Window searches skip unused fields. In the grouped **Alt+Tab** view,
@@ -25,6 +28,11 @@ monorepo use independent Semantic Versions.
 
 ### Clipboard history
 
+- Exclude fields with `-` or `－`. Try `type:text -type:link -is:multiline`
+  to collect single-line text without standalone links. The picker reuses
+  link and multiline checks across edits.
+- After **Ctrl+A**, use **Ctrl+R** to reverse the entire selection before
+  copying. Hidden marks stay included and the separator stays in place.
 - In **Ctrl+Alt+V**, filter the list and press **Ctrl+A** to mark every
   matching text entry. Existing marks keep their order. Press **Enter**
   to copy the combined selection.
@@ -89,6 +97,8 @@ monorepo use independent Semantic Versions.
 
 ### Files
 
+- In the tab list and directory history, use **Alt+Home** or **Alt+End**
+  to jump to the first or last match without moving the filter caret.
 - In the tab list (**Ctrl+Shift+L**) and directory history (**Alt+Down**),
   press **Page Up** or **Page Down** to move through matches by one screen
   while keeping the filter focused.
@@ -417,6 +427,9 @@ the LAN. **Application protocol 5: update `jwm-remote` on both machines.**
 
 ### Shared desktop sidebars and the Xilem default
 
+- The Xilem header measures the Agent summary and window title together.
+  Narrow headers prioritize waiting sessions. Shortened titles keep
+  combining marks and joined emoji together.
 - The Xilem header falls back to a system font if the configured face is
   missing. Workspace numbers stay visible at fractional font sizes.
 - With automatic Glass or Glass Dark inheritance, a transparent Xilem header
