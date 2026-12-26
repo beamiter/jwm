@@ -322,6 +322,23 @@ mv "$HOME/args.tmp" "$HOME/args"
     wait(lambda: not panel(), "reapply repeated deletion")
     wait(lambda: selection_owned("Draft for review"), "copy the restored match")
 
+    if clusters:
+        original_spelling = "Café\n\t字"
+        FIXTURE.command(ipc, "clipboard_record", {"text": original_spelling})
+        # A newer copy lacks the accent. An incomplete key sequence must
+        # not make the test pass by matching a prefix of either entry.
+        FIXTURE.command(ipc, "clipboard_record", {"text": "Cafe 字"})
+        key("ctrl+alt+v")
+        wait(lambda: panel() == "clipboard_picker", "Unicode clipboard search")
+        type_text("caf")
+        for ch in "e\u0301":
+            key(codes[ch])
+        key("space")
+        key(codes["字"])
+        key("Return")
+        wait(lambda: not panel(), "match equivalent Unicode spellings")
+        wait(lambda: selection_owned(original_spelling), "copy original spelling and whitespace")
+
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
         client.connect(str(ipc))
