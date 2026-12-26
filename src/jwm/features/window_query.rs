@@ -24,11 +24,15 @@ impl WindowTerm<'_> {
     /// Both the query and the window fields are already case folded. Keep
     /// the three fields separate so a phrase cannot straddle two of them.
     pub(super) fn matches_text(&self, fields: &[String; 3]) -> bool {
+        self.matches_field(|index| fields[index].contains(self.value))
+    }
+
+    fn matches_field(&self, mut contains: impl FnMut(usize) -> bool) -> bool {
         let found = match self.field {
-            None => fields.iter().any(|s| s.contains(self.value)),
-            Some(WindowField::Title) => fields[0].contains(self.value),
-            Some(WindowField::Class) => fields[1].contains(self.value),
-            Some(WindowField::Instance) => fields[2].contains(self.value),
+            None => (0..3).any(contains),
+            Some(WindowField::Title) => contains(0),
+            Some(WindowField::Class) => contains(1),
+            Some(WindowField::Instance) => contains(2),
             _ => return false, // Location predicates belong to the launcher.
         };
         found != self.excluded
@@ -107,8 +111,20 @@ impl<'a> TextFilter<'a> {
         if terms.is_empty() {
             return true;
         }
-        let fields = [name, class, instance].map(str::to_lowercase);
-        terms.iter().all(|term| term.matches_text(&fields))
+        // A class-only filter should never lowercase a long document title.
+        // Cache each field only for this live candidate so edits to a window
+        // take effect on the next search or release.
+        let fields = [name, class, instance];
+        let mut folded = [None, None, None];
+        terms.iter().all(|term| {
+            term.matches_field(|index| {
+                let field = fields[index];
+                !field.is_empty()
+                    && folded[index]
+                        .get_or_insert_with(|| field.to_lowercase())
+                        .contains(term.value)
+            })
+        })
     }
 }
 
@@ -150,6 +166,33 @@ mod tests {
         assert!(!check("实例：Editor"));
         assert!(!check("-office"));
         assert!(!check("-is:minimized"));
+    }
+
+    #[test]
+    fn live_fields_follow_updates_and_match_pre_folded_fields() {
+        for query in [
+            "title:ος -title:草稿",
+            "类名：editor －实例：home",
+            "报告 editor -草稿",
+            "-class:browser",
+            "-tag:2",
+        ] {
+            let filter = TextFilter::parse(query);
+            let terms = window_terms(query).unwrap();
+            for fields @ [name, class, instance] in [
+                ["ΟΣ 报告", "Editor", "work"],
+                ["ΟΣ 报告 草稿", "Editor", "Home"],
+                ["Editor", "Browser", "报告"],
+                ["", "", ""],
+            ] {
+                let folded = fields.map(str::to_lowercase);
+                assert_eq!(
+                    filter.matches(name, class, instance),
+                    terms.iter().all(|term| term.matches_text(&folded)),
+                    "{query} on {fields:?}",
+                );
+            }
+        }
     }
 
     #[test]
