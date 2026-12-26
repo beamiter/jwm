@@ -1,5 +1,5 @@
 use crate::{Cancellation, FileEntry, FileKind, ListError};
-use std::{cmp::Ordering, collections::BinaryHeap, ffi::OsStr, time::SystemTime, vec::IntoIter};
+use std::{cmp::Ordering, collections::BinaryHeap, ffi::OsStr, time::SystemTime};
 
 /// Presentation order for a completed directory snapshot. Every order retains
 /// directories before other entries and uses native filename bytes for ties.
@@ -76,34 +76,36 @@ fn known_first<T: Ord>(left: Option<T>, right: Option<T>, descending: bool) -> O
     }
 }
 
-struct Head {
-    entry: FileEntry,
-    run: usize,
+// A nonempty suffix of a sorted run. Its position in the input also
+// breaks ties between runs in their original order.
+struct Head<'a> {
+    run: &'a [FileEntry],
+    position: usize,
     order: DirectoryOrder,
 }
 
-impl Ord for Head {
+impl Ord for Head<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.order
-            .compare(&self.entry, &other.entry)
-            .then(self.run.cmp(&other.run))
+            .compare(&self.run[0], &other.run[0])
+            .then(self.position.cmp(&other.position))
             .reverse()
     }
 }
 
-impl PartialOrd for Head {
+impl PartialOrd for Head<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for Head {
+impl PartialEq for Head<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for Head {}
+impl Eq for Head<'_> {}
 
 /// Sort on the scan worker in bounded runs. Cancellation is checked between
 /// sort runs and merged entries, including when the provider ignores it.
@@ -120,33 +122,48 @@ pub(crate) fn sort_entries(
         cancel.check()?;
         return Ok(entries);
     }
-    let mut source = entries.into_iter();
-    let mut runs: Vec<IntoIter<FileEntry>> = Vec::with_capacity(count.div_ceil(RUN));
-    loop {
-        let mut run: Vec<_> = source.by_ref().take(RUN).collect();
-        if run.is_empty() {
-            break;
-        }
+    let mut ready = BinaryHeap::with_capacity(count.div_ceil(RUN));
+    for (index, run) in entries.chunks_mut(RUN).enumerate() {
         cancel.check()?;
         run.sort_unstable_by(|left, right| order.compare(left, right));
-        runs.push(run.into_iter());
+        ready.push(Head {
+            run,
+            position: index * RUN,
+            order,
+        });
     }
-    let mut ready = BinaryHeap::with_capacity(runs.len());
-    for (run, entries) in runs.iter_mut().enumerate() {
-        if let Some(entry) = entries.next() {
-            ready.push(Head { entry, run, order });
-        }
-    }
-    let mut sorted = Vec::with_capacity(count);
-    while let Some(Head { entry, run, .. }) = ready.pop() {
+
+    // Merge positions, not whole FileEntry values. The heap borrows each
+    // sorted run and only its root changes when a successor is available.
+    let mut destinations = vec![0; count];
+    for target in 0..count {
         cancel.check()?;
-        sorted.push(entry);
-        if let Some(entry) = runs[run].next() {
-            ready.push(Head { entry, run, order });
+        let mut head = ready.peek_mut().expect("one head per unfinished run");
+        destinations[head.position] = target;
+        if head.run.len() > 1 {
+            head.run = &head.run[1..];
+            head.position += 1;
+        } else {
+            std::collections::binary_heap::PeekMut::pop(head);
         }
     }
+
+    // Move each entry together with its destination. Every swap puts one
+    // entry in its final slot, even for a cycle spanning the entire list.
+    for i in 0..count {
+        cancel.check()?;
+        while destinations[i] != i {
+            cancel.check()?;
+            let j = destinations[i];
+            entries.swap(i, j);
+            destinations.swap(i, j);
+        }
+    }
+    // Keep the compact snapshot previously provided by the output buffer.
+    drop(destinations);
+    entries.shrink_to_fit();
     cancel.check()?;
-    Ok(sorted)
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -270,6 +287,46 @@ mod tests {
                 expected,
                 "{order:?}"
             );
+        }
+    }
+
+    #[test]
+    fn uneven_runs_match_a_whole_sort_for_all_orders_and_reuse_the_row_buffer() {
+        use std::os::unix::ffi::OsStringExt;
+        // Interleave groups, ties, missing metadata and a final one-row run.
+        let entries: Vec<_> = (0..4097u64)
+            .map(|i| {
+                let mut name = format!("{:05}", (i * 227) % 4097).into_bytes();
+                if i % 5 == 0 {
+                    name.insert(0, 0x80);
+                }
+                row(
+                    OsString::from_vec(name),
+                    if i % 11 == 0 {
+                        FileKind::Directory
+                    } else {
+                        FileKind::Regular
+                    },
+                    (i % 7 != 0).then_some(i % 13),
+                    (i % 3 != 0).then_some(i % 17),
+                )
+            })
+            .collect();
+        for order in [
+            DirectoryOrder::NameAscending,
+            DirectoryOrder::NameDescending,
+            DirectoryOrder::SizeAscending,
+            DirectoryOrder::SizeDescending,
+            DirectoryOrder::ModifiedAscending,
+            DirectoryOrder::ModifiedDescending,
+        ] {
+            let mut expected = entries.clone();
+            expected.sort_unstable_by(|left, right| order.compare(left, right));
+            let input = entries.clone().into_boxed_slice().into_vec();
+            let original = input.as_ptr();
+            let sorted = sort_entries(input, order, &Cancellation::default()).unwrap();
+            assert_eq!(sorted.as_ptr(), original);
+            assert_eq!(sorted, expected, "{order:?}");
         }
     }
 

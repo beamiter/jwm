@@ -10,6 +10,7 @@ use crate::{
 pub struct NameQuery {
     needle: String,
     conditions: Vec<Condition>,
+    requires_non_ascii: bool,
 }
 
 struct Condition {
@@ -21,9 +22,20 @@ impl NameQuery {
     pub const MAX_BYTES: usize = 1024;
 
     fn literal(text: &str) -> Self {
+        Self::new(text, Vec::new())
+    }
+
+    fn new(text: &str, conditions: Vec<Condition>) -> Self {
+        let needle = fold_display_query(text);
+        // Check positive terms after folding. For example, K folds to k.
+        let requires_non_ascii = !needle.is_ascii()
+            || conditions
+                .iter()
+                .any(|term| !term.excluded && !term.needle.is_ascii());
         Self {
-            needle: fold_display_query(text),
-            conditions: Vec::new(),
+            needle,
+            conditions,
+            requires_non_ascii,
         }
     }
 
@@ -75,13 +87,7 @@ impl NameQuery {
                 excluded: negative.is_some(),
             });
         }
-        Some((
-            anchor,
-            Self {
-                needle: fold_display_query(anchor),
-                conditions,
-            },
-        ))
+        Some((anchor, Self::new(anchor, conditions)))
     }
 
     pub fn has_conditions(&self) -> bool {
@@ -92,20 +98,24 @@ impl NameQuery {
     /// per condition, and all conditions share the same escaped spelling.
     pub fn matches_name(&self, name: &OsStr) -> bool {
         let bytes = name.as_encoded_bytes();
-        if self.needle.is_ascii() && is_plain_display_ascii(bytes) {
-            ascii_contains(bytes, self.needle.as_bytes())
+        if self.requires_non_ascii {
+            // Even escaped ASCII names only produce ASCII display text.
+            if bytes.is_ascii() {
+                return false;
+            }
+        } else if is_plain_display_ascii(bytes) {
+            return ascii_contains(bytes, self.needle.as_bytes())
                 && self
                     .conditions
                     .iter()
-                    .all(|term| ascii_contains(bytes, term.needle.as_bytes()) != term.excluded)
-        } else {
-            let label = display_native_name(name).to_lowercase();
-            display_contains(&label, &self.needle)
-                && self
-                    .conditions
-                    .iter()
-                    .all(|term| display_contains(&label, &term.needle) != term.excluded)
+                    .all(|term| ascii_contains(bytes, term.needle.as_bytes()) != term.excluded);
         }
+        let label = display_native_name(name).to_lowercase();
+        display_contains(&label, &self.needle)
+            && self
+                .conditions
+                .iter()
+                .all(|term| display_contains(&label, &term.needle) != term.excluded)
     }
 
     /// Returns indices in the same order as the snapshot. This never opens,
@@ -251,6 +261,34 @@ mod tests {
         assert!(!changed.refines(&broad));
         assert!(changed.matches_name(&entries[1].name));
         assert!(!broad.matches_name(&entries[1].name));
+    }
+
+    #[test]
+    fn only_required_non_ascii_terms_after_folding_rule_out_ascii_names() {
+        let entries = [
+            entry("BOOK.txt"),
+            entry("booK\\.TXT"),
+            entry("book-预算.txt"),
+            entry("book-草稿.txt"),
+            entry("booK.txt"),
+        ];
+        for (text, expected) in [
+            ("预算", &[2][..]),
+            ("ALL: book 预算", &[2][..]),
+            ("组合：预算 book", &[2][..]),
+            ("ALL: book -草稿", &[0, 1, 2, 4][..]),
+            ("ALL: booK .txt", &[0, 1, 2, 3, 4][..]),
+            ("ALL: .txt -K", &[][..]),
+        ] {
+            let (_, query) = NameQuery::parse_search(text).unwrap();
+            assert_eq!(
+                query
+                    .matching_rows(&entries, &Cancellation::default())
+                    .unwrap(),
+                expected,
+                "{text}"
+            );
+        }
     }
 
     #[test]
