@@ -200,10 +200,9 @@ hydra-style CI.
 
 ## Demo
 
-After hardware validation, replace nested/CI footage in `video-demo/` with a
-short **real DRM/KMS** capture that shows: cold start, Shell Hub audio switch,
-screenshot to clipboard, and a cube/expose transition — then link it from the
-README.
+After hardware validation, record a short **real DRM/KMS** session showing a
+cold start, a Shell Hub audio switch, a screenshot copied to the clipboard,
+and a cube/expose transition. Link the recording from the README.
 
 ## Optional native content suite
 

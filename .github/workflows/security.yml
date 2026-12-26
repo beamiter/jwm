@@ -11,8 +11,6 @@ on:
       - bars/tao_glow_bar/Cargo.lock
       - bars/tao_pixels_bar/Cargo.toml
       - bars/tao_pixels_bar/Cargo.lock
-      - video-demo/demo-client/Cargo.toml
-      - video-demo/demo-client/Cargo.lock
       - tests/glib_backport/Cargo.toml
       - tests/glib_backport/Cargo.lock
       - vendor/glib/**
@@ -27,8 +25,6 @@ on:
       - bars/tao_glow_bar/Cargo.lock
       - bars/tao_pixels_bar/Cargo.toml
       - bars/tao_pixels_bar/Cargo.lock
-      - video-demo/demo-client/Cargo.toml
-      - video-demo/demo-client/Cargo.lock
       - tests/glib_backport/Cargo.toml
       - tests/glib_backport/Cargo.lock
       - vendor/glib/**
@@ -98,21 +94,6 @@ jobs:
           fi
           exit 0
 
-      - name: Audit the video demo-client dependency graph
-        id: demo_audit
-        shell: bash
-        run: |
-          set +e
-          cargo audit --file video-demo/demo-client/Cargo.lock --json \
-            > cargo-audit-demo-client.json 2> cargo-audit-demo-client.stderr
-          status=$?
-          set -e
-          echo "status=$status" >> "$GITHUB_OUTPUT"
-          if [[ -s cargo-audit-demo-client.stderr ]]; then
-            cat cargo-audit-demo-client.stderr
-          fi
-          exit 0
-
       - name: Audit the release bar dependency graph
         id: bar_audit
         shell: bash
@@ -166,8 +147,6 @@ jobs:
           path: |
             cargo-audit-root.json
             cargo-audit-root.stderr
-            cargo-audit-demo-client.json
-            cargo-audit-demo-client.stderr
             cargo-audit-tao-pixels.json
             cargo-audit-tao-pixels.stderr
             cargo-audit-tao-glow.json
@@ -180,7 +159,6 @@ jobs:
       - name: Fail on vulnerable dependencies or audit errors
         if: >-
           steps.root_audit.outputs.status != '0' ||
-          steps.demo_audit.outputs.status != '0' ||
           steps.bar_audit.outputs.status != '0' ||
           steps.glow_bar_audit.outputs.status != '0' ||
           steps.glib_backport_audit.outputs.status != '0'

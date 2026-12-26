@@ -75,7 +75,6 @@ python3 scripts/test-release-install-failures.py
 python3 scripts/test-showcase-lifecycle.py
 python3 scripts/test-collector.py
 python3 scripts/test-installer-config.py
-PYTHONPATH=video-demo python3 -m unittest discover -s video-demo/tests -v
 cargo check --locked --all-targets
 cargo clippy --locked --lib --bins --tests --no-deps -- -D warnings
 cargo test --locked --lib --bins --tests

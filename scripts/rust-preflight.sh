@@ -6,7 +6,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 usage() {
     cat <<'HELP'
-Usage: scripts/rust-preflight.sh [all|fmt|root|msrv|profiles|portal|bridge|native-apps|demo-client|softbuffer|files]
+Usage: scripts/rust-preflight.sh [all|fmt|root|msrv|profiles|portal|bridge|native-apps|softbuffer|files]
        scripts/rust-preflight.sh profile NAME
        scripts/rust-preflight.sh profile-matrix
 
@@ -76,10 +76,6 @@ check_lane() {
                 --target-dir target/native-apps --all-targets -- -D warnings
             cargo +stable test --locked --manifest-path crates/jwm_tiff_region/Cargo.toml \
                 --target-dir target/native-apps ;;
-        demo-client)
-            cargo +stable fmt --manifest-path video-demo/demo-client/Cargo.toml --all -- --check
-            cargo +stable clippy --manifest-path video-demo/demo-client/Cargo.toml \
-                --all-targets --locked -- -D warnings ;;
         softbuffer)
             cargo +stable check --locked --manifest-path bars/tao_softbuffer_bar/Cargo.toml ;;
         files)
@@ -97,7 +93,7 @@ case "$lane" in
             if [[ $name == "${2:-}" ]]; then valid=true; fi
         done
         if [[ $# != 2 || $valid != true ]]; then usage >&2; exit 2; fi ;;
-    all|fmt|root|msrv|profiles|profile-matrix|portal|bridge|native-apps|demo-client|softbuffer|files)
+    all|fmt|root|msrv|profiles|profile-matrix|portal|bridge|native-apps|softbuffer|files)
         if (( $# > 1 )); then usage >&2; exit 2; fi ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -115,7 +111,7 @@ fi
 printf 'Rust preflight %s at %s\n' "$lane" "$sha"
 if [[ $lane != msrv && $lane != files ]]; then show_toolchain stable; fi
 if [[ $lane == all ]]; then
-    for lane in fmt root msrv profiles portal bridge native-apps demo-client softbuffer files; do
+    for lane in fmt root msrv profiles portal bridge native-apps softbuffer files; do
         check_lane "$lane"
     done
 else

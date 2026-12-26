@@ -32,7 +32,6 @@ REQUIRED = {
         "Portal (xdg-desktop-portal ScreenCast backend)": (),
         "Bridge and player (notifications, MPRIS and decoding)": (),
         "Standalone tao_softbuffer_bar": (),
-        "Video demo (Rust, Python, and shell)": (),
     },
     "file-workspace.yml": {
         "File Workspace stable Rustfmt and Clippy": ("Format and lint all Files manifests",),
