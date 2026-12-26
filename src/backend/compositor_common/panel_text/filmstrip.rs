@@ -1,7 +1,10 @@
 //! The same caption texture carries the shortcuts and the live size estimate
 //! on every compositor. Selection changes invalidate it, timer frames do not.
 use super::{Bitmap, surface::Surface, ui_theme};
-use crate::backend::{api::LayoutFilmstrip, compositor_common::layout_strip::StripGeometry};
+use crate::backend::{
+    api::{LayoutFilmstrip, LayoutStripButton},
+    compositor_common::layout_strip::StripGeometry,
+};
 
 fn short_name(label: &str) -> &str {
     match label {
@@ -57,7 +60,7 @@ pub(super) fn heading(
         buttons.into_iter().zip(pair).zip(["Original", "Preview"])
     {
         let selected = strip.selected == index;
-        let pressed = strip.comparison_press == Some(index);
+        let pressed = strip.button_press == Some(LayoutStripButton::Compare(index));
         let name = short_name(strip.cells.get(index)?.label);
         let text = if width >= 150. {
             format!("{role}   ·   {name}")
@@ -113,7 +116,8 @@ pub(super) fn caption(
     let height = geometry.countdown[1] - y;
     let mut surface = Surface::new(width, height, font, scale)?;
     let ui = ui_theme::palette();
-    for (i, (layout, cell)) in strip.cells.iter().zip(&geometry.cells).enumerate() {
+    for (i, cell) in geometry.visible_cells() {
+        let layout = strip.cells.get(i)?;
         let [left, _, w, _] = cell.cell;
         let name = short_name(layout.label);
         let text = if w < 60. {
@@ -143,7 +147,41 @@ pub(super) fn caption(
             );
         }
     }
-    let image = surface.label(caption, size.min(21.), width, ui.item_ink);
+    let mut text_width = width;
+    if let Some(buttons) = geometry.page_buttons() {
+        text_width -= 2. * (buttons[0].1[2] + 6.);
+        let accent = ui
+            .semantic_tokens()
+            .accent
+            .map(|c| (c * 255.).round() as u8);
+        for ((button, [left, top, w, h]), arrow) in buttons.into_iter().zip(["←", "→"]) {
+            let pressed = strip.button_press == Some(button);
+            let area = [left - x, top - y, w, h];
+            surface.rounded_label(
+                area,
+                8.,
+                accent,
+                if pressed { [90, 230] } else { [30, 105] },
+            );
+            let label = surface.label(arrow, size.clamp(17., 21.), w - 4., ui.panel_title_ink);
+            surface.centered(label, area[0] + w * 0.5, area[1] + h * 0.5);
+        }
+    }
+    let short;
+    let caption = if text_width < 370. {
+        let selected = strip.cells.get(strip.selected)?;
+        let name = short_name(selected.label);
+        let suffix = if strip.examples { " · Example" } else { "" };
+        short = format!(
+            "{} / {}  ·  {name}{suffix}",
+            strip.selected + 1,
+            strip.cells.len()
+        );
+        &short
+    } else {
+        caption
+    };
+    let image = surface.label(caption, size.min(21.), text_width, ui.item_ink);
     surface.centered(image, width * 0.5, (height + label_h) * 0.5);
     Some(surface.image)
 }
@@ -152,6 +190,36 @@ pub(super) fn caption(
 mod tests {
     use super::*;
     use crate::backend::{api::LayoutFilmCell, compositor_common::layout_strip::strip_geometry};
+
+    #[test]
+    fn layout_picker_page_buttons_repaint_on_press_at_fractional_scale() {
+        use crate::backend::compositor_common::layout_strip::picker_geometry;
+        let g = picker_geometry([-400., 0., 400., 570.], 13, 4);
+        let mut strip = LayoutFilmstrip {
+            cells: vec![
+                LayoutFilmCell {
+                    label: "Grid",
+                    ..Default::default()
+                };
+                13
+            ],
+            selected: 4,
+            comparison: Some([0, 4]),
+            ..Default::default()
+        };
+        for scale in [1., 1.25, 1.5, 2.] {
+            let render = |s: &LayoutFilmstrip| {
+                caption(s, &g, "5 / 13 · Grid", "sans 12", 18., scale).unwrap()
+            };
+            strip.button_press = None;
+            let before = render(&strip);
+            assert_eq!(before.1, (scale * g.labels[2]).ceil() as u32);
+            for (button, _) in g.page_buttons().unwrap() {
+                strip.button_press = Some(button);
+                assert_ne!(before.0, render(&strip).0);
+            }
+        }
+    }
 
     #[test]
     fn layout_picker_heading_survives_narrow_outputs_and_fractional_scale() {
@@ -185,7 +253,7 @@ mod tests {
             assert_eq!(before.1, (geometry.strip[2] * 1.5).ceil() as u32);
             assert_eq!(before.2, 45);
             assert_ne!(before.0, after.0);
-            strip.comparison_press = Some(0);
+            strip.button_press = Some(LayoutStripButton::Compare(0));
             assert_ne!(after.0, render(&strip).0);
         }
     }

@@ -240,6 +240,51 @@ mod tests {
     }
 
     #[test]
+    fn launcher_pin_controls_ignore_boundaries_and_share_the_scaled_hit_map() {
+        use super::super::{BUTTON_START, rasterize};
+        use crate::backend::api::{PinControls, PinMove};
+        use panel::{FooterKind, Hit, HitGeometry};
+
+        let mut overlay = fixture(SystemUiPicker::Launcher);
+        let action = PinMove { from: 3, to: 6 };
+        overlay.pin_controls = Some(PinControls {
+            moves: [None, Some(action)],
+            shortcuts: [true; 2],
+        });
+        for (width, scale) in [(400., 1.), (640., 1.5), (1280., 2.)] {
+            let sections: Vec<_> =
+                rasterize(&overlay, [0., 0., width, 570.], scale, None, |_| false).collect();
+            let dims = |i: usize| (sections[i].1 as f32 / scale, sections[i].2 as f32 / scale);
+            let labels = std::array::from_fn(|i| dims(BUTTON_START + i));
+            let footer = FooterKind::for_overlay(&overlay);
+            let sizes = panel::SectionSizes {
+                title: dims(0),
+                query: dims(1),
+                items: dims(2),
+                hint: footer.size(labels).unwrap(),
+                row_icons: 0.,
+            };
+            let (w, h) = panel::target_size(&sizes, width, 0.);
+            let card = [8., 12., w, h];
+            let layout = panel::contents(card, &sizes, 6, Some(1), None);
+            let buttons = footer.layout(card, &layout, labels).unwrap();
+            let hits = HitGeometry::new(card, &layout, 6).with_footer_buttons(Some(buttons));
+            for ([x, y, w, h], expected) in buttons
+                .rects
+                .into_iter()
+                .zip([Hit::Panel, Hit::MovePin(action)])
+            {
+                assert_eq!(
+                    hits.hit_test((x + w / 2.).into(), (y + h / 2.).into()),
+                    expected
+                );
+            }
+        }
+        overlay.locked = true;
+        assert_eq!(FooterKind::for_overlay(&overlay), FooterKind::None);
+    }
+
+    #[test]
     fn launcher_scope_switch_keeps_the_width_floor_but_refreshes_content() {
         use crate::backend::api::{LauncherScope, SearchScope, SearchTabs};
         let mut apps = fixture(SystemUiPicker::Launcher);

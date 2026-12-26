@@ -8,7 +8,7 @@
 //! is what lets the two compositors draw the same strip and the window manager
 //! hit-test clicks against it without any of them exchanging coordinates.
 
-use crate::backend::compositor_common::ui_theme;
+use crate::backend::{api::LayoutStripButton, compositor_common::ui_theme};
 
 /// A rectangle in screen pixels: `[x, y, w, h]`.
 pub type Rect = [f32; 4];
@@ -38,6 +38,10 @@ pub struct StripGeometry {
     /// The film base the cells are punched out of.
     pub strip: Rect,
     pub cells: Vec<Cell>,
+    /// Catalog index of the first visible frame. Only the active page is drawn.
+    first: usize,
+    /// Catalog indices of the adjacent pages' first frames, if paged.
+    pub(crate) page_starts: Option<[usize; 2]>,
     /// Sprocket holes along the film's top and bottom edges.
     pub sprockets: Vec<Rect>,
     /// Full auto-confirm countdown track; the renderer fills a fraction of it.
@@ -45,6 +49,43 @@ pub struct StripGeometry {
 }
 
 impl StripGeometry {
+    pub(crate) fn visible_cells(&self) -> impl DoubleEndedIterator<Item = (usize, &Cell)> {
+        (self.first..self.first + self.cells.len()).zip(&self.cells)
+    }
+
+    /// Reuse the caption row, keeping its centre free for the selected name.
+    pub(crate) fn page_buttons(&self) -> Option<[(LayoutStripButton, Rect); 2]> {
+        let [prev, next] = self.page_starts?;
+        let [x, y, width, label_h] = self.labels;
+        let top = y + label_h;
+        let h = self.countdown[1] - top;
+        if label_h <= 0. || width < 198. || h < 24. {
+            return None;
+        }
+        let w = (width * 0.14).clamp(34., 54.).floor();
+        Some([
+            (LayoutStripButton::Previous(prev), [x, top, w, h - 2.]),
+            (
+                LayoutStripButton::Next(next),
+                [x + width - w, top, w, h - 2.],
+            ),
+        ])
+    }
+
+    pub(crate) fn button_at(
+        &self,
+        pair: Option<[usize; 2]>,
+        x: f32,
+        y: f32,
+    ) -> Option<LayoutStripButton> {
+        if let Some(index) = pair.and_then(|p| self.comparison_at(p, x, y)) {
+            return Some(LayoutStripButton::Compare(index));
+        }
+        self.page_buttons()?
+            .into_iter()
+            .find_map(|(button, rect)| rect_contains(rect, x, y).then_some(button))
+    }
+
     /// Reserve a stable pair of targets, independent of translated names or
     /// which side is active. Leave space for at least a short timer status.
     pub(crate) fn comparison_buttons(&self) -> Option<[Rect; 2]> {
@@ -204,14 +245,46 @@ fn countdown_h(screen_h: f32) -> f32 {
     }
 }
 
-/// Cell width bounds. The lower bound keeps a thumbnail readable on a small
-/// screen with many layouts; the upper one keeps a handful of layouts on a
-/// large screen from turning into posters.
-#[allow(dead_code)]
-const CELL_W_MIN: f32 = 54.0;
+/// Prefer another page to a thumbnail too small to distinguish the windows.
+const CELL_W_MIN: f32 = 80.0;
 const CELL_W_MAX: f32 = 148.0;
 /// Exposed frame aspect: a 16:10 screen.
 const FRAME_ASPECT: f32 = 0.625;
+
+fn available_width(screen_w: f32) -> f32 {
+    (screen_w * 0.94).min(1560.0).max(screen_w.min(320.0))
+}
+
+/// Partition the catalog into balanced, non-overlapping pages. A hover must
+/// never slide a different layout under the pointer. The panel and buttons
+/// stay fixed even when the current page has one frame fewer.
+pub(crate) fn picker_geometry(viewport: Rect, count: usize, selected: usize) -> StripGeometry {
+    let [_, _, w, h] = viewport;
+    let gap = cell_gap(w);
+    let room = available_width(w) - 2. * panel_pad(w, h);
+    let capacity = ((room + gap) / (CELL_W_MIN + gap)).floor() as usize;
+    let pages = count.div_ceil(capacity.max(1));
+    if pages <= 1 {
+        return strip_geometry(viewport, count);
+    }
+    let page = selected.min(count - 1) * pages / count;
+    let start = |p: usize| (p * count).div_ceil(pages);
+    let first = start(page);
+    let slots = count.div_ceil(pages);
+    let visible = start(page + 1) - first;
+    let mut geo = strip_geometry(viewport, slots);
+    geo.first = first;
+    geo.page_starts = Some([start((page + pages - 1) % pages), start((page + 1) % pages)]);
+    geo.cells.truncate(visible);
+    if slots > visible {
+        let dx = (geo.cells[0].cell[2] + gap) * 0.5;
+        for cell in &mut geo.cells {
+            cell.cell[0] += dx;
+            cell.frame[0] += dx;
+        }
+    }
+    geo
+}
 
 /// Lay out a picker for `count` layouts inside a global output `viewport`.
 /// The returned rectangles remain in global compositor coordinates, so the WM
@@ -245,7 +318,7 @@ pub fn strip_geometry(viewport: Rect, count: usize) -> StripGeometry {
     // Cells shrink until the whole strip fits the screen. Never force a
     // 320px floor on a narrower output — that is how the panel used to
     // run off the right of a 280px nested viewport.
-    let outer = (screen_w * 0.94).min(1560.0).max(screen_w.min(320.0));
+    let outer = available_width(screen_w);
     let pad = panel_pad(screen_w, screen_h);
     let gap = cell_gap(screen_w);
     let inner = (outer - 2.0 * pad - gap * (n - 1.0)).max(0.0);
@@ -311,6 +384,8 @@ pub fn strip_geometry(viewport: Rect, count: usize) -> StripGeometry {
         strip: [strip_x, strip_y, strip_w, cell_h],
         sprockets: sprockets(strip_x, strip_y, strip_w, cell_h, margin),
         cells,
+        first: 0,
+        page_starts: None,
         countdown: [strip_x, countdown_y, strip_w, cd_h],
     }
 }
@@ -397,21 +472,16 @@ pub fn presented_cell(cell: &Cell, selected: bool) -> (Rect, Rect) {
 /// honest if those constants ever move, and matches the grid's
 /// ([`crate::backend::compositor_common::tags_grid::cell_at`]).
 pub fn cell_at(geometry: &StripGeometry, selected: Option<usize>, x: f32, y: f32) -> Option<usize> {
-    geometry
-        .cells
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, cell)| {
-            let (film, _) = presented_cell(cell, Some(index) == selected);
-            let label = [
-                cell.cell[0],
-                geometry.labels[1],
-                cell.cell[2],
-                geometry.labels[3],
-            ];
-            (rect_contains(film, x, y) || rect_contains(label, x, y)).then_some(index)
-        })
+    geometry.visible_cells().rev().find_map(|(index, cell)| {
+        let (film, _) = presented_cell(cell, Some(index) == selected);
+        let label = [
+            cell.cell[0],
+            geometry.labels[1],
+            cell.cell[2],
+            geometry.labels[3],
+        ];
+        (rect_contains(film, x, y) || rect_contains(label, x, y)).then_some(index)
+    })
 }
 
 /// Place one thumbnail window inside a cell's exposed frame.
@@ -454,6 +524,54 @@ mod tests {
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
         a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    #[test]
+    fn picker_pages_cover_every_layout_without_moving_a_hovered_cell() {
+        for width in [280., 320., 400., 626., 768., 1000., 1152., 1280., 1920.] {
+            let viewport = [-817., 21., width, 570.];
+            let opening = picker_geometry(viewport, 13, 0);
+            let mut seen = Vec::new();
+            let mut selected = 0;
+            loop {
+                let g = picker_geometry(viewport, 13, selected);
+                assert_eq!(g.panel, opening.panel);
+                assert_eq!(g.comparison_buttons(), opening.comparison_buttons());
+                for (index, cell) in g.visible_cells() {
+                    seen.push(index);
+                    assert!(cell.cell[2] >= CELL_W_MIN);
+                    let [x, y] = center(cell.cell);
+                    assert_eq!(cell_at(&g, Some(selected), x, y), Some(index));
+                    assert_eq!(
+                        cell_at(&g, Some(selected), x, g.labels[1] + 8.),
+                        Some(index)
+                    );
+                    assert_eq!(picker_geometry(viewport, 13, index), g);
+                }
+                if let Some([prev, next]) = g.page_starts {
+                    for (button, rect) in g.page_buttons().unwrap() {
+                        let [x, y] = center(rect);
+                        assert_eq!(g.button_at(Some([0, 4]), x, y), Some(button));
+                        assert!(cell_at(&g, Some(selected), x, y).is_none());
+                        assert!(!rects_overlap(rect, g.labels));
+                        assert!(!rects_overlap(rect, g.countdown));
+                    }
+                    assert_eq!(
+                        picker_geometry(viewport, 13, prev).page_starts.unwrap()[1],
+                        selected
+                    );
+                    if next == 0 {
+                        break;
+                    }
+                    assert!(next > selected);
+                    selected = next;
+                } else {
+                    assert!(g.page_buttons().is_none());
+                    break;
+                }
+            }
+            assert_eq!(seen, (0..13).collect::<Vec<_>>());
+        }
     }
 
     #[test]

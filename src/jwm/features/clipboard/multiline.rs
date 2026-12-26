@@ -71,6 +71,7 @@ impl<'a> Multiline<'a> {
         ClipboardPreview {
             id,
             swatch: None,
+            order: None,
             cleaned_link: None,
             actions: [
                 Some((

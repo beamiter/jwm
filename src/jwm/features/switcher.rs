@@ -22,6 +22,9 @@ pub(crate) struct SwitcherApp {
     label: String,
 }
 
+/// Group membership is frozen by managed key, never by the display label.
+pub(crate) type SwitcherGroups = std::collections::HashMap<ClientKey, String>;
+
 /// One window the gesture can land on. The list is built once when the
 /// switcher opens: a window created mid-gesture gets no row, and one that
 /// dies mid-gesture is caught by [`commit_disposition`].
@@ -51,14 +54,18 @@ pub(crate) fn release_commit_mods() -> Mods {
 
 /// Use the same modifiers that own the gesture, even when the user has
 /// rebound the switcher. Releasing any of several held modifiers commits.
-pub(crate) fn keyboard_hint(held: Mods) -> String {
+pub(crate) fn keyboard_hint(held: Mods, grouped: bool) -> String {
     let release = release_label(held);
     let release = if release == "Enter" {
         "Enter".into()
     } else {
         format!("Release {release}")
     };
-    format!("1–9  select   {release}  switch    Del  close    Esc  cancel")
+    if grouped {
+        format!("1–9  select   {release}  switch    Tab  next app    Esc  cancel")
+    } else {
+        format!("1–9  select   {release}  switch    Del  close    Esc  cancel")
+    }
 }
 
 pub(crate) fn release_label(held: Mods) -> &'static str {
@@ -503,9 +510,7 @@ impl Jwm {
         if self.features.system_ui.switcher_card_rows().is_none() {
             return false;
         }
-        if self.features.system_ui_button_down
-            == Some(crate::backend::api::SystemUiButton::SwitcherApp)
-        {
+        if self.switcher_header_held() {
             if keysym == keys::KEY_Escape {
                 self.cancel_switcher_app_press(backend);
             }
@@ -600,9 +605,7 @@ impl Jwm {
         &mut self,
         backend: &mut dyn crate::backend::api::Backend,
     ) -> bool {
-        if self.features.system_ui_button_down
-            != Some(crate::backend::api::SystemUiButton::SwitcherApp)
-        {
+        if !self.switcher_header_held() {
             return false;
         }
         self.features.system_ui_button_down = None;
@@ -625,8 +628,7 @@ impl Jwm {
         if self.features.system_ui.switcher_card_rows().is_none() {
             return false;
         }
-        let filter = Some(crate::backend::api::SystemUiButton::SwitcherApp);
-        if self.features.system_ui_button_down == filter {
+        if self.switcher_header_held() {
             if button == 3 {
                 self.cancel_switcher_app_press(backend);
             }
@@ -647,15 +649,19 @@ impl Jwm {
             // cannot close a different client while that decision is held.
             return true;
         }
+        if button == 2 && self.switcher_grouped() {
+            return true;
+        }
         if !matches!(button, 1 | 3) {
             return false;
         }
         let target = if button == 1 {
             let (x, y) = self.last_mouse_root;
             match backend.compositor_system_ui_hit_test(x, y) {
-                SystemUiHitTarget::SwitcherApp
+                hit @ (SystemUiHitTarget::SwitcherApp | SystemUiHitTarget::SwitcherGroup)
                     if self.features.system_ui.switcher_decision().is_none() =>
                 {
+                    let filter = hit.button();
                     self.features.system_ui_button_down = filter;
                     backend.compositor_set_system_ui_hover(None);
                     backend.compositor_set_system_ui_buttons(
@@ -717,14 +723,103 @@ impl Jwm {
         true
     }
 
-    pub(crate) fn switcher_app_shortcut(&self, mods: Mods) -> bool {
+    pub(crate) fn switcher_header_held(&self) -> bool {
+        use crate::backend::api::SystemUiButton;
+        matches!(
+            self.features.system_ui_button_down,
+            Some(SystemUiButton::SwitcherApp | SystemUiButton::SwitcherGroup)
+        )
+    }
+
+    fn switcher_header_shortcut(&self, key: u32, mods: Mods) -> bool {
         mods == self.features.window_switcher_mods
-            && crate::jwm::input_handler::switcher_binding_step(
-                &self.key_bindings,
-                keys::KEY_F2,
-                mods,
+            && crate::jwm::input_handler::switcher_binding_step(&self.key_bindings, key, mods)
+                .is_none()
+    }
+
+    pub(crate) fn switcher_app_shortcut(&self, mods: Mods) -> bool {
+        self.switcher_header_shortcut(keys::KEY_F2, mods)
+    }
+
+    pub(crate) fn switcher_group_shortcut(&self, mods: Mods) -> bool {
+        self.switcher_header_shortcut(keys::KEY_F3, mods)
+    }
+
+    pub(crate) fn switcher_grouped(&self) -> bool {
+        self.features.switcher_groups.is_some() && self.features.switcher_app.is_none()
+    }
+
+    /// Collapse after filtering so a match on a background document can
+    /// represent its application. F2 temporarily expands a single group.
+    pub(crate) fn toggle_switcher_groups(&mut self) -> bool {
+        if self.features.snap_assist.is_some()
+            || self.touchpad_switcher_active()
+            || self.features.switcher_app.is_some()
+            || self.features.system_ui.switcher_decision().is_some()
+        {
+            return false;
+        }
+        let SystemUiState::ListPanel {
+            kind:
+                ListKind::SwitcherCards {
+                    application_only: false,
+                    ..
+                },
+            rows,
+            source_rows,
+            ..
+        } = &self.features.system_ui
+        else {
+            return false;
+        };
+        self.features.switcher_groups = if self.switcher_grouped() {
+            None
+        } else {
+            Some(
+                source_rows
+                    .as_deref()
+                    .unwrap_or(rows)
+                    .iter()
+                    .filter_map(|row| self.live_switcher_application(&row.data))
+                    .collect(),
             )
-            .is_none()
+        };
+        self.rebuild_switcher_results();
+        true
+    }
+
+    /// Look up the selected application's matching members in opening order.
+    /// Counts and backtick navigation share the same live eligibility check.
+    fn switcher_group_members(&self, app: &str) -> Vec<&super::system_ui::ListRow> {
+        let (
+            Some(groups),
+            SystemUiState::ListPanel {
+                source_rows: Some(source),
+                query,
+                ..
+            },
+        ) = (&self.features.switcher_groups, &self.features.system_ui)
+        else {
+            return Vec::new();
+        };
+        let query = query.to_lowercase();
+        let filter = super::window_query::TextFilter::parse(&query);
+        source
+            .iter()
+            .filter(|row| {
+                let RowData::WindowSwitcher { window, client_key } = row.data else {
+                    return false;
+                };
+                if groups.get(&client_key).is_none_or(|id| id != app) {
+                    return false;
+                }
+                self.live_switcher_client(window, client_key)
+                    .is_some_and(|key| {
+                        let client = &self.state.clients[key];
+                        filter.matches(&client.name, &client.class, &client.instance)
+                    })
+            })
+            .collect()
     }
 
     /// Temporarily isolate the highlighted app, independently of search words.
@@ -858,6 +953,7 @@ impl Jwm {
             .clone();
         let mut next = Vec::new();
         let mut selection = 0;
+        let mut positions = std::collections::HashMap::new();
         for row in source.iter() {
             let RowData::WindowSwitcher { window, client_key } = row.data else {
                 continue;
@@ -869,7 +965,23 @@ impl Jwm {
             if !filter.matches(&client.name, &client.class, &client.instance) {
                 continue;
             }
-            if selected_before == Some((window, client_key)) {
+            let chosen = selected_before == Some((window, client_key));
+            if let Some(groups) = &self.features.switcher_groups
+                && self.features.switcher_app.is_none()
+            {
+                let Some(identity) = groups.get(&client_key) else {
+                    continue;
+                };
+                let position = *positions.entry(identity).or_insert(next.len());
+                if position < next.len() {
+                    if chosen {
+                        next[position] = row.clone();
+                        selection = position;
+                    }
+                    continue;
+                }
+            }
+            if chosen {
                 selection = next.len();
             }
             next.push(row.clone());
@@ -981,6 +1093,25 @@ impl Jwm {
         else {
             return false;
         };
+        if self.switcher_grouped() {
+            let members = self.switcher_group_members(&origin);
+            let Some(current) = members
+                .iter()
+                .position(|row| row.data == rows[*selected].data)
+            else {
+                return false;
+            };
+            if members.len() < 2 {
+                return false;
+            }
+            let delta = if backwards { members.len() - 1 } else { 1 };
+            let next = (*members[(current + delta) % members.len()]).clone();
+            if let SystemUiState::ListPanel { rows, selected, .. } = &mut self.features.system_ui {
+                rows[*selected] = next;
+                return true;
+            }
+            return false;
+        }
         for step in 1..rows.len() {
             let offset = if backwards { rows.len() - step } else { step };
             let candidate = &rows[(*selected + offset) % rows.len()];
@@ -1019,15 +1150,32 @@ impl Jwm {
         let mut groups = HashMap::new();
         let mut counts = Vec::new();
         let mut identities = Vec::with_capacity(visible.len());
+        let grouped = self.switcher_grouped();
         for (index, row) in rows.iter().enumerate() {
-            let identity = self.live_switcher_application(&row.data).map(|(key, app)| {
-                let group = *groups.entry(app).or_insert_with(|| {
-                    counts.push(0);
-                    counts.len() - 1
+            if grouped && !visible.contains(&index) {
+                continue;
+            }
+            let identity = self
+                .live_switcher_application(&row.data)
+                .and_then(|(key, app)| {
+                    if grouped {
+                        // Collapsed rows have no visible peers. Count matches in
+                        // the full snapshot, for at most one visible page.
+                        let peers = self.switcher_group_members(&app);
+                        let position = peers
+                            .iter()
+                            .position(|candidate| candidate.data == row.data)?;
+                        let group = counts.len();
+                        counts.push(peers.len());
+                        return Some((key, group, position + 1));
+                    }
+                    let group = *groups.entry(app).or_insert_with(|| {
+                        counts.push(0);
+                        counts.len() - 1
+                    });
+                    counts[group] += 1;
+                    Some((key, group, counts[group]))
                 });
-                counts[group] += 1;
-                (key, group, counts[group])
-            });
             if visible.contains(&index) {
                 identities.push(identity);
             }
@@ -1099,6 +1247,8 @@ impl Jwm {
             app_filter,
             isolated_app: isolated.map(|app| app.label.clone()),
             app_shortcut: app_filter && self.switcher_app_shortcut(held),
+            grouped,
+            group_shortcut: self.switcher_group_shortcut(held),
             cards,
             search_total,
             clear_shortcut,
@@ -1146,10 +1296,21 @@ impl Jwm {
         if client.win != window || self.wintoclient(window) != Some(key) {
             return None;
         }
-        if let Some(app) = &self.features.switcher_app
-            && card_application(&client.class, &client.instance, window.raw()) != app.identity
-        {
-            return None;
+        if self.features.switcher_app.is_some() || self.features.switcher_groups.is_some() {
+            let identity = card_application(&client.class, &client.instance, window.raw());
+            if self
+                .features
+                .switcher_app
+                .as_ref()
+                .is_some_and(|app| app.identity != identity)
+                || self
+                    .features
+                    .switcher_groups
+                    .as_ref()
+                    .is_some_and(|groups| groups.get(&key) != Some(&identity))
+            {
+                return None;
+            }
         }
         let monitor = self.state.monitors.get(client.mon?)?;
         (!self.monitor_is_locked(monitor.num)
@@ -1386,9 +1547,12 @@ mod tests {
             (Mods::CONTROL | Mods::ALT, "Release a modifier"),
             (Mods::empty(), "Enter"),
         ] {
-            let hint = keyboard_hint(held);
-            assert!(hint.contains(label));
-            assert!(hint.contains("1–9"));
+            for grouped in [false, true] {
+                let hint = keyboard_hint(held, grouped);
+                assert!(hint.contains(label));
+                assert!(hint.contains("1–9"));
+                assert_eq!(hint.contains("Del"), !grouped);
+            }
         }
     }
 
@@ -2055,6 +2219,27 @@ mod tests {
         assert!(jwm.features.system_ui.is_window_switcher());
         assert!(jwm.release_switcher_pointer(&mut backend, 1));
         assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn switcher_group_press_owns_the_pointer_through_cancel() {
+        use crate::backend::api::SystemUiButton;
+        let mut backend = SnapshotBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        jwm.features.system_ui = card_panel(3, 1, 3);
+        backend.hit = SystemUiHitTarget::SwitcherGroup;
+        assert!(jwm.switcher_pointer_decision(&mut backend, 1));
+        assert_eq!(
+            jwm.features.system_ui_button_down,
+            Some(SystemUiButton::SwitcherGroup)
+        );
+        assert!(jwm.switcher_pointer_decision(&mut backend, 4));
+        assert!(jwm.switcher_key_decision(&mut backend, 23, keys::KEY_F3, false, false));
+        assert!(jwm.switcher_key_decision(&mut backend, 23, keys::KEY_Escape, false, false));
+        assert!(!jwm.switcher_header_held());
+        assert!(jwm.release_switcher_pointer(&mut backend, 1));
+        assert!(!jwm.features.system_ui.is_active());
+        assert!(jwm.features.switcher_groups.is_none());
     }
 
     #[test]

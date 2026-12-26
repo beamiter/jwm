@@ -2028,7 +2028,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
         let ui = ui_theme::palette();
         let [viewport_x, viewport_y, viewport_w, viewport_h] = viewport;
-        let geometry = film::strip_geometry(viewport, strip.cells.len());
+        let geometry = film::picker_geometry(viewport, strip.cells.len(), strip.selected);
         let [panel_x, panel_y, panel_w, panel_h] = geometry.panel;
         let accent = self.border_gradient_color_a;
         let scrim_a = self.overlay_scrim_envelope(panel_w, panel_h);
@@ -2122,7 +2122,7 @@ impl<C: CompositorConnection> Compositor<C> {
             // holes read as gaps in the film rather than marks on it.
             let hole = UiPalette::faded(ui.panel, 1.0);
 
-            for (index, cell) in geometry.cells.iter().enumerate() {
+            for (index, cell) in geometry.visible_cells() {
                 let selected = index == strip.selected;
                 let scale = if selected {
                     film::selected_scale(cell.cell)

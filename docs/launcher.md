@@ -97,14 +97,30 @@ the application as it moves. Repeat the action to unpin it. Configured
 panel and screenshot shortcuts keep priority over `Ctrl+P`.
 
 From **All**, press `Ctrl+Shift+Tab` to jump to **Pinned**. Type to narrow
-the list. Unpinning here clears the highlight so an immediate `Enter`
-cannot launch a different application. Use an arrow key to choose another
-row. Windows, commands and other results have no pin action.
+the list. New pins appear at the top. Unpinning here clears the highlight
+so an immediate `Enter` cannot launch a different application. Use an arrow
+key to choose another row. Windows, commands and other results have no
+pin action.
+
+### Arrange pinned applications
+
+In **Pinned**, highlight an application and press **Ctrl+Up** or
+**Ctrl+Down**, or click **Move up** or **Move down**. The highlight
+follows the application. Moving stops at the top or bottom of the list.
+Custom panel and screenshot bindings keep priority.
+
+Search within **Pinned** to swap two matching applications without moving
+the ones between them. For example, if the order is Music Studio, Calendar,
+Music Player, type `music` and move Music Studio down. Clear the search
+text after `pinned:` to see Music Player, Calendar, Music Studio.
+**All** and **Apps** continue to rank results by relevance, pin
+membership and launch history.
 
 The launcher saves up to 500 pins in `$XDG_DATA_HOME/jwm/launcher-pins`
 (usually `~/.local/share/jwm/launcher-pins`). It stores desktop IDs or
-program names separately from launch history. A pin appears only while
-its application is in the catalog. If saving fails, the list stays as it was.
+program names in your chosen order, separately from launch history. Older
+pin files open in their existing line order. A pin appears only while its
+application is in the catalog. If saving fails, the list stays as it was.
 
 ### Find a control
 

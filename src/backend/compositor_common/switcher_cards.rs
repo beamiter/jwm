@@ -47,6 +47,7 @@ pub(crate) struct Geometry {
     pub(crate) counter: Rect,
     pub(crate) assist: Option<Assist>,
     pub(crate) app_filter: Option<Rect>,
+    pub(crate) group_filter: Option<Rect>,
 }
 
 #[derive(Clone, Copy)]
@@ -274,6 +275,7 @@ fn layout_page(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
         panel: [x, y, panel_width, panel_height],
         assist: None,
         app_filter: None,
+        group_filter: None,
         title: [x + pad, y + pad],
         hint,
         header: [
@@ -312,6 +314,31 @@ pub(crate) fn ratio_parts([x, y, w, h]: Rect, font: f32) -> (Rect, Rect) {
 }
 
 impl Geometry {
+    pub(crate) fn with_app_buttons(self, strip: &crate::backend::api::SwitcherCards) -> Self {
+        let mut layout = self.with_app_filter(strip.app_filter);
+        if layout.assist.is_some()
+            || strip.workspace.is_some()
+            || strip.application_only
+            || strip.isolated_app.is_some()
+        {
+            return layout;
+        }
+        // One-card pages keep the search title and app-only button intact.
+        // Let their grouping action share the footer with the release hint.
+        let band = if layout.header[2] >= 225. {
+            &mut layout.header
+        } else {
+            &mut layout.footer
+        };
+        let [x, y, w, h] = *band;
+        if w >= 192. && h >= 18. {
+            let button = (w * 0.4).clamp(78., h * 5.4);
+            band[2] -= button + 8.;
+            layout.group_filter = Some([x + w - button, y, button, h]);
+        }
+        layout
+    }
+
     /// Reserve a header button beside the page count. The hit map, control
     /// material and text all use this same rect in logical output coordinates.
     pub(crate) fn with_app_filter(mut self, enabled: bool) -> Self {
@@ -348,6 +375,11 @@ impl Geometry {
                 .as_ref()
                 .is_some_and(|p| p.isolated_app.is_some());
             let button = crate::backend::api::SystemUiButton::SwitcherApp;
+            controls.push(style.choice_button(rect, active, buttons.interaction(button)));
+        }
+        if let Some(rect) = self.group_filter {
+            let active = overlay.switcher.as_ref().is_some_and(|p| p.grouped);
+            let button = crate::backend::api::SystemUiButton::SwitcherGroup;
             controls.push(style.choice_button(rect, active, buttons.interaction(button)));
         }
         if let Some(assist) = &self.assist {
@@ -681,6 +713,39 @@ mod tests {
             };
             assert_eq!(center(&geometry), Hit::SwitcherApp);
             assert_eq!(center(&base), Hit::Panel);
+        }
+    }
+
+    #[test]
+    fn switcher_groups_share_hit_geometry_without_displacing_the_app_filter() {
+        use crate::backend::api::SwitcherCards;
+        use crate::backend::compositor_common::system_ui_panel::{Hit, HitGeometry};
+        let mut strip = SwitcherCards {
+            app_filter: true,
+            ..Default::default()
+        };
+        for (width, count) in [(400., 1), (1280., 4), (800., 0)] {
+            let base = layout_page([-width, 40., width, 500.], count, metrics(1., 18.)).unwrap();
+            let geometry = base.clone().with_app_buttons(&strip);
+            let rect = geometry.group_filter.unwrap();
+            assert!(inside(base.header, rect) || inside(base.footer, rect));
+            assert_eq!(
+                geometry.app_filter,
+                base.clone().with_app_filter(true).app_filter
+            );
+            let hit = HitGeometry::for_switcher(&geometry);
+            for ([x, y, w, h], expected) in [
+                (rect, Hit::SwitcherGroup),
+                (geometry.app_filter.unwrap(), Hit::SwitcherApp),
+            ] {
+                assert_eq!(
+                    hit.hit_test((x + w * 0.5) as f64, (y + h * 0.5) as f64),
+                    expected
+                );
+            }
+            strip.application_only = true;
+            assert!(base.with_app_buttons(&strip).group_filter.is_none());
+            strip.application_only = false;
         }
     }
 

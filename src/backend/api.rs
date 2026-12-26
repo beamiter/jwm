@@ -1597,6 +1597,50 @@ impl ClipboardSeparator {
     }
 }
 
+/// Adjacent moves in the user-defined order never wrap at a list boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveDirection {
+    Up,
+    Down,
+}
+
+impl MoveDirection {
+    pub(crate) const ALL: [Self; 2] = [Self::Up, Self::Down];
+
+    pub(crate) fn hint(shortcuts: [bool; 2]) -> &'static str {
+        match shortcuts {
+            [true, true] => "Ctrl+↑/↓ move   ",
+            [true, false] => "Ctrl+↑ move   ",
+            [false, true] => "Ctrl+↓ move   ",
+            _ => "",
+        }
+    }
+
+    pub(crate) fn neighbor(self, index: usize, len: usize) -> Option<usize> {
+        if index >= len {
+            return None;
+        }
+        match self {
+            Self::Up => index.checked_sub(1),
+            Self::Down => (index + 1 < len).then_some(index + 1),
+        }
+    }
+}
+
+/// Pin file slots, not catalog or result indices. A filtered neighbor
+/// need not be adjacent in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinMove {
+    pub from: usize,
+    pub to: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinControls {
+    pub moves: [Option<PinMove>; 2],
+    pub shortcuts: [bool; 2],
+}
+
 /// The action and entry ID together identify a button across panel repaints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipboardAction {
@@ -1607,6 +1651,7 @@ pub enum ClipboardAction {
     Dedent,
     CopyMarked(ClipboardSeparator),
     SetSeparator(ClipboardSeparator),
+    MoveMarked(u64, MoveDirection),
 }
 
 impl ClipboardAction {
@@ -1619,12 +1664,30 @@ impl ClipboardAction {
             Self::Dedent => "Dedent",
             Self::CopyMarked(_) => "Copy selection",
             Self::SetSeparator(separator) => separator.label(),
+            Self::MoveMarked(_, MoveDirection::Up) => "Move up",
+            Self::MoveMarked(_, MoveDirection::Down) => "Move down",
         }
+    }
+}
+
+/// Highlight in the combined output, independent of a filtered history row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipboardOrder {
+    pub id: u64,
+    pub index: usize,
+    pub count: usize,
+}
+
+impl ClipboardOrder {
+    pub(crate) fn action(self, direction: MoveDirection) -> Option<ClipboardAction> {
+        direction.neighbor(self.index, self.count)?;
+        Some(ClipboardAction::MoveMarked(self.id, direction))
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipboardPreview {
+    pub order: Option<ClipboardOrder>,
     pub id: u64,
     pub swatch: Option<[f32; 4]>,
     /// Bounded preview of the result. Never used as clipboard data.
@@ -1648,6 +1711,7 @@ impl ClipboardPreview {
         Self {
             id,
             swatch: Some(rgba),
+            order: None,
             cleaned_link: None,
             actions: ColorFormat::ALL
                 .map(|f| names.next().map(|text| (ClipboardAction::Color(f), text))),
@@ -1744,6 +1808,9 @@ pub struct SwitcherCards {
     /// Optional app isolation on top of the ordinary Alt+Tab snapshot.
     pub app_filter: bool,
     pub app_shortcut: bool,
+    /// A grouped view has one representative for each matching application.
+    pub grouped: bool,
+    pub group_shortcut: bool,
     pub isolated_app: Option<String>,
     /// Size of the opening window set when searching, before filtering.
     pub search_total: Option<usize>,
@@ -1821,6 +1888,7 @@ pub struct SystemUiOverlay {
     /// Shift+Enter can restore the selected minimized pair.
     pub switcher_can_restore_pair: bool,
     pub picker_detail: Option<PickerDetail>,
+    pub pin_controls: Option<PinControls>,
     pub calculator_visual: Option<CalculatorVisual>,
     pub activity_rows: Vec<ActivityRow>,
     pub quiet_bar:
@@ -2001,8 +2069,10 @@ pub enum SystemUiButton {
     SearchScope(SearchScope),
     Calendar(CalendarAction),
     SwitcherApp,
+    SwitcherGroup,
     SnapRatio(u8),
     Meeting(MeetingAction),
+    MovePin(PinMove),
     Notice(NoticeButton),
     QueryClear,
     Prompt(PromptAction),
@@ -2055,8 +2125,10 @@ pub enum SystemUiHitTarget {
     SearchScope(SearchScope),
     Calendar(CalendarAction),
     SwitcherApp,
+    SwitcherGroup,
     SnapRatio(u8),
     Meeting(MeetingAction),
+    MovePin(PinMove),
     /// No system-UI frame has been painted yet (or this backend has no
     /// compositor hit map). Input should be left untouched.
     #[default]
@@ -2089,8 +2161,10 @@ impl SystemUiHitTarget {
     pub(crate) fn button(self) -> Option<SystemUiButton> {
         match self {
             Self::SwitcherApp => Some(SystemUiButton::SwitcherApp),
+            Self::SwitcherGroup => Some(SystemUiButton::SwitcherGroup),
             Self::SnapRatio(ratio) => Some(SystemUiButton::SnapRatio(ratio)),
             Self::Meeting(action) => Some(SystemUiButton::Meeting(action)),
+            Self::MovePin(action) => Some(SystemUiButton::MovePin(action)),
             Self::QueryClear => Some(SystemUiButton::QueryClear),
             Self::Prompt(action) => Some(SystemUiButton::Prompt(action)),
             Self::Timeline(id, action) => Some(SystemUiButton::Timeline(id, action)),
@@ -2160,7 +2234,7 @@ impl SystemUiOverlay {
             && self.snap_assist.is_none()
         {
             return crate::backend::compositor_common::switcher_cards::empty_search(viewport)
-                .map(|layout| layout.with_app_filter(strip.app_filter));
+                .map(|layout| layout.with_app_buttons(strip));
         }
         if strip.cards.len() != self.items.len()
             || self.selected.is_none_or(|i| i >= strip.cards.len())
@@ -2176,7 +2250,7 @@ impl SystemUiOverlay {
             )
         } else {
             crate::backend::compositor_common::switcher_cards::geometry(viewport, strip.cards.len())
-                .map(|layout| layout.with_app_filter(strip.app_filter))
+                .map(|layout| layout.with_app_buttons(strip))
         }
     }
 
@@ -2369,6 +2443,15 @@ pub struct ScrollWindow {
     pub total: usize,
 }
 
+/// Press and release must identify both the control and its destination.
+/// Even when there are only two pages, the arrows are distinct controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutStripButton {
+    Compare(usize),
+    Previous(usize),
+    Next(usize),
+}
+
 /// The layout picker's contents: one film cell per layout.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LayoutFilmstrip {
@@ -2376,7 +2459,9 @@ pub struct LayoutFilmstrip {
     pub selected: usize,
     /// The original layout and the most recently browsed alternative.
     pub comparison: Option<[usize; 2]>,
-    pub comparison_press: Option<usize>,
+    pub button_press: Option<LayoutStripButton>,
+    /// Empty workspaces illustrate each layout with sample windows.
+    pub examples: bool,
     pub paused: bool,
     /// Fraction of the auto-confirm delay already elapsed, `0.0..=1.0`.
     pub countdown: f32,

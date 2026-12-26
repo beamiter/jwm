@@ -6,7 +6,8 @@ use super::{
     SystemUiState,
 };
 use crate::backend::api::{
-    CalculatorVisual, ClockAnswer, LauncherScope, MeetingAction, PickerDetail,
+    CalculatorVisual, ClockAnswer, LauncherScope, MeetingAction, MoveDirection, PickerDetail,
+    PinMove,
 };
 use crate::jwm::features::launcher::{AgentEntry, CalculationDetails};
 use crate::jwm::features::launcher::{QueryMode, format_conversion, format_result};
@@ -733,6 +734,61 @@ impl SystemUiState {
         Ok(true)
     }
 
+    /// The two affected slots must still belong to the selected pin and
+    /// its current neighbor. Hidden pins keep their slots while filtering.
+    pub(crate) fn launcher_pin_moves(&self) -> Option<[Option<PinMove>; 2]> {
+        let Self::Launcher {
+            selected,
+            matches,
+            entries,
+            usage,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if self.launcher_scope()? != LauncherScope::Pinned || matches.len() < 2 {
+            return None;
+        }
+        self.pointer_list_slice()?.selected(*selected)?;
+        let slot = |index: usize| -> Option<usize> {
+            let LauncherRow::App(app) = matches.get(index)? else {
+                return None;
+            };
+            let entry = entries.get(*app)?;
+            usage
+                .pins
+                .position(entry.desktop_id.as_deref(), &entry.name)
+        };
+        let from = slot(*selected)?;
+        Some(MoveDirection::ALL.map(|direction| {
+            let to = slot(direction.neighbor(*selected, matches.len())?)?;
+            (from != to).then_some(PinMove { from, to })
+        }))
+    }
+
+    pub(crate) fn move_launcher_pin(
+        &mut self,
+        action: PinMove,
+        save: impl FnOnce(&crate::jwm::features::launcher::AppPins) -> std::io::Result<()>,
+    ) -> Result<bool, &'static str> {
+        if !self
+            .launcher_pin_moves()
+            .is_some_and(|moves| moves.contains(&Some(action)))
+        {
+            return Ok(false);
+        }
+        let Self::Launcher { usage, .. } = self else {
+            return Ok(false);
+        };
+        if !usage.pins.exchange(action.from, action.to, save)? {
+            return Ok(false);
+        }
+        self.resume_keyboard_viewport();
+        self.refresh_launcher_matches(RefreshSource::Pins);
+        Ok(true)
+    }
+
     pub(crate) fn launcher_scope(&self) -> Option<LauncherScope> {
         self.scoped_query().map(|(scope, _)| scope)
     }
@@ -873,9 +929,9 @@ impl SystemUiState {
                     aliases: &entry.aliases,
                     sort_key: &entry.sort_key,
                     usage: usage.score(&entry.name, now),
-                    pinned: usage
+                    pin_order: usage
                         .pins
-                        .contains(entry.desktop_id.as_deref(), &entry.name),
+                        .position(entry.desktop_id.as_deref(), &entry.name),
                     desktop: entry.desktop_id.is_some(),
                 })
                 .collect::<Vec<_>>()

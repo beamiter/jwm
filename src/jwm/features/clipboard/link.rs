@@ -120,6 +120,7 @@ impl Link {
             clipboard: Some(Box::new(ClipboardPreview {
                 id,
                 swatch: None,
+                order: None,
                 cleaned_link: self.cleaned.as_deref().map(|text| detail_text(text, false)),
                 actions: [clean, Some((ClipboardAction::Host, self.host)), None],
                 shortcuts: [true; 3],

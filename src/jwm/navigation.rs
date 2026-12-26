@@ -567,9 +567,7 @@ impl Jwm {
         // list instead of rebuilding it.
         if self.features.system_ui.is_window_switcher() {
             // An IPC step must not move the app under a held filter button.
-            if self.features.system_ui_button_down
-                == Some(crate::backend::api::SystemUiButton::SwitcherApp)
-            {
+            if self.switcher_header_held() {
                 return Ok(());
             }
             self.features
@@ -692,6 +690,7 @@ impl Jwm {
             viewport.width as f32 / scale,
         );
         self.features.switcher_app = None;
+        self.features.switcher_groups = None;
         self.features.system_ui = crate::jwm::features::SystemUiState::switcher_with_icons(
             ListKind::SwitcherCards {
                 application_only,

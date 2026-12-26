@@ -8,7 +8,7 @@
 //! live desktop rather than a preview of one. That is also why cancelling has
 //! to put the original layout back.
 
-use crate::backend::api::Backend;
+use crate::backend::api::{Backend, LayoutStripButton};
 use crate::backend::compositor_common::layout_strip;
 use crate::config::CONFIG;
 use crate::core::layout::LayoutEnum;
@@ -217,6 +217,17 @@ impl Jwm {
         if self.dismiss_stale_layout_picker(backend) {
             return true;
         }
+        let Some(picker) = self.features.system_ui.layout_picker() else {
+            return false;
+        };
+        let viewport = self.system_ui_viewport().rect();
+        let geo = layout_strip::picker_geometry(viewport, picker.layouts.len(), picker.selected);
+        if let Some([prev, next]) = geo.page_starts {
+            if direction != 0 {
+                self.show_layout_picker_page(backend, if direction < 0 { prev } else { next });
+            }
+            return true;
+        }
         let Some(picker) = self.features.system_ui.layout_picker_mut() else {
             return false;
         };
@@ -226,6 +237,20 @@ impl Jwm {
         self.apply_picked_layout(backend, target);
         self.sync_system_ui(backend);
         true
+    }
+
+    /// Turning a page is an explicit browsing action. Leave time to inspect
+    /// each new set of thumbnails, even when the pointer leaves the strip.
+    fn show_layout_picker_page(&mut self, backend: &mut dyn Backend, index: usize) {
+        if self.dismiss_stale_layout_picker(backend) {
+            return;
+        }
+        if let Some(picker) = self.features.system_ui.layout_picker_mut() {
+            picker.select_and_pause(index);
+            let target = picker.selected_layout();
+            self.apply_picked_layout(backend, target);
+            self.sync_system_ui(backend);
+        }
     }
 
     /// An explicit comparison is sticky. Returning to the opening side also
@@ -258,7 +283,7 @@ impl Jwm {
         let Some(picker) = self.features.system_ui.layout_picker_mut() else {
             return;
         };
-        picker.compare(index);
+        picker.select_and_pause(index);
         // Also resnapshot the history on the original side, where the real
         // layout has already been restored and the apply itself is a no-op.
         let layout = picker.selected_layout();
@@ -266,18 +291,25 @@ impl Jwm {
         self.sync_system_ui(backend);
     }
 
-    pub(crate) fn release_layout_comparison(&mut self, backend: &mut dyn Backend, x: f64, y: f64) {
+    pub(crate) fn release_layout_button(&mut self, backend: &mut dyn Backend, x: f64, y: f64) {
         let Some(armed) = self
             .features
             .system_ui
             .layout_picker_mut()
-            .and_then(|p| p.comparison_press.take())
+            .and_then(|p| p.button_press.take())
         else {
             return;
         };
         let (inside, _, target) = self.layout_picker_hit(x, y);
         if target == Some(armed) {
-            self.compare_layout_picker(backend, target);
+            match armed {
+                LayoutStripButton::Compare(index) => {
+                    self.compare_layout_picker(backend, Some(index))
+                }
+                LayoutStripButton::Previous(index) | LayoutStripButton::Next(index) => {
+                    self.show_layout_picker_page(backend, index);
+                }
+            }
         } else {
             if let Some(picker) = self.features.system_ui.layout_picker_mut() {
                 picker.pointer_inside(inside);
@@ -318,7 +350,7 @@ impl Jwm {
         let Some(picker) = self.features.system_ui.layout_picker_mut() else {
             return;
         };
-        if picker.comparison_press.is_some() {
+        if picker.button_press.is_some() {
             return;
         }
         let changed = picker.pointer_inside(inside);
@@ -330,17 +362,17 @@ impl Jwm {
         self.sync_system_ui(backend);
     }
 
-    /// Heading buttons wait for a matching release. Cell presses and clicks
+    /// Heading and page buttons wait for a matching release. Cell presses and clicks
     /// outside the strip retain their existing immediate commit behavior.
     pub(crate) fn click_layout_picker(&mut self, backend: &mut dyn Backend, x: f64, y: f64) {
         if self.dismiss_stale_layout_picker(backend) {
             return;
         }
-        let (_, cell, comparison) = self.layout_picker_hit(x, y);
-        if let Some(index) = comparison {
+        let (_, cell, button) = self.layout_picker_hit(x, y);
+        if let Some(button) = button {
             if let Some(picker) = self.features.system_ui.layout_picker_mut() {
                 picker.pointer_inside(true);
-                picker.comparison_press = Some(index);
+                picker.button_press = Some(button);
                 self.sync_system_ui(backend);
             }
             return;
@@ -569,25 +601,30 @@ impl Jwm {
     }
 
     /// Whether a global point is on the panel and which cell it hits. The hit-test reads
-    /// the same geometry the compositors draw: `strip_geometry` over the
+    /// the same geometry the compositors draw: `picker_geometry` over the
     /// viewport `sync_system_ui` pushes with the overlay and the picker's own
     /// layout count, with the highlighted cell lifted the way it is painted
     /// (`layout_strip::presented_cell`). Passing the selection is what keeps
     /// a press on the lifted card from being tested against the film's
     /// resting place twelve percent smaller.
-    fn layout_picker_hit(&self, x: f64, y: f64) -> (bool, Option<usize>, Option<usize>) {
+    fn layout_picker_hit(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> (bool, Option<usize>, Option<LayoutStripButton>) {
         let Some(picker) = self.features.system_ui.layout_picker() else {
             return (false, None, None);
         };
-        let geometry =
-            layout_strip::strip_geometry(self.system_ui_viewport().rect(), picker.layouts.len());
+        let geometry = layout_strip::picker_geometry(
+            self.system_ui_viewport().rect(),
+            picker.layouts.len(),
+            picker.selected,
+        );
         let (x, y) = (x as f32, y as f32);
         (
             geometry.contains(x, y),
             layout_strip::cell_at(&geometry, Some(picker.selected), x, y),
-            picker
-                .comparison()
-                .and_then(|pair| geometry.comparison_at(pair, x, y)),
+            geometry.button_at(picker.comparison(), x, y),
         )
     }
 

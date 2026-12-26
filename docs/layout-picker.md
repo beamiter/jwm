@@ -39,6 +39,18 @@ treated as if it began at `(0, 0)`.
     └───────────────────────────────────────────────────────────────┘
 ```
 
+## Browse layout pages
+
+On narrow screens the strip shows fewer, larger thumbnails at a time.
+Use **Page Up** or **Page Down**, or click an arrow beside the layout
+name, to preview the first layout on the previous or next page. Paging
+wraps at the ends and pauses auto-apply. Press **P** to resume the timer.
+Press and release on the same arrow to turn a page. Drag off to cancel.
+
+The layout numbers stay the same across pages. For example, **5** goes
+straight to Grid. **Home** and **End** jump to the first and last layout.
+Comparing two layouts takes you to the page containing each one.
+
 ## Compare two layouts
 
 Press **Alt+Space**, release **Alt** and press **5** to try Grid. If Grid
@@ -86,9 +98,9 @@ destination layout. Press `Alt+Space` again to browse on the new desktop.
 | `1` through `9` | Preview that position in the strip |
 | Arrow keys, wheel, `Tab` / `Shift+Tab`, `Space` / `Shift+Space` | Step through layouts, wrapping at the ends |
 | `Home` / `End` | Preview the first or last layout |
-| `Page Up` / `Page Down` | Move a quarter of the strip, stopping at either end |
+| `Page Up` / `Page Down` | Browse [pages](#browse-layout-pages) or, if everything fits, step a quarter of the strip without wrapping |
 | `Enter` or middle-click | Apply the highlighted layout |
-| Click outside the comparison buttons | Apply the layout under the pointer, or the highlighted layout elsewhere |
+| Click outside the comparison and page buttons | Apply the layout under the pointer, or the highlighted layout elsewhere |
 | `Esc` or right-click | Cancel and restore the previous state |
 
 The heading shows when auto-apply is paused. A progress bar tracks the
@@ -98,8 +110,10 @@ labels and keeps the selected layout in the caption.
 ## What the thumbnails show
 
 The strip uses the current work area, gaps and tiled windows. It samples
-up to 64 clients and reports the total in the heading. Empty workspaces
-have empty frames. The caption estimates the smallest tile for the
+up to 64 clients and reports the total in the heading. When no windows
+are tiled, **Example** marks sample arrangements made by the layout engine.
+The strip switches to the actual windows as soon as one is tiled.
+When space permits, the caption estimates the smallest tile for the
 selected layout, with special notes for Deck, Scrolling and Float.
 A line above the frame shows whether the layout leaves room for the
 status bar.

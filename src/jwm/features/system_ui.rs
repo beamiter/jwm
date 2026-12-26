@@ -3266,7 +3266,7 @@ impl SystemUiState {
         history: &crate::jwm::features::ClipboardHistory,
     ) -> Option<crate::backend::api::PickerDetail> {
         if let Some(selection) = self.clipboard_marks() {
-            return selection.detail(history);
+            return selection.detail(history, self.clipboard_target().map(|(id, _)| id));
         }
         let (id, start) = self.clipboard_target()?;
         history.detail(id, start)
@@ -3320,6 +3320,29 @@ impl SystemUiState {
             if let Err(reason) = selection.set_separator(separator, history) {
                 message.push_str(reason);
             }
+        }
+    }
+
+    pub(crate) fn move_clipboard_mark(
+        &mut self,
+        expected: u64,
+        id: u64,
+        direction: crate::backend::api::MoveDirection,
+    ) {
+        // Focus can move without changing the mark revision. Require both
+        // the painted revision and the same highlighted history entry.
+        if self
+            .clipboard_target()
+            .is_some_and(|(current, _)| current == id)
+            && let Self::ListPanel {
+                clipboard_selection: Some(selection),
+                message,
+                ..
+            } = self
+            && selection.revision() == expected
+            && selection.move_mark(id, direction)
+        {
+            message.clear();
         }
     }
 
@@ -14045,6 +14068,59 @@ Keywords=action-only;
             assert!(state.selected_window().is_none());
             assert_eq!(state.select_visible_row(0), None);
         }
+    }
+
+    #[test]
+    fn launcher_pin_move_swaps_only_current_matches_and_preserves_the_selected_app() {
+        use crate::backend::api::{LauncherScope, PinMove};
+        let mut state = launcher_with(
+            &[
+                ("Music", false),
+                ("Calendar", false),
+                ("Studio Music", false),
+            ],
+            "",
+        );
+        for i in [1, 1, 2] {
+            assert!(state.toggle_launcher_pin(Some(i), |_| Ok(())).unwrap());
+        }
+        assert!(state.launcher_pin_moves().is_none());
+        assert!(state.set_launcher_scope(LauncherScope::Pinned));
+        assert_eq!(
+            state.overlay_parts().items,
+            ["★  Studio Music", "★  Calendar", "★  Music"]
+        );
+        let stale = state.launcher_pin_moves().unwrap()[1].unwrap();
+        for ch in "music".chars() {
+            state.push_char(ch);
+        }
+        assert_eq!(state.overlay_parts().items, ["★  Studio Music", "★  Music"]);
+        assert!(!state.move_launcher_pin(stale, |_| unreachable!()).unwrap());
+        let down = PinMove { from: 0, to: 2 };
+        assert_eq!(state.launcher_pin_moves(), Some([None, Some(down)]));
+        assert!(
+            state
+                .move_launcher_pin(down, |_| Err(std::io::Error::other("read-only")))
+                .is_err()
+        );
+        assert_eq!(state.overlay_parts().selected, Some(0));
+        assert!(state.move_launcher_pin(down, |_| Ok(())).unwrap());
+        assert_eq!(state.selected_launch().unwrap().id, "Studio Music");
+        assert_eq!(state.overlay_parts().selected, Some(1));
+        assert_eq!(
+            state.launcher_pin_moves(),
+            Some([Some(PinMove { from: 2, to: 0 }), None])
+        );
+        assert!(!state.move_launcher_pin(down, |_| unreachable!()).unwrap());
+        for _ in "music".chars() {
+            state.backspace();
+        }
+        assert_eq!(
+            state.overlay_parts().items,
+            ["★  Music", "★  Calendar", "★  Studio Music"]
+        );
+        state.toggle_launcher_pin(None, |_| Ok(())).unwrap();
+        assert!(state.launcher_pin_moves().is_none());
     }
 
     #[test]

@@ -74,9 +74,11 @@ not a new tiling paradigm and not a feature-count race.
 | [Check text contrast](docs/launcher.md#color-contrast) | In **Alt+R**, enter `contrast: #172554 on #dbeafe` or `对比度：＃７７７ ＃ｆｆｆ`. **Enter** copies the contrast ratio. |
 | [Pin a favorite app](docs/launcher.md#pin-an-application) | In **Alt+R**, highlight an application and press **Ctrl+P** or right-click it. From All, press **Ctrl+Shift+Tab** for Pinned. |
 | [Compare two windows](docs/expose.md#compare-two-live-windows) | In **Alt+E**, press **F2** or **Shift+click** a window to hold it in view. Use the arrows to compare it with other matches. **Esc** restores the grid. |
+| [Group windows by app](docs/window-switcher.md#group-windows-by-app) | Hold **Alt** after **Alt+Tab**, press **F3** and use **Tab** to browse apps. Backtick cycles through the windows on a card. |
 | [Filter open windows](docs/window-switcher.md#find-a-window-while-switching) | Hold **Alt** after **Alt+Tab** and type `"sales report" -draft`. Release **Alt** to switch. With no matches, focus stays put. |
 | [Isolate an app while switching](docs/window-switcher.md#isolate-the-highlighted-app) | Hold **Alt** in **Alt+Tab**. Highlight a window and press **F2** to see only that app. Press **F2** again to restore all matches. |
-| [Combine text copies](docs/clipboard.md#combine-text-copies) | In **Ctrl+Alt+V**, mark entries with **Ctrl+Space** or **Shift+click**. **F1**, **F2** and **F3** choose newlines, spaces or commas. **Enter** copies the marked texts in order. |
+| [Arrange pinned apps](docs/launcher.md#arrange-pinned-applications) | Open **Alt+R**, press **Ctrl+Shift+Tab** for Pinned and move an app with **Ctrl+Up** or **Ctrl+Down**. |
+| [Combine text copies](docs/clipboard.md#combine-text-copies) | In **Ctrl+Alt+V**, mark entries with **Ctrl+Space** or **Shift+click**. **Ctrl+Up** and **Ctrl+Down** reorder a marked entry. **F1**, **F2** and **F3** choose newlines, spaces or commas. **Enter** copies the marked texts in order. |
 | [Join lines or remove indentation](docs/clipboard.md#join-lines-or-remove-shared-indentation) | In **Ctrl+Alt+V**, choose multiline text. **F1** joins lines, **F2** removes shared indentation when available and **Enter** copies the original. |
 | [Copy a clean link](docs/clipboard.md#copy-a-clean-link-or-host) | Select a web link in **Ctrl+Alt+V**. **F1** removes recognized tracking fields when available. **F2** copies the host. **Enter** keeps the original. |
 | [Explore Earth after sunset](docs/astronomy-wallpaper.md#earth-after-sunset) | Press **Ctrl+Alt+W**, search for **Earth** and apply it. Close the picker, drag the globe towards the night side and zoom in with the wheel. |
@@ -97,6 +99,7 @@ not a new tiling paradigm and not a feature-count race.
 | [Copy a date range](docs/calendar.md#copy-a-date-range) | In **Alt+F9**, press **Space** to mark a date, then use **Shift** with the arrow keys to extend the range. **Enter** copies both dates in chronological order. |
 | [Find a control](docs/control-center.md#finding-controls) | Press **Alt+F10**, then **Ctrl+F**. Type `dnd` or `勿扰` and press **Enter** to toggle Do Not Disturb. |
 | [Browse one app’s windows](docs/expose.md#seeing-one-application) | In **Alt+E**, highlight a window and press **Ctrl+Tab**. Press **Ctrl+Tab** again to restore your search and selection. |
+| [Browse layout pages](docs/layout-picker.md#browse-layout-pages) | On a narrow screen, press **Alt+Space**, release **Alt** and use **Page Up** or **Page Down** to see the next set of layouts. |
 | [Compare window layouts](docs/layout-picker.md#compare-two-layouts) | Press **Alt+Space**, release **Alt** and try **1–9**. Press **C** or **Ctrl+Tab** to pause and switch between the original and the preview. **Esc** restores the original. |
 | [Browse occupied workspaces](docs/tags-overview.md) | Press **Alt+O**, then **Tab** to skip empty workspaces. Press **Enter** to switch. |
 | [Change search scope](docs/launcher.md#search-scopes) | In **Alt+R**, type a name and press **Ctrl+Tab** to cycle through applications, windows and other results. |

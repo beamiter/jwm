@@ -1,7 +1,7 @@
 //! Preferences are independent of launch frequency. Store only identifiers,
 //! never a translated label, command argument or executable path.
 use super::{MAX_TRACKED, MAX_USAGE_ID_BYTES, atomic_write_usage, read_usage, usage_path};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
@@ -9,8 +9,8 @@ const FILE: &str = "launcher-pins";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AppPins {
-    desktop: BTreeSet<String>,
-    program: BTreeSet<String>,
+    desktop: BTreeMap<String, usize>,
+    program: BTreeMap<String, usize>,
 }
 
 fn valid(id: &str) -> bool {
@@ -26,10 +26,15 @@ impl AppPins {
     }
 
     pub(crate) fn contains(&self, desktop_id: Option<&str>, name: &str) -> bool {
+        self.position(desktop_id, name).is_some()
+    }
+
+    pub(crate) fn position(&self, desktop_id: Option<&str>, name: &str) -> Option<usize> {
         match desktop_id {
-            Some(id) => self.desktop.contains(id),
-            None => self.program.contains(name),
+            Some(id) => self.desktop.get(id),
+            None => self.program.get(name),
         }
+        .copied()
     }
 
     fn parse(text: &str) -> Self {
@@ -44,12 +49,14 @@ impl AppPins {
             if !valid(id) {
                 continue;
             }
+            let position = pins.len();
             match kind {
                 "desktop" => &mut pins.desktop,
                 "program" => &mut pins.program,
                 _ => continue,
             }
-            .insert(id.to_owned());
+            .entry(id.to_owned())
+            .or_insert(position);
         }
         pins
     }
@@ -62,11 +69,15 @@ impl AppPins {
 
     fn serialize(&self) -> String {
         use std::fmt::Write;
-        let mut text = String::new();
+        let mut ordered = vec![("", ""); self.len()];
         for (kind, entries) in [("desktop", &self.desktop), ("program", &self.program)] {
-            for id in entries {
-                let _ = writeln!(text, "{kind} {id}");
+            for (id, &index) in entries {
+                ordered[index] = (kind, id.as_str());
             }
+        }
+        let mut text = String::new();
+        for (kind, id) in ordered {
+            let _ = writeln!(text, "{kind} {id}");
         }
         text
     }
@@ -74,6 +85,41 @@ impl AppPins {
     pub(crate) fn save(&self) -> io::Result<()> {
         let path = usage_path().ok_or_else(|| io::Error::other("No user data directory"))?;
         atomic_write_usage(&path.with_file_name(FILE), self.serialize().as_bytes())
+    }
+
+    fn positions(&mut self) -> impl Iterator<Item = &mut usize> {
+        self.desktop.values_mut().chain(self.program.values_mut())
+    }
+
+    pub(crate) fn exchange(
+        &mut self,
+        from: usize,
+        to: usize,
+        save: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> Result<bool, &'static str> {
+        if from == to || from.max(to) >= self.len() {
+            return Ok(false);
+        }
+        let mut next = self.clone();
+        for rank in next.positions() {
+            if *rank == from {
+                *rank = to;
+            } else if *rank == to {
+                *rank = from;
+            }
+        }
+        self.commit(next, save)?;
+        Ok(true)
+    }
+
+    fn commit(
+        &mut self,
+        next: Self,
+        save: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> Result<(), &'static str> {
+        save(&next).map_err(|_| "Could not save pinned applications")?;
+        *self = next;
+        Ok(())
     }
 
     /// A failed save leaves the list, selection and pin badge untouched.
@@ -88,20 +134,30 @@ impl AppPins {
             return Err("Application cannot be pinned");
         }
         let mut next = self.clone();
-        let entries = if desktop_id.is_some() {
-            &mut next.desktop
+        let removed = if desktop_id.is_some() {
+            next.desktop.remove(id)
         } else {
-            &mut next.program
+            next.program.remove(id)
         };
-        if !entries.remove(id) {
+        if let Some(old) = removed {
+            for rank in next.positions().filter(|rank| **rank > old) {
+                *rank -= 1;
+            }
+        } else {
             if self.len() >= MAX_TRACKED {
                 return Err("Unpin an application first");
             }
-            entries.insert(id.to_owned());
+            for rank in next.positions() {
+                *rank += 1;
+            }
+            let entries = if desktop_id.is_some() {
+                &mut next.desktop
+            } else {
+                &mut next.program
+            };
+            entries.insert(id.to_owned(), 0);
         }
-        save(&next).map_err(|_| "Could not save pinned applications")?;
-        *self = next;
-        Ok(())
+        self.commit(next, save)
     }
 }
 
@@ -140,6 +196,33 @@ mod tests {
         assert_eq!(fs::read_to_string(&history).unwrap(), "3 1 Editor\n");
         assert_eq!(UsageStore::load_from_path(&history).pins, pins);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn launcher_pin_order_survives_duplicate_ids_gaps_and_a_failed_write() {
+        let source = "program calc\ndesktop calc\nprogram paint\ndesktop calc\n";
+        let mut pins = AppPins::parse(source);
+        assert_eq!(pins.position(Some("calc"), ""), Some(1));
+        assert_eq!(pins.position(None, "calc"), Some(0));
+        let initial = pins.clone();
+        assert!(
+            pins.exchange(0, 2, |_| Err(io::Error::other("read only")))
+                .is_err()
+        );
+        assert_eq!(pins, initial);
+        assert!(!pins.exchange(0, 3, |_| unreachable!()).unwrap());
+        assert!(pins.exchange(0, 2, |_| Ok(())).unwrap());
+        assert_eq!(
+            pins.serialize(),
+            "program paint\ndesktop calc\nprogram calc\n"
+        );
+        pins.toggle(Some("calc"), "", |_| Ok(())).unwrap();
+        pins.toggle(Some("notes.desktop"), "", |_| Ok(())).unwrap();
+        assert_eq!(
+            pins.serialize(),
+            "desktop notes.desktop\nprogram paint\nprogram calc\n"
+        );
+        assert_eq!(AppPins::parse(&pins.serialize()), pins);
     }
 
     #[test]

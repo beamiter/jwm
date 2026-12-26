@@ -6,7 +6,8 @@ use super::{Bitmap, SystemUiOverlay, font, panel, row_icons, ui_theme};
 #[cfg(test)]
 use crate::backend::api::ColorFormat;
 use crate::backend::api::{
-    ClipboardAction, ClipboardSeparator, SystemUiButton, SystemUiButtonState, SystemUiPicker,
+    ClipboardAction, ClipboardSeparator, MoveDirection, SystemUiButton, SystemUiButtonState,
+    SystemUiPicker,
 };
 use panel::{Control, ControlStyle, Rect, Size};
 use ui_theme::UiPalette;
@@ -94,15 +95,12 @@ pub(super) fn answer(
 }
 
 /// Share the same gaps and label centres between the texture and hit map.
-fn separator_buttons([left, top, width, height]: Rect) -> [(ClipboardSeparator, Rect); 3] {
+fn action_strip([left, top, width, height]: Rect) -> [Rect; 3] {
     let step = (width + 6.) / 3.;
     std::array::from_fn(|i| {
         let x = (step * i as f32).round();
         let end = (step * (i + 1) as f32).round();
-        (
-            ClipboardSeparator::ALL[i],
-            [left + x, top, end - x - 6., height],
-        )
+        [left + x, top, end - x - 6., height]
     })
 }
 
@@ -167,6 +165,43 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
             let Some(mut row) = super::surface::Surface::new(width, row_h, desc, scale) else {
                 return Default::default();
             };
+            if let Some(order) = preview.order {
+                // Reuse the final action row. The preview keeps its full
+                // height and Copy stays at the same edge after each move.
+                for (j, [x, _, w, _]) in
+                    action_strip([0., 0., width, row_h]).into_iter().enumerate()
+                {
+                    let (label, ink) = if let Some(&direction) = MoveDirection::ALL.get(j) {
+                        if order.action(direction).is_some() {
+                            let arrow = if direction == MoveDirection::Up {
+                                "↑"
+                            } else {
+                                "↓"
+                            };
+                            let long = format!("{arrow} Move #{}", order.index + 1);
+                            let label = if font::measure_ui_text_width(&long, desc, small) as f32
+                                <= w - 9.
+                            {
+                                long
+                            } else {
+                                format!("{arrow} #{}", order.index + 1)
+                            };
+                            (label, ui.item_ink)
+                        } else {
+                            (
+                                if j == 0 { "First" } else { "Last" }.to_string(),
+                                ui.hint_ink,
+                            )
+                        }
+                    } else {
+                        (format!("Copy {}", order.count), ui.panel_title_ink)
+                    };
+                    let text = row.label(&label, small, w - 8., ink);
+                    row.centered(text, x + w * 0.5, row_h * 0.5);
+                }
+                slots[i + 1] = row.image;
+                continue;
+            }
             let mut left = 10.;
             if preview.separator().is_none() && preview.shortcuts[i] {
                 let glyph = row.label(&format!("F{}", i + 1), small, width * 0.2, ui.item_ink);
@@ -201,11 +236,10 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
                 else {
                     return Default::default();
                 };
-                for (i, (option, [x, _, w, _])) in separator_buttons([0., 0., width, row_h])
-                    .into_iter()
-                    .enumerate()
+                for (i, [x, _, w, _]) in
+                    action_strip([0., 0., width, row_h]).into_iter().enumerate()
                 {
-                    let name = option.label();
+                    let name = ClipboardSeparator::ALL[i].label();
                     let with_key = format!("F{}  {name}", i + 1);
                     let budget = w - 8.;
                     let label = if preview.shortcuts[i]
@@ -251,7 +285,11 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
                             [1., y - badge * 0.5, badge, badge],
                             badge * 0.5,
                             ui.hint_ink,
-                            super::picker::KEYCAP_ALPHA,
+                            if !more && preview.order.is_some_and(|order| order.index == i) {
+                                super::picker::KEYCAP_ALPHA.map(|value| value * 2)
+                            } else {
+                                super::picker::KEYCAP_ALPHA
+                            },
                         );
                         list.over(marker, x, y);
                         let text = if more { "More selected items" } else { line };
@@ -351,7 +389,7 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
 #[derive(Default)]
 pub(crate) struct Detail {
     pub(crate) positions: [Option<(f32, f32)>; SLOTS],
-    pub(crate) controls: [Option<Control>; 8],
+    pub(crate) controls: [Option<Control>; 10],
     pub(crate) clipboard_buttons: Option<panel::ClipboardButtons>,
     pub(crate) image: Option<Rect>,
     pub(crate) window: Option<Rect>,
@@ -452,7 +490,7 @@ impl Detail {
                 out.positions[3] = Some((left, (content_y + (room - body.1) * 0.5).round()));
             }
             let mut next = first;
-            let mut targets = [None; 4];
+            let mut targets = [None; 6];
             let mut add = |i: usize, rect, action, selected| {
                 let key = SystemUiButton::CopyClipboard(preview.id, action);
                 out.controls[4 + i] =
@@ -462,7 +500,8 @@ impl Detail {
             if let Some(current) = separator {
                 let strip = [left, first, title.0.floor(), row_h];
                 out.positions[2] = Some((left, first));
-                for (i, (option, rect)) in separator_buttons(strip).into_iter().enumerate() {
+                for (i, rect) in action_strip(strip).into_iter().enumerate() {
+                    let option = ClipboardSeparator::ALL[i];
                     add(
                         i + 1,
                         rect,
@@ -476,7 +515,17 @@ impl Detail {
                 let Some((action, _)) = slot else { continue };
                 let rect = [left, next, width, row_h];
                 next += stride;
-                add(i, rect, *action, separator.is_some());
+                if let Some(order) = preview.order {
+                    let strip = action_strip([left, rect[1], caption.0.floor(), row_h]);
+                    for (j, direction) in MoveDirection::ALL.into_iter().enumerate() {
+                        if let Some(movement) = order.action(direction) {
+                            add(4 + j, strip[j], movement, false);
+                        }
+                    }
+                    add(i, strip[2], *action, true);
+                } else {
+                    add(i, rect, *action, separator.is_some());
+                }
                 out.positions[1 + i] = Some((left, rect[1]));
             }
             out.clipboard_buttons = Some(panel::ClipboardButtons {
@@ -603,6 +652,74 @@ mod tests {
                 ))),
             }),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clipboard_move_buttons_follow_preview_and_omit_boundary_hits_at_every_scale() {
+        use crate::backend::api::ClipboardOrder;
+        let mut overlay = fixture();
+        let viewport = [0., 0., 1024., 700.];
+        let panes = panel::PickerPanes::new(&overlay, viewport);
+        let sizes = panel::SectionSizes {
+            title: (150., 30.),
+            query: (230., 20.),
+            items: (200., 120.),
+            hint: (200., 20.),
+            row_icons: 0.,
+        };
+        let visible = panel::visible_section_sizes(sizes, 3, overlay.list_viewport);
+        let (w, h) = panes.target_size(&visible, viewport[2], 0.);
+        let card = [-1030., 30., w, h];
+        let layout = panes.layout(card, &sizes, &overlay, overlay.selected);
+        let style = ControlStyle {
+            ui: ui_theme::palette(),
+            accent: [1.; 4],
+            opacity: 1.,
+        };
+        for scale in [1., 1.25, 1.5, 2.] {
+            for index in 0..3 {
+                let order = ClipboardOrder {
+                    id: 123,
+                    index,
+                    count: 3,
+                };
+                let detail = overlay.picker_detail.as_mut().unwrap();
+                detail.body = "North\nWest\nSouth".into();
+                let preview = detail.clipboard.as_mut().unwrap();
+                preview.swatch = None;
+                preview.order = Some(order);
+                let copy = ClipboardAction::CopyMarked(ClipboardSeparator::Lines);
+                preview.actions = [Some((copy, "New lines".into())), None, None];
+                let sizes = rasterize(&overlay, viewport, scale)
+                    .map(|(_, w, h)| (w as f32 / scale, h as f32 / scale));
+                let view = Detail::layout(
+                    &layout,
+                    &overlay,
+                    &style,
+                    sizes,
+                    false,
+                    false,
+                    Default::default(),
+                );
+                let hit = panel::HitGeometry::new(card, &layout, 3)
+                    .with_clipboard_buttons(view.clipboard_buttons);
+                let (x, y) = view.positions[1].unwrap();
+                let rects = action_strip([x, y, sizes[1].0.floor(), sizes[1].1]);
+                let expected = [
+                    order.action(MoveDirection::Up),
+                    order.action(MoveDirection::Down),
+                    Some(copy),
+                ];
+                for ([x, y, w, h], action) in rects.into_iter().zip(expected) {
+                    assert_eq!(
+                        hit.hit_test((x + w * 0.5) as f64, (y + h * 0.5) as f64),
+                        action.map_or(panel::Hit::Panel, |action| panel::Hit::CopyClipboard(
+                            42, action
+                        ))
+                    );
+                }
+            }
         }
     }
 
@@ -766,6 +883,7 @@ mod tests {
                     clipboard: Some(Box::new(ClipboardPreview {
                         id: 7,
                         swatch: None,
+                        order: None,
                         cleaned_link: clean.then(|| "https://example.org/".into()),
                         actions: [
                             clean.then(|| (ClipboardAction::CleanLink, "Remove 1 tracker".into())),
@@ -822,6 +940,7 @@ mod tests {
                     clipboard: Some(Box::new(ClipboardPreview {
                         id: 9,
                         swatch: None,
+                        order: None,
                         cleaned_link: None,
                         actions: [
                             Some((JoinLines, "3 lines → 1".into())),

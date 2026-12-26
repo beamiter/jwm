@@ -746,11 +746,36 @@ impl Jwm {
             self.sync_system_ui(backend);
             return;
         }
-        match self
+        self.reset_system_ui_buttons(backend);
+        let result = self
             .features
             .system_ui
-            .toggle_launcher_pin(row, crate::jwm::features::launcher::AppPins::save)
-        {
+            .toggle_launcher_pin(row, crate::jwm::features::launcher::AppPins::save);
+        self.finish_launcher_pin_edit(backend, result);
+    }
+
+    pub(crate) fn move_launcher_pin(
+        &mut self,
+        backend: &mut dyn Backend,
+        action: crate::backend::api::PinMove,
+    ) {
+        if self.system_ui_dirty {
+            self.sync_system_ui(backend);
+            return;
+        }
+        let result = self
+            .features
+            .system_ui
+            .move_launcher_pin(action, crate::jwm::features::launcher::AppPins::save);
+        self.finish_launcher_pin_edit(backend, result);
+    }
+
+    fn finish_launcher_pin_edit(
+        &mut self,
+        backend: &mut dyn Backend,
+        result: Result<bool, &'static str>,
+    ) {
+        match result {
             Ok(true) => {
                 self.system_ui_query_replace = false;
                 self.cancel_pointer_scroll(backend);
@@ -1216,6 +1241,7 @@ impl Jwm {
             } else if self.features.system_ui.is_window_switcher() {
                 parts.hint = crate::jwm::features::switcher::keyboard_hint(
                     self.features.window_switcher_mods,
+                    self.switcher_grouped(),
                 );
             }
             let config = CONFIG.load();
@@ -1327,6 +1353,11 @@ impl Jwm {
                         })
                 })
             };
+            let pin_controls = self.features.system_ui.launcher_pin_moves().map(|moves| {
+                let shortcuts = [keys::KEY_Up, keys::KEY_Down].map(|key| !bound(key, Mods::CONTROL));
+                parts.hint.insert_str(0, crate::backend::api::MoveDirection::hint(shortcuts));
+                crate::backend::api::PinControls { moves, shortcuts }
+            });
             if self.features.system_ui.has_meeting() {
                 let arrows = |mods| !bound(keys::KEY_Left, mods) && !bound(keys::KEY_Right, mods);
                 if arrows(Mods::empty()) {
@@ -1388,12 +1419,25 @@ impl Jwm {
                     shortcuts.iter().enumerate().filter(|(_, enabled)| **enabled)
                         .map(|(i, _)| format!("F{}", i + 1)).collect::<Vec<_>>().join("/")
                 };
-                let mode = if keys.is_empty() {
-                    label.to_string()
+                let move_hint = if clipboard_detail.as_ref().and_then(|d| d.clipboard.as_ref())
+                    .is_some_and(|preview| preview.order.is_some())
+                {
+                    crate::backend::api::MoveDirection::hint(
+                        [keys::KEY_Up, keys::KEY_Down].map(|key| !bound(key, Mods::CONTROL))
+                    )
                 } else {
-                    format!("{label} ({keys})")
+                    ""
                 };
-                parts.hint = format!("Enter copy {}   {mode}   Esc reset   {mark_key}   Click to mark   Ctrl+Tab filter", selection.len());
+                // On compact panes keep the count, separator and move gesture
+                // together, ahead of optional shortcut reminders.
+                let mode = if keys.is_empty() {
+                    format!("{label}   {move_hint}")
+                } else if move_hint.is_empty() {
+                    format!("{label} ({keys})   ")
+                } else {
+                    format!("{label}   {move_hint}{keys} separator   ")
+                };
+                parts.hint = format!("Enter copy {}   {mode}Esc reset   {mark_key}   Click to mark   Ctrl+Tab filter", selection.len());
             } else if let Some(preview) = clipboard_detail
                 .as_mut()
                 .and_then(|detail| detail.clipboard.as_mut())
@@ -1562,6 +1606,7 @@ impl Jwm {
             };
             SystemUiOverlay {
                 calculator_visual: self.features.system_ui.calculator_visual(),
+                pin_controls,
                 wallpaper_timeline,
                 wallpaper_rows,
                 shortcuts: self.features.system_ui.shortcut_rows(),
@@ -1640,7 +1685,8 @@ impl Jwm {
                             .collect(),
                         selected: picker.selected,
                         comparison: picker.comparison(),
-                        comparison_press: picker.comparison_press,
+                        button_press: picker.button_press,
+                        examples: picker.uses_examples(),
                         paused: picker.paused(),
                         countdown: picker.countdown(now),
                     }
@@ -2801,6 +2847,9 @@ impl Jwm {
         &mut self,
         backend: &mut dyn Backend,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.switcher_grouped() {
+            return Ok(());
+        }
         let Some((window, key)) = self.features.system_ui.selected_switcher_target() else {
             return Ok(());
         };
@@ -4287,6 +4336,12 @@ impl Jwm {
                 }
                 return Ok(());
             }
+            if keysym == keys::KEY_F3 && self.switcher_group_shortcut(clean_state) {
+                if !repeat && self.toggle_switcher_groups() {
+                    self.sync_system_ui(backend);
+                }
+                return Ok(());
+            }
             // Closing advances the highlight to another application. A held
             // Delete/BackSpace must not turn one close into a cascade through
             // the MRU list; navigation keys still repeat normally.
@@ -4686,6 +4741,22 @@ impl Jwm {
             // Bindings above have priority. Never type a reserved chord into
             // the query or commit a result the user hasn't seen yet.
             if clean_state == Mods::CONTROL && self.features.system_ui.is_launcher() {
+                if matches!(keysym, keys::KEY_Up | keys::KEY_Down)
+                    && self.features.system_ui.launcher_scope()
+                        == Some(crate::backend::api::LauncherScope::Pinned)
+                {
+                    let direction = usize::from(keysym == keys::KEY_Down);
+                    if !repeat
+                        && let Some(action) = self
+                            .features
+                            .system_ui
+                            .launcher_pin_moves()
+                            .and_then(|moves| moves[direction])
+                    {
+                        self.move_launcher_pin(backend, action);
+                    }
+                    return Ok(());
+                }
                 if keysym == keys::KEY_p {
                     if !repeat {
                         self.toggle_launcher_pin(backend, None);
@@ -5141,6 +5212,22 @@ impl Jwm {
                 } else if keysym == keys::KEY_Return && plain {
                     if !repeat {
                         self.copy_selected_clipboard(backend);
+                    }
+                } else if clean_state == Mods::CONTROL
+                    && matches!(keysym, keys::KEY_Up | keys::KEY_Down)
+                    && let Some(selection) = self.features.system_ui.clipboard_marks()
+                {
+                    use crate::backend::api::MoveDirection;
+                    let direction = if keysym == keys::KEY_Up {
+                        MoveDirection::Up
+                    } else {
+                        MoveDirection::Down
+                    };
+                    if !repeat
+                        && let Some((id, _)) = self.features.system_ui.clipboard_target()
+                        && let Some(action) = selection.order(id).and_then(|o| o.action(direction))
+                    {
+                        self.apply_clipboard_action(backend, selection.revision(), action);
                     }
                 } else if plain && !repeat && clipboard_action_key {
                     let slot = (keysym - keys::KEY_F1) as usize;
@@ -9386,6 +9473,61 @@ mod tests {
         press(&mut jwm, &mut backend, keys::KEY_F2, Mods::empty(), false);
         assert!(!jwm.features.system_ui.is_active());
         assert_eq!(before, jwm.clipboard_json());
+    }
+
+    #[test]
+    fn clipboard_order_keys_move_one_mark_across_a_filter_and_respect_panel_bindings() {
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        let before = jwm.clipboard_json();
+        let press = |jwm: &mut Jwm, backend: &mut _, key, mods, repeat| {
+            dispatch_shell_test_key(jwm, backend, &input, key, mods, repeat);
+        };
+        for (key, mods) in [
+            (keys::KEY_space, Mods::CONTROL),
+            (keys::KEY_c, Mods::empty()),
+            (keys::KEY_space, Mods::CONTROL),
+            (keys::KEY_Down, Mods::empty()),
+            (keys::KEY_space, Mods::CONTROL),
+            (keys::KEY_F3, Mods::empty()),
+        ] {
+            press(&mut jwm, &mut backend, key, mods, false);
+        }
+        let row = jwm.features.system_ui.clipboard_target().unwrap();
+        let joined = |jwm: &Jwm| {
+            jwm.features
+                .system_ui
+                .clipboard_marks()
+                .unwrap()
+                .joined(&jwm.features.clipboard)
+                .unwrap()
+        };
+        assert_eq!(joined(&jwm), "other text, cd drafts, cd documents");
+        for repeat in [false, true] {
+            press(
+                &mut jwm,
+                &mut backend,
+                keys::KEY_Up,
+                Mods::CONTROL | Mods::CAPS,
+                repeat,
+            );
+        }
+        assert_eq!(joined(&jwm), "other text, cd documents, cd drafts");
+        press(&mut jwm, &mut backend, keys::KEY_Up, Mods::CONTROL, false);
+        assert_eq!(joined(&jwm), "cd documents, other text, cd drafts");
+        assert_eq!(jwm.features.system_ui.clipboard_target(), Some(row));
+        assert_eq!(jwm.features.system_ui.clipboard_query(), Some("c"));
+        press(&mut jwm, &mut backend, keys::KEY_Down, Mods::CONTROL, false);
+        assert_eq!(joined(&jwm), "other text, cd documents, cd drafts");
+        jwm.key_bindings.push(WMKey::new(
+            Mods::CONTROL,
+            keys::KEY_Up,
+            Some(Jwm::clipboard_picker),
+            WMArgEnum::Int(0),
+        ));
+        press(&mut jwm, &mut backend, keys::KEY_Up, Mods::CONTROL, false);
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(jwm.clipboard_json(), before);
     }
 
     #[test]
@@ -13657,6 +13799,112 @@ mod tests {
             false,
         );
         assert_eq!(jwm.features.system_ui.selected_switcher_window(), Some(104));
+    }
+
+    #[test]
+    fn switcher_groups_preserve_the_representative_when_searching_and_expanding() {
+        use crate::jwm::types::{WMFuncType, WMKey};
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        let clients = ["Browser", "Editor", "EditorPlus", "EDITOR"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, class)| {
+                let window = WindowId::from_raw(100 + i as u64);
+                let key = add_floating_configure_client(&mut jwm, window, monitor, 0, false);
+                jwm.state.clients[key].class = class.into();
+                jwm.state.clients[key].name = format!("Plan P{i}");
+                key
+            })
+            .collect::<Vec<_>>();
+        jwm.state.monitors[monitor].set_selected_client_for_current_tag(Some(clients[0]));
+        let mut entries = jwm.window_switcher_snapshot();
+        entries.sort_by_key(|entry| entry.window);
+        jwm.features.window_switcher_mods = Mods::ALT;
+        jwm.install_window_cards(&mut backend, &entries, false, 3);
+        let selected = |j: &Jwm| j.features.system_ui.selected_switcher_window();
+        let count = |j: &Jwm| j.features.system_ui.switcher_card_rows().unwrap().1.len();
+        let mut key = |j: &mut Jwm, k, repeat| {
+            dispatch_shell_test_key(j, &mut backend, &input, k, Mods::ALT | Mods::CAPS, repeat);
+        };
+        key(&mut jwm, keys::KEY_F3, false);
+        key(&mut jwm, keys::KEY_F3, true);
+        let page = jwm.switcher_cards().unwrap();
+        assert!(page.grouped && page.group_shortcut);
+        assert_eq!(count(&jwm), 3);
+        assert_eq!(selected(&jwm), Some(103));
+        let representative = page
+            .cards
+            .iter()
+            .find(|card| card.window == Some(WindowId::from_raw(103)))
+            .unwrap();
+        assert_eq!((representative.ordinal, representative.count), (2, 2));
+        key(&mut jwm, keys::KEY_Delete, false);
+        assert_eq!(count(&jwm), 3);
+        key(&mut jwm, keys::KEY_Tab, false);
+        assert_eq!(selected(&jwm), Some(102));
+        key(&mut jwm, keys::KEY_Left, false);
+        assert_eq!(selected(&jwm), Some(103));
+        key(&mut jwm, keys::KEY_grave, false);
+        assert_eq!(selected(&jwm), Some(101));
+        key(&mut jwm, keys::KEY_F2, false);
+        assert_eq!(count(&jwm), 2);
+        assert!(!jwm.switcher_grouped());
+        key(&mut jwm, keys::KEY_Tab, false);
+        key(&mut jwm, keys::KEY_F2, false);
+        assert!(jwm.switcher_grouped());
+        assert_eq!(selected(&jwm), Some(103));
+        key(&mut jwm, keys::KEY_p, false);
+        key(&mut jwm, keys::KEY_1, false);
+        assert_eq!(count(&jwm), 1);
+        assert_eq!(selected(&jwm), Some(101));
+        assert_eq!(jwm.switcher_cards().unwrap().cards[0].count, 1);
+        key(&mut jwm, keys::KEY_z, false);
+        assert_eq!(selected(&jwm), None);
+        key(&mut jwm, keys::KEY_F3, false);
+        assert_eq!(count(&jwm), 0);
+        key(&mut jwm, keys::KEY_BackSpace, false);
+        assert_eq!(selected(&jwm), Some(101));
+        key(&mut jwm, keys::KEY_BackSpace, false);
+        assert_eq!(count(&jwm), 4);
+        jwm.key_bindings.push(WMKey::new(
+            Mods::ALT,
+            keys::KEY_F3,
+            Some(Jwm::window_switcher as WMFuncType),
+            WMArgEnum::Int(1),
+        ));
+        assert!(!jwm.switcher_cards().unwrap().group_shortcut);
+        key(&mut jwm, keys::KEY_F3, false);
+        assert_eq!(selected(&jwm), Some(102));
+        assert_eq!(count(&jwm), 4);
+        assert_eq!(jwm.get_selected_client_key(), Some(clients[0]));
+    }
+
+    #[test]
+    fn switcher_groups_revalidate_identity_and_keep_unknown_apps_separate() {
+        let (mut jwm, mut backend, _) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        for (i, class) in ["unknown", "", "Editor", "Editor"].into_iter().enumerate() {
+            let window = WindowId::from_raw(100 + i as u64);
+            let key = add_floating_configure_client(&mut jwm, window, monitor, 0, false);
+            jwm.state.clients[key].class = class.into();
+            jwm.state.clients[key].instance.clear();
+        }
+        let mut entries = jwm.window_switcher_snapshot();
+        entries.sort_by_key(|entry| entry.window);
+        jwm.install_window_cards(&mut backend, &entries, false, 2);
+        assert!(jwm.toggle_switcher_groups());
+        assert_eq!(
+            jwm.features.system_ui.switcher_card_rows().unwrap().1.len(),
+            3
+        );
+        let key = entries[2].client_key;
+        jwm.state.clients[key].class = "Changed".into();
+        assert!(jwm.switcher_action_target(102, key).is_none());
+        assert!(!jwm.cycle_switcher_application(false));
+        jwm.install_window_cards(&mut backend, &entries[2..], true, 0);
+        assert!(!jwm.toggle_switcher_groups());
+        assert!(jwm.features.switcher_groups.is_none());
     }
 
     #[test]

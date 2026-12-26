@@ -1,7 +1,7 @@
 //! Ordered picks for one clipboard panel. Only stable history IDs survive a
 //! redraw. Resolve the originals again when the user explicitly copies them.
 use super::{ClipboardAction, ClipboardEntry, ClipboardHistory, ClipboardPreview, MAX_TEXT_BYTES};
-use crate::backend::api::{ClipboardSeparator, PickerDetail};
+use crate::backend::api::{ClipboardOrder, ClipboardSeparator, MoveDirection, PickerDetail};
 
 const MISSING: &str = "A selected copy is no longer available";
 const LIMIT: &str = "Selection too large · 256 KiB maximum";
@@ -51,6 +51,27 @@ impl ClipboardSelection {
 
     pub(crate) fn number(&self, id: u64) -> Option<usize> {
         self.ids.iter().position(|item| *item == id).map(|i| i + 1)
+    }
+
+    pub(crate) fn order(&self, id: u64) -> Option<ClipboardOrder> {
+        let index = self.ids.iter().position(|item| *item == id)?;
+        (self.len() > 1).then_some(ClipboardOrder {
+            id,
+            index,
+            count: self.len(),
+        })
+    }
+
+    pub(crate) fn move_mark(&mut self, id: u64, direction: MoveDirection) -> bool {
+        let Some(order) = self.order(id) else {
+            return false;
+        };
+        let Some(next) = direction.neighbor(order.index, order.count) else {
+            return false;
+        };
+        self.ids.swap(order.index, next);
+        self.changed();
+        true
     }
 
     fn changed(&mut self) {
@@ -122,7 +143,11 @@ impl ClipboardSelection {
         Ok(joined)
     }
 
-    pub(crate) fn detail(&self, history: &ClipboardHistory) -> Option<PickerDetail> {
+    pub(crate) fn detail(
+        &self,
+        history: &ClipboardHistory,
+        selected: Option<u64>,
+    ) -> Option<PickerDetail> {
         let bytes = self.bytes(history, self.separator).ok()?;
         // Keep the detail bounded even for a full history. Never repeat
         // query strings or credentials from links hidden by a later filter.
@@ -160,6 +185,7 @@ impl ClipboardSelection {
             body: lines.join(self.separator.text()),
             clipboard: Some(Box::new(ClipboardPreview {
                 id: self.revision,
+                order: selected.and_then(|id| self.order(id)),
                 swatch: None,
                 cleaned_link: None,
                 actions: [
@@ -198,7 +224,7 @@ mod tests {
         for &id in &[ids[1], ids[0], ids[2]] {
             selection.toggle(id, &history).unwrap();
         }
-        let detail = selection.detail(&history).unwrap();
+        let detail = selection.detail(&history, None).unwrap();
         assert_eq!(detail.body.lines().count(), 3);
         assert!(!detail.body.contains("private"));
         let expected = format!("one\r\n  two \n{secret_link}\n{long}");
@@ -249,13 +275,56 @@ mod tests {
             selection.joined(&history).unwrap(),
             "  Red , Blue\r\nSky, https://example.org/?private"
         );
-        let detail = selection.detail(&history).unwrap();
+        let detail = selection.detail(&history, None).unwrap();
         assert!(detail.body.contains(", "));
         assert!(!detail.body.contains("private"));
         for id in ids {
             selection.toggle(id, &history).unwrap();
         }
         assert_eq!(selection.separator(), ClipboardSeparator::Lines);
+    }
+
+    #[test]
+    fn moving_a_mark_keeps_the_history_and_separator_and_invalidates_the_old_preview() {
+        let mut history = ClipboardHistory::new();
+        for value in ["Tokyo", "Paris", "Lima"] {
+            assert!(history.record(value, 1));
+        }
+        let ids: Vec<_> = history.picker_entries().map(|(_, id, _, _)| id).collect();
+        let mut marks = ClipboardSelection::default();
+        for &id in &ids {
+            marks.toggle(id, &history).unwrap();
+        }
+        marks
+            .set_separator(ClipboardSeparator::Comma, &history)
+            .unwrap();
+        let old = marks.revision();
+        assert!(!marks.move_mark(ids[0], MoveDirection::Up));
+        assert!(!marks.move_mark(ids[2], MoveDirection::Down));
+        assert!(!marks.move_mark(u64::MAX, MoveDirection::Up));
+        assert_eq!(marks.revision(), old);
+        assert!(history.record("New arrival", 2));
+        history.toggle_pin(2).unwrap();
+        marks.refresh(&history);
+        assert!(marks.move_mark(ids[1], MoveDirection::Up));
+        assert_ne!(marks.revision(), old);
+        let detail = marks.detail(&history, Some(ids[1])).unwrap();
+        assert_eq!(detail.body, "Paris, Lima, Tokyo");
+        assert_eq!(marks.joined(&history).unwrap(), detail.body);
+        let order = detail.clipboard.unwrap().order.unwrap();
+        assert_eq!((order.id, order.index, order.count), (ids[1], 0, 3));
+        assert!(order.action(MoveDirection::Up).is_none());
+        assert!(marks.move_mark(ids[1], MoveDirection::Down));
+        assert_eq!(marks.joined(&history).unwrap(), "Lima, Paris, Tokyo");
+        assert!(
+            marks
+                .detail(&history, None)
+                .unwrap()
+                .clipboard
+                .unwrap()
+                .order
+                .is_none()
+        );
     }
 
     #[test]

@@ -54,7 +54,7 @@ pub(super) fn draw(
     let line = UiPalette::ink(ui.item_ink, 0.8);
     let dim = UiPalette::ink(ui.hint_ink, 0.6);
     if let Some(strip) = &overlay.filmstrip {
-        let geo = film::strip_geometry(viewport, strip.cells.len());
+        let geo = film::picker_geometry(viewport, strip.cells.len(), strip.selected);
         canvas.round(
             geo.panel,
             film::panel_radius(geo.panel[2], geo.panel[3]),
@@ -62,7 +62,7 @@ pub(super) fn draw(
             Some(UiPalette::faded(accent, ui.panel_ring_alpha)),
         );
         canvas.round(geo.strip, 4., ui.track, None);
-        for (i, cell) in geo.cells.iter().enumerate() {
+        for (i, cell) in geo.visible_cells() {
             let selected = i == strip.selected;
             let (rect, frame) = film::presented_cell(cell, selected);
             canvas.round(

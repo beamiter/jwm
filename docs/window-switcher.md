@@ -112,6 +112,31 @@ modifier already steps the switcher, it keeps that binding and the button
 omits the shortcut. **App Windows**, touchpad switching and Snap Assist
 keep their existing scopes.
 
+## Group windows by app
+
+Hold **Alt** after **Alt+Tab** and press **F3** or click **Group apps**.
+Each app gets one card in most-recent order. The highlighted window stays
+selected, even if a different document from the same app appeared first.
+Windows without a known app stay separate.
+
+- **Tab**, the wheel and the numbered shortcuts browse apps.
+- A badge such as **2 / 4** marks the second of four matching windows.
+  Press **backtick** to change the window shown on that card, or add
+  **Shift** to go back. Other cards stay in place.
+- **F2** expands the highlighted app. Press it again to return to the
+  grouped view. **F3** or **Windows** restores the full window list.
+- Type to search every window, including the ones behind each card.
+  Switching views preserves the search and the highlighted match.
+
+Release **Alt** to focus the window shown on the highlighted card.
+**Esc** cancels. Grouping lasts for this gesture. To close a window,
+expand its app or return to the full list first. In grouped view middle
+click does nothing and **Delete** only edits an active search.
+
+On narrow screens the grouping button moves to the footer or hides when
+space runs out. A custom switcher binding on **F3** takes precedence.
+App Windows, Snap Assist and touchpad switching keep their existing views.
+
 ## Find a window while switching
 
 Hold **Alt** after pressing **Alt+Tab** and start typing a title or app

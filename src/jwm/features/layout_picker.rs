@@ -53,8 +53,8 @@ pub struct LayoutPickerState {
     pub origin: usize,
     /// Last distinct preview. Visiting the original leaves it available.
     pub(crate) candidate: Option<usize>,
-    /// An armed heading button owns the pointer until released or cancelled.
-    pub(crate) comparison_press: Option<usize>,
+    /// An armed comparison or page button owns the pointer until release.
+    pub(crate) button_press: Option<crate::backend::api::LayoutStripButton>,
     /// The monitor and per-tag slot that own this live preview. Pure picker
     /// construction leaves it unset; the JWM opener supplies the context.
     pub(crate) owner: Option<(crate::core::models::MonitorKey, usize)>,
@@ -89,7 +89,7 @@ impl LayoutPickerState {
             selected,
             origin: selected,
             candidate: None,
-            comparison_press: None,
+            button_press: None,
             owner: None,
             origin_previous: None,
             preview_previous: None,
@@ -127,12 +127,24 @@ impl LayoutPickerState {
         self.previews.clear();
         self.estimates.clear();
         for layout in &self.layouts {
+            // No tiled clients would leave every frame blank. Use the same
+            // catalog examples as the initial strip until a real tile appears.
+            if context.count == 0 {
+                self.previews
+                    .push(preview_frames(layout, preview_window_count(layout)));
+                self.estimates.push(None);
+                continue;
+            }
             let preview = contextual_preview(layout, &params, &clients);
             self.previews.push(preview.frames);
             self.estimates.push(preview.smallest);
         }
         self.context = Some(context);
         true
+    }
+
+    pub(crate) fn uses_examples(&self) -> bool {
+        self.context.as_ref().is_none_or(|ctx| ctx.count == 0)
     }
 
     pub fn context_title(&self) -> String {
@@ -178,7 +190,7 @@ impl LayoutPickerState {
             return name;
         };
         if context.count == 0 {
-            return format!("{name} · No tiled windows");
+            return format!("{name} · Example · No tiled windows");
         }
         if layout.0 == "float" {
             return format!("{name} · Illustrative cascade");
@@ -260,7 +272,7 @@ impl LayoutPickerState {
     /// Restart the auto-confirm delay. Every interaction does this: someone
     /// still driving the picker has not finished choosing.
     pub fn touch(&mut self) {
-        self.comparison_press = None;
+        self.button_press = None;
         self.touched = Instant::now();
     }
 
@@ -268,7 +280,7 @@ impl LayoutPickerState {
         self.candidate.map(|candidate| [self.origin, candidate])
     }
 
-    pub(crate) fn compare(&mut self, index: usize) {
+    pub(crate) fn select_and_pause(&mut self, index: usize) {
         self.timer = Timer::Paused;
         self.select(index);
     }
@@ -364,9 +376,10 @@ mod tests {
                 let mut picker = LayoutPickerState::new(&LayoutEnum::TILE);
                 picker.update_context(context(count, width, height));
                 for preview in &picker.previews {
-                    assert!(preview.len() <= count.min(MAX_PREVIEW_CLIENTS));
                     if count == 0 {
-                        assert!(preview.is_empty());
+                        assert!(!preview.is_empty());
+                    } else {
+                        assert!(preview.len() <= count.min(MAX_PREVIEW_CLIENTS));
                     }
                     for &[x, y, w, h] in preview {
                         assert!(x.is_finite() && y.is_finite());
@@ -377,6 +390,22 @@ mod tests {
                 assert_eq!(picker.selected_layout(), &LayoutEnum::TILE);
             }
         }
+    }
+
+    #[test]
+    fn empty_workspace_examples_yield_to_the_first_real_window() {
+        let mut picker = LayoutPickerState::new(&LayoutEnum::GRID);
+        let catalog = picker.previews.clone();
+        picker.update_context(context(0, 400, 570));
+        assert_eq!(picker.previews, catalog);
+        assert!(picker.uses_examples());
+        assert!(picker.selected_caption().contains("Example"));
+        picker.update_context(context(1, 400, 570));
+        assert!(!picker.uses_examples());
+        assert_eq!(picker.previews[picker.selected].len(), 1);
+        assert!(!picker.selected_caption().contains("Example"));
+        picker.update_context(context(0, 400, 570));
+        assert_eq!(picker.previews, catalog);
     }
 
     #[test]

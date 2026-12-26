@@ -182,6 +182,8 @@ pub(super) fn raster(
         application_label(app)
     } else if switcher.application_only {
         "App Windows"
+    } else if switcher.grouped {
+        "Apps"
     } else {
         "Windows"
     };
@@ -214,12 +216,20 @@ pub(super) fn raster(
             Align::Left,
         );
     }
-    if let Some(rect) = geo.app_filter {
+    for (rect, group) in [(geo.app_filter, false), (geo.group_filter, true)] {
+        let Some(rect) = rect else { continue };
         let size = secondary.min(rect[3] * 0.66);
         let fits = |s: &&str| {
             compositor_font::measure_ui_text_width(s, font, size) as f32 <= rect[2] - 12.
         };
-        let labels = if switcher.workspace.is_some() {
+        let labels = if group {
+            match (switcher.grouped, switcher.group_shortcut) {
+                (false, true) => ["F3 · Group apps", "F3 · Apps", "F3 Apps", "F3"],
+                (false, false) => ["Group apps", "Apps", "Apps", "Apps"],
+                (true, true) => ["F3 · Windows", "F3 Windows", "Windows", "F3"],
+                (true, false) => ["All windows", "Windows", "All", "All"],
+            }
+        } else if switcher.workspace.is_some() {
             ["Esc · Back to grid", "Back to grid", "Back", "Esc"]
         } else {
             match (switcher.isolated_app.is_some(), switcher.app_shortcut) {
@@ -251,6 +261,8 @@ pub(super) fn raster(
         } else {
             format!("{first}–{} / {total}", page.first + page.visible)
         }
+    } else if switcher.grouped {
+        format!("{total} {}", if total == 1 { "app" } else { "apps" })
     } else if let Some(original) = switcher.search_total {
         format!("{total} of {original}")
     } else {
@@ -527,6 +539,8 @@ mod tests {
                 ],
                 app_filter: false,
                 app_shortcut: false,
+                grouped: false,
+                group_shortcut: false,
                 isolated_app: None,
                 search_total: None,
                 clear_shortcut: false,

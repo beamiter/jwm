@@ -31,6 +31,9 @@ def run_case(binary, backend, work, children):
     (apps / "org.jwm.Navigation.desktop").write_text(
         "[Desktop Entry]\nType=Application\nName=NavigationFixture\nExec=/usr/bin/true\n"
     )
+    (apps / "org.jwm.Planner.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=PlannerFixture\nExec=/usr/bin/true\n"
+    )
     env.update(LIBGL_ALWAYS_SOFTWARE="1", LP_NUM_THREADS="2", JWM_COMPOSITOR_API="glx",
                DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(work / "no-system-bus"))
     env["DISPLAY"] = children.display("Xvfb", env, work)
@@ -341,7 +344,10 @@ def run_case(binary, backend, work, children):
 
     # Start on C and highlight workreport. The third Study window
     # is workbox. Without isolation the third result would be personal.
-    for gesture in [("F2", "3"), ("shift+grave",)]:
+    # In the grouped view, two Tab steps pass the other app and return
+    # to Study. Backtick then changes the document on the same card.
+    for gesture in [("F2", "3"), ("shift+grave",), ("F3", "Tab", "Tab", "shift+grave"),
+                    ("F3", "F2", "3", "F2")]:
         for target in (workbox, a, b, d, targets["personal"], targets["workreport"], c):
             FIXTURE.command(ipc, "focus_tab", [str(monitor["num"]), str(tabs().index(target))])
             wait(lambda: selected() == target, f"mixed-app MRU at {target}")
@@ -618,10 +624,10 @@ def run_case(binary, backend, work, children):
 
     xdo("key", "ctrl+alt+v")
     wait(lambda: panel() == "clipboard_picker", "choose a separator")
-    xdo("key", "Down", "ctrl+space", "Down", "ctrl+space", "F3")
+    xdo("key", "Down", "ctrl+space", "Down", "ctrl+space", "F3", "ctrl+Up")
     require(newest() == "First Third Second", "separator change copied the selection early")
     xdo("key", "Return")
-    wait(lambda: not panel() and newest() == "First, Second", "comma-separated copies")
+    wait(lambda: not panel() and newest() == "Second, First", "reordered comma-separated copies")
 
     FIXTURE.command(ipc, "clipboard_record", {"text": "rgba(255, 0, 0, 0.5)"})
     xdo("key", "ctrl+alt+v")
@@ -668,6 +674,24 @@ def run_case(binary, backend, work, children):
     xdo("key", "Escape")
     wait(lambda: not panel(), "close Pinned")
 
+    for app in ("Navigation", "Planner"):
+        xdo("key", "alt+r")
+        wait(lambda: panel() == "launcher", "pin order fixture")
+        xdo("type", "--clearmodifiers", "--delay", 30, f"apps:{app.lower()}fixture")
+        xdo("key", "ctrl+p")
+        wait(lambda: pins.read_text().startswith(f"desktop org.jwm.{app}\n"), "new pin first")
+        xdo("key", "Escape")
+        wait(lambda: not panel(), "close after pinning")
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "reorder pins")
+    xdo("key", "ctrl+shift+Tab", "ctrl+Down")
+    wait(lambda: pins.read_text().splitlines() == ["desktop org.jwm.Navigation",
+                                                  "desktop org.jwm.Planner"], "move pin down")
+    xdo("key", "ctrl+p")
+    wait(lambda: pins.read_text().strip() == "desktop org.jwm.Navigation", "moved pin kept focus")
+    xdo("key", "Escape")
+    wait(lambda: not panel(), "close after rearranging pins")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -679,9 +703,9 @@ def main():
             try:
                 run_case(args.jwm.resolve(), backend, Path(tmp), children)
                 print(f"PASS {backend} focus, tabs, workspace cards and search, switcher, Expose comparison, "
-                      "app isolation, launcher, controls, layout comparison, notification sender, timed quiet, year view, "
-                      "date ranges and weeks, world clock, meeting shifts, color contrast, clipboard separators, shortcut categories, "
-                      "appearance, date arithmetic, clipboard colors and links, app pins and wallpapers")
+                      "app isolation and grouping, launcher, controls, layout comparison, notification sender, timed quiet, year view, "
+                      "date ranges and weeks, world clock, meeting shifts, color contrast, clipboard ordering and separators, shortcut categories, "
+                      "appearance, date arithmetic, clipboard colors and links, ordered app pins and wallpapers")
             except Exception:
                 log = Path(tmp) / "jwm.log"
                 if log.exists():

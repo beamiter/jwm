@@ -123,6 +123,13 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- Group windows by app with **F3** in **Alt+Tab**. Use backtick to
+  change the document on a card without cycling past other apps.
+- Browse larger layout previews on narrow displays. **Page Up** and
+  **Page Down** pause the countdown and switch pages. Empty workspaces
+  show example arrangements.
+- Move a marked clipboard entry earlier or later with **Ctrl+Up** or
+  **Ctrl+Down** before copying the selection.
 - Compare two live windows in **Alt+E** with **F2** or **Shift+click**.
   Keep one window in place while cycling through the other search matches.
 - Select a full ISO week with **W** or a week number in **Alt+F9**.
@@ -201,6 +208,8 @@ monorepo use independent Semantic Versions.
 
 ### Launcher and shell search
 
+- Arrange pinned applications in **Alt+R** with **Ctrl+Up** and
+  **Ctrl+Down**. Filtered moves leave hidden pins in place.
 - Adjust a multi-city meeting by 15 minutes with the arrow keys or by one
   hour with **Shift+Left** and **Shift+Right**. The preview accounts for
   daylight saving transitions. **Home** restores the original schedule.

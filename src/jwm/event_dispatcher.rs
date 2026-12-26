@@ -795,7 +795,7 @@ impl WMController for Jwm {
         if self.features.system_ui.is_layout_picker() {
             if detail == 1 {
                 let (x, y) = self.last_mouse_root;
-                self.release_layout_comparison(backend, x, y);
+                self.release_layout_button(backend, x, y);
             }
             return;
         }
@@ -851,7 +851,13 @@ impl WMController for Jwm {
                                 self.sync_system_ui(backend);
                             }
                         }
+                        SystemUiButton::SwitcherGroup => {
+                            if self.toggle_switcher_groups() {
+                                self.sync_system_ui(backend);
+                            }
+                        }
                         SystemUiButton::SnapRatio(index) => self.choose_snap_ratio(backend, index),
+                        SystemUiButton::MovePin(action) => self.move_launcher_pin(backend, action),
                         SystemUiButton::Meeting(action) => {
                             if self.features.system_ui.adjust_meeting(action, false) {
                                 self.sync_system_ui(backend);
@@ -2125,7 +2131,7 @@ impl Jwm {
                 .features
                 .system_ui
                 .layout_picker()
-                .is_some_and(|picker| picker.comparison_press.is_some())
+                .is_some_and(|picker| picker.button_press.is_some())
             {
                 return PointerPressDisposition::Consumed;
             }
@@ -2320,8 +2326,10 @@ impl Jwm {
                         self.sync_system_ui(backend);
                     }
                     SystemUiHitTarget::SwitcherApp
+                    | SystemUiHitTarget::SwitcherGroup
                     | SystemUiHitTarget::SnapRatio(_)
                     | SystemUiHitTarget::Meeting(_)
+                    | SystemUiHitTarget::MovePin(_)
                     | SystemUiHitTarget::CopyClipboard(..)
                     | SystemUiHitTarget::Notice(_)
                     | SystemUiHitTarget::Calendar(_)
@@ -5277,6 +5285,46 @@ mod tests {
         assert!(!jwm.features.system_ui.is_active());
         let reopened = SystemUiState::clipboard_picker(&jwm.features.clipboard);
         assert!(reopened.clipboard_marks().is_none());
+    }
+
+    #[test]
+    fn clipboard_reorder_requires_matching_press_revision_and_highlight() {
+        use crate::backend::api::{ClipboardAction::MoveMarked, MoveDirection};
+        use crate::jwm::features::SystemUiState;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        for entry in ["green", "blue", "red"] {
+            jwm.features.clipboard.record(entry, 1);
+        }
+        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        for row in 0..3 {
+            jwm.features.system_ui.select_visible_row(row).unwrap();
+            jwm.toggle_clipboard_mark(&mut backend);
+        }
+        let marked = |jwm: &Jwm| jwm.features.system_ui.clipboard_marks().unwrap().revision();
+        let original = marked(&jwm);
+        let id = jwm.features.system_ui.clipboard_target().unwrap().0;
+        let up = SystemUiHitTarget::CopyClipboard(original, MoveMarked(id, MoveDirection::Up));
+        backend.system_ui_hit = up;
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        backend.system_ui_hit = SystemUiHitTarget::Panel;
+        capture_release(&mut jwm, &mut backend, 60., 30.);
+        assert_eq!(marked(&jwm), original);
+        backend.system_ui_hit = up;
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        jwm.features.system_ui.move_selection(-1);
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert_eq!(marked(&jwm), original);
+        jwm.features.system_ui.move_selection(1);
+        for _ in 0..2 {
+            // Replaying the original hit after a move cannot move it twice.
+            capture_press(&mut jwm, &mut backend, 60., 10.);
+            capture_release(&mut jwm, &mut backend, 60., 10.);
+        }
+        assert_ne!(marked(&jwm), original);
+        assert!(backend.clipboard_offers.is_empty());
+        jwm.copy_selected_clipboard(&mut backend);
+        assert_eq!(backend.clipboard_offers, ["red\ngreen\nblue"]);
     }
 
     #[test]
@@ -13502,6 +13550,48 @@ mod tests {
     }
 
     #[test]
+    fn layout_picker_page_buttons_require_matching_release_and_preserve_history() {
+        use crate::backend::compositor_common::layout_strip;
+        use crate::core::layout::LayoutEnum;
+        let (mut jwm, mut backend, monitor) = picker_with_tile_and_grid_history();
+        jwm.state.monitors[monitor].geometry.m_w = 400;
+        jwm.state.monitors[monitor].geometry.m_h = 570;
+        let geo = layout_strip::picker_geometry(
+            jwm.system_ui_viewport().rect(),
+            LayoutEnum::all().len(),
+            0,
+        );
+        let [prev, next] = geo
+            .page_buttons()
+            .unwrap()
+            .map(|(_, rect)| layout_strip::center(rect));
+        let (x, y) = (next[0] as f64, next[1] as f64);
+        jwm.click_layout_picker(&mut backend, x, y);
+        jwm.release_layout_button(&mut backend, prev[0] as f64, prev[1] as f64);
+        assert_eq!(current_layout(&jwm), LayoutEnum::TILE);
+        jwm.click_layout_picker(&mut backend, x, y);
+        jwm.release_layout_button(&mut backend, x, y);
+        assert_eq!(
+            current_layout(&jwm),
+            LayoutEnum::all()[geo.page_starts.unwrap()[1]]
+        );
+        assert!(
+            jwm.layout_picker_wakeup(std::time::Instant::now())
+                .is_none()
+        );
+        jwm.page_layout_picker(&mut backend, -1);
+        assert_eq!(current_layout(&jwm), LayoutEnum::TILE);
+        jwm.page_layout_picker(&mut backend, -1);
+        assert_eq!(
+            current_layout(&jwm),
+            LayoutEnum::all()[geo.page_starts.unwrap()[0]]
+        );
+        jwm.cancel_layout_picker(&mut backend);
+        assert_eq!(current_layout(&jwm), LayoutEnum::TILE);
+        assert_eq!(*jwm.state.monitors[monitor].prev_lt, LayoutEnum::GRID);
+    }
+
+    #[test]
     fn layout_picker_comparison_requires_a_matching_release() {
         use crate::backend::compositor_common::layout_strip;
         use crate::core::layout::LayoutEnum;
@@ -13516,14 +13606,14 @@ mod tests {
         jwm.click_layout_picker(&mut backend, x, y);
         let [cx, cy] = layout_strip::center(geo.cells[2].cell);
         jwm.hover_layout_picker(&mut backend, cx as f64, cy as f64);
-        jwm.release_layout_comparison(&mut backend, b[0] as f64, b[1] as f64);
+        jwm.release_layout_button(&mut backend, b[0] as f64, b[1] as f64);
         assert_eq!(current_layout(&jwm), LayoutEnum::DECK);
         jwm.click_layout_picker(&mut backend, x, y);
         jwm.preview_layout_picker_cell(&mut backend, LayoutEnum::GRID.cycle_index());
-        jwm.release_layout_comparison(&mut backend, x, y);
+        jwm.release_layout_button(&mut backend, x, y);
         assert_eq!(current_layout(&jwm), LayoutEnum::GRID);
         jwm.click_layout_picker(&mut backend, x, y);
-        jwm.release_layout_comparison(&mut backend, x, y);
+        jwm.release_layout_button(&mut backend, x, y);
         assert_eq!(current_layout(&jwm), LayoutEnum::TILE);
         assert!(jwm.features.system_ui.is_layout_picker());
         jwm.confirm_layout_picker(&mut backend);

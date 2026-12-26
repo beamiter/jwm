@@ -560,8 +560,8 @@ pub struct AppCandidate<'a> {
     pub sort_key: &'a str,
     /// This entry's frecency, looked up by the caller.
     pub usage: u32,
-    /// Explicit pins break application ties before launch frequency.
-    pub pinned: bool,
+    /// Explicit position in Pinned. Only membership matters in ordinary searches.
+    pub pin_order: Option<usize>,
     /// A visible desktop entry, rather than an executable discovered on PATH.
     pub desktop: bool,
 }
@@ -1257,15 +1257,25 @@ pub(super) fn rank_rows_with_controls(
     let mut ranked_apps: Vec<_> = if want_apps {
         apps.iter()
             .enumerate()
-            .filter(|(_, app)| !matches!(mode, QueryMode::Pinned(_)) || app.pinned)
+            .filter(|(_, app)| !matches!(mode, QueryMode::Pinned(_)) || app.pin_order.is_some())
             .filter_map(|(index, app)| query.app_score(app).map(|score| (index, score)))
             .collect()
     } else {
         Vec::new()
     };
+    if matches!(mode, QueryMode::Pinned(_)) {
+        // In the manually arranged list a query only filters. Keep the
+        // stored order even when two names have different match scores.
+        ranked_apps.sort_unstable_by_key(|&(index, _)| (apps[index].pin_order, index));
+        return ranked_apps
+            .into_iter()
+            .take(MAX_RESULTS)
+            .map(|(index, _)| LauncherRow::App(index))
+            .collect();
+    }
     sort_best(&mut ranked_apps, |index| {
         (
-            !apps[index].pinned,
+            apps[index].pin_order.is_none(),
             Reverse(apps[index].usage),
             needle.is_empty() && matches!(mode, QueryMode::Search(_)) && !apps[index].desktop,
             apps[index].sort_key,
@@ -2448,7 +2458,7 @@ mod tests {
             aliases: &[],
             sort_key,
             usage,
-            pinned: false,
+            pin_order: None,
             desktop: true,
         }
     }
@@ -2459,7 +2469,7 @@ mod tests {
         let apps = [
             app("editor", "editor", 100),
             AppCandidate {
-                pinned: true,
+                pin_order: Some(0),
                 ..app("text editor", "text editor", 0)
             },
         ];
@@ -2484,7 +2494,7 @@ mod tests {
             .map(|_| app("editor", "editor", 100))
             .collect();
         many.push(AppCandidate {
-            pinned: true,
+            pin_order: Some(0),
             ..app("editor", "editor", 0)
         });
         assert_eq!(

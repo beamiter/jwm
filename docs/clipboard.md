@@ -26,6 +26,7 @@ to [combine several text copies](#combine-text-copies).
 | `Ctrl+U` | clear the filter and show the full history |
 | `Enter` / keypad `Enter` | copy the marked entries in order, or the highlighted entry if none are marked |
 | `Ctrl+Space` / Shift+click | mark or unmark text for an ordered copy |
+| `Ctrl+Up` / `Ctrl+Down` with marks | [move the highlighted copy earlier or later](#reorder-marked-copies) |
 | `F1` / `F2` / `F3` with marks | choose line breaks, spaces or commas between entries |
 | `F1` / `F2` | [copy a clean link or host](#copy-a-clean-link-or-host) for a selected web address |
 | `F1` / `F2` | [join lines or remove shared indentation](#join-lines-or-remove-shared-indentation) from multiline text |
@@ -47,9 +48,9 @@ again to move it to the end.
 
 Use the search field or filter tabs to find more entries. Marks stay in
 order across filters, pin changes and new arrivals. On wider displays the
-reading pane shows the order, a short preview and a **Copy selection**
-button. **Enter** works at every width, even if the current filter hides
-all the marked entries.
+reading pane shows the order, a short preview and a **Copy** button.
+**Enter** works at every width, even if the current filter hides all the
+marked entries.
 
 With marks active, choose what goes between entries. Press **F1** for
 **Lines** (one line feed, the default), **F2** for **Space** or **F3**
@@ -70,6 +71,20 @@ mark too. Once the last mark is gone, the next selection starts with
 single-entry actions such as **F1** for cleaning a link. Closing the
 picker discards all marks. If a custom panel binding uses **Ctrl+Space**,
 use **Shift** and click instead.
+
+### Reorder marked copies
+
+With two or more marks, use **Up** and **Down** or the wheel to highlight
+a numbered row. Press **Ctrl+Up** to move that copy one place earlier in
+the output or **Ctrl+Down** to move it later. On wide displays, the arrow
+buttons beside **Copy** show the number of the item they move. At either
+end, **First** or **Last** replaces the unavailable direction.
+
+The numbers and preview follow the new order, even if a filter hides some
+of the marked copies. History and the clipboard stay unchanged until you
+copy. For example, after marking `Paris`, `Tokyo` and `Lima`, leave `Lima`
+highlighted. Press **Ctrl+Up**, **F3**, then **Enter** to copy
+`Paris, Lima, Tokyo`.
 
 ## Join lines or remove shared indentation
 

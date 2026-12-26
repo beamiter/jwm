@@ -10658,6 +10658,7 @@ fn wayland_picker_detail_updates_at_fractional_scale_without_replacing_list_text
             clipboard: Some(Box::new(ClipboardPreview {
                 id: 5,
                 swatch: None,
+                order: None,
                 cleaned_link: None,
                 actions: [
                     None,

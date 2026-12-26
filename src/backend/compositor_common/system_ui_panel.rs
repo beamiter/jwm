@@ -1119,7 +1119,7 @@ pub(crate) fn lock_card_origin(viewport: Rect, panel_w: f32, panel_h: f32) -> [f
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ClipboardButtons {
     pub(crate) id: u64,
-    pub(crate) targets: [Option<(Rect, crate::backend::api::ClipboardAction)>; 4],
+    pub(crate) targets: [Option<(Rect, crate::backend::api::ClipboardAction)>; 6],
 }
 
 /// The input geometry paired with one painted card frame.
@@ -1134,6 +1134,7 @@ pub(crate) struct HitGeometry {
     switcher: Option<[Rect; super::switcher_cards::MAX_CARDS]>,
     snap_ratios: Option<[Rect; 3]>,
     switcher_app: Option<Rect>,
+    switcher_group: Option<Rect>,
     items: Option<Rect>,
     row_height: f32,
     rows: usize,
@@ -1178,8 +1179,10 @@ pub(crate) enum Hit {
     Query,
     QueryClear,
     SwitcherApp,
+    SwitcherGroup,
     SnapRatio(u8),
     Meeting(MeetingAction),
+    MovePin(crate::backend::api::PinMove),
     PreviewAction(PreviewAction),
     Prompt(PromptAction),
     Notice(notices::NoticeButton),
@@ -1196,6 +1199,7 @@ impl HitGeometry {
         );
         hit.snap_ratios = geometry.assist.as_ref().map(|a| a.ratios);
         hit.switcher_app = geometry.app_filter;
+        hit.switcher_group = geometry.group_filter;
         hit.switcher = Some(std::array::from_fn(|i| {
             geometry.cards.get(i).map_or([0.; 4], |card| card.rect)
         }));
@@ -1226,6 +1230,7 @@ impl HitGeometry {
             switcher: None,
             snap_ratios: None,
             switcher_app: None,
+            switcher_group: None,
             items,
             row_height: contents.row_height,
             rows,
@@ -1386,6 +1391,9 @@ impl HitGeometry {
         if self.switcher_app.is_some_and(|rect| contains(rect, x, y)) {
             return Hit::SwitcherApp;
         }
+        if self.switcher_group.is_some_and(|rect| contains(rect, x, y)) {
+            return Hit::SwitcherGroup;
+        }
         if let Some(cards) = self.switcher {
             return cards
                 .iter()
@@ -1509,6 +1517,7 @@ pub(crate) enum FooterKind {
     Preview,
     Prompt,
     Meeting,
+    Pins(crate::backend::api::PinControls),
 }
 
 impl FooterKind {
@@ -1527,6 +1536,10 @@ impl FooterKind {
         ) && overlay.items.len() == 1
         {
             Self::Meeting
+        } else if let Some(controls) = overlay.pin_controls
+            && overlay.picker == Some(crate::backend::api::SystemUiPicker::Launcher)
+        {
+            Self::Pins(controls)
         } else {
             Self::None
         }
@@ -1536,7 +1549,7 @@ impl FooterKind {
         match self {
             Self::None => 0,
             Self::Preview => PreviewAction::ALL.len(),
-            Self::Prompt => 2,
+            Self::Prompt | Self::Pins(_) => 2,
             Self::Meeting => MeetingAction::ALL.len(),
         }
     }
@@ -1611,8 +1624,9 @@ impl FooterButtons {
             .into_iter()
             .take(self.kind.count())
             .enumerate()
-            .map(move |(i, rect)| {
+            .filter_map(move |(i, rect)| {
                 let hit = match self.kind {
+                    FooterKind::Pins(controls) => Hit::MovePin(controls.moves[i]?),
                     FooterKind::Preview => Hit::PreviewAction(PreviewAction::ALL[i]),
                     FooterKind::Meeting => Hit::Meeting(MeetingAction::ALL[i]),
                     FooterKind::Prompt => {
@@ -1620,7 +1634,7 @@ impl FooterButtons {
                     }
                     FooterKind::None => unreachable!(),
                 };
-                (rect, hit)
+                Some((rect, hit))
             })
     }
 
@@ -1634,6 +1648,11 @@ impl FooterButtons {
                 rect,
                 action,
                 state.interaction(SystemUiButton::Preview(action)),
+            ),
+            Hit::MovePin(action) => style.choice_button(
+                rect,
+                false,
+                state.interaction(SystemUiButton::MovePin(action)),
             ),
             Hit::Meeting(action) => style.choice_button(
                 rect,
@@ -3373,6 +3392,7 @@ mod query_clear_tests {
             switcher: None,
             snap_ratios: None,
             switcher_app: None,
+            switcher_group: None,
             items: None,
             row_height: 0.0,
             rows: 0,

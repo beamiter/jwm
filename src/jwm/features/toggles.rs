@@ -2554,6 +2554,13 @@ impl Jwm {
             .clipboard_marks()
             .map_or(0, |marks| marks.len());
         let (title, error) = match action {
+            ClipboardAction::MoveMarked(id, direction) => {
+                self.features
+                    .system_ui
+                    .move_clipboard_mark(expected, id, direction);
+                self.sync_system_ui(backend);
+                return;
+            }
             ClipboardAction::SetSeparator(separator) => {
                 self.features.system_ui.set_clipboard_separator(
                     expected,
@@ -3684,6 +3691,7 @@ impl Jwm {
         // the panel went away.
         self.features.window_switcher_mods = Mods::empty();
         self.features.switcher_app = None;
+        self.features.switcher_groups = None;
         // So does an armed control-center slider drag: once the pointer grab
         // is gone its release may never reach the WM.
         self.control_slider_drag = None;
@@ -3763,6 +3771,7 @@ impl Jwm {
         // So do the Alt+Tab switcher's commit modifiers.
         self.features.window_switcher_mods = Mods::empty();
         self.features.switcher_app = None;
+        self.features.switcher_groups = None;
         // And an armed slider drag: it belongs to the outgoing panel.
         self.control_slider_drag = None;
         self.system_ui_scroll_drag_x = None;

@@ -783,7 +783,7 @@ fn benchmark_launcher(c: &mut Criterion) {
                 },
                 sort_key: name,
                 desktop: i % 3 == 0,
-                pinned: false,
+                pin_order: None,
                 usage: if i % 10 == 0 { (i % 50 + 1) as u32 } else { 0 },
             })
             .collect();

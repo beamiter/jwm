@@ -669,7 +669,9 @@ pub(super) fn color_literal([r, g, b, a]: [f32; 4], format: ColorFormat) -> Stri
 /// truncated label or preview is never sent to the system clipboard.
 pub(super) fn variant(text: &str, action: ClipboardAction) -> Option<String> {
     match action {
-        ClipboardAction::CopyMarked(_) | ClipboardAction::SetSeparator(_) => None,
+        ClipboardAction::CopyMarked(_)
+        | ClipboardAction::SetSeparator(_)
+        | ClipboardAction::MoveMarked(..) => None,
         ClipboardAction::Color(format) => Some(color_literal(parse_color_literal(text)?, format)),
         ClipboardAction::CleanLink | ClipboardAction::Host => link::Link::parse(text)?.copy(action),
         ClipboardAction::JoinLines | ClipboardAction::Dedent => {

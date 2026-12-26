@@ -220,12 +220,20 @@ pub(crate) fn invalidations(
                         strip.cells.len(),
                         strip.selected,
                         strip.comparison,
-                        strip.comparison_press,
+                        strip.button_press,
+                        strip.examples,
                         strip.paused,
                     )
                 })
             };
+            // The submitted pin slots can change with the highlight.
+            // Rasterize again only if a button label also changed.
+            let pin_labels = |ui: &SystemUiOverlay| {
+                ui.pin_controls
+                    .map(|controls| (controls.moves.map(|m| m.is_some()), controls.shortcuts))
+            };
             let full = viewport_changed
+                || pin_labels(old) != pin_labels(new)
                 || old.title != new.title
                 || old.query != new.query
                 || old.query_prompt != new.query_prompt
@@ -339,7 +347,8 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     let mut content_width = panel::max_content_width(viewport[2]);
     let mut film_title = None;
     let film_caption = overlay.filmstrip.as_ref().and_then(|strip| {
-        let geometry = super::layout_strip::strip_geometry(viewport, strip.cells.len());
+        let geometry =
+            super::layout_strip::picker_geometry(viewport, strip.cells.len(), strip.selected);
         content_width = geometry.strip[2].floor() as u32;
         film_title =
             filmstrip::heading(strip, &geometry, &overlay.title, &description, size, scale);
@@ -570,6 +579,10 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     };
     // The footer uses a full-text fallback on extremely narrow displays.
     // Never abbreviate a destructive decision to an ambiguous ellipsis.
+    let count = footer.count().max(1) as u32;
+    let available =
+        content_width.saturating_sub((count - 1) * panel::FooterKind::GAP as u32) / count;
+    let budget = available.saturating_sub(18);
     let submit;
     let labels = if let Some(prompt) = overlay.password_prompt {
         submit = format!("{}  Enter", prompt.submit);
@@ -578,6 +591,31 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             (submit.as_str(), prompt.submit),
             ("", ""),
         ]
+    } else if let panel::FooterKind::Pins(controls) = footer {
+        // Shorten both labels together so only a custom binding can
+        // suppress one of the two shortcut hints on a compact panel.
+        let plain = ["Move up", "Move down"];
+        let labels = [
+            ["Move up   Ctrl+↑", "Move down   Ctrl+↓"],
+            ["Up   Ctrl+↑", "Down   Ctrl+↓"],
+        ]
+        .into_iter()
+        .find(|pair| {
+            pair.iter()
+                .all(|text| font::measure_ui_text_width(text, &description, hint_size) <= budget)
+        })
+        .unwrap_or(plain);
+        let choice = |i: usize| {
+            let label = if controls.moves[i].is_none() {
+                ["At top", "At bottom"][i]
+            } else if controls.shortcuts[i] {
+                labels[i]
+            } else {
+                plain[i]
+            };
+            (label, label)
+        };
+        [choice(0), choice(1), ("", "")]
     } else if footer == panel::FooterKind::Meeting {
         use crate::backend::api::MeetingAction;
         MeetingAction::ALL.map(|action| match action {
@@ -592,10 +630,6 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
             ("Save all  Ctrl+S", "Save"),
         ]
     };
-    let count = footer.count().max(1) as u32;
-    let available =
-        content_width.saturating_sub((count - 1) * panel::FooterKind::GAP as u32) / count;
-    let budget = available.saturating_sub(18);
     let buttons = labels.map(|(long, short)| {
         let label = if footer == panel::FooterKind::None || !card || long.is_empty() {
             ""
