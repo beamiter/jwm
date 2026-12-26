@@ -3,7 +3,7 @@
 //! After PAIRED, the phone and host negotiate their own TLS connection.
 use super::*;
 use crate::remote::client::{CONNECT_TIMEOUT, connect_with_timeout};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 
 mod check;
 
@@ -11,12 +11,42 @@ mod check;
 // another connection before the browser's five-second request deadline.
 const REFILL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
+// Only authenticated registrations that have not yet paired count here.
+// A one-shot signal lets the last pairing observe its replacement even if
+// another browser consumes that replacement before the worker wakes up.
+#[derive(Default)]
+struct Standby {
+    waiting: usize,
+    refill: Option<mpsc::SyncSender<()>>,
+}
+
+impl Standby {
+    fn registered(&mut self) {
+        self.waiting += 1;
+        if let Some(signal) = self.refill.take() {
+            // The previous worker may already have reached its deadline.
+            let _ = signal.send(());
+        }
+    }
+
+    fn finish(&mut self, paired: bool) -> Option<mpsc::Receiver<()>> {
+        self.waiting -= 1;
+        if self.waiting > 0 || !paired {
+            return None;
+        }
+        let (signal, ready) = mpsc::sync_channel(1);
+        self.refill = Some(signal);
+        Some(ready)
+    }
+}
+
 pub struct PhoneRelay {
     target: RelayTarget,
     key: Zeroizing<Vec<u8>>,
     registration: Vec<u8>,
     port: u16,
     first: Mutex<Option<Control>>,
+    standby: Mutex<Standby>,
 }
 
 impl PhoneRelay {
@@ -36,6 +66,7 @@ impl PhoneRelay {
             registration,
             port,
             first: Mutex::new(Some(first)),
+            standby: Mutex::default(),
         })
     }
 
@@ -80,8 +111,28 @@ impl PhoneRelay {
                 Err(error) => return Err(error),
             }
         };
+        self.standby.lock().unwrap().registered();
         drop(first);
-        slot.wait_for_pairing(shutdown)
+        let result = slot.wait_for_pairing(shutdown);
+        let refill = self
+            .standby
+            .lock()
+            .unwrap()
+            .finish(matches!(result, Ok(Some(_))));
+        let stream = result?;
+        // A short HTTPS exchange can finish before the next serial dial
+        // succeeds. Closing the last slot also closes the relay's listener
+        // and resets queued browsers. Give a replacement one poll interval
+        // to register. A fully occupied pool must still make progress.
+        if let Some(ready) = refill
+            && !shutdown.load(Ordering::Acquire)
+        {
+            let _ = ready.recv_timeout(Duration::from_millis(POLL_MS.into()));
+        }
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        Ok(stream)
     }
 }
 
@@ -127,6 +178,24 @@ fn phone_port(kind: MessageKind, reply: &[u8]) -> RemoteResult<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_last_pair_waits_and_a_fast_refill_cannot_lose_its_signal() {
+        let mut standby = Standby::default();
+        standby.registered();
+        standby.registered();
+        assert!(standby.finish(true).is_none());
+        let last = standby.finish(true).unwrap();
+        assert_eq!(last.try_recv(), Err(mpsc::TryRecvError::Empty));
+        standby.registered();
+        let next = standby.finish(true).unwrap();
+        assert_eq!(last.try_recv(), Ok(()));
+        assert_eq!(next.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(next); // A timeout must not prevent the next registration.
+        standby.registered();
+        assert!(standby.finish(false).is_none());
+        assert_eq!(standby.waiting, 0);
+    }
 
     #[test]
     fn only_an_explicit_phone_port_can_authorize_the_browser_address() {

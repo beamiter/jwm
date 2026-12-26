@@ -15,6 +15,7 @@ impl WallpaperScope {
             return Self::Images;
         };
         match action.split(':').next() {
+            Some("sky") => Self::Scenes,
             Some("layout" | "target" | "share" | "detach" | "image") => Self::Display,
             _ if action == "detail:scene" => Self::Display,
             _ => Self::Motion,
@@ -35,6 +36,30 @@ impl WallpaperScope {
 }
 
 impl SystemUiState {
+    /// Typing or changing categories selects exact matches. Rescans preserve
+    /// a manual selection, including a partial match chosen with arrow keys.
+    pub(super) fn select_exact_sky_destination(&mut self) {
+        if let Self::ListPanel {
+            kind:
+                ListKind::Wallpaper {
+                    scope: WallpaperScope::All | WallpaperScope::Scenes,
+                    ..
+                },
+            query,
+            rows,
+            selected,
+            ..
+        } = self
+            && let Some(key) = crate::backend::compositor_common::sky_catalog::exact_key(query)
+            && let Some(index) = rows.iter().position(|row| row.key == key)
+        {
+            // Put a precise identifier before incidental matches (e.g. Tel
+            // is also a substring of every "Constellation" caption).
+            rows[..=index].rotate_right(1);
+            *selected = 0;
+        }
+    }
+
     pub(crate) fn set_live_wallpaper_available(&mut self, available: bool) {
         if let Self::ListPanel {
             kind: ListKind::Wallpaper { live_available, .. },
@@ -67,6 +92,7 @@ impl SystemUiState {
         *scope = next;
         *list_scroll = None;
         self.refresh_matches();
+        self.select_exact_sky_destination();
         true
     }
 
@@ -175,7 +201,11 @@ impl SystemUiState {
             .zip(rows.iter().skip(slice.first).take(slice.rendered))
         {
             let category = WallpaperScope::category(&row.key);
-            let scene = wallpaper::choice_scene(&row.key);
+            let scene = wallpaper::choice_scene(&row.key).or_else(|| {
+                row.key
+                    .starts_with(crate::backend::compositor_common::sky_catalog::PREFIX)
+                    .then_some("galaxy")
+            });
             let text = row.text.as_str();
             let text = if text
                 .starts_with(|ch: char| ch != '\u{f00c}' && ('\u{f000}'..='\u{f2ff}').contains(&ch))
@@ -241,6 +271,53 @@ impl SystemUiState {
 mod tests {
     use super::*;
     use wallpaper::WallpaperTarget;
+
+    #[test]
+    fn sky_search_resolves_identifiers_in_the_incremental_picker() {
+        let config = crate::config::Config::default();
+        for (query, id) in [
+            ("Orion", "Ori"),
+            ("猎户座", "Ori"),
+            ("UMa", "UMa"),
+            ("Sgr", "Sgr"),
+            ("M42", "orion"),
+            ("m1", "crab"),
+            ("M 1", "crab"),
+            ("M16", "eagle"),
+            ("NGC3372", "carina"),
+            ("NGC 6960", "veil"),
+            ("马头星云", "horsehead"),
+        ] {
+            let mut panel = SystemUiState::wallpaper_picker(&[], "", "/");
+            panel.set_wallpaper_astronomy_controls(config.behavior(), &[], &WallpaperTarget::All);
+            panel.set_wallpaper_scope(WallpaperScope::Scenes);
+            for c in query.chars() {
+                panel.push_char(c);
+            }
+            let key = format!("jwm-wallpaper:sky:{id}");
+            assert_eq!(
+                panel.selected_wallpaper_choice(),
+                Some(key.as_str()),
+                "{query}"
+            );
+            if query == "M16" {
+                panel.backspace();
+                assert_eq!(
+                    panel.selected_wallpaper_choice(),
+                    Some("jwm-wallpaper:sky:crab")
+                );
+            }
+            panel.set_wallpaper_scope(WallpaperScope::Images);
+            assert_eq!(panel.selected_wallpaper_choice(), None);
+            panel.set_wallpaper_scope(WallpaperScope::Scenes);
+            let expected = if query == "M16" {
+                "jwm-wallpaper:sky:crab"
+            } else {
+                &key
+            };
+            assert_eq!(panel.selected_wallpaper_choice(), Some(expected), "{query}");
+        }
+    }
 
     #[test]
     fn wallpaper_scope_keeps_query_display_and_full_library_across_refresh() {

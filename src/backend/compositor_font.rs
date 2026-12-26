@@ -774,6 +774,29 @@ pub(crate) fn wrap_paragraph(
     lines
 }
 
+/// Find an upper bound for the visible suffix, or return None if the entire
+/// input fits. Measuring the hidden prefix first can exhaust the shared font
+/// lookup budget before a CJK glyph near the caret is reached. Use the same
+/// monotonic width assumption as the binary search below.
+fn overflowing_tail(text: &str, mut fits: impl FnMut(&str) -> bool) -> Option<&str> {
+    let mut count = 64;
+    loop {
+        let start = text
+            .char_indices()
+            .rev()
+            .nth(count - 1)
+            .map_or(0, |(i, _)| i);
+        let tail = &text[start..];
+        if !fits(tail) {
+            return Some(tail);
+        }
+        if start == 0 {
+            return None;
+        }
+        count *= 2;
+    }
+}
+
 /// Pixel-fit an already normalized line. `keep_tail` selects which side sits
 /// next to the ellipsis.
 fn fit_ui_line(
@@ -789,9 +812,17 @@ fn fit_ui_line(
     if text.is_empty() || max_width == 0 {
         return String::new();
     }
-    if measure_ui_text_width_with_budget(text, font_description, pixel_size, budget) <= max_width {
+    let mut fits = |s: &str| {
+        measure_ui_text_width_with_budget(s, font_description, pixel_size, budget) <= max_width
+    };
+    let overflow = if keep_tail {
+        overflowing_tail(text, &mut fits)
+    } else {
+        (!fits(text)).then_some(text)
+    };
+    let Some(text) = overflow else {
         return text.to_owned();
-    }
+    };
 
     let starts: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
     let characters = starts.len();
@@ -802,7 +833,7 @@ fn fit_ui_line(
     let mut low = 0usize;
     let mut high = characters;
     let mut best = ELLIPSIS.to_string();
-    if measure_ui_text_width_with_budget(&best, font_description, pixel_size, budget) > max_width {
+    if !fits(&best) {
         return String::new();
     }
     while low < high {
@@ -819,9 +850,7 @@ fn fit_ui_line(
             candidate.push_str(text[..end].trim_end());
             candidate.push(ELLIPSIS);
         }
-        if measure_ui_text_width_with_budget(&candidate, font_description, pixel_size, budget)
-            <= max_width
-        {
+        if fits(&candidate) {
             best = candidate;
             low = middle;
         } else {
@@ -1555,6 +1584,34 @@ mod tests {
             fit_ui_text("  two\n\tlines  ", FIT_FONT, 12.0, 100_000),
             "two lines"
         );
+    }
+
+    #[test]
+    fn long_queries_measure_only_the_suffix_needed_to_bound_the_search() {
+        let input = format!("{}搜索", "hidden ".repeat(4000));
+        let mut measured = Vec::new();
+        let tail = overflowing_tail(&input, |probe| {
+            assert!(probe.ends_with("搜索"));
+            let n = probe.chars().count();
+            measured.push(n);
+            n <= 64
+        });
+        assert_eq!(measured, [64, 128]);
+        assert_eq!(tail.unwrap().chars().count(), 128);
+
+        // Use fixed-width bitmap metrics to check both sides of each probe
+        // boundary and the exact-fit case without depending on system fonts.
+        let font = "x".repeat(MAX_FONT_DESCRIPTION_BYTES + 1);
+        let text = format!("{}搜索", "界".repeat(127));
+        for columns in [1, 63, 64, 65, 127, 128, 129, 130] {
+            let fitted = fit_ui_text_tail(&text, &font, 16., columns * GLYPH_W * 2);
+            let expected = match columns {
+                1 => "…".to_owned(),
+                129.. => text.clone(),
+                _ => format!("…{}搜索", "界".repeat(columns as usize - 3)),
+            };
+            assert_eq!(fitted, expected);
+        }
     }
 
     #[test]

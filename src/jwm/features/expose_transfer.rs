@@ -334,6 +334,7 @@ impl Jwm {
         };
         if !self.current_expose_source(source)
             || (monitor == source.monitor && source.tags & mask != 0)
+            || !self.expose_search_accepts_action(backend, source.key)
         {
             return Ok(());
         }

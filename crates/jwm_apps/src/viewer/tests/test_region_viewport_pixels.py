@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from PIL import Image
-from region_viewport_pixels import HEADER, STATUS, archive_pan, color, full_pixel_oracle, inspect_frame, patches
+from region_viewport_pixels import HEADER, STATUS, archive_pan, color, full_pixel_oracle, inspect_frame, patches, refusal_oracle
 
 
 class ViewportPixels(unittest.TestCase):
@@ -80,6 +80,32 @@ class ViewportPixels(unittest.TestCase):
             self.assertEqual(len(proof["cells"]), 6)
             with Image.open(path) as archived:
                 self.assertEqual(archived.tobytes(), original.tobytes())
+
+    def test_refusal_requires_same_message_and_every_viewport_pixel(self):
+        frame = Image.new("RGB", self.size, (3, 4, 5))
+        x0, y0 = 480, 378
+        # Colored subpixel antialiasing is valid; the old near-gray check
+        # would reject this same correct refusal.
+        frame.paste((7, 47, 96), (x0-115, y0-8, x0+115, y0+8))
+        matches = refusal_oracle(frame, (8600, 2250))
+        self.assertEqual(matches(frame), (True, 0))
+        blank = Image.new("RGB", self.size, (3, 4, 5))
+        self.assertFalse(matches(blank)[0])
+        with self.assertRaises(ValueError):
+            refusal_oracle(blank, (8600, 2250))
+        wrong = frame.copy()
+        wrong.putpixel((0, HEADER), (123, 45, 67))
+        self.assertFalse(matches(wrong)[0])
+        with self.assertRaises(ValueError):
+            refusal_oracle(wrong, (8600, 2250))
+        stale = frame.copy()
+        stale.putpixel((x0, y0), color(8600, 2250))
+        self.assertEqual(matches(stale), (False, 1))
+        chrome = frame.copy()
+        chrome.putpixel((0, 0), (255, 255, 255))
+        self.assertEqual(matches(chrome), (True, 0))
+        with self.assertRaises(ValueError):
+            matches(frame.resize((958, 680)))
 
     def test_rejects_invalid_geometry(self):
         with self.assertRaises(ValueError):

@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
+    time::{Duration, Instant},
 };
 
 mod crop;
@@ -316,8 +317,12 @@ struct CropExport {
     cancelled: Arc<AtomicBool>,
 }
 
+enum LoadPresentation {
+    Pixels(PreparedImage),
+    RegionsOnly(Box<region::Source>),
+}
 type LoadResult = (
-    Result<(PreparedImage, Option<FileVersion>), String>,
+    Result<(LoadPresentation, Option<FileVersion>), String>,
     Option<PathBuf>,
     u64,
 );
@@ -346,11 +351,29 @@ struct DeferredNavigation {
 
 pub(crate) type RegionWake = Arc<dyn Fn() + Send + Sync>;
 
+struct TiffOverview {
+    image: ImageSurface,
+    step: u32,
+}
+struct OverviewJob {
+    receiver: Receiver<Result<PreparedImage, String>>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for OverviewJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct Viewer {
     pub paths: Arc<[PathBuf]>,
     pub index: usize,
     pub image: Option<ImageSurface>,
     regions: Option<tiles::Tiles>,
+    overview: Option<TiffOverview>,
+    overview_requested: Option<Instant>,
+    overview_job: Option<OverviewJob>,
+    overview_notice: Option<String>,
     region_wake: Option<RegionWake>,
     pub fit: bool,
     /// Manual zoom in backing pixels per source pixel.
@@ -390,6 +413,10 @@ impl Viewer {
             index: 0,
             image: None,
             regions: None,
+            overview: None,
+            overview_requested: None,
+            overview_job: None,
+            overview_notice: None,
             region_wake: None,
             fit: true,
             zoom: 1.,
@@ -599,6 +626,9 @@ impl Viewer {
         self.reset_crop();
         self.crop_notice = None;
         self.shown_version = None;
+        self.cancel_overview();
+        self.overview = None;
+        self.overview_notice = None;
         self.regions = None;
         if let Some(cancelled) = &self.decode_cancelled {
             cancelled.store(true, Ordering::Relaxed);
@@ -649,9 +679,9 @@ impl Viewer {
                     if expected.is_none_or(|expected| expected == cached.version)
                         && cached.is_current() =>
                 {
-                    Ok((cached.image, cached.version))
+                    Ok((LoadPresentation::Pixels(cached.image), cached.version))
                 }
-                _ => worker::decode_for_view(&path, None, expected, &cancelled),
+                _ => worker::load_for_view(&path, expected, &cancelled),
             };
             let image = image.map(|(image, version)| (image, Some(version)));
             let _ = tx.send((image, scan.then_some(path), generation));
@@ -695,7 +725,23 @@ impl Viewer {
             format!("{} / {}", self.index + 1, self.paths.len())
         };
         if let Some(regions) = &self.regions {
-            format!("{status} · {}", regions.status())
+            format!(
+                "{status} · {}{}",
+                regions.status(),
+                if self.overview_requested.is_some() || self.overview_job.is_some() {
+                    " · 正在生成整图预览…"
+                } else if let Some(notice) = &self.overview_notice {
+                    notice.as_str()
+                } else if self.overview.is_some() {
+                    " · 整图采样预览"
+                } else if self.image.is_none() && self.can_request_fit() {
+                    " · 整图预览未载入，按 F 生成"
+                } else if self.image.is_none() {
+                    " · 整图预览超出预算，分区查看"
+                } else {
+                    ""
+                }
+            )
         } else {
             status
         }
@@ -706,9 +752,12 @@ impl Viewer {
             || self.prefetch.is_some()
             || self.gallery.loading()
             || self.crop_export.is_some()
+            || self.overview_requested.is_some()
+            || self.overview_job.is_some()
     }
     pub fn poll(&mut self) -> bool {
         let region_changed = self.regions.as_mut().is_some_and(tiles::Tiles::poll);
+        let overview_changed = self.poll_overview();
         let decoded = self.poll_decode();
         let scanned = self.poll_scan();
         let thumbnail = self.gallery.poll();
@@ -722,12 +771,140 @@ impl Viewer {
             == Some(CHANGED_IMAGE)
         {
             self.reset_crop();
+            self.cancel_overview();
+            self.overview = None;
             self.regions = None;
             self.image = None;
             self.shown_version = None;
             self.message = CHANGED_IMAGE.into();
         }
-        region_changed || scanned || decoded || thumbnail || exported
+        overview_changed || region_changed || scanned || decoded || thumbnail || exported
+    }
+    pub(crate) fn cancel_overview(&mut self) {
+        let active = self.overview_requested.take().is_some() || self.overview_job.is_some();
+        self.overview_job = None;
+        if active && let Some(regions) = &mut self.regions {
+            regions.pause(false);
+        }
+    }
+    pub(crate) fn request_actual(&mut self) {
+        self.cancel_overview();
+        self.fit = false;
+        self.zoom = 1.;
+        self.pan = (0., 0.);
+    }
+    pub(crate) fn can_request_fit(&self) -> bool {
+        self.can_fit()
+            || self
+                .regions
+                .as_ref()
+                .is_some_and(tiles::Tiles::can_sample_fit)
+    }
+    pub(crate) fn request_fit(&mut self) {
+        if self.gallery.grid || self.overview_requested.is_some() || self.overview_job.is_some() {
+            return;
+        }
+        if self.can_fit() {
+            self.fit = true;
+            self.pan = (0., 0.);
+        } else if self.can_request_fit() {
+            self.overview_notice = None;
+            self.overview_requested = Some(Instant::now() + Duration::from_secs(6));
+            if let Some(regions) = &mut self.regions {
+                // Existing tile may finish, but it must not start another
+                // child ahead of the explicit fit request.
+                regions.pause(true);
+            }
+            self.poll_overview();
+        }
+    }
+    fn poll_overview(&mut self) -> bool {
+        if let Some(job) = &self.overview_job {
+            let result = match job.receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => Err("整图预览解码器已关闭。".into()),
+            };
+            self.overview_job = None;
+            let source = self.regions.as_ref().and_then(tiles::Tiles::tiff_source);
+            let result = result.and_then(|image| {
+                let source = source.ok_or(CHANGED_IMAGE)?;
+                verify_image_source(&source.file, &source.path, source.version)?;
+                let region::Geometry::Tiff(info) = source.geometry else {
+                    return Err(CHANGED_IMAGE.into());
+                };
+                Ok(TiffOverview {
+                    image: surface(image)?,
+                    step: info.overview().step,
+                })
+            });
+            match result {
+                Ok(overview) => {
+                    self.overview = Some(overview);
+                    self.fit = true;
+                    self.pan = (0., 0.);
+                    self.overview_notice = None;
+                }
+                Err(error) => {
+                    self.overview_notice = Some(format!(" · 整图预览失败：{error}"));
+                    if let Some(regions) = &mut self.regions {
+                        regions.pause(false);
+                        if error == CHANGED_IMAGE {
+                            regions.error = Some(error);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        let Some(deadline) = self.overview_requested else {
+            return false;
+        };
+        let Some(regions) = &mut self.regions else {
+            self.overview_requested = None;
+            return true;
+        };
+        if Instant::now() >= deadline || regions.error.is_some() {
+            self.overview_requested = None;
+            self.overview_notice = Some(" · 整图预览未能启动".into());
+            regions.pause(false);
+            return true;
+        }
+        if !regions.idle() {
+            return false;
+        }
+        let Some(source) = regions.tiff_source() else {
+            self.overview_requested = None;
+            return true;
+        };
+        self.overview_requested = None;
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let wake = self.region_wake.clone();
+        match std::thread::Builder::new()
+            .name("viewer-tiff-overview".into())
+            .spawn(move || {
+                let result = worker::tiff_overview(&source, &flag, deadline);
+                if tx.send(result).is_ok()
+                    && !flag.load(Ordering::Relaxed)
+                    && let Some(wake) = wake
+                {
+                    wake();
+                }
+            }) {
+            Ok(_) => {
+                self.overview_job = Some(OverviewJob {
+                    receiver: rx,
+                    cancel,
+                })
+            }
+            Err(e) => {
+                self.overview_notice = Some(format!(" · 整图预览失败：{e}"));
+                regions.pause(false);
+            }
+        }
+        true
     }
     fn poll_prefetch(&mut self) {
         let Some(worker) = &self.prefetch else {
@@ -819,27 +996,30 @@ impl Viewer {
         };
         self.worker = None;
         self.decode_cancelled = None;
-        let (mut decoded, scan, generation) = result;
+        let (decoded, scan, generation) = result;
         if generation != self.generation {
             self.start();
             return true;
         }
         self.scan_after_decode = false;
-        let region = decoded
-            .as_mut()
-            .ok()
-            .and_then(|(image, _)| image.region.take());
-        match decoded.and_then(|(image, version)| surface(image).map(|surface| (surface, version)))
-        {
-            Ok((image, version)) => {
-                self.image = Some(image);
+        let presentation = decoded.and_then(|(image, version)| match image {
+            LoadPresentation::Pixels(mut image) => {
+                let region = image.region.take();
+                surface(image).map(|image| (Some(image), region, version))
+            }
+            LoadPresentation::RegionsOnly(source) => Ok((None, Some(source), version)),
+        });
+        match presentation {
+            Ok((image, region, version)) => {
+                self.image = image;
                 self.regions = region.map(|source| {
                     let mut tiles = tiles::Tiles::new(*source);
                     tiles.set_wake(self.region_wake.clone());
                     tiles
                 });
                 self.shown_version = version;
-                if !self.picture_capture()
+                if self.image.is_some()
+                    && !self.picture_capture()
                     && let (Some(path), Some(version)) = (self.paths.get(self.index), version)
                 {
                     jwm_content_recent::publish(
@@ -851,7 +1031,8 @@ impl Viewer {
                 self.rotation = 0;
                 self.flip_x = false;
                 self.flip_y = false;
-                self.fit = true;
+                self.fit = self.image.is_some();
+                self.zoom = if self.image.is_none() { 1. } else { self.zoom };
                 self.pan = (0., 0.);
                 if self.picture_capture() {
                     self.toggle_crop();
@@ -901,15 +1082,9 @@ impl Viewer {
         current
     }
     pub fn dimensions(&self) -> (f64, f64) {
-        let Some(image) = &self.image else {
+        let Some((width, height)) = self.image_extent() else {
             return (1., 1.);
         };
-        let (width, height) = self
-            .regions
-            .as_ref()
-            .map_or((image.width() as u32, image.height() as u32), |regions| {
-                regions.extent()
-            });
         if self.rotation.is_multiple_of(2) {
             (width as f64, height as f64)
         } else {
@@ -918,7 +1093,7 @@ impl Viewer {
     }
 
     pub fn image_transform(&self, area: Rect) -> Option<Matrix> {
-        let image = self.image.as_ref()?;
+        let (width, height) = self.image_extent()?;
         let scale = self.scale(area.w, area.h);
         let (x, y) = self.paint_center((
             area.x + area.w / 2. + self.pan.0,
@@ -932,35 +1107,47 @@ impl Viewer {
             if self.flip_x { -1. } else { 1. },
             if self.flip_y { -1. } else { 1. },
         );
-        let (width, height) = self
-            .regions
-            .as_ref()
-            .map_or((image.width() as u32, image.height() as u32), |regions| {
-                regions.extent()
-            });
         matrix.translate(-f64::from(width) / 2., -f64::from(height) / 2.);
         Some(matrix)
     }
 
     pub fn paint_image(&mut self, context: &cairo::Context, area: Rect, transform: Matrix) {
-        let Some(image) = &self.image else {
-            return;
-        };
+        let downsampled =
+            !self.actual_pixels() && transform.xx().hypot(transform.yx()) * self.device_scale < 1.;
         if let Some(regions) = &mut self.regions {
-            let _ = context.save();
-            let (w, h) = regions.extent();
-            context.rectangle(0., 0., w as f64, h as f64);
-            context.clip();
-            context.scale(
-                w as f64 / image.width() as f64,
-                h as f64 / image.height() as f64,
-            );
-            let _ = context.set_source_surface(image, 0., 0.);
-            context.source().set_extend(cairo::Extend::Pad);
-            let _ = context.paint();
-            let _ = context.restore();
+            if let Some(overview) = &self.overview
+                && downsampled
+            {
+                regions.pause(true);
+                let (w, h) = regions.extent();
+                let _ = context.save();
+                context.rectangle(0., 0., w as f64, h as f64);
+                context.clip();
+                context.scale(f64::from(overview.step), f64::from(overview.step));
+                let _ = context.set_source_surface(&overview.image, 0., 0.);
+                context.source().set_extend(cairo::Extend::Pad);
+                context.source().set_filter(cairo::Filter::Bilinear);
+                let _ = context.paint();
+                let _ = context.restore();
+                return;
+            }
+            regions.pause(self.overview_requested.is_some() || self.overview_job.is_some());
+            if let Some(image) = &self.image {
+                let _ = context.save();
+                let (w, h) = regions.extent();
+                context.rectangle(0., 0., w as f64, h as f64);
+                context.clip();
+                context.scale(
+                    w as f64 / image.width() as f64,
+                    h as f64 / image.height() as f64,
+                );
+                let _ = context.set_source_surface(image, 0., 0.);
+                context.source().set_extend(cairo::Extend::Pad);
+                let _ = context.paint();
+                let _ = context.restore();
+            }
             regions.paint(context, area, transform, self.device_scale);
-        } else {
+        } else if let Some(image) = &self.image {
             let _ = context.set_source_surface(image, 0., 0.);
             context.source().set_filter(if self.actual_pixels() {
                 cairo::Filter::Nearest
@@ -1002,16 +1189,22 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn has_navigation_source(&self) -> bool {
+        self.image_extent().is_some()
+    }
+    pub(crate) fn can_fit(&self) -> bool {
+        self.image.is_some() || self.overview.is_some()
+    }
+    pub(crate) fn can_crop(&self) -> bool {
+        self.image.is_some()
+    }
     fn image_extent(&self) -> Option<(u32, u32)> {
-        self.image.as_ref().map(|image| {
-            self.regions
+        self.regions.as_ref().map(tiles::Tiles::extent).or_else(|| {
+            self.image
                 .as_ref()
-                .map_or((image.width() as u32, image.height() as u32), |regions| {
-                    regions.extent()
-                })
+                .map(|image| (image.width() as u32, image.height() as u32))
         })
     }
-
     pub fn crop_begin(&mut self, area: Rect, cursor: (f64, f64)) {
         if let (Some(transform), Some(extent), Some(crop)) = (
             self.image_transform(area),
@@ -1217,7 +1410,7 @@ impl Viewer {
     }
 
     pub fn rotate_clockwise(&mut self, width: f64, height: f64) {
-        if self.image.is_none() {
+        if !self.has_navigation_source() {
             return;
         }
         self.clamp_pan(width, height);
@@ -1229,7 +1422,7 @@ impl Viewer {
     }
 
     pub(crate) fn mirror(&mut self, horizontal: bool, width: f64, height: f64) {
-        if self.image.is_none() {
+        if !self.has_navigation_source() {
             return;
         }
         if horizontal ^ (self.rotation % 2 == 1) {
@@ -1246,7 +1439,7 @@ impl Viewer {
     }
 
     pub fn zoom_at(&mut self, factor: f64, width: f64, height: f64, anchor: (f64, f64)) {
-        if self.image.is_none() || width <= 0. || height <= 0. {
+        if !self.has_navigation_source() || width <= 0. || height <= 0. {
             return;
         }
         self.clamp_pan(width, height);
@@ -1265,9 +1458,10 @@ impl Viewer {
     }
 
     pub fn zoom_by(&mut self, factor: f64, width: f64, height: f64) {
-        if self.image.is_none() || !factor.is_finite() || factor <= 0. {
+        if !self.has_navigation_source() || !factor.is_finite() || factor <= 0. {
             return;
         }
+        self.cancel_overview();
         let fit = self.fit_scale(width, height) * self.device_scale;
         if !fit.is_finite() || fit <= 0. {
             return;
@@ -1276,7 +1470,11 @@ impl Viewer {
         // Fit can display very large or tiny images beyond the normal zoom
         // limits. Include fit and the current scale in the range so stepping
         // after Fit (or after resizing) never zooms in the opposite direction.
-        let minimum = 0.05_f64.min(fit).min(current);
+        let minimum = if self.can_fit() {
+            0.05_f64.min(fit).min(current)
+        } else {
+            1.
+        };
         let maximum = 16_f64.max(fit).max(current);
         let next = (current * factor).clamp(minimum, maximum);
         if next != current {
@@ -1343,6 +1541,248 @@ mod tests {
     }
 
     #[test]
+    fn oversized_tiff_navigation_without_overview_keeps_exact_pixels_and_source_identity() {
+        use std::{
+            os::unix::fs::FileExt,
+            time::{Duration, Instant},
+        };
+        let root = std::env::temp_dir().join(format!("jwm-tiff-navigation-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join("odd.tiff");
+        let (w, h, tile) = (16001u32, 4501u32, 256u32);
+        let n = w.div_ceil(tile) * h.div_ceil(tile);
+        let block = tile * tile * 3;
+        let bits = 8 + 2 + 12 * 12 + 4;
+        let offsets = bits + 6;
+        let counts = offsets + n * 4;
+        let data = counts + n * 4;
+        let mut header = b"II".to_vec();
+        header.extend(42u16.to_le_bytes());
+        header.extend(8u32.to_le_bytes());
+        header.extend(12u16.to_le_bytes());
+        for (id, kind, count, value) in [
+            (256u16, 4u16, 1, w),
+            (257, 4, 1, h),
+            (258, 3, 3, bits),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (274, 3, 1, 1),
+            (277, 3, 1, 3),
+            (284, 3, 1, 1),
+            (322, 4, 1, tile),
+            (323, 4, 1, tile),
+            (324, 4, n, offsets),
+            (325, 4, n, counts),
+        ] {
+            header.extend(id.to_le_bytes());
+            header.extend(kind.to_le_bytes());
+            header.extend(count.to_le_bytes());
+            header.extend(value.to_le_bytes());
+        }
+        header.extend(0u32.to_le_bytes());
+        header.extend([8, 0, 8, 0, 8, 0]);
+        for i in 0..n {
+            header.extend((data + i * block).to_le_bytes());
+        }
+        for _ in 0..n {
+            header.extend(block.to_le_bytes());
+        }
+        fs::write(&path, header).unwrap();
+        let write = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        write.set_len(u64::from(data + n * block)).unwrap();
+        let samples = [
+            (w / 2, h / 2, [0x12, 0x34, 0x56]),
+            (w - 1, h - 1, [0x78, 0x9a, 0xbc]),
+        ];
+        for (x, y, rgb) in samples {
+            let index = (y / tile) * w.div_ceil(tile) + x / tile;
+            write
+                .write_all_at(
+                    &rgb,
+                    u64::from(data + index * block + ((y % tile) * tile + x % tile) * 3),
+                )
+                .unwrap();
+        }
+        let fit_markers = [
+            (1600u32, 1600u32, [31, 92, 157]),
+            (12800, 3200, [211, 73, 19]),
+        ];
+        for (x, y, rgb) in fit_markers {
+            let index = (y / tile) * w.div_ceil(tile) + x / tile;
+            write
+                .write_all_at(
+                    &rgb,
+                    u64::from(data + index * block + ((y % tile) * tile + x % tile) * 3),
+                )
+                .unwrap();
+        }
+        drop(write);
+        let version = FileVersion::from(&path.metadata().unwrap());
+        // Explicit capture must never present a navigation-only result.
+        assert!(worker::load_for_view(&path, Some(version), &AtomicBool::new(false)).is_err());
+        let small = root.join("small.tiff");
+        image::RgbImage::from_pixel(3, 2, image::Rgb([12, 34, 56]))
+            .save(&small)
+            .unwrap();
+        let (LoadPresentation::Pixels(small_image), _) =
+            worker::load_for_view(&small, None, &AtomicBool::new(false)).unwrap()
+        else {
+            panic!("normal TIFF open must retain complete pixels");
+        };
+        assert_eq!((small_image.width, small_image.height), (3, 2));
+        fs::remove_file(small).unwrap();
+        let mut viewer = Viewer::new(vec![path.clone()]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !viewer.has_navigation_source() && Instant::now() < deadline {
+            viewer.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(viewer.has_navigation_source(), "{}", viewer.message);
+        assert!(viewer.image.is_none());
+        assert_eq!(viewer.shown_version, Some(version));
+        assert!(!viewer.fit && !viewer.can_fit() && viewer.actual_pixels());
+        assert_eq!(viewer.dimensions(), (w as f64, h as f64));
+        assert!(viewer.collection_status().contains("整图预览未载入"));
+        viewer.toggle_crop();
+        assert!(!viewer.cropping() && !viewer.can_export_crop());
+        viewer.zoom_by(0.5, 48., 32.);
+        assert_eq!(viewer.zoom, 1.);
+        let area = Rect::new(0., 0., 48., 32.);
+        for edge in [false, true] {
+            if edge {
+                viewer.pan = (-1e9, -1e9);
+                viewer.clamp_pan(area.w, area.h);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut canvas = ImageSurface::create(Format::ARgb32, 48, 32).unwrap();
+                let cr = cairo::Context::new(&canvas).unwrap();
+                cr.set_source_rgb(1., 0., 1.);
+                cr.paint().unwrap();
+                let transform = viewer.image_transform(area).unwrap();
+                cr.transform(transform);
+                viewer.paint_image(&cr, area, transform);
+                drop(cr);
+                let inverse = transform.try_invert().unwrap();
+                let stride = canvas.stride() as usize;
+                let data = canvas.data().unwrap();
+                let mut exact = true;
+                let mut found = false;
+                for y in 0..32 {
+                    for x in 0..48 {
+                        let (sx, sy) = inverse.transform_point(x as f64 + 0.5, y as f64 + 0.5);
+                        let sample = samples
+                            .iter()
+                            .find(|(a, b, _)| *a == sx.floor() as u32 && *b == sy.floor() as u32);
+                        let expected = if let Some((_, _, [r, g, b])) = sample {
+                            found = true;
+                            u32::from_be_bytes([255, *r, *g, *b])
+                        } else {
+                            0xff000000
+                        };
+                        let i = y * stride + x * 4;
+                        exact &= u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) == expected;
+                    }
+                }
+                assert!(found);
+                if exact {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{}", viewer.collection_status());
+                viewer.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(viewer.shown_version, Some(version));
+        }
+        assert!(viewer.can_request_fit());
+        let original_source = viewer.regions.as_ref().unwrap().tiff_source().unwrap();
+        assert!(
+            worker::tiff_overview(
+                &original_source,
+                &AtomicBool::new(true),
+                Instant::now() + Duration::from_secs(6)
+            )
+            .is_err()
+        );
+        assert!(
+            worker::tiff_overview(&original_source, &AtomicBool::new(false), Instant::now())
+                .is_err()
+        );
+        viewer.request_fit();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while viewer.overview.is_none() && Instant::now() < deadline && viewer.loading() {
+            viewer.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            viewer.fit && viewer.can_fit(),
+            "{}",
+            viewer.collection_status()
+        );
+        assert!(viewer.image.is_none() && !viewer.can_crop());
+        viewer.toggle_crop();
+        assert!(!viewer.cropping());
+        let overview = viewer.overview.as_mut().unwrap();
+        assert_eq!(overview.step, 16);
+        let (ow, oh) = (w.div_ceil(16), h.div_ceil(16));
+        assert_eq!(
+            (overview.image.width(), overview.image.height()),
+            (ow as i32, oh as i32)
+        );
+        let stride = overview.image.stride() as usize;
+        let pixels = overview.image.data().unwrap();
+        for y in 0..oh {
+            for x in 0..ow {
+                let sx = x * 16;
+                let sy = y * 16;
+                let mut expected = 0xff000000;
+                for (mx, my, [r, g, b]) in samples.into_iter().chain(fit_markers) {
+                    if (sx, sy) == (mx, my) {
+                        expected = u32::from_be_bytes([255, r, g, b]);
+                    }
+                }
+                let at = y as usize * stride + x as usize * 4;
+                assert_eq!(
+                    u32::from_ne_bytes(pixels[at..at + 4].try_into().unwrap()),
+                    expected
+                );
+            }
+        }
+        drop(pixels);
+        viewer.request_actual();
+        assert!(viewer.actual_pixels());
+        assert!(viewer.overview.is_some());
+        // Same name and length are not identity. No stale navigation remains.
+        let replacement = root.join("replacement");
+        fs::write(&replacement, b"changed").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_len(version.byte_len())
+            .unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(matches!(
+            worker::tiff_overview(&original_source, &AtomicBool::new(false), Instant::now() + Duration::from_secs(6)),
+            Err(error) if error == CHANGED_IMAGE
+        ));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while viewer.has_navigation_source() && Instant::now() < deadline {
+            viewer.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!viewer.has_navigation_source() && viewer.overview.is_none());
+        assert_eq!(viewer.message, CHANGED_IMAGE);
+    }
+
+    #[test]
     fn cached_pixels_are_moved_and_replacements_are_decoded_again() {
         let path =
             std::env::temp_dir().join(format!("jwm-viewer-cache-{}.png", std::process::id()));
@@ -1361,7 +1801,9 @@ mod tests {
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(3))
             .unwrap();
-        let (image, version) = result.unwrap();
+        let (LoadPresentation::Pixels(image), version) = result.unwrap() else {
+            panic!("expected decoded pixels");
+        };
         assert_eq!(version, Some(cached_version));
         assert_eq!(
             image.pixels.as_ref().as_ptr() as usize,
@@ -1383,7 +1825,9 @@ mod tests {
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(3))
             .unwrap();
-        let (image, version) = result.unwrap();
+        let (LoadPresentation::Pixels(image), version) = result.unwrap() else {
+            panic!("expected decoded pixels");
+        };
         assert_eq!(version, Some(FileVersion::from(&path.metadata().unwrap())));
         assert_eq!(
             (image.width, image.height),
@@ -1650,11 +2094,11 @@ mod tests {
         assert!(
             tx.send((
                 Ok((
-                    prepare_surface_pixels(DecodedImage {
+                    LoadPresentation::Pixels(prepare_surface_pixels(DecodedImage {
                         pixels: vec![255; width as usize * 4],
                         width,
                         height: 1,
-                    }),
+                    })),
                     None,
                 )),
                 scan,
@@ -2074,11 +2518,11 @@ mod tests {
         old_tx
             .send((
                 Ok((
-                    prepare_surface_pixels(DecodedImage {
+                    LoadPresentation::Pixels(prepare_surface_pixels(DecodedImage {
                         pixels: vec![255; 12],
                         width: 3,
                         height: 1,
-                    }),
+                    })),
                     None,
                 )),
                 None,
@@ -2152,7 +2596,10 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(generation, viewer.generation);
         assert_eq!(scan, Some(path));
-        let mut cairo = surface(prepared.unwrap().0).unwrap();
+        let LoadPresentation::Pixels(prepared) = prepared.unwrap().0 else {
+            panic!("expected decoded pixels");
+        };
+        let mut cairo = surface(prepared).unwrap();
         assert_eq!((cairo.width(), cairo.height(), cairo.stride()), (3, 1, 12));
         let expected = [0x0000_0000u32, 0x8032_6480, 0xff14_283c]
             .into_iter()

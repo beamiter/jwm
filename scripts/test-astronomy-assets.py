@@ -14,11 +14,11 @@ ASSET_DIR = Path("share/jwm/astronomy")
 JANUARY = "earth-nasa-january.jpg"
 OCTOBER = "earth-nasa-october.jpg"
 ASSETS = {
-    "earth-nasa-night-2016.jpg": "4d2158f59123dadf0696a1cf8909c45018a1de8d0daab40da04122a5aa7f27c6",
     OCTOBER: "ccfd9b7a5e5ee601e1466556716bba50ea418f3a8e068ab0194ae0425815b1b0",
     JANUARY: "99f5faad74efe985fbf1714c8be7296ca9999759a1215b65f99b7f1df278dde5",
     "moon-nasa-lroc.jpg": "f7130a1822681fa7512d7dcfd40db8c10b9ba4f06777910348698260ed7a2170",
     "moon-nasa-lroc-8k.jpg": "821831cacac483ebb5390e1c6b4039b6274f7d1f9c10b3c35259496af6b0cac0",
+    "earth-nasa-night.jpg": "4d2158f59123dadf0696a1cf8909c45018a1de8d0daab40da04122a5aa7f27c6",
     "earth-nasa-clouds.jpg": "daddaad84d7a33bbbc86cdda3f591099f57cee8607b7bcf3b67eb7e4f7a1c793",
     "milkyway-nasa-gaia.jpg": "0c9247995a0f31eebe8ba49e3994d3fcc468c4cd4bf9a1555445141d81c8078e",
     "galaxy-nasa-4k.png": "f92ee3d1eff038c93200a79f0a0496edb4bb37cf397de676d7d57c1e85cc8d94",
@@ -54,7 +54,7 @@ HISTORICAL_ASSETS = {
         "deep-sky-atlas.jpg", "deep-sky-catalog.json",
     ),
 }
-VERSION = "astronomy-night-lights"
+VERSION = "astronomy-earth-lights"
 VERSION_DIR = Path("usr/local/lib/jwm/versions")
 
 

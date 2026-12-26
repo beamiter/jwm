@@ -175,12 +175,14 @@ fn decode(bytes: &[u8]) -> Result<String> {
         }
         let little = bytes[0] == 0xff;
         let units: Vec<_> = bytes[2..]
-            .chunks_exact(2)
-            .map(|pair| {
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| {
                 if little {
-                    u16::from_le_bytes([pair[0], pair[1]])
+                    u16::from_le_bytes(pair)
                 } else {
-                    u16::from_be_bytes([pair[0], pair[1]])
+                    u16::from_be_bytes(pair)
                 }
             })
             .collect();

@@ -3,8 +3,10 @@
 //! output power, visibility, a current GL context and its repair rectangle.
 mod astronomy_wallpaper;
 mod controls;
-mod earth_layers;
 mod procedural_wallpaper_cache;
+mod sky_kinetics;
+mod sky_labels;
+mod sky_motion;
 mod solar_system_wallpaper;
 
 use super::{

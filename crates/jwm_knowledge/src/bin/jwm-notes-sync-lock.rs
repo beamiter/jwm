@@ -1,9 +1,10 @@
-//! Versioned lock and read-only manifest SSH subsystem. No note body transfer or writes.
+//! Versioned lock and read-only SSH subsystem. Body reads require explicit opt-in; no writes.
 #[cfg(target_os = "linux")]
 mod linux {
     use jwm_knowledge::notes_sync::{
-        LocalRootWitness, MAX_MANIFEST_PAYLOAD, MAX_PATH_BYTES, ManifestNote, ReplicaLock,
-        ReplicaLockError, open_notebook_root, read_manifest, read_replica_identity,
+        LocalRootWitness, MAX_MANIFEST_PAYLOAD, MAX_PATH_BYTES, ManifestEntry, ManifestNote,
+        ReplicaLock, ReplicaLockError, open_notebook_root, read_manifest, read_offered_note,
+        read_replica_identity,
     };
     use std::{
         fs::{File, OpenOptions},
@@ -173,6 +174,7 @@ mod linux {
 
     fn serve(
         root: &File,
+        allow_body_read: bool,
         mut next_byte: impl FnMut() -> io::Result<Option<u8>>,
         mut output: impl Write,
         mut checkpoint: impl FnMut() -> io::Result<()>,
@@ -189,9 +191,10 @@ mod linux {
         let version = match next_byte()? {
             None => return Ok(()),
             Some(version @ 1..=3) => version,
+            Some(4) if allow_body_read => 4,
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
-        let identity = if version == 3 {
+        let identity = if version >= 3 {
             let current = reauthorize()?;
             let pinned = root.metadata()?;
             let named = current.metadata()?;
@@ -231,11 +234,14 @@ mod linux {
             }
             Ok(())
         };
-        if version == 3 {
+        if version >= 3 {
             verify_binding()?;
         }
         respond(&mut output, b"L")?;
         let mut manifest_sent = false;
+        let mut offer = None;
+        let mut body_sent = false;
+        let mut body_witness: Option<jwm_knowledge::notes_sync::OfferedNoteWitness> = None;
         loop {
             match next_byte()? {
                 None | Some(b'Q') => return Ok(()),
@@ -250,6 +256,53 @@ mod linux {
                     verify_binding()?;
                     send_manifest(&frame)?;
                     manifest_sent = true;
+                    if version == 4 {
+                        offer = Some(notes);
+                    }
+                }
+                Some(b'N') if version == 4 && manifest_sent && !body_sent => {
+                    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+                    let mut read = |length: usize| -> io::Result<Vec<u8>> {
+                        (0..length)
+                            .map(|_| next_byte()?.ok_or_else(invalid))
+                            .collect()
+                    };
+                    let length =
+                        u16::from_be_bytes(read(2)?.try_into().map_err(|_| invalid())?) as usize;
+                    if length == 0 || length > MAX_PATH_BYTES {
+                        return Err(invalid());
+                    }
+                    let name = String::from_utf8(read(length)?).map_err(|_| invalid())?;
+                    let bytes = u64::from_be_bytes(read(8)?.try_into().map_err(|_| invalid())?);
+                    let digest = read(32)?.try_into().map_err(|_| invalid())?;
+                    let expected = ManifestEntry { bytes, digest };
+                    if !offer.as_ref().is_some_and(|notes| {
+                        notes.iter().any(|note| {
+                            note.relative_path.as_os_str() == name.as_str()
+                                && note.bytes == bytes
+                                && note.digest == digest
+                        })
+                    }) {
+                        return Err(invalid());
+                    }
+                    verify_binding()?;
+                    let (frame, witness) =
+                        read_offered_note(root, &lock, &name, &expected, &mut checkpoint)?;
+                    checkpoint()?;
+                    verify_binding()?;
+                    send_manifest(&frame)?;
+                    body_sent = true;
+                    body_witness = Some(witness);
+                }
+                Some(b'V') if version == 4 && body_witness.is_some() => {
+                    // One fresh verification of the exact source already
+                    // transmitted; no path, second body or writable command.
+                    let witness = body_witness.take().expect("checked witness");
+                    verify_binding()?;
+                    witness.revalidate(root, &lock, &mut checkpoint)?;
+                    checkpoint()?;
+                    verify_binding()?;
+                    send_manifest(b"V")?;
                 }
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             }
@@ -260,15 +313,20 @@ mod linux {
         let result = (|| -> io::Result<()> {
             let mut args = std::env::args_os().skip(1);
             let root = args.next().ok_or(io::ErrorKind::InvalidInput)?;
-            let expected = match args.next() {
-                None => None,
+            let (expected, allow_body_read) = match args.next() {
+                None => (None, false),
                 Some(flag) if flag == "--expect-root" => {
                     let device = args.next().ok_or(io::ErrorKind::InvalidInput)?;
                     let inode = args.next().ok_or(io::ErrorKind::InvalidInput)?;
-                    if args.next().is_some() {
-                        return Err(io::ErrorKind::InvalidInput.into());
-                    }
-                    Some(LocalRootWitness::parse(&device, &inode)?)
+                    let allow_body_read = match args.next() {
+                        None => false,
+                        Some(flag) if flag == "--allow-body-read" && args.next().is_none() => true,
+                        _ => return Err(io::ErrorKind::InvalidInput.into()),
+                    };
+                    (
+                        Some(LocalRootWitness::parse(&device, &inode)?),
+                        allow_body_read,
+                    )
                 }
                 Some(_) => return Err(io::ErrorKind::InvalidInput.into()),
             };
@@ -281,6 +339,7 @@ mod linux {
             let input_fd = input.as_raw_fd();
             serve(
                 &root,
+                allow_body_read,
                 || read_byte(&mut input, deadline),
                 io::stdout().lock(),
                 || session_checkpoint(input_fd, deadline),

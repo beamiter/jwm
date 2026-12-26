@@ -107,6 +107,9 @@ pub struct TagsOverviewState {
     /// Unlike the opening highlight, this selection can switch the view.
     selection_explicit: bool,
     search: Option<search::Search>,
+    /// Stack order per matching workspace, including minimized clients.
+    /// Generational keys stay on the WM side, even while browsing titles.
+    window_matches: Vec<Vec<ClientKey>>,
     keyboard_source: Option<KeyboardSource>,
     /// The pointer press waiting for its release, if one is down.
     pub pending: Option<PendingCellPress>,
@@ -170,6 +173,7 @@ impl TagsOverviewState {
             selected: 0,
             selection_explicit: false,
             search: None,
+            window_matches: Vec::new(),
             keyboard_source: None,
             pending: None,
             drag_target: None,
@@ -344,6 +348,7 @@ impl TagsOverviewState {
         if self.selected == next {
             return false;
         }
+        self.clear_window_choice();
         self.selected = next;
         self.selection_explicit = true;
         self.transferred = None;
@@ -847,11 +852,8 @@ impl Jwm {
         }
         if let Some(index) = hit
             && overview.matches_search(index)
-            && overview.selected != index
+            && overview.select_cell(index)
         {
-            overview.selected = index;
-            overview.selection_explicit = true;
-            overview.transferred = None;
             changed = true;
         }
         if changed {
@@ -1552,6 +1554,184 @@ mod tests {
         let grid = jwm.features.system_ui.tags_overview().unwrap();
         assert_eq!(grid.workspace_heading(), "0 workspaces");
         assert!(grid.targets.iter().all(|(m, _)| *m == left));
+    }
+
+    #[test]
+    fn workspace_search_focus_restores_only_the_first_match_on_the_chosen_output_and_tag() {
+        use crate::backend::common_define::Mods;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        let older = attach_window(&mut jwm, right, 41);
+        let newer = attach_window(&mut jwm, right, 42);
+        for (key, app) in [(older, "Reader"), (newer, "Editor")] {
+            let client = &mut jwm.state.clients[key];
+            client.name = "Q4 report".into();
+            client.class = app.into();
+            client.state.tags = 2 | 8;
+            client.state.is_hidden = true;
+        }
+        let other = attach_window(&mut jwm, right, 43);
+        jwm.state.clients[other].state.tags = 8;
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        assert!(jwm.edit_workspace_search(&mut backend, 'q' as u32, Mods::empty()));
+        let grid = jwm.features.system_ui.tags_overview_mut().unwrap();
+        assert!(grid.cycle_occupied(false));
+        assert_eq!(grid.targets[grid.selected], (right, 3));
+        let summary = &grid.cells[grid.selected].summary;
+        assert_eq!(summary.matches, Some(2));
+        assert_eq!(summary.application.as_deref(), Some("Editor"));
+        jwm.sync_system_ui(&mut backend);
+        jwm.focus_workspace_match(&mut backend).unwrap();
+        assert!(!jwm.features.system_ui.is_active());
+        assert_eq!(jwm.state.sel_mon, Some(right));
+        assert_eq!(jwm.state.monitors[left].get_active_tags(), 1);
+        assert_eq!(jwm.state.monitors[right].get_active_tags(), 8);
+        assert_eq!(jwm.get_selected_client_key(), Some(newer));
+        assert_eq!(jwm.state.clients[newer].state.tags, 2 | 8);
+        assert!(!jwm.state.clients[newer].state.is_hidden);
+        assert!(jwm.state.clients[older].state.is_hidden);
+    }
+
+    #[test]
+    fn workspace_search_browses_one_cell_and_keeps_the_exact_choice_across_refresh() {
+        use crate::backend::common_define::Mods;
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        let mut keys = Vec::new();
+        for (id, profile) in [(41, "first"), (42, "second"), (43, "third")] {
+            let key = attach_window(&mut jwm, right, id);
+            let client = &mut jwm.state.clients[key];
+            client.name = "Q4\nreport".into();
+            client.class = "Editor".into();
+            client.instance = profile.into();
+            client.state.tags = 2 | 8;
+            client.state.is_hidden = true;
+            keys.push(key);
+        }
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        assert!(jwm.edit_workspace_search(&mut backend, 'q' as u32, Mods::empty()));
+        assert!(jwm.workspace_window_caption().is_none());
+        assert!(
+            jwm.features
+                .system_ui
+                .overlay_parts()
+                .hint
+                .contains("Ctrl+Tab")
+        );
+        jwm.cycle_workspace_window(&mut backend, true);
+        assert_eq!(
+            jwm.workspace_window_caption().as_deref(),
+            Some("Window 3 of 3  ·  Minimized  ·  Q4 report  ·  first")
+        );
+        assert_eq!(jwm.state.sel_mon, Some(left));
+        assert!(
+            keys.iter()
+                .all(|&key| jwm.state.clients[key].state.is_hidden)
+        );
+        jwm.cycle_workspace_window(&mut backend, false);
+        assert!(jwm.workspace_window_caption().unwrap().ends_with("third"));
+        jwm.cycle_workspace_window(&mut backend, false);
+        assert!(jwm.workspace_window_caption().unwrap().ends_with("second"));
+        // The same client belongs to both workspaces. Cycling to another
+        // workspace must start there without carrying over its title.
+        assert!(
+            jwm.features
+                .system_ui
+                .tags_overview_mut()
+                .unwrap()
+                .cycle_occupied(false)
+        );
+        assert!(jwm.workspace_window_caption().is_none());
+        jwm.sync_system_ui(&mut backend);
+        jwm.cycle_workspace_window(&mut backend, false);
+        jwm.state.clients[keys[2]].name = "Other".into();
+        jwm.refresh_tags_overview();
+        jwm.sync_system_ui(&mut backend);
+        assert_eq!(
+            jwm.workspace_window_caption().as_deref(),
+            Some("Window 1 of 2  ·  Minimized  ·  Q4 report  ·  second")
+        );
+        jwm.focus_workspace_match(&mut backend).unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(keys[1]));
+        assert_eq!(jwm.state.monitors[right].get_active_tags(), 8);
+        assert_eq!(jwm.state.clients[keys[1]].state.tags, 2 | 8);
+        assert!(jwm.state.clients[keys[0]].state.is_hidden);
+        assert!(jwm.state.clients[keys[2]].state.is_hidden);
+    }
+
+    #[test]
+    fn workspace_search_edits_and_retired_matches_revoke_a_browsed_title() {
+        use crate::backend::common_define::Mods;
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        let older = attach_window(&mut jwm, right, 41);
+        let newer = attach_window(&mut jwm, right, 42);
+        for key in [older, newer] {
+            jwm.state.clients[key].name = "Qx report".into();
+            jwm.state.clients[key].state.tags = 4;
+        }
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        assert!(jwm.edit_workspace_search(&mut backend, 'q' as u32, Mods::empty()));
+        jwm.cycle_workspace_window(&mut backend, false);
+        assert!(jwm.workspace_window_caption().is_some());
+        assert!(jwm.edit_workspace_search(&mut backend, 'x' as u32, Mods::empty()));
+        assert!(jwm.workspace_window_caption().is_none());
+        jwm.cycle_workspace_window(&mut backend, false);
+        jwm.state.clients[older].name = "Retired".into();
+        jwm.focus_workspace_match(&mut backend).unwrap();
+        assert!(jwm.features.system_ui.is_tags_overview());
+        assert_eq!(jwm.state.sel_mon, Some(left));
+        assert!(jwm.workspace_window_caption().is_none());
+        assert!(
+            !jwm.features
+                .system_ui
+                .overlay_parts()
+                .hint
+                .contains("Ctrl+Tab")
+        );
+        jwm.focus_workspace_match(&mut backend).unwrap();
+        assert_eq!(jwm.get_selected_client_key(), Some(newer));
+    }
+
+    #[test]
+    fn workspace_search_focus_rechecks_an_output_locked_since_the_last_frame() {
+        use crate::backend::common_define::Mods;
+
+        let mut backend = LockSpyBackend::new();
+        let mut jwm = jwm_on_two_monitors(&mut backend);
+        let left = jwm.state.monitor_order[0];
+        let right = jwm.state.monitor_order[1];
+        jwm.state.sel_mon = Some(left);
+        let key = attach_window(&mut jwm, right, 41);
+        jwm.state.clients[key].name = "Q4 report".into();
+        jwm.state.clients[key].state.tags = 8;
+        jwm.state.clients[key].state.is_hidden = true;
+        jwm.toggle_tags_overview(&mut backend, &WMArgEnum::Int(0))
+            .unwrap();
+        assert!(jwm.edit_workspace_search(&mut backend, 'q' as u32, Mods::empty()));
+        jwm.features
+            .monitor_lock
+            .lock(jwm.state.monitors[right].num, (1920, 0, 1920, 1080));
+        jwm.focus_workspace_match(&mut backend).unwrap();
+        assert!(jwm.features.system_ui.is_tags_overview());
+        assert_eq!(jwm.features.system_ui.overlay_parts().title, "0 workspaces");
+        assert_eq!(jwm.state.sel_mon, Some(left));
+        assert_eq!(jwm.state.monitors[left].get_active_tags(), 1);
+        assert_eq!(jwm.state.monitors[right].get_active_tags(), 1);
+        assert!(jwm.state.clients[key].state.is_hidden);
     }
 
     #[test]

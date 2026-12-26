@@ -148,14 +148,17 @@ pub(crate) fn join_output_scene(
     outputs.insert(connector.into(), shared);
 }
 
+pub(crate) const GALAXY_GUIDES: [&str; 3] = ["atlas", "lines", "off"];
+
 /// The celestial picker owns this closed set of configuration keys. Image
 /// choices retain the existing session/daily semantics.
-pub(super) const PERSISTED_KEYS: [&str; 11] = [
+pub(super) const PERSISTED_KEYS: [&str; 12] = [
     "wallpaper_effect",
     "wallpaper_astronomy_scene",
     "wallpaper_astronomy_layout",
     "wallpaper_astronomy_outputs",
     "wallpaper_astronomy_presentation",
+    "wallpaper_galaxy_guide",
     "wallpaper_solar_orbit_mode",
     "wallpaper_solar_time_scale",
     "wallpaper_solar_time_offset_days",
@@ -321,6 +324,7 @@ mod tests {
             "wallpaper_astronomy_scene",
             "wallpaper_astronomy_outputs",
             "wallpaper_astronomy_presentation",
+            "wallpaper_galaxy_guide",
             "wallpaper_solar_orbit_mode",
             "wallpaper_solar_time_scale",
             "wallpaper_solar_time_offset_days",
@@ -334,6 +338,7 @@ mod tests {
             legacy.behavior.wallpaper_astronomy_presentation,
             "scientific"
         );
+        assert_eq!(legacy.behavior.wallpaper_galaxy_guide, "atlas");
         assert_eq!(legacy.behavior.wallpaper_solar_orbit_mode, "ephemeris");
         assert_eq!(legacy.behavior.wallpaper_solar_time_scale, 1.0);
         assert_eq!(legacy.behavior.wallpaper_solar_time_offset_days, 0.0);

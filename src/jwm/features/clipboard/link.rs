@@ -90,7 +90,7 @@ impl Link {
         match action {
             ClipboardAction::CleanLink => self.cleaned,
             ClipboardAction::Host => Some(self.host),
-            ClipboardAction::Color(_) => None,
+            _ => None,
         }
     }
 

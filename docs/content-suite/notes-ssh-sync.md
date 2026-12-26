@@ -245,8 +245,204 @@ same directory identity on the descriptor it opens and reauthorizes.
 A copied replica token in a replacement directory cannot satisfy the old
 witness. This is a local scope check, not a substitute for SSH authentication,
 replica identity verification, or authorization to write.
-There is no desktop entry, automatic pairing, note body transfer, write,
-delete, or durable common receipt yet.
+With the scoped invocation only, append `--summary-json` for a compact
+desktop-oriented result, e.g.
+`{"schema":1,"preview_only":true,"counts":{"identical":1,"local_only":2,"peer_only":3,"different":4,"path_conflict":0}}`.
+This is a single newline-terminated JSON object of at most 512 bytes; it
+contains counts rather than note paths or contents. Both inventories
+must still be complete and both lock sessions must close successfully.
+The Linux `run_desktop_preview` worker boundary requires EOF, successful
+child exit, strict schema validation, and the same opened notebook before
+and after the child. It invokes only the fixed installed helper path,
+bounds the output and observes a 30-second deadline and cancellation. It
+owns a separate local process group and signals it before reaping the
+leader, so a failed preview does not leave its ordinary local helper or
+SSH client running. This does not bound uninterruptible filesystem calls,
+prove a remote host has exited, or protect against an untrusted executable
+escaping the group. The Notes command palette exposes `SSH 笔记同步预览` for an explicitly
+scoped notebook opened from Files or with `jwm-notes --notebook /absolute/root`.
+Choose the trusted pair JSON yourself; the app starts the read-only preview
+on a background thread only after the selection. The modal shows the five
+counts, distinguishes errors from an empty result, and can be cancelled or
+closed without modifying the editor. Closing/replacing the modal cancels
+its worker; results from a different notebook or session are discarded.
+An ordinary unscoped Notes window does not offer this action. Counts classify
+observed note paths, not writes or deletes; an empty successful result is
+distinct from a failure or partial result. The original path-level output
+remains available unchanged.
+There is no automatic pairing, note body transfer, write, delete,
+or durable common receipt yet.
+
+## Non-overwriting local import primitive (development checkpoint)
+
+The Linux knowledge library now has an isolated local destination primitive
+for one explicitly selected **top-level** visible Markdown/text note (up to
+the existing 8 MiB bound). It is used by the selected-pull library coordinator below, but not enabled by the CLI or Notes UI.
+The future coordinator must retain both authenticated ordered locks, a trusted
+root witness and identity, and recheck the offered source version/digest and
+draft eligibility at the final callback. The primitive verifies the exact
+offered bytes, uses anonymous private same-directory staging, fsyncs and rereads
+the stage, then reauthorizes the destination before a kernel no-replace link.
+It syncs the file and directory and rechecks the named file and root before
+reporting a new publication. Unsupported anonymous staging or link support
+fails closed; there is no overwriting fallback.
+
+A late external create (even after staging), directory, symlink, hard-linked
+target, differing existing bytes, wrong root, or cancellation cannot authorize
+replacement. Existing matching bytes are re-observed, not overwritten or
+duplicated. This is useful after a lost acknowledgement, but does not prove
+the operation created those bytes and does not advance a common base. A link
+followed by a failed durability or identity check is explicitly uncertain;
+never delete the potentially published file to manufacture rollback. A process
+killed before linking leaves no named partial note; after a durable publication
+but before acknowledgement, exact reread can reconcile one existing note.
+External writers can still edit or rename a root after any observation; no
+claim of cross-host atomicity, durable journal, nested-path write support,
+same-UID/root attacker isolation, or physical-device acceptance is made. The product preview remains read-only.
+
+## Explicit read-only body offer (development checkpoint)
+
+The lock helper supports an opt-in v4 protocol only when an operator starts
+it with an absolute provisioned root, `--expect-root DEVICE INODE` and
+`--allow-body-read`. Existing inventory-only v1–v3 launchers do not enable it; the explicit
+selectable preview described below uses the v4 inventory only. Do not expose this mode to a peer who is only trusted for
+inventory. SSH authentication and a trusted operator-configured root remain
+required; the protocol identity is not an authentication credential.
+
+v4 retains v3's identity hello and lock exchange. After one complete `M`
+inventory, one `N` request may select a top-level visible Markdown/text
+leaf from that exact offer: marker, big-endian u16 UTF-8 path length, path,
+u64 offered byte count and 32-byte offered SHA-256. The successful reply
+is `N`, big-endian u32 length, exact raw bytes (at most 8 MiB). It is
+validated as one whole frame; incomplete, trailing or different bytes are
+not success. The helper pins the single-link regular source with no-follow
+resolution, checks the file version and name again after reading, and
+reauthorizes root and provisioned identity before sending. Same-session
+requests outside the manifest or repeated body requests fail closed.
+The existing absolute 30-second session deadline also applies to the
+body write; a blocked reader cannot extend the lock indefinitely.
+
+After the complete body, a client may send one parameterless `V` to verify
+the source immediately before an explicitly selected local publication.
+The helper retains the exact readable descriptor, file version and locked
+root witness from the body read. It rereads at most the offered size plus
+one byte, checks the digest, name, single-link file version and root/replica
+binding before responding with one `V` byte. A different inode with the same
+bytes, changed metadata/content, disconnect, expired session, premature or
+repeated `V` is not a successful witness. It emits no additional note content,
+path or inode information. No other v4 endpoint is introduced.
+
+This is a one-note read boundary, not a write, acknowledgement or common
+base. The selected-pull coordinator verifies both identities/locks and
+uses this fresh source witness plus draft eligibility in the final callback.
+This is only a point-in-time observation: an external editor may still
+change the source after the response; it cannot provide cross-host atomicity. A readable
+notebook does not imply support for safe anonymous publication on the
+destination filesystem. No fallback may overwrite or expose partial writes.
+
+## Selected pull coordinator (development checkpoint)
+
+The Linux library's `pull_selected_note` consumes a caller-owned, authenticated
+v4 helper channel and an immutable local root witness, trusted pair identities,
+and one explicitly selected path/size/digest. It acquires the local directory
+and remote helper locks in replica-ID order, compares the selected offer to
+a fresh complete remote manifest, and validates the bounded body before
+anonymous staging. Before publication it checks eligibility, requests the
+one-time source witness, and checks eligibility and the deadline again.
+The original local root/identity is reauthorized by the import primitive.
+A normal local lock release explicitly unlocks the owned description even
+if a concurrent fork temporarily inherited it.
+
+The operation's observation (`Published` or `AlreadyMatching`) and the
+remote release acknowledgement are distinct. An EOF/exit failure after
+publication must not erase the observed publication. Publication uncertainty
+from the local primitive is also not a cancellation and must not trigger
+automatic retry or common-base advancement. The caller must own the original
+notebook's operation/result independently of its dialog and enforce draft
+eligibility; this library API alone is not a desktop action or trusted
+SSH configuration mechanism. Existing inventory-only routes and desktop
+preview remain read-only.
+
+## Explicit selectable preview (development checkpoint)
+
+A body-enabled pairing can additionally declare `"peer_body_read":
+{"device": 123, "inode": 456}`, with the trusted peer root device and
+inode provisioned independently of the remote manifest. The ordinary v3
+preview and desktop summary remain unchanged even with this field present.
+An explicit scoped CLI invocation with `--offers-json` instead of
+`--summary-json` requires that field and negotiates v4 on the peer helper
+using the configured fixed root witness. It requests only the inventory,
+never a note body or write.
+
+The result includes counts and at most 128 sorted peer-only, top-level
+visible Markdown/text offers, each with exact path, byte size and SHA-256.
+It reports the total and number omitted; unlisted entries are never
+interpreted as absent. Different contents, ancestor conflicts and nested
+notes are excluded from selection. Observed peer-only does not prove a
+vacant local filename (e.g. empty directories are not inventoried).
+Output requires complete authenticated inventories, both lock releases,
+successful child exits, and the original local root and identity still
+matching. The worker-side `run_desktop_offers` boundary now accepts only a
+complete bounded receipt after natural EOF, exit zero, and local root
+revalidation. It rejects duplicate or unsorted paths, unsupported leaves,
+invalid digests, contradictory counts, excessive bytes, and partial output.
+In the desktop Notes command palette, **SSH 笔记同步预览** remains the
+existing v3 summary; **SSH 远程笔记导入预览** opens an explicit v4-enabled
+pair JSON choice. The second mode requires a new installed helper that
+supports `--offers-json --expect-pair-sha256 DIGEST`: the desktop snapshots
+the bounded regular config's exact SHA-256 and file version, the helper
+checks the digest on the bytes it parses before starting either child,
+and the original config and notebook are revalidated before returning the
+result. Same-byte replacement during the observation is also refused.
+The modal shows counts, four offers per page, the total and omitted count
+and a short digest label. It is read-only; no note body is transferred.
+A nested-only peer difference is expressly not an empty or identical
+notebook. The display abbreviates long names, but the receipt retains
+exact paths and full digests. Later confirmation must bind the selected
+offer and the original trusted pairing, not refresh or replace either
+automatically. The selected-pull coordinator reacquires
+locks and rejects stale offers. Display returned versus total offers when
+truncated, never select an omitted row, and require explicit re-selection
+if the pairing configuration changes. Distinguish an occupied destination
+(including a directory) from a changed remote offer; preserve any draft.
+
+## Bound desktop selection worker (development checkpoint)
+
+The desktop receipt now retains its original opened-notebook witness and
+pair configuration privately. Its read-only accessors preserve the existing
+preview UI. Only a returned row index can construct a `SelectedDesktopOffer`;
+the resulting object owns the exact path, size, digest, local root witness
+and pair configuration witness even after the preview is dismissed.
+Selecting an omitted row is impossible through this API.
+
+A separately confirmed selection can be passed to
+`run_desktop_selected_pull` on a worker thread. It parses exactly the bounded
+regular-file bytes matching the selected pair version and SHA-256; the shared
+configuration parser and OpenSSH construction are also used by the preview CLI.
+It checks local root and replica identity before opening the SSH channel;
+there is no fallback to inherited SSH config, agent, PTY or v3 body access.
+The supplied draft/scope eligibility callback and original pair witness are
+checked before starting SSH and at the coordinator's read/publication gates.
+The original 30-second deadline is not extended. The caller must retain
+the result independently of the modal, not kill the worker on dismissal
+or interpret a late cancellation as proof that publication did not occur.
+A successful publication and failed remote release remain a distinct
+result; an uncertain publication is not a safe retry.
+
+The offers modal now supports explicit row selection by pointer, keyboard
+or accessibility action. The detail pages retain the immutable returned
+offer (not a path reconstructed from a shortened label), expose the full
+filename, Unicode code points, byte count, full content SHA-256, original
+notebook and pair paths and pair SHA-256. Returning to the same page creates
+a new action revision; an earlier row or page action cannot select again.
+A changed scope or pair is rejected at selection/navigation. The detail
+view is still read-only: Enter on an unselected dialog cannot import, and
+returning to the list or dismissal does not change the draft or files.
+
+The UI still only previews. This worker is not a background sync service,
+automatic selection, remote write, or completed two-way synchronization.
+An explicit confirmation action, draft/scope guard, independent operation
+ownership, and native desktop acceptance remain necessary before exposing it.
 
 ## Required acceptance before enabling writes
 

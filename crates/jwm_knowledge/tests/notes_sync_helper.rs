@@ -869,4 +869,686 @@ fn scoped_preview_refuses_wrong_path_witness_and_replica_before_ssh() {
     assert!(!scope_valid.status.success());
     assert!(scope_valid.stdout.is_empty());
     assert!(String::from_utf8_lossy(&scope_valid.stderr).contains("Invalid explicit SSH host"));
+    // The desktop's expected pair hash is checked against the exact bytes
+    // that will be parsed, before argument validation or SSH startup.
+    use sha2::{Digest, Sha256};
+    let expected: String = Sha256::digest(fs::read(&config).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let bound = |digest: &str| {
+        Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-preview"))
+            .arg(&config)
+            .arg("--expect-local-root")
+            .arg(&root)
+            .args([dev.to_string(), ino.to_string()])
+            .args(["--offers-json", "--expect-pair-sha256", digest])
+            .output()
+            .unwrap()
+    };
+    let exact = bound(&expected);
+    assert!(!exact.status.success() && exact.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&exact.stderr).contains("Invalid explicit SSH host"));
+    let wrong = bound(&"00".repeat(32));
+    assert!(!wrong.status.success() && wrong.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("Pair configuration changed"));
+    // The compact output is only available with an explicit current-root
+    // witness. A scope error must never become a successful empty summary.
+    let summary = Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-preview"))
+        .arg(&config)
+        .arg("--expect-local-root")
+        .arg(&root)
+        .args([dev.to_string(), (ino ^ 1).to_string()])
+        .arg("--summary-json")
+        .output()
+        .unwrap();
+    assert!(!summary.status.success());
+    assert!(summary.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&summary.stderr).contains("Current notebook directory changed")
+    );
+    let unscoped = Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-preview"))
+        .arg(&config)
+        .arg("--summary-json")
+        .output()
+        .unwrap();
+    assert!(!unscoped.status.success());
+    assert!(unscoped.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unscoped.stderr).contains("Usage:"));
+}
+
+fn start_v4(root: &Path, identity: [u8; 32]) -> Session {
+    use std::os::unix::fs::MetadataExt;
+    let witness = fs::metadata(root).unwrap();
+    let mut session = Session(
+        Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-lock"))
+            .arg(root)
+            .arg("--expect-root")
+            .arg(witness.dev().to_string())
+            .arg(witness.ino().to_string())
+            .arg("--allow-body-read")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    session.write(b"JWMNS\x04");
+    assert_eq!(session.receive(), b'R');
+    let mut received = [0; 32];
+    session
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut received)
+        .unwrap();
+    assert_eq!(received, identity);
+    session.write(b"L");
+    assert_eq!(session.receive(), b'L');
+    session
+}
+
+fn body_request(name: &str, bytes: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut request = vec![b'N'];
+    request.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    request.extend_from_slice(name.as_bytes());
+    request.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    request.extend_from_slice(&Sha256::digest(bytes));
+    request
+}
+
+fn assert_no_body(mut session: Session) {
+    let mut output = Vec::new();
+    session
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_to_end(&mut output)
+        .unwrap();
+    assert!(output.is_empty());
+    assert!(!session.0.wait().unwrap().success());
+}
+
+#[test]
+fn v4_body_is_opt_in_exact_bounded_and_one_per_locked_offer() {
+    use jwm_knowledge::notes_sync::{ManifestEntry, decode_note_body};
+    use sha2::{Digest, Sha256};
+    let notebook = Sandbox::new();
+    let identity = provision(&notebook.0, 1, 2);
+    let name = "研究.MD";
+    let bytes = b"\xef\xbb\xbfexact\r\n";
+    fs::write(notebook.0.join(name), bytes).unwrap();
+    let mut default = Session::start(&notebook.0);
+    default.write(b"JWMNS\x04");
+    assert_no_body(default);
+    let mut legacy = hello_v3(&notebook.0, identity);
+    legacy.write(b"LM");
+    assert_eq!(legacy.receive(), b'L');
+    manifest(&mut legacy);
+    legacy.write(&body_request(name, bytes));
+    assert_no_body(legacy);
+
+    let mut locked = start_v4(&notebook.0, identity);
+    locked.write(b"M");
+    assert_eq!(manifest(&mut locked).len(), 1);
+    let request = body_request(name, bytes);
+    locked.write(&request);
+    let mut frame = vec![0; 5 + bytes.len()];
+    locked
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut frame)
+        .unwrap();
+    let expected = ManifestEntry {
+        bytes: bytes.len() as u64,
+        digest: Sha256::digest(bytes).into(),
+    };
+    assert_eq!(decode_note_body(&frame, &expected).unwrap(), bytes);
+    for i in 0..frame.len() {
+        assert!(decode_note_body(&frame[..i], &expected).is_err());
+    }
+    let mut trailing = frame.clone();
+    trailing.push(0);
+    assert!(decode_note_body(&trailing, &expected).is_err());
+    frame[5] ^= 1;
+    assert!(decode_note_body(&frame, &expected).is_err());
+    assert!(matches!(acquire(&notebook.0), Err(b'B')));
+    locked.write(&request);
+    assert_no_body(locked);
+    drop(acquire(&notebook.0).unwrap());
+    assert_eq!(fs::read(notebook.0.join(name)).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&notebook.0).unwrap().count(), 2);
+}
+
+#[test]
+fn v4_refuses_out_of_offer_or_changed_source_without_emitting_body() {
+    let notebook = Sandbox::new();
+    let identity = provision(&notebook.0, 1, 2);
+    let note = notebook.0.join("note.md");
+    let bytes = b"exact";
+    fs::write(&note, bytes).unwrap();
+    fs::write(notebook.0.join(".hidden.md"), bytes).unwrap();
+    fs::create_dir(notebook.0.join("nested")).unwrap();
+    fs::write(notebook.0.join("nested/child.md"), bytes).unwrap();
+    let mut unoffered = start_v4(&notebook.0, identity);
+    unoffered.write(&body_request("note.md", bytes));
+    assert_no_body(unoffered);
+    for (name, requested) in [
+        ("../note.md", &bytes[..]),
+        (".hidden.md", &bytes[..]),
+        ("nested/child.md", &bytes[..]),
+        ("note.md", &b"wrong"[..]),
+    ] {
+        let mut session = start_v4(&notebook.0, identity);
+        session.write(b"M");
+        manifest(&mut session);
+        session.write(&body_request(name, requested));
+        assert_no_body(session);
+    }
+    for mode in 0..4 {
+        fs::write(&note, bytes).unwrap();
+        let mut session = start_v4(&notebook.0, identity);
+        session.write(b"M");
+        manifest(&mut session);
+        match mode {
+            0 => fs::write(&note, b"wrong").unwrap(),
+            1 => {
+                fs::remove_file(&note).unwrap();
+                std::os::unix::fs::symlink(".hidden.md", &note).unwrap();
+            }
+            2 => fs::hard_link(&note, notebook.0.join("alias.md")).unwrap(),
+            _ => {
+                provision(&notebook.0, 1, 3);
+            }
+        }
+        session.write(&body_request("note.md", bytes));
+        assert_no_body(session);
+        if mode == 1 {
+            fs::remove_file(&note).unwrap();
+        }
+        if mode == 2 {
+            fs::remove_file(notebook.0.join("alias.md")).unwrap();
+        }
+        if mode == 3 {
+            provision(&notebook.0, 1, 2);
+        }
+    }
+    drop(acquire(&notebook.0).unwrap());
+    assert_eq!(fs::read(notebook.0.join(".hidden.md")).unwrap(), bytes);
+}
+
+#[test]
+fn v4_rejects_same_name_replacement_root_even_with_copied_identity() {
+    let parent = Sandbox::new();
+    let root = parent.0.join("notes");
+    fs::create_dir(&root).unwrap();
+    let identity = provision(&root, 1, 2);
+    fs::write(root.join("a.md"), b"same").unwrap();
+    let mut session = start_v4(&root, identity);
+    session.write(b"M");
+    manifest(&mut session);
+    fs::rename(&root, parent.0.join("old")).unwrap();
+    fs::create_dir(&root).unwrap();
+    provision(&root, 1, 2);
+    fs::write(root.join("a.md"), b"same").unwrap();
+    session.write(&body_request("a.md", b"same"));
+    assert_no_body(session);
+    assert_eq!(fs::read(parent.0.join("old/a.md")).unwrap(), b"same");
+    assert_eq!(fs::read(root.join("a.md")).unwrap(), b"same");
+}
+
+#[test]
+fn v4_revalidates_once_under_lock_after_verified_body() {
+    let root = Sandbox::new();
+    let identity = provision(&root.0, 1, 2);
+    let bytes = b"\xef\xbb\xbfexact\r\n";
+    fs::write(root.0.join("a.md"), bytes).unwrap();
+    let mut early = start_v4(&root.0, identity);
+    early.write(b"V");
+    assert_no_body(early);
+    let mut legacy = hello_v3(&root.0, identity);
+    legacy.write(b"LM");
+    assert_eq!(legacy.receive(), b'L');
+    manifest(&mut legacy);
+    legacy.write(b"V");
+    assert_no_body(legacy);
+
+    let mut session = start_v4(&root.0, identity);
+    session.write(b"M");
+    manifest(&mut session);
+    session.write(&body_request("a.md", bytes));
+    let mut frame = vec![0; 5 + bytes.len()];
+    session
+        .0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut frame)
+        .unwrap();
+    assert_eq!(&frame[5..], bytes);
+    session.write(b"V");
+    assert_eq!(session.receive(), b'V');
+    assert!(matches!(acquire(&root.0), Err(b'B')));
+    session.write(b"V");
+    assert_no_body(session);
+    drop(acquire(&root.0).unwrap());
+    assert_eq!(fs::read(root.0.join("a.md")).unwrap(), bytes);
+}
+
+#[test]
+fn publication_callback_requires_fresh_witness_not_matching_replacement_bytes() {
+    use jwm_knowledge::notes_sync::{
+        LocalRootWitness, ManifestEntry, NewNoteOutcome, NewNoteTarget, ReplicaIdentity,
+        ReplicaLock, decode_note_body, import_new_note,
+    };
+    use sha2::{Digest, Sha256};
+    use std::io;
+    for case in [
+        "unchanged",
+        "replace",
+        "disconnect",
+        "identity",
+        "late-create",
+    ] {
+        let destination = Sandbox::new();
+        let source = Sandbox::new();
+        let id = provision(&destination.0, 1, 2);
+        let remote = provision(&source.0, 3, 4);
+        let root = fs::File::open(&destination.0).unwrap();
+        // The smaller replica ID is always locked first.
+        let lock = ReplicaLock::try_acquire(&root).unwrap();
+        let name = "a.md";
+        let bytes = b"\xef\xbb\xbfsource\r\n";
+        fs::write(source.0.join(name), bytes).unwrap();
+        let mut session = start_v4(&source.0, remote);
+        session.write(b"M");
+        manifest(&mut session);
+        session.write(&body_request(name, bytes));
+        let mut frame = vec![0; 5 + bytes.len()];
+        session
+            .0
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut frame)
+            .unwrap();
+        let expected = ManifestEntry {
+            bytes: bytes.len() as u64,
+            digest: Sha256::digest(bytes).into(),
+        };
+        let body = decode_note_body(&frame, &expected).unwrap();
+        let target = NewNoteTarget {
+            path: &destination.0,
+            witness: LocalRootWitness::from_file(&root).unwrap(),
+            identity: ReplicaIdentity::decode(&id).unwrap(),
+            lock: &lock,
+        };
+        let result = import_new_note(target, name, &expected, body, || {
+            // The actual destination implementation has staged and synced
+            // its anonymous file when this callback is invoked.
+            assert!(!destination.0.join(name).exists());
+            match case {
+                "replace" => {
+                    fs::rename(source.0.join(name), source.0.join("old.md"))?;
+                    fs::write(source.0.join(name), bytes)?;
+                }
+                "disconnect" => {
+                    session.0.kill()?;
+                    session.0.wait()?;
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                "identity" => {
+                    provision(&source.0, 3, 5);
+                }
+                "late-create" => {
+                    fs::write(destination.0.join(name), b"external")?;
+                }
+                _ => {}
+            }
+            session.write(b"V");
+            let mut proof = [0; 1];
+            session.0.stdout.as_mut().unwrap().read_exact(&mut proof)?;
+            if proof != *b"V" {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        });
+        match case {
+            "unchanged" => {
+                assert_eq!(result.unwrap(), NewNoteOutcome::Published);
+                assert_eq!(fs::read(destination.0.join(name)).unwrap(), bytes);
+                session.write(b"Q");
+                assert!(session.0.wait().unwrap().success());
+            }
+            "late-create" => {
+                assert!(matches!(
+                    result,
+                    Err(jwm_knowledge::notes_sync::NewNoteError::Conflict)
+                ));
+                assert_eq!(fs::read(destination.0.join(name)).unwrap(), b"external");
+                session.write(b"Q");
+                assert!(session.0.wait().unwrap().success());
+            }
+            _ => {
+                assert!(result.is_err(), "{case}");
+                assert!(!destination.0.join(name).exists(), "{case}");
+                assert_eq!(fs::read_dir(&destination.0).unwrap().count(), 1);
+                assert!(!session.0.wait().unwrap().success());
+            }
+        }
+        assert_eq!(fs::read(source.0.join(name)).unwrap(), bytes);
+        drop(acquire(&source.0).unwrap());
+    }
+}
+
+#[test]
+fn selected_pull_owns_ordered_locks_and_refuses_changed_or_cancelled_offer() {
+    use jwm_knowledge::notes_sync::{
+        LocalRootWitness, ManifestEntry, NewNoteError, NewNoteOutcome, ReplicaIdentity,
+        ReplicaLock, ReplicaLockError, SelectedNotePull, SelectedPullError, pull_selected_note,
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        io,
+        os::unix::fs::MetadataExt,
+        time::{Duration, Instant},
+    };
+    for reverse in [false, true] {
+        for case in [
+            "publish",
+            "matching",
+            "changed-offer",
+            "replace",
+            "cancel",
+            "late-create",
+            "late-cancel",
+            "release-failure",
+        ] {
+            let destination = Sandbox::new();
+            let source = Sandbox::new();
+            let (local_ids, peer_ids) = if reverse {
+                ((3, 4), (1, 2))
+            } else {
+                ((1, 2), (3, 4))
+            };
+            let local =
+                ReplicaIdentity::decode(&provision(&destination.0, local_ids.0, local_ids.1))
+                    .unwrap();
+            let remote =
+                ReplicaIdentity::decode(&provision(&source.0, peer_ids.0, peer_ids.1)).unwrap();
+            let name = "研究 space.md";
+            let bytes = b"\xef\xbb\xbfsource\r\n";
+            fs::write(source.0.join(name), bytes).unwrap();
+            if case == "matching" {
+                fs::write(destination.0.join(name), bytes).unwrap();
+            }
+            let expected = ManifestEntry {
+                bytes: bytes.len() as u64,
+                digest: Sha256::digest(bytes).into(),
+            };
+            if case == "changed-offer" {
+                fs::write(source.0.join(name), b"changed").unwrap();
+            }
+            let root = fs::File::open(&destination.0).unwrap();
+            let peer_root = fs::File::open(&source.0).unwrap();
+            let peer_meta = peer_root.metadata().unwrap();
+            let mut command = if case == "release-failure" {
+                let mut wrapper = Command::new("sh");
+                wrapper.args([
+                    "-c",
+                    "\"$@\"; exit 7",
+                    "--",
+                    env!("CARGO_BIN_EXE_jwm-notes-sync-lock"),
+                ]);
+                wrapper
+            } else {
+                Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-lock"))
+            };
+            let peer = command
+                .arg(&source.0)
+                .arg("--expect-root")
+                .arg(peer_meta.dev().to_string())
+                .arg(peer_meta.ino().to_string())
+                .arg("--allow-body-read")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut calls = 0;
+            let result = pull_selected_note(
+                peer,
+                SelectedNotePull {
+                    local_root: &destination.0,
+                    local_witness: LocalRootWitness::from_file(&root).unwrap(),
+                    identities: (local, remote),
+                    name,
+                    offered: &expected,
+                },
+                Instant::now() + Duration::from_secs(10),
+                || {
+                    calls += 1;
+                    if calls >= 2 {
+                        assert!(matches!(
+                            ReplicaLock::try_acquire(&root),
+                            Err(ReplicaLockError::Busy)
+                        ));
+                        assert!(matches!(
+                            ReplicaLock::try_acquire(&peer_root),
+                            Err(ReplicaLockError::Busy)
+                        ));
+                    }
+                    if calls == 4 && case == "late-cancel" {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    if calls == 3 {
+                        match case {
+                            "replace" => {
+                                fs::rename(source.0.join(name), source.0.join("held.md"))?;
+                                fs::write(source.0.join(name), bytes)?;
+                            }
+                            "cancel" => return Err(io::ErrorKind::Interrupted.into()),
+                            "late-create" => fs::write(destination.0.join(name), b"external")?,
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            eprintln!("{reverse} {case} calls={calls} result={result:?}");
+            match case {
+                "publish" | "matching" | "release-failure" => {
+                    let result = result.unwrap();
+                    assert_eq!(
+                        result.outcome,
+                        if case == "matching" {
+                            NewNoteOutcome::AlreadyMatching
+                        } else {
+                            NewNoteOutcome::Published
+                        }
+                    );
+                    assert_eq!(result.release.is_ok(), case != "release-failure");
+                    assert_eq!(fs::read(destination.0.join(name)).unwrap(), bytes);
+                    assert_eq!(calls, 4);
+                }
+                "late-create" => {
+                    assert!(matches!(
+                        result,
+                        Err(SelectedPullError::Import(NewNoteError::Conflict))
+                    ));
+                    assert_eq!(fs::read(destination.0.join(name)).unwrap(), b"external");
+                }
+                "changed-offer" => {
+                    assert!(matches!(result, Err(SelectedPullError::OfferChanged)));
+                    assert!(!destination.0.join(name).exists());
+                }
+                _ => {
+                    assert!(matches!(
+                        result,
+                        Err(SelectedPullError::Import(NewNoteError::BeforePublication(
+                            _
+                        )))
+                    ));
+                    assert!(!destination.0.join(name).exists());
+                }
+            }
+            assert!(
+                ReplicaLock::try_acquire(&root).is_ok(),
+                "local lock leaked {reverse} {case}"
+            );
+            // Child cleanup is owned by the function, no remote lock survives.
+            assert!(
+                ReplicaLock::try_acquire(&peer_root).is_ok(),
+                "peer lock leaked {reverse} {case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn selectable_preview_binds_exact_offer_and_never_selects_conflict_or_nested_note() {
+    use jwm_knowledge::notes_sync::{
+        FirstSyncKind, LocalRootWitness, ManifestEntry, ReplicaIdentity, ReplicaLock,
+        SelectedNotePull, SelectedPullError, preview_child_pair_offers, pull_selected_note,
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        os::unix::fs::MetadataExt,
+        time::{Duration, Instant},
+    };
+    for reverse in [false, true] {
+        let destination = Sandbox::new();
+        let source = Sandbox::new();
+        let (a, b) = if reverse {
+            ((3, 4), (1, 2))
+        } else {
+            ((1, 2), (3, 4))
+        };
+        let ids = (
+            ReplicaIdentity::decode(&provision(&destination.0, a.0, a.1)).unwrap(),
+            ReplicaIdentity::decode(&provision(&source.0, b.0, b.1)).unwrap(),
+        );
+        let name = "研究 note.md";
+        let original = b"\xef\xbb\xbfsource\r\n";
+        fs::write(source.0.join(name), original).unwrap();
+        fs::write(source.0.join("different.md"), b"remote").unwrap();
+        fs::write(destination.0.join("different.md"), b"local").unwrap();
+        fs::write(source.0.join("same.md"), b"same").unwrap();
+        fs::write(destination.0.join("same.md"), b"same").unwrap();
+        fs::create_dir(source.0.join("nested")).unwrap();
+        fs::write(source.0.join("nested/child.md"), b"nested").unwrap();
+        fs::create_dir(destination.0.join("conflict.md")).unwrap();
+        fs::write(destination.0.join("conflict.md/child.md"), b"local child").unwrap();
+        fs::write(source.0.join("conflict.md"), b"remote").unwrap();
+        let root = fs::File::open(&destination.0).unwrap();
+        let peer_root = fs::File::open(&source.0).unwrap();
+        let peer_meta = peer_root.metadata().unwrap();
+        let peer = || {
+            Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-lock"))
+                .arg(&source.0)
+                .arg("--expect-root")
+                .arg(peer_meta.dev().to_string())
+                .arg(peer_meta.ino().to_string())
+                .arg("--allow-body-read")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let deadline = || Instant::now() + Duration::from_secs(10);
+        let preview =
+            preview_child_pair_offers(pair_child(&destination.0), peer(), ids, deadline()).unwrap();
+        assert_eq!(preview.offers.len(), 1);
+        let offer = &preview.offers[0];
+        assert_eq!(offer.path, name);
+        assert_eq!(
+            offer.offered,
+            ManifestEntry {
+                bytes: original.len() as u64,
+                digest: Sha256::digest(original).into()
+            }
+        );
+        assert!(
+            preview
+                .entries
+                .iter()
+                .any(|entry| entry.path == "nested/child.md"
+                    && entry.kind == FirstSyncKind::PeerOnly)
+        );
+        assert!(
+            preview
+                .entries
+                .iter()
+                .any(|entry| entry.path == "conflict.md"
+                    && entry.kind == FirstSyncKind::PathConflict)
+        );
+        assert!(!destination.0.join(name).exists());
+        assert!(ReplicaLock::try_acquire(&root).is_ok());
+        assert!(ReplicaLock::try_acquire(&peer_root).is_ok());
+        assert!(
+            preview_child_pair_offers(
+                pair_child(&destination.0),
+                pair_child(&source.0),
+                ids,
+                deadline()
+            )
+            .is_err()
+        );
+        // Peer-only inventory excludes empty local directories. A target can
+        // therefore appear selectable without being vacant. Preserve it and
+        // report a collision separately from a changed remote revision.
+        fs::create_dir(destination.0.join(name)).unwrap();
+        let collision_preview =
+            preview_child_pair_offers(pair_child(&destination.0), peer(), ids, deadline()).unwrap();
+        assert_eq!(collision_preview.offers, preview.offers);
+        let collision = pull_selected_note(
+            peer(),
+            SelectedNotePull {
+                local_root: &destination.0,
+                local_witness: LocalRootWitness::from_file(&root).unwrap(),
+                identities: ids,
+                name: &offer.path,
+                offered: &offer.offered,
+            },
+            deadline(),
+            || Ok(()),
+        );
+        assert!(matches!(
+            collision,
+            Err(SelectedPullError::Import(
+                jwm_knowledge::notes_sync::NewNoteError::Conflict
+            ))
+        ));
+        assert!(destination.0.join(name).is_dir());
+        assert_eq!(fs::read_dir(destination.0.join(name)).unwrap().count(), 0);
+        assert_eq!(fs::read(source.0.join(name)).unwrap(), original);
+        fs::remove_dir(destination.0.join(name)).unwrap();
+        // The original selection must survive UI delays unchanged. Even a
+        // same-length new revision must be refused instead of silently read.
+        fs::write(source.0.join(name), b"\xef\xbb\xbfchange\r\n").unwrap();
+        let result = pull_selected_note(
+            peer(),
+            SelectedNotePull {
+                local_root: &destination.0,
+                local_witness: LocalRootWitness::from_file(&root).unwrap(),
+                identities: ids,
+                name: &offer.path,
+                offered: &offer.offered,
+            },
+            deadline(),
+            || Ok(()),
+        );
+        assert!(matches!(result, Err(SelectedPullError::OfferChanged)));
+        assert!(!destination.0.join(name).exists());
+        assert_eq!(
+            fs::read(source.0.join(name)).unwrap(),
+            b"\xef\xbb\xbfchange\r\n"
+        );
+    }
 }

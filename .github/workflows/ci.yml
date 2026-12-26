@@ -97,6 +97,23 @@ jobs:
           /usr/bin/python3 crates/jwm_apps/src/viewer/tests/region_native.py \
             --binary target/native-apps/debug/jwm-image-viewer \
             --evidence artifacts/native-apps/regions
+      - name: Exercise oversized TIFF navigation and sampled fit
+        id: picture-tiff
+        run: |
+          /usr/bin/python3 -m unittest discover -s crates/jwm_apps/src/viewer/tests -p 'test_region*.py' -v
+          /usr/bin/python3 crates/jwm_apps/src/viewer/tests/region_native.py \
+            --binary target/native-apps/debug/jwm-image-viewer \
+            --evidence artifacts/native-apps/tiff-navigation --tiff-only \
+            --replacement-reference artifacts/native-apps/regions/ppm-replacement-refused.png
+      - name: Upload oversized TIFF navigation evidence
+        if: ${{ !cancelled() && (steps.picture-tiff.outcome == 'success' || steps.picture-tiff.outcome == 'failure') }}
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: picture-tiff-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/native-apps/tiff-navigation
+          if-no-files-found: error
+          retention-days: 7
       - name: Verify independent large Picture windows in one Viewer process
         id: picture-two-windows
         timeout-minutes: 3
@@ -153,6 +170,7 @@ jobs:
             artifacts/native-apps/mermaid-*
             artifacts/native-apps/gallery
             artifacts/native-apps/regions
+            artifacts/native-apps/tiff-navigation
             artifacts/native-app-theme/*.png
             artifacts/native-app-theme/*.log
           if-no-files-found: warn

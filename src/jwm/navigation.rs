@@ -716,7 +716,7 @@ impl Jwm {
             .features
             .system_ui
             .selected_switcher_target()
-            .and_then(|(window, key)| self.live_switcher_client(window, key));
+            .and_then(|(window, key)| self.switcher_action_target(window, key));
         let proposal = self.features.snap_assist;
         self.close_system_ui(backend);
         if let Some(plan) = proposal {
@@ -758,7 +758,7 @@ impl Jwm {
             .features
             .system_ui
             .selected_switcher_target()
-            .and_then(|(window, key)| self.live_switcher_client(window, key));
+            .and_then(|(window, key)| self.switcher_action_target(window, key));
         let group = self.snap_pair_current(backend).filter(|pair| {
             pair.minimized() && selected.is_some_and(|key| pair.members().contains(&key))
         });

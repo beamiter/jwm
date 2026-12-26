@@ -69,6 +69,11 @@ monorepo use independent Semantic Versions.
 
 ### Window navigation and workspaces
 
+- While searching in **Alt+O**, use **Ctrl+Tab** or **Ctrl+wheel** to
+  browse matches on one workspace. The caption identifies the chosen
+  document. **Ctrl+Enter** or **Ctrl+middle-click** focuses it, restoring
+  it if minimized. The most recent match is selected by default.
+  Plain **Enter** still opens the workspace without restoring windows.
 - Type a window title or application name in **Alt+O** to highlight
   workspaces where it appears. **Tab** cycles through matches. **Esc**
   restores the previous selection without changing your workspace.
@@ -118,6 +123,9 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- In **Ctrl+Alt+V**, select multiline text and use **F1** to join lines
+  or **F2** to remove shared indentation. **Enter** copies the original.
+  The picker respects custom panel bindings for its function keys.
 - In **Ctrl+Alt+W**, switch among images, live scenes, display controls
   and motion settings with **Ctrl+Tab**. Search and refresh keep the chosen
   category and screen. The preview resizes with the space beside the list.
@@ -169,6 +177,10 @@ monorepo use independent Semantic Versions.
 
 ### Launcher and shell search
 
+- Try `title:"sales report" -draft` in **Alt+Tab**, **Alt+E**, **Alt+O**
+  or the Windows scope of **Alt+R**. Quotes match a phrase within a
+  single field. A minus sign excludes a term or field, including launcher
+  filters such as `-is:minimized`.
 - Pin an application with **Ctrl+P** or a right-click in **Alt+R**.
   Reopen the launcher to see pinned apps first, or search with `pinned:`.
 - Hold **Alt** after **Alt+Tab** and type to find windows by title or app.
@@ -806,6 +818,31 @@ the LAN. **Application protocol 5: update `jwm-remote` on both machines.**
   center's network-click regression test from disabling the host's Wi-Fi.
 
 ### Wallpaper library and scene controls
+
+- Search **Ctrl+Alt+W** for any of the 88 constellations or 12 deep-sky
+  fields. Try `Orion`, `猎户座` or `M42`. JWM saves the Milky Way scene for
+  the selected displays and keeps the camera position for this session.
+- Use **Milky Way guide** to show names, keep only figures and locator
+  rings, or hide the guides. Search works in all three modes.
+- Follow a locator into a 3D close-up. Reverse a flight with the wheel
+  to retrace just the distance travelled. Continuous scrolling now moves
+  the camera smoothly even when several wheel events arrive per frame.
+- Drag through the Milky Way to see light and dust at different depths.
+  Orbit a nebula to watch clouds cross in front of embedded stars as
+  the distant sky turns behind them.
+- Flick the Milky Way to glide, then grab again to stop. Pause before
+  releasing for a precise angle. Turning off animations disables the
+  glide and sideways camera shift.
+- Reduce CPU work during Milky Way navigation on software renderers.
+  Labels and credits stay sharp as the sky moves. The sky returns to
+  native resolution when the camera settles.
+- Explore Earth after dark with NASA's 2016 Black Marble night lights.
+  Clouds now cast shadows and move against the ground as you turn the
+  globe. Both layers load offline and respect a custom Earth map.
+- Zoom the sky or Solar System around the pointer. The renderer skips
+  distant bodies that cannot affect a pixel, preserving rings and halos.
+- See distinct cloud formations on Venus and the giant planets in
+  Illustrative mode when an observed surface map is unavailable.
 
 - Add `F5` / **Refresh image library** to the native wallpaper picker, preserving
   search, retained selection and display target while an asynchronous scan runs.

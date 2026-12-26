@@ -18,22 +18,91 @@ vec3 planet_neutral_albedo(int body) {
     return pow(rgb,vec3(2.2));
 }
 
+// Illustrative, body-fixed weather for a globe without an observed map.
+// Cartesian sampling avoids a longitude seam and pinched texture at the
+// poles. Filter each octave in cells per pixel, including the sheared axis.
+float planet_cloud_noise(vec3 p, float cells_per_pixel) {
+    if (cells_per_pixel >= 0.95) return 0.0;
+    float weight = 1.0 - smoothstep(0.25, 0.95, cells_per_pixel);
+    return weight * (solar_optics_noise(p) - 0.5);
+}
+
+vec3 planet_cloud_albedo(int body, vec3 n, float footprint, vec3 neutral) {
+    float resolved = 1.0 - smoothstep(0.018, 0.085, footprint);
+    if (resolved <= 0.0) return neutral;
+
+    // Bend the latitudinal jets around an elliptical eddy. Its local
+    // tangent frame is confined to one hemisphere, avoiding an antipodal copy.
+    float y = n.y;
+    float core = 0.0, collar = 0.0;
+    if (body == 5 || body == 8) {
+        vec2 axis = body == 5 ? vec2(0.707107, -0.707107) : vec2(0.8, -0.6);
+        vec2 scale = body == 5 ? vec2(0.225, 0.095) : vec2(0.175, 0.084);
+        float east = dot(n.xz, vec2(axis.y, -axis.x));
+        vec2 uv = vec2(east, y + (body == 5 ? 0.22 : -0.11 - 0.17 * east)) / scale;
+        float r2 = dot(uv, uv);
+        float region = smoothstep(0.5, 0.8, dot(n.xz, axis));
+        float turn = 4.8 * region * exp(-0.82 * r2);
+        y += scale.y * (uv.x * sin(turn) + uv.y * (cos(turn) - 1.0));
+        float edge = 0.25 + 18.0 * footprint;
+        core = region * (1.0 - smoothstep(0.64 - edge, 0.64 + edge, r2));
+        collar = region * (1.0 - smoothstep(0.18, 0.60 + edge, abs(r2 - 1.02)));
+    }
+    // Venus's pale streaming clouds sweep back towards both poles.
+    if (body == 2) y += 0.38 * n.x * y + 0.12 * n.z * (1.0 - y * y);
+    vec3 flow = vec3(n.x, y, n.z);
+    float large = planet_cloud_noise(flow * vec3(6, 12, 6), 22.0 * footprint);
+    flow.y += large * (body == 2 ? 0.15 : (body == 6 ? 0.022 : 0.052));
+    float curl = planet_cloud_noise(flow * vec3(17, 36, 17) + 9.3, 68.0 * footprint);
+    flow.y += (body == 6 ? 0.010 : 0.024) * curl;
+    float wisps = planet_cloud_noise(flow * vec3(45, 87, 45) + 5.1, 110.0 * footprint);
+    flow.y += 0.007 * wisps;
+    // Resolve fine turbulent filaments only in close-ups and on large panels.
+    // Reflect the finest lattice off its diagonal to hide grid-aligned rows.
+    vec3 fine = flow * vec3(164, 328, 164);
+    fine -= dot(fine, vec3(2.0 / 3.0));
+    float filaments = planet_cloud_noise(fine, 498.0 * footprint);
+    float turbulence = 0.32 * large + 0.34 * curl + 0.28 * wisps + 0.15 * filaments;
+    // Nonuniform jets at different latitudes, with narrower streaks
+    // fading before the broad belts at glancing angles.
+    float phase = flow.y * (body == 6 ? 43.0 : (body == 2 ? 14.0 : 29.0));
+    float belts = sin(phase + 1.25 * sin(phase * 0.38));
+    float streaks = sin(phase * 2.37 + 2.0 * large) * solar_optics_detail(footprint, 164.0);
+    float jet = 0.18 * belts + 0.095 * streaks + 0.80 * turbulence;
+    vec3 color;
+    if (body == 2) {
+        float cloud = smoothstep(-0.42, 0.42, turbulence + 0.12 * belts);
+        color = mix(vec3(0.58, 0.41, 0.19), vec3(0.95, 0.87, 0.68), cloud);
+    } else if (body == 5) {
+        float temperate = smoothstep(0.03, 0.18, abs(flow.y));
+        float ochre = smoothstep(-0.36, 0.36, jet + mix(-0.16, 0.09, temperate));
+        color = mix(vec3(0.84, 0.72, 0.55), vec3(0.37, 0.18, 0.095), ochre);
+        color = mix(color, vec3(0.93, 0.80, 0.59), 0.62 * collar);
+        color = mix(color, vec3(0.61, 0.17, 0.075) * (1.0 + jet), core);
+        color *= 1.0 + 0.22 * wisps + 0.11 * filaments;
+    } else if (body == 6) {
+        float polar = smoothstep(0.56, 0.98, abs(flow.y));
+        color = mix(neutral, vec3(0.30, 0.38, 0.46), 0.68 * polar);
+        color *= 1.0 + vec3(0.40, 0.55, 0.82) * jet;
+    } else if (body == 7) {
+        float cap = smoothstep(0.70, 0.95, flow.y);
+        color = mix(neutral, vec3(0.70, 0.84, 0.87), cap);
+        color *= 1.0 + 0.22 * jet;
+    } else {
+        color = neutral * (1.0 + vec3(1.2, 0.92, 0.62) * jet);
+        color *= 1.0 - 0.58 * core;
+        float cirrus = smoothstep(0.28, 0.48, jet + 0.14 * collar + 0.11 * wisps);
+        color += vec3(0.24, 0.32, 0.33) * cirrus;
+    }
+    return mix(neutral, color, resolved);
+}
+
 vec3 planet_display_albedo(int body, vec3 n, float footprint, bool scientific) {
     vec3 neutral = planet_neutral_albedo(body);
     if (body == 0) return neutral*solar_granulation(n,footprint,scientific);
     if (scientific) return neutral;
-    // Explicitly illustrative cloud bands. Stable body coordinates and an
-    // analytic frequency cutoff keep these clouds still during navigation.
-    if (body == 2 || (body >= 5 && body <= 8)) {
-        float latitude = asin(clamp(n.y,-1.0,1.0));
-        float frequency = body == 5 ? 32.0 : (body == 6 ? 48.0 : 16.0);
-        float filtered = 1.0-smoothstep(0.35,1.2,footprint*frequency);
-        float warp = 0.40*sin(n.x*8.0+n.z*6.0);
-        float bands = sin(latitude*frequency+warp)*filtered;
-        float secondary = sin(latitude*frequency*2.37-0.7)*filtered*0.25;
-        float strength = body == 5 ? 0.24 : (body == 6 ? 0.13 : 0.055);
-        return neutral*(1.0+strength*(bands+secondary));
-    }
+    if (body == 2 || (body >= 5 && body <= 8))
+        return planet_cloud_albedo(body, n, footprint, neutral);
     return neutral;
 }
 

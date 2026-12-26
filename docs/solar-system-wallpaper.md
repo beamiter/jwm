@@ -45,7 +45,7 @@ GL330 与 GLES300 路径均通过 `smoke` 验证。这些是软件渲染预览�
 | Left-drag a visible body in the overview | Orbit the whole system in any direction, including roll and passage through either pole |
 | Left-drag a visible body in a close-up | Orbit the focused body in any direction |
 | Left-drag empty sky | Turn the camera's viewing direction through the full celestial sphere |
-| Wheel in the overview, or over empty sky in a close-up | Narrow or widen the perspective lens |
+| Wheel in the overview, or over empty sky in a close-up | Zoom the lens around the direction under the pointer |
 | Wheel over the focused body's visible surface | Move the camera closer to or farther from that body |
 | Right-click any uncovered wallpaper in a close-up | Restore the saved overview camera, orientation and lens |
 
@@ -100,12 +100,12 @@ UTC conversion, independent reference checks and accuracy limits.
 Perspective, body occlusion, sun-facing lighting and Saturn's ring depth are
 computed in 3D. The close-up retains the focused body, material, illumination
 and rings while hiding the other bodies and orbit guides. Earth uses the
-bundled NASA October surface, historical MODIS clouds and
-[2016 Black Marble night lights](../assets/astronomy/README.md#earth-night-lights).
-Mercury, Mars and Jupiter use the historical MESSENGER, Viking/USGS and
-Cassini map products. The picker's About notes explain their limitations.
-For example, Mercury uses a shaded monochrome mosaic and Jupiter's clouds
-show a historical observation.
+bundled NASA October surface, historical MODIS cloud composite and
+[2016 Black Marble night lights](astronomy-wallpaper.md#earth-after-sunset).
+Mercury, Mars and Jupiter load the installed historical MESSENGER, Viking/USGS and
+Cassini map products; their limitations remain visible in the picker's About
+notes. The Mercury map is a shaded monochrome mosaic rather than an albedo map,
+and Jupiter's clouds describe a historical observation, not current weather.
 The sky uses the shared 4K NASA full-star atlas, with faint constellation figures
 and four procedural nebula landmarks. Its directions remain attached to a distant
 celestial sphere as the camera turns. This provides a foundation for spatial
@@ -115,9 +115,8 @@ are recorded in the [asset attribution](../assets/astronomy/README.md), and the
 [explorer guide](celestial-explorer.md#sky-catalogue-and-nebulae) separates sourced
 directions from artistic nebula shapes.
 
-Earth's base texture and its combined cloud and night map load off-thread.
-Both initially use up to 2048×1024 pixels each. Night lights appear only
-when the surface and night maps are both available.
+Earth and its combined cloud and night texture initially load off-thread
+at no more than 2048×1024.
 Entering an Earth close-up requests the surface at up to its native 5400×2700,
 bounded by the GPU texture limit. The base map remains visible until additional
 detail is ready; a failed detail load keeps that base. The sky atlas retains up
@@ -133,15 +132,14 @@ shapes and apparent sizes are original artwork around sourced directions; they
 are not telescope images or measured volumes of gas. Earth cloud luminance is a
 visual opacity mask on a separate shell, using the same body-fixed coordinates
 as its surface. Bodies without installed observation-based maps use labelled
-approximations. Venus
-has an opaque pale cloud deck; Saturn, Uranus and Neptune use approximate
-visible appearances, not measured dynamic atmospheres. In Scientific
-presentation, unavailable mapped terrain is not replaced with invented crater
-geography or named storms. Illustrative presentation permits filtered,
-body-attached grain, crater-like patterns and cloud bands. Those extra layers
-fade when their features become smaller than a pixel, reducing shimmer while
-zooming or orbiting. They do not turn a colour map into a measured height field
-or a terrain mesh.
+approximations. Scientific presentation avoids inventing crater geography
+or named storms. In Illustrative presentation, Venus and the giant planets
+share the standalone globe viewer's cloud patterns. Look for a polar cap
+on Uranus or bright streaks around a dark vortex on Neptune. The clouds,
+grain and crater-like patterns turn with each body. Details fade as they
+shrink below one pixel, reducing shimmer when zooming or orbiting.
+These effects approximate appearance and do not encode measured terrain
+heights or weather.
 
 Image materials use mipmaps and trilinear minification, with analytic texture
 gradients that remain stable at longitude seams and near the poles. This reduces
@@ -149,6 +147,22 @@ moiré and flickering when detailed maps shrink onto a distant planet. Mipmaps
 are generated once when the material is adopted and add approximately one-third
 to its texture storage. A failed mipmap generation keeps the base image and
 falls back to linear sampling. The full-resolution scene cache is unchanged.
+
+### Measuring ray culling
+
+The renderer skips detailed planet and atmosphere intersections when a ray
+misses a conservative outer bound. The bound includes the atmosphere and
+a pixel margin. Rings and solar glare keep their own visibility tests.
+To compare the resulting pixels with a reference that tests every body,
+and report paired draw times on the same renderer, run
+
+```bash
+LP_NUM_THREADS=2 python3 scripts/test-solar-system-shader.py --profile smoke --bench-culling
+```
+
+The test checks every pixel before reporting medians for nine alternating
+pairs of draws per view. The default Mesa software renderer measures CPU
+rendering. Hardware results depend on the driver and display.
 
 ### Visible-light rendering
 
@@ -167,8 +181,6 @@ oblate planet. Reflected and transmitted light differ between the illuminated
 and opposite faces of the rings.
 
 Earth's independent cloud shell adds parallax and approximate cloud shadows.
-At night it partially obscures the lights below. Both maps rotate with the
-surface, while the terminator follows the direction of the Sun in the scene.
 A blue-colour heuristic from the existing surface image limits rough ocean
 specular reflection (GGX); it is not a measured water, wave or roughness map.
 The nearest visible atmosphere uses at most six integration samples with
@@ -274,7 +286,8 @@ texture directory, and `--width`/`--height` set the image dimensions. Assets are
 read locally; the harness does not fetch textures.
 Set `SOLAR_SPIN_VIDEO=1` for a fixed-camera, fixed-orbit self-rotation preview
 (three displayed seconds per saved frame), or `PREVIEW_WIDTH=540 PREVIEW_HEIGHT=960` for portrait coverage, or `SOLAR_VIDEO=1`
-to write ninety orbit/zoom preview frames. `SOLAR_NO_EARTH=1`, `SOLAR_NO_CLOUD=1`, and `SOLAR_NO_SKY=1` independently verify
+to write ninety orbit/zoom preview frames. `SOLAR_NO_EARTH=1`, `SOLAR_NO_CLOUD=1`,
+`SOLAR_NO_NIGHT=1` and `SOLAR_NO_SKY=1` independently verify
 optional-image fallbacks. The saved `focus-*` and `near-*` images use the real
 close-up cameras. The additional `material-closeups` sheet places the production
 material functions on diagnostic spheres for comparison. `SOLAR_BENCH_ONLY=1`

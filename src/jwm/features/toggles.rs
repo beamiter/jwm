@@ -2147,6 +2147,13 @@ impl Jwm {
             }
             CONFIG.store(std::sync::Arc::new(updated));
             self.apply_config_changes(backend);
+            if crate::backend::compositor_common::sky_catalog::destination(&path).is_some() {
+                let output = match &target {
+                    wallpaper::WallpaperTarget::All => None,
+                    wallpaper::WallpaperTarget::Output(connector) => Some(connector.as_str()),
+                };
+                backend.compositor_astronomy_locate(output, &path);
+            }
             self.observe_config_reload(std::time::Instant::now(), "pre-save celestial settings");
             let persisted = CONFIG.load().persist_wallpaper_changes(
                 &changes,
@@ -2566,19 +2573,19 @@ impl Jwm {
                         }
                         ClipboardAction::CleanLink => "Clean link copied".into(),
                         ClipboardAction::Host => "Host copied".into(),
+                        ClipboardAction::JoinLines => "Copied as one line".into(),
+                        ClipboardAction::Dedent => "Copied without shared indentation".into(),
                     },
                     timeout_ms: 1800,
                     ..Default::default()
                 },
             );
         } else {
-            self.features.system_ui.set_clipboard_message(
-                if matches!(action, ClipboardAction::Color(_)) {
-                    "Could not copy color"
-                } else {
-                    "Could not copy link"
-                },
-            );
+            self.features.system_ui.set_clipboard_message(match action {
+                ClipboardAction::Color(_) => "Could not copy color",
+                ClipboardAction::CleanLink | ClipboardAction::Host => "Could not copy link",
+                ClipboardAction::JoinLines | ClipboardAction::Dedent => "Could not copy text",
+            });
             self.sync_system_ui(backend);
         }
     }
@@ -6189,6 +6196,11 @@ impl Jwm {
             }
             expose_plan::ExposeAction::Exit { focus } => {
                 let focus = focus.and_then(|window| self.live_expose_client(window));
+                if let Some(key) = focus
+                    && !self.expose_search_accepts_action(backend, key)
+                {
+                    return Ok(());
+                }
                 self.features.expose_active = false;
                 self.features.expose_client_keys.clear();
                 backend.compositor_set_expose_search(None);

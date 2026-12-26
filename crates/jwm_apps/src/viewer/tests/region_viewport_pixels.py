@@ -91,3 +91,40 @@ def full_pixel_oracle(window, center, phase=0):
         return frame.crop(crop).tobytes() == expected
 
     return matches
+
+
+def refusal_oracle(reference, center):
+    """Match the complete no-image viewport against a same-build refusal.
+
+    The central status text is anti-aliased and need not be achromatic.
+    Reject a blank or image-filled reference and require zero surviving
+    exact old-source samples in the 48x48 panned fixture patch.
+    """
+    from PIL import Image, ImageChops
+
+    width, height = reference.size
+    if reference.mode != "RGB" or width < 96 or height <= HEADER + STATUS + 64:
+        raise ValueError("unexpected replacement reference geometry")
+    viewport = (0, HEADER, width, height - STATUS)
+    expected = reference.crop(viewport)
+    background = Image.new("RGB", expected.size, expected.getpixel((0, 0)))
+    message = ImageChops.difference(expected, background).getbbox()
+    mid = expected.height // 2
+    if message is None or not (
+        0 < message[0] < width // 2 < message[2] < width
+        and mid - 32 <= message[1] < message[3] <= mid + 32
+    ):
+        raise ValueError("reference must contain only a centered refusal message")
+    x0, y0 = width // 2, HEADER + mid
+
+    def inspect(frame):
+        if frame.size != reference.size or frame.mode != "RGB":
+            raise ValueError("unexpected refusal frame geometry or mode")
+        actual = frame.crop(viewport)
+        old = sum(
+            frame.getpixel((x0 + dx, y0 + dy)) == color(center[0] + dx, center[1] + dy)
+            for dy in range(-24, 24) for dx in range(-24, 24)
+        )
+        return actual.tobytes() == expected.tobytes() and old == 0, old
+
+    return inspect

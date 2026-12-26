@@ -40,13 +40,6 @@ impl Search {
     }
 }
 
-pub(super) fn matches(query: &str, name: &str, class: &str, instance: &str) -> bool {
-    let haystack = format!("{name} {class} {instance}").to_lowercase();
-    query
-        .split_whitespace()
-        .all(|word| haystack.contains(&word.to_lowercase()))
-}
-
 impl Jwm {
     pub(crate) fn expose_search_total(&self) -> usize {
         self.features
@@ -171,6 +164,38 @@ impl Jwm {
         self.refresh_expose_selection(backend, None);
     }
 
+    /// A live client can change its title or application between painting a
+    /// result and releasing Enter or the pointer. Recheck the single action
+    /// target, outside grid traversal and pointer motion. If it left the
+    /// search, show the new results and consume this action without applying
+    /// it to a replacement.
+    pub(crate) fn expose_search_accepts_action(
+        &mut self,
+        backend: &mut dyn Backend,
+        key: ClientKey,
+    ) -> bool {
+        let Some(search) = &self.features.expose_client_keys.search else {
+            return true;
+        };
+        let Some(client) = self.state.clients.get(key) else {
+            return false;
+        };
+        if search.application.as_ref().is_some_and(|app| {
+            switcher::card_application(&client.class, &client.instance, client.win.raw())
+                != app.identity
+        }) || (!search.query.is_empty()
+            && !super::window_query::TextFilter::parse(&search.query.to_lowercase()).matches(
+                &client.name,
+                &client.class,
+                &client.instance,
+            ))
+        {
+            self.refresh_expose_search(backend);
+            return false;
+        }
+        true
+    }
+
     fn refresh_expose_selection(
         &mut self,
         backend: &mut dyn Backend,
@@ -207,12 +232,14 @@ impl Jwm {
         } else {
             &search.windows
         };
+        let query = search.query.to_lowercase();
+        let filter = super::window_query::TextFilter::parse(&query);
         let windows = expose_plan::grid_windows(population.iter().filter_map(|&(window, key)| {
             let client = &self.state.clients[key];
-            (search.query.is_empty()
-                || matches(&search.query, &client.name, &client.class, &client.instance))
-            .then(|| self.expose_candidate(key))
-            .filter(|candidate| candidate.0 == window)
+            filter
+                .matches(&client.name, &client.class, &client.instance)
+                .then(|| self.expose_candidate(key))
+                .filter(|candidate| candidate.0 == window)
         }));
         let preferred = preferred.or(if search.query.is_empty() {
             search.origin.or(current)
@@ -355,28 +382,5 @@ impl Jwm {
             }
         }
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::matches;
-    #[test]
-    fn search_words_match_title_application_and_instance_without_case() {
-        assert!(matches(
-            "release notebook",
-            "Release Checklist",
-            "org.jwm.Notebook",
-            "editor"
-        ));
-        assert!(matches("ÉTÉ", "Notes été", "Editor", ""));
-        assert!(matches("work", "", "", "Workspace"));
-        assert!(!matches(
-            "release browser",
-            "Release Checklist",
-            "Notebook",
-            "editor"
-        ));
-        assert!(matches("  ", "", "", ""));
     }
 }

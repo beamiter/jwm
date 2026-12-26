@@ -8,7 +8,35 @@ use std::{
     time::{Duration, Instant},
 };
 const MAX_CELLS: usize = 48;
+// Bound the worst aligned 1:1 tile including the one-pixel halo. A
+// full-width TIFF strip may be much more expensive than a 256px tile.
+fn tiff_tile_edge(info: jwm_tiff_region::SourceInfo) -> u32 {
+    let mut edge = 512u32;
+    loop {
+        let across = (edge + 2)
+            .div_ceil(info.block_width)
+            .saturating_add(1)
+            .min(info.width.div_ceil(info.block_width));
+        let down = (edge + 2)
+            .div_ceil(info.block_height)
+            .saturating_add(1)
+            .min(info.height.div_ceil(info.block_height));
+        let blocks = u64::from(across) * u64::from(down);
+        let bytes = blocks * u64::from(info.block_width) * u64::from(info.block_height) * 3;
+        if (blocks <= 1024 && bytes <= 64 * 1024 * 1024) || edge == 1 {
+            return edge;
+        }
+        edge /= 2;
+    }
+}
+
 static TILE_CREDIT: LazyLock<ByteBudget> = LazyLock::new(|| ByteBudget::new(128 * 1024 * 1024));
+
+// TIFF packets use the same resident pixel credit as PPM/BMP. Codec
+// address-space admission is separate and stays with the child slot.
+pub(super) fn reserve_tiff_packet(bytes: u64) -> Option<ByteLease> {
+    TILE_CREDIT.reserve(&[bytes])
+}
 
 struct Cell {
     key: Plan,
@@ -34,12 +62,18 @@ pub(super) struct Tiles {
     visible: Vec<Plan>,
     wanted: usize,
     job: Option<Job>,
+    paused: bool,
+    fit_admitted: bool,
     pub error: Option<String>,
     last_check: Instant,
     check: Option<Receiver<bool>>,
 }
 impl Tiles {
     pub fn new(source: Source) -> Self {
+        let fit_admitted = match source.geometry {
+            region::Geometry::Tiff(info) => jwm_tiff_region::plan_overview(info).is_ok(),
+            _ => false,
+        };
         Self {
             source,
             credit: TILE_CREDIT.clone(),
@@ -48,6 +82,8 @@ impl Tiles {
             visible: Vec::new(),
             wanted: 0,
             job: None,
+            paused: false,
+            fit_admitted,
             error: None,
             last_check: Instant::now(),
             check: None,
@@ -57,7 +93,7 @@ impl Tiles {
         self.wake = wake;
     }
     pub fn extent(&self) -> (u32, u32) {
-        (self.source.header.width, self.source.header.height)
+        self.source.geometry.extent()
     }
     pub fn status(&self) -> String {
         if let Some(error) = &self.error {
@@ -78,8 +114,20 @@ impl Tiles {
             }
         )
     }
+    pub(super) fn can_sample_fit(&self) -> bool {
+        self.fit_admitted && self.error.is_none()
+    }
+    pub(super) fn tiff_source(&self) -> Option<Source> {
+        self.source.geometry.is_tiff().then(|| self.source.clone())
+    }
+    pub(super) fn pause(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+    pub(super) fn idle(&self) -> bool {
+        self.job.is_none()
+    }
     fn start(&mut self) {
-        if self.job.is_some() || self.error.is_some() {
+        if self.paused || self.job.is_some() || self.error.is_some() {
             return;
         }
         let Some(key) = self
@@ -101,6 +149,7 @@ impl Tiles {
             height: (key.y + key.height + step).min(h) - y,
             step,
         };
+        let tiff = self.source.geometry.is_tiff();
         let Some(costs) = worker::region_credit_cost(extent) else {
             self.error = Some("分区解码计划无效。".into());
             return;
@@ -109,20 +158,39 @@ impl Tiles {
             self.error = Some("分区解码计划超出内存限额。".into());
             return;
         }
-        let credit = loop {
-            if let Some(credit) = self.credit.reserve(&costs) {
-                break credit;
+        let credit = if tiff {
+            // TIFF uses central packet credit in worker dispatch. Remove an
+            // offscreen tile when it would otherwise starve a current tile.
+            let bytes = (u64::from(extent.dimensions().0) * u64::from(extent.dimensions().1) * 4)
+                .max(1024)
+                + 12;
+            while self.credit.limit().saturating_sub(self.credit.used()) < bytes {
+                let Some(stale) = self
+                    .cells
+                    .iter()
+                    .position(|cell| !self.visible.contains(&cell.key))
+                else {
+                    return;
+                };
+                self.cells.remove(stale);
             }
-            // Leave valid visible tiles in place under temporary pressure.
-            // A later poll retries only the current viewport after release.
-            let Some(stale) = self
-                .cells
-                .iter()
-                .position(|cell| !self.visible.contains(&cell.key))
-            else {
-                return;
-            };
-            self.cells.remove(stale);
+            None
+        } else {
+            Some(loop {
+                if let Some(credit) = self.credit.reserve(&costs) {
+                    break credit;
+                }
+                // Leave valid visible tiles in place under temporary pressure.
+                // A later poll retries only the current viewport after release.
+                let Some(stale) = self
+                    .cells
+                    .iter()
+                    .position(|cell| !self.visible.contains(&cell.key))
+                else {
+                    return;
+                };
+                self.cells.remove(stale);
+            })
         };
         let source = self.source.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -134,7 +202,11 @@ impl Tiles {
             .spawn(move || {
                 let result = verify_image_source(&source.file, &source.path, source.version)
                     .and_then(|()| {
-                        worker::region_credited(&source.file, extent, &flag, Some(credit))
+                        if tiff {
+                            worker::tiff_region(&source.file, extent, &flag)
+                        } else {
+                            worker::region_credited(&source.file, extent, &flag, credit)
+                        }
                     })
                     .and_then(|image| {
                         verify_image_source(&source.file, &source.path, source.version)?;
@@ -218,6 +290,19 @@ impl Tiles {
                     self.cells.remove(oldest_offscreen);
                 }
             }
+            Err(error)
+                if self.source.geometry.is_tiff()
+                    && matches!(
+                        error.as_str(),
+                        "TIFF codec budget busy"
+                            | "TIFF region output budget busy"
+                            | "图片解码器繁忙，请稍后重试。"
+                    ) =>
+            {
+                // Contention is not a decode failure. The next normal poll
+                // can admit the current tile after the other child exits.
+                return false;
+            }
             Err(error) => {
                 self.error = Some(error);
                 self.cells.clear();
@@ -267,7 +352,15 @@ impl Tiles {
         while step < 1024 && (step * 2) as f64 * scale <= 1. {
             step *= 2;
         }
-        let edge = 512 * step;
+        let edge = match self.source.geometry {
+            region::Geometry::Raster(_) => 512 * step,
+            region::Geometry::Tiff(info) => {
+                // Navigation-only TIFF never zooms out below actual pixels.
+                // Preserve bounded native work even for wide strips.
+                debug_assert_eq!(step, 1);
+                tiff_tile_edge(info)
+            }
+        };
         let mut visible = Vec::new();
         if x0 < x1 && y0 < y1 {
             for y in (y0 / edge..=(y1 - 1) / edge).map(|i| i * edge) {
@@ -298,6 +391,12 @@ impl Tiles {
             .is_some_and(|job| !visible.contains(&job.key))
         {
             self.job = None;
+        }
+        if self.source.geometry.is_tiff()
+            && self.visible != visible
+            && self.error.as_deref() != Some(CHANGED_IMAGE)
+        {
+            self.error = None;
         }
         self.visible = visible;
         self.start();
@@ -348,6 +447,36 @@ fn publish_region_result<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tiff_viewport_cells_bound_native_blocks_including_halo() {
+        let tiled = jwm_tiff_region::SourceInfo {
+            width: 16001,
+            height: 4501,
+            block_width: 256,
+            block_height: 256,
+        };
+        assert_eq!(tiff_tile_edge(tiled), 512);
+        let strips = jwm_tiff_region::SourceInfo {
+            width: 65536,
+            height: 9000,
+            block_width: 65536,
+            block_height: 42,
+        };
+        let edge = tiff_tile_edge(strips);
+        assert!(edge < 512);
+        let blocks = (edge + 2).div_ceil(strips.block_height) + 1;
+        assert!(
+            u64::from(blocks) * u64::from(strips.block_width) * u64::from(strips.block_height) * 3
+                <= 64 * 1024 * 1024
+        );
+        let tiny = jwm_tiff_region::SourceInfo {
+            block_width: 1,
+            block_height: 1,
+            ..tiled
+        };
+        assert!(tiff_tile_edge(tiny) < 512);
+    }
+
     #[test]
     fn region_completion_wakes_only_after_live_publication() {
         let cancelled = AtomicBool::new(false);
@@ -403,7 +532,7 @@ mod tests {
                 file: Arc::new(file),
                 path,
                 version,
-                header,
+                geometry: region::Geometry::Raster(header),
             });
             tiles.credit = ByteBudget::new(1024 * 1024);
             tiles.visible = vec![key(0), key(2)];
@@ -459,7 +588,7 @@ mod tests {
             file: Arc::new(file),
             path: path.clone(),
             version,
-            header,
+            geometry: region::Geometry::Raster(header),
         });
         let output = ImageSurface::create(Format::ARgb32, 960, 680).unwrap();
         let cr = cairo::Context::new(&output).unwrap();
@@ -500,7 +629,7 @@ mod tests {
             file: Arc::new(file),
             path: path.clone(),
             version,
-            header,
+            geometry: region::Geometry::Raster(header),
         });
         tiles.credit = ByteBudget::new(8192);
         let key = |x| Plan {
@@ -591,7 +720,7 @@ mod tests {
                 file: Arc::new(file),
                 path,
                 version,
-                header,
+                geometry: region::Geometry::Raster(header),
             });
             tiles.credit = credit.clone();
             tiles.visible = vec![key];
@@ -649,7 +778,7 @@ mod tests {
             file: Arc::new(file),
             path: path.clone(),
             version,
-            header,
+            geometry: region::Geometry::Raster(header),
         });
         tiles.credit = ByteBudget::new(1 << 20);
         let key = |x| Plan {
@@ -718,7 +847,7 @@ mod tests {
             file: Arc::new(file),
             path: path.clone(),
             version,
-            header,
+            geometry: region::Geometry::Raster(header),
         };
         let full = region::read(
             &source.file,

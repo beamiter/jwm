@@ -17,6 +17,18 @@ class ControlIdentityTests(TestCase):
     def pick(self, *nodes):
         return named(nodes, "视图", self.atspi, {"toggle"}, require_action=True)
 
+    def test_mixed_restart_callback_does_not_shadow_video_result_receipt(self):
+        # A nested def in an if-block binds in main's function scope. The
+        # successful visible replacement refusal then writes into this dict.
+        import symtable
+        from pathlib import Path
+        path = Path(__file__).with_name("native_notes_round_trip.py")
+        symbols = symtable.symtable(path.read_text(encoding="utf-8"), str(path), "exec")
+        main = symbols.lookup("main").get_namespace()
+        receipt = main.lookup("receipt")
+        self.assertTrue(receipt.is_assigned())
+        self.assertFalse(receipt.is_namespace(), "Video result receipt must not bind a callback")
+
     def test_homonymous_wrapper_and_label_do_not_shadow_the_toggle(self):
         inner = self.node("toggle", names=("click",))
         outer = self.node("button", names=("activate",))

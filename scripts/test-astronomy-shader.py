@@ -184,21 +184,16 @@ for es in (False,True):
   gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,texture.width,texture.height,0,0x1908,0x1401,data)
   gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
   textures[body]=tex.value
- # Match production texture units: surface=0, clouds and night lights=1, optional sky=2.
+ # Match production texture units: surface=0, NASA clouds=1, optional sky=2.
  gl('glActiveTexture',None,[U])(0x84C1)
  cloud_tex=U();gl('glGenTextures',None,[I,C.POINTER(U)])(1,C.byref(cloud_tex));gl('glBindTexture',None,[U,U])(0x0DE1,cloud_tex)
  for key,val in ((0x2801,0x2601),(0x2800,0x2601),(0x2802,0x2901),(0x2803,0x812F)):param(0x0DE1,key,val)
  cloud_path=Path(os.environ.get('ASTRONOMY_TEST_CLOUD_TEXTURE',str(REPO/'assets/astronomy/earth-nasa-clouds.jpg')))
  night_path=REPO/'assets/astronomy'/NIGHT_MAP
- def upload_earth_layers(texture):
-  gl('glActiveTexture',None,[U])(0x84C1)
-  gl('glBindTexture',None,[U,U])(0x0DE1,cloud_tex)
-  data=C.create_string_buffer(texture.tobytes())
-  gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,texture.width,texture.height,0,0x1908,0x1401,data)
-  gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
-  gl('glActiveTexture',None,[U])(0x84C0)
- atlas=earth_layers(cloud_path,night_path)
- upload_earth_layers(atlas)
+ clouds=earth_layers(cloud_path,night_path)
+ cloud_data=C.create_string_buffer(clouds.tobytes())
+ gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,clouds.width,clouds.height,0,0x1908,0x1401,cloud_data)
+ gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
  unif1i(loc(prog,b'cloud_map'),1);unif1i(loc(prog,b'clouds_enabled'),1)
  sky_path=Path(os.environ.get('ASTRONOMY_TEST_SKY_TEXTURE',str(REPO/'assets/astronomy/milkyway-nasa-gaia.jpg')))
  sky_available=sky_path.is_file()
@@ -233,9 +228,9 @@ for es in (False,True):
   data=C.create_string_buffer(value.tobytes())
   gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,value.width,value.height,0,0x1908,0x1401,data)
   gl('glGenerateMipmap',None,[U])(0x0DE1);catalogue_textures[body_id]=tex.value
- def catalogue_image(body_id,scientific=True,mapped=True,latitude=23.13,longitude=0.0,sky=True):
+ def catalogue_image(body_id,scientific=True,mapped=True,latitude=23.13,longitude=0.0,sky=True,view_light=(0.48,0.25,0.84148675)):
   matrix=celestial_frame(BASE,latitude=latitude,longitude=longitude)[1]
-  light=[sum(matrix[col*3+row]*[0.48,0.25,0.84148675][col] for col in range(3)) for row in range(3)]
+  light=[sum(matrix[col*3+row]*view_light[col] for col in range(3)) for row in range(3)]
   upload_view(prog,matrix)
   gl('glUniform3f',None,[I,F,F,F])(loc(prog,b'sun_direction'),*light)
   unif1i(loc(prog,b'celestial_body'),body_id+1)
@@ -275,9 +270,46 @@ for es in (False,True):
  neutral_a=catalogue_image(5,mapped=False,longitude=0)
  neutral_b=catalogue_image(5,mapped=False,longitude=91)
  assert max(high for _,high in ImageChops.difference(neutral_a,neutral_b).getextrema())<=1,'scientific fallback invented cloud geography'
- art_a=catalogue_image(5,scientific=False,mapped=False,longitude=0)
- art_b=catalogue_image(5,scientific=False,mapped=False,longitude=91)
- assert max(high for _,high in ImageChops.difference(art_a,art_b).getextrema())>1,'illustrative cloud bands did not rotate'
+ # Compare the interiors only. Changing the presentation also changes the sky.
+ interior=(int(W*.5-H*.12),int(H*.38),int(W*.5+H*.12),int(H*.62))
+ for planet in (2,5,6,7,8):
+  art_a=catalogue_image(planet,scientific=False,mapped=False,longitude=0)
+  art_b=catalogue_image(planet,scientific=False,mapped=False,longitude=91)
+  delta=ImageChops.difference(art_a,art_b).crop(interior)
+  assert max(high for _,high in delta.getextrema())>1,('illustrative clouds did not rotate',planet)
+  art_a.save(ROOT/f'{kind}-illustrative-{planet}.png')
+ observed=catalogue_image(5,scientific=False)
+ assert ImageChops.difference(observed,catalogue_images[5]).crop(interior).getbbox() is None,'illustrative clouds replaced the Cassini map'
+
+ # Same map, camera and cloud density. Vary just the inverse-light channel.
+ # Include lit, dark and angled views, so a baked-in or screen-space overlay fails.
+ def earth_lighting(light):
+  return catalogue_image(3,latitude=35,longitude=118,view_light=light)
+ def set_layers(rgba):
+  data=C.create_string_buffer(rgba.tobytes())
+  gl('glActiveTexture',None,[U])(0x84C1)
+  gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,rgba.width,rgba.height,0,0x1908,0x1401,data)
+  gl('glGenerateMipmap',None,[U])(0x0DE1)
+  gl('glActiveTexture',None,[U])(0x84C0)
+ noon,midnight,dusk=(0,0,1),(0,0,-1),(-1,0,0)
+ lit,dark,twilight=map(earth_lighting,(noon,midnight,dusk))
+ twilight.save(ROOT/f'{kind}-earth-dusk.png')
+ legacy=clouds.copy()
+ legacy.putalpha(255)
+ set_layers(legacy)
+ assert ImageChops.difference(lit,earth_lighting(noon)).getbbox() is None,'night lights leaked into daylight'
+ dark_delta=ImageChops.difference(dark,earth_lighting(midnight))
+ night_peak=dark_delta.getextrema()[0][1]
+ assert night_peak>30,('no Earth night emission',night_peak)
+ twilight_delta=ImageChops.difference(twilight,earth_lighting(dusk))
+ assert twilight_delta.crop((0,0,W//2,H)).getbbox() is None,'night lights crossed the terminator'
+ assert twilight_delta.crop((W//2+1,0,W,H)).getbbox() is not None,'unlit hemisphere lost its lights'
+ # A constant emitter under a dense cloud should be dimmer than in clear air.
+ def emitted(cover):
+  set_layers(Image.new('RGBA',(1,1),(cover,0,0,0)))
+  return earth_lighting(midnight).getpixel((W//2,H//2))[0]
+ assert emitted(0)>2*emitted(255),'elevated clouds did not attenuate lights'
+ set_layers(clouds)
  ring_radius=H*0.42*0.48
  ring_pixels=0
  saturn=catalogue_images[6]
@@ -287,7 +319,7 @@ for es in (False,True):
    if math.hypot(x+0.5-W/2,H-y-0.5-H/2)>ring_radius*1.30:
     if max(saturn.getpixel((x,y)))>40 and max(abs(a-b) for a,b in zip(saturn.getpixel((x,y)),sky_image.getpixel((x,y))))>20:ring_pixels+=1
  assert ring_pixels>W*H*0.002,('Saturn rings absent',ring_pixels)
- catalogue_metrics={'frames':catalogue_frames,'all_scenes_opaque':'PASS','scientific_missing_sky_no_invented_stars':'PASS','scientific_missing_surface_no_generated_geography':'PASS','illustrative_material_rotation':'PASS','saturn_ring_pixels':ring_pixels}
+ catalogue_metrics={'earth_night_peak_delta':night_peak,'frames':catalogue_frames,'all_scenes_opaque':'PASS','scientific_missing_sky_no_invented_stars':'PASS','scientific_missing_surface_no_generated_geography':'PASS','illustrative_material_rotation':'PASS','saturn_ring_pixels':ring_pixels}
  if os.environ.get('ASTRONOMY_TEST_SURFACES_ONLY')=='1':
   results[kind]={'version':version,'renderer':renderer,'compile_link':'PASS','celestial_surfaces':catalogue_metrics}
   current(d,None,None,None)
@@ -467,7 +499,7 @@ for es in (False,True):
  checker_texture=upload_filter_fixture(checker)
  average_texture=upload_filter_fixture(Image.new('RGBA',(1,1),(128,128,128,255)))
  earth_texture=textures['earth'];filter_metrics=[]
- # Compare identical Moon, sky and surface draws with just G (night) removed.
+ # Compare identical Moon, sky and surface draws with just night emission removed.
  def layer_probe(lon,lat,day=False):
   forward=celestial_frame(BASE,latitude=lat,longitude=lon)[1][6:9]
   return layout_image(640,240,[(0,0,320,240),(320,0,320,240)],
@@ -475,7 +507,7 @@ for es in (False,True):
     frozen_sun=forward if day else [-v for v in forward])[0].convert('RGB')
  def change_layers(texture):
   assert current(d,surf,surf,ctx)
-  upload_earth_layers(texture)
+  set_layers(texture)
  def observations():
   return layer_probe(113.28,23.13),layer_probe(-160,0),layer_probe(113.28,23.13,True)
  observed=observations()
@@ -490,7 +522,7 @@ for es in (False,True):
  # A thin high cloud east of the prime meridian should darken the ground
  # below the camera only with sunlight from the east. Hold albedo constant.
  textures['earth']=average_texture
- stripe=Image.new('RGBA',atlas.size,(0,0,0,255))
+ stripe=Image.new('RGBA',clouds.size,(0,0,0,255))
  ImageDraw.Draw(stripe).rectangle((1027,0,1029,1023),fill=(255,0,0,255))
  change_layers(stripe)
  def shadow_probe(sign):
@@ -500,7 +532,7 @@ for es in (False,True):
  east,west=shadow_probe(1),shadow_probe(-1)
  assert east+8<west,('shadow did not follow Sun',east,west)
  textures['earth']=earth_texture
- change_layers(atlas)
+ change_layers(clouds)
  results[kind]['earth_layers']={'guangzhou_gain_rgb':city_gain,'pacific_dark':True,
    'day_moon_sky_unchanged':True,'shadow_east_west_red':[east,west],
    'night_sha256':hashlib.sha256(night_path.read_bytes()).hexdigest()}

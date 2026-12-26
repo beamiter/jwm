@@ -65,6 +65,7 @@ and the separate restore picker keep their own controls.
 | `pinned: studio`, `favorites: studio`, `收藏：studio` or `固定：studio` | Pinned applications matching studio |
 | `/github firefox`, `windows: github firefox` or `窗口：github firefox` | Open windows matching both terms |
 | `/class:firefox title:项目` or `窗口：类名：Firefox 标题：项目` | Firefox windows with 项目 in the title |
+| `/"build report" -draft` or `窗口：“构建 报告” -草稿` | Windows containing the phrase and no occurrence of the excluded word |
 | `/screen:other tag:3 is:minimized` or `窗口：屏幕：其他 工作区：3 状态：最小化` | Minimized windows on workspace 3 that would open on another screen |
 | `settings: dnd` or `设置：勿扰` | Do Not Disturb in Control Center |
 | `settings: brightness` or `设置：亮度` | Display brightness, when available |
@@ -413,12 +414,29 @@ with an operator: `/1+1` filters windows and does not compute 2.
 
 Inside `/`, `windows:` or `窗口：` searches, use `title:` (`标题：`),
 `class:` (`类名：`) or `instance:` (`实例：`) to narrow a search to one
-field. Attach one word directly to each prefix. These filters match
+field. Attach a word or quoted phrase directly to each prefix. These filters match
 case-insensitive substrings and can be combined or repeated. For example,
-`/title:build title:linux` requires both words in the same title.
-A field with no value has no results. Other words use the usual ranking.
-The separate restore picker and ordinary application searches treat these
-prefixes as text.
+`/title:build title:linux` requires both words in the same title, while
+`/title:"linux build"` requires them together in that order.
+
+### Narrow a window search
+
+- Use `/"sales report"` to require the phrase in any single field. Double
+  quotes also let you search for literal text like `"-draft"`.
+- Use `/report -draft` to skip windows containing “draft” in the title,
+  class or instance. Use `/report -title:draft` to check just the title.
+- Combine exclusions with location and state filters. For example,
+  `/is:hidden -is:minimized` finds windows on inactive workspaces that
+  have not been minimized. Try `窗口：工作区：3 -状态：最小化` for workspace 3.
+
+Quoted phrases and exclusions use case-insensitive substring matching.
+The same text filters work in **Alt+Tab**, **Alt+E** and **Alt+O**.
+Use straight double quotes or a pair of Chinese quotes (`“”`). Both
+`-` and `－` exclude a term. Other words keep the usual launcher ranking.
+A missing value, an unclosed quote or
+an invalid state or location leaves no window to activate, even after a
+minus sign. The separate restore picker and ordinary application searches
+treat these filters as text.
 
 ### Find a window by location or state
 

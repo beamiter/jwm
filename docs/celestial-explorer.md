@@ -37,16 +37,15 @@ right button and the ordinary vertical wheel; no modifier is needed.
 | Body surface in a single-body Astronomy scene | Wheel up/down | That body's size increases/decreases from 0.35× to 8× |
 | Empty sky in any celestial effect | Hold left and drag | The viewing direction turns through 360°, including both poles |
 | Empty sky | Wheel up/down | The perspective lens narrows/widens |
-| Nebula/galaxy image or its blue locator ring in Milky Way | Left-click | Open the observed telescope field |
-| Focused Milky Way target | Wheel up/down | Smoothly approach/retreat; scrolling out fully returns to the overview |
-| Focused Milky Way target | Hold left and drag | Pan around the target field |
-| Milky Way close-up | Hold left and drag | Orbit the 3D nebula and see depth, emission and dust occlusion |
-| Milky Way close-up | Right-click | Restore the original sky orientation and perspective lens |
+| Milky Way field or its blue locator ring | Left-click or zoom all the way in | Approach the 3D model |
+| Milky Way close-up | Wheel up/down | Move closer or farther away. Scrolling out fully returns to the overview |
+| Milky Way close-up | Hold left and drag | Orbit the nebula or galaxy |
+| Milky Way close-up | Right-click | Return to the overview where the approach began |
 | Sun or planet in Solar System | Left-click | A close-up opens for the selected body |
 | Visible body in Solar System | Hold left and drag | The camera orbits the overview or current close-up target in all directions |
 | Focused body in Solar System | Wheel up/down | The camera approaches/recedes from that body |
 | Any uncovered wallpaper during a Solar close-up | Right-click | The saved overview returns, including its camera orientation and lens |
-| Any uncovered Astronomy canvas | Right-click | The pointed scene or shared group's interactive view resets |
+| Astronomy overview | Right-click | The pointed scene or shared group's interactive view resets |
 
 Each Independent output has its own body pose, zoom, sky orientation and lens,
 even when two outputs show the same planet. Explicit shared groups and Mirror
@@ -98,37 +97,51 @@ views and default navigation state.
 
 ## Zoom, maps and detail
 
+To inspect a star near the edge of a screen, point at it and roll the
+wheel. Sky zoom keeps that direction under the pointer, including after a
+drag and on a canvas spanning several displays. A running sky tour keeps
+moving. In the Solar System overview you can also point at a planet to
+zoom in around it while its orbit continues.
+
 Body magnification and sky perspective are separate controls. Astronomy's
-panorama starts at a 60° vertical field of view and accepts 8°–110°. Solar uses
-the same lens control range as a relative tangent scale on its existing
-aspect-aware focal length; its exact vertical angle depends on the viewport.
+panorama starts at a 60° vertical field of view and accepts 8°–110°, or
+2°–110° in the Milky Way. Solar uses the 8°–110° range to scale its focal
+length. Its exact vertical angle depends on the viewport.
 In a Solar close-up, scrolling on the focused body moves the camera instead,
 bounded to 1.12–40 body radii so it stays outside the sphere.
 
-All animated wallpapers use three-dimensional geometry: the bodies and Solar
-System retain their sphere/ring models, and Milky Way uses a spatial disc/dust
-model, a distant star-catalogue skybox and twelve nebula volumes. Textures supply
-surface colour and reference morphology; the camera moves through a 3D scene.
+### Milky Way close-ups
 
-Milky Way's overview lens extends to **2°**. Locators grow with perspective
-magnification, capped at 42% of canvas height; their hit areas grow with them.
-Wheel zoom stays anchored to the cursor. At maximum zoom over a target, or on
-clicking its locator, a **1.4-second** eased camera flight blends into that target's
-volume. The flight interpolates orientation and logarithmic field of view while
-preserving apparent target size. Right-click starts a **0.9-second** reverse
-flight to the saved overview. A wheel-up during return reverses the flight
-from the current frame, preserving the focused camera.
+[Find Orion in the picker](astronomy-wallpaper.md#find-a-constellation-or-nebula)
+or drag the sky until a blue ring comes into view. The ring marks the centre
+of a telescope field, even when the field covers less than a pixel. Aim near
+the centre and scroll up. The zoom follows the marker so a small aiming error
+doesn't push the object off screen. Elsewhere, zoom follows the pointer.
 
-In the nebula view, hold left and drag to orbit freely, including the back and
-poles. Wheel motion dollies the camera between **0.7 and 30 model half-heights**;
-the near range allows looking through the gas. Wheel steps accumulate into a
-bounded **180 ms** logarithmic dolly, without a jump on each detent. Grabbing
-during a flight pauses the approach at the presented frame; release resumes it.
-The finite **32-sample** volume pass integrates emission and dust absorption,
-with continuous 3D turbulence, embedded light sources and cloud, dust-pillar,
-shock-filament, shell or spiral-disc morphology. Each output/group retains its
-own camera and transition. Covered or suspended scenes retire interaction wakeups; a still
-close-up does not keep automatic sky touring active.
+Click the ring or reach **2°** over the field to start a **1.4-second**
+flight. The camera centres the target before the close-up fades in.
+Right-click to fly back to the saved overview. A full return takes
+**0.9 seconds**. Scroll down during the approach or up during the return
+to retrace just the part you've travelled. Hold the left button to pause
+either flight and release to resume.
+
+Drag slowly across the Milky Way. The closest specks of light move
+faster than the dust lanes, while names and rings follow their catalogue
+directions. Zoom in for a clear view as the foreground fades away.
+In a close-up, drag sideways to look around a cloud. The centre stays
+in focus while structures in front and behind move in opposite directions.
+Flick and release to coast briefly, or grab again to stop. For precise
+framing, hold still for a moment before letting go.
+
+Try orbiting **M16** to see the dust pillars pass in front of each other,
+or **M31** to see a spiral disc edge-on. The wheel moves the camera between
+**0.7 and 30 model half-heights**, close enough to look through the gas.
+As you scroll, each wheel step adjusts the ongoing zoom, even when several
+steps arrive between frames. The camera eases to a stop over **180 ms**
+after the last step. The automatic sky tour pauses in a close-up and
+resumes on return.
+
+### Surface maps
 
 The renderer loads modest body images first, then requests larger maps when
 they can improve a close-up. This work uses the bounded background decoder;
@@ -165,19 +178,20 @@ The shared `galaxy-nasa-4k.png` comes from
 [NASA SVS's 2020 star maps](https://svs.gsfc.nasa.gov/4851/): Gaia's faint stars
 are combined with the Hipparcos and Tycho foreground. Faint constellation figures
 help connect familiar patterns across the whole sky. Those conventional figures
-are distinct from official constellation boundaries. The catalogue and figures
-share a galactic projection; the shader reads them with the same direction and
-one RGBA lookup per visible background pixel. The fourth channel stores figure
-data, not transparency. Figures fade further when the lens narrows so they do
-not overwhelm close views of the star field.
+are distinct from official constellation boundaries. Stars and figures
+share a galactic projection, with the figures stored in the fourth channel.
+In the Milky Way overview the lines fade as you zoom in. Names stay horizontal
+as the sky turns. The guide gives field codes priority and skips labels that
+would overlap or fall outside the canvas.
 
 The prior `milkyway-nasa-gaia.jpg` remains available for compatibility and user
 overrides. The Milky Way scene adds twelve observed telescope fields in both
 presentation modes. Each field uses its published J2000 right ascension,
 declination, angular width/height and north angle, plus an approximate distance,
 to place the centre and projected extent of a 3D volume in light-years. Physical
-width is derived from distance and angular size. Images retain their observed extent in the sky;
-small blue rings make even subpixel fields clickable from the overview.
+width is derived from distance and angular size. Locator rings grow as you
+zoom in without changing the angular size of the field. Picking accounts for
+the way the rings stretch near the edge of a wide view.
 
 | Observed field | Approximate distance (ly) | Image/coordinate source |
 | --- | ---: | --- |
@@ -203,20 +217,10 @@ Image credits remain attached to each field and are collected in the
 These are historical multi-filter observations, including infrared images and
 assigned-colour composites; their colours are not a naked-eye simulation.
 
-Click a target or its locator, or zoom fully into the locator, to enter the
-3D volume. Use the wheel to dolly and drag to orbit. A right-click restores the
-exact prior perspective.
-Dragging past the click threshold or cancelling pointer capture never activates
-a target. CPU picking uses the same angular pixel footprint as the shader,
-including stretched rings near the edge of a wide panorama. Each monitor or
-explicitly shared monitor group retains its own focus, lens and overview. The
-observed fields replace the former procedural landmark sketches; Horsehead and
-Bubble now occupy the previous Pleiades and North America catalogue slots.
-Distances are approximate source estimates. The source field constrains
-position, orientation and projected extent; images supply broad colour references.
-Cloud shape, thickness, turbulence, internal emission/absorption and
-spiral/shell depth are illustrative 3D models, not measured gas tomography. The
-Milky Way disc is schematic; catalogue stars still have no measured parallax.
+The renderer takes up to 24 samples along each ray through the model.
+Rays that graze the edge or meet dense dust need fewer samples.
+See [Milky Way geometry](astronomy-science.md#milky-way-geometry) for
+the limits of the observations.
 
 ## Time, space and rendering limits
 
@@ -267,5 +271,10 @@ and reads scene IDs and camera fitting from Rust. It checks all twelve volumes
 from the front, edge-on and rear, a complete 360-degree return, independent
 geometry without a source texture, camera dolly, an inside-volume view, growing
 locators, transition frames and rejection of targets behind the observer.
-Image comparisons exclude the source-credit strip. Render timings and previews
-are written alongside the metrics; software timings are not desktop FPS claims.
+It also compares projected marker positions with the rendered rings, checks
+label orientation and clipping, and verifies that the guide setting leaves
+the Sun scene unchanged. Horizontal camera steps must reveal two distinct
+foreground displacements in the wide field and none at 2°. Each volume must
+show a change when the camera moves sideways and return to the original
+pixels when it recentres. The test checks the credit strip separately from
+the gas. Software render timings and preview frames accompany the metrics.

@@ -1408,6 +1408,13 @@ impl Config {
                 None,
             );
         }
+        if !super::astronomy::GALAXY_GUIDES.contains(&behavior.wallpaper_galaxy_guide.as_str()) {
+            diagnostics.error(
+                "behavior.wallpaper_galaxy_guide",
+                "expected atlas, lines or off",
+                None,
+            );
+        }
         if !["ephemeris", "illustrative"].contains(&behavior.wallpaper_solar_orbit_mode.as_str()) {
             diagnostics.error(
                 "behavior.wallpaper_solar_orbit_mode",

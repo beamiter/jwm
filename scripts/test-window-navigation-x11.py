@@ -172,7 +172,8 @@ def run_case(binary, backend, work, children):
 
     # The two reports share a title and class. The newest work instance
     # also says "report" in its instance, but not in its title.
-    for instance, title in [("workbox", "Report"), ("personal", "Report"), ("workreport", "Memo")]:
+    for instance, title in [("workbox", "Sales Report"), ("personal", "Sales Report"),
+                            ("workreport", "Memo")]:
         children.spawn(["xmessage", "-name", instance, "-title", title, instance],
                        env, work / instance)
         wait(lambda: any(w["instance"] == instance and w["name"] == title
@@ -182,6 +183,8 @@ def run_case(binary, backend, work, children):
     for text, target in [
         ("windows: class:xmessage title:report instance:work", "workbox"),
         ("/screen:current tag:1 is:visible class:xmessage instance:personal", "personal"),
+        ('/title:"Sales Report" -instance:personal', "workbox"),
+        ('/"Sales Report" -workbox', "personal"),
     ]:
         require(selected() != targets[target], f"{target} unexpectedly already focused")
         xdo("key", "alt+r")
@@ -190,6 +193,35 @@ def run_case(binary, backend, work, children):
         xdo("key", "Return")
         wait(lambda: not panel() and selected() == targets[target], f"launcher focus on {target}")
         require(len(tabs()) == 7, "launcher opened a duplicate window")
+
+    # Two X11 instances share both title and class. Browse the older match
+    # without changing focus, then use the pointer to switch back.
+    combined_tags = query("get_monitors")[0]["active_tags"]
+    for pointer, source, target in [
+        (False, "personal", "workbox"),
+        (True, "workbox", "personal"),
+    ]:
+        xdo("key", "alt+o")
+        wait(lambda: panel() == "tags_overview", "workspace window cycle")
+        xdo("type", "--clearmodifiers", "--delay", 35, 'title:"Sales Report"')
+        if pointer:
+            xdo("keydown", "Control_L", "click", 4, "keyup", "Control_L")
+        else:
+            xdo("key", "ctrl+Tab")
+        require(panel() == "tags_overview" and selected() == targets[source],
+                "workspace preview stole focus")
+        if pointer:
+            xdo("keydown", "Control_L", "click", 2, "keyup", "Control_L")
+        else:
+            xdo("key", "ctrl+Return")
+        wait(lambda: not panel() and selected() == targets[target],
+             f"workspace cycle focused {target}")
+
+    # Activating a search result selects its exact workspace. Restore the
+    # combined view (including the parked B tab) for the launcher checks.
+    FIXTURE.command(ipc, "view", {"tag": combined_tags})
+    wait(lambda: len(tabs()) == 7 and selected() == targets["personal"],
+         "combined workspace view after window cycle")
 
     # An out-of-range shortcut must leave the window query intact. The first
     # numbered result should still point to the sole matching window.
@@ -249,7 +281,7 @@ def run_case(binary, backend, work, children):
     # must preserve both the query and its selection, even from zero hits.
     xdo("mousemove", 2, 2, "key", "alt+e")
     wait(lambda: query("get_status")["expose"]["active"], "searchable overview")
-    xdo("type", "--clearmodifiers", "--delay", 40, "revised")
+    xdo("type", "--clearmodifiers", "--delay", 40, 'class:study -title:memo -instance:personal')
     wait(lambda: query("get_status")["expose"]["matches"] == 1, "one title")
     xdo("key", "ctrl+Tab")
     wait(lambda: query("get_status")["expose"]["matches"] == 3, "all Study windows")
@@ -260,6 +292,18 @@ def run_case(binary, backend, work, children):
     xdo("key", "Return")
     wait(lambda: not query("get_status")["expose"]["active"] and selected() == workbox,
          "restored overview selection")
+
+    # Keep Alt down throughout. A partial phrase has no activation target.
+    # Completing it finds the other report even though its title has spaces.
+    for complete, target in [(False, workbox), (True, targets["personal"])]:
+        xdo("keydown", "Alt_L", "key", "Tab")
+        wait(lambda: panel() == "window_switcher", "phrase search")
+        xdo("key", "--delay", 35, "shift+apostrophe", "s", "a", "l", "e", "s",
+            "space", "r", "e", "p", "o", "r", "t")
+        if complete:
+            xdo("key", "--delay", 35, "shift+apostrophe", "space", "minus", "w", "o", "r", "k")
+        xdo("keyup", "Alt_L")
+        wait(lambda: not panel() and selected() == target, "switcher phrase on release")
 
     for target in (targets["workreport"], targets["personal"], c, workbox):
         FIXTURE.command(ipc, "focus_tab", [str(monitor["num"]), str(tabs().index(target))])
@@ -377,11 +421,15 @@ def run_case(binary, backend, work, children):
          any(w["id"] == moved and w["is_focused"] for w in query("get_windows")),
          "focus remaining window")
 
-    # Filter workspaces by a window on tag 1. A miss must stay open.
+    # Leave the renamed window minimized on workspace 3. Browsing and
+    # plain Enter must leave it there. A miss must keep the grid open.
+    FIXTURE.command(ipc, "minimize", {})
+    wait(lambda: any(w["id"] == workbox and w["is_minimized"] for w in query("get_windows")),
+         "minimized search target")
     xdo("key", "alt+o")
     wait(lambda: panel() == "tags_overview", "workspace search")
     xdo("type", "--clearmodifiers", "--delay", 40, "nomatchingtitle")
-    xdo("key", "Return")
+    xdo("key", "Return", "ctrl+Return")
     require(panel() == "tags_overview" and query("get_monitors")[0]["active_tags"] == 4,
             "empty workspace search switched the view")
     xdo("key", "ctrl+u")
@@ -389,6 +437,20 @@ def run_case(binary, backend, work, children):
     xdo("key", "Return")
     wait(lambda: not panel() and query("get_monitors")[0]["active_tags"] == 1,
          "workspace found by window title")
+
+    # Ctrl+Enter activates the window as well as the matching workspace.
+    xdo("key", "alt+o")
+    wait(lambda: panel() == "tags_overview", "workspace window search")
+    xdo("type", "--clearmodifiers", "--delay", 35, 'title:"Revised" -instance:personal')
+    require(query("get_monitors")[0]["active_tags"] == 1 and
+            any(w["id"] == workbox and w["is_minimized"] for w in query("get_windows")),
+            "browsing workspace matches restored a window")
+    xdo("key", "ctrl+Return")
+    wait(lambda: not panel() and query("get_monitors")[0]["active_tags"] == 4
+         and any(w["id"] == workbox and w["is_focused"] and not w["is_minimized"]
+                 for w in query("get_windows")), "restore and focus on workspace 3")
+    FIXTURE.command(ipc, "view", {"tag": 1})
+    wait(lambda: query("get_monitors")[0]["active_tags"] == 1, "restore workspace 1")
 
     # Enter opens the matching control. Only a separate action may change it.
     xdo("key", "alt+r")

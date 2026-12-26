@@ -106,7 +106,28 @@ def quadrant_witness(image, *, sample=None):
     return {"centers": centers, "samples": {key: len(coords) for key, coords in points.items()}}
 
 
-def sample_picture(window, bounds=None, *, sample=None):
+def contained_raster_bounds(bounds, frame):
+    """Full centered contain-fit raster inside the accessible widget.
+
+    GtkPicture's allocation includes letterboxing; the reader's Layout::new
+    uses this same centered contain fit. Do not clamp a clipped raster to the
+    screenshot. Require the entire predicted raster, then inspect its pixels.
+    """
+    from fractions import Fraction
+    from math import floor, ceil
+    left, top, right, bottom = bounds
+    fw, fh = frame
+    if not all(type(v) is int for v in (*bounds, *frame)) or not (
+            right > left and bottom > top and fw > 0 and fh > 0):
+        return None
+    width, height = right - left, bottom - top
+    scale = min(Fraction(width, fw), Fraction(height, fh))
+    rw, rh = fw * scale, fh * scale
+    x, y = left + (width - rw) / 2, top + (height - rh) / 2
+    return floor(x), floor(y), ceil(x + rw), ceil(y + rh)
+
+
+def sample_picture(window, bounds=None, *, frame=None, sample=None):
     if not re.fullmatch(r"[0-9]+|0x[0-9a-fA-F]+", window):
         raise ValueError("expected exact private X11 window")
     from PIL import Image
@@ -117,6 +138,13 @@ def sample_picture(window, bounds=None, *, sample=None):
             sample["capture_size"] = [image.width, image.height]
             sample["pixel_stage"] = "crop_bounds"
         if bounds is not None:
+            if frame is not None:
+                bounds = contained_raster_bounds(bounds, frame)
+                if sample is not None:
+                    sample["raster_bounds"] = list(bounds) if bounds else None
+                    sample["pixel_stage"] = "raster_bounds"
+                if bounds is None:
+                    return None
             left, top, right, bottom = bounds
             if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
                 return None
@@ -231,8 +259,8 @@ def capture_owned_picker_failure(window, expected_pid, owner, output, *, sample=
         return {"outcome": "unavailable", "error_type": type(error).__name__}
 
 
-def picture_window_snapshot(prior, current, expected_pid, owner, *, runner=subprocess.run):
-    """Failure-only X11 topology. Never select a replacement success target."""
+def picture_window_snapshot(prior, current, expected_pid, owner, *, runner=subprocess.run, limit=4):
+    """Read-only bounded X11 topology for exact client classification and failure evidence."""
     import time
     from restart_handoff_receipt import client_geometry
 
@@ -240,7 +268,7 @@ def picture_window_snapshot(prior, current, expected_pid, owner, *, runner=subpr
     new = current - prior
     report = {"prior_count": len(prior), "current_count": len(current),
               "missing_prior": len(prior - current), "new_count": len(new), "windows": []}
-    for window in sorted(new)[:4]:
+    for window in sorted(new)[:min(8, limit)]:
         if not re.fullmatch(r"[0-9]+", window) or time.monotonic() >= deadline:
             continue
         row = {"window": int(window)}
@@ -276,6 +304,132 @@ def picture_window_snapshot(prior, current, expected_pid, owner, *, runner=subpr
     return report
 
 
+
+
+def exact_new_window(prior, current, *, sample=None):
+    """Original exact-one-new-XID gate, with bounded numeric evidence."""
+    new, lost = current - prior, prior - current
+    if sample is not None:
+        sample.update(prior_windows=len(prior), current_windows=len(current),
+                      missing_prior=len(lost), new_windows=len(new),
+                      new_ids=sorted(v for v in new if v.isdecimal())[:4],
+                      missing_ids=sorted(v for v in lost if v.isdecimal())[:4])
+    return next(iter(new)) if prior <= current and len(new) == 1 else None
+
+
+def exact_picture_reader_window(prior, current, expected_pid, owner, *, snapshot=picture_window_snapshot):
+    """A GTK override-redirect MENU is not a second normal reader.
+
+    Private X11 has no reparenting window manager. Admit only the witnessed
+    normal-root-client + MENU combination, not arbitrary extra XIDs. The
+    caller must separately establish one fresh, owned accessible frame and
+    the exact source, region, image and pixels, and repeat ownership checks.
+    """
+    if not prior <= current:
+        return None
+    new = current - prior
+    if len(new) not in (1, 2):
+        return None
+    report = snapshot(prior, current, expected_pid, owner)
+    rows = report.get("windows", [])
+    if (report.get("missing_prior") != 0 or report.get("new_count") != len(new)
+            or len(rows) != len(new) or {str(row.get("window")) for row in rows} != new):
+        return None
+    normal = []
+    menus = []
+    for row in rows:
+        geometry = row.get("geometry") or {}
+        if (row.get("error_type") or row.get("owner_matches") is not True
+                or row.get("owner_matches_after") is not True
+                or not row.get("root") or row.get("parent") != row["root"]
+                or geometry.get("map_state") != "IsViewable"
+                or geometry.get("width", 0) <= 0 or geometry.get("height", 0) <= 0):
+            return None
+        if row.get("types") == ["NORMAL"] and row.get("override_redirect") is False:
+            normal.append(row)
+        elif row.get("types") == ["MENU"] and row.get("override_redirect") is True:
+            menus.append(row)
+        else:
+            return None
+    if len(normal) != 1 or len(menus) != len(new) - 1:
+        return None
+    if menus and normal[0]["root"] != menus[0]["root"]:
+        return None
+    return str(normal[0]["window"])
+
+
+
+def exact_mixed_video_window(prior, current, prior_report, new_report, picture_window, *, allow_new_menu=False):
+    """Require one fresh NORMAL reader; only a witnessed prior MENU may disappear.
+
+    A real mixed fixture saw one old XID disappear and one new Files NORMAL
+    appear, with the original Picture reader still visible. The lost XID's
+    type was not recorded. Do not assume it was a menu: only a complete,
+    pre-input topology observation can prove the narrow exception. The
+    replacement-refusal stage additionally permits one proven new MENU;
+    the actual new NORMAL and visible refusal must still be verified.
+    """
+    lost, added = prior - current, current - prior
+    if picture_window not in prior or picture_window not in current:
+        return None
+    if len(added) not in ((1, 2) if allow_new_menu else (1,)) or len(lost) > 1:
+        return None
+
+    def rows_for(report, ids):
+        rows = report.get("windows", [])
+        if (report.get("new_count") != len(ids) or len(rows) != len(ids)
+                or {str(row.get("window")) for row in rows} != ids):
+            return None
+        return {str(row["window"]): row for row in rows}
+
+    def root_client(row, kind, redirect):
+        geometry = row.get("geometry") or {}
+        return (not row.get("error_type") and row.get("owner_matches") is True
+                and row.get("owner_matches_after") is True and row.get("root")
+                and row.get("parent") == row["root"]
+                and row.get("types") == [kind] and row.get("override_redirect") is redirect
+                and geometry.get("map_state") == "IsViewable"
+                and geometry.get("width", 0) > 0 and geometry.get("height", 0) > 0)
+
+    fresh = rows_for(new_report, added)
+    if fresh is None:
+        return None
+    normals = [key for key, row in fresh.items() if root_client(row, "NORMAL", False)]
+    menus = [row for row in fresh.values() if root_client(row, "MENU", True)]
+    if len(normals) != 1 or len(menus) != len(added) - 1:
+        return None
+    new_id = normals[0]
+    reader = fresh[new_id]
+    if any(menu["root"] != reader["root"] for menu in menus):
+        return None
+    if lost:
+        before = rows_for(prior_report, prior)
+        if before is None:
+            return None
+        old = before[next(iter(lost))]
+        picture = before[picture_window]
+        if (not root_client(old, "MENU", True) or not root_client(picture, "NORMAL", False)
+                or old["root"] != reader["root"] or picture["root"] != reader["root"]):
+            return None
+    return new_id
+
+
+def exact_original_picture(nodes, expected_pid, atspi):
+    """Select the unique showing IMAGE with the exact original-image alt text.
+
+    GTK exposes Picture.alternative-text as an accessible description on
+    some versions, not its name. The role, ownership and exact text all
+    matter; unrelated image icons or labels cannot satisfy the pixel gate.
+    """
+    matching = [node for node in nodes
+                if node.get_role() == atspi.Role.IMAGE
+                and node.get_state_set().contains(atspi.StateType.SHOWING)
+                and (node.get_name() == "原图" or node.get_description() == "原图")]
+    if len(matching) != 1 or matching[0].get_process_id() != expected_pid:
+        return None, len(matching)
+    return matching[0], 1
+
+
 def picture_accessible_snapshot(app, prior, expected_pid, walk, atspi, picture_path):
     """Bounded post-timeout receipt of only the fixed expected reader labels."""
     import time
@@ -301,7 +455,7 @@ def picture_accessible_snapshot(app, prior, expected_pid, walk, atspi, picture_p
                 break
             row = {"owner_matches": node.get_process_id() == expected_pid,
                    "labels": {"located": False, "source": False, "region": False},
-                   "image_count": 0, "visited": 0}
+                   "image_count": 0, "image_role_count": 0, "image_description_matches": 0, "visited": 0}
             report["roots"].append(row)
             if not row["owner_matches"]:
                 continue
@@ -319,6 +473,9 @@ def picture_accessible_snapshot(app, prior, expected_pid, walk, atspi, picture_p
                 row["labels"]["source"] |= label == str(picture_path)
                 row["labels"]["region"] |= label == "图片区域（9, 17）至（26, 49），原图 32 × 64 像素"
                 row["image_count"] += label == "原图"
+                if item.get_role() == atspi.Role.IMAGE:
+                    row["image_role_count"] += 1
+                    row["image_description_matches"] += item.get_description() == "原图"
         if len(fresh) > 4:
             report["truncated"] = True
     except Exception as error:

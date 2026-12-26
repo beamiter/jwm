@@ -674,6 +674,20 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                     Some("Ctrl+G"),
                 ),
             ]);
+            if notes.sync_scope().is_some() {
+                result.push(command(
+                    Action::SyncPreview,
+                    "SSH 笔记同步预览",
+                    &["ssh", "sync", "remote", "同步", "远程", "只读"],
+                    None,
+                ));
+                result.push(command(
+                    Action::SyncOffers,
+                    "SSH 远程笔记导入预览",
+                    &["ssh", "sync", "remote", "import", "导入", "远程", "只读"],
+                    None,
+                ));
+            }
             if notes.managed {
                 result.extend([
                     command(
@@ -863,7 +877,7 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                     ),
                 ]);
             }
-            if viewer.image.is_some() && !viewer.gallery.grid {
+            if viewer.has_navigation_source() && !viewer.gallery.grid {
                 if viewer.can_inspect_image() {
                     result.push(command(
                         Action::ImageMetadata,
@@ -920,6 +934,12 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                     ),
                     command(Action::Crop, "切换裁剪模式", &["crop", "裁剪"], Some("C")),
                 ]);
+                if !viewer.can_request_fit() {
+                    result.retain(|entry| entry.id != Action::Fit);
+                }
+                if !viewer.can_crop() {
+                    result.retain(|entry| entry.id != Action::Crop);
+                }
                 if viewer.cropping() {
                     result.push(command(
                         Action::ExportCrop,

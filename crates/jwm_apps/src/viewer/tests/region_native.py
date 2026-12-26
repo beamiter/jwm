@@ -14,18 +14,24 @@ import threading
 import hashlib
 from pathlib import Path
 from PIL import Image
-from region_viewport_pixels import archive_pan, blue, color, full_pixel_oracle, inspect_frame
+from region_viewport_pixels import archive_pan, blue, color, full_pixel_oracle, inspect_frame, refusal_oracle
 
 p = argparse.ArgumentParser()
 p.add_argument("--binary", type=Path, required=True)
 p.add_argument("--evidence", type=Path, required=True)
 p.add_argument("--under-bus", action="store_true")
+p.add_argument("--tiff-only", action="store_true", help="exercise navigation-only oversized TIFF")
+p.add_argument("--replacement-reference", type=Path, help="same-build PPM replacement-refused screenshot for TIFF")
 p.add_argument("--two-windows", action="store_true", help="verify independent Views in one Viewer process")
 p.add_argument("--sample-x11-pan", action="store_true",
                help="sample the direct X server pixels for the two-window pan")
 p.add_argument("--sample-x11-zoom", action="store_true",
                help="time a separate full-pixel candidate 1:1 entry before untimed pan")
 a = p.parse_args()
+if a.tiff_only != (a.replacement_reference is not None):
+    p.error("--tiff-only requires --replacement-reference from the PPM native test")
+if a.tiff_only and a.two_windows:
+    p.error("--tiff-only cannot be combined with --two-windows")
 if a.sample_x11_pan and not a.two_windows:
     p.error("--sample-x11-pan requires --two-windows")
 if a.sample_x11_zoom and (not a.two_windows or a.sample_x11_pan):
@@ -385,12 +391,142 @@ with tempfile.TemporaryDirectory(
             "scope": "native X11, independent PPM/BMP windows; not linked zoom, TIFF or budget saturation",
         }
 
+    def tiff_navigation(children):
+        import struct
+
+        # A sparse but valid >64M-pixel classic RGB8 TIFF; ordinary full-image
+        # decode cannot fit the existing pixel budget. Paint independently
+        # known 48x48 source patches before the Viewer is launched.
+        w, h, tile = 16000, 4500, 256
+        across, down = (w + tile - 1)//tile, (h + tile - 1)//tile
+        n, block = across*down, tile*tile*3
+        bits = 8 + 2 + 12*12 + 4
+        offsets, counts = bits + 6, bits + 6 + n*4
+        data = counts + n*4
+        fields = [
+            (256,4,1,w),(257,4,1,h),(258,3,3,bits),(259,3,1,1),
+            (262,3,1,2),(274,3,1,1),(277,3,1,3),(284,3,1,1),
+            (322,4,1,tile),(323,4,1,tile),(324,4,n,offsets),(325,4,n,counts),
+        ]
+        path = root / "owned-large.tiff"
+        with path.open("wb") as stream:
+            stream.write(b"II" + struct.pack("<HIH",42,8,12))
+            for field in fields:
+                stream.write(struct.pack("<HHII", *field))
+            stream.write(struct.pack("<IHHH",0,8,8,8))
+            stream.write(struct.pack("<"+"I"*n, *(data+i*block for i in range(n))))
+            stream.write(struct.pack("<"+"I"*n, *([block]*n)))
+            assert stream.tell() == data
+            stream.truncate(data+n*block)
+            # Widely separated source tiles, safely away from the exact
+            # center/pan patches. Their interior colors survive fit filtering.
+            fit_tiles = [(8, 3, (217, 41, 103)), (53, 13, (29, 201, 151))]
+            for tx, ty, rgb in fit_tiles:
+                stream.seek(data+(ty*across+tx)*block)
+                stream.write(bytes(rgb)*(tile*tile))
+            for cx in (8000, 8600):
+                for y in range(2250-24,2250+24):
+                    for x in range(cx-24,cx+24):
+                        i = (y//tile)*across+x//tile
+                        stream.seek(data+i*block+((y%tile)*tile+x%tile)*3)
+                        stream.write(bytes(color(x,y)))
+        before = path.stat()
+        with path.open("rb") as stream:
+            source_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        report["source_dimensions"] = [w,h]
+        report["source_pixels"] = w*h
+        report["fixture_storage"] = "owned sparse uncompressed tiled TIFF on tmpfs"
+        proc = subprocess.Popen([a.binary,"--",path],env=env,stdout=log,stderr=log)
+        children.append(proc)
+        wid = wait(lambda: cmd("xdotool","search","--onlyvisible","--pid",proc.pid).splitlines()[0],
+                   "TIFF window")
+        cmd("xdotool","windowfocus","--sync",wid)
+        wait(lambda: exact(wid,8000,2250), "TIFF 1:1 center (no full overview)")
+        shot(wid,"tiff-center")
+        # Full sampled fit must show both distinct distant source tiles in
+        # their correct relative positions; a retained 1:1/pan or blank
+        # miniature cannot satisfy these exact color checks.
+        keys("f")
+        def fit_exact():
+            frame = shot(wid)
+            fw, fh = frame.size
+            # Same isolated viewer viewport geometry as the 1:1 oracle.
+            top, bottom = 108, fh - 32
+            scale = min(fw / w, (bottom - top) / h)
+            left = (fw - w * scale) / 2
+            origin_y = (top + bottom - h * scale) / 2
+            for tx, ty, rgb in fit_tiles:
+                x = round(left + (tx + .5)*tile*scale)
+                y = round(origin_y + (ty + .5)*tile*scale)
+                if any(frame.getpixel((x+dx,y+dy))[:3] != rgb
+                       for dx in range(-2,3) for dy in range(-2,3)):
+                    return False
+            return True
+        wait(fit_exact, "TIFF full sampled fit distant exact tile interiors")
+        shot(wid,"tiff-fit")
+        keys("1")
+        wait(lambda: exact(wid,8000,2250), "TIFF exact 1:1 return after fit")
+        cmd("xdotool","mousemove","--window",wid,800,378,"mousedown",1,
+            "mousemove","--window",wid,200,378,"mouseup",1)
+        wait(lambda: exact(wid,8600,2250), "TIFF same-window exact pan")
+        shot(wid,"tiff-pan")
+        after = path.stat()
+        assert (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns) == (
+            after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns)
+        replacement = root/"replacement"
+        with replacement.open("wb") as stream:
+            stream.write(b"not original TIFF")
+            stream.truncate(before.st_size)
+        with Image.open(a.replacement_reference) as image:
+            reference = image.convert("RGB")
+        inspect_refusal = refusal_oracle(reference, (8600, 2250))
+        reference.save(a.evidence / "tiff-refusal-reference.png")
+        changed = time.monotonic()
+        replacement.replace(path)
+        new_stat = path.stat()
+        assert new_stat.st_ino != before.st_ino and new_stat.st_size == before.st_size
+        last = None
+        last_old = None
+
+        def cleared():
+            nonlocal last, last_old
+            last = shot(wid)
+            matches, last_old = inspect_refusal(last)
+            return matches
+
+        try:
+            wait(cleared, "TIFF same-name same-size replacement shows exact refusal viewport")
+        except (AssertionError, ValueError):
+            if last is not None:
+                last.save(a.evidence / "tiff-replacement-timeout.png")
+            (a.evidence / "tiff-replacement-timeout.json").write_text(json.dumps({
+                "elapsed_ms": (time.monotonic() - changed) * 1000,
+                "old_patch_matching_pixels": last_old,
+                "replacement_inode_changed": path.stat().st_ino != before.st_ino,
+            }, indent=2) + "\n")
+            raise
+        last.save(a.evidence / "tiff-replacement-refused.png")
+        report["tiff_replacement"] = {
+            "elapsed_ms": (time.monotonic() - changed) * 1000,
+            "old_patch_matching_pixels": last_old,
+            "exact_viewport_pixels": last.width * (last.height - 108 - 32),
+            "reference_sha256": hashlib.sha256(a.replacement_reference.read_bytes()).hexdigest(),
+        }
+        keys("ctrl+w")
+        wait(lambda: proc.poll()==0,"TIFF close")
+        report["tiff"]={"source_dimensions":[w,h],"source_bytes":before.st_size,"source_sha256":source_hash,
+            "exact_pixels_per_patch":48*48,"same_window_pan":True,"fit_exact_distant_tiles":True,"actual_size_return_exact":True,
+            "source_version_unchanged_before_replacement":True,"replacement_refused":True,
+            "scope":"native X11 synthetic input; sparse TIFF fit tile interiors and exact center/pan patches, not all-fit-pixel or physical acceptance"}
+
     children = []
     try:
         w, h = 16000, 12000
         if a.two_windows:
             dual_windows(children, w, h)
-        for fmt in ([] if a.two_windows else ["ppm", "bmp"]):
+        if a.tiff_only:
+            tiff_navigation(children)
+        for fmt in ([] if a.two_windows or a.tiff_only else ["ppm", "bmp"]):
             path = root / ("owned-large." + fmt)
             write_fixture(path, fmt, w, h)
             digest = hashlib.sha256()

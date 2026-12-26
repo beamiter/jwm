@@ -26,10 +26,14 @@ macro_rules! delegate_celestial_controls {
                 .is_some_and(|c| c.celestial_input_ready() && c.celestial.astronomy_drag_active())
         }
 
-        fn compositor_astronomy_end_drag(&mut self, activate_click: bool) {
+        fn compositor_astronomy_end_drag(&mut self, end: $crate::backend::api::AstronomyDragEnd) {
             if let Some(compositor) = self.compositor.as_mut() {
-                let activate_click = activate_click && compositor.celestial_input_ready();
-                compositor.celestial.astronomy_end_drag(activate_click);
+                let end = if compositor.celestial_input_ready() {
+                    end
+                } else {
+                    $crate::backend::api::AstronomyDragEnd::Cancel
+                };
+                compositor.celestial.astronomy_end_drag(end);
             }
         }
 
@@ -37,6 +41,12 @@ macro_rules! delegate_celestial_controls {
             self.compositor.as_mut().is_some_and(|c| {
                 c.celestial_input_ready() && c.celestial.astronomy_zoom(root_x, root_y, steps)
             })
+        }
+
+        fn compositor_astronomy_locate(&mut self, connector: Option<&str>, choice: &str) {
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.celestial.astronomy_locate(connector, choice);
+            }
         }
 
         fn compositor_astronomy_reset(&mut self, root_x: f64, root_y: f64) -> bool {

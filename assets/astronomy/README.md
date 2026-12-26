@@ -66,6 +66,19 @@ This remains a processed colour visualization, not metre-scale terrain geometry.
   download occurs. Optional shader material grain is artistic microcontrast,
   separate from the geographic features supplied by this image.
 
+## Earth at night
+
+NASA Earth Observatory, 2016 Black Marble grayscale composite, using Suomi
+NPP VIIRS data. The historic, cloud-screened map records light sources
+including settlements, flares and boats. Its pixel levels are for display.
+JWM applies a warm tint, night-time fade and cloud attenuation. The result
+does not report current power, population, weather or measured radiance.
+
+- Source [Earth at Night, 2016 Grayscale](https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/#2016-grayscale)
+- [Original 3600 × 1800 JPEG](https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144897/BlackMarble_2016_01deg_gray.jpg)
+- File `earth-nasa-night.jpg` (365,655 bytes, unchanged original)
+- SHA256 `4d2158f59123dadf0696a1cf8909c45018a1de8d0daab40da04122a5aa7f27c6`
+
 ## Earth clouds
 
 Credit: NASA Goddard Space Flight Center / Reto Stöckli (clouds), with
@@ -85,24 +98,6 @@ It is not current weather, a single observation, or a climatological average.
   land outlines; no independent georeferencing metadata is supplied with this JPEG.
 - Reuse guidance: https://science.nasa.gov/earth/faq/ (reuse including commercial
   use is permitted except where copyright is indicated; none indicated here).
-
-## Earth night lights
-
-NASA Earth Observatory, Black Marble 2016, from Suomi NPP / VIIRS.
-The 2016 grayscale map combines cloud-free observations from different
-nights. It includes lights other than cities. Intensity is for visualization.
-The warm hue and light spill are chosen by the renderer.
-
-- [NASA Earth at Night, flat maps](https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/)
-- [Original 3600 × 1800 grayscale JPEG, 0.1°](https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144897/BlackMarble_2016_01deg_gray.jpg)
-- Unchanged file `earth-nasa-night-2016.jpg` (365,655 bytes)
-- SHA256 `4d2158f59123dadf0696a1cf8909c45018a1de8d0daab40da04122a5aa7f27c6`
-- [NASA Earth Observatory reuse guidance](https://science.nasa.gov/earth/faq/)
-
-The loader filters the grayscale signal to 2048 × 1024 on a worker.
-It occupies the green channel of the cloud texture. Red holds cloud density
-and alpha marks the presence of the cloud map. The shader samples each map
-with its own coordinates and gradients.
 
 ## Milky Way background
 
@@ -371,3 +366,29 @@ Andromeda uses [NASA's 2.5-million-ly reference](https://science.nasa.gov/missio
 Rosette uses the [ESO article estimate of 4,700 ly](https://www.eso.org/public/images/b12/).
 Helix uses 650 ly from its source article text, whose object-metadata table has a
 conflicting value. All derivation/source records were checked on 2026-10-21.
+
+## Constellation labels
+
+The 88 constellation names, anchor points and initial framing in
+`sky_catalog.rs` are adapted from Olaf Frohn's
+[D3-Celestial data](https://github.com/ofrohn/d3-celestial/blob/master/data/constellations.json)
+(SHA256 `ab4ae692027cbc042c0d6791a84456a65eb7c55656107fd00c58ff6e55d4d8b2`).
+These equatorial coordinates place the text on the sky. They do not trace
+IAU boundaries. The two parts of Serpens have separate labels. The lines
+come from the NASA atlas described above. The following notice applies
+to the D3-Celestial data.
+
+```text
+Copyright (c) 2015, Olaf Frohn
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

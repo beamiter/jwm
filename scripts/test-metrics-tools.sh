@@ -5,6 +5,7 @@ set -Eeuo pipefail
 REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/jwm-metrics-tools.XXXXXX")
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
+trap 'printf "metrics-tools: contract failed at line %s\n" "$LINENO" >&2' ERR
 
 mkdir -p -- "$TEST_ROOT/bin"
 cat > "$TEST_ROOT/bin/jwm-tool" <<'MOCK'
@@ -72,20 +73,24 @@ hostile_quality_response=$(jq -c '
     .data.blur_quality =
         ("高\u001b[31m质量\nNEXT\u202e" + ("x" * 100))
 ' <<<"$valid_response")
-JWM_TEST_RESPONSE=$hostile_quality_response \
-    "$REPO_ROOT/tools/metrics_dashboard.sh" --single --full \
-    >"$TEST_ROOT/hostile-dashboard.txt"
-blur_quality_line=$(grep 'Blur 质量' "$TEST_ROOT/hostile-dashboard.txt")
-[[ $blur_quality_line == *NEXT* ]]
-if [[ $blur_quality_line == *$'\033'* || $blur_quality_line == *$'\u202e'* ]]; then
-    echo "dashboard preserved terminal or bidi control characters" >&2
-    exit 1
-fi
-blur_quality_value=${blur_quality_line#*: }
-if ((${#blur_quality_value} > 80)); then
-    echo "dashboard did not bound the displayed blur quality" >&2
-    exit 1
-fi
+# The product limit is 80 Unicode code points (jq slicing), not 80 UTF-8
+# bytes. Bash's ${#value} depends on LC_CTYPE; the C locale counts bytes.
+# Verify the same precise sanitized output under both caller locales.
+for display_locale in "${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}" C; do
+    LC_ALL=$display_locale JWM_TEST_RESPONSE=$hostile_quality_response \
+        "$REPO_ROOT/tools/metrics_dashboard.sh" --single --full \
+        >"$TEST_ROOT/hostile-dashboard.txt"
+    blur_quality_line=$(grep 'Blur 质量' "$TEST_ROOT/hostile-dashboard.txt")
+    blur_quality_value=${blur_quality_line#*: }
+    printf '%s' "$blur_quality_value" | jq -Rse '
+        length == 80
+        and startswith("高 [31m质量 NEXT ")
+        and (ltrimstr("高 [31m质量 NEXT ") | test("^x+$"))
+        and (explode | all(. >= 32 and . != 127 and
+            (. < 128 or . > 159) and (. < 8232 or . > 8238) and
+            (. < 8294 or . > 8297)))
+    ' >/dev/null
+done
 JWM_TEST_RESPONSE=$valid_response \
     "$REPO_ROOT/tools/metrics_dashboard.sh" --export "$TEST_ROOT/export.json" >/dev/null
 jq -e '.blur_quality == "高质量 </script>"' "$TEST_ROOT/export.json" >/dev/null

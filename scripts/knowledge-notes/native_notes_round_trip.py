@@ -27,7 +27,7 @@ from video_capture_receipt import captured_note_uri, inspect_capture_launch
 from picture_capture_receipt import (
     inspect_picture_launch, picture_rows, sample_picture, source_version,
     verify_picture_row, video_caret_left_count, picker_snapshot, capture_owned_picker_failure,
-    picture_window_snapshot, picture_accessible_snapshot,
+    picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, exact_new_window, exact_mixed_video_window,
 )
 from video_launch_receipt import (
     PrerollEvidence, inspect_launch, verify_fresh_player, verify_player_state, verify_selected_tracks,
@@ -251,6 +251,10 @@ def main():
     picture_command_failure = None
     restart_handoff_failure = None
     picture_reopen_failure = None
+    first_picture_receipt = None
+    mixed_video_success = None
+    replacement_route_failure = None
+    mixed_video_route_failure = None
     if args.frame_witness:
         from video_frame_witness import sample_window
         from video_seek_frame_receipt import FrameWitnessEvidence, observe_seek_frame, state_bits
@@ -900,10 +904,7 @@ def main():
         if args.video:
             def new_files_window(prior, *, sample=None):
                 windows = xsearch("--pid", str(files.pid))
-                if sample is not None:
-                    sample.update(prior_windows=len(prior), current_windows=len(windows),
-                                  missing_prior=len(prior - windows), new_windows=len(windows - prior))
-                return next(iter(windows - prior)) if prior <= windows and len(windows - prior) == 1 else None
+                return exact_new_window(prior, windows, sample=sample)
 
             if args.frame_witness:
                 video = until("fresh Video, exact frame capture and paused track state",
@@ -1120,7 +1121,7 @@ def main():
                         pointer["click_sent"] = True
                     return result
 
-                def receipt(root):
+                def restart_reader_receipt(root):
                     return restart_snapshot(root, files.pid, note.name, str(note.parent), str(note),
                                             Atspi, stable_observations, action_index, transient,
                                             expected_body=saved.decode('utf-8'))
@@ -1140,15 +1141,15 @@ def main():
                     pointer["geometry_at_failure"] = geometry_receipt(
                         xwindow, center, pointer.get("pointer_after_move", {}))
                     restart_handoff_failure = {"pointer": pointer, "initial_selection": initial_pointer,
-                                               "original": receipt(original_editor_route)}
+                                               "original": restart_reader_receipt(original_editor_route)}
                     try:
                         fresh_app = app(files.pid)
-                        restart_handoff_failure["fresh_app"] = receipt(fresh_app)
+                        restart_handoff_failure["fresh_app"] = restart_reader_receipt(fresh_app)
                         if fresh_app is not None and fresh_app.get_process_id() == files.pid:
                             count = fresh_app.get_child_count()
                             restart_handoff_failure["fresh_root_count"] = count
                             restart_handoff_failure["fresh_windows"] = [
-                                {"original": child == original_editor_route, **receipt(child)}
+                                {"original": child == original_editor_route, **restart_reader_receipt(child)}
                                 for i in range(min(8, count))
                                 if (child := fresh_app.get_child_at_index(i)) is not None
                             ]
@@ -1174,11 +1175,18 @@ def main():
                     follow_citation(wid)
                     samples = deque(maxlen=8)
 
+                    def picture_reader_window(sample=None):
+                        current = xsearch("--pid", str(files.pid))
+                        if sample is not None:
+                            sample.update(prior_windows=len(prior), current_windows=len(current),
+                                          missing_prior=len(prior - current), new_windows=len(current - prior))
+                        return exact_picture_reader_window(prior, current, files.pid, pid_for_window)
+
                     def observed_picture():
                         sample = {"stage": "window"}
                         started = time.monotonic()
                         try:
-                            window = new_files_window(prior, sample=sample)
+                            window = picture_reader_window(sample)
                             if not window:
                                 return None
                             sample["window"] = window
@@ -1192,6 +1200,10 @@ def main():
                             sample["new_accessibles"] = len(fresh)
                             if len(fresh) != 1:
                                 return None
+                            if (fresh[0].get_process_id() != files.pid
+                                    or fresh[0].get_role() != Atspi.Role.FRAME):
+                                sample["stage"] = "accessible_identity"
+                                return None
                             sample["stage"] = "labels"
                             labels = {n.get_name() for n in traverse(fresh[0])
                                       if n.get_state_set().contains(Atspi.StateType.SHOWING)}
@@ -1204,20 +1216,21 @@ def main():
                             if not all(sample["labels"].values()):
                                 return None
                             sample["stage"] = "image"
-                            pictures = [n for n in traverse(fresh[0]) if n.get_name() == "原图"
-                                        and n.get_state_set().contains(Atspi.StateType.SHOWING)]
-                            sample["image_count"] = len(pictures)
-                            if len(pictures) != 1 or pictures[0].get_component_iface() is None:
+                            picture, count = exact_original_picture(traverse(fresh[0]), files.pid, Atspi)
+                            sample["image_count"] = count
+                            if picture is None or picture.get_component_iface() is None:
                                 return None
-                            bounds = pictures[0].get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+                            bounds = picture.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
                             crop = (bounds.x, bounds.y, bounds.x+bounds.width, bounds.y+bounds.height)
                             sample["bounds"] = list(crop)
                             sample["stage"] = "pixels"
-                            pixels = sample_picture(window, crop, sample=sample)
+                            frame = picture_fixture["frame"]
+                            pixels = sample_picture(window, crop, frame=(frame["width"], frame["height"]),
+                                                    sample=sample)
                             if pixels is None:
                                 return None
                             sample["stage"] = "owner_after"
-                            if new_files_window(prior) != window or pid_for_window(window) != files.pid:
+                            if picture_reader_window() != window or pid_for_window(window) != files.pid:
                                 raise RuntimeError("Picture reader owner changed during sampling")
                             sample["stage"] = "saved_source"
                             if note.read_bytes() != saved or picture_path.read_bytes() != original_picture or (
@@ -1239,9 +1252,8 @@ def main():
                     except Exception:
                         nonlocal picture_reopen_failure
                         picture_reopen_failure = {"samples": list(samples)}
-                        # The exact-one-window gate already failed. Observe
-                        # topology only on failure; do not pick a candidate or
-                        # change the original input/polling path.
+                        # The exact reader gate failed. Record bounded topology
+                        # and accessibility evidence without retrying input.
                         try:
                             picture_reopen_failure["x11"] = picture_window_snapshot(
                                 prior, xsearch("--pid", str(files.pid)), files.pid, pid_for_window)
@@ -1259,6 +1271,7 @@ def main():
                     "first_picture": follow_picture(),
                 }
 
+                first_picture_receipt = mixed_receipt["first_picture"]
                 # Reopen the EARLIER Video citation after restart by moving
                 # through the exact canonical suffix, independent of line wrap.
                 def seek_video_caret():
@@ -1268,11 +1281,44 @@ def main():
                 mixed_stage = "video_after_restart"
                 seek_video_caret()
                 prior = xsearch("--pid", str(files.pid))
+                prior_topology = picture_window_snapshot(
+                    set(), prior, files.pid, pid_for_window, limit=8)
                 follow_started = time.monotonic_ns()
                 witness_evidence.begin("mixed_video_after_restart", expected_reopen["start_ns"])
                 frame_witness = None
                 follow_citation(wid)
-                new_files = until("new Files window for earlier Video after restart", lambda: new_files_window(prior))
+                route_samples = deque(maxlen=8)
+                def observed_mixed_video_route():
+                    sample = {}
+                    try:
+                        current = xsearch("--pid", str(files.pid))
+                        exact_new_window(prior, current, sample=sample)
+                        if len(current - prior) != 1 or len(prior - current) > 1:
+                            return None
+                        topology = picture_window_snapshot(prior, current, files.pid, pid_for_window)
+                        sample["topology"] = topology
+                        return exact_mixed_video_window(
+                            prior, current, prior_topology, topology, first_picture_receipt["window"])
+                    finally:
+                        route_samples.append(sample)
+                try:
+                    new_files = until("new Files window for earlier Video after restart", observed_mixed_video_route)
+                except Exception:
+                    mixed_video_route_failure = {"samples": list(route_samples), "prior_topology": prior_topology}
+                    try:
+                        current = xsearch("--pid", str(files.pid))
+                        mixed_video_route_failure["x11"] = picture_window_snapshot(
+                            prior, current, files.pid, pid_for_window)
+                        mixed_video_route_failure["picture_reader_still_visible"] = (
+                            first_picture_receipt["window"] in current)
+                    except Exception as error:
+                        mixed_video_route_failure["x11_error_type"] = type(error).__name__
+                    try:
+                        mixed_video_route_failure["video_windows"] = len(video_windows())
+                        mixed_video_route_failure["video_bus_owner"] = bool(bus_call("NameHasOwner", mpris))
+                    except Exception as error:
+                        mixed_video_route_failure["video_error_type"] = type(error).__name__
+                    raise
                 reopened = until("exact earlier Video after mixed Notes restart", lambda: witness_evidence.poll(
                     lambda details: owned_video(expected_reopen, witness_started=follow_started, witness_details=details)),
                     (*transient, ValueError))
@@ -1282,8 +1328,10 @@ def main():
                     raise RuntimeError("mixed Video did not show its own marked frame")
                 mixed_receipt["video_after_restart"] = {
                     "routed_window": new_files, "window": video_window,
+                    "prior_topology": prior_topology, "route_samples": list(route_samples),
                     "launch": asdict(launch), "state": state, "frame_witness": frame_witness,
                 }
+                mixed_video_success = mixed_receipt["video_after_restart"]
                 close_video(reopened)
                 witness_evidence.complete()
                 seek_video_caret()
@@ -1298,6 +1346,9 @@ def main():
             if source.stat().st_ino == fixture["source_inode"] or source.read_bytes() != baseline_source:
                 raise RuntimeError("same-name replacement control did not change only the inode/version")
             negative_windows = xsearch("--pid", str(files.pid))
+            negative_topology = (picture_window_snapshot(set(), negative_windows, files.pid,
+                                                         pid_for_window, limit=8)
+                                 if args.mixed_picture else None)
             negative_accessibles = tuple(files_app.get_child_at_index(i) for i in range(files_app.get_child_count()))
             xdotool("windowfocus", "--sync", wid)
             follow_citation(wid)
@@ -1316,7 +1367,19 @@ def main():
                         sample["video_bus_owner"] = bool(owner)
                     if windows or owner:
                         raise RuntimeError("same-name byte-identical replacement launched a Video player")
-                    window = new_files_window(negative_windows, sample=sample)
+                    if args.mixed_picture:
+                        current = xsearch("--pid", str(files.pid))
+                        exact_new_window(negative_windows, current, sample=sample)
+                        if len(current - negative_windows) not in (1, 2) or len(negative_windows - current) > 1:
+                            window = None
+                        else:
+                            topology = picture_window_snapshot(negative_windows, current, files.pid, pid_for_window)
+                            sample["topology"] = topology
+                            window = exact_mixed_video_window(
+                                negative_windows, current, negative_topology, topology,
+                                first_picture_receipt["window"], allow_new_menu=True)
+                    else:
+                        window = new_files_window(negative_windows, sample=sample)
                     if not window:
                         sample["result"] = "window_not_ready"
                         return None
@@ -1327,14 +1390,25 @@ def main():
                     if len(new) != 1:
                         sample["result"] = "accessible_not_ready"
                         return None
+                    if args.mixed_picture and (new[0].get_process_id() != files.pid
+                            or new[0].get_role() != Atspi.Role.FRAME):
+                        sample["result"] = "accessible_identity"
+                        return None
                     refusal = {"来源已被替换。", "媒体版本已变化。请重新读取后保存新摘录。"}
                     sample["visited_nodes"] = 0
                     def counted_nodes():
                         for node in traverse(new[0]):
                             sample["visited_nodes"] += 1
-                            yield node
+                            if not args.mixed_picture or (node.get_process_id() == files.pid
+                                    and node.get_state_set().contains(Atspi.StateType.SHOWING)):
+                                yield node
 
                     result = next((n.get_name() for n in counted_nodes() if n.get_name() in refusal), None)
+                    if args.mixed_picture and result:
+                        if video_windows() or bus_call("NameHasOwner", mpris):
+                            raise RuntimeError("same-name byte-identical replacement launched a Video player")
+                        if pid_for_window(window) != files.pid:
+                            raise RuntimeError("replacement refusal reader owner changed")
                     sample["result"] = "refusal_found" if result in refusal else "refusal_not_found"
                     return result
                 except Exception as error:
@@ -1354,10 +1428,20 @@ def main():
                     "kind": "same-name-replacement-refusal",
                     "samples": list(refusal_samples),
                 }
+                if args.mixed_picture:
+                    failure["prior_topology"] = negative_topology
+                    try:
+                        failure["x11"] = picture_window_snapshot(
+                            negative_windows, xsearch("--pid", str(files.pid)), files.pid, pid_for_window)
+                    except Exception as error:
+                        failure["x11_error_type"] = type(error).__name__
+                    replacement_route_failure = failure
                 print("REPLACEMENT_REFUSAL_FAILURE " + json.dumps(failure, sort_keys=True), flush=True)
                 raise
             if args.mixed_picture:
                 mixed_stage = "picture_after_video_replacement"
+                mixed_receipt["replacement_route"] = {"prior_topology": negative_topology,
+                                                      "samples": list(refusal_samples)}
                 mixed_receipt["picture_after_video_replacement"] = follow_picture()
                 if picture_rows(database) != captured_picture_rows:
                     raise RuntimeError("Picture receipt unexpectedly changed after reopening")
@@ -1400,6 +1484,14 @@ def main():
                     failure["restart_handoff"] = restart_handoff_failure
                 if picture_reopen_failure is not None:
                     failure["picture_reopen"] = picture_reopen_failure
+                if first_picture_receipt is not None:
+                    failure["first_picture"] = first_picture_receipt
+                if mixed_video_route_failure is not None:
+                    failure["mixed_video_route"] = mixed_video_route_failure
+                if mixed_video_success is not None:
+                    failure["mixed_video_success"] = mixed_video_success
+                if replacement_route_failure is not None:
+                    failure["replacement_route"] = replacement_route_failure
                 print("MIXED_PICTURE_FAILURE " + json.dumps({"stage": mixed_stage}), flush=True)
             args.evidence.with_suffix(".failure.json").write_text(json.dumps(failure, indent=2) + "\n")
             witness_evidence.write_failure_image(args.evidence.with_suffix(".failure.png"))

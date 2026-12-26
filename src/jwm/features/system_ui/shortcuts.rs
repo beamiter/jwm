@@ -154,7 +154,7 @@ fn aliases(action: &str) -> &'static str {
         "app_launcher" => "启动器 搜索",
         "calendar" => "日历 日期",
         "clipboard_picker" => "剪贴板 历史",
-        "toggle_tags_overview" => "工作区 桌面",
+        "toggle_tags_overview" => "工作区 桌面 查找窗口 聚焦窗口 find window focus",
         "toggle_expose" => "窗口 总览",
         "wallpaper_picker" => "壁纸",
         "take_screenshot" | "take_screenshot_fullscreen" => "截图",
@@ -355,6 +355,14 @@ mod tests {
         assert_eq!(search(&rows, "custom left"), vec![3]);
         assert_eq!(search(&rows, "swipe 3"), vec![3]);
         assert_eq!(search(&rows, "   "), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn workspace_search_is_discoverable_in_both_languages() {
+        let rows = [row("Mod1+o", "toggle_tags_overview")];
+        for query in ["find window", "工作区 聚焦窗口", "查找窗口"] {
+            assert_eq!(search(&rows, query), vec![0]);
+        }
     }
 
     #[test]

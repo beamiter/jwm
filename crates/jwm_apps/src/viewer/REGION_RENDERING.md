@@ -88,3 +88,69 @@ attempts: [CI](https://github.com/beamiter/jwm/actions/runs/46807118493),
 [Remote Wayland source safety](https://github.com/beamiter/jwm/actions/runs/46807118489).
 These receipts establish the existing implementation's integration baseline;
 they are not TIFF/JPEG decoder acceptance results.
+
+### TIFF worker protocol and navigation-only fallback
+
+The existing isolated executable accepts explicit `tiff-probe` and
+`tiff-region x,y,width,height,step` requests on its inherited regular-file
+descriptor. Both use the existing seccomp filter, 256 MiB address-space and
+2-second CPU caps; parent requests use the original 3-second region deadline.
+The fixed 20-byte `TIF1` reply carries validated source and native block
+geometry, never pixels. A region reply is existing native-endian Cairo
+`IMG1` pixels at exactly the requested output geometry, or a bounded error
+(including separate unsupported, bounds, budget and decode errors). A probe
+is not a complete-file integrity check. No extra assessment is needed before
+ordinary decoding because the backend rechecks admission.
+
+Successful ordinary image opens, thumbnail, crop, capture, prefetch and
+current PPM/BMP navigation retain their prior path. An ordinary .tif/.tiff
+open whose full decode fails may recover a supported classic TIFF larger
+than 16 Mi pixels as a verified navigation-only source. No overview pixels
+are fabricated; the initial viewport is 1:1, zoom-in/pan/rotation/mirror
+remain available. Fit and zoom below 1:1 initially have no sampled surface;
+the explicit Fit path below can generate one. Crop and capture remain unavailable. The collection status
+explicitly identifies this limited display. The original pinned file and
+path version must match before and after probe and every tile; old work is
+cancelled on generation changes. The TIFF tile edge is reduced as needed
+for the worst native block work including its halo. Busy shared credit
+does not become a permanent decoding error. The normal 8,003 × 4,001 example's
+1,001 × 501 fit exceeds the backend's 64 MiB native-work budget, while exact
+1:1 edge and center requests remain admissible. The worker regression checks these separate results on one pinned descriptor;
+it is not a GUI navigation test. The navigation-only offscreen regression
+uses a 16,001 × 4,501 sparse TIFF and checks every painted pixel at center
+and an odd right/bottom edge, same version, unavailable fit and refusal
+after same-name/same-size replacement. The native X11 CI adds a separate
+72 MP sparse TIFF center and pan gate; it must actually pass before claiming
+native acceptance. The existing ordinary full decoder is attempted first,
+so this stage does not claim lower cold-open latency. Do not silently
+substitute a coarsened overview or unbounded full decode.
+
+Parent dispatch now charges the complete TIFF child address-space ceiling
+(256 MiB), allowing at most one TIFF probe or region child per Viewer process
+in addition to the existing global worker-slot limit. The output packet,
+including the worst-case bounded error, uses the existing shared 128 MiB
+tile credit. This is conservative admission, not a measured RSS cap across
+separate Viewer processes. Both leases survive detached cleanup until reap;
+a successful mapped Cairo surface retains its exact packet credit until its
+last owner releases it. Ordinary PPM/BMP and other decoder limits are unchanged.
+
+### Explicit TIFF Fit
+
+The navigation fallback does not block the first 1:1 view on an overview.
+An explicit Fit request uses the original sample lattice and bounded
+partition planner, waits for the current tile job to finish without
+admitting another tile, and collects exact native-endian Cairo pixels from
+successive existing isolated region children. One six-second absolute
+deadline covers the request, including any outstanding tile; each child
+keeps its original three-second parent and two-second CPU caps. The
+assembled surface and child packets share the existing 128 MiB resident
+credit; the codec's 256 MiB lease still admits only one TIFF child. A failed
+or cancelled request retains navigation and never publishes partial pixels.
+The pinned descriptor and path version are checked before and after every
+region and before publication. No original or capture/crop path is enabled
+by a sampled surface. Returning to 1:1 paints exact tiles rather than
+enlarging sampled pixels. Native CI checks distant exact fit tile interiors,
+the original center/pan gate, 1:1 return, and the unchanged replacement
+refusal gate. Local offscreen tests compare every assembled sample, not
+physical display output. Native acceptance remains dependent on the actual
+workflow result.

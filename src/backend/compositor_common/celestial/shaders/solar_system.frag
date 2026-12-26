@@ -135,7 +135,7 @@ vec3 solar_linear(vec3 encoded){
  vec3 e=clamp(encoded,0.,1.);
  return e*(e*(e*.305306011+.682171111)+.012522878);
 }
-// JWM_SOLAR_OPTICS_INCLUDE
+// JWM_PLANET_SURFACE_INCLUDE
 // JWM_EARTH_LAYERS_INCLUDE
 vec3 rotate_y(vec3 n,float a){float s=sin(a),c=cos(a);return vec3(c*n.x-s*n.z,n.y,s*n.x+c*n.z);}
 // World-to-body rigid transform. Only albedo enters this frame; normals,
@@ -181,54 +181,29 @@ vec3 material(int body,vec3 n,vec3 normal_dx,vec3 normal_dy){
  }
  float fine=body==1?fbm(q*12.):0.;
  if(body==1){float rocks=fbm(q*5.);float craters=crater_detail(q,footprint);return mix(vec3(.20,.18,.17),vec3(.55,.50,.43),rocks)*(.88+.18*fine+.27*detail+.45*craters);}
- if(body==2){
-  // Venus is an opaque, pale cloud deck in visible light, not exposed orange rock.
-  float flow=fbm(q*vec3(3.,7.,3.));
-  float cloud=fbm(q*vec3(7.,18.,7.)+vec3(flow*2.,0.,flow));
-  return mix(vec3(.72,.66,.51),vec3(.94,.90,.76),smoothstep(.12,.86,cloud))*(.97+.03*flow+.07*detail);
- }
  if(body==3){
-  vec3 base=earth_enabled!=0?textureGrad(earth_map,mapped_uv,mapped_dx,mapped_dy).rgb:scientific_mode!=0?vec3(.04,.16,.28):mix(vec3(.025,.13,.32),vec3(.13,.27,.10),smoothstep(.48,.57,fbm(q*5.)));
+  vec2 uv=vec2(atan(q.z,q.x)/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
+  vec2 uv_dx=equirect_gradient(q,surface_point(body,normal_dx));
+  vec2 uv_dy=equirect_gradient(q,surface_point(body,normal_dy));
+  vec3 base=earth_enabled!=0?textureGrad(earth_map,uv,uv_dx,uv_dy).rgb:scientific_mode!=0?vec3(.04,.16,.28):mix(vec3(.025,.13,.32),vec3(.13,.27,.10),smoothstep(.48,.57,fbm(q*5.)));
   // Clouds are intersected and lit above this surface, with their own shadow.
   return base*(1.+.06*detail);
  }
  if(body==4){float rock=fbm(q*4.);float dust=fbm(q*13.);float craters=crater_detail(q,footprint);return mix(vec3(.27,.10,.05),vec3(.71,.38,.19),rock)*(.82+.25*dust+.22*detail+.34*craters)+vec3(.2)*smoothstep(.88,.96,abs(q.y));}
- if(body==5||body==6){
-  // Unequal latitude zones with body-fixed shear and curled storm edges.
-  // All noise is spatial; no time coordinate can make the clouds boil.
-  float eddy=fbm(q*vec3(9.,16.,9.));
-  float shear=noise(q*vec3(4.,28.,4.));
-  float lat=q.y+.075*(eddy-.5)+.020*sin(q.x*15.+q.z*9.+eddy*9.);
-  float zones=noise(vec3(lat*11.,2.3,7.1));
-  float wisps=mix(.5,noise(q*vec3(25.,95.,25.)+vec3(eddy*4.,shear,eddy*3.)),detail_weight(footprint,95.));
-  float belts=smoothstep(.08,.92,zones+.24*(eddy-.5));
-  vec3 pale=body==5?vec3(.91,.85,.73):vec3(.88,.81,.65);
-  vec3 dark=body==5?vec3(.60,.41,.27):vec3(.79,.71,.55);
-  vec3 base=mix(dark,pale,belts);
-  base*=.91+.13*wisps+.06*eddy+.12*detail;
-  if(body==5){
-   float longitude=atan(q.z,q.x);
-   float dx=atan(sin(longitude-.6),cos(longitude-.6))/.25;
-   float dy=(q.y+.23)/.095;
-   float rr=length(vec2(dx,dy));
-   float curl=sin(atan(dy,dx)*2.+rr*9.+eddy*4.);
-   float spot=1.-smoothstep(.65,1.15,rr+.06*curl);
-   vec3 storm=mix(vec3(.64,.31,.19),vec3(.79,.50,.31),.5+.22*curl);
-   base=mix(base,storm,spot*.88);
-  }
-  return base;
- }
- float bands=.5+.2*sin(q.y*16.+fbm(q*vec3(4.,14.,4.))*1.3);
- return (body==7?mix(vec3(.32,.63,.66),vec3(.42,.70,.73),bands):mix(vec3(.035,.18,.52),vec3(.10,.32,.68),bands))*(1.+.08*detail);
+ // Venus and the giant planets share the globe viewer's body-fixed,
+ // footprint-filtered weather. The material API returns encoded albedo.
+ vec3 weather=planet_display_albedo(body,q,footprint,false);
+ return pow(max(weather,vec3(0.)),vec3(1./2.2));
 }
 float earth_clouds(vec3 direction,vec3 direction_dx,vec3 direction_dy){
  vec3 q=surface_point(3,direction);
  if(cloud_enabled!=0){
-  vec2 uv=vec2(atan(q.z,q.x)/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
+  float longitude=dot(q.xz,q.xz)>1e-12?atan(q.z,q.x):0.;
+  vec2 uv=vec2(longitude/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
   vec2 dx=equirect_gradient(q,surface_point(3,direction_dx));
   vec2 dy=equirect_gradient(q,surface_point(3,direction_dy));
   vec4 layers=textureGrad(cloud_map,uv,dx,dy);
-  if(layers.a>.5)return smoothstep(.12,.88,layers.r);
+  if(layers.g>.5)return smoothstep(.12,.88,layers.r);
  }
  return scientific_mode!=0?0.:smoothstep(.58,.74,fbm(q*vec3(8.,12.,8.)));
 }
@@ -237,7 +212,7 @@ vec3 earth_layers(vec3 color,vec3 encoded,vec3 point,vec3 normal,vec3 light,
                   vec3 ray,vec3 ray_dx,vec3 ray_dy,vec3 direction_dx,vec3 direction_dy){
  vec3 c=center(3),direction=normalize(point-c);
  float footprint=max(length(direction_dx),length(direction_dy));
- float nl=dot(normal,light);
+ float nl=max(dot(normal,light),0.);
  float cloud_radius=radius[3]*EARTH_CLOUD_RADIUS;
  if(nl>0.){
   vec3 dx=direction_dx,dy=direction_dy;
@@ -250,12 +225,14 @@ vec3 earth_layers(vec3 color,vec3 encoded,vec3 point,vec3 normal,vec3 light,
   water*=1.-smoothstep(.5,1.35,encoded.r+encoded.g+encoded.b);
   color+=vec3(1.0,.985,.95)*earth_ocean_reflection(normal,light,-ray,footprint)
            *water*(1.-.94*cloud_shadow);
- }else if(earth_enabled!=0&&cloud_enabled!=0){
+ }
+ if(earth_enabled!=0 && cloud_enabled!=0 && dot(normal,light)<-.018){
   vec3 q=surface_point(3,direction);
-  vec2 uv=vec2(atan(q.z,q.x)/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
+  float longitude=dot(q.xz,q.xz)>1e-12?atan(q.z,q.x):0.;
+  vec2 uv=vec2(longitude/TAU+.5,.5-asin(clamp(q.y,-1.,1.))/PI);
   vec2 dx=equirect_gradient(q,surface_point(3,direction_dx));
   vec2 dy=equirect_gradient(q,surface_point(3,direction_dy));
-  color+=earth_night_emission(uv,dx,dy,nl,-dot(normal,ray));
+  color+=earth_mapped_lights(uv,dx,dy,dot(normal,light),dot(normal,-ray));
  }
  // A separate shell produces parallax and day/night shading at cloud altitude.
  float t=sphere(camera_eye,ray,c,cloud_radius);
@@ -284,12 +261,14 @@ void atmosphere_parameters(int body,out float extent,out float scale_height,
  if(body==7){tint=vec3(.48,.76,.82);}
 }
 
-vec3 aerial_perspective(vec3 color,vec3 ray,float visible_depth,float angular_pixel){
+vec3 aerial_perspective(vec3 color,vec3 ray,float visible_depth,float angular_pixel,int candidates){
  // Pick the nearest visible atmospheric envelope before doing any integration.
  // Each pixel pays at most SIX steps, including multi-body overview pixels.
  int atmosphere_body=-1;float first=1e5,last=0.;
+ // Reuse the surface pass mask. Most sky rays miss every atmosphere.
+ if(candidates==0)return color;
  for(int i=2;i<9;i++){
-  if(focus_enabled!=0&&focused_body!=i)continue;
+  if((candidates & (1<<i))==0)continue;
   float extent,h;vec3 beta,tint;
   atmosphere_parameters(i,extent,h,beta,tint);
   float outer_radius=radius[i]*(1.+extent);
@@ -377,6 +356,20 @@ vec3 solar_ray(vec2 pixel,out float inverse_length,out vec3 right,out vec3 up){
  inverse_length=inversesqrt(dot(view,view));
  return view*inverse_length;
 }
+// A tilted oblate spheroid fits inside its equatorial sphere. All atmospheric
+// shells extend by at most 2%. For the silhouette classifier below, Cauchy-
+// Schwarz in the spheroid metric bounds 'along' by length(offset)/ratio.
+// Its extra division by ratio gives the conservative one-pixel margin here.
+// Ring and coronal light have wider support and keep their independent tests.
+bool body_candidate(int body,vec3 offset,vec3 ray,float angular_pixel){
+ float ratio=polar_ratio[body];
+ float distance2=dot(offset,offset);
+ float bound=radius[body]*1.02+angular_pixel*sqrt(distance2)/(ratio*ratio);
+ // Use the cross product rather than subtracting two nearly equal squares.
+ // Leave roundoff headroom for the exact quadratic at grazing incidence.
+ vec3 miss=cross(offset,ray);
+ return dot(miss,miss)<=bound*bound+2e-5*distance2;
+}
 vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
  needs_aa=false;
  vec3 ring_normal=body_axis(6);
@@ -387,9 +380,14 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
  vec3 ray_dx=(right-ray*dot(ray,right))*angular_pixel;
  vec3 ray_dy=(up-ray*dot(ray,up))*angular_pixel;
  float nearest=1e5;int body=-1;
- for(int i=0;i<9;i++){
-  if(focus_enabled!=0&&focused_body!=i)continue;
+ int candidates=0;
+ int first=focus_enabled!=0?clamp(focused_body,0,8):0;
+ int last=focus_enabled!=0?first+1:9;
+ for(int i=first;i<last;i++){
+  if(!body_candidate(i,camera_eye-center(i),ray,angular_pixel))continue;
+  if(i>=2)candidates|=1<<i;
   float t=body_intersection(i,camera_eye,ray);if(t<nearest){nearest=t;body=i;}
+  if(!classify)continue;
   vec3 axis=body_axis(i),offset=camera_eye-center(i),md=spheroid_metric(ray,axis,polar_ratio[i]);
   float a=dot(ray,md),b=dot(offset,md),along=-b/a;
   float impact2=dot(offset,spheroid_metric(offset,axis,polar_ratio[i]))-b*b/a;
@@ -486,7 +484,7 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
   color+=solar_corona(camera_eye,ray,center(0),radius[0],nearest,angular_pixel,scientific_mode!=0);
   color+=solar_imaging_glow(camera_eye,ray,center(0),radius[0],nearest,angular_pixel,scientific_mode!=0);
  }
- color=aerial_perspective(color,ray,nearest,angular_pixel);
+ color=aerial_perspective(color,ray,nearest,angular_pixel,candidates);
  // The same radial optical-depth model transmits the background and shadows
  // Saturn. Reflection and transmission differ on the lit and unlit ring faces.
  if(ring_t<nearest){

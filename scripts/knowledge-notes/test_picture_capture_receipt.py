@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from picture_capture_receipt import (
     inspect_picture_launch, source_version, verify_picture_row, quadrant_witness,
-    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot,
+    video_caret_left_count, picker_snapshot, capture_owned_picker_failure, sample_picture, picture_window_snapshot, picture_accessible_snapshot, exact_picture_reader_window, exact_original_picture, contained_raster_bounds, exact_new_window, exact_mixed_video_window,
 )
 
 
@@ -153,6 +153,46 @@ class PictureReceipt(unittest.TestCase):
                 if expected_stage != "crop_bounds":
                     self.assertEqual(set(receipt["quadrant_samples"]), {"blue", "red", "yellow", "green"})
 
+    def test_letterboxed_full_raster_must_be_visible_and_oriented(self):
+        try:
+            from PIL import Image, ImageOps
+        except ImportError:
+            self.skipTest("Pillow is required and checked again by the native mixed-picture runner")
+        from io import BytesIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        fixture = Path(__file__).resolve().parents[2] / "crates/jwm_content_image/tests/fixtures/preview-oriented-quadrants.jpg"
+        with Image.open(fixture) as raw:
+            oriented = ImageOps.exif_transpose(raw).convert("RGB")
+        # Real failed artifact: allocation extends 52 pixels past the X11
+        # client. The portrait raster itself fits entirely in the client.
+        bounds = (517, 174, 1172, 477)
+        frame = (32, 64)
+        fit = contained_raster_bounds(bounds, frame)
+        self.assertEqual(fit, (768, 174, 921, 477))
+        raster = oriented.resize((fit[2]-fit[0], fit[3]-fit[1]))
+        canvas = Image.new("RGB", (1120, 720), "black")
+        canvas.paste(raster, fit[:2])
+        mirrored = Image.new("RGB", canvas.size, "black")
+        mirrored.paste(ImageOps.mirror(raster), fit[:2])
+        unrelated = Image.new("RGB", canvas.size, "black")
+        unrelated.paste(raster, (60, 174))
+        for image, widget, expected in [(canvas, bounds, True),
+                                        (mirrored, bounds, False),
+                                        (unrelated, bounds, False),
+                                        (canvas, (817,174,1472,477), False),
+                                        (canvas, (517,-10,1172,293), False)]:
+            stream = BytesIO()
+            image.save(stream, format="PNG")
+            receipt = {}
+            with patch("picture_capture_receipt.subprocess.run",
+                       return_value=SimpleNamespace(stdout=stream.getvalue())) as capture:
+                actual = sample_picture("123", widget, frame=frame, sample=receipt)
+            capture.assert_called_once()
+            self.assertEqual(actual is not None, expected)
+        self.assertIsNone(contained_raster_bounds((0, 0, 0, 1), frame))
+        self.assertIsNone(contained_raster_bounds(bounds, (0, 64)))
+
     def test_reopen_receipt_is_bounded_and_does_not_retry_input_or_leak_labels(self):
         import ast
         from collections import deque
@@ -171,6 +211,8 @@ class PictureReceipt(unittest.TestCase):
                 self.name = name
             def get_name(self):
                 return self.name
+            def get_process_id(self): return 42
+            def get_role(self): return 1
             def get_state_set(self):
                 return SimpleNamespace(contains=lambda _: True)
 
@@ -189,13 +231,13 @@ class PictureReceipt(unittest.TestCase):
                               get_child_at_index=lambda i: app_children[0][i])
         ns = dict(deque=deque, time=time, subprocess=__import__("subprocess"),
                   files=SimpleNamespace(pid=42), files_app=app, wid="original",
-                  xsearch=lambda *args: {"1"}, xdotool=lambda *args: calls.append("focus"),
+                  xsearch=lambda *args: {"1", "2"} if calls else {"1"}, xdotool=lambda *args: calls.append("focus"),
                   send_key=lambda *args: calls.append("keys"), follow_citation=follow,
-                  new_files_window=lambda prior, **kwargs: "2",
+                  exact_picture_reader_window=lambda prior, current, pid, owner: "2",
                   pid_for_window=lambda _: 42,
                   traverse=lambda _: iter([Node("private filename"), Node("已定位图片摘录原文。")]),
                   picture_path=Path("/private filename"),
-                  Atspi=SimpleNamespace(StateType=SimpleNamespace(SHOWING=1)),
+                  Atspi=SimpleNamespace(StateType=SimpleNamespace(SHOWING=1), Role=SimpleNamespace(FRAME=1)),
                   transient=(), until=wait,
                   picture_window_snapshot=lambda *args: {"new_count": 0},
                   picture_accessible_snapshot=lambda *args: {"observed_new_accessibles": 1})
@@ -239,10 +281,163 @@ class PictureReceipt(unittest.TestCase):
         self.assertEqual(bad, {"window": 3, "owner_matches": False})
         self.assertNotIn("private title", str(receipt))
 
+    def test_video_route_preserves_exact_one_and_diagnoses_disappearing_prior(self):
+        prior = {"11","12","13"}
+        for current, expected in [(prior | {"14"}, "14"),
+                                  (prior | {"14","15"}, None),
+                                  (prior - {"13"} | {"14"}, None),
+                                  (prior, None)]:
+            receipt = {}
+            self.assertEqual(exact_new_window(prior, current, sample=receipt), expected)
+            self.assertEqual(receipt["missing_prior"], len(prior-current))
+            self.assertEqual(receipt["new_ids"], sorted(current-prior))
+            self.assertEqual(receipt["missing_ids"], sorted(prior-current))
+        sample = {}
+        exact_new_window(prior, prior | {str(i) for i in range(100,200)} | {"unknown"}, sample=sample)
+        self.assertEqual(sample["new_windows"], 101)
+        self.assertEqual(len(sample["new_ids"]), 4)
+        self.assertNotIn("unknown", str(sample))
+
+    def test_exact_reader_distinguishes_witnessed_menu_from_second_real_client(self):
+        import copy
+        prior, current = {"11", "12", "13"}, {"11", "12", "13", "2097300", "2097312"}
+        row = {"window": 2097300, "root": 543, "parent": 543, "override_redirect": False,
+               "owner_matches": True, "owner_matches_after": True, "types": ["NORMAL"],
+               "geometry": {"width": 1120, "height": 720, "map_state": "IsViewable"}}
+        menu = {**row, "window": 2097312, "override_redirect": True, "types": ["MENU"],
+                "geometry": {"width": 408, "height": 48, "map_state": "IsViewable"}}
+        report = {"missing_prior": 0, "new_count": 2, "windows": [row, menu]}
+        def select(receipt=report, windows=current):
+            return exact_picture_reader_window(prior, windows, 42, lambda _: 42,
+                                               snapshot=lambda *args: receipt)
+        self.assertEqual(select(), "2097300")
+        for change in [{"types": ["NORMAL"], "override_redirect": False},
+                       {"types": ["DIALOG"]}, {"types": ["MENU", "NORMAL"]},
+                       {"override_redirect": False}, {"owner_matches": False},
+                       {"owner_matches_after": False}, {"parent": 99}, {"root": 99, "parent": 99},
+                       {"geometry": {"width": 408, "height": 48, "map_state": "IsUnMapped"}},
+                       {"error_type": "TimeoutExpired"}, {"window": 2097300}]:
+            with self.subTest(change=change):
+                invalid = copy.deepcopy(report)
+                invalid["windows"][1].update(change)
+                self.assertIsNone(select(invalid))
+        self.assertIsNone(select({**report, "windows": [row]}))
+        self.assertIsNone(select(windows=current - {"11"}))
+        self.assertIsNone(select(windows=current | {"99"}))
+        single = {**report, "new_count": 1, "windows": [row]}
+        self.assertEqual(select(single, windows=prior | {"2097300"}), "2097300")
+        self.assertIsNone(select({**single, "windows": [menu]}, windows=prior | {"2097312"}))
+        self.assertIsNone(select({**single, "windows": [{**row, "owner_matches": False}]},
+                                 windows=prior | {"2097300"}))
+
+    def test_mixed_video_route_requires_proven_old_menu_and_fresh_normal(self):
+        import copy
+        prior = {"2097301", "2097317", "11", "12", "13"}
+        current = prior - {"2097317"} | {"2097322"}
+        def row(window, kind="NORMAL", redirect=False):
+            return {"window": int(window), "root": 543, "parent": 543,
+                    "override_redirect": redirect, "types": [kind],
+                    "owner_matches": True, "owner_matches_after": True,
+                    "geometry": {"width": 1120, "height": 720, "map_state": "IsViewable"}}
+        before = {"new_count": 5, "windows": [row(v) for v in sorted(prior - {"2097317"})]
+                  + [row("2097317", "MENU", True)]}
+        after = {"new_count": 1, "windows": [row("2097322")]}
+        def select(old=before, new=after, windows=current):
+            return exact_mixed_video_window(prior, windows, old, new, "2097301")
+        self.assertEqual(select(), "2097322")
+        self.assertEqual(select(windows=prior | {"2097322"}), "2097322")
+        for change in [{"types": ["NORMAL"], "override_redirect": False},
+                       {"types": ["DIALOG"]}, {"types": ["MENU", "NORMAL"]},
+                       {"override_redirect": False}, {"owner_matches": False},
+                       {"owner_matches_after": False}, {"parent": 99},
+                       {"root": 99, "parent": 99}, {"error_type": "TimeoutExpired"},
+                       {"geometry": {"width": 50, "height": 40, "map_state": "IsUnMapped"}}]:
+            with self.subTest(change=change):
+                altered = copy.deepcopy(before)
+                altered["windows"][-1].update(change)
+                self.assertIsNone(select(old=altered))
+        self.assertIsNone(select(old={**before, "windows": before["windows"][:-1]}))
+        self.assertIsNone(select(old={}))
+        for change in [{"types": ["MENU"], "override_redirect": True},
+                       {"owner_matches": False}, {"owner_matches_after": False},
+                       {"root": 99, "parent": 99}, {"error_type": "TimeoutExpired"}]:
+            altered = copy.deepcopy(after)
+            altered["windows"][0].update(change)
+            self.assertIsNone(select(new=altered))
+        self.assertIsNone(select(windows=current - {"2097301"}))
+        self.assertIsNone(select(windows=current - {"11"}))
+        self.assertIsNone(select(windows=current | {"99"}))
+        self.assertIsNone(select(windows=prior))
+        self.assertIsNone(select(windows=prior - {"11"} | {"2097322"}))
+
+    def test_mixed_replacement_route_only_allows_one_proven_menu_each_side(self):
+        import copy
+        prior = {"2097357", "2097303", "11", "12", "13", "14"}
+        current = prior - {"2097357"} | {"2097362", "2097375"}
+        def row(window, kind="NORMAL", redirect=False):
+            return {"window": int(window), "root": 543, "parent": 543,
+                    "types": [kind], "override_redirect": redirect,
+                    "owner_matches": True, "owner_matches_after": True,
+                    "geometry": {"width": 1120, "height": 720, "map_state": "IsViewable"}}
+        before = {"new_count": 6, "windows": [row(v) for v in sorted(prior - {"2097357"})]
+                  + [row("2097357", "MENU", True)]}
+        after = {"new_count": 2, "windows": [row("2097362"), row("2097375", "MENU", True)]}
+        def select(old=before, new=after, windows=current, allow=True):
+            return exact_mixed_video_window(prior, windows, old, new, "2097303", allow_new_menu=allow)
+        self.assertEqual(select(), "2097362")
+        self.assertIsNone(select(allow=False))
+        self.assertEqual(select(windows=current | {"2097357"}), "2097362")
+        for change in [{"types": ["NORMAL"], "override_redirect": False},
+                       {"types": ["TOOLTIP"]}, {"types": ["MENU", "NORMAL"]},
+                       {"owner_matches": False}, {"owner_matches_after": False},
+                       {"root": 99, "parent": 99}, {"error_type": "TimeoutExpired"}]:
+            for report, where in [(before, "old"), (after, "new")]:
+                with self.subTest(change=change, where=where):
+                    invalid = copy.deepcopy(report)
+                    invalid["windows"][-1].update(change)
+                    self.assertIsNone(select(**{where: invalid}))
+        self.assertIsNone(select(windows=current - {"2097303"}))
+        self.assertIsNone(select(windows=current - {"11"}))
+        self.assertIsNone(select(windows=current | {"99"}))
+        self.assertIsNone(select(old={}))
+        self.assertIsNone(select(new={**after, "windows": after["windows"][:1]}))
+        self.assertIsNone(select(new={**after, "windows": list(reversed([row("2097362", "MENU", True),
+                                                                       row("2097375", "MENU", True)]))}))
+
+    def test_original_picture_requires_exact_alt_text_role_and_unique_owner(self):
+        from types import SimpleNamespace
+        atspi = SimpleNamespace(Role=SimpleNamespace(IMAGE=1), StateType=SimpleNamespace(SHOWING=2))
+
+        class Node:
+            def __init__(self, name="", description="", *, role=1, pid=42, showing=True):
+                self.name, self.description, self.role = name, description, role
+                self.pid, self.showing = pid, showing
+            def get_name(self): return self.name
+            def get_description(self): return self.description
+            def get_role(self): return self.role
+            def get_process_id(self): return self.pid
+            def get_state_set(self): return SimpleNamespace(contains=lambda _: self.showing)
+
+        # Both actual failure artifacts record eight showing IMAGE roles but
+        # only one with description 原图 and zero with name 原图.
+        description = Node(description="原图")
+        unrelated = [Node(description=f"icon {i}") for i in range(7)]
+        self.assertEqual(exact_original_picture(unrelated + [description], 42, atspi), (description, 1))
+        named = Node(name="原图")
+        self.assertEqual(exact_original_picture([named], 42, atspi), (named, 1))
+        both = Node(name="原图", description="原图")
+        self.assertEqual(exact_original_picture([both], 42, atspi), (both, 1))
+        self.assertEqual(exact_original_picture([description, named], 42, atspi), (None, 2))
+        self.assertEqual(exact_original_picture([description, Node(description="原图", pid=7)], 42, atspi), (None, 2))
+        for node in [Node(name="原图", role=9), Node(description="原图备份"),
+                     Node(name="原图", showing=False), Node(description="原图", pid=7)]:
+            self.assertIsNone(exact_original_picture([node], 42, atspi)[0])
+        self.assertEqual(exact_original_picture(unrelated, 42, atspi), (None, 0))
+
     def test_failure_accessible_receipt_distinguishes_new_frames_and_popups(self):
         from types import SimpleNamespace
         from enum import Enum, auto
-        Role = Enum("Role", "FRAME DIALOG WINDOW")
+        Role = Enum("Role", "FRAME DIALOG WINDOW IMAGE")
         State = Enum("State", "SHOWING")
         atspi = SimpleNamespace(Role=Role, StateType=State)
 
@@ -253,6 +448,7 @@ class PictureReceipt(unittest.TestCase):
             def get_role(self): return self.role
             def get_state_set(self): return SimpleNamespace(contains=lambda _: True)
             def get_name(self): return self.label
+            def get_description(self): return "原图" if self.role == Role.IMAGE else ""
 
         old, new, popup = Node("old"), Node("private note"), Node("popup", Role.DIALOG, 8)
         nodes = [old, new, popup]
@@ -260,12 +456,14 @@ class PictureReceipt(unittest.TestCase):
         def walk(node):
             self.assertIs(node, new)
             return iter([Node("已定位图片摘录原文。"), Node("/private path"),
-                         Node("图片区域（9, 17）至（26, 49），原图 32 × 64 像素"), Node("原图")])
+                         Node("图片区域（9, 17）至（26, 49），原图 32 × 64 像素"), Node("原图"), Node("private description", Role.IMAGE)])
         receipt = picture_accessible_snapshot(app, (old,), 42, walk, atspi, Path("/private path"))
         self.assertEqual(receipt["observed_new_accessibles"], 2)
         first, second = receipt["roots"]
         self.assertTrue(all(first["labels"].values()))
         self.assertEqual(first["image_count"], 1)
+        self.assertEqual(first["image_role_count"], 1)
+        self.assertEqual(first["image_description_matches"], 1)
         self.assertFalse(second["owner_matches"])
         self.assertNotIn("/private path", str(receipt))
 

@@ -174,14 +174,25 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
             row.put(value, right, row_h * 0.5);
             slots[i + 1] = row.image;
         }
-        // Link previews use the third, unbound slot for the host and the
+        // Links and multiline text use the third, unbound slot for the
         // original excerpt. The other slots remain independent button labels.
         if preview.actions[2].is_none() {
             let count = preview.actions.iter().flatten().count() as f32;
             let room = (pane_height - height - 40. - count * (row_h + 6.)).floor();
+            let pitch = (size * 1.3).round().max(font::ui_line_height(desc, size));
+            if matches!(
+                preview.actions[0],
+                Some((crate::backend::api::ClipboardAction::JoinLines, _))
+            ) {
+                // The header identifies the original. Spending a second
+                // line on a title can hide the entire snippet on short lists.
+                let limit = ((room - 4.) / pitch).floor().clamp(0., 10.) as usize;
+                let text = excerpt(&detail.body, desc, size, inner, limit);
+                slots[3] = font::render_ui_rows(&text, desc, size, scale, ui.item_ink, pitch);
+                return slots;
+            }
             let title = render(&detail.title, heading, inner, ui.panel_title_ink);
             let title_h = title.2 as f32 / scale;
-            let pitch = (size * 1.3).round().max(font::ui_line_height(desc, size));
             let limit = ((room - title_h - TEXT_GAP - 4.) / pitch)
                 .floor()
                 .clamp(0., 10.) as usize;
@@ -627,6 +638,55 @@ mod tests {
                     } else {
                         panel::Hit::Panel
                     }
+                );
+            }
+            // A short list still needs room to preview the source, even
+            // when both actions are present. Missing actions stay inert.
+            for indented in [false, true] {
+                use crate::backend::api::{
+                    ClipboardAction::{Dedent, JoinLines},
+                    ClipboardPreview,
+                };
+                let mut text = overlay.clone();
+                text.picker_detail = Some(PickerDetail {
+                    category: "Original text",
+                    title: String::new(),
+                    body: "  First\n    Second\n  Third".into(),
+                    caption: "25B".into(),
+                    clipboard: Some(Box::new(ClipboardPreview {
+                        id: 9,
+                        swatch: None,
+                        cleaned_link: None,
+                        actions: [
+                            Some((JoinLines, "3 lines → 1".into())),
+                            indented.then(|| (Dedent, "2 spaces".into())),
+                            None,
+                        ],
+                        shortcuts: [true; 3],
+                    })),
+                });
+                let sizes = rasterize(&text, viewport, scale)
+                    .map(|(_, w, h)| (w as f32 / scale, h as f32 / scale));
+                let view = Detail::layout(
+                    &layout,
+                    &text,
+                    &style,
+                    sizes,
+                    false,
+                    false,
+                    Default::default(),
+                );
+                assert!(view.positions[3].is_some());
+                assert_eq!(view.controls[5].is_some(), indented);
+                let desc = crate::config::CONFIG.load();
+                let size = font::ui_font_pixel_size(desc.system_ui_font());
+                assert!(sizes[3].1 >= 3. * size, "missing snippet at scale {scale}");
+                let hit = panel::HitGeometry::new(card, &layout, 3)
+                    .with_clipboard_buttons(view.clipboard_buttons);
+                let [x, y, w, h] = view.controls[4].as_ref().unwrap().rect;
+                assert_eq!(
+                    hit.hit_test((x + w * 0.5) as f64, (y + h * 0.5) as f64),
+                    panel::Hit::CopyClipboard(9, JoinLines)
                 );
             }
             let blank = Detail::layout(

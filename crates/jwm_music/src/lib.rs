@@ -586,9 +586,12 @@ impl Library {
         }
         preflight()?;
         // The temporary snapshot and staging tables are private to this
-        // connection. Walk and probe without keeping the main writer locked.
+        // connection. The prior table needs only its path key, so it can
+        // store identity directly in that B-tree rather than a second rowid
+        // table. Keep scan_seen layout unchanged for new track publication.
+        // Walk and probe without keeping the main writer locked.
         self.connection.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS scan_prior(path TEXT PRIMARY KEY, identity TEXT NOT NULL);
+            "CREATE TEMP TABLE IF NOT EXISTS scan_prior(path TEXT PRIMARY KEY, identity TEXT NOT NULL) WITHOUT ROWID;
              CREATE TEMP TABLE IF NOT EXISTS scan_seen(path TEXT PRIMARY KEY, identity TEXT NOT NULL,
                  title TEXT, artist TEXT, album TEXT, duration REAL);
              DELETE FROM scan_prior;
@@ -718,7 +721,7 @@ fn upgrade_search_update_trigger(transaction: &rusqlite::Transaction<'_>) -> rus
 // Both path sets are unique and contain only non-null paths copied from
 // tracks. Equal counts and an exact lookup of every current identity prove
 // equality in both directions without building EXCEPT temp trees under the
-// main writer lock. The caller holds its immediate transaction.
+// main writer lock. The caller holds its read or write transaction.
 fn scan_catalog_changed(connection: &Connection, root_id: i64) -> rusqlite::Result<bool> {
     connection.query_row(
         "SELECT

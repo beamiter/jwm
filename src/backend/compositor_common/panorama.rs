@@ -85,25 +85,6 @@ impl PanoramaView {
         }
     }
 
-    pub(crate) fn interpolate(self, destination: Self, amount: f64) -> Self {
-        let amount = amount.clamp(0.0, 1.0);
-        if amount <= 0.0 {
-            return self;
-        }
-        if amount >= 1.0 {
-            return destination;
-        }
-        let mut result = destination;
-        result.orientation = self
-            .orientation
-            .interpolate(destination.orientation, amount);
-        // Logarithmic lens motion crosses arcminute fields without a final jump.
-        result.fov = ((f64::from(self.fov).ln() * (1.0 - amount)
-            + f64::from(destination.fov).ln() * amount)
-            .exp()) as f32;
-        result
-    }
-
     pub(crate) fn zoom_at(&mut self, steps: f64, point: [f64; 2], size: [f64; 2]) -> bool {
         let Some(before) = self.ray(point, size) else {
             return false;
@@ -135,21 +116,31 @@ impl PanoramaView {
     }
 
     pub(crate) fn project(self, direction: [f64; 3], viewport: [f64; 2]) -> Option<[f64; 2]> {
+        self.projector(viewport)?(direction)
+    }
+
+    /// All anchors on one canvas share the same lens and orthonormal basis.
+    pub(crate) fn projector(
+        self,
+        viewport: [f64; 2],
+    ) -> Option<impl Fn([f64; 3]) -> Option<[f64; 2]>> {
         self.begin_drag([0.0, 0.0], viewport)?;
         let matrix = self.matrix().map(f64::from);
-        let camera: [f64; 3] = std::array::from_fn(|column| {
-            (0..3)
-                .map(|row| matrix[column * 3 + row] * direction[row])
-                .sum()
-        });
-        if camera.iter().any(|v| !v.is_finite()) || camera[2] <= 0.0 {
-            return None;
-        }
         let scale = viewport[1] / (2.0 * (f64::from(self.fov).to_radians() * 0.5).tan());
-        Some([
-            viewport[0] * 0.5 + camera[0] / camera[2] * scale,
-            viewport[1] * 0.5 + camera[1] / camera[2] * scale,
-        ])
+        Some(move |direction: [f64; 3]| {
+            let camera: [f64; 3] = std::array::from_fn(|column| {
+                (0..3)
+                    .map(|row| matrix[column * 3 + row] * direction[row])
+                    .sum()
+            });
+            if camera.iter().any(|v| !v.is_finite()) || camera[2] <= 0.0 {
+                return None;
+            }
+            Some([
+                viewport[0] * 0.5 + camera[0] / camera[2] * scale,
+                viewport[1] * 0.5 + camera[1] / camera[2] * scale,
+            ])
+        })
     }
 
     /// Positive wheel detents narrow the perspective lens. Bounded logarithmic
@@ -283,7 +274,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pointer_anchored_zoom_and_flights_keep_the_target_under_the_cursor() {
+    fn pointer_anchored_zoom_keeps_the_target_under_the_cursor() {
         let mut view = PanoramaView::default();
         let size = [1920.0, 1080.0];
         let point = [1300.0, 700.0];
@@ -291,19 +282,20 @@ mod tests {
         assert!(view.zoom_at(5.0, point, size));
         let after = view.ray(point, size).unwrap();
         assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-6));
-        let mut destination = view;
-        destination.focus_field(0.03);
-        destination.set_orientation(CelestialRotation::axis_angle([1.0, 0.3, 0.7], 3.0).unwrap());
+    }
+
+    #[test]
+    fn flight_rotation_stays_orthonormal_across_a_large_roll() {
+        let start = CelestialRotation::default();
+        let end = CelestialRotation::axis_angle([1.0, 0.3, 0.7], 3.0).unwrap();
         for i in 0..=100 {
-            let frame = view.interpolate(destination, i as f64 / 100.0);
-            let m = frame.matrix();
+            let m = start.interpolate(end, i as f64 / 100.0).matrix();
             for a in 0..3 {
                 for b in 0..3 {
                     let dot: f32 = (0..3).map(|r| m[a * 3 + r] * m[b * 3 + r]).sum();
                     assert!((dot - if a == b { 1.0 } else { 0.0 }).abs() < 1e-5);
                 }
             }
-            assert!(frame.fov_degrees() >= destination.fov_degrees());
         }
     }
 

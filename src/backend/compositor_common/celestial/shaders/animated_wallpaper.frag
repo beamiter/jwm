@@ -109,14 +109,22 @@ vec3 galaxy_background(vec2 pixel) {
     if (panorama_enabled != 0) {
         vec3 dx,dy;
         vec3 ray = panorama_ray(pixel,dx,dy);
-        vec3 color = cosmic_sky_background(ray,dx,dy,sky_enabled,celestial_body == 11);
+        // The catalogue mip footprint follows the sample grid. Locator
+        // radii and camera coordinates always use physical screen pixels.
+        vec2 step_px = motion_pass == 1 ? motion_rect.zw/motion_grid : vec2(1.0);
+        // A fully entered volume samples its own orbiting star field. Keep
+        // the catalogue view through the transition and on missing maps.
+        bool local_sky = celestial_body == 11 && cosmic_focus_target > 0 && nebula_blend >= 1.0 && sky_enabled;
+        vec3 color = local_sky ? vec3(0.0)
+            : cosmic_sky_background(ray,dx*step_px.x,dy*step_px.y,sky_enabled,celestial_body == 11);
         if (celestial_body == 11) {
             vec3 background = color;
             if (nebula_blend < 1.0) color = cosmic_deep_sky(ray,dx,dy,color);
             if (cosmic_focus_target > 0 && nebula_blend > 0.0) {
                 vec3 volume = cosmic_nebula_volume((pixel-resolution*0.5)/max(resolution.y,1.0),cosmic_focus_target-1,background);
                 color = mix(color,volume,nebula_blend);
-                color = cosmic_nebula_credit(pixel,resolution,cosmic_focus_target-1,color);
+                if (motion_pass == 0)
+                    color = cosmic_nebula_credit(pixel,resolution,cosmic_focus_target-1,color);
             }
         }
         return pow(max(color,vec3(0.0)),vec3(1.0/2.2));
@@ -193,26 +201,58 @@ float surface_grain(vec3 n, vec3 dx, vec3 dy) {
     return smoothstep(1.2, 4.0, surface_detail)
          * (coarse * 0.50 + middle * 0.32 + fine * 0.18);
 }
-vec3 atmosphere(vec2 p, float radius2) {
-    if (moon_material) return vec3(0.0);
-    vec3 limb = earth_normal(vec3(normalize(p), 0.0));
-    float mu = dot(limb, normalize(sun_direction));
-    float height = max(0.0, sqrt(radius2) - 1.0);
-    float lit = smoothstep(-0.105, 0.21, mu);
-    float sunset = exp(-200.0 * mu * mu);
-    vec3 rim = vec3(0.22, 0.51, 0.84) * lit + vec3(0.32, 0.13, 0.04) * sunset;
-    return rim * (0.82 * exp(-155.0 * height) + 0.18 * exp(-36.0 * height));
+// Keep longitude arbitrary but finite at an exact geographic pole.
+vec2 earth_uv(vec3 direction) {
+    float longitude = dot(direction.xz,direction.xz) > 1e-12
+        ? atan(direction.x, direction.z) : 0.0;
+    return vec2(0.5 + longitude/(2.0*PI),0.5 - asin(clamp(direction.y,-1.0,1.0))/PI);
 }
 
-float earth_cloud_density(vec3 n, vec3 dx, vec3 dy) {
-    vec2 uv = vec2(0.5 + atan(n.x, n.z)/(2.0*PI), 0.5 - asin(clamp(n.y,-1.0,1.0))/PI);
-    float density = textureGrad(cloud_map, uv, equirect_gradient(n, dx),
-                                equirect_gradient(n, dy)).r;
-    return pow(max(0.0, density), 1.15);
+// A thin illuminated limb above a broader, fainter layer of scattered light.
+// Far sky pixels skip all atmospheric work.
+vec3 atmosphere(vec2 p, float radius2) {
+    if (moon_material || radius2 >= 1.21) return vec3(0.0);
+    vec3 limb = earth_normal(vec3(normalize(p),0.0));
+    float mu = dot(limb,normalize(sun_direction));
+    float altitude = max(0.0,sqrt(radius2)-1.0);
+    float fade = 1.0-smoothstep(0.065,0.10,altitude);
+    float sunlit = smoothstep(-0.12,0.22,mu);
+    vec3 blue = vec3(0.10,0.37,0.68)*exp(-altitude*210.0)
+              + vec3(0.01,0.055,0.15)*exp(-altitude*45.0);
+    float sunset = exp(-mu*mu*135.0);
+    return fade * (blue*(0.018+0.982*sunlit)
+        + vec3(0.23,0.074,0.016)*sunset*exp(-altitude*168.0));
+}
+
+// Same 1.0022 Earth radii as the perspective solar-system close-up. The
+// historical mask is a single shell, with no inferred weather or wind.
+float cloud_opacity(vec3 q, vec3 dx, vec3 dy) {
+    float mask = textureGrad(cloud_map,earth_uv(q),
+        equirect_gradient(q,dx),equirect_gradient(q,dy)).r;
+    return smoothstep(0.025,0.955,mask);
 }
 
 void main() {
     vec2 pixel = gl_FragCoord.xy - canvas_origin;
+    if (motion_pass == 2) {
+        // Unit zero is free on the sky. Clamp to the initialized subregion
+        // so a portrait or shared clip never reads another output's pixels.
+        vec2 pos = (gl_FragCoord.xy-motion_rect.xy)*motion_grid/motion_rect.zw;
+        pos = clamp(pos,vec2(0.5),motion_grid-0.5);
+        vec3 rgb = textureLod(earth_map,pos/vec2(textureSize(earth_map,0)),0.0).rgb;
+        if (cosmic_focus_target > 0 && nebula_blend > 0.0 && deep_sky_mapped) {
+            int i = cosmic_focus_target-1;
+            float height = DEEP_SKY_CREDIT_RECT[i].w*float(textureSize(deep_sky_map,0).y);
+            if (pixel.y >= 12.0 && pixel.y <= height+12.0) {
+                vec3 linear = cosmic_nebula_credit(pixel,resolution,i,pow(rgb,vec3(2.2)));
+                rgb = pow(linear,vec3(1.0/2.2));
+            }
+        }
+        frag_color = vec4(rgb,1.0);
+        return;
+    }
+    if (motion_pass == 1)
+        pixel = motion_rect.xy + gl_FragCoord.xy*motion_rect.zw/motion_grid - canvas_origin;
     int body = celestial_body == 0 ? (moon_material ? 9 : 3) : celestial_body - 1;
     vec2 p = (pixel - resolution * 0.5) / max(sphere_radius, 1.0);
     float radius2 = dot(p, p);
@@ -245,8 +285,7 @@ void main() {
     if (radius2 > 1.0) n.xy *= inversesqrt(radius2);
     // Orientation changes the view; Earth sunlight remains in geographic space.
     vec3 earth_n = earth_normal(n);
-    vec2 uv = vec2(0.5 + atan(earth_n.x, earth_n.z)/(2.0*PI),
-                   0.5 - asin(clamp(earth_n.y, -1.0, 1.0))/PI);
+    vec2 uv = earth_uv(earth_n);
     float inverse_radius = 1.0/max(sphere_radius,1.0);
     // Bound the tangent differential by one pixel's curved-surface footprint.
     float normal_z = max(n.z,sqrt(inverse_radius));
@@ -293,53 +332,52 @@ void main() {
     float shadow = 0.0;
     if (clouds_enabled && light > 0.0) {
         vec3 dx = normal_dx, dy = normal_dy;
-        vec3 sample_n = earth_shadow_lookup(earth_n, sun, dx, dy);
-        shadow = earth_cloud_density(sample_n, dx, dy);
+        vec3 q = earth_shadow_lookup(earth_n, sun, dx, dy);
+        shadow = cloud_opacity(q, dx, dy);
     }
-    float water = smoothstep(0.015, 0.09, surface.b - max(surface.r, surface.g));
-    albedo *= 1.0 + mix(0.050, 0.012, water) * grain;
-    // Restrained blue water reflectance keeps the supplied near-black ocean
-    // map readable under daylight without lifting the whole night hemisphere.
-    albedo = mix(albedo, max(albedo, vec3(0.003,0.023,0.11)), water);
-    // Separate direct sunlight from diffuse skylight: never gate the whole
-    // surface with a narrow day/night mask. light == 0 stays the geometric
-    // terminator; direct irradiance is zero throughout the night hemisphere.
-    // A compact, artistic scattering approximation, not radiative transfer.
-    // sin(-6 degrees) anchors the faint civil-twilight end of diffuse light.
-    float daylight = smoothstep(-0.104528, 0.35, light);
-    float grazing = 1.0 - smoothstep(0.0, 0.25, mu);
-    vec3 direct_tint = mix(vec3(1.0), vec3(1.0,0.78,0.58), grazing);
-    vec3 sky_tint = mix(vec3(0.52,0.68,1.0), vec3(1.0), daylight);
-    vec3 irradiance = vec3(0.0020) + 0.86*mu*direct_tint*(1.0-0.63*shadow)
-                    + 0.15872*daylight*sky_tint;
-    vec3 color_linear = albedo * irradiance;
-    // Ocean classification from the bundled colour map, no added imagery.
-    float ocean = water * (1.0-0.94*shadow);
-    vec3 view_world = view_to_body * vec3(0.0, 0.0, 1.0);
-    float footprint = max(length(normal_dx), length(normal_dy));
-    float glint = earth_ocean_reflection(earth_n, sun, view_world, footprint);
-    // Compress the specular peak before the desktop globe's gamma transfer.
-    color_linear += vec3(0.96,0.94,0.88) * (glint/(1.0+glint)) * ocean;
+    // The Blue Marble water mask is an approximation based on ocean chroma.
+    float water = smoothstep(0.008,0.075,surface.b-max(surface.r,surface.g)*0.90);
+    water *= 1.0-smoothstep(0.5,1.35,surface.r+surface.g+surface.b);
+    albedo *= 1.0 + mix(0.050,0.012,water)*grain;
+    albedo = mix(albedo,max(albedo,vec3(0.005,0.038,0.092)),water*0.93);
+
+    // Direct sunlight ends at the geometric terminator. Skylight fades out
+    // at civil twilight. Only the direct component receives the projected shadow.
+    float daylight = smoothstep(-0.104528,0.32,light);
+    float grazing = 1.0-smoothstep(0.0,0.26,mu);
+    vec3 direct_tint = mix(vec3(1.0),vec3(1.0,0.66,0.39),grazing);
+    vec3 sky_tint = mix(vec3(0.32,0.51,1.0),vec3(0.87,0.94,1.0),daylight);
+    vec3 irradiance = vec3(0.0018,0.003,0.006)
+        + 0.94*mu*direct_tint*(1.0-0.65*shadow) + 0.14*daylight*sky_tint;
+    vec3 color_linear = albedo*irradiance;
+    if (clouds_enabled && light < -0.018) {
+        color_linear += earth_mapped_lights(uv,uv_dx,uv_dy,light,view_cos);
+    }
+    float footprint = max(length(normal_dx),length(normal_dy));
+    float glint = earth_ocean_reflection(earth_n,sun,view_to_body[2],footprint);
+    // Compress the GGX peak before the globe's gamma transfer.
+    color_linear += vec3(0.96,0.94,0.88) * direct_tint * glint/(1.0+glint)
+                  * water*(1.0-0.96*shadow);
+
     if (clouds_enabled) {
-        color_linear += earth_night_emission(uv, uv_dx, uv_dy, light, view_cos);
-        // Orthographic camera rays have constant XY. Intersect the upper deck
-        // independently of the ground, including its own tangent footprint.
-        float z = sqrt(n.z * n.z + CLOUD_HEIGHT2);
-        float dz = -inverse_radius / max(z, sqrt(inverse_radius));
-        vec3 cn = earth_normal(vec3(n.xy, z)) / EARTH_CLOUD_RADIUS;
-        vec3 dx = earth_normal(vec3(inverse_radius, 0.0, n.x*dz)) / EARTH_CLOUD_RADIUS;
-        vec3 dy = earth_normal(vec3(0.0, inverse_radius, n.y*dz)) / EARTH_CLOUD_RADIUS;
-        float cloud = earth_cloud_density(cn, dx, dy);
-        color_linear = mix(color_linear, earth_cloud_light(dot(cn, sun)), cloud * 0.84);
+        // The orthographic camera sees the front of the elevated shell, not
+        // the surface UV. The two intersections separate towards the limb.
+        float z = sqrt(max(0.0,EARTH_CLOUD_RADIUS*EARTH_CLOUD_RADIUS-min(radius2,1.0)));
+        vec3 cn = earth_normal(vec3(n.xy,z))/EARTH_CLOUD_RADIUS;
+        float step_size = inverse_radius/EARTH_CLOUD_RADIUS;
+        float dz = max(z,sqrt(inverse_radius));
+        vec3 dx = earth_normal(vec3(1.0,0.0,-n.x/dz))*step_size;
+        vec3 dy = earth_normal(vec3(0.0,1.0,-n.y/dz))*step_size;
+        float cloud = cloud_opacity(cn,dx,dy);
+        color_linear = mix(color_linear,earth_cloud_light(dot(cn,sun)),cloud*0.94);
     }
-    // Short paths preserve surface detail. At grazing angles more blue light
-    // scatters into the view, with a narrow amber band near the terminator.
-    float rim = pow(1.0-view_cos, 5.0);
-    float haze = (0.06 + 0.22*pow(1.0-view_cos, 2.0))*daylight;
-    color_linear = mix(color_linear, vec3(0.035,0.11,0.19)*irradiance, haze);
-    float sunset = exp(-180.0 * light * light);
-    color_linear += vec3(0.043,0.22,0.58) * rim * smoothstep(-0.105, 0.21, light);
-    color_linear += vec3(0.11,0.026,0.005) * sunset * rim;
+
+    float rim = 1.0-view_cos;
+    float haze = (0.04+0.42*rim*rim)*daylight;
+    color_linear = mix(color_linear,vec3(0.038,0.145,0.34)*irradiance,haze);
+    float sunset = exp(-light*light*128.0);
+    vec3 scatter = vec3(0.022,0.19,0.51)*smoothstep(-0.09,0.32,light);
+    color_linear += (scatter+vec3(0.19,0.048,0.009)*sunset)*pow(rim,6.0);
     vec3 color = pow(max(color_linear, vec3(0.0)), vec3(1.0/2.2));
     if (coverage < 1.0) {
         vec3 sky = background + atmosphere(p, radius2);

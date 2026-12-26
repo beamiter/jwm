@@ -32,8 +32,9 @@ Both presentations retain finite map resolution and enlarged display bodies.
 Changing appearance does not turn a processed mosaic into a calibrated albedo,
 elevation, atmospheric, or live-observation product. If an image is unavailable,
 scientific mode uses an explicitly simplified material rather than assigning
-another world's geography to that body. Without a sky atlas it uses a plain
-background. User-provided images retain their own provenance; the catalogue's
+another world's geography to that body. Without a sky atlas it omits the
+catalogue stars and figures. The Milky Way model remains visible.
+User-provided images retain their own provenance. The catalogue's
 image credits describe the installed defaults.
 
 ## Reference facts in the catalogue
@@ -236,7 +237,7 @@ clamping. They do not claim a terrain, weather or photometric validation.
 | Body or scene | Installed scientific source | Interpretation and remaining limits |
 | --- | --- | --- |
 | Mercury | [MESSENGER PIA16298](https://science.nasa.gov/photojournal/a-world-view/) | Monochrome observed surface mosaic; inherited illumination, seams and small polar no-data regions; not calibrated albedo or true colour |
-| Earth | [Blue Marble Next Generation](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/) | October 2004 surface, 2002 MODIS clouds and [2016 Black Marble night lights](../assets/astronomy/README.md#earth-night-lights) from independent historical composites |
+| Earth | [Blue Marble Next Generation](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/) | October 2004 historical surface composite; the cloud layer is a separate historical composite, not current weather |
 | Moon | [NASA SVS CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/) | Processed 2025 LROC/LOLA colour visualization; lower-resolution polar coverage; no elevation mesh |
 | Mars | [NASA Viking/USGS texture](https://science.nasa.gov/3d-resources/mars/) | Historical processed global surface mosaic, retained at native resolution; colours and added lighting are not calibrated radiance |
 | Jupiter | [Cassini PIA07782](https://www.jpl.nasa.gov/images/pia07782-cassinis-best-maps-of-jupiter-cylindrical-map/) | Clouds observed in December 2000; a near-visible reconstruction from two filters; historical storm positions |
@@ -301,17 +302,18 @@ optical depth. These reproduce the kinds of translucent rings and shadows in
 [Cassini imagery](https://science.nasa.gov/photojournal/rings-and-shadows/),
 without reconstructing individual particles or measured ring photometry.
 
-Both Earth views place the clouds on a sphere at 1.0022 Earth radii
-(about 14 km above the surface). This representative height lets the Sun
-illuminate the cloud tops briefly after local sunset. The view ray and
-the ray toward the Sun hit this shell at different points, producing
-parallax and shadows. The ground emits warm light from the grayscale
-VIIRS map as the Sun sinks below the horizon. Cloud cover attenuates it.
-Height, light colour and brightness are visual models. A blue-colour mask
-inferred from the surface image limits GGX ocean reflection.
+Earth's historical cloud image is placed on a separate shell with approximate
+shadows. A blue-colour mask inferred from the surface image limits GGX ocean
+reflection; neither the mask nor its roughness is a measured surface product.
+Both Earth views use a shell radius of 1.0022 times the globe radius
+for the cloud image. The single height is a display approximation. The
+[2016 Black Marble grayscale composite](../assets/astronomy/README.md#earth-at-night)
+provides the geographic light pattern. Its emission fades in as the solar
+elevation descends from approximately −1° to −12°. Dense clouds reduce
+the visible light. Warm colours and brightness are artistic choices.
 
-In Solar System, the nearest visible atmosphere uses at most six integration
-samples with altitude-dependent density and solar occlusion. Its colours, density and
+The nearest visible atmosphere in Solar System uses at most six integration samples with
+altitude-dependent density and solar occlusion. Its colours, density and
 scattering weights are chosen for display, not fitted spectral radiance,
 multiple scattering or current weather. These layers run in Scientific
 presentation as well; installed observed maps continue to take priority over
@@ -345,21 +347,47 @@ their longitude at a selected date is not a current observation. Gallery
 dragging is a camera/presentation action, not a change to the body's physical
 rotation or the time driving Earth and Moon illumination.
 
-The catalogue atlas provides a full surrounding sky with recognizable stellar
-patterns. Conventional constellation stick figures are not official IAU
-constellation boundaries. The Milky Way scene places twelve observed telescope
-fields at published directions and approximate distances, with the source image
-north angles and angular extents. Both modes use those observations for source
-field geometry and broad colour references. Gas morphology, volumetric depth, turbulence, emission and dust
-absorption are independent three-dimensional visual models. The
-interactive close-up camera orbits and dollies through that 3D field. These
-internal structures and the schematic Milky Way disc are visual models, not
-measured tomography. Other scenes retain their existing 3D sphere/ring geometry.
-The distant star catalogue still has no per-star distance or parallax. This is
-not a measured reconstruction of the whole Milky Way or a prediction of the changing sky above a user's horizon.
-See [observed field sources](celestial-explorer.md#sky-catalogue-and-nebulae).
+## Milky Way geometry
 
-Sources, image provenance and regression references were checked on
-2026-10-17. Any future replacement map, expanded epoch interval or stronger
+The star atlas records directions on a distant sphere. It supplies no
+per-star distances or parallax. Both presentation modes use an analytic
+approximation to integrate light along each line of sight through a thin
+blue disc and a thicker, warmer disc. Each has a Gaussian density profile.
+The model adds a central bulge and extra light in the directions of spiral
+arms. Dark lanes in the atlas dim that light. Colours and brightness are
+display choices, independent of the observer's location and local horizon.
+
+The wide view adds two local layers of modelled light and dust. During a
+drag, the renderer intersects each viewing ray with two spheres from a
+moving eye. This gives the two layers different apparent speeds. The
+effect fades at narrow fields of view. The catalogue stars, constellation
+lines, labels and locator rings keep their sky directions. No distances
+are assigned to individual catalogue stars.
+
+Constellation searches start with celestial north up and increasing right
+ascension to the left. [D3-Celestial](../assets/astronomy/README.md#constellation-labels)
+supplies the label positions and initial framing. The lines come from the
+[NASA star atlas](../assets/astronomy/README.md#full-sky-star-and-constellation-atlas).
+Neither the labels nor the lines define official IAU constellation boundaries.
+
+For the [twelve telescope fields](celestial-explorer.md#sky-catalogue-and-nebulae),
+the published J2000 coordinates, angular extents and image north angles set
+the framing. A field can cover only part of the named object. Approximate
+distances set the physical scale. Both presentation modes use broad colour
+samples from the source images. In close-ups, modelled dust absorbs more
+blue light than red. Gas depth, turbulent filaments and embedded lights
+are illustrative. The lights have no catalogue identifiers. Views from
+the side or rear show the model beyond what the observations can establish.
+
+In close-ups the camera orbits the centre of the model. A small lateral
+offset changes the ray origin and direction together to keep the plane
+through the centre fixed. The baseline decreases inside the gas. In
+nebulae, the model approximates illumination from a stellar group with a
+softened inverse-square falloff. The distant panorama turns with the
+orbit using the field's image orientation. It provides visual context and
+cannot predict the view of the stars from inside that nebula.
+
+Solar System sources, image provenance and regression references were checked
+on 2026-10-17. Any future replacement map, expanded epoch interval or stronger
 accuracy claim should update its source record and independent validation
 together with the implementation.

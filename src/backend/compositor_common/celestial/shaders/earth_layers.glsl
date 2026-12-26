@@ -1,5 +1,5 @@
-// Both projections use the same body-fixed observations. The R/G channels
-// store cloud density and VIIRS night intensity. The maps are historical
+// Both projections use the same body-fixed observations. The R/A channels
+// store cloud density and inverted VIIRS night intensity. The maps are historical
 // composites, so neither the spectral colours nor the weather are live.
 const float EARTH_CLOUD_RADIUS = 1.0022; // representative high deck, ~14 km
 const float CLOUD_HEIGHT2 = EARTH_CLOUD_RADIUS * EARTH_CLOUD_RADIUS - 1.0;
@@ -10,10 +10,11 @@ const float CLOUD_HEIGHT2 = EARTH_CLOUD_RADIUS * EARTH_CLOUD_RADIUS - 1.0;
 vec3 earth_shadow_lookup(vec3 n, vec3 sun, inout vec3 dx, inout vec3 dy) {
     float mu = dot(n, sun);
     float b = sqrt(mu * mu + CLOUD_HEIGHT2);
-    float slope = mu / b - 1.0;
+    float distance = CLOUD_HEIGHT2 / (b + mu);
+    float slope = -distance / b;
     dx = (dx + sun * (slope * dot(dx, sun))) / EARTH_CLOUD_RADIUS;
     dy = (dy + sun * (slope * dot(dy, sun))) / EARTH_CLOUD_RADIUS;
-    return (n + sun * (b - mu)) / EARTH_CLOUD_RADIUS;
+    return (n + sun * distance) / EARTH_CLOUD_RADIUS;
 }
 
 // A cloud can see the Sun below the ground horizon. Warm the last light
@@ -29,18 +30,15 @@ vec3 earth_cloud_light(float mu) {
 
 // This lookup always uses ground coordinates. A second, wider mip footprint
 // gives a faint light spill without a screen-space blur or another render pass.
-vec3 earth_night_emission(vec2 uv, vec2 dx, vec2 dy, float mu, float view_cos) {
-    if (mu >= -0.02) return vec3(0.0);
-    float night = 1.0 - smoothstep(-0.23, -0.02, mu);
-    float signal = textureGrad(cloud_map, uv, dx, dy).g;
+vec3 earth_mapped_lights(vec2 uv, vec2 dx, vec2 dy, float mu, float view_cos) {
+    float inverse_lights = textureGrad(cloud_map, uv, dx, dy).a;
     vec2 size = vec2(textureSize(cloud_map, 0));
     float footprint = max(length(dx * size), length(dy * size));
-    float spill = textureLod(cloud_map, uv, max(2.4, 1.35 + log2(max(footprint, 1.0)))).g;
-    // Suppress the low JPEG pedestal. Tint is a display model, not spectral data.
-    float core = signal * smoothstep(0.009, 0.047, signal);
-    vec3 warm = mix(vec3(1.0, 0.44, 0.115), vec3(1.0, 0.77, 0.43), core);
-    vec3 light = warm * core * 1.12 + vec3(0.42, 0.13, 0.024) * max(0.0, spill - 0.009);
-    return light * night * smoothstep(0.0, 0.32, view_cos);
+    float lod = max(2.4, 1.35 + log2(max(footprint, 1.0)));
+    float spill = max(0.0, 1.0 - textureLod(cloud_map, uv, lod).a - 0.009);
+    float fade = (1.0 - smoothstep(-0.208, -0.018, mu)) * smoothstep(0.0, 0.32, view_cos);
+    return earth_night_emission(inverse_lights, mu, view_cos)
+         + vec3(0.42, 0.13, 0.024) * spill * fade;
 }
 
 // GGX water reflection with Schlick Fresnel and Smith masking.

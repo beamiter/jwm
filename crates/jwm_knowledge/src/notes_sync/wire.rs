@@ -51,6 +51,15 @@ pub(super) fn supported_note(path: &Path) -> bool {
     })
 }
 
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub(super) fn valid_leaf(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_PATH_BYTES
+        && !name.starts_with('.')
+        && !name.contains(['/', '\0'])
+        && supported_note(Path::new(name))
+}
+
 fn valid_path(path: &str) -> bool {
     let mut count = 0;
     for part in path.split('/') {

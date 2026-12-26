@@ -72,6 +72,15 @@ pub enum HitTarget {
     Background { output: Option<OutputId> },
 }
 
+/// The renderer may continue a deliberate throw, but must stop on a lost
+/// grab. Only the WM knows whether release was a click over the whole path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstronomyDragEnd {
+    Click,
+    Release,
+    Cancel,
+}
+
 /// A rectangle in the compositor's global physical-pixel coordinate space.
 ///
 /// Bars use this for Dock slots and hover anchors.  Keeping the coordinate
@@ -1565,6 +1574,8 @@ pub enum ClipboardAction {
     Color(ColorFormat),
     CleanLink,
     Host,
+    JoinLines,
+    Dedent,
 }
 
 impl ClipboardAction {
@@ -1573,6 +1584,8 @@ impl ClipboardAction {
             Self::Color(f) => f.name(),
             Self::CleanLink => "Clean link",
             Self::Host => "Host",
+            Self::JoinLines => "Join lines",
+            Self::Dedent => "Dedent",
         }
     }
 }
@@ -4267,15 +4280,17 @@ pub trait CompositorControl: Send {
     }
 
     /// Retain the current globe pose, retire the gesture, and resume its clock.
-    /// Only a natural left release within the whole gesture's click slop may
-    /// activate a pressed deep-sky target; cancellation must pass false.
-    fn compositor_astronomy_end_drag(&mut self, _activate_click: bool) {}
+    /// Cancellation must neither activate a target nor launch a glide.
+    fn compositor_astronomy_end_drag(&mut self, _end: AstronomyDragEnd) {}
 
     /// Zoom the Earth/Moon under the event point, or change the sky field of
     /// view when the event hits empty panorama. Positive wheel steps zoom in.
     fn compositor_astronomy_zoom(&mut self, _root_x: f64, _root_y: f64, _steps: f64) -> bool {
         false
     }
+
+    /// Centre a session-only destination when the chosen Galaxy scene is ready.
+    fn compositor_astronomy_locate(&mut self, _connector: Option<&str>, _choice: &str) {}
 
     /// Restore the celestial view under the pointer without changing other outputs.
     fn compositor_astronomy_reset(&mut self, _root_x: f64, _root_y: f64) -> bool {

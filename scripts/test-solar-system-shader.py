@@ -19,6 +19,7 @@ parser.add_argument('--asset-dir',type=Path,default=Path(os.environ.get('SOLAR_A
 parser.add_argument('--output',type=Path,default=Path(os.environ.get('SOLAR_TEST_OUTPUT','/tmp/jwm-solar-preview')))
 parser.add_argument('--width',type=int,default=int(os.environ.get('PREVIEW_WIDTH',960)))
 parser.add_argument('--height',type=int,default=int(os.environ.get('PREVIEW_HEIGHT',540)))
+parser.add_argument('--bench-culling',action='store_true',help='time nine paired draws per diagnostic view with and without ray culling')
 args=parser.parse_args()
 assert args.width>0 and args.height>0,'preview dimensions must be positive'
 PROFILE=args.profile; QUICK=PROFILE!='full'
@@ -26,6 +27,8 @@ ASSET_DIR=args.asset_dir
 ROOT=args.output; ROOT.mkdir(parents=True,exist_ok=True)
 SOURCE=Path(os.environ.get('SOLAR_SHADER',str(REPO/'src/backend/compositor_common/celestial/shaders/solar_system.frag')))
 BENCH_ONLY=bool(os.environ.get('SOLAR_BENCH_ONLY'))
+if args.bench_culling and (PROFILE=='preview' or BENCH_ONLY):
+ parser.error('--bench-culling requires the smoke or full diagnostic profile')
 if QUICK and any(os.environ.get(key) for key in ('SOLAR_BENCH_ONLY','SOLAR_VIDEO','SOLAR_SPIN_VIDEO')):
  parser.error('smoke/preview profiles cannot be combined with benchmark or video modes')
 if PROFILE!='preview' and not BENCH_ONLY and (args.width<96 or args.height<54):
@@ -161,6 +164,8 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
  planet_files={'mercury':'mercury-nasa-messenger.jpg','venus':'venus-nasa-clouds.jpg','mars':'mars-nasa-viking.jpg','jupiter':'jupiter-nasa-cassini.jpg','saturn':'saturn-nasa-cassini.jpg','uranus':'uranus-nasa-voyager.jpg','neptune':'neptune-nasa-voyager.jpg'}
  material_files={'earth':'earth-nasa-october.jpg','cloud':'earth-nasa-clouds.jpg','sky':sky_filename,**planet_files}
  material_units={key:i for i,key in enumerate(material_files)}
+ night_path=ASSET_DIR/NIGHT_MAP
+ night_enabled=night_path.is_file() and not os.environ.get('SOLAR_NO_NIGHT')
  material_enabled={'earth':earth_enabled}
  for unit,key,filename in [(i,key,filename) for i,(key,filename) in enumerate(material_files.items()) if i]:
   tex=U();gl('glGenTextures',None,[I,C.POINTER(U)])(1,C.byref(tex))
@@ -169,17 +174,14 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
   path=ASSET_DIR/filename
   enabled=path.is_file() and not os.environ.get('SOLAR_NO_'+key.upper())
   if key=='cloud':
-   night=ASSET_DIR/NIGHT_MAP
-   night_enabled=night.is_file() and not os.environ.get('SOLAR_NO_NIGHT')
-   cloud_path=path if enabled else None
-   atlas=texture=earth_layers(cloud_path,night if night_enabled else None)
+   texture=earth_layers(path if enabled else None,night_path if night_enabled else None)
    enabled=enabled or night_enabled
   else:
    texture=Image.open(path).convert('RGBA') if enabled else Image.new('RGBA',(1,1),(0,0,0,255))
+  material_enabled[key]=enabled
   data=C.create_string_buffer(texture.tobytes())
   gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,texture.width,texture.height,0,0x1908,0x1401,data)
   gl('glGenerateMipmap',None,[U])(0x0DE1);param(0x0DE1,0x2801,0x2703)
-  material_enabled[key]=enabled
   unif1i(loc(prog,(key+'_map').encode()),unit);unif1i(loc(prog,(key+'_enabled').encode()),int(enabled))
  gl('glActiveTexture',None,[U])(0x84C0)
 
@@ -231,8 +233,9 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
     for key,count in [('body_centers',9),('ellipse_centers',8),('ellipse_u',8),('ellipse_v',8),('body_axes',9)]:
      for i in range(count):unif3(loc(program,f'{key}[{i}]'.encode()),*values[offset+i*3:offset+i*3+3])
      offset+=count*3
-   for key,enabled in material_enabled.items():
+   for key,filename in material_files.items():
     unif1i(loc(program,(key+'_map').encode()),material_units[key])
+    enabled=material_enabled[key]
     unif1i(loc(program,(key+'_enabled').encode()),int(enabled))
    unif3(loc(program,b'camera_eye'),*values[:3])
    for i,phase in enumerate(values[3:11]):unif1f(loc(program,f'orbit_phase[{i}]'.encode()),phase)
@@ -284,23 +287,6 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
    im=Image.frombytes('RGBA',(W,H),bytes(buf)).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
    assert im.getchannel('A').getextrema()==(255,255)
    im.save(ROOT/f'{kind}-{name}.png')
-   if name=='earth-night' and earth_enabled and night_enabled:
-    # Remove just the VIIRS channel. The same camera and clouds must now
-    # produce a darker globe with an identical sky, including on GLES.
-    def replace_layers(image):
-     gl('glActiveTexture',None,[U])(0x84C0+material_units['cloud'])
-     data=C.create_string_buffer(image.tobytes())
-     gl('glTexSubImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0,0,*image.size,0x1908,0x1401,data)
-     gl('glGenerateMipmap',None,[U])(0x0DE1)
-     gl('glActiveTexture',None,[U])(0x84C0)
-    replace_layers(earth_layers(cloud_path,None))
-    gl('glDrawArrays',None,[U,I,I])(4,0,3)
-    gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,W,H,0x1908,0x1401,buf)
-    control=Image.frombytes('RGBA',(W,H),bytes(buf)).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-    gain=ImageChops.subtract(im.convert('RGB'),control.convert('RGB'))
-    assert gain.getextrema()[0][1]>20,'no emission on night hemisphere'
-    assert not gain.crop((0,0,W//10,H//10)).getbbox(),'night emission reached sky'
-    replace_layers(atlas)
    exploration_values.append((name,values))
    print(f'{kind}: {name}',flush=True)
   for name in ([] if QUICK else ['mercury','earth','mars','jupiter','saturn','uranus','neptune']):
@@ -359,6 +345,36 @@ for es in ((False,True) if args.api=='both' else (args.api=='gles300',)):
    ok=I();gl('glGetProgramiv',None,[U,U,C.POINTER(I)])(program,0x8B82,C.byref(ok));assert ok.value
    gl('glUseProgram',None,[U])(program)
    return program
+
+  # Re-render each camera with every body admitted. This exercises the full
+  # silhouette classifier and atmospheric integration, including subpixel
+  # samples outside the solid surface and light beyond the ringed planet.
+  if 'bool body_candidate(' in source:
+   start=source.index('{',source.index('bool body_candidate('))+1
+   unculled=diagnostic_program(source[:start]+'return true;'+source[start:])
+   for name,values in exploration_values:
+    exploration_uniforms(unculled,values)
+    gl('glDrawArrays',None,[U,I,I])(4,0,3)
+    pixels=(C.c_ubyte*(W*H*4))();gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,W,H,0x1908,0x1401,pixels)
+    assert gl('glGetError',U,[])()==0,(name,'GL error rendering unculled reference')
+    with Image.open(ROOT/f'{kind}-{name}.png') as frame:
+     assert frame.transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes()==bytes(pixels),(name,'solar culling changed the frame')
+    if args.bench_culling:
+     # Warm both programs and alternate which goes first. Synchronize outside
+     # readback, uploads and context setup. Performance is reported, never gated.
+     times={prog:[],unculled:[]}
+     use=gl('glUseProgram',None,[U])
+     draw=gl('glDrawArrays',None,[U,I,I])
+     use(prog);exploration_uniforms(prog,values)
+     for index in range(10):
+      for program in ((prog,unculled) if index%2 else (unculled,prog)):
+       use(program);finish()
+       t=time.perf_counter();draw(4,0,3);finish()
+       if index: times[program].append((time.perf_counter()-t)*1000)
+     results[kind].setdefault('median_draw_ms',{})[name]={
+      'all_bodies':statistics.median(times[unculled]),'culled':statistics.median(times[prog])}
+     use(unculled)
+   results[kind]['unculled_reference_frames']=len(exploration_values)
 
   # CPU hit tests and the actual GLSL ray/sphere/ring functions must agree for
   # the complete 360-degree camera, close-up tracking, lens and polar poses.
@@ -481,6 +497,31 @@ void main(){
   occultation[1].transpose(Image.Transpose.FLIP_TOP_BOTTOM).save(ROOT/f'{kind}-foreground-occultation.png')
   results[kind]['foreground_solar_occultation']=True
 
+  # Move the focused Earth and camera together across the Sun. Override
+  # only the packed alpha lookup, preserving actual clouds and mip levels.
+  if earth_enabled and night_enabled and 'earth_night_emission(' in source:
+   fixture[30]=3
+   gl('glActiveTexture',None,[U])(0x84C0+material_units['cloud'])
+   for side,center_z in (('night',4.),('day',-8.)):
+    fixture[40:43]=[0.,0.,center_z]
+    fixture[:3]=[0.,0.,center_z+4.]
+    exploration_uniforms(prog,fixture)
+    frames=[]
+    for alpha in (1,0x1906): # GL_ONE, then restore GL_ALPHA
+     param(0x0DE1,0x8E45,alpha) # GL_TEXTURE_SWIZZLE_A
+     gl('glDrawArrays',None,[U,I,I])(4,0,3)
+     gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,W,H,0x1908,0x1401,pixels)
+     assert gl('glGetError',U,[])()==0,'Earth night texture control'
+     frames.append(Image.frombytes('RGBA',(W,H),bytes(pixels)).convert('RGB'))
+    delta=ImageChops.difference(*frames)
+    if side=='day':
+     assert delta.getbbox() is None,'night lights changed the illuminated hemisphere'
+    else:
+     peak=delta.getextrema()[0][1]
+     assert peak>5,('night hemisphere missing Earth lights',peak)
+     results[kind]['earth_night_peak_delta']=peak
+   gl('glActiveTexture',None,[U])(0x84C0)
+
   # Keep albedo and cloud density fixed while exercising the actual normals,
   # illumination, atmospheric shell and shadows. Rotating body-fixed clouds is
   # intentional; it must not make this world-lighting control a moving material.
@@ -540,7 +581,7 @@ void main(){
   unif2(loc(atlas,b'resolution'),W,H)
   for key,unit in material_units.items():
    unif1i(loc(atlas,(key+'_map').encode()),unit)
-   enabled=(ASSET_DIR/material_files[key]).is_file() and not os.environ.get('SOLAR_NO_'+key.upper())
+   enabled=material_enabled[key]
    unif1i(loc(atlas,(key+'_enabled').encode()),int(enabled))
   gl('glDrawArrays',None,[U,I,I])(4,0,3)
   buf=(C.c_ubyte*(W*H*4))();gl('glReadPixels',None,[I,I,I,I,U,U,P])(0,0,W,H,0x1908,0x1401,buf)
@@ -627,7 +668,8 @@ for kind in results:
  if args.api=='both':results[kind]['gl_gles_max_channel_difference']=max_channel_difference
  results[kind]['expanded_shader_sha256']=hashlib.sha256(source.encode()).hexdigest()
  results[kind]['source_sha256']={**shader_hashes,**geometry_hashes}
- results[kind]['texture_sha256']={filename:hashlib.sha256((ASSET_DIR/filename).read_bytes()).hexdigest() for key,filename in {**material_files,'night':NIGHT_MAP}.items() if (ASSET_DIR/filename).is_file() and not os.environ.get('SOLAR_NO_'+key.upper())}
+ results[kind]['texture_sha256']={filename:hashlib.sha256((ASSET_DIR/filename).read_bytes()).hexdigest() for key,filename in material_files.items() if (ASSET_DIR/filename).is_file() and not os.environ.get('SOLAR_NO_'+key.upper())}
+ if night_enabled:results[kind]['texture_sha256'][night_path.name]=hashlib.sha256(night_path.read_bytes()).hexdigest()
  if not BENCH_ONLY:
   from PIL import ImageDraw
   tile=(320,180);sheet=Image.new('RGB',(tile[0]*4,(tile[1]+22)*math.ceil(len(exploration_scenes)/4)),(7,11,19));draw=ImageDraw.Draw(sheet)

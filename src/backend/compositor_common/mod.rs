@@ -62,6 +62,7 @@ pub(crate) mod row_icons;
 pub mod rules;
 pub mod screenshot;
 pub mod screenshot_toolbar;
+pub(crate) mod sky_catalog;
 pub(crate) mod snap_preview;
 #[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
 pub(crate) mod solar_ephemeris;

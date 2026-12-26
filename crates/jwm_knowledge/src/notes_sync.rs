@@ -16,15 +16,48 @@ pub use replica_lock::{ReplicaLock, ReplicaLockError};
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use root::{LocalRootWitness, open_notebook_root};
 
+#[cfg(all(target_os = "linux", feature = "local"))]
+mod body;
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub use body::{OfferedNoteWitness, decode_note_body, read_offered_note};
+
+#[cfg(all(target_os = "linux", feature = "local"))]
+mod import;
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub use import::{NewNoteError, NewNoteOutcome, NewNoteTarget, import_new_note};
+
 mod identity;
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use identity::read_replica_identity;
 pub use identity::{IdentityError, ReplicaIdentity, verify_identity_pair};
 
 #[cfg(all(target_os = "linux", feature = "local"))]
+pub mod pair_config;
+#[cfg(all(target_os = "linux", feature = "local"))]
 mod pair_transport;
 #[cfg(all(target_os = "linux", feature = "local"))]
-pub use pair_transport::{OwnedFirstSyncEntry, PairPreviewError, preview_child_pair};
+pub use pair_transport::{
+    OwnedFirstSyncEntry, PairPreviewError, SelectableNoteOffer, SelectablePairPreview,
+    SelectedNotePull, SelectedPullError, SelectedPullResult, preview_child_pair,
+    preview_child_pair_offers, pull_selected_note,
+};
+
+#[cfg(all(target_os = "linux", feature = "local"))]
+mod desktop_preview;
+#[cfg(all(target_os = "linux", feature = "local"))]
+mod summary;
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub use desktop_preview::{
+    BoundPreviewOffers, DesktopPreviewError, DesktopPullError, PairConfigWitness,
+    SelectedDesktopOffer, run_desktop_bound_offers, run_desktop_offers, run_desktop_preview,
+    run_desktop_selected_pull,
+};
+#[cfg(all(target_os = "linux", feature = "local"))]
+pub use summary::{
+    MAX_OFFERS_JSON_BYTES, MAX_PREVIEW_SUMMARY_BYTES, MAX_SELECTABLE_OFFERS, PreviewCounts,
+    PreviewOffers, PreviewSummaryError, decode_preview_offers, decode_preview_summary,
+    encode_preview_summary,
+};
 
 mod preview;
 pub use preview::{FirstSyncEntry, FirstSyncKind, preview_first_sync};

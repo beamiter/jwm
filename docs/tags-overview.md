@@ -35,6 +35,8 @@ like the other shell cards.
 | `Home` / `End` | jump to the first / last cell (no commit) |
 | `Page Up` / `Page Down` | jump by one grid row (no commit) |
 | `Return` / keypad `Enter` | open the chosen tag, or close an untouched overview without switching |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` during search | preview the next / previous matching window on the highlighted workspace |
+| `Ctrl+Enter` / `Ctrl+keypad Enter` during search | focus the chosen match on the highlighted workspace, restoring it if minimized |
 | `Shift+Enter` / `Shift+keypad Enter` | move the focused window to the highlighted workspace and keep the grid open |
 | `1`–`9` | jump to that tag on the highlighted display, or type digits in an active search |
 | `Esc` | cancel a held press or drag, clear a search, or close without switching |
@@ -58,6 +60,12 @@ words, in any order and with any capitalization. Start with `/` or
 `Ctrl+BackSpace` or `Ctrl+W` removes a word. `Ctrl+U` clears the whole
 field and keeps it ready for typing.
 
+Use quotes for a phrase, a minus sign to exclude a term and `title:`,
+`class:` or `instance:` to search a single field. For example,
+`title:"Sales Report" -instance:personal` skips personal windows. Chinese
+field names also work, as in `标题：“销售报告” -实例：个人`. The
+launcher also supports [location and state filters](launcher.md).
+
 The header shows your query and the number of matching workspaces.
 Matches stay in place and get an accent tint. Where space permits, their
 labels show a dot and the first matching application. The caption counts
@@ -65,12 +73,28 @@ matching windows on the selected workspace. Window titles are used for
 matching and stay out of the labels.
 
 `Tab` and `Shift+Tab` cycle through matches across unlocked displays.
-`Enter` opens the highlighted workspace. With an empty field or no matches, both `Enter`
-and `Shift+Enter` leave your desktop alone. `Esc` clears the search and
+`Enter` opens the highlighted workspace. With an empty field or no matches,
+`Enter`, `Ctrl+Enter` and `Shift+Enter` leave your desktop alone. `Esc` clears the search and
 restores the previous highlight. Press it again to leave the overview.
 Pressing a cell ends the search so a click or drag can target any workspace.
 
-Minimized windows are searchable and stay minimized. The search excludes
+To go straight to a window, search for `report`, use **Tab** to pick a
+workspace and press **Ctrl+Enter** to focus its most recently used match.
+
+If the workspace has several reports, use **Ctrl+Tab** to browse them in
+order of recent use. **Ctrl+Shift+Tab** goes back. Both wrap around.
+The caption now shows the position, document title, instance or application
+and whether the window is minimized. Titles appear only after you start
+browsing windows. Editing the query or choosing another workspace clears
+this preview. **Ctrl+Enter** focuses the chosen window. A window on multiple
+workspaces opens on the one you chose and keeps its other memberships.
+If a different window replaces the match before the grid updates, check
+the updated result and press **Ctrl+Enter** again.
+Custom panel toggles take priority over these shortcuts.
+
+Minimized windows stay minimized while browsing and when opening a
+workspace with **Enter**. **Ctrl+Enter** restores the chosen match.
+The search excludes
 sticky windows, windows on every workspace, swallowed parents, docks and
 desktop layers. Each workspace containing a match counts once.
 
@@ -112,6 +136,10 @@ to the windows underneath. A press on a cell commits nothing by itself —
 the release settles what the gesture meant. The vertical wheel browses the
 highlight Up/Down like the arrows (no commit); the horizontal wheel browses
 Left/Right. Middle-click confirms the selection like `Return`.
+
+During search, hold **Ctrl** and scroll vertically to browse the matching
+windows on the highlighted workspace. **Ctrl+middle-click** focuses the
+chosen match, just like **Ctrl+Enter**.
 
 - Moving the pointer over a cell highlights it. Mouse and keyboard share the
   one highlight, so you can mix them freely; the dead space between cells

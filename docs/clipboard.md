@@ -25,12 +25,34 @@ Click a row or press `Enter` to copy the full original.
 | `Ctrl+U` | clear the filter and show the full history |
 | `Enter` / keypad `Enter` / left click | copy the entry back |
 | `F1` / `F2` | [copy a clean link or host](#copy-a-clean-link-or-host) for a selected web address |
+| `F1` / `F2` | [join lines or remove shared indentation](#join-lines-or-remove-shared-indentation) from multiline text |
 | `F1` / `F2` / `F3` | copy the selected color as HEX / RGB / HSL |
 | `Ctrl+P` / right click on a row | pin or unpin a copy for this session |
 | `Delete` / middle click | forget the selected (or pointed) entry |
 | `Ctrl+Shift+Delete`, then `Enter` | clear unpinned copies across the whole history and keep pins |
 | `Ctrl+Delete`, then `Enter` | clear the whole history, including pins and filtered-out entries |
 | `Esc` or `Alt+Ctrl+V` | close — the key that opened the list also dismisses it |
+
+## Join lines or remove shared indentation
+
+Choose **Multiline** or type `is:multiline` to find a paragraph or code
+snippet. Select text with at least two nonblank lines. The preview shows
+the original. Click an action or press its key to copy the full result,
+including lines outside the preview. **Enter** keeps the original formatting.
+
+- **F1** joins lines. JWM trims each line, skips blank lines and inserts
+  one space between lines. It keeps spacing inside each line. Adjacent
+  Chinese or Japanese characters join directly, so `桌面` followed by
+  `体验` on the next line becomes `桌面体验`.
+- **F2** removes the exact prefix of spaces and tabs shared by every
+  nonblank line. For example, lines starting with two and six spaces
+  become lines with zero and four. Line endings and blank lines stay in
+  place. The action appears only when the lines share indentation.
+
+These actions work with LF and CRLF line breaks. Text with bidirectional
+controls, other control characters besides tabs and line breaks, or
+Unicode line or paragraph separators keeps only the original copy.
+A recognized color or single web address keeps its own actions.
 
 ## Copy a clean link or host
 

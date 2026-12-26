@@ -439,7 +439,7 @@ fn card_label(value: &str, limit: usize) -> String {
 
 /// Preserve the path marker for pixel fitting and the document name at
 /// the other end, even if the directory alone exceeds the title limit.
-fn card_title(value: &str) -> String {
+pub(super) fn card_title(value: &str) -> String {
     const LIMIT: usize = 200;
     let value = value.trim();
     if let Some(prefix) = ["/", "~/"]
@@ -611,7 +611,7 @@ impl Jwm {
                     .features
                     .system_ui
                     .select_switcher_card_target(row)
-                    .filter(|&(window, key)| self.live_switcher_client(window, key).is_some()),
+                    .filter(|&(window, key)| self.switcher_action_target(window, key).is_some()),
                 _ => None,
             }
         } else {
@@ -712,14 +712,15 @@ impl Jwm {
                 return false;
             };
             // Keep the numbered shortcuts available until a search starts.
-            if !editing && !ch.is_alphabetic() {
+            if !editing && !ch.is_alphabetic() && !matches!(ch, '-' | '－' | '"' | '“') {
                 return false;
             }
             if !push_shell_query(query, ch) {
                 return true;
             }
         }
-        let query = query.clone();
+        let query = query.to_lowercase();
+        let filter = super::window_query::TextFilter::parse(&query);
         let source = source_rows
             .get_or_insert_with(|| {
                 // Keep only identities. Rebuild metadata from live clients
@@ -741,14 +742,7 @@ impl Jwm {
                 continue;
             };
             let client = &self.state.clients[live];
-            if !query.is_empty()
-                && !super::expose_search::matches(
-                    &query,
-                    &client.name,
-                    &client.class,
-                    &client.instance,
-                )
-            {
+            if !filter.matches(&client.name, &client.class, &client.instance) {
                 continue;
             }
             if selected_before == Some((window, client_key)) {
@@ -969,6 +963,31 @@ impl Jwm {
             application_only,
             release: release_label(held).into(),
         })
+    }
+
+    /// A title or app identity can change between the last edit and release.
+    /// Recheck just the chosen card before focus, restore or middle-click.
+    /// Filtering the opening snapshot must still be able to see every row.
+    pub(crate) fn switcher_action_target(&self, window: u64, key: ClientKey) -> Option<ClientKey> {
+        let key = self.live_switcher_client(window, key)?;
+        if let SystemUiState::ListPanel {
+            kind: ListKind::SwitcherCards { .. },
+            query,
+            ..
+        } = &self.features.system_ui
+            && !query.is_empty()
+        {
+            let client = &self.state.clients[key];
+            let query = query.to_lowercase();
+            if !super::window_query::TextFilter::parse(&query).matches(
+                &client.name,
+                &client.class,
+                &client.instance,
+            ) {
+                return None;
+            }
+        }
+        Some(key)
     }
 
     /// Focus, close and touchpad preview all act on a frozen row. The same
