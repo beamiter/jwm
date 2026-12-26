@@ -35,6 +35,18 @@ fn query_text(query: &str) -> Option<&str> {
     Some(remainder)
 }
 
+// A literal occurrence of an ASCII lowercase needle survives Unicode
+// lowercasing of the whole haystack (ASCII lowercase, digits and punctuation
+// never change). Only accept that positive proof; a miss still uses the
+// original full Unicode lowercase, including contextual sigma/expansions.
+fn contains_folded_literal(text: &str, needle: &str) -> bool {
+    needle.is_empty()
+        || (needle.is_ascii()
+            && !needle.bytes().any(|byte| byte.is_ascii_uppercase())
+            && text.contains(needle))
+        || text.to_lowercase().contains(needle)
+}
+
 fn matches_query(text: &str, query: &str) -> bool {
     let Some(remainder) = query_text(query) else {
         return false;
@@ -50,7 +62,7 @@ fn matches_query(text: &str, query: &str) -> bool {
             filters = tag[end..].trim_start();
         }
     }
-    remainder.is_empty() || text.to_lowercase().contains(remainder)
+    contains_folded_literal(text, remainder)
 }
 
 const APPLICATION_ID: i64 = 0x4a574e53;
@@ -963,6 +975,47 @@ mod tests {
             &format!("<!-- jwm-tags: {expanded} -->"),
             &format!("tag:{}", expanded.to_lowercase())
         ));
+    }
+
+    #[test]
+    fn ascii_literal_positive_proof_preserves_unicode_lowercase_matching() {
+        for value in (0..=0x10ffff).filter_map(char::from_u32) {
+            let text = format!("{value}needle{value} AbC {value}");
+            assert_eq!(
+                contains_folded_literal(&text, "needle"),
+                text.to_lowercase().contains("needle")
+            );
+        }
+        for text in [
+            "ΟΣ",
+            "ΟΣΑ",
+            "ΟΣ needle Σ",
+            "İ KELVIN K",
+            "中文 ASCII needle",
+            "é e\u{301}",
+        ] {
+            for needle in [
+                "ος",
+                "οσ",
+                "σ",
+                "ς",
+                "needle",
+                "Needle",
+                "missing",
+                "",
+                "ascii",
+                "k",
+                "i",
+                "i\u{0307}",
+                "é",
+                "e\u{301}",
+            ] {
+                assert_eq!(
+                    contains_folded_literal(text, needle),
+                    text.to_lowercase().contains(needle)
+                );
+            }
+        }
     }
 
     use super::*;
