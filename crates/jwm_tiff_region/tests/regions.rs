@@ -452,3 +452,150 @@ fn admission_is_not_evidence_of_successful_pixel_decode() {
     );
     assert_eq!(f.stream_position().unwrap(), 7);
 }
+
+#[test]
+fn partitioned_overview_matches_original_lattice_and_keeps_worker_gates() {
+    use jwm_tiff_region::{assemble_overview, plan_overview};
+    use std::io::Cursor;
+    use tiff::encoder::{Compression, DeflateLevel, TiffEncoder, colortype::RGB8};
+    // Native strips are intentionally over 64 MiB in aggregate, and
+    // the last source coordinates are not a multiple of the fit step.
+    let (w, h) = (8003u32, 4001u32);
+    let data: Vec<u8> = (0..h)
+        .flat_map(|y| (0..w).flat_map(move |x| pixel(x, y)))
+        .collect();
+    let mut encoded = Cursor::new(Vec::new());
+    let mut writer = TiffEncoder::new(&mut encoded)
+        .unwrap()
+        .with_compression(Compression::Deflate(DeflateLevel::Fast));
+    let mut image = writer.new_image::<RGB8>(w, h).unwrap();
+    image.rows_per_strip(19).unwrap();
+    image.write_data(&data).unwrap();
+    let encoded = encoded.into_inner();
+    let fx = Fixture::new(&encoded);
+    let mut file = File::open(&fx.0).unwrap();
+    file.seek(SeekFrom::Start(7)).unwrap();
+    let len = encoded.len() as u64;
+    let no = AtomicBool::new(false);
+    let source = probe(&file, len, &no).unwrap();
+    let fit = source.overview();
+    assert_eq!(fit.step, 8);
+    assert_eq!(read_region(&file, len, fit, &no), Err(Error::Budget));
+    let plan = plan_overview(source).unwrap();
+    assert_eq!(plan.dimensions(), (1001, 501));
+    assert!(plan.chunks().len() > 1 && plan.chunks().len() <= 16);
+    let mut assessed = 0u64;
+    let result = assemble_overview(&plan, &no, |region| {
+        let work = assess_region(&file, len, region, &no)?;
+        assert!(work.native_bytes <= 32 * 1024 * 1024);
+        assert!(work.blocks <= 512);
+        assessed += work.native_bytes;
+        read_region(&file, len, region, &no)
+    })
+    .unwrap();
+    assert_eq!(assessed, plan.native_bytes());
+    for y in 0..result.height {
+        for x in 0..result.width {
+            let i = ((y * result.width + x) * 4) as usize;
+            let [r, g, b] = pixel(x * fit.step, y * fit.step);
+            assert_eq!(&result.rgba[i..i + 4], &[r, g, b, 255]);
+        }
+    }
+    assert_eq!(file.stream_position().unwrap(), 7);
+    let cancel = AtomicBool::new(false);
+    let mut calls = 0;
+    assert_eq!(
+        assemble_overview(&plan, &cancel, |region| {
+            calls += 1;
+            let p = read_region(&file, len, region, &no)?;
+            cancel.store(true, Ordering::Relaxed);
+            Ok(p)
+        }),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(calls, 1);
+    let mut calls = 0;
+    assert_eq!(
+        assemble_overview(&plan, &no, |region| {
+            calls += 1;
+            if calls == 2 {
+                return Err(Error::Decode);
+            }
+            read_region(&file, len, region, &no)
+        }),
+        Err(Error::Decode)
+    );
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn overview_geometry_covers_all_samples_once_and_refuses_excess_work() {
+    use jwm_tiff_region::{Pixels, assemble_overview, plan_overview};
+    for (width, height, block_width, block_height) in [
+        (8003, 4001, 256, 256),
+        (8191, 4097, 127, 193),
+        (16001, 4501, 256, 256),
+        (1025, 1027, 1, 1027),
+        (257, 129, 16, 17),
+        (4097, 4099, 37, 205),
+    ] {
+        let source = SourceInfo {
+            width,
+            height,
+            block_width,
+            block_height,
+        };
+        let plan = plan_overview(source).unwrap();
+        let (w, h) = plan.dimensions();
+        let fit = source.overview();
+        let mut seen = vec![0u8; (w * h) as usize];
+        for region in plan.chunks() {
+            assert_eq!(region.step, fit.step);
+            assert_eq!(region.x % fit.step, 0);
+            assert_eq!(region.y % fit.step, 0);
+            assert!(region.x + region.width <= width);
+            assert!(region.y + region.height <= height);
+            for y in 0..region.height.div_ceil(region.step) {
+                for x in 0..region.width.div_ceil(region.step) {
+                    seen[((region.y / region.step + y) * w + region.x / region.step + x)
+                        as usize] += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|n| *n == 1));
+        assert_eq!(
+            assemble_overview(&plan, &AtomicBool::new(false), |_| Ok(Pixels {
+                width: 0,
+                height: 0,
+                rgba: vec![],
+                bytes_read: 0,
+                blocks_decoded: 0
+            })),
+            Err(Error::Decode)
+        );
+    }
+    for (width, height, block_width, block_height) in [
+        (65536, 65536, 256, 256),
+        (65536, 65536, 65536, 65536),
+        (65536, 65536, 1, 1),
+    ] {
+        assert_eq!(
+            plan_overview(SourceInfo {
+                width,
+                height,
+                block_width,
+                block_height
+            }),
+            Err(Error::Budget)
+        );
+    }
+    assert_eq!(
+        plan_overview(SourceInfo {
+            width: 0,
+            height: 1,
+            block_width: 1,
+            block_height: 1
+        }),
+        Err(Error::Bounds)
+    );
+}

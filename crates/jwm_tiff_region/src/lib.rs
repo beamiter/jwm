@@ -60,6 +60,174 @@ impl SourceInfo {
     }
 }
 
+// A full overview is a different, bounded job from a single region. Keep
+// the established child limits unchanged. Smaller partitions leave room for
+// compressed input and metadata; the actual reader still checks both.
+const OVERVIEW_NATIVE_BYTES: u64 = 256 * MIB;
+const OVERVIEW_CHUNK_NATIVE_BYTES: u64 = 32 * MIB;
+const OVERVIEW_CHUNK_BLOCKS: u32 = 512;
+const OVERVIEW_MAX_CHUNKS: usize = 16;
+
+/// A partition of the original fit sample lattice. Each request starts on
+/// that lattice and touches disjoint native blocks. It is geometry only,
+/// not permission to read a source or evidence of successful decoding.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OverviewPlan {
+    source: SourceInfo,
+    fit: Region,
+    chunks: Vec<Region>,
+    native_bytes: u64,
+}
+impl OverviewPlan {
+    pub fn source(&self) -> SourceInfo {
+        self.source
+    }
+    pub fn dimensions(&self) -> (u32, u32) {
+        (
+            self.fit.width.div_ceil(self.fit.step),
+            self.fit.height.div_ceil(self.fit.step),
+        )
+    }
+    pub fn chunks(&self) -> &[Region] {
+        &self.chunks
+    }
+    pub fn native_bytes(&self) -> u64 {
+        self.native_bytes
+    }
+}
+
+/// Partition exact original fit geometry, never silently increase its step.
+/// Callers must independently enforce version/cancellation, sequential child
+/// admission, an overall deadline, and aggregate output/read credit. The
+/// conservative worst-case source read is 16 * the existing 64 MiB cap.
+pub fn plan_overview(source: SourceInfo) -> Result<OverviewPlan, Error> {
+    let SourceInfo {
+        width,
+        height,
+        block_width: bw,
+        block_height: bh,
+    } = source;
+    if [width, height, bw, bh]
+        .iter()
+        .any(|n| *n == 0 || *n > 65_536)
+    {
+        return Err(Error::Bounds);
+    }
+    let block_bytes = u64::from(bw) * u64::from(bh) * 3;
+    if block_bytes > MAX_BLOCK_BYTES
+        || u64::from(width.div_ceil(bw)) * u64::from(height.div_ceil(bh))
+            > u64::from(MAX_DIRECTORY_BLOCKS)
+    {
+        return Err(Error::Budget);
+    }
+    let fit = source.overview();
+    let xs = runs(0, width.div_ceil(fit.step), fit.step, bw);
+    let ys = runs(0, height.div_ceil(fit.step), fit.step, bh);
+    let native_bytes = xs.len() as u64 * ys.len() as u64 * block_bytes;
+    if native_bytes > OVERVIEW_NATIVE_BYTES {
+        return Err(Error::Budget);
+    }
+    let blocks =
+        (OVERVIEW_CHUNK_NATIVE_BYTES / block_bytes).min(u64::from(OVERVIEW_CHUNK_BLOCKS)) as usize;
+    let nx = xs.len().min(blocks);
+    let ny = blocks / nx;
+    let mut chunks = Vec::new();
+    for y in ys.chunks(ny) {
+        for x in xs.chunks(nx) {
+            if chunks.len() == OVERVIEW_MAX_CHUNKS {
+                return Err(Error::Budget);
+            }
+            let left = x[0].1 * fit.step;
+            let top = y[0].1 * fit.step;
+            let right = (x[x.len() - 1].2 * fit.step).min(width);
+            let bottom = (y[y.len() - 1].2 * fit.step).min(height);
+            chunks.push(Region {
+                x: left,
+                y: top,
+                width: right - left,
+                height: bottom - top,
+                step: fit.step,
+            });
+        }
+    }
+    Ok(OverviewPlan {
+        source,
+        fit,
+        chunks,
+        native_bytes,
+    })
+}
+
+/// Collect exact RGBA samples from sequential, caller-controlled region
+/// requests. No partial result is published on cancellation or decoder
+/// failure. The callback is where a Viewer must enforce isolated workers,
+/// pinned-file identity, deadline and packet credit.
+pub fn assemble_overview(
+    plan: &OverviewPlan,
+    cancel: &AtomicBool,
+    mut decode: impl FnMut(Region) -> Result<Pixels, Error>,
+) -> Result<Pixels, Error> {
+    let (width, height) = plan.dimensions();
+    let mut rgba = vec![0; (width * height * 4) as usize];
+    let mut bytes_read = 0u64;
+    let mut blocks_decoded = 0u32;
+    for &region in plan.chunks() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let image = decode(region)?;
+        let (w, h) = (
+            region.width.div_ceil(region.step),
+            region.height.div_ceil(region.step),
+        );
+        let expected_blocks = runs(region.x, w, region.step, plan.source.block_width).len()
+            * runs(region.y, h, region.step, plan.source.block_height).len();
+        if (image.width, image.height) != (w, h)
+            || image.rgba.len() != (w * h * 4) as usize
+            || image.blocks_decoded as usize != expected_blocks
+            || image.bytes_read > MAX_READ
+        {
+            return Err(Error::Decode);
+        }
+        bytes_read = bytes_read
+            .checked_add(image.bytes_read)
+            .ok_or(Error::Budget)?;
+        blocks_decoded = blocks_decoded
+            .checked_add(image.blocks_decoded)
+            .ok_or(Error::Budget)?;
+        for row in 0..h {
+            let dst =
+                (((region.y / region.step + row) * width + region.x / region.step) * 4) as usize;
+            let src = (row * w * 4) as usize;
+            rgba[dst..dst + (w * 4) as usize]
+                .copy_from_slice(&image.rgba[src..src + (w * 4) as usize]);
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    Ok(Pixels {
+        width,
+        height,
+        rgba,
+        bytes_read,
+        blocks_decoded,
+    })
+}
+
+// Group only sampled positions, not all intersecting blocks.
+fn runs(start: u32, n: u32, step: u32, block: u32) -> Vec<(u32, u32, u32)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let b = (start + i * step) / block;
+        let next = ((b + 1) * block - start).div_ceil(step).min(n);
+        out.push((b, i, next));
+        i = next;
+    }
+    out
+}
+
 /// Conservative native work and source-byte admission for one region.
 /// Does not promise successful decoding or account for process allocations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,19 +567,6 @@ fn execute(
     let (w, h) = (rw.div_ceil(step), rh.div_ceil(step));
     if w > 1024 || h > 1024 {
         return Err(Error::Bounds);
-    }
-    // Group only sampled positions, not all intersecting blocks: sparse fit
-    // requests may step across blocks without needing to decode them.
-    fn runs(start: u32, n: u32, step: u32, block: u32) -> Vec<(u32, u32, u32)> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < n {
-            let b = (start + i * step) / block;
-            let next = ((b + 1) * block - start).div_ceil(step).min(n);
-            out.push((b, i, next));
-            i = next;
-        }
-        out
     }
     let xs = runs(x, w, step, bw);
     let ys = runs(y, h, step, bh);

@@ -1,7 +1,7 @@
-# Isolated TIFF region decoder candidate
+# Isolated TIFF region decoder
 
-This is a standalone, Linux-only Rust backend for early region validation, **not
-yet called by JWM Picture/Viewer**. It is an alternative to the libtiff bridge in
+This is a Linux-only Rust backend used by the isolated JWM Picture/Viewer
+TIFF probe and navigation-region workers. It is an alternative to the libtiff bridge in
 the [region design](../../docs/content-suite/viewer-tiff-jpeg-region-design.md),
 using the same tiff 0.11.3 identity already in JWM's root lock. The standalone
 lock's registry packages all match identities in the root lock.
@@ -19,7 +19,7 @@ before library initialization; metadata read budget 4 MiB, total read 64 MiB,
 per native block 8 MiB, at most 1,024 touched blocks and 64 MiB cumulative
 native block output, maximum 1,024 × 1,024 returned samples. Unsupported and
 over-budget paths must remain distinguishable. Library allocation limits and
-the eventual worker's address-space/CPU/deadline gates are independent: the
+the worker's address-space/CPU/deadline gates are independent: the
 input budget cannot alone establish a complete process resource bound.
 
 ## Reproduce the isolated benchmark
@@ -76,3 +76,32 @@ the 64 MiB cap. Both assessment and decoding reject it. The test also checks
 that step 512 would merely yield 16 × 8 samples (not a successful fit);
 exact 1:1 odd-edge samples remain available. The benchmark includes the same
 fit rejection and exact odd-edge check on the actual Deflate fixture.
+
+## Partitioned exact overview backend
+
+The single-region fit rejection above remains unchanged. The new
+`plan_overview` splits the original fit lattice into disjoint sampled native
+block ranges (maximum 16 chunks, 32 MiB and 512 blocks per chunk, 256 MiB total
+native work). It refuses excess geometry rather than reducing the original
+fit resolution. Each region still uses the original decoder limits, including
+compressed-byte admission and the 64 MiB read cap. The worst-case sum of input
+read caps is 1 GiB; no aggregate deadline or process resource promise is
+implied by the plan. `assemble_overview` accepts a sequential callback, checks
+dimensions, exact block count and bounded read receipt, and returns no partial
+frame on error or cancellation.
+
+The 8,003 × 4,001 Deflate tiled fixture produced four chunks, 501,501 exact
+samples at the original step 8, 96 MiB total native work, and 114,361,032
+source bytes read. One release backend observation was 27.26 ms (all samples
+checked independently against the fixture formula). This is not an isolated
+child, Viewer or display timing. A second regression uses actual Deflate
+strips with odd block boundaries, verifies all pixels and confirms the
+ordinary fit request remains rejected. Geometry tests cover sparse and odd
+tile/strip shapes; error and cancellation do not return partial pixels.
+
+Viewer Fit is **still unavailable** on navigation-only sources. The next
+integration must keep the existing immediate 1:1 path, execute one isolated
+region child at a time, retain packet and assembled-image credits, check the
+pinned source and generation before and after each child, and use one absolute
+overall deadline. Do not run the whole partition in a single child or treat
+this backend result as native GUI acceptance.
