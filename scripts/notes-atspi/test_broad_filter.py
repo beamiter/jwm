@@ -1,0 +1,207 @@
+"""Independent contracts for the paired broad-query GUI measurement."""
+import json
+import tempfile
+import unittest
+from enum import Enum
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import probe
+from summarize_empty_filter import BROAD_KEYS, BROAD_SUCCESS, ORDER, summarize
+
+
+def metric(**overrides):
+    return dict(dict(matches=2047, observed=2048, reused=2048,
+                     read_files=0, fts_used=True, fallback=None), **overrides)
+
+
+def append_metric(path, **overrides):
+    with path.open("ab") as stream:
+        stream.write(b"JWM_NOTES_SEARCH " + json.dumps(metric(**overrides)).encode() + b"\n")
+
+
+class BroadFixtureTests(unittest.TestCase):
+    def test_fixture_matches_full_query_and_prefix_control(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe.write_long_notes_fixture(root, broad=True)
+            entries = sorted(root.glob("*.txt"), key=lambda f: (-f.stat().st_mtime_ns, f.name))
+            self.assertEqual(len(entries), 2048)
+            self.assertEqual([f.name for f in entries[:5]],
+                             ["a.txt", "decoy.txt", "z.txt", "bulk-0000.txt", "bulk-0001.txt"])
+            full, prefix, narrow = [], [], []
+            for entry in entries:
+                body = entry.read_text().lower()
+                if probe.BROAD_FILTER_TERM in body:
+                    full.append(entry.name)
+                if probe.BROAD_FILTER_TERM[:-1] in body:
+                    prefix.append(entry.name)
+                if probe.EMPTY_FILTER_TERM in body:
+                    narrow.append(entry.name)
+            self.assertEqual(narrow, ["a.txt"])
+            self.assertEqual(len(prefix), 2048)
+            self.assertEqual(full, [f.name for f in entries if f.name != "decoy.txt"])
+            self.assertGreater(entries[0].stat().st_size, 64 * 1024)
+
+    def test_witness_requires_fresh_full_warm_index(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trace"
+            path.touch()
+            append_metric(path)
+            offset = path.stat().st_size
+            for changes in (dict(matches=2048), dict(reused=2047), dict(observed=2047),
+                            dict(read_files=1), dict(fts_used=False), dict(fallback="failed")):
+                append_metric(path, **changes)
+            record = metric()
+            del record["fallback"]
+            with path.open("ab") as stream:
+                stream.write(b"JWM_NOTES_SEARCH " + json.dumps(record).encode() + b"\n")
+            self.assertFalse(probe.broad_search_witness(path, offset))
+            append_metric(path)
+            self.assertTrue(probe.broad_search_witness(path, offset))
+
+
+class BroadSummaryTests(unittest.TestCase):
+    def fixture(self):
+        return [dict(variant=v, outcome=BROAD_SUCCESS, backend="x11", notes=2048,
+                     warm_index=True, expected_matches=2047, prefix_decoy_excluded=True,
+                     samples=[dict(zip(BROAD_KEYS, (1.+i, 2.+i, 3.+i)), verified_matches=2047)
+                              for i in range(3)]) for v in ORDER]
+
+    def test_strict_abba(self):
+        result = summarize(self.fixture(), "a"*40, "b"*40, broad=True)
+        self.assertEqual(result["metrics_ms"][BROAD_KEYS[0]]["candidate"],
+                         dict(count=6, p50=2., p95_nearest_rank=3.))
+        for key, value in (("prefix_decoy_excluded", False), ("expected_matches", 2048),
+                           ("variant", "candidate"), ("warm_index", False)):
+            receipts = self.fixture()
+            receipts[0][key] = value
+            with self.assertRaises(ValueError):
+                summarize(receipts, "a"*40, "b"*40, broad=True)
+        receipts = self.fixture()
+        receipts[0]["samples"][0]["verified_matches"] = 2048
+        with self.assertRaises(ValueError):
+            summarize(receipts, "a"*40, "b"*40, broad=True)
+        with self.assertRaises(ValueError):
+            summarize(self.fixture(), "a"*40, "b"*40)
+
+
+class BroadProbeTests(unittest.TestCase):
+    def exercise(self, invalid=None):
+        role = Enum("Role", "ENTRY TEXT DOCUMENT_TEXT PUSH_BUTTON LIST_ITEM LABEL STATIC DIALOG")
+        state_type = Enum("State", "FOCUSED SHOWING")
+        atspi = SimpleNamespace(Role=role, StateType=state_type, CoordType=SimpleNamespace(WINDOW=0))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "data" / "jwm" / "notes"
+            root.mkdir(parents=True)
+            source, target = root / "a.txt", root / "z.txt"
+            source.write_text(probe.INITIAL + "\n" + probe.EMPTY_FILTER_TERM + "\n")
+            target.write_text(probe.TARGET + "\nunique broad target\n")
+            trace = root.parent / "trace"
+            trace.touch()
+            original_inode = source.stat().st_ino
+            state = dict(query="empty", focus=probe.EDITOR, title=probe.INITIAL,
+                         clipboard=b"", copies=0, observations=0, transitions=0)
+
+            class Node:
+                def __init__(self, name, kind, children=(), position=0, action=None):
+                    self.name, self.kind, self.children = name, kind, list(children)
+                    self.position, self.action = position, action
+                def clear_cache(self): pass
+                def get_child_count(self): return len(self.children)
+                def get_child_at_index(self, index): return self.children[index]
+                def get_role(self): return self.kind
+                def get_name(self): return self.name
+                def get_state_set(self):
+                    return SimpleNamespace(contains=lambda v: v == state_type.SHOWING or self.name == state["focus"])
+                def get_action_iface(self): return self if self.action else None
+                def get_n_actions(self): return 1
+                def get_action_name(self, _): return "click"
+                def do_action(self, _): return self.action()
+                def get_component_iface(self):
+                    return SimpleNamespace(get_extents=lambda _: SimpleNamespace(width=220, height=40, y=self.position))
+
+            def select(title):
+                if title == probe.INITIAL and source.stat().st_ino != original_inode:
+                    return False
+                if title == probe.TARGET:
+                    self.assertGreaterEqual(state["observations"], 4)
+                state.update(title=title, focus=probe.EDITOR)
+                return True
+
+            def current():
+                initial, target_name = probe.INITIAL, probe.TARGET
+                decoy = probe.BROAD_DECOY
+                names = [initial, decoy, target_name, probe.EMPTY_BULK_FIRST, probe.EMPTY_BULK_SECOND]
+                phase = False
+                if state["query"] == "narrow":
+                    names = [initial]
+                elif state["query"] == "broad":
+                    state["observations"] += 1
+                    # Simulate a partial result, then a provisional result, then final.
+                    if state["observations"] == 1 or invalid == "decoy":
+                        pass
+                    elif state["observations"] in (2, 3):
+                        names = [n for n in names if n != decoy]
+                        phase = True
+                    else:
+                        names = [n for n in names if n != decoy]
+                nodes = [Node(probe.SEARCH, role.ENTRY), Node(probe.EDITOR, role.DOCUMENT_TEXT)]
+                if phase:
+                    nodes.append(Node("预览 · 正在核对…", role.LABEL))
+                for pos, name in enumerate(names):
+                    nodes.append(Node(name, role.PUSH_BUTTON, position=pos*40,
+                                      action=lambda name=name: select(name)))
+                return Node("root", role.LABEL, nodes)
+
+            def send(*args):
+                if args == ("key", "ctrl+f"):
+                    state["focus"] = probe.SEARCH
+                elif args == ("key", "ctrl+a", "BackSpace"):
+                    state["query"] = "empty"
+                elif args == ("type", "--", probe.EMPTY_FILTER_TERM):
+                    state["query"] = "narrow"
+                elif args == ("key", "ctrl+a"):
+                    self.assertEqual(state["focus"], probe.SEARCH)
+                elif args == ("type", "--delay", "0", "--", probe.BROAD_FILTER_TERM):
+                    state.update(query="broad", observations=0)
+                    state["transitions"] += 1
+                    append_metric(trace, matches=2048 if invalid == "count" else 2047)
+                elif args == ("key", "ctrl+a", "ctrl+c"):
+                    state["clipboard"] = (source if state["title"] == probe.INITIAL else target).read_bytes()
+                    state["copies"] += 1
+                elif args != ("key", "Right"):
+                    self.fail(f"Unexpected input: {args}")
+
+            samples = []
+            if invalid == "decoy":
+                # Advance simulated monotonic time without waiting 15 seconds.
+                ticks = iter(range(1000))
+                with patch.object(probe.time, "monotonic", side_effect=lambda: next(ticks)), \
+                        patch.object(probe.time, "sleep"):
+                    with self.assertRaisesRegex(probe.ProbeError, "final-actionable"):
+                        probe.empty_filter_benchmark(atspi, current, lambda t: state["title"] == t,
+                            send, RuntimeError, root, samples, lambda: state["clipboard"], broad=True, trace=trace)
+            elif invalid == "count":
+                with self.assertRaisesRegex(probe.ProbeError, "warm-full-index-count"):
+                    probe.empty_filter_benchmark(atspi, current, lambda t: state["title"] == t,
+                        send, RuntimeError, root, samples, lambda: state["clipboard"], broad=True, trace=trace)
+            else:
+                outcome = probe.empty_filter_benchmark(atspi, current, lambda t: state["title"] == t,
+                        send, RuntimeError, root, samples, lambda: state["clipboard"], broad=True, trace=trace)
+                self.assertEqual(outcome, BROAD_SUCCESS)
+                self.assertEqual(len(samples), 3)
+                self.assertTrue(all(s["verified_matches"] == 2047 for s in samples))
+                self.assertEqual(state["transitions"], 4)
+                self.assertEqual(state["title"], probe.TARGET)
+                self.assertNotEqual(source.stat().st_ino, original_inode)
+            if invalid:
+                self.assertEqual(samples, [])
+
+    def test_rejects_partial_and_provisional_before_valid_output(self):
+        self.exercise()
+
+    def test_rejects_decoy_and_wrong_full_count(self):
+        self.exercise("decoy")
+        self.exercise("count")
