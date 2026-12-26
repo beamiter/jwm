@@ -373,6 +373,74 @@ fn acknowledged_transport(
     Some(state)
 }
 struct QueryJob(u64, String);
+
+// Coalesce changes within a main-loop turn, but don't wait for the next
+// 50 ms playback/UI polling tick when the one-slot worker queue is available.
+// The periodic tick remains a bounded retry for a busy worker or starved idle.
+struct QueryDispatch {
+    jobs: mpsc::SyncSender<QueryJob>,
+    pending: RefCell<Option<QueryJob>>,
+    idle: Cell<bool>,
+}
+
+impl QueryDispatch {
+    fn new(jobs: mpsc::SyncSender<QueryJob>) -> Self {
+        Self {
+            jobs,
+            pending: RefCell::new(None),
+            idle: Cell::new(false),
+        }
+    }
+
+    fn replace(&self, job: QueryJob) {
+        *self.pending.borrow_mut() = Some(job);
+    }
+
+    // Return false only when a pending request could not reach the worker.
+    // Never block the GTK thread or change the generation of a queued job.
+    fn flush(&self) -> bool {
+        let Some(job) = self.pending.borrow_mut().take() else {
+            return true;
+        };
+        match self.jobs.try_send(job) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(job)) => {
+                self.replace(job);
+                true
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    fn schedule_idle(self: &Rc<Self>, action: impl FnOnce(&Self) + 'static) {
+        if self.idle.replace(true) {
+            return;
+        }
+        let dispatch = Rc::clone(self);
+        gtk::glib::idle_add_local_once(move || {
+            dispatch.idle.set(false);
+            action(&dispatch);
+        });
+    }
+
+    fn request(
+        self: &Rc<Self>,
+        job: QueryJob,
+        window: gtk::glib::WeakRef<gtk::ApplicationWindow>,
+        status: gtk::glib::WeakRef<gtk::Label>,
+    ) {
+        self.replace(job);
+        self.schedule_idle(move |dispatch| {
+            if window.upgrade().is_some()
+                && !dispatch.flush()
+                && let Some(status) = status.upgrade()
+            {
+                status.set_text("Music search worker is unavailable. Restart the application.");
+            }
+        });
+    }
+}
+
 enum Job {
     Add(PathBuf),
     Scan(PathBuf),
@@ -1190,17 +1258,23 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     )
     .map_err(|error| eprintln!("System media controls unavailable: {error}"))
     .ok();
-    let pending_query = Rc::new(RefCell::new(None::<String>));
+    let query_dispatch = Rc::new(QueryDispatch::new(query_jobs));
     let pending_seek = Rc::new(Cell::new(None::<f64>));
     let updating_seek = Rc::new(Cell::new(false));
     {
         let generation = Arc::clone(&query_generation);
-        let pending = Rc::clone(&pending_query);
+        let dispatch = Rc::clone(&query_dispatch);
         let list = list.clone();
+        let window = window.downgrade();
+        let status = status.downgrade();
         search.connect_changed(move |search| {
             list.set_sensitive(false);
-            generation.fetch_add(1, Ordering::AcqRel);
-            *pending.borrow_mut() = Some(search.text().to_string());
+            let id = generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            dispatch.request(
+                QueryJob(id, search.text().to_string()),
+                window.clone(),
+                status.clone(),
+            );
         });
     }
     {
@@ -1641,17 +1715,8 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         if weak.upgrade().is_none() {
             return gtk::glib::ControlFlow::Break;
         }
-        let query = pending_query.borrow_mut().take();
-        if let Some(query) = query {
-            match query_jobs.try_send(QueryJob(query_generation.load(Ordering::Acquire), query)) {
-                Ok(()) => (),
-                Err(mpsc::TrySendError::Full(QueryJob(_, query))) => {
-                    *pending_query.borrow_mut() = Some(query);
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    status.set_text("Music search worker is unavailable. Restart the application.");
-                }
-            }
+        if !query_dispatch.flush() {
+            status.set_text("Music search worker is unavailable. Restart the application.");
         }
         for _ in 0..16 {
             let Ok(event) = replies.try_recv() else {
@@ -1718,7 +1783,14 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     // catalog, even if the search text did not change.
                     query_generation.fetch_add(1, Ordering::AcqRel);
                     list.set_sensitive(false);
-                    *pending_query.borrow_mut() = Some(search.text().to_string());
+                    query_dispatch.request(
+                        QueryJob(
+                            query_generation.load(Ordering::Acquire),
+                            search.text().to_string(),
+                        ),
+                        weak.clone(),
+                        status.downgrade(),
+                    );
                 }
                 Event::QueryError(id, message)
                     if id == query_generation.load(Ordering::Acquire) =>
@@ -2518,6 +2590,122 @@ mod tests {
         );
         clock.disconnect(paint_handler);
         window.close();
+    }
+
+    #[test]
+    fn query_dispatch_retains_only_latest_generation_on_full_queue() {
+        let (jobs, requests) = mpsc::sync_channel(1);
+        let dispatch = QueryDispatch::new(jobs);
+        dispatch.replace(QueryJob(1, "original".into()));
+        assert!(dispatch.flush());
+        dispatch.replace(QueryJob(2, "superseded".into()));
+        assert!(dispatch.flush());
+        dispatch.replace(QueryJob(3, "latest".into()));
+        assert!(dispatch.flush());
+        assert_eq!(requests.recv().unwrap().0, 1);
+        assert!(dispatch.flush());
+        let QueryJob(id, query) = requests.recv().unwrap();
+        assert_eq!((id, query.as_str()), (3, "latest"));
+        assert!(dispatch.flush());
+        assert!(requests.try_recv().is_err());
+        drop(requests);
+        dispatch.replace(QueryJob(4, String::new()));
+        assert!(!dispatch.flush());
+        assert!(dispatch.flush());
+    }
+
+    #[test]
+    fn query_dispatch_idle_coalesces_and_does_not_duplicate_periodic_flush() {
+        let context = gtk::glib::MainContext::default();
+        let _guard = context.acquire().expect("own default main context");
+        let (jobs, requests) = mpsc::sync_channel(1);
+        let dispatch = Rc::new(QueryDispatch::new(jobs));
+        let calls = Rc::new(Cell::new(0));
+        for id in 1..=4 {
+            dispatch.replace(QueryJob(id, format!("query{id}")));
+            let calls = Rc::clone(&calls);
+            dispatch.schedule_idle(move |dispatch| {
+                calls.set(calls.get() + 1);
+                assert!(dispatch.flush());
+            });
+        }
+        assert!(requests.try_recv().is_err());
+        while dispatch.idle.get() {
+            context.iteration(true);
+        }
+        assert_eq!(calls.get(), 1);
+        let QueryJob(id, query) = requests.try_recv().unwrap();
+        assert_eq!((id, query.as_str()), (4, "query4"));
+        dispatch.replace(QueryJob(5, String::new()));
+        dispatch.schedule_idle(|dispatch| assert!(dispatch.flush()));
+        assert!(dispatch.flush()); // periodic source won the race
+        while dispatch.idle.get() {
+            context.iteration(true);
+        }
+        assert_eq!(requests.try_recv().unwrap().0, 5);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    #[ignore = "paired GLib main-loop dispatch timing; not a display latency gate"]
+    fn query_dispatch_idle_timing() {
+        let context = gtk::glib::MainContext::default();
+        let _guard = context.acquire().expect("own default main context");
+        let mut samples = [Vec::new(), Vec::new()];
+        for trial in 0..20 {
+            for active in [trial % 2 != 0, trial % 2 == 0] {
+                let loop_ = gtk::glib::MainLoop::new(Some(&context), false);
+                let (jobs, requests) = mpsc::sync_channel(1);
+                let dispatch = Rc::new(QueryDispatch::new(jobs));
+                let start = Rc::new(Cell::new(None::<Instant>));
+                let elapsed = Rc::new(Cell::new(None::<Duration>));
+                let measure = {
+                    let start = Rc::clone(&start);
+                    let elapsed = Rc::clone(&elapsed);
+                    Rc::new(move |dispatch: &QueryDispatch| {
+                        assert!(dispatch.flush());
+                        if let Ok(QueryJob(id, text)) = requests.try_recv() {
+                            assert_eq!((id, text.as_str()), (7, "甲乙"));
+                            assert!(
+                                elapsed
+                                    .replace(Some(start.get().unwrap().elapsed()))
+                                    .is_none()
+                            );
+                        }
+                    })
+                };
+                // Begin at a controlled phase of the existing 50 ms poll.
+                // Schedule the remaining delay after the request exists, so
+                // host scheduling stalls cannot deliver the poll before input.
+                let phase = 5 + (trial % 5) * 10;
+                start.set(Some(Instant::now()));
+                dispatch.replace(QueryJob(7, "甲乙".into()));
+                let end_loop = loop_.clone();
+                let timer_dispatch = Rc::clone(&dispatch);
+                let timer_measure = Rc::clone(&measure);
+                gtk::glib::timeout_add_local_once(Duration::from_millis(50 - phase), move || {
+                    timer_measure(&timer_dispatch);
+                    end_loop.quit();
+                });
+                if active {
+                    dispatch.schedule_idle(move |dispatch| measure(dispatch));
+                }
+                loop_.run();
+                // If the host delayed the idle until after the poll, drain it
+                // before the next case, checking that no duplicate is received.
+                while dispatch.idle.get() {
+                    context.iteration(true);
+                }
+                samples[usize::from(active)].push(elapsed.get().expect("exact receipt"));
+            }
+        }
+        for (label, mut values) in ["poll", "idle"].into_iter().zip(samples) {
+            values.sort_unstable();
+            eprintln!(
+                "{label} dispatch P50 {:?} P95 {:?}; samples {values:?}",
+                values[9], values[18]
+            );
+        }
     }
 
     #[test]

@@ -813,8 +813,10 @@ mod gapless_tests {
             .flat_map(|(_, _, bytes, _)| bytes.iter().copied())
             .collect();
         let samples: Vec<_> = bytes
-            .chunks_exact(2)
-            .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|bytes| i16::from_le_bytes(*bytes))
             .collect();
         let samples_per_track = (rate as usize / 2) * usize::from(channels);
         assert_eq!(bytes.len(), samples_per_track * tracks * 2);
@@ -831,8 +833,10 @@ mod gapless_tests {
                 let bytes = std::fs::read(path).unwrap();
                 bytes[spec.data_offset as usize
                     ..spec.data_offset as usize + spec.frames as usize * usize::from(channels) * 2]
-                    .chunks_exact(2)
-                    .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|bytes| i16::from_le_bytes(*bytes))
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -1267,8 +1271,10 @@ mod effects_render_tests {
             let map = sample.buffer().unwrap().map_readable().unwrap();
             captured.lock().unwrap().extend(
                 map.as_slice()
-                    .chunks_exact(4)
-                    .map(|sample| f32::from_le_bytes(sample.try_into().unwrap())),
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|sample| f32::from_le_bytes(*sample)),
             );
             Some(gst::FlowReturn::Ok.to_value())
         });

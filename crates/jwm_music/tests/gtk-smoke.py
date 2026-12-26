@@ -158,6 +158,29 @@ os.execv(real, [real, *sys.argv[1:]])
         wait(lambda all_nodes: not any("Native Library Fixture" in node.name for node in all_nodes))
         search.queryEditableText().setTextContents("Native")
         wait(lambda all_nodes: any("Native Library Fixture" in node.name for node in all_nodes))
+        # Consecutive real entry edits must settle on the latest actionable
+        # result. Use distinct one-row targets and the same
+        # list/selection oracle used by the native scan-pressure fixture.
+        def actionable_search(all_nodes, title):
+            return any(
+                node.getRoleName() == "list" and node.name == "Library"
+                and node.childCount == 1
+                and node.getState().contains(pyatspi.STATE_SENSITIVE)
+                and node[0].childCount == 1
+                and node[0][0].name.startswith(title + "\n")
+                and node[0][0].getState().contains(pyatspi.STATE_SHOWING)
+                and node[0].getState().contains(pyatspi.STATE_SELECTED)
+                for node in all_nodes
+            )
+        for query, title in [("Queue First", "Queue First"),
+                             ("Queue Second", "Queue Second"),
+                             ("Native", "Native Library Fixture")]:
+            assert search.queryEditableText().setTextContents("NeverMatchingMusicTerm")
+            assert search.queryEditableText().setTextContents("obsolete")
+            started = time.monotonic_ns()
+            assert search.queryEditableText().setTextContents(query)
+            wait(lambda all_nodes: actionable_search(all_nodes, title))
+            print(f"Music latest query actionable: {title}, receipt {(time.monotonic_ns()-started)/1e6:.2f}ms (AT-SPI polling)", flush=True)
         label = wait(lambda all_nodes: next((node for node in all_nodes if "Native Library Fixture" in node.name),None))
         identifier = subprocess.check_output(["xdotool","search","--onlyvisible","--name","^JWM Music$"],text=True).splitlines()[0]
         subprocess.run(["xdotool","windowfocus","--sync",identifier,"key","ctrl+p"],check=True)
