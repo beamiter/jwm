@@ -1479,7 +1479,7 @@ impl SearchPanel {
 
 /// Deliver focus-out while GTK can still dispatch it to the query's GtkText.
 /// Disabling the whole panel first leaves its text cursor active during the scan.
-fn suspend_for_reveal(window: &gtk::Window) -> impl FnOnce(&gtk::Window) + use<> {
+pub(super) fn suspend_for_reveal(window: &gtk::Window) -> impl FnOnce(&gtk::Window) + use<> {
     let previous = gtk::prelude::GtkWindowExt::focus(window).map(|focus| {
         let selection = focus.downcast_ref::<gtk::Text>().map(|text| {
             let cursor = text.position();

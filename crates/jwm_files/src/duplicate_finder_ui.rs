@@ -1,466 +1,474 @@
-//! Read-only duplicate file discovery by size, head/tail sample, and verified SHA-256 (Alt+D).
-use crate::{Shared, browser_chrome, transfer_progress::format_bytes};
-use futures_channel::oneshot;
-use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
-use jwm_file_core::{Cancellation, FileIdentity, display_native_name, file_sha256};
+//! Read-only duplicate discovery (Alt+D). Size and end samples only narrow
+//! the candidates. Every reported copy has a complete verified digest.
+use crate::{
+    IndexedReveal,
+    row_model::FileIcon,
+    storage_tools::{
+        Language, Panel, Progress, ProgressSlot, Root, Summary, icon_button, single_line,
+    },
+    transfer_progress::format_bytes,
+};
+use gtk4::{self as gtk, prelude::*};
+use jwm_content_ui::results::ResultList;
+use jwm_file_core::{
+    Cancellation, ChecksumError, ContentSample, FileDigest, FileIdentity, FileKind, ListError,
+    WalkOptions, check_index_root, display_contains, display_native_name, visit_local_index,
+};
 use std::{
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
-    fs::{self, File},
-    io::{Read, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
-    thread,
+    sync::Arc,
 };
 
-const TITLE: &str = "JWM Files · 重复文件发现（只读）";
 const MAX_SCAN_FILES: usize = 100_000;
-const SAMPLE_BYTES: usize = 4096;
+const MAX_PATH_BYTES: usize = 64 * 1024 * 1024;
+const OPTIONS: WalkOptions = WalkOptions {
+    entries: 160_000,
+    directories: 16_384,
+    depth: 48,
+    show_hidden: true,
+};
 
-#[derive(Clone, Debug)]
-pub(crate) struct DuplicateGroup {
-    pub(crate) sha256_hex: String,
-    pub(crate) bytes: u64,
-    pub(crate) paths: Vec<PathBuf>,
+struct Member {
+    relative: PathBuf,
+    parent: FileIdentity,
+    item: FileIdentity,
+}
+
+impl Member {
+    fn location(&self, root: &Root) -> IndexedReveal {
+        IndexedReveal {
+            root: root.path.clone(),
+            root_identity: root.identity,
+            relative: self.relative.clone(),
+            parent: self.parent,
+            item: self.item,
+            kind: FileKind::Regular,
+        }
+    }
+}
+
+struct DuplicateGroup {
+    sha256_hex: String,
+    bytes: u64,
+    members: Vec<Member>,
 }
 
 impl DuplicateGroup {
-    pub(crate) fn wasted_bytes(&self) -> u64 {
+    fn extra_bytes(&self) -> u64 {
         self.bytes
-            .saturating_mul(self.paths.len().saturating_sub(1) as u64)
+            .saturating_mul(self.members.len().saturating_sub(1) as u64)
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct DuplicateReport {
-    pub(crate) scanned_files: usize,
-    pub(crate) truncated: bool,
-    pub(crate) groups: Vec<DuplicateGroup>,
+pub(super) struct DuplicateReport {
+    pub summary: Summary,
+    root: Root,
+    groups: Vec<DuplicateGroup>,
 }
 
 impl DuplicateReport {
-    pub(crate) fn total_wasted_bytes(&self) -> u64 {
+    fn total_extra_bytes(&self) -> u64 {
         self.groups
             .iter()
-            .fold(0u64, |acc, g| acc.saturating_add(g.wasted_bytes()))
+            .fold(0u64, |sum, group| sum.saturating_add(group.extra_bytes()))
     }
 
-    pub(crate) fn duplicate_copies(&self) -> usize {
+    fn duplicate_copies(&self) -> usize {
         self.groups
             .iter()
-            .map(|g| g.paths.len().saturating_sub(1))
+            .map(|g| g.members.len().saturating_sub(1))
             .sum()
     }
-}
 
-fn fnv1a_update(mut hash: u64, data: &[u8]) -> u64 {
-    for &b in data {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
-fn quick_fingerprint(path: &Path, size: u64) -> Option<u64> {
-    let mut file = File::open(path).ok()?;
-    let mut buf = [0u8; SAMPLE_BYTES];
-    let mut hash = 0xcbf29ce484222325u64;
-    let head = file.read(&mut buf).ok()?;
-    hash = fnv1a_update(hash, &buf[..head]);
-    if size > SAMPLE_BYTES as u64 {
-        let tail_offset = size.saturating_sub(SAMPLE_BYTES as u64);
-        if file.seek(SeekFrom::Start(tail_offset)).is_ok() {
-            let tail = file.read(&mut buf).ok()?;
-            hash = fnv1a_update(hash, &buf[..tail]);
-        }
-    }
-    Some(hash)
-}
-
-/// Pure read-only 3-stage duplicate discovery: exact size -> head/tail fingerprint -> verified SHA-256.
-/// Never follows symlinks, stays on the same mount, and deduplicates hardlinks by (dev, ino).
-pub(crate) fn find_duplicates(
-    root: &Path,
-    cancel: &Cancellation,
-) -> Result<DuplicateReport, String> {
-    let root_meta = fs::symlink_metadata(root).map_err(|e| format!("无法读取目录：{e}"))?;
-    if !root_meta.is_dir() {
-        return Err("目标不是目录。".into());
-    }
-    let root_dev = root_meta.dev();
-    let mut by_size: HashMap<u64, Vec<(PathBuf, FileIdentity)>> = HashMap::new();
-    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
-    let mut stack = vec![root.to_path_buf()];
-    let mut scanned_files = 0usize;
-    let mut truncated = false;
-
-    while let Some(dir) = stack.pop() {
-        if cancel.check().is_err() {
-            return Err("扫描已取消。".into());
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry_res in entries {
+    // Keep every copy visible for comparison when a single path matches.
+    // Highlight that path without making GTK scan the whole group.
+    fn matching(&self, query: &str, cancel: &Cancellation) -> (Vec<u32>, Vec<Option<u32>>) {
+        let mut keys = Vec::new();
+        let mut preferred = vec![None; self.groups.len()];
+        // A common one-letter filename query such as "a" must not match
+        // nearly every group because the letter occurs in its checksum.
+        let digest = query.len() >= 8 && query.bytes().all(|c| c.is_ascii_hexdigit());
+        for (i, group) in self.groups.iter().enumerate() {
             if cancel.check().is_err() {
-                return Err("扫描已取消。".into());
-            }
-            if scanned_files >= MAX_SCAN_FILES {
-                truncated = true;
                 break;
             }
-            let Ok(entry) = entry_res else { continue };
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                if meta.dev() == root_dev {
-                    stack.push(path);
+            if query.is_empty() || (digest && group.sha256_hex.contains(query)) {
+                keys.push(i as u32);
+            } else {
+                for (j, item) in group.members.iter().enumerate() {
+                    if cancel.check().is_err() {
+                        break;
+                    }
+                    let name = display_native_name(item.relative.as_os_str());
+                    if display_contains(&name.to_lowercase(), query) {
+                        keys.push(i as u32);
+                        preferred[i] = Some(j as u32);
+                        break;
+                    }
                 }
-            } else if meta.is_file() {
-                scanned_files += 1;
-                let size = meta.len();
-                if size == 0 {
-                    continue;
-                }
-                let id = FileIdentity {
-                    device: meta.dev(),
-                    inode: meta.ino(),
-                };
-                if !seen_inodes.insert((id.device, id.inode)) {
-                    continue;
-                }
-                by_size.entry(size).or_default().push((path, id));
             }
         }
-        if truncated {
-            break;
-        }
+        (keys, preferred)
     }
+}
 
-    // Stage 2 & 3: sample hash then full verified SHA-256 only on colliding buckets.
+pub(super) fn find_duplicates(
+    root: Root,
+    cancel: &Cancellation,
+    progress: &ProgressSlot,
+) -> Result<DuplicateReport, ListError> {
+    let mut by_size = HashMap::<u64, Vec<Member>>::new();
+    let mut inodes = HashSet::new();
+    let mut seen = 0usize;
+    let mut path_budget = MAX_PATH_BYTES;
+    let mut limited = false;
+    let walk = visit_local_index(&root.path, root.identity, OPTIONS, cancel, |entry| {
+        seen += 1;
+        if seen.is_multiple_of(128) {
+            Progress::Entries(seen).publish(progress);
+        }
+        if entry.kind != FileKind::Regular {
+            return;
+        }
+        let Some(bytes) = entry.bytes.filter(|size| *size > 0) else {
+            return;
+        };
+        if inodes.contains(&entry.identity) {
+            return;
+        }
+        let cost = entry.relative.as_os_str().len();
+        if cost > path_budget || inodes.len() >= MAX_SCAN_FILES {
+            limited = true;
+            return;
+        }
+        path_budget -= cost;
+        inodes.insert(entry.identity);
+        by_size.entry(bytes).or_default().push(Member {
+            relative: entry.relative.to_owned(),
+            parent: entry.parent_identity,
+            item: entry.identity,
+        });
+    })?;
+    drop(inodes);
+    by_size.retain(|_, items| items.len() > 1);
+    let count = by_size.values().map(Vec::len).sum();
+    let mut checked = 0usize;
+    let mut skipped = walk.skipped as u64;
     let mut groups = Vec::new();
-    for (size, candidates) in by_size {
-        if candidates.len() < 2 {
-            continue;
-        }
-        if cancel.check().is_err() {
-            return Err("扫描已取消。".into());
-        }
-        let mut by_sample: HashMap<u64, Vec<(PathBuf, FileIdentity)>> = HashMap::new();
-        for (path, id) in candidates {
-            if let Some(fp) = quick_fingerprint(&path, size) {
-                by_sample.entry(fp).or_default().push((path, id));
+    let mut full_reads = 0usize;
+    for (bytes, items) in by_size {
+        let mut verify = HashMap::<[u8; 32], Vec<Member>>::new();
+        let mut complete = HashMap::<[u8; 32], Vec<Member>>::new();
+        for member in items {
+            cancel.check()?;
+            if checked.is_multiple_of(64) {
+                Progress::Samples(checked, count).publish(progress);
+            }
+            checked += 1;
+            match member.location(&root).sample_content(bytes, cancel) {
+                Ok(ContentSample::Complete(digest)) => {
+                    complete.entry(digest.sha256).or_default().push(member)
+                }
+                Ok(ContentSample::Edges(sample)) => verify.entry(sample).or_default().push(member),
+                Err(ChecksumError::Cancelled) => return Err(ListError::Cancelled),
+                Err(_) => skipped += 1,
             }
         }
-        for (_, sample_bucket) in by_sample {
-            if sample_bucket.len() < 2 {
-                continue;
+        for bucket in verify.into_values().filter(|bucket| bucket.len() >= 2) {
+            for member in bucket {
+                cancel.check()?;
+                full_reads += 1;
+                let report = |done| {
+                    Progress::Digest {
+                        file: full_reads,
+                        done,
+                        bytes,
+                    }
+                    .publish(progress);
+                };
+                report(0);
+                match member
+                    .location(&root)
+                    .content_sha256_with_progress(bytes, cancel, report)
+                {
+                    Ok(digest) => complete.entry(digest.sha256).or_default().push(member),
+                    Err(ChecksumError::Cancelled) => return Err(ListError::Cancelled),
+                    Err(_) => skipped += 1,
+                }
             }
-            let mut by_sha: HashMap<String, Vec<PathBuf>> = HashMap::new();
-            for (path, id) in sample_bucket {
-                if cancel.check().is_err() {
-                    return Err("扫描已取消。".into());
-                }
-                if let Ok(digest) = file_sha256(&path, id, cancel) {
-                    by_sha.entry(digest.hex()).or_default().push(path);
-                }
-            }
-            for (sha256_hex, mut paths) in by_sha {
-                if paths.len() >= 2 {
-                    paths.sort();
-                    groups.push(DuplicateGroup {
-                        sha256_hex,
-                        bytes: size,
-                        paths,
-                    });
-                }
+        }
+        for (sha256, mut members) in complete {
+            if members.len() >= 2 {
+                members.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
+                groups.push(DuplicateGroup {
+                    sha256_hex: FileDigest { sha256, bytes }.hex(),
+                    bytes,
+                    members,
+                });
             }
         }
     }
-
-    groups.sort_by(|a, b| {
-        b.wasted_bytes()
-            .cmp(&a.wasted_bytes())
+    cancel.check()?;
+    check_index_root(&root.path, root.identity)?;
+    groups.sort_unstable_by(|a, b| {
+        b.extra_bytes()
+            .cmp(&a.extra_bytes())
             .then_with(|| b.bytes.cmp(&a.bytes))
+            .then_with(|| a.members[0].relative.cmp(&b.members[0].relative))
     });
-
+    cancel.check()?;
     Ok(DuplicateReport {
-        scanned_files,
-        truncated,
+        root,
         groups,
+        summary: Summary {
+            observed: walk.observed_names as u64,
+            skipped,
+            excluded_mounts: walk.excluded_mounts as u64,
+            incomplete: walk.incomplete || limited || skipped > 0,
+            limited: walk.limit_reached || limited,
+        },
     })
 }
 
-fn kpi_card(title: &str, name: &str) -> (gtk::Box, gtk::Label) {
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    card.add_css_class("jwm-inspector-card");
-    card.set_hexpand(true);
-    let label = gtk::Label::new(Some(title));
-    label.add_css_class("jwm-inspector-key");
-    label.set_xalign(0.0);
-    let value = gtk::Label::new(Some("—"));
-    value.set_widget_name(name);
-    value.add_css_class("title-3");
-    value.add_css_class("jwm-numeric");
-    value.set_xalign(0.0);
-    card.append(&label);
-    card.append(&value);
-    (card, value)
+fn group_row(report: Arc<DuplicateReport>, lang: Language) -> (gtk::Box, impl Fn(u32)) {
+    let row = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    row.add_css_class("jwm-space-row");
+    let title = single_line();
+    title.add_css_class("heading");
+    let data = single_line();
+    data.add_css_class("jwm-numeric");
+    row.append(&title);
+    row.append(&data);
+    (row, move |key| {
+        let group = &report.groups[key as usize];
+        let count = group.members.len();
+        let size = format_bytes(group.bytes);
+        let extra = format_bytes(group.extra_bytes());
+        let index = key + 1;
+        let file = group.members[0].relative.file_name().unwrap_or_default();
+        let label = format!("#{index} · {}", display_native_name(file));
+        title.set_text(&label);
+        title.set_tooltip_text(Some(&label));
+        let info = match lang {
+            Language::Chinese => format!("{count} × {size} · 重复 {extra}"),
+            Language::English => format!("{count} × {size} · {extra} extra"),
+        };
+        data.set_text(&info);
+        data.set_tooltip_text(Some(&info));
+    })
 }
 
-fn show(
-    parent: &gtk::ApplicationWindow,
-    target_dir: PathBuf,
-    navigate: Rc<dyn Fn(PathBuf)>,
-) -> gtk::Window {
-    let dialog = gtk::Window::builder()
-        .title(TITLE)
-        .transient_for(parent)
-        .destroy_with_parent(true)
-        .default_width(740)
-        .default_height(540)
-        .build();
-    dialog.set_application(parent.application().as_ref());
-    browser_chrome::style(&dialog);
-    dialog.add_css_class("jwm-space-analyzer");
-    dialog.set_widget_name("jwm-files-duplicate-finder");
-
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    root.set_margin_start(16);
-    root.set_margin_end(16);
-    root.set_margin_top(14);
-    root.set_margin_bottom(14);
-
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let path_label = gtk::Label::new(Some(&display_native_name(target_dir.as_os_str())));
-    path_label.add_css_class("heading");
-    path_label.set_xalign(0.0);
-    path_label.set_hexpand(true);
-    path_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    let status_label = gtk::Label::new(Some("正在按大小与 SHA-256 扫描重复文件…"));
-    status_label.set_widget_name("jwm-files-dup-status");
-    status_label.add_css_class("dim-label");
-    header.append(&path_label);
-    header.append(&status_label);
-    root.append(&header);
-
-    let kpi_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let (groups_card, groups_val) = kpi_card("重复文件组", "jwm-files-dup-groups");
-    let (copies_card, copies_val) = kpi_card("多余副本数", "jwm-files-dup-copies");
-    let (wasted_card, wasted_val) = kpi_card("可释放空间", "jwm-files-dup-wasted");
-    kpi_row.append(&groups_card);
-    kpi_row.append(&copies_card);
-    kpi_row.append(&wasted_card);
-    root.append(&kpi_row);
-
-    let list_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    list_box.set_widget_name("jwm-files-dup-list");
-    let scroll = gtk::ScrolledWindow::builder()
-        .vexpand(true)
-        .hexpand(true)
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&list_box)
-        .build();
-    root.append(&scroll);
-
-    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let hint = gtk::Label::new(Some(
-        "只读发现，不自动删除文件；不跟随符号链接且自动排除硬链接 · 按 Esc 关闭",
-    ));
-    hint.add_css_class("dim-label");
-    hint.set_xalign(0.0);
-    hint.set_hexpand(true);
-    let close_btn = gtk::Button::with_label("关闭");
-    close_btn.connect_clicked({
-        let dialog = dialog.downgrade();
-        move |_| {
-            if let Some(dialog) = dialog.upgrade() {
-                dialog.close();
-            }
-        }
-    });
-    footer.append(&hint);
-    footer.append(&close_btn);
-    root.append(&footer);
-
-    dialog.set_child(Some(&root));
-
-    let cancel = Cancellation::default();
-    dialog.connect_destroy({
-        let cancel = cancel.clone();
-        move |_| cancel.cancel()
-    });
-
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed({
-        let dialog = dialog.downgrade();
-        move |_, key, _, _| {
-            if key == gdk::Key::Escape
-                && let Some(dialog) = dialog.upgrade()
-            {
-                dialog.close();
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        }
-    });
-    dialog.add_controller(keys);
-
-    let (send, receive) = oneshot::channel();
-    let scan_path = target_dir.clone();
-    let scan_cancel = cancel.clone();
-    let _ = thread::Builder::new()
-        .name("jwm-files-dup-finder".into())
-        .spawn(move || {
-            let report = find_duplicates(&scan_path, &scan_cancel);
-            let _ = send.send(report);
-        });
-
-    let weak_dialog = dialog.downgrade();
-    glib::MainContext::default().spawn_local(async move {
-        let Ok(result) = receive.await else {
+fn member_row(
+    report: Arc<DuplicateReport>,
+    group: Rc<Cell<Option<u32>>>,
+) -> (gtk::Box, impl Fn(u32)) {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.add_css_class("jwm-space-row");
+    let icon = gtk::Image::new();
+    icon.set_pixel_size(20);
+    row.append(&icon);
+    let labels = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    let name = single_line();
+    let parent = single_line();
+    parent.add_css_class("dim-label");
+    labels.append(&name);
+    labels.append(&parent);
+    row.append(&labels);
+    (row, move |key| {
+        let Some(index) = group.get() else {
             return;
         };
-        let Some(dialog) = weak_dialog.upgrade() else {
-            return;
-        };
-        match result {
-            Err(err) => status_label.set_text(&err),
-            Ok(report) => {
-                let mut note = format!("已扫描 {} 个文件", report.scanned_files);
-                if report.truncated {
-                    note.push_str("（已达 10 万项上限）");
-                }
-                status_label.set_text(&note);
-                groups_val.set_text(&report.groups.len().to_string());
-                copies_val.set_text(&report.duplicate_copies().to_string());
-                wasted_val.set_text(&format_bytes(report.total_wasted_bytes()));
-
-                if report.groups.is_empty() {
-                    let empty = gtk::Label::new(Some("未发现内容完全相同的重复文件。"));
-                    empty.add_css_class("dim-label");
-                    empty.set_margin_top(24);
-                    list_box.append(&empty);
-                    return;
-                }
-
-                for (idx, group) in report.groups.into_iter().take(60).enumerate() {
-                    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
-                    card.add_css_class("jwm-inspector-card");
-
-                    let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                    let short_sha: String = group.sha256_hex.chars().take(12).collect();
-                    let title = gtk::Label::new(Some(&format!(
-                        "组 #{} · {} 份相同 · 单份 {} · 可省 {}",
-                        idx + 1,
-                        group.paths.len(),
-                        format_bytes(group.bytes),
-                        format_bytes(group.wasted_bytes()),
-                    )));
-                    title.add_css_class("heading");
-                    title.add_css_class("jwm-numeric");
-                    title.set_xalign(0.0);
-                    title.set_hexpand(true);
-                    let sha_badge = gtk::Label::new(Some(&format!("SHA-256: {short_sha}…")));
-                    sha_badge.add_css_class("jwm-disk-space");
-                    sha_badge.set_tooltip_text(Some(&group.sha256_hex));
-                    top.append(&title);
-                    top.append(&sha_badge);
-                    card.append(&top);
-
-                    for path in group.paths {
-                        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-                        let rel = path
-                            .strip_prefix(&target_dir)
-                            .unwrap_or(&path)
-                            .to_path_buf();
-                        let lbl = gtk::Label::new(Some(&display_native_name(rel.as_os_str())));
-                        lbl.set_xalign(0.0);
-                        lbl.set_hexpand(true);
-                        lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-                        lbl.set_selectable(true);
-                        lbl.set_tooltip_text(Some(&display_native_name(path.as_os_str())));
-                        row.append(&lbl);
-
-                        let copy_btn = gtk::Button::from_icon_name("edit-copy-symbolic");
-                        copy_btn.add_css_class("flat");
-                        copy_btn.set_tooltip_text(Some("复制完整路径"));
-                        let copy_path = display_native_name(path.as_os_str());
-                        copy_btn.connect_clicked(move |btn| {
-                            WidgetExt::display(btn).clipboard().set_text(&copy_path);
-                        });
-                        row.append(&copy_btn);
-
-                        if let Some(parent_dir) = path.parent().map(Path::to_path_buf) {
-                            let go_btn = gtk::Button::with_label("打开所在目录");
-                            go_btn.add_css_class("flat");
-                            let nav = navigate.clone();
-                            let dlg = dialog.downgrade();
-                            go_btn.connect_clicked(move |_| {
-                                nav(parent_dir.clone());
-                                if let Some(d) = dlg.upgrade() {
-                                    d.close();
-                                }
-                            });
-                            row.append(&go_btn);
-                        }
-                        card.append(&row);
-                    }
-                    list_box.append(&card);
-                }
-            }
-        }
-    });
-
-    dialog.present();
-    dialog
+        let item = &report.groups[index as usize].members[key as usize];
+        let path = &item.relative;
+        let file = path.file_name().unwrap_or_default();
+        FileIcon::for_entry(FileKind::Regular, file).apply(&icon);
+        name.set_text(&display_native_name(file));
+        let folder = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map_or_else(
+                || display_native_name(report.root.path.as_os_str()),
+                |dir| display_native_name(dir.as_os_str()),
+            );
+        parent.set_text(&folder);
+        let full = display_native_name(report.root.path.join(path).as_os_str());
+        name.set_tooltip_text(Some(&full));
+        parent.set_tooltip_text(Some(&full));
+    })
 }
 
-pub(super) fn install(
-    app: &gtk::Application,
-    window: &gtk::ApplicationWindow,
-    state: &Shared,
-    navigate: impl Fn(PathBuf) + 'static,
-) {
-    let action = gio::SimpleAction::new("find-duplicates", None);
-    let weak_window = window.downgrade();
-    let state = state.clone();
-    let navigate: Rc<dyn Fn(PathBuf)> = Rc::new(navigate);
-    let active = glib::WeakRef::<gtk::Window>::new();
-    action.connect_activate(move |_, _| {
-        if let Some(panel) = active.upgrade()
-            && panel.is_visible()
+pub(super) fn present(panel: &Rc<Panel>, data: DuplicateReport) {
+    let report = Arc::new(data);
+    let lang = panel.lang;
+    for (label, text) in panel.metrics.iter().zip([
+        report.groups.len().to_string(),
+        report.duplicate_copies().to_string(),
+        format_bytes(report.total_extra_bytes()).to_string(),
+    ]) {
+        label.set_text(&text);
+    }
+
+    let groups = ResultList::new(lang.text("重复文件组", "Duplicate groups"), {
+        let report = report.clone();
+        move || group_row(report.clone(), lang)
+    });
+    groups.view.set_widget_name("jwm-files-dup-items");
+    groups.scroll.add_css_class("jwm-storage-list");
+    let active = Rc::new(Cell::new(None));
+    let members = ResultList::new(
+        lang.text("组内全部副本", "All copies in this group"),
         {
-            panel.close();
-        }
-        let Some(window) = weak_window.upgrade() else {
-            return;
-        };
-        let dir = {
-            let browser = state.borrow();
-            if browser.in_knowledge() || browser.tabs.active().remote.is_some() {
-                return;
+            let report = report.clone();
+            let active = active.clone();
+            move || member_row(report.clone(), active.clone())
+        },
+    );
+    members.view.set_widget_name("jwm-files-dup-members");
+    members.scroll.add_css_class("jwm-storage-list");
+    let preferred = Rc::new(RefCell::new(Vec::<Option<u32>>::new()));
+    let details = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    details.set_margin_start(6);
+    groups.scroll.set_margin_end(6);
+    let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let hash = single_line();
+    hash.add_css_class("jwm-numeric");
+    hash.set_widget_name("jwm-dup-digest");
+    let copy_hash = icon_button(
+        "edit-copy-symbolic",
+        lang.text("复制 SHA-256", "Copy SHA-256"),
+    );
+    copy_hash.set_widget_name("jwm-dup-copy-digest");
+    copy_hash.connect_clicked({
+        let weak = Rc::downgrade(panel);
+        let report = report.clone();
+        let active = active.clone();
+        move |button| {
+            if let (Some(key), Some(panel)) = (active.get(), weak.upgrade()) {
+                button
+                    .clipboard()
+                    .set_text(&report.groups[key as usize].sha256_hex);
+                panel.message(lang.text("已复制 SHA-256", "SHA-256 copied"));
             }
-            browser.path().clone()
-        };
-        let panel = show(&window, dir, navigate.clone());
-        active.set(Some(&panel));
+        }
     });
-    window.add_action(&action);
-    app.set_accels_for_action("win.find-duplicates", &["<Alt>d"]);
+    heading.append(&hash);
+    heading.append(&copy_hash);
+    details.append(&heading);
+    details.append(&members.scroll);
+    let split = gtk::Paned::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .start_child(&groups.scroll)
+        .end_child(&details)
+        .position(260)
+        .wide_handle(true)
+        .vexpand(true)
+        .build();
+    panel.body.append(&split);
+    let empty = gtk::Label::new(None);
+    empty.set_wrap(true);
+    empty.set_vexpand(true);
+    empty.set_visible(false);
+    panel.body.append(&empty);
+    members.connect_selected({
+        let weak = Rc::downgrade(panel);
+        let report = report.clone();
+        let active = active.clone();
+        move |key| {
+            if let Some(panel) = weak.upgrade() {
+                let item = active.get().zip(key).map(|(i, j)| {
+                    report.groups[i as usize].members[j as usize].location(&report.root)
+                });
+                panel.select(item);
+            }
+        }
+    });
+    members.connect_activate({
+        let weak = Rc::downgrade(panel);
+        let report = report.clone();
+        let active = active.clone();
+        move |key| {
+            if let (Some(panel), Some(i)) = (weak.upgrade(), active.get()) {
+                panel.select(Some(
+                    report.groups[i as usize].members[key as usize].location(&report.root),
+                ));
+                panel.reveal_selected();
+            }
+        }
+    });
+    groups.connect_activate({
+        let view = members.view.downgrade();
+        move |_| {
+            if let Some(view) = view.upgrade() {
+                view.grab_focus();
+            }
+        }
+    });
+    groups.connect_selected({
+        let report = report.clone();
+        let preferred = preferred.clone();
+        move |key| {
+            let previous = active.replace(key);
+            if let Some(i) = key {
+                let group = &report.groups[i as usize];
+                hash.set_text(&format!("SHA-256 · {}", group.sha256_hex));
+                hash.set_tooltip_text(Some(&group.sha256_hex));
+                let matched = preferred.borrow()[i as usize];
+                let retained = members.selected().filter(|_| previous == key);
+                members.replace(
+                    (0..group.members.len() as u32).collect(),
+                    matched.or(retained),
+                );
+            } else {
+                members.replace(Vec::new(), None);
+                hash.set_text("");
+                hash.set_tooltip_text(None);
+            }
+            copy_hash.set_sensitive(key.is_some());
+        }
+    });
+    panel.on_filter(move |panel, query| {
+        let total = report.groups.len();
+        let partial = report.summary.incomplete;
+        let report = report.clone();
+        let groups = groups.clone();
+        let preferred = preferred.clone();
+        let split = split.clone();
+        let empty = empty.clone();
+        panel.project(
+            move |cancel| report.matching(&query, cancel),
+            move |panel, (keys, paths)| {
+                preferred.replace(paths);
+                panel.count.set_text(&format!("{} / {}", keys.len(), total));
+                empty.set_text(if total != 0 {
+                    lang.text("没有匹配的路径或摘要", "No matching path or checksum")
+                } else if partial {
+                    lang.text(
+                        "已核验的文件中未发现重复内容。部分项目未能检查。",
+                        "No matches among verified files. Some items could not be checked.",
+                    )
+                } else {
+                    lang.text("未发现重复的非空文件", "No duplicate nonempty files")
+                });
+                empty.set_visible(keys.is_empty());
+                split.set_visible(!keys.is_empty());
+                groups.replace(keys, groups.selected());
+            },
+        );
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        fs,
+        os::unix::fs::symlink,
+        sync::Mutex,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     #[test]
     fn finds_true_duplicates_and_ignores_hardlinks_symlinks_and_unique_content() {
@@ -468,28 +476,52 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("jwm-dup-test-{nonce}"));
-        fs::create_dir_all(root.join("sub")).unwrap();
+        let dir = std::env::temp_dir().join(format!("jwm-dup-test-{nonce}"));
+        fs::create_dir_all(dir.join("sub")).unwrap();
         let payload = b"identical-duplicate-content-1234567890";
-        fs::write(root.join("a.txt"), payload).unwrap();
-        fs::write(root.join("sub/b.txt"), payload).unwrap();
-        // Same size, different content -> not a duplicate.
-        fs::write(
-            root.join("c.txt"),
-            b"different-duplicate-content-1234567890",
-        )
-        .unwrap();
-        // Hardlink to a.txt -> same inode, must not be counted as duplicate copy.
-        fs::hard_link(root.join("a.txt"), root.join("a_hardlink.txt")).unwrap();
-        // Symlink to a.txt -> ignored.
-        symlink(root.join("a.txt"), root.join("a_symlink.txt")).unwrap();
+        fs::write(dir.join("a.txt"), payload).unwrap();
+        fs::write(dir.join("sub/b.txt"), payload).unwrap();
+        fs::write(dir.join("c.txt"), b"different-duplicate-content-1234567890").unwrap();
+        fs::hard_link(dir.join("a.txt"), dir.join("a_hardlink.txt")).unwrap();
+        symlink(dir.join("a.txt"), dir.join("a_symlink.txt")).unwrap();
+        fs::write(dir.join("empty-a"), []).unwrap();
+        fs::write(dir.join("empty-b"), []).unwrap();
 
-        let report = find_duplicates(&root, &Cancellation::default()).unwrap();
-        assert_eq!(report.groups.len(), 1);
-        assert_eq!(report.groups[0].paths.len(), 2);
-        assert_eq!(report.groups[0].bytes, payload.len() as u64);
-        assert_eq!(report.total_wasted_bytes(), payload.len() as u64);
-
-        let _ = fs::remove_dir_all(&root);
+        // Identical sample bytes, different middle. Only a complete
+        // content check can distinguish these.
+        let mut bytes = vec![1; 10_000];
+        fs::write(dir.join("large-a"), &bytes).unwrap();
+        fs::write(dir.join("large-b"), &bytes).unwrap();
+        bytes[5000] = 2;
+        fs::write(dir.join("large-c"), &bytes).unwrap();
+        let root = Root {
+            path: dir.clone(),
+            identity: jwm_file_core::DirectoryHandle::open(&dir)
+                .unwrap()
+                .identity(),
+        };
+        let progress = Arc::new(Mutex::new(Progress::Entries(0)));
+        let cancel = Cancellation::default();
+        let report = find_duplicates(root.clone(), &cancel, &progress).unwrap();
+        assert_eq!(report.groups.len(), 2);
+        assert_eq!(report.groups[0].members.len(), 2);
+        assert_eq!(report.groups[1].members.len(), 2);
+        assert_eq!(report.groups[1].bytes, payload.len() as u64);
+        assert_eq!(report.total_extra_bytes(), payload.len() as u64 + 10_000);
+        assert_eq!(
+            report.matching("sub/b", &cancel),
+            (vec![1], vec![None, Some(1)])
+        );
+        let digest = &report.groups[0].sha256_hex;
+        assert_eq!(report.matching(&digest[12..20], &cancel).0, [0]);
+        let short = digest.chars().find(char::is_ascii_digit).unwrap();
+        assert!(report.matching(&short.to_string(), &cancel).0.is_empty());
+        assert!(!report.summary.incomplete);
+        cancel.cancel();
+        assert!(matches!(
+            find_duplicates(root, &cancel, &progress),
+            Err(ListError::Cancelled)
+        ));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

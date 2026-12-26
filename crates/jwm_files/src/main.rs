@@ -127,6 +127,7 @@ mod shortcuts_ui;
 #[cfg(all(test, target_os = "linux"))]
 mod sortable_headings_acceptance;
 mod space_analyzer_ui;
+mod storage_tools;
 mod system_transfer;
 mod tab_context;
 #[cfg(all(test, target_os = "linux"))]
@@ -2096,14 +2097,6 @@ fn open_window_for_tabs(
             }
         }
     });
-    space_analyzer_ui::install(app, &window, &state, {
-        let (state, address, status) = (state.clone(), address.clone(), status.clone());
-        move |path| start_scan(&state, path, &address, &status)
-    });
-    duplicate_finder_ui::install(app, &window, &state, {
-        let (state, address, status) = (state.clone(), address.clone(), status.clone());
-        move |path| start_scan(&state, path, &address, &status)
-    });
     let task_center = task_center_ui::TaskCenter::install(&task_center_button, &state);
     command_palette::install(
         app,
@@ -2253,16 +2246,20 @@ fn open_window_for_tabs(
             submit_reveal(placement, request);
         }
     });
-    index_search_ui::install(
+    let reveal_indexed = move |folder, request| {
+        submit_reveal(RevealPlacement::IndexedNew(folder), request);
+    };
+    storage_tools::install(
+        app,
         &window,
         &state,
         &status,
-        &views,
-        &finder,
-        move |folder, request| {
-            submit_reveal(RevealPlacement::IndexedNew(folder), request);
-        },
+        storage_tools::Language::from_preferences(
+            glib::language_names().iter().map(|name| name.as_str()),
+        ),
+        reveal_indexed.clone(),
     );
+    index_search_ui::install(&window, &state, &status, &views, &finder, reveal_indexed);
     app.set_accels_for_action("win.search-subdirectories", &["<Control><Shift>f"]);
     folder_terminal_handoff::install(&window, &state, &status);
     app.set_accels_for_action("win.folder-terminal", &["<Control><Shift>Return"]);

@@ -11,10 +11,31 @@ use std::{
     sync::mpsc,
 };
 
-struct Work {
+/// Shared registration for local, read-only tree scans. Keep this alive
+/// until the worker has dropped its descriptors, even if its window closed.
+pub(super) struct Work {
     path: PathBuf,
     cancel: Cancellation,
     completion: Completion,
+}
+
+impl Work {
+    pub(super) fn track(path: &Path, cancel: Cancellation) -> Rc<Self> {
+        let work = Rc::new(Self {
+            path: path.to_owned(),
+            cancel,
+            completion: Completion::default(),
+        });
+        ACTIVE.with_borrow_mut(|active| {
+            active.retain(|work| work.strong_count() > 0);
+            active.push(Rc::downgrade(&work));
+        });
+        work
+    }
+
+    pub(super) fn finish(&self) {
+        self.completion.finish();
+    }
 }
 
 thread_local! {
@@ -175,15 +196,7 @@ impl Section {
             self.status.set_visible(true);
             return;
         }
-        let work = Rc::new(Work {
-            path: self.path.clone(),
-            cancel: Cancellation::default(),
-            completion: Completion::default(),
-        });
-        ACTIVE.with_borrow_mut(|active| {
-            active.retain(|work| work.strong_count() > 0);
-            active.push(Rc::downgrade(&work));
-        });
+        let work = Work::track(&self.path, Cancellation::default());
         self.active.replace(Some(work.clone()));
         self.button.set_label("取消计算");
         self.status.set_text("正在计算文件夹大小…");
@@ -195,7 +208,7 @@ impl Section {
                 gio::spawn_blocking(move || directory_usage(&path, identity, &cancel)).await;
             // The result carries counts only. The worker's root and open
             // directories have all dropped before a detach can continue.
-            work.completion.finish();
+            work.finish();
             let Some(section) = section.upgrade() else {
                 return;
             };

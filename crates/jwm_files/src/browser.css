@@ -1350,28 +1350,37 @@
 /* ============================================================================
  * 14. Space Analyzer Window
  * ============================================================================ */
-.jwm-space-analyzer .jwm-space-stacked-bar {
+.jwm-space-analyzer .jwm-storage {
+    padding: 14px 16px;
+}
+.jwm-space-analyzer .jwm-storage-list {
+    border: 1px solid @jwm_hairline_strong;
     border-radius: 10px;
-    background-color: alpha(@theme_fg_color, 0.06);
-    padding: 3px;
-    box-shadow: inset 0 0 0 1px @jwm_hairline;
-}
-.jwm-space-analyzer .jwm-space-segment {
-    border-radius: 6px;
-    min-height: 12px;
-}
-.jwm-space-analyzer .jwm-space-cat-images { background-color: #9664d1; color: #9664d1; }
-.jwm-space-analyzer .jwm-space-cat-media { background-color: #d9567c; color: #d9567c; }
-.jwm-space-analyzer .jwm-space-cat-documents { background-color: #cf5448; color: #cf5448; }
-.jwm-space-analyzer .jwm-space-cat-code { background-color: #23989e; color: #23989e; }
-.jwm-space-analyzer .jwm-space-cat-archives { background-color: #c28529; color: #c28529; }
-.jwm-space-analyzer .jwm-space-cat-other { background-color: #5882d4; color: #5882d4; }
-.jwm-space-analyzer .jwm-tag-dot { background-color: transparent; }
-.jwm-space-analyzer .jwm-space-row {
-    padding: 8px 11px;
-    border-radius: 11px;
     background-color: @jwm_surface_card;
-    box-shadow: inset 0 0 0 1px @jwm_hairline;
+}
+.jwm-space-analyzer .jwm-storage-list listview { background: transparent; }
+.jwm-space-analyzer .jwm-storage-list row {
+    border-radius: 8px;
+    padding: 0;
+}
+.jwm-space-analyzer .jwm-storage-list row:hover { background-color: @jwm_hover; }
+.jwm-space-analyzer .jwm-storage-list row:selected {
+    background-color: @jwm_accent_soft;
+    box-shadow: inset 0 0 0 1px @jwm_accent_ring;
+    color: @theme_fg_color;
+}
+.jwm-space-analyzer .jwm-space-stacked-bar {
+    background-color: alpha(@theme_fg_color, 0.06);
+    border-radius: 6px;
+}
+.jwm-space-analyzer .jwm-space-cat-images { color: #9664d1; }
+.jwm-space-analyzer .jwm-space-cat-media { color: #d9567c; }
+.jwm-space-analyzer .jwm-space-cat-documents { color: #cf5448; }
+.jwm-space-analyzer .jwm-space-cat-code { color: #23989e; }
+.jwm-space-analyzer .jwm-space-cat-archives { color: #c28529; }
+.jwm-space-analyzer .jwm-space-cat-other { color: #5882d4; }
+.jwm-space-analyzer .jwm-space-row {
+    padding: 7px 10px;
 }
 .jwm-space-analyzer .jwm-space-bar trough {
     min-height: 7px;
