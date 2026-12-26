@@ -1138,6 +1138,20 @@ pub fn ipc_catalog() -> Vec<CatalogEntry> {
         ("guarded_execute", "command"),
         // The application switcher is a native navigation control, not an EVA adapter.
         ("application_switcher", "command"),
+        // Split controls act on a live pair or its saved identities. No voice
+        // adapter freezes those targets or verifies their final layout.
+        ("snap_pair_detach", "command"),
+        ("snap_pair_forget", "command"),
+        ("snap_pair_load", "command"),
+        ("snap_pair_menu", "command"),
+        ("snap_pair_minimize", "command"),
+        ("snap_pair_ratio", "command"),
+        ("snap_pair_recall", "command"),
+        ("snap_pair_restore", "command"),
+        ("snap_pair_save", "command"),
+        ("snap_pair_swap", "command"),
+        // The native activity feed is for shell indicators only.
+        ("get_live_activity", "query"),
         // Remote-window capability IPC is owner/instance-bound native protocol,
         // never a model-callable action or a guarded voice adapter.
         ("remote_resize_grant", "command"),
@@ -1427,6 +1441,17 @@ mod tests {
         let tool = tool_schema().to_string();
         for (name, kind) in [
             ("application_switcher", "command"),
+            ("snap_pair_detach", "command"),
+            ("snap_pair_forget", "command"),
+            ("snap_pair_load", "command"),
+            ("snap_pair_menu", "command"),
+            ("snap_pair_minimize", "command"),
+            ("snap_pair_ratio", "command"),
+            ("snap_pair_recall", "command"),
+            ("snap_pair_restore", "command"),
+            ("snap_pair_save", "command"),
+            ("snap_pair_swap", "command"),
+            ("get_live_activity", "query"),
             ("task_workspace_view", "command"),
             ("get_task_workspace_state", "query"),
             ("get_terminal_focus_trace", "query"),
