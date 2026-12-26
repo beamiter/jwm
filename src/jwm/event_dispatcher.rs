@@ -753,6 +753,15 @@ impl WMController for Jwm {
         if (had_scroll_drag || release_glass_rail) && self.features.system_ui.is_active() {
             self.sync_system_ui(backend);
         }
+        // A wheel or secondary release cannot finish an armed left drag
+        // or consume its pending release.
+        if self.features.screenshot.active
+            && self.features.screenshot.committed
+            && detail != 1
+            && self.features.screenshot.dragging_crop().is_some()
+        {
+            return;
+        }
         let swallowed_capture_release = self.features.capture.take_swallowed_button_release();
         if self.features.screenshot.scrolling {
             return;
@@ -760,6 +769,10 @@ impl WMController for Jwm {
         if self.features.screenshot.active && self.features.screenshot.committed {
             let (x, y) = self.last_mouse_root;
             let (x, y) = (x.round() as i32, y.round() as i32);
+            if detail == 1 && self.features.screenshot.dragging_crop().is_some() {
+                // A fast press and release may not deliver any motion.
+                self.update_screenshot_crop_drag(backend, x, y, true);
+            }
             let outside = self
                 .features
                 .screenshot
@@ -1413,6 +1426,12 @@ impl WMController for Jwm {
                 self.features
                     .capture
                     .screenshot_confirm_motion(x, y, outside);
+            }
+            if self.features.screenshot.dragging_crop().is_some() {
+                self.last_mouse_root = (root_x, root_y);
+                backend.compositor_set_mouse_position(root_x as f32, root_y as f32);
+                self.update_screenshot_crop_drag(backend, x, y, false);
+                return;
             }
         }
         if self.features.screenshot.active
@@ -7755,11 +7774,55 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_crop_uses_the_left_release_even_without_motion() {
+        use crate::core::types::Rect;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.s_w = 1200;
+        jwm.s_h = 900;
+        jwm.features.screenshot.start();
+        jwm.features
+            .screenshot
+            .select_rect(Rect::new(100, 100, 200, 150));
+        capture_press_at(&mut jwm, &mut backend, 180.0, 170.0, 1100);
+        // Releasing a wheel does not finish a held left button.
+        jwm.handle_event(
+            &mut backend,
+            BackendEvent::ButtonRelease {
+                target: HitTarget::Background { output: None },
+                detail: 4,
+                time: 1110,
+                root_x: 230.,
+                root_y: 250.,
+            },
+        )
+        .unwrap();
+        assert!(jwm.features.screenshot.dragging_crop().is_some());
+        capture_release_at(&mut jwm, &mut backend, 210.0, 210.0, 1200);
+        assert!(jwm.features.screenshot.dragging_crop().is_none());
+        assert_eq!(
+            jwm.features.screenshot.get_selection_rect(),
+            Some(Rect::new(130, 140, 200, 150))
+        );
+        capture_press_at(&mut jwm, &mut backend, 335.0, 211.0, 1300);
+        capture_release_at(&mut jwm, &mut backend, 339.0, 223.0, 1320);
+        assert_eq!(
+            jwm.features.screenshot.get_selection_rect(),
+            Some(Rect::new(130, 140, 204, 150))
+        );
+        assert!(jwm.features.screenshot.annotations.is_empty());
+        assert!(jwm.features.screenshot.toolbar.is_some());
+        assert!(!jwm.features.capture.take_swallowed_button_release());
+    }
+
+    #[test]
     fn screenshot_neutral_drag_or_edge_crossing_does_not_confirm() {
         use crate::core::types::Rect;
         for endpoint in [(189.0, 180.0), (180.0, 189.0), (99.0, 180.0)] {
             let mut jwm = empty_jwm();
             let mut backend = RenderSpyBackend::new();
+            jwm.s_w = 1200;
+            jwm.s_h = 900;
             jwm.features.screenshot.start();
             jwm.features
                 .screenshot
@@ -7976,6 +8039,7 @@ mod tests {
                 "toolbar" => {
                     use crate::backend::compositor_common::screenshot_toolbar::ScreenshotToolbar;
                     jwm.features.screenshot.toolbar = Some(ScreenshotToolbar {
+                        crop: None,
                         bar: [90.0, 170.0, 20.0, 20.0],
                         button_size: 16.0,
                         buttons: Vec::new(),

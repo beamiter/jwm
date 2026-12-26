@@ -1,5 +1,8 @@
 //! 交互式截图功能 - 区域选择和保存
 
+mod crop;
+
+use super::capture_region::RegionDrag;
 use crate::backend::api::Backend;
 use crate::backend::common_define::{EventMaskBits, StdCursorKind};
 use crate::backend::compositor_common::screenshot::screenshot_staging_path;
@@ -345,7 +348,9 @@ impl ToolbarCommand {
     pub const fn hint(self) -> &'static str {
         match self {
             Self::SelectTool(tool) => match tool {
-                ScreenshotTool::Select => "Screenshot · Select a region",
+                ScreenshotTool::Select => {
+                    "Crop · V · Drag to move or resize · Alt+arrows right/bottom · Ctrl+Alt+arrows left/top"
+                }
                 ScreenshotTool::Pencil => "Pencil · P / F · drag to draw",
                 ScreenshotTool::Line => "Line · L · drag between endpoints",
                 ScreenshotTool::Arrow => "Arrow · A · drag toward the tip",
@@ -377,7 +382,7 @@ impl ToolbarCommand {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolbarEntry {
     pub button: ToolbarButton,
-    /// `None` for the read-only size readout.
+    /// Empty when no action is available for this cell.
     pub command: Option<ToolbarCommand>,
 }
 
@@ -517,6 +522,9 @@ pub struct ScreenshotState {
     pub dragging: bool,
     /// 选择已完成，等待保存操作
     pub committed: bool,
+    /// Adjustment starts on the committed crop, separate from a new selection.
+    crop_drag: RegionDrag,
+    crop_moved: bool,
     /// The pointer belongs to the page while a scrolling capture is running.
     pub scrolling: bool,
     /// 选择起始点 (x, y)
@@ -598,6 +606,8 @@ impl ScreenshotState {
     /// Drop every mark and everything that was mid-flight, including the
     /// toolbar: a selection that is being redrawn has nothing to annotate yet.
     fn clear_annotations(&mut self) {
+        self.crop_drag = RegionDrag::None;
+        self.crop_moved = false;
         self.annotations.clear();
         self.undone.clear();
         self.drawing_annotation = false;
@@ -613,11 +623,7 @@ impl ScreenshotState {
         if rect.w <= 0 || rect.h <= 0 {
             return;
         }
-        self.start = (rect.x as f64, rect.y as f64);
-        self.end = (
-            rect.x.saturating_add(rect.w) as f64,
-            rect.y.saturating_add(rect.h) as f64,
-        );
+        self.set_crop_rect(rect);
         self.committed = true;
         self.tool = ScreenshotTool::Select;
     }
@@ -689,6 +695,10 @@ impl ScreenshotState {
         // would resurrect them at the old position after a selection nudge.
         for annotation in self.annotations.iter_mut().chain(&mut self.undone) {
             annotation.translate(dx, dy);
+        }
+        if let Some(draft) = &mut self.text_draft {
+            draft.at.0 += dx;
+            draft.at.1 += dy;
         }
         if self.drawing_annotation {
             self.annotation_start.0 += dx;
@@ -1000,12 +1010,14 @@ impl ScreenshotState {
             });
         }
 
-        let size = self
-            .get_selection_rect()
-            .map_or_else(|| "—".to_owned(), |rect| format!("{}×{}", rect.w, rect.h));
+        let selection = self.get_selection_rect();
+        let size =
+            selection.map_or_else(|| "—".to_owned(), |rect| format!("{}×{}", rect.w, rect.h));
         entries.push(ToolbarEntry {
-            button: ToolbarButton::label(size),
-            command: None,
+            button: ToolbarButton::label(size)
+                .available(selection.is_some())
+                .selected(self.tool == ScreenshotTool::Select),
+            command: selection.map(|_| ToolbarCommand::SelectTool(ScreenshotTool::Select)),
         });
         entries.push(ToolbarEntry {
             button: ToolbarButton::label("GIF").available(true),
@@ -1060,6 +1072,9 @@ impl ScreenshotState {
 
         if self.is_typing() {
             return screenshot_editor_hint_label(true);
+        }
+        if self.crop_moved {
+            return "Adjust crop · Release to set · Esc restore";
         }
         if let Some(index) = self.hovered_button {
             let entries = self.toolbar_entries();
@@ -4321,10 +4336,8 @@ mod tests {
         }
     }
 
-    /// The readout is what tells you the capture is 640×480 before you take
-    /// it, and it is the one cell that must never swallow a click.
     #[test]
-    fn the_size_readout_shows_the_selection_and_is_not_clickable() {
+    fn the_size_readout_returns_to_crop_mode_without_an_extra_cell() {
         let state = editing(640, 480);
         let entries = state.toolbar_entries();
         let label = entries
@@ -4335,8 +4348,11 @@ mod tests {
             ButtonFace::Label(text) => assert_eq!(text, "640×480"),
             other => panic!("expected a label, got {other:?}"),
         }
-        assert!(label.command.is_none());
-        assert!(!label.button.enabled);
+        assert_eq!(
+            label.command,
+            Some(ToolbarCommand::SelectTool(ScreenshotTool::Select))
+        );
+        assert!(label.button.enabled && label.button.active);
     }
 
     #[test]
@@ -4903,10 +4919,8 @@ mod tests {
         };
         let pencil = index(ToolbarCommand::SelectTool(ScreenshotTool::Pencil));
         let undo = index(ToolbarCommand::Undo);
-        let readout = entries
-            .iter()
-            .position(|entry| entry.command.is_none())
-            .unwrap();
+        let crop = ToolbarCommand::SelectTool(ScreenshotTool::Select);
+        let readout = index(crop);
         for typing in [false, true] {
             if typing {
                 state.set_tool(ScreenshotTool::Text);
@@ -4920,7 +4934,7 @@ mod tests {
                     ToolbarCommand::SelectTool(ScreenshotTool::Pencil).hint(),
                 ),
                 (Some(undo), screenshot_editor_hint_label(false)),
-                (Some(readout), screenshot_editor_hint_label(false)),
+                (Some(readout), crop.hint()),
                 (Some(usize::MAX), screenshot_editor_hint_label(false)),
             ] {
                 state.hovered_button = hovered;

@@ -1259,7 +1259,7 @@ impl<C: CompositorConnection> Compositor<C> {
             annotation_line_width: behavior.annotation_line_width,
             screenshot_toolbar: None,
             screenshot_toolbar_icons: Vec::new(),
-            screenshot_toolbar_dirty: false,
+            screenshot_toolbar_glyphs: Default::default(),
             screenshot_toolbar_appear: Default::default(),
             // Phase 6.3: Zoom to fit
             zoom_to_fit_window: None,

@@ -2199,6 +2199,27 @@ impl Jwm {
         backend.compositor_force_full_redraw();
     }
 
+    /// Publish an adjusted crop and the toolbar that belongs to it. Moving
+    /// alters the geometry of the marks. Resizing changes only their clip.
+    pub(crate) fn sync_screenshot_crop(&mut self, backend: &mut dyn Backend, moved_marks: bool) {
+        if backend.has_compositor() {
+            backend.compositor_set_snap_preview(
+                self.features
+                    .screenshot
+                    .get_selection_rect()
+                    .map(|r| (r.x as f32, r.y as f32, r.w as f32, r.h as f32)),
+            );
+            if moved_marks {
+                self.sync_screenshot_annotation_overlay(backend, true);
+            } else {
+                backend.compositor_force_full_redraw();
+            }
+        }
+        self.features.screenshot.hovered_button = None;
+        self.sync_screenshot_toolbar(backend);
+        self.sync_screenshot_editor_cursor(backend, self.last_mouse_root);
+    }
+
     /// Rebuild the toolbar from the current editor state and publish it.
     ///
     /// The model is stored back into `ScreenshotState` because the hit test
@@ -2259,6 +2280,10 @@ impl Jwm {
         );
 
         let toolbar = ScreenshotToolbar {
+            crop: Some(screenshot_toolbar::EditorCrop {
+                rect: selection,
+                adjustable: self.features.screenshot.tool == ScreenshotTool::Select,
+            }),
             bar,
             button_size,
             buttons,
@@ -5760,6 +5785,15 @@ impl Jwm {
                 }
                 return Ok(());
             }
+            if self.features.screenshot.dragging_crop().is_some() {
+                if keysym == keys::KEY_Escape {
+                    self.features
+                        .screenshot
+                        .end_crop_edit(true, self.s_w, self.s_h);
+                    self.sync_screenshot_crop(backend, true);
+                }
+                return Ok(());
+            }
             // A label under construction owns the keyboard: every printable
             // key is text, so no tool shortcut may fire while one is open.
             if self.features.screenshot.is_typing() {
@@ -5830,6 +5864,12 @@ impl Jwm {
                 None
             } else {
                 match keysym {
+                    keys::KEY_v
+                        if self.features.screenshot.committed
+                            && !self.features.screenshot.drawing_annotation =>
+                    {
+                        Some(ScreenshotTool::Select)
+                    }
                     keys::KEY_p | keys::KEY_f => Some(ScreenshotTool::Pencil),
                     keys::KEY_l => Some(ScreenshotTool::Line),
                     keys::KEY_a => Some(ScreenshotTool::Arrow),
@@ -5868,7 +5908,8 @@ impl Jwm {
             }
 
             if self.features.screenshot.committed {
-                let nudge = if shift { 10.0 } else { 1.0 };
+                let nudge = if shift { 10 } else { 1 };
+                let alt = clean_state.contains(Mods::ALT);
 
                 if keysym == keys::KEY_Return
                     || keysym == keys::KEY_KP_Enter
@@ -5890,7 +5931,7 @@ impl Jwm {
                     self.features.screenshot.undo_annotation();
                     self.sync_screenshot_annotation_overlay(backend, false);
                     self.sync_screenshot_toolbar(backend);
-                } else if (ctrl && keysym == keys::KEY_Up)
+                } else if (ctrl && !alt && keysym == keys::KEY_Up)
                     || keysym == keys::KEY_plus
                     || keysym == keys::KEY_equal
                 {
@@ -5898,7 +5939,7 @@ impl Jwm {
                     self.sync_screenshot_annotation_style(backend);
                     self.sync_screenshot_annotation_overlay(backend, true);
                     self.sync_screenshot_toolbar(backend);
-                } else if (ctrl && keysym == keys::KEY_Down) || keysym == keys::KEY_minus {
+                } else if (ctrl && !alt && keysym == keys::KEY_Down) || keysym == keys::KEY_minus {
                     self.features.screenshot.decrease_line_width();
                     self.sync_screenshot_annotation_style(backend);
                     self.sync_screenshot_annotation_overlay(backend, true);
@@ -5909,30 +5950,28 @@ impl Jwm {
                     || keysym == keys::KEY_Down
                 {
                     let (dx, dy) = match keysym {
-                        keys::KEY_Left => (-nudge, 0.0),
-                        keys::KEY_Right => (nudge, 0.0),
-                        keys::KEY_Up => (0.0, -nudge),
-                        keys::KEY_Down => (0.0, nudge),
-                        _ => (0.0, 0.0),
+                        keys::KEY_Left => (-nudge, 0),
+                        keys::KEY_Right => (nudge, 0),
+                        keys::KEY_Up => (0, -nudge),
+                        keys::KEY_Down => (0, nudge),
+                        _ => (0, 0),
                     };
-                    self.features.screenshot.move_selection_within(
-                        dx,
-                        dy,
-                        Rect::new(0, 0, self.s_w, self.s_h),
-                    );
-                    if backend.has_compositor() {
-                        backend.compositor_set_snap_preview(
-                            self.features
-                                .screenshot
-                                .get_selection_rect()
-                                .map(|r| (r.x as f32, r.y as f32, r.w as f32, r.h as f32)),
+                    if alt {
+                        if self
+                            .features
+                            .screenshot
+                            .resize_crop_by(dx, dy, ctrl, self.s_w, self.s_h)
+                        {
+                            self.sync_screenshot_crop(backend, false);
+                        }
+                    } else {
+                        self.features.screenshot.move_selection_within(
+                            f64::from(dx),
+                            f64::from(dy),
+                            Rect::new(0, 0, self.s_w, self.s_h),
                         );
-                        // The crop and its marks move together. A redraw
-                        // alone would still paint the old overlay geometry.
-                        self.sync_screenshot_annotation_overlay(backend, true);
+                        self.sync_screenshot_crop(backend, true);
                     }
-                    // The strip follows the selection it belongs to.
-                    self.sync_screenshot_toolbar(backend);
                 }
                 // Other keys are consumed silently
             } else if keysym == keys::KEY_Return
@@ -6360,6 +6399,11 @@ impl Jwm {
                 return Ok(PointerPressDisposition::Replay);
             }
 
+            // The left press owns a crop drag until its matching release.
+            if self.features.screenshot.dragging_crop().is_some() && btn != MouseButton::Right {
+                return Ok(PointerPressDisposition::Consumed);
+            }
+
             // The wheel adjusts the stroke instead of cancelling the capture,
             // which is what every other annotation tool does with it — and
             // losing a half-annotated selection to a stray scroll was a nasty
@@ -6410,6 +6454,8 @@ impl Jwm {
                 // Explicit annotation tools keep their canvas gestures; the veil
                 // remains a confirmation surface regardless of the active tool.
                 if outside || self.features.screenshot.tool == ScreenshotTool::Select {
+                    self.features.screenshot.begin_crop_edit(xi, yi);
+                    self.sync_screenshot_editor_cursor(backend, (px, py));
                     self.features
                         .capture
                         .screenshot_confirm_press(time, xi, yi, outside);
@@ -12578,6 +12624,7 @@ mod tests {
             .select_rect(Rect::new(100, 100, 200, 100));
         for (key, tool) in [
             (b'p', ScreenshotTool::Pencil),
+            (b'v', ScreenshotTool::Select),
             (b'f', ScreenshotTool::Pencil),
             (b'l', ScreenshotTool::Line),
             (b'a', ScreenshotTool::Arrow),
@@ -12778,10 +12825,11 @@ mod tests {
             }
 
             fn keysym_from_keycode(&mut self, keycode: u8) -> Result<KeySym, BackendError> {
-                Ok(if keycode == 1 {
-                    keys::KEY_Right
-                } else {
-                    keys::KEY_Up
+                Ok(match keycode {
+                    1 => keys::KEY_Right,
+                    2 => keys::KEY_Up,
+                    3 => keys::KEY_v,
+                    _ => keys::KEY_Escape,
                 })
             }
 
@@ -12823,6 +12871,38 @@ mod tests {
             Some(Rect::new(120, 99, 80, 80))
         );
         assert_eq!(backend.annotation_points, [(130.0, 119.0), (170.0, 149.0)]);
+
+        jwm.on_key_press_internal(&mut backend, 3, 0).unwrap();
+        assert_eq!(jwm.features.screenshot.tool, ScreenshotTool::Select);
+        let width = jwm.features.screenshot.line_width;
+        for (code, mods, expected) in [
+            (2, Mods::ALT, Rect::new(120, 99, 80, 79)),
+            (1, Mods::ALT | Mods::CONTROL, Rect::new(121, 99, 79, 79)),
+            (
+                2,
+                Mods::ALT | Mods::CONTROL | Mods::SHIFT,
+                Rect::new(121, 89, 79, 89),
+            ),
+        ] {
+            jwm.on_key_press_internal(&mut backend, code, mods.bits())
+                .unwrap();
+            assert_eq!(jwm.features.screenshot.get_selection_rect(), Some(expected));
+            assert_eq!(jwm.features.screenshot.line_width, width);
+            assert_eq!(backend.annotation_points, [(130.0, 119.0), (170.0, 149.0)]);
+        }
+        jwm.features.screenshot.begin_crop_edit(150, 121);
+        jwm.update_screenshot_crop_drag(&mut backend, 80, 100, false);
+        assert_eq!(backend.annotation_points, [(60.0, 98.0), (100.0, 128.0)]);
+        jwm.on_key_press_internal(&mut backend, 4, 0).unwrap();
+        assert!(jwm.features.screenshot.committed);
+        assert_eq!(
+            jwm.features.screenshot.get_selection_rect(),
+            Some(Rect::new(121, 89, 79, 89))
+        );
+        assert_eq!(backend.annotation_points, [(130.0, 119.0), (170.0, 149.0)]);
+        jwm.on_key_press_internal(&mut backend, 2, Mods::CONTROL.bits())
+            .unwrap();
+        assert_eq!(jwm.features.screenshot.line_width, width + 1);
     }
 
     include!("remote_resize_tests.rs");

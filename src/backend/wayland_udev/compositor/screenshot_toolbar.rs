@@ -9,9 +9,7 @@
 //! which backend is running.
 
 use super::{WaylandCompositor, ffi};
-use crate::backend::compositor_common::screenshot_toolbar::{
-    self as toolbar, ButtonFace, ToolbarIcon,
-};
+use crate::backend::compositor_common::screenshot_toolbar as toolbar;
 use crate::backend::compositor_common::ui_theme;
 use crate::backend::compositor_font;
 
@@ -113,56 +111,17 @@ impl WaylandCompositor {
         }
     }
 
-    /// Rasterise and upload one glyph per toolbar button, once per change.
+    /// Update only the strip's changed glyphs in this GL context.
     pub(crate) fn refresh_screenshot_toolbar(&mut self, gl: &ffi::Gles2) {
-        if !self.screenshot_toolbar_dirty {
-            return;
-        }
-        self.screenshot_toolbar_dirty = false;
-
-        let stale = std::mem::take(&mut self.screenshot_toolbar_icons);
-        unsafe {
-            for (texture, _, _) in stale.into_iter().flatten() {
-                gl.DeleteTextures(1, &texture);
-            }
-        }
-
         let Some(bar) = self.screenshot_toolbar.as_ref() else {
             return;
         };
-        let ui = ui_theme::palette();
-        let config = crate::config::CONFIG.load();
-        let font = config.system_ui_font();
-        let extent = toolbar::icon_extent(bar.button_size);
-
-        let mut icons = Vec::with_capacity(bar.buttons.len());
-        for button in &bar.buttons {
-            let ink = if button.active {
-                ui.title_ink
-            } else {
-                ui.label_ink
-            };
-            let (pixels, w, h) = match &button.face {
-                ButtonFace::Icon(icon) => {
-                    // The swatch is the one glyph whose color is data rather
-                    // than theme: it *is* the current ink.
-                    let ink = if *icon == ToolbarIcon::Color {
-                        button.tint.unwrap_or(ink)
-                    } else {
-                        ink
-                    };
-                    toolbar::icon_rgba(*icon, extent, ink)
-                }
-                ButtonFace::Label(text) => compositor_font::render_ui_text_to_rgba(
-                    text,
-                    font,
-                    toolbar::label_font_size(bar.button_size),
-                    ink,
-                ),
-            };
-            icons.push(unsafe { upload_overlay_texture(gl, &pixels, w, h) });
-        }
-        self.screenshot_toolbar_icons = icons;
+        self.screenshot_toolbar_glyphs.refresh(
+            bar,
+            &mut self.screenshot_toolbar_icons,
+            |pixels, w, h| unsafe { upload_overlay_texture(gl, pixels, w, h) },
+            |texture| unsafe { gl.DeleteTextures(1, &texture) },
+        );
     }
 
     /// Paint the track, the chips, and the glyphs on top.
@@ -197,8 +156,7 @@ impl WaylandCompositor {
         if stored.hover_ease.animating() {
             self.needs_render = true;
         }
-        let bar = stored.clone();
-        if bar.buttons.is_empty() {
+        if stored.buttons.is_empty() {
             return;
         }
         // The strip as a whole eases in over the tab strips' 120 ms when the
@@ -219,6 +177,9 @@ impl WaylandCompositor {
         }
         let ui = ui_theme::palette();
         self.ensure_glass_backdrop(gl, ui, projection, scene_linear);
+        let Some(bar) = self.screenshot_toolbar.as_ref() else {
+            return;
+        };
         let accent = self.border_gradient_color_a;
         let (text_rect, text_proj, text_tex, text_opacity) = text_uniforms(gl, self);
 
@@ -242,7 +203,8 @@ impl WaylandCompositor {
                 scene_linear,
             );
 
-            for (index, button) in bar.buttons.iter().enumerate() {
+            let rects = toolbar::button_rects(bar.bar, &bar.buttons, bar.button_size);
+            for ((index, button), rect) in bar.buttons.iter().enumerate().zip(rects.clone()) {
                 // The selected tool sits at full strength; the hovered button
                 // rides the envelope. Anything else draws no chip at all —
                 // which is also how a hover that just left disappears on the
@@ -257,11 +219,7 @@ impl WaylandCompositor {
                 if wash <= 0.0 {
                     continue;
                 }
-                let Some([x, y, w, h]) =
-                    toolbar::button_rect(bar.bar, &bar.buttons, bar.button_size, index)
-                else {
-                    continue;
-                };
+                let Some([x, y, w, h]) = rect else { continue };
                 let radius = toolbar::pill_radius(h.min(w));
                 self.sysui_fill_rounded(
                     gl,
@@ -304,15 +262,12 @@ impl WaylandCompositor {
             self.set_projection_uniform(gl, text_proj, projection);
             gl.Uniform1i(text_tex, 0);
             gl.ActiveTexture(ffi::TEXTURE0);
-            for (index, slot) in self.screenshot_toolbar_icons.iter().enumerate() {
+            for ((index, slot), rect) in self.screenshot_toolbar_icons.iter().enumerate().zip(rects)
+            {
                 let Some((texture, gw, gh)) = slot else {
                     continue;
                 };
-                let Some([x, y, w, h]) =
-                    toolbar::button_rect(bar.bar, &bar.buttons, bar.button_size, index)
-                else {
-                    continue;
-                };
+                let Some(cell) = rect else { continue };
                 // A disabled control keeps its glyph but loses its presence,
                 // so the row never reflows when undo runs out of history.
                 let opacity = if bar.buttons[index].enabled {
@@ -321,15 +276,8 @@ impl WaylandCompositor {
                     0.38
                 };
                 gl.Uniform1f(text_opacity, opacity * appear);
-                let (gw, gh) = (*gw as f32, *gh as f32);
-                self.set_rect_uniform(
-                    gl,
-                    text_rect,
-                    (x + (w - gw) * 0.5).round(),
-                    (y + (h - gh) * 0.5).round(),
-                    gw,
-                    gh,
-                );
+                let [x, y, gw, gh] = toolbar::glyph_rect(cell, *gw, *gh);
+                self.set_rect_uniform(gl, text_rect, x, y, gw, gh);
                 gl.BindTexture(ffi::TEXTURE_2D, *texture);
                 self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
             }

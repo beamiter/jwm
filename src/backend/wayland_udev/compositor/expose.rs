@@ -928,7 +928,21 @@ impl WaylandCompositor {
         }
 
         if self.capture_selection_active {
-            self.render_capture_veil(gl, projection, x, y, w, h, self.snap_preview_opacity, false);
+            let adjustable = self
+                .screenshot_toolbar
+                .as_ref()
+                .and_then(|bar| bar.crop)
+                .is_some_and(|crop| crop.adjustable);
+            self.render_capture_veil(
+                gl,
+                projection,
+                x,
+                y,
+                w,
+                h,
+                self.snap_preview_opacity,
+                adjustable,
+            );
             return;
         }
 

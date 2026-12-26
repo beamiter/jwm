@@ -12,11 +12,8 @@
 //! one lit more faintly.
 
 use super::{Compositor, CompositorConnection};
-use crate::backend::compositor_common::screenshot_toolbar::{
-    self as toolbar, ButtonFace, ScreenshotToolbar, ToolbarIcon,
-};
+use crate::backend::compositor_common::screenshot_toolbar::{self as toolbar, ScreenshotToolbar};
 use crate::backend::compositor_common::ui_theme;
-use crate::backend::compositor_font;
 use glow::HasContext;
 
 /// How much of the selected button's accent a merely-hovered one gets. Enough
@@ -42,67 +39,23 @@ impl<C: CompositorConnection> Compositor<C> {
             self.screenshot_toolbar_appear.clear();
         }
         self.screenshot_toolbar = toolbar;
-        // Everything a glyph depends on — which icon, how big, what ink —
-        // lives in the model, so a model change is exactly what invalidates
-        // the rasterised icons.
-        self.screenshot_toolbar_dirty = true;
         self.needs_render = true;
     }
 
-    /// Rasterise and upload one icon per button, once per change.
+    /// Update only the strip's changed glyphs in this GL context.
     pub(super) fn refresh_screenshot_toolbar(&mut self) {
-        if !self.screenshot_toolbar_dirty {
-            return;
-        }
-        self.screenshot_toolbar_dirty = false;
-
-        let stale = std::mem::take(&mut self.screenshot_toolbar_icons);
-        unsafe {
-            for (texture, _, _) in stale.into_iter().flatten() {
-                self.gl.delete_texture(texture);
-            }
-        }
-
         let Some(bar) = self.screenshot_toolbar.as_ref() else {
             return;
         };
-        let ui = ui_theme::palette();
-        let config = crate::config::CONFIG.load();
-        let font = config.system_ui_font();
-        let extent = toolbar::icon_extent(bar.button_size);
-
-        let mut icons = Vec::with_capacity(bar.buttons.len());
-        for button in &bar.buttons {
-            let ink = if button.active {
-                ui.title_ink
-            } else {
-                ui.label_ink
-            };
-            let raster = match &button.face {
-                ButtonFace::Icon(icon) => {
-                    // The swatch is the one glyph whose color is data rather
-                    // than theme: it *is* the current ink.
-                    let ink = if *icon == ToolbarIcon::Color {
-                        button.tint.unwrap_or(ink)
-                    } else {
-                        ink
-                    };
-                    Some(toolbar::icon_rgba(*icon, extent, ink))
-                }
-                ButtonFace::Label(text) => {
-                    let size = toolbar::label_font_size(bar.button_size);
-                    Some(compositor_font::render_ui_text_to_rgba(
-                        text, font, size, ink,
-                    ))
-                }
-            };
-            icons.push(raster.and_then(|(pixels, w, h)| {
-                if w == 0 || h == 0 {
-                    return None;
-                }
-                unsafe { self.upload_overlay_texture(&pixels, w, h) }.map(|t| (t, w, h))
-            }));
-        }
+        let mut glyphs = std::mem::take(&mut self.screenshot_toolbar_glyphs);
+        let mut icons = std::mem::take(&mut self.screenshot_toolbar_icons);
+        glyphs.refresh(
+            bar,
+            &mut icons,
+            |pixels, w, h| unsafe { self.upload_overlay_texture(pixels, w, h) }.map(|t| (t, w, h)),
+            |texture| unsafe { self.gl.delete_texture(texture) },
+        );
+        self.screenshot_toolbar_glyphs = glyphs;
         self.screenshot_toolbar_icons = icons;
     }
 
@@ -137,8 +90,7 @@ impl<C: CompositorConnection> Compositor<C> {
         if stored.hover_ease.animating() {
             self.needs_render = true;
         }
-        let bar = stored.clone();
-        if bar.buttons.is_empty() {
+        if stored.buttons.is_empty() {
             return;
         }
         // The strip as a whole eases in over the tab strips' 120 ms when the
@@ -159,6 +111,9 @@ impl<C: CompositorConnection> Compositor<C> {
         }
         let ui = ui_theme::palette();
         self.ensure_glass_backdrop(ui);
+        let Some(bar) = self.screenshot_toolbar.as_ref() else {
+            return;
+        };
         let accent = self.border_gradient_color_a;
 
         unsafe {
@@ -179,7 +134,8 @@ impl<C: CompositorConnection> Compositor<C> {
                 appear,
             );
 
-            for (index, button) in bar.buttons.iter().enumerate() {
+            let rects = toolbar::button_rects(bar.bar, &bar.buttons, bar.button_size);
+            for ((index, button), rect) in bar.buttons.iter().enumerate().zip(rects.clone()) {
                 // The selected tool sits at full strength; the hovered button
                 // rides the envelope. Anything else draws no chip at all —
                 // which is also how a hover that just left disappears on the
@@ -194,11 +150,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 if wash <= 0.0 {
                     continue;
                 }
-                let Some([x, y, w, h]) =
-                    toolbar::button_rect(bar.bar, &bar.buttons, bar.button_size, index)
-                else {
-                    continue;
-                };
+                let Some([x, y, w, h]) = rect else { continue };
                 let radius = toolbar::pill_radius(h.min(w));
                 self.sysui_fill_rounded(
                     x,
@@ -244,15 +196,12 @@ impl<C: CompositorConnection> Compositor<C> {
             self.gl
                 .uniform_1_i32(self.hud_text_uniforms.texture.as_ref(), 0);
             self.gl.active_texture(glow::TEXTURE0);
-            for (index, slot) in self.screenshot_toolbar_icons.iter().enumerate() {
+            for ((index, slot), rect) in self.screenshot_toolbar_icons.iter().enumerate().zip(rects)
+            {
                 let Some((texture, gw, gh)) = slot else {
                     continue;
                 };
-                let Some([x, y, w, h]) =
-                    toolbar::button_rect(bar.bar, &bar.buttons, bar.button_size, index)
-                else {
-                    continue;
-                };
+                let Some(cell) = rect else { continue };
                 // A disabled control keeps its glyph but loses its presence,
                 // so the row never reflows when undo runs out of history.
                 let opacity = if bar.buttons[index].enabled {
@@ -262,14 +211,9 @@ impl<C: CompositorConnection> Compositor<C> {
                 };
                 self.gl
                     .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), opacity * appear);
-                let (gw, gh) = (*gw as f32, *gh as f32);
-                self.gl.uniform_4_f32(
-                    self.hud_text_uniforms.rect.as_ref(),
-                    (x + (w - gw) * 0.5).round(),
-                    (y + (h - gh) * 0.5).round(),
-                    gw,
-                    gh,
-                );
+                let [x, y, gw, gh] = toolbar::glyph_rect(cell, *gw, *gh);
+                self.gl
+                    .uniform_4_f32(self.hud_text_uniforms.rect.as_ref(), x, y, gw, gh);
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
                 self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }

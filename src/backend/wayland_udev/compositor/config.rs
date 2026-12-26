@@ -1034,7 +1034,7 @@ impl WaylandCompositor {
         if disabling_expose {
             self.clear_expose_state_immediate();
         }
-        if disabling_snap_preview {
+        if disabling_snap_preview && !self.capture_selection_active {
             self.clear_snap_preview_state_immediate();
         }
         if disabling_peek {
@@ -1576,7 +1576,9 @@ impl WaylandCompositor {
         if self.layout_preview.active() {
             self.clear_snap_preview_immediate();
         }
-        if !self.snap_preview_enabled {
+        // Window snapping may be disabled independently of capture. The
+        // live crop must still track the pointer and clear on exit.
+        if !self.snap_preview_enabled && !self.capture_selection_active {
             self.clear_snap_preview_state_immediate();
             self.needs_render = true;
             return;
@@ -2394,7 +2396,6 @@ impl WaylandCompositor {
             self.screenshot_toolbar_appear.clear();
         }
         self.screenshot_toolbar = toolbar;
-        self.screenshot_toolbar_dirty = true;
         self.needs_render = true;
     }
 

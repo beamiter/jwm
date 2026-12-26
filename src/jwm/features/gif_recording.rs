@@ -497,6 +497,7 @@ impl Jwm {
             Some(hint),
         );
         let toolbar = ScreenshotToolbar {
+            crop: None,
             bar,
             button_size,
             buttons,

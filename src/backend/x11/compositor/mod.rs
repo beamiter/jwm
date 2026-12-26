@@ -910,7 +910,7 @@ where
     screenshot_toolbar:
         Option<crate::backend::compositor_common::screenshot_toolbar::ScreenshotToolbar>,
     screenshot_toolbar_icons: Vec<Option<(glow::Texture, u32, u32)>>,
-    screenshot_toolbar_dirty: bool,
+    screenshot_toolbar_glyphs: crate::backend::compositor_common::screenshot_toolbar::Glyphs,
     /// The strip's appear envelope, keyed on its presence: publishing the
     /// toolbar eases it in over the tab strips' 120 ms instead of popping
     /// at full alpha, withdrawing clears it, and a republished strip —

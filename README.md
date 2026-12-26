@@ -797,22 +797,27 @@ after a source is armed, and the cursor switches to move/resize intents over
 those handles (a hand while soft-probing a window). `Enter` or `Space` saves a
 screenshot or starts/commits recording (and nudges with a toast if nothing is
 selected yet). Double-click inside an armed recording region also starts
-capture. After selecting a screenshot crop, double-click inside it to save;
-selection stays neutral until you explicitly choose a drawing tool. With a
-drawing tool selected, clicks inside the crop annotate and double-clicking the
-dimmed veil saves. Confirmation requires two clicks within 400 ms and 8 px,
-with neither click dragged across the crop edge or beyond that distance.
-Arrow keys nudge a committed selection (`Shift` uses 10-pixel steps), while
-`Escape`, right-click, or the recording shortcut again cancels safely.
+capture. Double-click a screenshot crop to save it in crop mode. With a
+drawing tool selected, double-click the dimmed area outside the crop to save.
+Both clicks must be within 400 ms and 8 px. Dragging a handle or moving the
+crop clears the first click. Arrow keys nudge a committed selection. Hold
+`Shift` for 10-pixel steps. Right-click or press `Escape` to cancel.
 
 ### The screenshot editor
 
-Once a screenshot region is committed the selection becomes an editor, and a
-toolbar floats just outside it — below the selection, or above when there is no
-room below. The grab cursor follows the active tool inside the selection (I-beam for text,
-crosshair for drawing) and falls back to a plain pointer over the toolbar or
-outside the crop. Every tool has both a button and a key, so neither the mouse
-nor the keyboard is required:
+Drag inside the selected area to move the crop and all its marks. Drag an
+edge or corner to trim the image. Marks stay in place as you trim and reappear
+if you extend the edge again. During a drag, `Escape` restores the previous
+crop and keeps the editor open.
+
+The toolbar sits below or above the selection. Click its **pixel dimensions**
+or press `V` to return to the crop after drawing. For precision, use
+`Alt+Left/Right` to move the right edge and `Alt+Up/Down` to move the bottom
+edge. Add `Ctrl` to adjust the left or top edge. Hold `Shift` to change the
+step from one pixel to ten.
+
+The pointer shows the available action over the canvas, handles and buttons.
+Each drawing tool also has a keyboard shortcut.
 
 | Tool | Key | Draws |
 |---|---|---|

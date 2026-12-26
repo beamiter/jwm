@@ -5757,6 +5757,20 @@ impl WaylandCompositor {
                 self.sync_overlay_color_domain(gl, tail_draws_linear);
             }
             self.refresh_annotation_labels(gl);
+            // The tail runs after the main damage scissor is closed. Keep
+            // marks outside the crop in the model for subsequent resizes.
+            let _clip = self
+                .screenshot_toolbar
+                .as_ref()
+                .and_then(|bar| bar.crop)
+                .map(|crop| {
+                    let (x, y, w, h) = crate::backend::compositor_common::math::gl_scissor(
+                        crop.rect,
+                        self.screen_w,
+                        self.screen_h,
+                    );
+                    WindowClip::enter(gl, [x, y, w, h], None)
+                });
             self.render_annotation_shapes(gl, &projection, tail_draws_linear);
             if !self.annotation_strokes.is_empty() {
                 unsafe {

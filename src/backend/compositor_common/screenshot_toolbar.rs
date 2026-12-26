@@ -23,6 +23,11 @@
 //! user happens to have installed; a distance field is exact at any size, is
 //! anti-aliased for free, and is the same handful of shapes on both backends.
 
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+mod glyphs;
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
+pub(crate) use glyphs::Glyphs;
+
 use super::dynamic_island::HoverEase;
 use super::effects::{clamp_effect_dt, finite_clamp};
 use super::window_tabs::APPEAR_DURATION;
@@ -150,6 +155,14 @@ impl ToolbarButton {
     }
 }
 
+/// The exact crop sent by the editor. Its ink clip is independent of
+/// transient preview opacity and of the floating strip's placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditorCrop {
+    pub rect: crate::core::types::Rect,
+    pub adjustable: bool,
+}
+
 /// The whole strip: where it goes, how big its buttons are, and what is in it.
 ///
 /// `button_size` travels with the model because it is the output of a fit that
@@ -157,6 +170,8 @@ impl ToolbarButton {
 /// monitor. Every geometry function here takes it rather than re-deriving it.
 #[derive(Clone, Debug)]
 pub struct ScreenshotToolbar {
+    /// Only screenshot edits clip annotations. Recording reuses the strip.
+    pub crop: Option<EditorCrop>,
     /// The painted track, in screen pixels.
     pub bar: Rect,
     /// Diameter of a round button, already fitted to the monitor.
@@ -180,7 +195,8 @@ pub struct ScreenshotToolbar {
 /// `set_screenshot_toolbar` nor re-rasterise the button glyphs.
 impl PartialEq for ScreenshotToolbar {
     fn eq(&self, other: &Self) -> bool {
-        self.bar == other.bar
+        self.crop == other.crop
+            && self.bar == other.bar
             && self.button_size == other.button_size
             && self.buttons == other.buttons
     }
@@ -323,11 +339,14 @@ pub fn screen_margin(screen_w: f32, screen_h: f32) -> f32 {
     }
 }
 /// How many buttons wide a text cell is.
-pub const LABEL_UNITS: f32 = 2.1;
+pub const LABEL_UNITS: f32 = 2.6;
+/// Short recording controls leave room for the longer dimensions. Width
+/// must stay constant when the crop gains or loses a digit during a drag.
+const SHORT_LABEL_UNITS: f32 = 1.6;
 /// Fraction of a button the icon inside it occupies.
 pub const ICON_SCALE: f32 = 0.54;
 /// Point size for a label, as a fraction of the button.
-pub const LABEL_FONT_SCALE: f32 = 0.34;
+pub const LABEL_FONT_SCALE: f32 = 0.44;
 
 /// Width of one face in *button units*, so every metric scales together when
 /// the strip is fitted to a narrow monitor.
@@ -335,6 +354,7 @@ pub const LABEL_FONT_SCALE: f32 = 0.34;
 pub fn face_units(face: &ButtonFace) -> f32 {
     match face {
         ButtonFace::Icon(_) => 1.0,
+        ButtonFace::Label(s) if s.len() <= 3 && s.is_ascii() => SHORT_LABEL_UNITS,
         ButtonFace::Label(_) => LABEL_UNITS,
     }
 }
@@ -389,37 +409,45 @@ pub fn wrap_at(buttons: &[ToolbarButton], max_width: f32) -> Option<usize> {
     Some(best_i)
 }
 
+/// A strip has at most three rows. Keep their boundaries on the stack
+/// since pointer hit testing and compositing need the same calculation.
+#[derive(Clone, Copy)]
+struct Rows {
+    starts: [usize; 3],
+    count: usize,
+}
+
+impl Rows {
+    fn starts(&self) -> &[usize] {
+        &self.starts[..self.count]
+    }
+}
+
 /// How many rows the strip uses at `max_width`. Two when a single row at
-/// [`MIN_BUTTON_SIZE`] still overflows; three when two rows at that floor
-/// still overflow and there are enough buttons to split.
+/// [`MIN_BUTTON_SIZE`] still overflows, three when two rows still overflow.
 #[must_use]
 pub fn wrap_row_count(buttons: &[ToolbarButton], max_width: f32) -> usize {
+    row_starts(buttons, max_width).count
+}
+
+fn row_starts(buttons: &[ToolbarButton], max_width: f32) -> Rows {
     let Some(i) = wrap_at(buttons, max_width) else {
-        return 1;
+        return Rows {
+            starts: [0; 3],
+            count: 1,
+        };
     };
     if buttons.len() >= 6 && max_row_units(buttons, Some(i)) * MIN_BUTTON_SIZE > max_width {
-        3
+        Rows {
+            starts: [0, buttons.len() / 3, 2 * buttons.len() / 3],
+            count: 3,
+        }
     } else {
-        2
-    }
-}
-
-fn row_starts(buttons: &[ToolbarButton], max_width: f32) -> Vec<usize> {
-    match wrap_row_count(buttons, max_width) {
-        3 if buttons.len() >= 3 => vec![0, buttons.len() / 3, 2 * buttons.len() / 3],
-        2 => vec![0, wrap_at(buttons, max_width).unwrap_or(buttons.len() / 2)],
-        _ => vec![0],
-    }
-}
-
-fn row_of(starts: &[usize], len: usize, index: usize) -> Option<(usize, usize, usize)> {
-    for (row, &start) in starts.iter().enumerate() {
-        let end = starts.get(row + 1).copied().unwrap_or(len);
-        if index >= start && index < end {
-            return Some((start, end, row));
+        Rows {
+            starts: [0, i, 0],
+            count: 2,
         }
     }
-    None
 }
 
 fn max_units_for_starts(buttons: &[ToolbarButton], starts: &[usize]) -> f32 {
@@ -449,7 +477,7 @@ fn max_row_units(buttons: &[ToolbarButton], split: Option<usize>) -> f32 {
 /// keeps the floor and is clamped into the screen by [`place`].
 #[must_use]
 pub fn fit_button_size(buttons: &[ToolbarButton], max_width: f32) -> f32 {
-    let units = max_units_for_starts(buttons, &row_starts(buttons, max_width));
+    let units = max_units_for_starts(buttons, row_starts(buttons, max_width).starts());
     if !max_width.is_finite() || max_width <= 0.0 || units <= 0.0 {
         return BUTTON_SIZE;
     }
@@ -477,12 +505,12 @@ pub fn track_extent(buttons: &[ToolbarButton], button_size: f32) -> (f32, f32) {
 #[must_use]
 pub fn track_extent_for(buttons: &[ToolbarButton], button_size: f32, max_width: f32) -> (f32, f32) {
     let starts = row_starts(buttons, max_width);
-    let n = starts.len().max(1);
+    let n = starts.count;
     if n == 1 {
         return track_extent(buttons, button_size);
     }
     (
-        max_units_for_starts(buttons, &starts) * button_size,
+        max_units_for_starts(buttons, starts.starts()) * button_size,
         track_height_units_n(n) * button_size,
     )
 }
@@ -553,25 +581,77 @@ fn rects_overlap(a: Rect, b: Rect) -> bool {
     a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }
 
-fn bar_row_starts(bar: Rect, buttons: &[ToolbarButton], button_size: f32) -> Vec<usize> {
-    let mut starts = row_starts(buttons, bar[2]);
-    while starts.len() > 1 {
-        let need = track_height_units_n(starts.len()) * button_size;
-        if bar[3] + 0.5 >= need {
+fn bar_row_starts(bar: Rect, buttons: &[ToolbarButton], button_size: f32) -> Rows {
+    let mut rows = row_starts(buttons, bar[2]);
+    while rows.count > 1 {
+        if bar[3] + 0.5 >= track_height_units_n(rows.count) * button_size {
             break;
         }
-        if starts.len() >= 3 {
-            starts = vec![0, wrap_at(buttons, bar[2]).unwrap_or(buttons.len() / 2)];
-        } else {
-            starts = vec![0];
+        rows.count -= 1;
+        if rows.count == 2 {
+            rows.starts[1] = wrap_at(buttons, bar[2]).unwrap_or(buttons.len() / 2);
         }
     }
-    starts
+    rows
 }
 
-/// The *slot* for `index`: its share of the track, split with its neighbours
-/// down the middle of the gap between them. Slots tile the track edge to edge,
-/// so [`button_at`] leaves no dead pixels between two buttons.
+#[derive(Default)]
+struct Cell {
+    slot: Option<Rect>,
+    face: Option<Rect>,
+}
+
+/// Walk each row once. A hit slot takes half of the neighbouring gap and
+/// the outer slots absorb the track padding. Both compositors can replay
+/// this iterator for the icon pass without fitting the rows again.
+fn cells(
+    bar: Rect,
+    buttons: &[ToolbarButton],
+    button_size: f32,
+) -> impl Iterator<Item = Cell> + Clone + '_ {
+    let valid = is_drawable(bar) && is_positive(button_size);
+    let rows = bar_row_starts(bar, buttons, button_size);
+    let [bx, by, bw, bh] = bar;
+    let gap = BUTTON_GAP / BUTTON_SIZE * button_size;
+    let pad = PAD_X / BUTTON_SIZE * button_size;
+    let row_h = bh / rows.count as f32;
+    let mut row = 0;
+    let mut cursor = bx + pad;
+    buttons.iter().enumerate().map(move |(index, button)| {
+        if !valid {
+            return Cell::default();
+        }
+        if rows.starts().get(row + 1) == Some(&index) {
+            row += 1;
+            cursor = bx + pad;
+        }
+        let x = cursor;
+        let y = by + row as f32 * row_h;
+        let width = face_units(&button.face) * button_size;
+        cursor += width + gap;
+        let end = rows.starts().get(row + 1).copied().unwrap_or(buttons.len());
+        let left = if index == rows.starts[row] {
+            pad
+        } else {
+            gap * 0.5
+        };
+        let right = if index + 1 == end { pad } else { gap * 0.5 };
+        let slot_x = x - left;
+        let slot_width = (width + left + right).min(bx + bw - slot_x);
+        let slot = [slot_x, y, slot_width, row_h];
+        if !is_drawable(slot) {
+            return Cell::default();
+        }
+        let h = button_size.min(row_h);
+        let face = [x, y + (row_h - h) * 0.5, width.min(bx + bw - x), h];
+        Cell {
+            slot: Some(slot),
+            face: is_drawable(face).then_some(face),
+        }
+    })
+}
+
+/// The hit region for a button, including its share of the surrounding gap.
 #[must_use]
 pub fn slot_rect(
     bar: Rect,
@@ -579,43 +659,18 @@ pub fn slot_rect(
     button_size: f32,
     index: usize,
 ) -> Option<Rect> {
-    if index >= buttons.len() || !is_drawable(bar) || !is_positive(button_size) {
-        return None;
-    }
-    let starts = bar_row_starts(bar, buttons, button_size);
-    let n = starts.len().max(1) as f32;
-    let (start, end, row_i) = row_of(&starts, buttons.len(), index)?;
-    let row_y = bar[1] + row_i as f32 * (bar[3] / n);
-    let row_h = bar[3] / n;
-    let row = &buttons[start..end];
-    let index_in_row = index - start;
-    let [bx, _, bw, _] = bar;
-    let gap = BUTTON_GAP / BUTTON_SIZE * button_size;
-    let pad = PAD_X / BUTTON_SIZE * button_size;
-
-    let mut cursor = bx + pad;
-    for button in &row[..index_in_row] {
-        cursor += face_units(&button.face) * button_size + gap;
-    }
-    let width = face_units(&row[index_in_row].face) * button_size;
-
-    // Outer slots absorb the padding, inner edges take half a gap, so the row
-    // of slots covers the whole track without overlapping.
-    let left = if index_in_row == 0 { pad } else { gap * 0.5 };
-    let right = if index_in_row + 1 == row.len() {
-        pad
-    } else {
-        gap * 0.5
-    };
-    let slot = [cursor - left, row_y, width + left + right, row_h];
-    // A slot that ran past the track (a strip wider than its own bar) is
-    // clipped rather than allowed to hit-test outside the paint.
-    let clipped_w = slot[2].min(bx + bw - slot[0]);
-    is_drawable([slot[0], slot[1], clipped_w, slot[3]])
-        .then_some([slot[0], slot[1], clipped_w, slot[3]])
+    cells(bar, buttons, button_size).nth(index)?.slot
 }
 
-/// The *painted* button for `index`: a circle-sized square centred in its slot.
+pub(crate) fn button_rects(
+    bar: Rect,
+    buttons: &[ToolbarButton],
+    button_size: f32,
+) -> impl Iterator<Item = Option<Rect>> + Clone + '_ {
+    cells(bar, buttons, button_size).map(|cell| cell.face)
+}
+
+/// The painted button for `index`.
 #[must_use]
 pub fn button_rect(
     bar: Rect,
@@ -623,27 +678,10 @@ pub fn button_rect(
     button_size: f32,
     index: usize,
 ) -> Option<Rect> {
-    let slot = slot_rect(bar, buttons, button_size, index)?;
-    let [_, sy, sw, sh] = slot;
-    let gap = BUTTON_GAP / BUTTON_SIZE * button_size;
-    let pad = PAD_X / BUTTON_SIZE * button_size;
-    let starts = bar_row_starts(bar, buttons, button_size);
-    let (start, end, _) = row_of(&starts, buttons.len(), index)?;
-    let row = &buttons[start..end];
-    let index_in_row = index - start;
-    let width = face_units(&row[index_in_row].face) * button_size;
-    let mut cursor = bar[0] + pad;
-    for button in &row[..index_in_row] {
-        cursor += face_units(&button.face) * button_size + gap;
-    }
-    let height = button_size.min(sh);
-    let rect = [cursor, sy + (sh - height) * 0.5, width.min(sw), height];
-    is_drawable(rect).then_some(rect)
+    button_rects(bar, buttons, button_size).nth(index)?
 }
 
-/// Which button `(px, py)` lands on, if any. Disabled buttons are misses: they
-/// are decoration, and a click that falls on one should reach whatever is
-/// behind the toolbar rather than being eaten by a no-op.
+/// Which button `(px, py)` lands on, if any. Disabled buttons are misses.
 #[must_use]
 pub fn button_at(
     bar: Rect,
@@ -655,10 +693,24 @@ pub fn button_at(
     if !contains(bar, px, py) {
         return None;
     }
-    (0..buttons.len()).find(|&index| {
-        buttons[index].enabled
-            && slot_rect(bar, buttons, button_size, index).is_some_and(|s| contains(s, px, py))
-    })
+    cells(bar, buttons, button_size)
+        .zip(buttons)
+        .position(|(cell, button)| button.enabled && cell.slot.is_some_and(|s| contains(s, px, py)))
+}
+
+/// Centre a texture within its cell. An unusually wide font or a small
+/// display can require a proportional reduction to avoid spilling ink over
+/// the button next to it.
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev", test))]
+pub(crate) fn glyph_rect([x, y, w, h]: Rect, gw: u32, gh: u32) -> Rect {
+    let (gw, gh) = (gw.max(1) as f32, gh.max(1) as f32);
+    let factor = (w / gw).min(h / gh).min(1.0);
+    let (gw, gh) = (gw * factor, gh * factor);
+    let centre = |start: f32, span: f32, extent: f32| {
+        let inset = (span - extent).max(0.0);
+        (start + inset * 0.5).round().clamp(start, start + inset)
+    };
+    [centre(x, w, gw), centre(y, h, gh), gw, gh]
 }
 
 /// Whether `(px, py)` is anywhere on the track — used to decide that a press
@@ -1188,6 +1240,38 @@ mod tests {
     }
 
     const SCREEN: Rect = [0.0, 0.0, 1920.0, 1080.0];
+
+    #[test]
+    fn resizing_a_crop_keeps_wrapping_paint_and_pointer_targets_in_sync() {
+        let mut buttons = row(23);
+        let size_chip = 11;
+        buttons[size_chip] = ToolbarButton::label("3×3").available(true);
+        let mut enlarged = buttons.clone();
+        enlarged[size_chip] = ToolbarButton::label("3840×2160").available(true);
+        assert!(
+            face_units(&ToolbarButton::label("GIF").face) < face_units(&buttons[size_chip].face)
+        );
+
+        for (width, rows) in [(1120.0, 1), (340.0, 2), (187.0, 3)] {
+            let size = fit_button_size(&buttons, width);
+            assert_eq!(wrap_row_count(&buttons, width), rows);
+            assert_eq!(size, fit_button_size(&enlarged, width));
+            let extent = track_extent_for(&buttons, size, width);
+            assert!(extent.0 <= width + 1e-3);
+            let bar = place([0.0, 0.0, 40.0, 40.0], SCREEN, extent);
+            for (index, rect) in button_rects(bar, &buttons, size).enumerate() {
+                let cell @ [x, y, w, h] = rect.unwrap();
+                assert_eq!(rect, button_rect(bar, &enlarged, size, index));
+                let slot = slot_rect(bar, &buttons, size, index).unwrap();
+                let (px, py) = (x + w * 0.5, y + h * 0.5);
+                assert!(contains(slot, px, py));
+                assert_eq!(button_at(bar, &enlarged, size, px, py), Some(index));
+                let [gx, gy, gw, gh] = glyph_rect(cell, 162, 34);
+                assert!(gx >= x && gy >= y);
+                assert!(gx + gw <= x + w + 1e-3 && gy + gh <= y + h + 1e-3);
+            }
+        }
+    }
 
     #[test]
     fn a_full_size_strip_is_as_wide_as_its_parts() {

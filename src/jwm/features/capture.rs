@@ -598,6 +598,36 @@ impl Jwm {
         self.apply_grab_cursor(backend, kind);
     }
 
+    pub(crate) fn update_screenshot_crop_drag(
+        &mut self,
+        backend: &mut dyn Backend,
+        x: i32,
+        y: i32,
+        release: bool,
+    ) {
+        use super::capture_region::RegionPointerIntent;
+
+        let moving = self.features.screenshot.dragging_crop() == Some(RegionPointerIntent::Move);
+        let changed = self
+            .features
+            .screenshot
+            .update_crop_edit(x, y, self.s_w, self.s_h);
+        if release {
+            self.features
+                .screenshot
+                .end_crop_edit(false, self.s_w, self.s_h);
+        }
+        if changed {
+            // Moving away and back is still a drag. A later click must start
+            // its own double-click sequence even at the original position.
+            self.features.capture.clear_confirm_double_click();
+            self.sync_screenshot_crop(backend, moving);
+        } else if release {
+            self.sync_capture_hint(backend);
+            self.sync_screenshot_editor_cursor(backend, self.last_mouse_root);
+        }
+    }
+
     /// Tool-aware cursor once the screenshot editor owns a committed region.
     /// Inside the selection (or while drawing) the active tool's cursor wins;
     /// over the toolbar or outside the crop, fall back to a plain pointer.
@@ -615,6 +645,10 @@ impl Jwm {
             self.apply_grab_cursor(backend, self.features.screenshot.tool.cursor());
             return;
         }
+        if let Some(intent) = self.features.screenshot.dragging_crop() {
+            self.apply_grab_cursor(backend, intent.cursor());
+            return;
+        }
         if self.screenshot_toolbar_contains(pointer.0, pointer.1) {
             self.apply_grab_cursor(backend, StdCursorKind::Hand);
             return;
@@ -626,7 +660,9 @@ impl Jwm {
             .screenshot
             .get_selection_rect()
             .is_some_and(|rect| rect.contains_point(px, py));
-        let kind = if inside {
+        let kind = if let Some(intent) = self.features.screenshot.crop_intent(px, py) {
+            intent.cursor()
+        } else if inside {
             self.features.screenshot.tool.cursor()
         } else {
             StdCursorKind::LeftPtr

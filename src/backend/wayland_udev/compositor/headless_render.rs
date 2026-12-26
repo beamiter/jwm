@@ -14666,6 +14666,7 @@ fn wayland_hdr_editor_chrome_and_local_cues_preserve_capture_pixels() {
                 width: 3.0,
             });
             c.set_screenshot_toolbar(Some(ScreenshotToolbar {
+                crop: None,
                 bar: [10.0, 130.0, 220.0, 44.0],
                 button_size: 32.0,
                 buttons: vec![ToolbarButton::label("Save HDR").available(true)],
@@ -14736,6 +14737,47 @@ fn wayland_hdr_editor_chrome_and_local_cues_preserve_capture_pixels() {
                 after_capture == editor_capture,
                 "capture changed after cue withdrawal"
             );
+            // Crop edits clip existing labels, shapes and strokes together.
+            // Expanding the crop must recover every original pixel. The bar
+            // outside the crop must stay visible and keep its texture.
+            let glyph = c.screenshot_toolbar_icons[0].unwrap();
+            let crop = crate::backend::compositor_common::screenshot_toolbar::EditorCrop {
+                rect: crate::core::types::Rect::new(32, 12, 30, 90),
+                adjustable: true,
+            };
+            let mut strip = c.screenshot_toolbar.clone().unwrap();
+            strip.crop = Some(crop);
+            c.set_screenshot_toolbar(Some(strip.clone()));
+            let (_, clipped) = render(&mut c);
+            assert_eq!(c.screenshot_toolbar_icons[0], Some(glyph));
+            for y in 0..H as usize {
+                for x in 0..W as usize {
+                    let source = if y >= 112 || (32..62).contains(&x) && (12..102).contains(&y) {
+                        &editor_capture
+                    } else {
+                        &base_capture
+                    };
+                    assert_eq!(
+                        frame_pixel(&clipped, W as usize, H as usize, x, y),
+                        frame_pixel(source, W as usize, H as usize, x, y),
+                        "crop clip at {x},{y}, hardware={hardware}",
+                    );
+                }
+            }
+            strip.crop = None;
+            c.set_screenshot_toolbar(Some(strip));
+            let (_, restored) = render(&mut c);
+            assert!(restored == editor_capture, "re-expanding lost ink");
+
+            // A disabled window-snap effect must not hide a capture.
+            c.snap_preview_enabled = false;
+            c.set_capture_selection_active(true);
+            let area = (32., 12., 30., 90.);
+            c.set_snap_preview(Some(area));
+            assert_eq!(c.snap_preview, Some(area));
+            c.set_capture_selection_active(false);
+            c.set_snap_preview(Some(area));
+            assert!(c.snap_preview.is_none());
             assert!(c.release_gpu_resources(
                 &gl,
                 super::CompositorOutputTextureOwnership::RawCompositor

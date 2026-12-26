@@ -743,7 +743,12 @@ impl<C: CompositorConnection> Compositor<C> {
         if self.layout_preview.active() {
             self.clear_snap_preview_immediate();
         }
-        if !self.snap_preview_enabled {
+        // Window snapping may be disabled independently of capture. The
+        // live crop must still track the pointer and clear on exit.
+        if !self.snap_preview_enabled && !self.capture_selection_active {
+            if self.snap_target.is_some() {
+                self.clear_snap_preview_immediate();
+            }
             return;
         }
 
@@ -875,7 +880,12 @@ impl<C: CompositorConnection> Compositor<C> {
         };
 
         if self.capture_selection_active {
-            self.render_capture_veil(proj, sp.x, sp.y, sp.w, sp.h, sp.opacity, false);
+            let adjustable = self
+                .screenshot_toolbar
+                .as_ref()
+                .and_then(|bar| bar.crop)
+                .is_some_and(|crop| crop.adjustable);
+            self.render_capture_veil(proj, sp.x, sp.y, sp.w, sp.h, sp.opacity, adjustable);
             return;
         }
 

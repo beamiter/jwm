@@ -7,7 +7,6 @@ stubbed, since Xvfb lacks DPMS. JWM manages a cyan X11 test bar in place of
 a separately built frontend. No login display, session bus or config is used.
 """
 import argparse
-import importlib.util
 import json
 import math
 import os
@@ -18,28 +17,9 @@ import time
 
 from PIL import Image, ImageChops, ImageGrab, ImageStat
 
-ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("private_desktop", ROOT / "eva/tests/desktop-ipc.py")
-FIXTURE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(FIXTURE)
-ASSETS = ROOT / "assets/astronomy"
+from private_x11_glx import FIXTURE, ROOT, private_desktop
 
-# Production fails closed on unknown power. Give just the test compositor
-# a powered display, without changing production policy or the X server.
-POWER_ON = b"""
-#include <X11/Xlib.h>
-#include <X11/extensions/dpms.h>
-Bool DPMSQueryExtension(Display *d, int *event, int *error) {
-    *event = *error = 0;
-    return True;
-}
-Bool DPMSCapable(Display *d) { return True; }
-Status DPMSInfo(Display *d, CARD16 *level, BOOL *enabled) {
-    *level = DPMSModeOn;
-    *enabled = True;
-    return 1;
-}
-"""
+ASSETS = ROOT / "assets/astronomy"
 
 
 def difference(a, b):
@@ -72,20 +52,9 @@ def check_surface_anchor(before, after, x, ticks):
 
 
 def run_case(args, backend, work, children):
-    env = FIXTURE.isolated_environment()
-    for name in ("HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME",
-                 "XDG_STATE_HOME", "XDG_DATA_HOME"):
-        (work / name).mkdir(mode=0o700)
-        env[name] = str(work / name)
-    env.update(LIBGL_ALWAYS_SOFTWARE="1", JWM_COMPOSITOR_API="glx", JWM_DESKTOP_CLOCK="0",
-               DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(work / "no-system-bus"))
-    env["DISPLAY"] = children.display("Xvfb", env, work)
+    env, ipc, power = private_desktop(work, children)
     (work / "XDG_DATA_HOME/jwm").mkdir()
     (work / "XDG_DATA_HOME/jwm/astronomy").symlink_to(ASSETS)
-    ipc = work / "XDG_RUNTIME_DIR/jwm-ipc.sock"
-    power = work / "power-on.so"
-    subprocess.run(["cc", "-shared", "-fPIC", "-o", power, "-x", "c", "-"],
-                   input=POWER_ON, env=env, check=True, timeout=30)
     bar = work / "tour-test-bar"
     bar.write_text('#!/bin/sh\nunset LD_PRELOAD\nexec xmessage -name tour-test-bar '
                    '-title tour-test-bar -geometry 1280x42+0+0 -background cyan -buttons "" "JWM"\n')

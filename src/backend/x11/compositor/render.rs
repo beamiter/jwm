@@ -9378,9 +9378,32 @@ impl<C: CompositorConnection> Compositor<C> {
         // all, since it floats above everything it edits.
         if self.annotation_active {
             self.refresh_annotation_labels();
+            let crop = self.screenshot_toolbar.as_ref().and_then(|bar| bar.crop);
+            if let Some(crop) = crop {
+                let clip = gl_scissor(crop.rect, self.screen_w, self.screen_h);
+                let (x, y, w, h) = if use_scissor {
+                    intersect_gl_scissors(clip, damage_scissor).unwrap_or_default()
+                } else {
+                    clip
+                };
+                unsafe {
+                    self.gl.enable(glow::SCISSOR_TEST);
+                    self.gl.scissor(x, y, w, h);
+                }
+            }
             self.render_annotation_shapes(&proj);
             if !self.annotation_strokes.is_empty() {
                 self.render_annotations(&proj);
+            }
+            if crop.is_some() {
+                unsafe {
+                    if use_scissor {
+                        let (x, y, w, h) = damage_scissor;
+                        self.gl.scissor(x, y, w, h);
+                    } else {
+                        self.gl.disable(glow::SCISSOR_TEST);
+                    }
+                }
             }
         }
         if !has_pending_screenshot && self.screenshot_toolbar.is_some() {
