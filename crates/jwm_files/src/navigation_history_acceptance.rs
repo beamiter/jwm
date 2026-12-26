@@ -457,6 +457,26 @@ fn native_history_filter_preserves_duplicate_occurrences_and_rejects_stale_rows(
         button.popup();
     }
     let (entry, list, keys) = controls();
+    let key = |key: gtk::gdk::Key| {
+        assert!(keys.emit_by_name::<bool>(
+            "key-pressed",
+            &[&key.into_glib(), &0u32, &gtk::gdk::ModifierType::empty()]
+        ))
+    };
+    until(|| rows(&list).len() == 4, "all four visits appeared");
+    list.select_row(Some(&rows(&list)[2]));
+    key(gtk::gdk::Key::Page_Down);
+    assert_eq!(
+        list.selected_row(),
+        Some(rows(&list)[2].clone()),
+        "paging skipped the current visit and stopped at the last destination"
+    );
+    key(gtk::gdk::Key::Down);
+    assert_eq!(
+        list.selected_row(),
+        Some(rows(&list)[0].clone()),
+        "arrows still wrap"
+    );
     entry.set_text("ALPHAPARENT sHaReD");
     until(
         || rows(&list).len() == 2,
@@ -470,17 +490,17 @@ fn native_history_filter_preserves_duplicate_occurrences_and_rejects_stale_rows(
     assert!(text(&rows(&list)[0]).contains("〔1〕"));
     assert!(text(&rows(&list)[1]).contains("〔2〕"));
     list.select_row(Some(&rows(&list)[1]));
-    let key = |key: gtk::gdk::Key| {
-        assert!(keys.emit_by_name::<bool>(
-            "key-pressed",
-            &[&key.into_glib(), &0u32, &gtk::gdk::ModifierType::empty()]
-        ))
-    };
     key(gtk::gdk::Key::Up);
     assert_eq!(list.selected_row(), Some(rows(&list)[0].clone()));
     key(gtk::gdk::Key::Down);
     assert_eq!(list.selected_row(), Some(rows(&list)[1].clone()));
-    key(gtk::gdk::Key::Up);
+    key(gtk::gdk::Key::KP_Page_Up);
+    key(gtk::gdk::Key::Page_Up);
+    assert_eq!(list.selected_row(), Some(rows(&list)[0].clone()));
+    key(gtk::gdk::Key::KP_Page_Down);
+    assert_eq!(list.selected_row(), Some(rows(&list)[1].clone()));
+    key(gtk::gdk::Key::Page_Up);
+    assert_eq!(entry.text(), "ALPHAPARENT sHaReD");
     if backend == "x11" {
         assert!(
             std::process::Command::new("xdotool")

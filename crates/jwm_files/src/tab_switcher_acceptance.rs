@@ -316,6 +316,7 @@ fn native_switcher_filters_exact_tabs_and_rejects_stale_rows() {
     let delegate = entry.delegate().and_downcast::<gtk::Text>().unwrap();
     delegate.emit_by_name::<()>("preedit-changed", &[&"中"]);
     assert!(!key(&keys, gtk::gdk::Key::Down));
+    assert!(!key(&keys, gtk::gdk::Key::Page_Down));
     assert!(!key(&keys, gtk::gdk::Key::Escape));
     entry.emit_activate();
     settle();
@@ -343,6 +344,8 @@ fn native_switcher_filters_exact_tabs_and_rejects_stale_rows() {
         },
         "the no-match state was visible",
     );
+    assert!(key(&keys, gtk::gdk::Key::Page_Up));
+    assert!(list.selected_row().is_none());
     entry.emit_activate();
     settle();
     assert!(popup.is_visible());
@@ -453,6 +456,27 @@ fn native_switcher_filters_exact_tabs_and_rejects_stale_rows() {
         "the active last tab scrolled into the popup viewport",
     );
     let bottom = scroller.vadjustment().value();
+    let y = |index| {
+        list.row_at_index(index)
+            .unwrap()
+            .compute_bounds(&list)
+            .unwrap()
+            .y()
+    };
+    let page = scroller.vadjustment().page_size() as f32;
+    assert!(key(&keys, gtk::gdk::Key::Page_Up));
+    let target = list.selected_row().unwrap().index();
+    assert!((1..14).contains(&target));
+    assert!(y(15) - y(target) <= page && y(15) - y(target - 1) > page);
+    until(
+        selected_visible,
+        "Page Up revealed a full page's destination",
+    );
+    assert!(key(&keys, gtk::gdk::Key::KP_Page_Down));
+    assert_eq!(list.selected_row().unwrap().index(), 15);
+    assert!(key(&keys, gtk::gdk::Key::Page_Down));
+    assert_eq!(list.selected_row().unwrap().index(), 15);
+    until(selected_visible, "paging stopped at the last tab");
     key(&keys, gtk::gdk::Key::Up);
     until(
         || list.selected_row().is_some_and(|row| row.index() == 14) && selected_visible(),

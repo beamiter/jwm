@@ -1,6 +1,91 @@
 //! Keep a popover's selected row in view while its filter input has focus.
-use gtk4::{self as gtk, glib, prelude::*};
+use gtk4::{self as gtk, gdk, glib, prelude::*};
 use std::cell::Cell;
+
+pub(super) fn selectable(row: &gtk::ListBoxRow) -> bool {
+    row.is_child_visible() && row.is_selectable() && row.is_activatable()
+}
+
+fn candidates(
+    list: &gtk::ListBox,
+    selected: Option<&gtk::ListBoxRow>,
+    forward: bool,
+) -> impl Iterator<Item = gtk::ListBoxRow> {
+    let adjacent = move |widget: &gtk::Widget| {
+        if forward {
+            widget.next_sibling()
+        } else {
+            widget.prev_sibling()
+        }
+    };
+    let first = match selected {
+        Some(row) => adjacent(row.upcast_ref()),
+        None if forward => list.first_child(),
+        None => list.last_child(),
+    };
+    std::iter::successors(first, adjacent)
+        .filter_map(|widget| widget.downcast::<gtk::ListBoxRow>().ok())
+        .filter(selectable)
+}
+
+// Walk actual row positions, so variable heights and the disabled current
+// visit take up their share of the page. Before layout, move one row.
+fn page_target<T>(
+    mut rows: impl Iterator<Item = T>,
+    origin: Option<f64>,
+    page: f64,
+    top: impl Fn(&T) -> Option<f64>,
+) -> Option<T> {
+    let mut target = rows.next()?;
+    if let Some(origin) = origin.filter(|_| page > 0.0) {
+        for row in rows {
+            if !top(&row).is_some_and(|y| (y - origin).abs() <= page) {
+                break;
+            }
+            target = row;
+        }
+    }
+    Some(target)
+}
+
+pub(super) fn navigate(
+    key: gdk::Key,
+    popup: &gtk::Popover,
+    list: &gtk::ListBox,
+    scroller: &gtk::ScrolledWindow,
+) -> glib::Propagation {
+    let (forward, by_page) = match key {
+        gdk::Key::Down | gdk::Key::KP_Down => (true, false),
+        gdk::Key::Up | gdk::Key::KP_Up => (false, false),
+        gdk::Key::Page_Down | gdk::Key::KP_Page_Down => (true, true),
+        gdk::Key::Page_Up | gdk::Key::KP_Page_Up => (false, true),
+        _ => return glib::Propagation::Proceed,
+    };
+    let selected = list.selected_row().filter(selectable);
+    let mut rows = candidates(list, selected.as_ref(), forward);
+    let next = if by_page {
+        let top = |row: &gtk::ListBoxRow| {
+            row.compute_bounds(list)
+                .filter(|bounds| bounds.height() > 0.0)
+                .map(|bounds| f64::from(bounds.y()))
+        };
+        page_target(
+            rows,
+            selected.as_ref().and_then(top),
+            scroller.vadjustment().page_size(),
+            top,
+        )
+    } else {
+        // Arrow keys wrap. Repeated page keys stop at either end.
+        rows.next()
+            .or_else(|| candidates(list, None, forward).next())
+    };
+    if let Some(row) = next {
+        list.select_row(Some(&row));
+    }
+    reveal_selection(popup, list, scroller);
+    glib::Propagation::Stop
+}
 
 pub(super) fn reveal_selection(
     popup: &gtk::Popover,
@@ -59,4 +144,40 @@ pub(super) fn reveal_selection(
         adjustment.set_value(target.clamp(adjustment.lower(), maximum));
         glib::ControlFlow::Break
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_target;
+
+    #[test]
+    fn paging_uses_the_viewport_and_actual_row_positions_in_both_directions() {
+        let rows = [23., 49., 121., 174., 197.];
+        let top = |&y: &f64| Some(y);
+        assert_eq!(
+            page_target(rows.into_iter(), Some(0.), 121., top),
+            Some(121.)
+        );
+        assert_eq!(
+            page_target(rows.into_iter().rev(), Some(210.), 90., top),
+            Some(121.)
+        );
+        assert_eq!(
+            page_target(rows.into_iter(), Some(0.), 320., top),
+            Some(197.)
+        );
+        assert_eq!(page_target([].into_iter(), Some(0.), 320., top), None);
+    }
+
+    #[test]
+    fn paging_always_moves_one_available_row_before_layout_or_in_a_short_viewport() {
+        let rows = [12., 34., 56.];
+        let top = |&y: &f64| Some(y);
+        assert_eq!(page_target(rows.into_iter(), Some(0.), 4., top), Some(12.));
+        assert_eq!(page_target(rows.into_iter(), None, 320., top), Some(12.));
+        assert_eq!(
+            page_target(rows.into_iter(), Some(0.), 320., |_| None),
+            Some(12.)
+        );
+    }
 }

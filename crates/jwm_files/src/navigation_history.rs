@@ -203,11 +203,7 @@ impl History {
             .find(|record| record.current)
             .map_or(0, |record| record.visit);
         let previous = self.list.selected_row();
-        let selectable = |record: &&Record| {
-            record.row.is_child_visible()
-                && record.row.is_selectable()
-                && record.row.is_activatable()
-        };
+        let selectable = |record: &&Record| crate::popup_list::selectable(&record.row);
         let wanted = records
             .iter()
             .filter(selectable)
@@ -229,33 +225,6 @@ impl History {
     }
     fn reveal_selected(&self) {
         crate::popup_list::reveal_selection(&self.popup, &self.list, &self.scroll);
-    }
-    fn step(&self, forward: bool) {
-        let records = self.records.borrow();
-        let available = records
-            .iter()
-            .filter(|record| {
-                record.row.is_child_visible()
-                    && record.row.is_selectable()
-                    && record.row.is_activatable()
-            })
-            .collect::<Vec<_>>();
-        if available.is_empty() {
-            return;
-        }
-        let selected = self.list.selected_row();
-        let index = available
-            .iter()
-            .position(|record| selected.as_ref() == Some(&record.row));
-        let next = match (index, forward) {
-            (Some(index), true) => (index + 1) % available.len(),
-            (Some(index), false) => (index + available.len() - 1) % available.len(),
-            (None, true) => 0,
-            (None, false) => available.len() - 1,
-        };
-        self.list.select_row(Some(&available[next].row));
-        drop(records);
-        self.reveal_selected();
     }
     fn activate(self: &Rc<Self>, row: &gtk::ListBoxRow) {
         let position = row.index();
@@ -335,6 +304,7 @@ pub(super) fn install(
     let entry = gtk::SearchEntry::new();
     entry.set_widget_name("jwm-files-history-entry");
     entry.set_placeholder_text(Some("查找访问记录…"));
+    entry.set_tooltip_text(Some("↑/↓ 选择访问记录，Page Up/Down 翻页，按回车打开。"));
     entry.set_hexpand(true);
     let list = gtk::ListBox::new();
     list.set_widget_name("jwm-files-history-list");
@@ -475,16 +445,12 @@ pub(super) fn install(
             else {
                 return glib::Propagation::Proceed;
             };
-            match key {
-                gdk::Key::Down | gdk::Key::KP_Down => history.step(true),
-                gdk::Key::Up | gdk::Key::KP_Up => history.step(false),
-                gdk::Key::Escape => {
-                    history.dismiss();
-                    history.restore_origin_focus();
-                }
-                _ => return glib::Propagation::Proceed,
+            if key == gdk::Key::Escape {
+                history.dismiss();
+                history.restore_origin_focus();
+                return glib::Propagation::Stop;
             }
-            glib::Propagation::Stop
+            crate::popup_list::navigate(key, &history.popup, &history.list, &history.scroll)
         }
     });
     entry.add_controller(keys);

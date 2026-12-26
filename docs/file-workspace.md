@@ -2154,9 +2154,11 @@ Open **目录历史** in the toolbar or press **Alt+Down** with the file view fo
 to jump directly to a visit in the current tab. The menu marks the current
 visit and shows earlier and later visits in order. Type parts of a folder
 name or path to filter the list. Repeated visits to the same directory are
-numbered within the retained history. Use **↑/↓** to choose a visit,
-**Enter** to open it, or **Esc** to dismiss. A jump restores the recorded
-selection and scroll position when the directory and entries still match.
+numbered within the retained history. Use **↑/↓** to choose a visit or
+**Page Up/Page Down** to move one screen at a time through matches. Paging
+skips the current visit and stops at either end. Press **Enter** to open the
+selected visit or **Esc** to dismiss. A jump restores the recorded selection
+and scroll position when the directory and entries still match.
 The **上一级** button and **Alt+Up** open the parent directory and bring the
 folder you just left into view when its original identity still matches a
 visible folder entry. The current list or icon layout and hidden-item setting
@@ -2278,8 +2280,10 @@ at once.
 
 Use the tab-list button or **Ctrl+Shift+L** to find another tab in the
 current window. Type parts of its folder name or full path. The list shows
-the full path and marks the current and pinned tabs. Use **↑/↓** to choose,
-**Enter** to switch, or **Esc** to dismiss the list.
+the full path and marks the current and pinned tabs. Use **↑/↓** to choose
+a tab or **Page Up/Page Down** to move one screen at a time. Paging stops
+at the first or last match and keeps the filter focused. Press **Enter** to
+switch or **Esc** to dismiss the list.
 
 Combine folder names or paths with `is:pinned`, `is:unpinned`, `is:current`,
 `is:local` or `is:remote`. For example, `is:pinned is:remote report`

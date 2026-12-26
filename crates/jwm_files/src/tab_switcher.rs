@@ -131,24 +131,6 @@ impl Inner {
         crate::popup_list::reveal_selection(&self.popup, &self.list, &self.scroll);
     }
 
-    fn step(&self, forward: bool) {
-        let count = self.rows.borrow().len() as i32;
-        if count == 0 {
-            return;
-        }
-        let index = self
-            .list
-            .selected_row()
-            .map_or(if forward { -1 } else { 0 }, |row| row.index());
-        let next = if forward {
-            (index + 1).rem_euclid(count)
-        } else {
-            (index - 1).rem_euclid(count)
-        };
-        self.list.select_row(self.list.row_at_index(next).as_ref());
-        self.reveal_selected();
-    }
-
     fn activate(self: &Rc<Self>, row: &gtk::ListBoxRow) {
         let position = row.index();
         if !self.opened.get()
@@ -213,7 +195,7 @@ impl Inner {
         entry.set_widget_name("jwm-files-tab-switcher-entry");
         entry.set_placeholder_text(Some("查找标签页 · is:pinned  is:remote"));
         entry.set_tooltip_text(Some(
-            "按名称、路径或状态查找，可组合多个条件。\n状态：固定 / 未固定 / 当前 / 本地 / 远程\n用 -- is:pinned 查找含有 is:pinned 的路径。",
+            "↑/↓ 选择标签页，Page Up/Down 翻页，按回车切换。\n按名称、路径或状态查找，可组合多个条件。\n状态：固定 / 未固定 / 当前 / 本地 / 远程\n用 -- is:pinned 查找含有 is:pinned 的路径。",
         ));
         entry.set_hexpand(true);
         let list = gtk::ListBox::new();
@@ -364,16 +346,12 @@ impl Inner {
                 if !inner.opened.get() || inner.composing.get() {
                     return glib::Propagation::Proceed;
                 }
-                match key {
-                    gdk::Key::Down | gdk::Key::KP_Down => inner.step(true),
-                    gdk::Key::Up | gdk::Key::KP_Up => inner.step(false),
-                    gdk::Key::Escape => {
-                        inner.dismiss();
-                        inner.restore_origin_focus();
-                    }
-                    _ => return glib::Propagation::Proceed,
+                if key == gdk::Key::Escape {
+                    inner.dismiss();
+                    inner.restore_origin_focus();
+                    return glib::Propagation::Stop;
                 }
-                glib::Propagation::Stop
+                crate::popup_list::navigate(key, &inner.popup, &inner.list, &inner.scroll)
             }
         });
         entry.add_controller(keys);
