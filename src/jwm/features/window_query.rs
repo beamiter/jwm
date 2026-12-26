@@ -45,6 +45,47 @@ pub(super) fn window_terms(input: &str) -> Option<Vec<WindowTerm<'_>>> {
     })
 }
 
+// Full Unicode lowercase can turn two non-ASCII scalars into ASCII
+// letters: İ becomes i plus a combining dot, and K becomes k.
+fn may_fold_to_ascii(field: &str) -> bool {
+    field.contains('İ') || field.contains('K')
+}
+
+fn contains_term(field: &str, folded: &mut Option<String>, needle: &str) -> bool {
+    if field.is_empty() {
+        return false;
+    }
+    if let Some(text) = folded {
+        return text.contains(needle);
+    }
+    // Queries arrive lowercase and nonempty. Bound the cost of checking
+    // repeated prefixes and use the standard search for longer terms.
+    if (1..=32).contains(&needle.len()) {
+        if needle.is_ascii() {
+            let bytes = needle.as_bytes();
+            // Reject both ends before comparing a common prefix byte by byte.
+            let last = bytes.len() - 1;
+            if field.as_bytes().windows(bytes.len()).any(|window| {
+                window[0].to_ascii_lowercase() == bytes[0]
+                    && window[last].to_ascii_lowercase() == bytes[last]
+                    && window[1..].eq_ignore_ascii_case(&bytes[1..])
+            }) {
+                return true;
+            }
+            if field.is_ascii() || !may_fold_to_ascii(field) {
+                return false;
+            }
+        } else if field.is_ascii() {
+            return false;
+        }
+    }
+    // Keep contextual lowercase (such as Greek final sigma) by folding
+    // the whole original field and caching it only for this candidate.
+    folded
+        .get_or_insert_with(|| field.to_lowercase())
+        .contains(needle)
+}
+
 pub(super) struct TextFilter<'a>(Option<Vec<WindowTerm<'a>>>);
 
 impl<'a> TextFilter<'a> {
@@ -59,19 +100,10 @@ impl<'a> TextFilter<'a> {
         if terms.is_empty() {
             return true;
         }
-        // A class-only filter should never lowercase a long document title.
-        // Cache each field only for this live candidate so edits to a window
-        // take effect on the next search or release.
         let fields = [name, class, instance];
         let mut folded = [None, None, None];
         terms.iter().all(|term| {
-            term.matches_field(|index| {
-                let field = fields[index];
-                !field.is_empty()
-                    && folded[index]
-                        .get_or_insert_with(|| field.to_lowercase())
-                        .contains(term.value)
-            })
+            term.matches_field(|i| contains_term(fields[i], &mut folded[i], term.value))
         })
     }
 }
@@ -140,6 +172,23 @@ mod tests {
                     "{query} on {fields:?}",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn short_ascii_search_covers_every_unicode_lowercase_mapping_to_ascii() {
+        // Keep the fast-path exceptions in sync with Rust's Unicode tables.
+        for ch in ('\u{80}'..=char::MAX).filter(|c| c.to_lowercase().any(|x| x.is_ascii())) {
+            assert!(may_fold_to_ascii(ch.encode_utf8(&mut [0; 4])), "{ch:?}");
+        }
+        assert!(matches("title:sketchi -class:sky", "SKetchİ", "SKill", ""));
+        assert!(!matches("title:sketching", "SKetchİng", "", ""));
+        assert!(!matches("-class:sky", "title", "SKy", ""));
+        assert!(matches("标题：项目 title:note", "项目 Note", "", ""));
+        for n in [31, 32, 33] {
+            let query = "a".repeat(n);
+            assert!(matches(&query, &format!("中文{}", "A".repeat(n)), "", ""));
+            assert!(!matches(&query, &"a".repeat(n - 1), "", ""));
         }
     }
 
