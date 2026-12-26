@@ -1662,7 +1662,7 @@ mod tests {
             source,
             &format!("fn compute_partial_{}(", "damage_box"),
         ));
-        assert!(damage.contains(&format!("letbbox={};", "acc?")));
+        assert!(damage.contains("self.dirty_region_tracker.partial_damage_box("));
         assert!(!damage.contains(&format!("self.{}", "external_elements")));
         let linear = compact(body_of(
             source,
@@ -3206,74 +3206,28 @@ impl WaylandCompositor {
     ) -> Option<dirty_region::DirtyRect> {
         use dirty_region::DirtyRect;
 
-        let margin = self.window_decoration_margin();
-
-        fn fold(acc: &mut Option<DirtyRect>, r: DirtyRect) {
-            *acc = Some(match *acc {
-                Some(a) => a.union(&r),
-                None => r,
-            });
-        }
-        let win_rect = |id: u64| -> Option<DirtyRect> {
-            scene
-                .iter()
-                .find(|&&(wid, ..)| wid == id)
-                .map(|&(_, x, y, w, h)| {
-                    DirtyRect::new(x as f32, y as f32, w as f32, h as f32).expand(margin)
-                })
+        // Check content and both ends of a focus change in one scene pass.
+        // An active attention pulse sets any_animating, which forces this
+        // frame and the first frame after it ends to redraw in full. No
+        // per-window urgency lookup is needed on this calm path.
+        let focus_changed = focused != self.prev_focused;
+        // A single client updating (e.g. video) needs only an ID comparison.
+        let only_dirty = if self.content_dirty_ids.len() == 1 {
+            self.content_dirty_ids.iter().next().copied()
+        } else {
+            None
         };
-
-        let mut acc: Option<DirtyRect> = None;
-
-        // Geometry changes (appear/disappear/move/resize), already tracked.
-        for r in self.dirty_region_tracker.regions() {
-            fold(&mut acc, r.expand(margin));
-        }
-        // Window content updates committed this frame.
-        for &id in &self.content_dirty_ids {
-            if let Some(r) = win_rect(id) {
-                fold(&mut acc, r);
-            }
-        }
-        // Focus change: border/opacity/dim differ on old and new focused windows.
-        if focused != self.prev_focused {
-            for fid in [focused, self.prev_focused].into_iter().flatten() {
-                if let Some(r) = win_rect(fid) {
-                    fold(&mut acc, r);
-                }
-            }
-        }
-        // Urgent windows draw an attention border that may toggle independently
-        // of content; keep them in the box so it never goes stale.
-        for &(id, x, y, w, h) in scene {
-            if self.windows.get(&id).map_or(false, |ws| ws.is_urgent) {
-                fold(
-                    &mut acc,
-                    DirtyRect::new(x as f32, y as f32, w as f32, h as f32).expand(margin),
-                );
-            }
-        }
-
-        // Staged external elements that moved or changed are already in the
-        // tracker regions (section 1c). Unchanged ones stay out: their redraw
-        // is scissored to this box, so folding them in would only stretch
-        // the box to a resting cursor or bar.
-        let bbox = acc?;
-        // Clamp to screen bounds.
-        let x0 = bbox.x.max(0.0);
-        let y0 = bbox.y.max(0.0);
-        let x1 = (bbox.x + bbox.width).min(self.screen_w as f32);
-        let y1 = (bbox.y + bbox.height).min(self.screen_h as f32);
-        if x1 <= x0 || y1 <= y0 {
-            return None;
-        }
-        let clamped = DirtyRect::new(x0, y0, x1 - x0, y1 - y0);
-        // Scissoring a near-full-screen box is not worth the bookkeeping.
-        let screen_area = (self.screen_w as f32) * (self.screen_h as f32);
-        if clamped.area() >= 0.7 * screen_area {
-            return None;
-        }
-        Some(clamped)
+        let changed_windows = scene.iter().filter_map(|&(id, x, y, w, h)| {
+            let content_changed = match only_dirty {
+                Some(dirty) => id == dirty,
+                None => self.content_dirty_ids.contains(&id),
+            };
+            let changed = content_changed
+                || (focus_changed && (Some(id) == focused || Some(id) == self.prev_focused));
+            changed.then(|| DirtyRect::new(x as f32, y as f32, w as f32, h as f32))
+        });
+        self.dirty_region_tracker
+            .partial_damage_box(self.window_decoration_margin(), changed_windows)
     }
 
     pub(crate) fn sync_scene_linear_target(&mut self, gl: &ffi::Gles2) {
@@ -3501,9 +3455,10 @@ impl WaylandCompositor {
         // caret — which is what made the frost shimmer while nothing moved.
         // `prev_scene` is still last frame's layout here; it is refreshed with
         // the damage bookkeeping further down.
+        let scene_changed = self.prev_scene.as_slice() != scene;
         if super::damage::glass_backdrop_needs_invalidate(
             !self.content_dirty_ids.is_empty(),
-            self.prev_scene.as_slice() != scene,
+            scene_changed,
             self.transition_active,
             self.overview_active,
             self.wallpaper_transition_start.is_some(),
@@ -3656,7 +3611,9 @@ impl WaylandCompositor {
         // =================================================================
         // 1b. Dirty region tracking: compare current scene vs previous frame
         // =================================================================
-        {
+        // The slice comparison above includes stacking order. Content-only
+        // commits need neither the geometry maps nor a fresh scene copy.
+        if scene_changed {
             // Reuse persistent scratch buffers: current-frame id set + previous
             // geometry-by-id map. Avoids two per-frame HashSet allocations and
             // turns the move/resize lookup from O(N^2) linear scan into O(N).
@@ -4071,11 +4028,13 @@ impl WaylandCompositor {
         // borders) to the damage box. Regions outside persist from prior frames.
         // GL scissor uses a bottom-left origin; our draw coords are top-left.
         let damage_scissor = partial_box.map(|b| {
-            let sx = b.x.floor().max(0.0) as i32;
-            let sw = b.width.ceil() as i32;
-            let sh = b.height.ceil() as i32;
-            let sy = ((self.screen_h as i32) - (b.y.floor() as i32) - sh).max(0);
-            [sx, sy, sw.max(0), sh.max(0)]
+            let bottom = (b.y + b.height) as i32;
+            [
+                b.x as i32,
+                self.screen_h as i32 - bottom,
+                b.width as i32,
+                b.height as i32,
+            ]
         });
         let scissor_active = if let Some(scissor) = damage_scissor {
             unsafe {

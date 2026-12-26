@@ -9931,6 +9931,25 @@ fn wayland_smart_borders_ring_focused_and_unfocused_windows() {
         assert_pixel(ring(&pair, 20), [255, 0, 0, 255], 2, "focused ring");
         assert_pixel(ring(&pair, 120), [0, 0, 255, 255], 2, "unfocused ring");
 
+        // The calm damage pass need not scan for urgent windows. A pulse
+        // forces a full redraw, including the frame that clears the signal,
+        // even when only the other client commits.
+        let scene = [(1, 20, 20, 40, 30), (2, 120, 20, 40, 30)];
+        compositor.set_partial_damage(true);
+        compositor.attention_animation_enabled = true;
+        compositor.attention_color = [1.0, 0.0, 0.0, 1.0];
+        render(&mut compositor, &scene);
+        compositor.set_window_urgent(2, true);
+        compositor.content_dirty_ids.insert(1);
+        let pulsing = render(&mut compositor, &scene);
+        assert_ne!(ring(&pulsing, 120), ring(&pair, 120));
+        assert!(compositor.force_full_damage_next);
+        compositor.set_window_urgent(2, false);
+        compositor.content_dirty_ids.insert(1);
+        let quiet = render(&mut compositor, &scene);
+        assert_pixel(ring(&quiet, 120), ring(&pair, 120), 1, "pulse cleanup");
+        compositor.set_partial_damage(false);
+
         // An override-redirect menu (or an xdg/IME popup) is an unmanaged
         // overlay: it neither drops the client's ring nor takes one of its own.
         insert_opaque_test_window(&mut compositor, 3, tex, 40, 30);

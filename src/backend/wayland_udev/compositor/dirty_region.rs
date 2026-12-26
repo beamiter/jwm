@@ -139,6 +139,36 @@ impl DirtyRegionTracker {
         &self.regions
     }
 
+    /// Return an integral, top-left damage box for a calm frame. None means
+    /// full repair. The tracker already holds geometry and external elements.
+    pub(super) fn partial_damage_box(
+        &self,
+        margin: f32,
+        changed_windows: impl Iterator<Item = DirtyRect>,
+    ) -> Option<DirtyRect> {
+        let screen = DirtyRect::new(0.0, 0.0, self.screen_w as f32, self.screen_h as f32);
+        let bounds = self
+            .regions
+            .iter()
+            .copied()
+            .chain(changed_windows)
+            // An offscreen window may still cast a shadow onto the screen.
+            // Discard only fully hidden footprints before taking the union.
+            .map(|rect| rect.expand(margin))
+            .filter(|rect| rect.intersects(&screen))
+            .reduce(|a, b| a.union(&b))?;
+
+        // Round the edges outwards. Rounding only the width/height up can
+        // miss a column or row when the decoration margin is fractional.
+        let left = bounds.x.floor().max(0.0);
+        let top = bounds.y.floor().max(0.0);
+        let right = (bounds.x + bounds.width).ceil().min(screen.width);
+        let bottom = (bounds.y + bounds.height).ceil().min(screen.height);
+        let damage = DirtyRect::new(left, top, right - left, bottom - top);
+        // Scissoring a near-full-screen box is not worth the bookkeeping.
+        (right > left && bottom > top && damage.area() < 0.7 * screen.area()).then_some(damage)
+    }
+
     pub fn dirty_fraction(&mut self) -> f32 {
         let screen_area = self.screen_w as f32 * self.screen_h as f32;
         if screen_area == 0.0 {
@@ -208,6 +238,39 @@ impl DirtyRegionTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_damage_covers_both_edges_of_fractional_decorations() {
+        let mut tracker = DirtyRegionTracker::new(100, 100);
+        tracker.mark_dirty(DirtyRect::new(10.0, 20.0, 10.0, 10.0));
+        let changed = [DirtyRect::new(40.0, 50.0, 10.0, 10.0)];
+        assert_eq!(
+            tracker.partial_damage_box(2.25, changed.into_iter()),
+            Some(DirtyRect::new(7.0, 17.0, 46.0, 46.0))
+        );
+    }
+
+    #[test]
+    fn partial_damage_skips_hidden_windows_but_keeps_visible_shadows() {
+        let tracker = DirtyRegionTracker::new(100, 100);
+        let changed = [
+            DirtyRect::new(-12.0, 40.0, 10.0, 10.0),
+            DirtyRect::new(30.0, 40.0, 10.0, 10.0),
+            DirtyRect::new(120.0, 140.0, 10.0, 10.0),
+        ];
+        assert_eq!(
+            tracker.partial_damage_box(3.0, changed.into_iter()),
+            Some(DirtyRect::new(0.0, 37.0, 43.0, 16.0))
+        );
+    }
+
+    #[test]
+    fn partial_damage_keeps_full_redraw_fallbacks() {
+        let mut tracker = DirtyRegionTracker::new(100, 100);
+        assert_eq!(tracker.partial_damage_box(0.0, std::iter::empty()), None);
+        tracker.mark_dirty(DirtyRect::new(0.0, 0.0, 100.0, 70.0));
+        assert_eq!(tracker.partial_damage_box(0.0, std::iter::empty()), None);
+    }
 
     #[test]
     fn tracker_preallocates_common_region_working_set() {
