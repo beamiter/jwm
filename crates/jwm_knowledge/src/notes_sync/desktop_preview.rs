@@ -5,12 +5,14 @@ use super::{
     PreviewOffers, PreviewSummaryError, decode_preview_offers, decode_preview_summary,
     open_notebook_root,
 };
+use jwm_content_core::FileVersion;
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, Read},
-    os::unix::process::CommandExt,
-    path::{Component, Path},
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
+    path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -20,6 +22,7 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopPreviewError {
     InvalidPath,
+    PairChanged,
     ScopeChanged,
     Cancelled,
     Deadline,
@@ -242,10 +245,12 @@ pub fn run_desktop_preview(
         root,
         pinned_root,
         cancelled,
+        Instant::now() + MAX_SESSION,
         PreviewOutput {
             argument: "--summary-json",
             limit: MAX_PREVIEW_SUMMARY_BYTES,
             decode: decode_preview_summary,
+            expected_pair: None,
         },
     )
 }
@@ -264,18 +269,128 @@ pub fn run_desktop_offers(
         root,
         pinned_root,
         cancelled,
+        Instant::now() + MAX_SESSION,
         PreviewOutput {
             argument: "--offers-json",
             limit: MAX_OFFERS_JSON_BYTES,
             decode: decode_preview_offers,
+            expected_pair: None,
         },
     )
 }
 
-struct PreviewOutput<T> {
+/// The pair bytes used by the helper are exactly those admitted by this
+/// observation. The path/version witness also rejects same-byte replacement.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PairConfigWitness {
+    path: PathBuf,
+    version: FileVersion,
+    digest: String,
+}
+
+impl PairConfigWitness {
+    fn read(path: &Path) -> Result<Self, DesktopPreviewError> {
+        if !absolute_member(path) {
+            return Err(DesktopPreviewError::InvalidPath);
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|_| DesktopPreviewError::PairChanged)?;
+        let before = file
+            .metadata()
+            .map_err(|_| DesktopPreviewError::PairChanged)?;
+        if !before.is_file() || before.len() > 16384 {
+            return Err(DesktopPreviewError::PairChanged);
+        }
+        let version = FileVersion::from(&before);
+        let mut bytes = Vec::with_capacity(before.len() as usize);
+        (&mut file)
+            .take(16385)
+            .read_to_end(&mut bytes)
+            .map_err(|_| DesktopPreviewError::PairChanged)?;
+        let after = file
+            .metadata()
+            .map_err(|_| DesktopPreviewError::PairChanged)?;
+        let named =
+            std::fs::symlink_metadata(path).map_err(|_| DesktopPreviewError::PairChanged)?;
+        if bytes.len() as u64 != before.len()
+            || FileVersion::from(&after) != version
+            || FileVersion::from(&named) != version
+        {
+            return Err(DesktopPreviewError::PairChanged);
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            version,
+            digest: Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.digest
+    }
+
+    /// Call in the worker again immediately before a separately authorized
+    /// operation. Old displayed results never authorize a new pair.
+    pub fn verify(&self) -> Result<(), DesktopPreviewError> {
+        if Self::read(&self.path)? != *self {
+            return Err(DesktopPreviewError::PairChanged);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BoundPreviewOffers {
+    pub pair: PairConfigWitness,
+    pub preview: PreviewOffers,
+}
+
+/// Bound selectable preview for the desktop. The installed helper must
+/// support the exact pair digest, not merely an older path-only contract.
+pub fn run_desktop_bound_offers(
+    home: &Path,
+    config: &Path,
+    root: &Path,
+    pinned_root: &File,
+    cancelled: &AtomicBool,
+) -> Result<BoundPreviewOffers, DesktopPreviewError> {
+    let deadline = Instant::now() + MAX_SESSION;
+    check(deadline, cancelled)?;
+    let pair = PairConfigWitness::read(config)?;
+    let preview = scoped_preview(
+        home,
+        config,
+        root,
+        pinned_root,
+        cancelled,
+        deadline,
+        PreviewOutput {
+            argument: "--offers-json",
+            limit: MAX_OFFERS_JSON_BYTES,
+            decode: decode_preview_offers,
+            expected_pair: Some(pair.sha256()),
+        },
+    )?;
+    pair.verify()?;
+    check(deadline, cancelled)?;
+    Ok(BoundPreviewOffers { pair, preview })
+}
+
+struct PreviewOutput<'a, T> {
     argument: &'static str,
     limit: usize,
     decode: fn(&[u8]) -> Result<T, PreviewSummaryError>,
+    expected_pair: Option<&'a str>,
 }
 
 fn scoped_preview<T>(
@@ -284,9 +399,9 @@ fn scoped_preview<T>(
     root: &Path,
     pinned_root: &File,
     cancelled: &AtomicBool,
-    output: PreviewOutput<T>,
+    deadline: Instant,
+    output: PreviewOutput<'_, T>,
 ) -> Result<T, DesktopPreviewError> {
-    let deadline = Instant::now() + MAX_SESSION;
     check(deadline, cancelled)?;
     if !absolute_member(home) || !absolute_member(config) || !absolute_member(root) {
         return Err(DesktopPreviewError::InvalidPath);
@@ -303,6 +418,9 @@ fn scoped_preview<T>(
         .arg(root)
         .args([device.to_string(), inode.to_string()])
         .arg(output.argument);
+    if let Some(digest) = output.expected_pair {
+        command.args(["--expect-pair-sha256", digest]);
+    }
     let bytes = collect_command(&mut command, deadline, cancelled, output.limit)?;
     let summary = (output.decode)(&bytes).map_err(DesktopPreviewError::Output)?;
     open_notebook_root(root, Some(witness)).map_err(|_| DesktopPreviewError::ScopeChanged)?;
@@ -512,6 +630,87 @@ mod tests {
         fs::rename(&root, dir.0.join("old-root")).unwrap();
         fs::create_dir(&root).unwrap();
         assert_eq!(run(), Err(DesktopPreviewError::ScopeChanged));
+    }
+
+    #[test]
+    fn bound_offer_witness_refuses_same_byte_replacement_and_changed_config() {
+        let dir = Fixture::new();
+        let config = dir.0.join("pair.json");
+        fs::write(&config, b"original").unwrap();
+        let witness = PairConfigWitness::read(&config).unwrap();
+        assert_eq!(witness.path(), config);
+        assert_eq!(
+            witness.sha256(),
+            "0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5"
+        );
+        witness.verify().unwrap();
+        let replaced = dir.0.join("replaced");
+        fs::write(&replaced, b"original").unwrap();
+        fs::rename(replaced, &config).unwrap();
+        assert_eq!(witness.verify(), Err(DesktopPreviewError::PairChanged));
+        let witness = PairConfigWitness::read(&config).unwrap();
+        fs::write(&config, b"modified").unwrap();
+        assert_eq!(witness.verify(), Err(DesktopPreviewError::PairChanged));
+        let link = dir.0.join("link.json");
+        symlink(&config, &link).unwrap();
+        assert_eq!(
+            PairConfigWitness::read(&link),
+            Err(DesktopPreviewError::PairChanged)
+        );
+        fs::write(&config, vec![0; 16385]).unwrap();
+        assert_eq!(
+            PairConfigWitness::read(&config),
+            Err(DesktopPreviewError::PairChanged)
+        );
+    }
+
+    #[test]
+    fn bound_worker_passes_exact_hash_and_rejects_changed_config_during_receipt() {
+        let dir = Fixture::new();
+        let home = dir.0.join("home");
+        let root = dir.0.join("notes");
+        fs::create_dir(&root).unwrap();
+        let pinned = open_notebook_root(&root, None).unwrap();
+        let config = dir.0.join("pair.json");
+        let ready = dir.0.join("ready");
+        let release = dir.0.join("release");
+        let helper = home.join(".local/lib/jwm/notes-sync/current/jwm-notes-sync-preview");
+        fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        symlink("/bin/sh", &helper).unwrap();
+        let valid = r#"{"schema":1,"preview_only":true,"counts":{"identical":0,"local_only":0,"peer_only":1,"different":0,"path_conflict":0},"offers_total":1,"offers_omitted":0,"offers":[{"path":"offer.md","bytes":0,"sha256":"abababababababababababababababababababababababababababababababab"}]}"#;
+        let guard = r#"[ "$#" = 7 ] && [ "$5" = --offers-json ] && [ "$6" = --expect-pair-sha256 ] && [ "$7" = "$(sha256sum "$0" | cut -d' ' -f1)" ] || exit 1"#;
+        let print = format!("printf '%s\\n' '{valid}'");
+        fs::write(&config, format!("{guard}\n{print}")).unwrap();
+        let no = AtomicBool::new(false);
+        let run = || run_desktop_bound_offers(&home, &config, &root, &pinned, &no);
+        let got = run().unwrap();
+        got.pair.verify().unwrap();
+        assert_eq!(got.preview.offers[0].path, "offer.md");
+        fs::write(
+            &config,
+            format!(
+                "{guard}\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\n{print}",
+                ready.display(),
+                release.display()
+            ),
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            let worker = scope.spawn(run);
+            let until = Instant::now() + seconds();
+            while !ready.exists() {
+                assert!(Instant::now() < until);
+                thread::sleep(IDLE_POLL);
+            }
+            let other = dir.0.join("replacement");
+            fs::copy(&config, &other).unwrap();
+            fs::rename(&other, &config).unwrap();
+            fs::write(&release, b"done").unwrap();
+            assert_eq!(
+                worker.join().unwrap(),
+                Err(DesktopPreviewError::PairChanged)
+            );
+        });
     }
 
     #[test]

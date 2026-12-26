@@ -104,6 +104,8 @@ enum Action {
     CaptureVideo,
     CapturePicture,
     SyncPreview,
+    SyncOffers,
+    SyncPage(u64, usize, bool),
     SyncDismiss(u64),
     HistoryPick(usize),
     HistoryRestore(usize),
@@ -159,6 +161,18 @@ enum Action {
     ConfirmTrash,
     Overwrite(PathBuf, bool),
 }
+fn sync_buttons(view: &sync_preview::SyncPreview) -> Vec<(&'static str, Action)> {
+    let mut buttons = Vec::new();
+    if view.can_page(false) {
+        buttons.push(("上一页", Action::SyncPage(view.session, view.page(), false)));
+    }
+    if view.can_page(true) {
+        buttons.push(("下一页", Action::SyncPage(view.session, view.page(), true)));
+    }
+    buttons.push((view.button(), Action::SyncDismiss(view.session)));
+    buttons
+}
+
 pub(crate) enum Effect {
     OpenNote(PathBuf),
     OpenResearchExcerpt(String),
@@ -186,6 +200,7 @@ enum PickerMode {
     VideoCitation,
     PictureCitation,
     SyncPair,
+    SyncOfferPair,
     Template,
     Save(bool),
     CropExport,
@@ -199,6 +214,7 @@ impl PickerMode {
             Self::VideoCitation => "选择已收录的 Video 文件",
             Self::PictureCitation => "选择已收录的 Picture 文件",
             Self::SyncPair => "选择可信 SSH 配对 JSON（只读预览）",
+            Self::SyncOfferPair => "选择已启用正文读取的可信 SSH 配对 JSON",
             Self::Template => "从只读模板新建笔记",
             Self::CropExport => "另存裁剪 PNG",
             Self::Save(_) => "导出 / 另存为文本文件",
@@ -1217,18 +1233,20 @@ impl App {
         let h = if matches!(&self.dialog, Some(Dialog::Palette(view)) if matches!(view.catalog, palette::Catalog::LineJump(_)))
         {
             (self.size.1 - 32.).min(212.)
-        } else if matches!(
-            self.dialog,
-            Some(
-                Dialog::Picker(_)
-                    | Dialog::History(_)
-                    | Dialog::Attachment(_)
-                    | Dialog::Capture(_)
-                    | Dialog::Palette(_)
-                    | Dialog::ImageMetadata(_)
-                    | Dialog::PhotoSearch(_)
+        } else if matches!(&self.dialog, Some(Dialog::SyncPreview(view)) if view.offers_mode())
+            || matches!(
+                self.dialog,
+                Some(
+                    Dialog::Picker(_)
+                        | Dialog::History(_)
+                        | Dialog::Attachment(_)
+                        | Dialog::Capture(_)
+                        | Dialog::Palette(_)
+                        | Dialog::ImageMetadata(_)
+                        | Dialog::PhotoSearch(_)
+                )
             )
-        ) {
+        {
             (self.size.1 - 48.).min(480.)
         } else {
             300_f64.min(self.size.1 - 32.)
@@ -1533,7 +1551,7 @@ impl App {
             dialog => {
                 let (title, message) = match &dialog {
                     Dialog::Error(e) => ("操作未完成", e.as_str()),
-                    Dialog::SyncPreview(view) => (sync_preview::TITLE, view.message()),
+                    Dialog::SyncPreview(view) => (view.title(), view.message()),
                     Dialog::CreateMenu => (
                         "新建笔记",
                         "空白 Ctrl+N · 日记 Ctrl+Shift+D · 模板 Ctrl+Shift+T · 快速记录 Ctrl+Shift+Q",
@@ -1556,12 +1574,29 @@ impl App {
                     17.,
                     ui::text_color(),
                 );
-                let layout = ui::layout(cr, message, 14., r.w - 48., true);
-                layout.set_height(((r.h - 124.) * pango::SCALE as f64) as i32);
-                layout.set_ellipsize(pango::EllipsizeMode::End);
-                ui::color(cr, ui::muted());
-                cr.move_to(r.x + 24., r.y + 72.);
-                pangocairo::functions::show_layout(cr, &layout);
+                if matches!(&dialog, Dialog::SyncPreview(view) if view.has_offers_receipt()) {
+                    // Give every returned row its own visible line, even at
+                    // the minimum window size. Never let a long path wrap
+                    // and hide a later offer or the omitted-count warning.
+                    let lines: Vec<_> = message.lines().collect();
+                    let height = (r.h - 124.).max(1.) / lines.len().max(1) as f64;
+                    for (i, line) in lines.iter().enumerate() {
+                        let rect =
+                            Rect::new(r.x + 24., r.y + 56. + i as f64 * height, r.w - 48., height);
+                        let _ = cr.save();
+                        cr.rectangle(rect.x, rect.y, rect.w, rect.h);
+                        cr.clip();
+                        ui::text(cr, line, rect, 12., ui::muted());
+                        let _ = cr.restore();
+                    }
+                } else {
+                    let layout = ui::layout(cr, message, 14., r.w - 48., true);
+                    layout.set_height(((r.h - 124.) * pango::SCALE as f64) as i32);
+                    layout.set_ellipsize(pango::EllipsizeMode::End);
+                    ui::color(cr, ui::muted());
+                    cr.move_to(r.x + 24., r.y + 72.);
+                    pangocairo::functions::show_layout(cr, &layout);
+                }
                 let buttons = match &dialog {
                     Dialog::CreateMenu => vec![
                         ("空白笔记", Action::New),
@@ -1585,9 +1620,7 @@ impl App {
                         ("取消", Action::Cancel),
                         ("替换", Action::Overwrite(path.clone(), *close)),
                     ],
-                    Dialog::SyncPreview(view) => {
-                        vec![(view.button(), Action::SyncDismiss(view.session))]
-                    }
+                    Dialog::SyncPreview(view) => sync_buttons(view),
                     _ => vec![("确定", Action::Cancel)],
                 };
                 let count = buttons.len();
@@ -1657,7 +1690,10 @@ impl App {
                 vec![Action::Cancel, Action::Overwrite(path.clone(), *close)]
             }
             Some(Dialog::Error(_)) => vec![Action::Cancel],
-            Some(Dialog::SyncPreview(view)) => vec![Action::SyncDismiss(view.session)],
+            Some(Dialog::SyncPreview(view)) => sync_buttons(view)
+                .into_iter()
+                .map(|(_, action)| action)
+                .collect(),
             Some(Dialog::SaveConflict(_)) => CONFLICT_ACTIONS
                 .iter()
                 .map(|(_, action)| action.clone())
@@ -1751,7 +1787,7 @@ impl App {
                     }
                 }
             }
-            PickerMode::SyncPair => {
+            PickerMode::SyncPair | PickerMode::SyncOfferPair => {
                 let scope = match &self.document {
                     Document::Notes(notes) => notes.sync_scope().cloned(),
                     Document::Image(_) => None,
@@ -1769,12 +1805,12 @@ impl App {
                     return;
                 }
                 self.sync_revision = self.sync_revision.wrapping_add(1);
-                match sync_preview::SyncPreview::start(
-                    self.sync_revision,
-                    scope,
-                    gio::glib::home_dir(),
-                    path,
-                ) {
+                let start = if matches!(picker.mode, PickerMode::SyncOfferPair) {
+                    sync_preview::SyncPreview::start_offers
+                } else {
+                    sync_preview::SyncPreview::start
+                };
+                match start(self.sync_revision, scope, gio::glib::home_dir(), path) {
                     Ok(view) => self.dialog = Some(Dialog::SyncPreview(Box::new(view))),
                     Err(error) => self.error(error),
                 }
@@ -2141,6 +2177,12 @@ impl App {
                     self.picker(PickerMode::SyncPair);
                 }
             }
+            Action::SyncOffers => {
+                if matches!(&self.document, Document::Notes(notes) if notes.sync_scope().is_some())
+                {
+                    self.picker(PickerMode::SyncOfferPair);
+                }
+            }
             Action::History => {
                 if let Document::Notes(notes) = &mut self.document {
                     match notes.history_view() {
@@ -2187,6 +2229,15 @@ impl App {
                 }
             }
             Action::SaveAs(close) => self.picker(PickerMode::Save(close)),
+            Action::SyncPage(session, expected, next) => {
+                if let Some(Dialog::SyncPreview(view)) = &mut self.dialog
+                    && view.session == session
+                {
+                    view.turn_page(expected, next);
+                    self.dialog_focus = None;
+                    self.hits.clear();
+                }
+            }
             Action::SyncDismiss(session) => {
                 if matches!(&self.dialog, Some(Dialog::SyncPreview(view)) if view.session == session)
                 {
@@ -3532,7 +3583,7 @@ impl Picker {
                     && (matches!(self.mode, PickerMode::Images) && !crate::image_path(&path)
                         || matches!(self.mode, PickerMode::PictureCitation)
                             && !jwm_knowledge::image_workspace::supports_image(&path)
-                        || matches!(self.mode, PickerMode::SyncPair)
+                        || matches!(self.mode, PickerMode::SyncPair | PickerMode::SyncOfferPair)
                             && !path
                                 .extension()
                                 .is_some_and(|ext| ext.eq_ignore_ascii_case("json")))

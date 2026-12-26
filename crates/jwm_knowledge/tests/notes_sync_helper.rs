@@ -869,6 +869,29 @@ fn scoped_preview_refuses_wrong_path_witness_and_replica_before_ssh() {
     assert!(!scope_valid.status.success());
     assert!(scope_valid.stdout.is_empty());
     assert!(String::from_utf8_lossy(&scope_valid.stderr).contains("Invalid explicit SSH host"));
+    // The desktop's expected pair hash is checked against the exact bytes
+    // that will be parsed, before argument validation or SSH startup.
+    use sha2::{Digest, Sha256};
+    let expected: String = Sha256::digest(fs::read(&config).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let bound = |digest: &str| {
+        Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-preview"))
+            .arg(&config)
+            .arg("--expect-local-root")
+            .arg(&root)
+            .args([dev.to_string(), ino.to_string()])
+            .args(["--offers-json", "--expect-pair-sha256", digest])
+            .output()
+            .unwrap()
+    };
+    let exact = bound(&expected);
+    assert!(!exact.status.success() && exact.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&exact.stderr).contains("Invalid explicit SSH host"));
+    let wrong = bound(&"00".repeat(32));
+    assert!(!wrong.status.success() && wrong.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("Pair configuration changed"));
     // The compact output is only available with an explicit current-root
     // witness. A scope error must never become a successful empty summary.
     let summary = Command::new(env!("CARGO_BIN_EXE_jwm-notes-sync-preview"))

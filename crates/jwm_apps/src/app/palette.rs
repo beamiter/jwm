@@ -681,6 +681,12 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                     &["ssh", "sync", "remote", "同步", "远程", "只读"],
                     None,
                 ));
+                result.push(command(
+                    Action::SyncOffers,
+                    "SSH 远程笔记导入预览",
+                    &["ssh", "sync", "remote", "import", "导入", "远程", "只读"],
+                    None,
+                ));
             }
             if notes.managed {
                 result.extend([

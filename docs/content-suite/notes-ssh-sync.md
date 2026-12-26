@@ -304,8 +304,8 @@ same-UID/root attacker isolation, or physical-device acceptance is made. The pro
 
 The lock helper supports an opt-in v4 protocol only when an operator starts
 it with an absolute provisioned root, `--expect-root DEVICE INODE` and
-`--allow-body-read`. The existing v1–v3 launchers, preview CLI and desktop
-do not enable it. Do not expose this mode to a peer who is only trusted for
+`--allow-body-read`. Existing inventory-only v1–v3 launchers do not enable it; the explicit
+selectable preview described below uses the v4 inventory only. Do not expose this mode to a peer who is only trusted for
 inventory. SSH authentication and a trusted operator-configured root remain
 required; the protocol identity is not an authentication credential.
 
@@ -386,8 +386,21 @@ matching. The worker-side `run_desktop_offers` boundary now accepts only a
 complete bounded receipt after natural EOF, exit zero, and local root
 revalidation. It rejects duplicate or unsorted paths, unsupported leaves,
 invalid digests, contradictory counts, excessive bytes, and partial output.
-The desktop UI does not consume this JSON yet; later confirmation must bind the selected offer and the original trusted pairing, not refresh
-or replace either automatically. The selected-pull coordinator reacquires
+In the desktop Notes command palette, **SSH 笔记同步预览** remains the
+existing v3 summary; **SSH 远程笔记导入预览** opens an explicit v4-enabled
+pair JSON choice. The second mode requires a new installed helper that
+supports `--offers-json --expect-pair-sha256 DIGEST`: the desktop snapshots
+the bounded regular config's exact SHA-256 and file version, the helper
+checks the digest on the bytes it parses before starting either child,
+and the original config and notebook are revalidated before returning the
+result. Same-byte replacement during the observation is also refused.
+The modal shows counts, four offers per page, the total and omitted count
+and a short digest label. It is read-only; no note body is transferred.
+A nested-only peer difference is expressly not an empty or identical
+notebook. The display abbreviates long names, but the receipt retains
+exact paths and full digests. Later confirmation must bind the selected
+offer and the original trusted pairing, not refresh or replace either
+automatically. The selected-pull coordinator reacquires
 locks and rejects stale offers. Display returned versus total offers when
 truncated, never select an omitted row, and require explicit re-selection
 if the pairing configuration changes. Distinguish an occupied destination

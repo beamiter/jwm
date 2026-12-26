@@ -74,7 +74,7 @@ pub(crate) struct Semantics {
     row_generation: Option<u64>,
     conflict_controls: Option<(u64, [NodeId; CONFLICT_ACTIONS.len()])>,
     palette_controls: Option<PaletteControls>,
-    sync_control: Option<(u64, NodeId)>,
+    sync_controls: Vec<(Action, NodeId)>,
     next_id: u64,
     previous: Option<Vec<(NodeId, Node)>>,
 }
@@ -86,7 +86,7 @@ impl Default for Semantics {
             row_generation: None,
             conflict_controls: None,
             palette_controls: None,
-            sync_control: None,
+            sync_controls: Vec::new(),
             next_id: 8,
             previous: None,
         }
@@ -105,7 +105,7 @@ impl Semantics {
         self.rows.clear();
         self.row_generation = None;
         self.conflict_controls = None;
-        self.sync_control = None;
+        self.sync_controls.clear();
     }
 
     pub(crate) fn update(&mut self, app: &App, scale: f64) -> TreeUpdate {
@@ -127,9 +127,12 @@ impl Semantics {
         {
             self.conflict_controls = None;
         }
-        if !matches!(&app.dialog, Some(Dialog::SyncPreview(view)) if self.sync_control.is_some_and(|(session, _)| session == view.session))
-        {
-            self.sync_control = None;
+        if let Some(Dialog::SyncPreview(view)) = &app.dialog {
+            let current = super::sync_buttons(view);
+            self.sync_controls
+                .retain(|(action, _)| current.iter().any(|(_, item)| item == action));
+        } else {
+            self.sync_controls.clear();
         }
         if app.dialog.is_some() {
             // Do not keep underlying nodes actionable in a modal scope.
@@ -231,31 +234,40 @@ impl Semantics {
                     super::PickerMode::VideoCitation
                         | super::PickerMode::PictureCitation
                         | super::PickerMode::SyncPair
+                        | super::PickerMode::SyncOfferPair
                 )
             {
                 modal.set_label(picker.mode.title());
             } else if let Some(Dialog::SyncPreview(view)) = &app.dialog {
-                modal.set_label(super::sync_preview::TITLE);
+                modal.set_label(view.title());
                 modal.set_description(view.message());
-                let (_, id) = *self.sync_control.get_or_insert_with(|| {
-                    let id = NodeId(self.next_id);
-                    self.next_id += 1;
-                    (view.session, id)
-                });
-                if let Some(hit) = app
-                    .hits
-                    .iter()
-                    .find(|hit| hit.action == Action::SyncDismiss(view.session))
-                {
-                    let mut node = named(Role::Button, view.button());
+                let mut ids = Vec::new();
+                for (index, (label, action)) in super::sync_buttons(view).into_iter().enumerate() {
+                    let Some(hit) = app.hits.iter().find(|hit| hit.action == action) else {
+                        continue;
+                    };
+                    let id = if let Some((_, id)) = self
+                        .sync_controls
+                        .iter()
+                        .find(|(current, _)| *current == action)
+                    {
+                        *id
+                    } else {
+                        let id = NodeId(self.next_id);
+                        self.next_id += 1;
+                        self.sync_controls.push((action, id));
+                        id
+                    };
+                    let mut node = named(Role::Button, label);
                     node.add_action(Request::Click);
                     node.set_bounds(bounds(hit.rect, scale));
-                    modal.set_children([id]);
-                    if app.dialog_focus == Some(0) {
+                    ids.push(id);
+                    if app.dialog_focus == Some(index) {
                         focus = id;
                     }
                     nodes.push((id, node));
                 }
+                modal.set_children(ids);
             } else if let Some(Dialog::ImageMetadata(view)) = &app.dialog {
                 modal.set_label("图片信息");
                 modal.set_description(format!("{}\n{}", view.title, view.details));
@@ -437,16 +449,22 @@ impl Semantics {
             return true;
         }
         if let Some(Dialog::SyncPreview(view)) = &app.dialog {
-            if self.sync_control != Some((view.session, request.target_node))
-                || request.action != Request::Click
-                || !app
-                    .hits
+            let Some((action, _)) = self
+                .sync_controls
+                .iter()
+                .find(|(_, id)| *id == request.target_node)
+            else {
+                return false;
+            };
+            if request.action != Request::Click
+                || !super::sync_buttons(view)
                     .iter()
-                    .any(|hit| hit.action == Action::SyncDismiss(view.session))
+                    .any(|(_, current)| current == action)
+                || !app.hits.iter().any(|hit| hit.action == *action)
             {
                 return false;
             }
-            app.action(Action::SyncDismiss(view.session));
+            app.action(action.clone());
             return true;
         }
         if app.dialog.is_some() {
@@ -518,6 +536,109 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn scoped_sync_offer_pages_have_current_accessible_actions_and_preserve_draft() {
+        use crate::notes_scope::NotebookScope;
+        let root = std::env::temp_dir().join(format!(
+            "jwm-offer-access-{}",
+            jwm_knowledge::markdown::new_id().unwrap()
+        ));
+        let notebook = root.join("notes");
+        fs::create_dir_all(&notebook).unwrap();
+        let path = notebook.join("draft.md");
+        fs::write(&path, "saved").unwrap();
+        let scope = NotebookScope::open(&notebook).unwrap();
+        let mut app = App::new_scoped(scope.clone(), Some(path.clone()), None).unwrap();
+        let Document::Notes(notes) = &mut app.document else {
+            panic!()
+        };
+        notes.editor.insert("dirty");
+        let draft = notes.editor.text.clone();
+        let revision = notes.editor.revision;
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 720, 480).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        let mut semantics = Semantics::default();
+        app.action(Action::Palette);
+        app.ime("ssh".into(), true);
+        app.draw(&cr, 720., 480., false);
+        let tree = semantics.update(&app, 1.);
+        let command = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(super::super::sync_preview::OFFERS_TITLE))
+            .unwrap()
+            .0;
+        assert!(semantics.action(&mut app, request(command, Request::Click)));
+        assert!(
+            matches!(&app.dialog,Some(Dialog::Picker(p)) if matches!(p.mode,super::super::PickerMode::SyncOfferPair))
+        );
+        app.action(Action::Cancel);
+        let view = super::super::sync_preview::fixture_offers(&root, scope, 5, 5);
+        app.dialog = Some(Dialog::SyncPreview(Box::new(view)));
+        app.draw(&cr, 540., 360., false);
+        let page_hits: Vec<_> = app
+            .hits
+            .iter()
+            .filter(|hit| matches!(hit.action, Action::SyncPage(..) | Action::SyncDismiss(_)))
+            .collect();
+        assert_eq!(page_hits.len(), 2);
+        for hit in page_hits {
+            assert!(
+                hit.rect.x >= 0.
+                    && hit.rect.y >= 0.
+                    && hit.rect.x + hit.rect.w <= 540.
+                    && hit.rect.y + hit.rect.h <= 360.
+            );
+        }
+        app.draw(&cr, 720., 480., false);
+        let tree = semantics.update(&app, 1.);
+        let modal = tree.nodes.iter().find(|(id, _)| *id == MODAL).unwrap();
+        assert!(modal.1.description().unwrap().contains("0000 研究.md"));
+        let next = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("下一页"))
+            .unwrap()
+            .0;
+        assert!(semantics.action(&mut app, request(next, Request::Click)));
+        app.draw(&cr, 720., 480., false);
+        let tree = semantics.update(&app, 1.);
+        assert!(!semantics.action(&mut app, request(next, Request::Click)));
+        assert!(
+            tree.nodes
+                .iter()
+                .find(|(id, _)| *id == MODAL)
+                .unwrap()
+                .1
+                .description()
+                .unwrap()
+                .contains("0004 研究.md")
+        );
+        let previous = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("上一页"))
+            .unwrap()
+            .0;
+        assert!(semantics.action(&mut app, request(previous, Request::Click)));
+        app.draw(&cr, 720., 480., false);
+        let tree = semantics.update(&app, 1.);
+        let close = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("关闭"))
+            .unwrap()
+            .0;
+        assert!(semantics.action(&mut app, request(close, Request::Click)));
+        let Document::Notes(notes) = &app.document else {
+            panic!()
+        };
+        assert_eq!(notes.editor.text, draft);
+        assert_eq!(notes.editor.revision, revision);
+        assert_eq!(fs::read_to_string(path).unwrap(), "saved");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn scoped_sync_preview_is_read_only_and_stale_controls_cannot_cancel_new_session() {
         use crate::notes_scope::NotebookScope;
         use jwm_knowledge::notes_sync::PreviewCounts;
@@ -568,7 +689,7 @@ mod tests {
             .0;
         assert!(semantics.action(&mut app, request(cancel, Request::Click)));
         assert!(token.load(Ordering::Acquire));
-        assert!(sender.send(Ok(PreviewCounts::default())).is_err());
+        assert!(sender.send(Ok(PreviewCounts::default().into())).is_err());
         let (view, sender, token) = super::super::sync_preview::SyncPreview::fixture(2, scope);
         app.dialog = Some(Dialog::SyncPreview(Box::new(view)));
         app.draw(&cr, 720., 480., false);
@@ -582,7 +703,8 @@ mod tests {
                 peer_only: 3,
                 different: 4,
                 path_conflict: 5,
-            }))
+            }
+            .into()))
             .unwrap();
         app.tick();
         app.draw(&cr, 720., 480., false);

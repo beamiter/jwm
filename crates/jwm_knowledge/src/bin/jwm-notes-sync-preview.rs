@@ -7,6 +7,7 @@ mod linux {
         preview_child_pair_offers, read_replica_identity, verify_identity_pair,
     };
     use serde::Deserialize;
+    use sha2::{Digest, Sha256};
     use std::{
         fs::OpenOptions,
         io::{Read, Write},
@@ -166,7 +167,7 @@ mod linux {
         Ok(ssh)
     }
 
-    fn parse_pair(path: &Path) -> Result<Pair, &'static str> {
+    fn parse_pair(path: &Path, expected_sha: Option<&str>) -> Result<Pair, &'static str> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -185,6 +186,15 @@ mod linux {
             .map_err(|_| "Could not read pair configuration")?;
         if data.len() > 16384 {
             return Err("Pair configuration exceeds 16 KiB");
+        }
+        if let Some(expected) = expected_sha
+            && Sha256::digest(&data)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                != expected
+        {
+            return Err("Pair configuration changed; obtain a new preview");
         }
         serde_json::from_slice(&data).map_err(|_| "Invalid pair configuration")
     }
@@ -323,9 +333,10 @@ mod linux {
 
     pub fn run() -> Result<(), String> {
         let mut args = std::env::args_os().skip(1);
-        const USAGE: &str = "Usage: jwm-notes-sync-preview <pair.json> [--expect-local-root <path> <device> <inode> [--summary-json|--offers-json]]";
+        const USAGE: &str = "Usage: jwm-notes-sync-preview <pair.json> [--expect-local-root <path> <device> <inode> [--summary-json|--offers-json [--expect-pair-sha256 <digest>]]]";
         let config = args.next().ok_or(USAGE)?;
         let mut output = Output::Entries;
+        let mut expected_pair = None;
         let scope = match args.next() {
             None => None,
             Some(flag) if flag == "--expect-local-root" => {
@@ -337,8 +348,25 @@ mod linux {
                     Some(flag) if flag == "--summary-json" && args.next().is_none() => {
                         output = Output::Summary
                     }
-                    Some(flag) if flag == "--offers-json" && args.next().is_none() => {
-                        output = Output::Offers
+                    Some(flag) if flag == "--offers-json" => {
+                        output = Output::Offers;
+                        match args.next() {
+                            None => {}
+                            Some(flag) if flag == "--expect-pair-sha256" => {
+                                let digest =
+                                    args.next().ok_or(USAGE)?.into_string().map_err(|_| USAGE)?;
+                                if digest.len() != 64
+                                    || !digest
+                                        .bytes()
+                                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                                    || args.next().is_some()
+                                {
+                                    return Err(USAGE.into());
+                                }
+                                expected_pair = Some(digest);
+                            }
+                            Some(_) => return Err(USAGE.into()),
+                        }
                     }
                     Some(_) => return Err(USAGE.into()),
                 }
@@ -351,7 +379,7 @@ mod linux {
             Some(_) => return Err(USAGE.into()),
         };
         preview(
-            parse_pair(Path::new(&config))?,
+            parse_pair(Path::new(&config), expected_pair.as_deref())?,
             scope
                 .as_ref()
                 .map(|(path, witness)| (path.as_path(), *witness)),
