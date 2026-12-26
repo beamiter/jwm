@@ -92,7 +92,7 @@ pub fn normalize_srgb(
         if out_layout == SampleLayout::Rgba {
             for (before, after) in source
                 .chunks_exact(input_channels)
-                .zip(row.chunks_exact_mut(4))
+                .zip(row.as_chunks_mut::<4>().0)
             {
                 after[3] = before[input_channels - 1];
             }

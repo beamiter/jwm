@@ -169,7 +169,7 @@ fn resample_integral<const OPAQUE: bool>(
                     ensure_active(cancel)?;
                 }
                 let start = sy as usize * stride + x as usize * span;
-                for pixel in image.rgba[start..start + span].chunks_exact(4) {
+                for pixel in image.rgba[start..start + span].as_chunks::<4>().0 {
                     let a = if OPAQUE { 1 } else { u64::from(pixel[3]) };
                     if !OPAQUE {
                         alpha += a;

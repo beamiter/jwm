@@ -575,24 +575,53 @@ fn orient_image(
     } else {
         (source_w, source_h)
     };
-    let mut rgba = Vec::with_capacity(image.rgba.len());
-    for y in 0..height {
-        ensure_active(cancel)?;
-        for x in 0..width {
-            let (sx, sy) = match orientation {
-                2 => (source_w - 1 - x, y),
-                3 => (source_w - 1 - x, source_h - 1 - y),
-                4 => (x, source_h - 1 - y),
-                5 => (y, x),
-                6 => (y, source_h - 1 - x),
-                7 => (source_w - 1 - y, source_h - 1 - x),
-                8 => (source_w - 1 - y, x),
-                _ => unreachable!(),
-            };
-            let offset = ((sy * source_w + sx) * 4) as usize;
-            rgba.extend_from_slice(&image.rgba[offset..offset + 4]);
+    let rgba = if orientation < 5 {
+        let mut rgba = Vec::with_capacity(image.rgba.len());
+        for y in 0..height {
+            ensure_active(cancel)?;
+            for x in 0..width {
+                let (sx, sy) = match orientation {
+                    2 => (source_w - 1 - x, y),
+                    3 => (source_w - 1 - x, source_h - 1 - y),
+                    4 => (x, source_h - 1 - y),
+                    _ => unreachable!(),
+                };
+                let offset = ((sy * source_w + sx) * 4) as usize;
+                rgba.extend_from_slice(&image.rgba[offset..offset + 4]);
+            }
         }
-    }
+        rgba
+    } else {
+        // A destination row traverses source columns with a full-row stride.
+        // A small tile keeps neighboring source rows/columns hot without
+        // changing the orientation mapping or allocating image-sized scratch.
+        const TILE: usize = 32;
+        let source = image.rgba.as_chunks::<4>().0;
+        let sw = source_w as usize;
+        let sh = source_h as usize;
+        let w = width as usize;
+        let h = height as usize;
+        ensure_active(cancel)?;
+        let mut rgba = vec![0; image.rgba.len()];
+        let dest = rgba.as_chunks_mut::<4>().0;
+        let reverse_x = matches!(orientation, 7 | 8);
+        let reverse_y = matches!(orientation, 6 | 7);
+        for y0 in (0..h).step_by(TILE) {
+            for x0 in (0..w).step_by(TILE) {
+                let x1 = (x0 + TILE).min(w);
+                for y in y0..(y0 + TILE).min(h) {
+                    ensure_active(cancel)?;
+                    let sx = if reverse_x { sw - 1 - y } else { y };
+                    let row = &mut dest[y * w + x0..y * w + x1];
+                    for (x, pixel) in (x0..x1).zip(row) {
+                        let sy = if reverse_y { sh - 1 - x } else { x };
+                        *pixel = source[sy * sw + sx];
+                    }
+                }
+            }
+        }
+        rgba
+    };
     Ok(ImagePreview {
         width,
         height,
@@ -884,5 +913,144 @@ mod tests {
         .unwrap();
         assert_eq!(fitted.timings.backend, "zune-jpeg");
         assert_eq!(fitted.image, expected);
+    }
+}
+
+#[cfg(test)]
+mod orientation_performance {
+    use super::*;
+    use std::cell::Cell;
+
+    fn reference(image: ImagePreview, orientation: u16) -> ImagePreview {
+        let (source_w, source_h) = (image.width, image.height);
+        let (width, height) = if orientation >= 5 {
+            (source_h, source_w)
+        } else {
+            (source_w, source_h)
+        };
+        let mut rgba = Vec::with_capacity(image.rgba.len());
+        for y in 0..height {
+            for x in 0..width {
+                let (sx, sy) = match orientation {
+                    2 => (source_w - 1 - x, y),
+                    3 => (source_w - 1 - x, source_h - 1 - y),
+                    4 => (x, source_h - 1 - y),
+                    5 => (y, x),
+                    6 => (y, source_h - 1 - x),
+                    7 => (source_w - 1 - y, source_h - 1 - x),
+                    8 => (source_w - 1 - y, x),
+                    _ => unreachable!(),
+                };
+                let offset = ((sy * source_w + sx) * 4) as usize;
+                rgba.extend_from_slice(&image.rgba[offset..offset + 4]);
+            }
+        }
+        ImagePreview {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    fn fixture(width: u32, height: u32) -> ImagePreview {
+        ImagePreview {
+            width,
+            height,
+            rgba: (0..width * height)
+                .flat_map(|i| {
+                    [
+                        (i * 31 + i / 13) as u8,
+                        (i * 17 + i / 19) as u8,
+                        (i * 3 + i / 7) as u8,
+                        (i * 11 + i / 5) as u8,
+                    ]
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn orientation_tiles_match_reference_and_cancel_without_publication() {
+        for (w, h) in [
+            (1, 1),
+            (1, 67),
+            (68, 1),
+            (31, 33),
+            (32, 64),
+            (33, 65),
+            (97, 71),
+        ] {
+            for orientation in 2..=8 {
+                let expected = reference(fixture(w, h), orientation);
+                assert_eq!(
+                    orient_image(fixture(w, h), orientation, &|| false).unwrap(),
+                    expected
+                );
+                let polls = Cell::new(0);
+                assert!(matches!(
+                    orient_image(fixture(w, h), orientation, &|| {
+                        polls.set(polls.get() + 1);
+                        true
+                    }),
+                    Err(ImageDecodeError::Cancelled)
+                ));
+                assert_eq!(polls.get(), 1);
+                if expected.height >= 2 {
+                    let polls = Cell::new(0);
+                    assert!(matches!(
+                        orient_image(fixture(w, h), orientation, &|| {
+                            polls.set(polls.get() + 1);
+                            polls.get() >= 2
+                        }),
+                        Err(ImageDecodeError::Cancelled)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired large-raster orientation benchmark"]
+    fn compare_orientation_performance() {
+        for orientation in 5..=8 {
+            let input = fixture(3071, 2699);
+            let copy = || ImagePreview {
+                width: input.width,
+                height: input.height,
+                rgba: input.rgba.clone(),
+            };
+            let expected = reference(copy(), orientation);
+            let mut baseline = Vec::new();
+            let mut candidate = Vec::new();
+            for trial in 0..10 {
+                // Cloning is outside the timed transformation.
+                let mut run = |new: bool| {
+                    let image = copy();
+                    let start = Instant::now();
+                    let result = if new {
+                        orient_image(image, orientation, &|| false).unwrap()
+                    } else {
+                        reference(image, orientation)
+                    };
+                    let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(result, expected);
+                    if new {
+                        candidate.push(elapsed);
+                    } else {
+                        baseline.push(elapsed);
+                    }
+                };
+                if trial % 2 == 0 {
+                    run(false);
+                    run(true);
+                } else {
+                    run(true);
+                    run(false);
+                }
+            }
+            baseline.sort_by(f64::total_cmp);
+            candidate.sort_by(f64::total_cmp);
+            eprintln!("orientation {orientation}: baseline {baseline:?}, candidate {candidate:?}");
+        }
     }
 }
