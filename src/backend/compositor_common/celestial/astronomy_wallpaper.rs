@@ -885,11 +885,15 @@ struct AstronomyProgram {
 }
 
 impl AstronomyProgram {
-    unsafe fn new(gl: &glow::Context, program: glow::Program) -> Self {
+    unsafe fn new(gl: &glow::Context, program: glow::Program, catalogue: bool) -> Self {
         unsafe {
             Self {
                 program,
-                label_program: sky_labels::program(gl),
+                label_program: if catalogue {
+                    sky_labels::program(gl)
+                } else {
+                    None
+                },
                 hide_figures: gl.get_uniform_location(program, "hide_figures"),
                 omitted_fields: gl.get_uniform_location(program, "omitted_fields"),
                 sky_observer: gl.get_uniform_location(program, "sky_observer"),
@@ -922,6 +926,76 @@ impl AstronomyProgram {
                 nebula_blend: gl.get_uniform_location(program, "nebula_blend"),
                 deep_sky_locator_radius: gl
                     .get_uniform_location(program, "deep_sky_locator_radius"),
+            }
+        }
+    }
+}
+
+/// Compile only programs used by visible canvases. Slot zero is also
+/// the fallback for drivers that reject a constant-input globe shader.
+#[derive(Default)]
+struct AstronomyPrograms {
+    slots: [Option<Box<AstronomyProgram>>; 3],
+    fallback: [bool; 3],
+}
+
+impl AstronomyPrograms {
+    fn slot(&self, body: CelestialBody) -> usize {
+        let index = match body {
+            CelestialBody::Earth => 1,
+            CelestialBody::Moon => 2,
+            _ => 0,
+        };
+        if self.fallback[index] { 0 } else { index }
+    }
+
+    fn source(globe: Option<CelestialBody>) -> String {
+        let mut source =
+            crate::backend::compositor_common::panorama::cosmic_shader_source(FRAGMENT);
+        if let Some(body) = globe {
+            let after_version = source.find('\n').expect("GLSL version line") + 1;
+            source.insert_str(
+                after_version,
+                &format!("#define JWM_GLOBE {}\n", body.shader_id() + 1),
+            );
+        }
+        source
+    }
+
+    unsafe fn ensure(&mut self, gl: &glow::Context, body: CelestialBody) -> Result<(), String> {
+        let mut index = self.slot(body);
+        while self.slots[index].is_none() {
+            let source = Self::source((index != 0).then_some(body));
+            match unsafe { gl_material::create_program(gl, VERTEX, &source) } {
+                Ok(program) => {
+                    self.slots[index] = Some(Box::new(unsafe {
+                        AstronomyProgram::new(gl, program, index == 0)
+                    }));
+                }
+                Err(error) if index != 0 => {
+                    log::warn!(
+                        "astronomy wallpaper: using catalogue program for {body:?} after shader failure: {error}"
+                    );
+                    self.fallback[index] = true;
+                    index = 0;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn software(&self) -> bool {
+        self.slots.iter().flatten().any(|p| p.motion.software)
+    }
+
+    unsafe fn cleanup(&mut self, gl: &glow::Context) {
+        for p in std::mem::take(self).slots.into_iter().flatten() {
+            unsafe {
+                if let Some(labels) = p.label_program {
+                    gl.delete_program(labels);
+                }
+                gl.delete_program(p.program);
             }
         }
     }
@@ -1012,26 +1086,64 @@ struct AstronomyFrame {
     nebula_blend: f32,
 }
 
+type FrameClip = (i32, i32, i32, i32);
+
+impl AstronomyFrame {
+    // With a stationary panorama only the disc and its immediate surroundings
+    // can change. Include the old radius for zoom-outs, Earth's atmosphere
+    // (1.018 R), the full lunar relief envelope and filtered edge coverage.
+    // Motion passes use a different sample lattice and require full repair.
+    fn native_repair(&self, old: &Self) -> Option<FrameClip> {
+        let canvas = &self.canvas;
+        if self.moving
+            || old.moving
+            || self.canvas != old.canvas
+            || self.body != old.body
+            || !matches!(self.body, CelestialBody::Earth | CelestialBody::Moon)
+            || self.sky != old.sky
+            || self.group != old.group
+            || self.observer != old.observer
+        {
+            return Some(canvas.clip);
+        }
+        let radius = (canvas.radius * self.zoom.max(old.zoom)).max(1.);
+        let reach = radius * 1.02 + 3.;
+        let bounds = |axis: usize| {
+            let centre = canvas.origin[axis] + 0.5 * canvas.size[axis];
+            let lo = (centre - reach).floor().max(0.) as i32;
+            let hi = (centre + reach).ceil().max(0.) as i32;
+            (lo, hi - lo)
+        };
+        let (x, w) = bounds(0);
+        let (y, h) = bounds(1);
+        canvas.repair_clip(Some((x, y, w, h)))
+    }
+}
+
 /// A valid cache preserves the last draw in every clip. The layout, visibility,
 /// material and precision paths invalidate the whole target separately. Within
 /// a stable layout the per-frame uniforms determine what must be shaded again.
 fn changed_frames<'a>(
     frames: &'a [AstronomyFrame],
     previous: &'a [AstronomyFrame],
-) -> impl Iterator<Item = &'a AstronomyFrame> {
+) -> impl Iterator<Item = (&'a AstronomyFrame, FrameClip)> {
     // A legacy layout can overlap. A changed lower layer also damages any
     // unchanged clip above it. Accumulate a conservative bounding box in
     // painter order, keeping the check linear in the number of fragments.
     let mut damage = None;
     frames.iter().enumerate().filter_map(move |(index, frame)| {
-        if previous.get(index) == Some(frame)
+        let mut clip = frame.canvas.clip;
+        if let Some(old) = previous.get(index)
             && !damage.is_some_and(|rect| frame.canvas.repair_clip(Some(rect)).is_some())
         {
-            return None;
+            if old == frame {
+                return None;
+            }
+            clip = frame.native_repair(old)?;
         }
         // Clips lie inside the GL viewport (non-negative, at most i32::MAX).
-        let (x, y, w, h) = frame.canvas.clip;
-        let (a, b, c, d) = damage.unwrap_or(frame.canvas.clip);
+        let (x, y, w, h) = clip;
+        let (a, b, c, d) = damage.unwrap_or(clip);
         let left = x.min(a);
         let bottom = y.min(b);
         damage = Some((
@@ -1040,7 +1152,7 @@ fn changed_frames<'a>(
             (x + w).max(a + c) - left,
             (y + h).max(b + d) - bottom,
         ));
-        Some(frame)
+        Some((frame, clip))
     })
 }
 
@@ -1134,7 +1246,7 @@ pub(super) struct AstronomyWallpaper {
     body_overrides: std::collections::BTreeMap<String, String>,
     bodies: Vec<CelestialBody>,
     retired: Vec<glow::Texture>,
-    program: Option<AstronomyProgram>,
+    programs: AstronomyPrograms,
     failed: bool,
     powered: bool,
     last_power_query: Option<Instant>,
@@ -2490,11 +2602,7 @@ impl AstronomyWallpaper {
         // Record the gesture before admitting a queued wheel lens. A held
         // pointer can stop without a release event, so schedule one final
         // native draw. Flights and dollies already have their own last tick.
-        if self
-            .program
-            .as_ref()
-            .is_some_and(|program| program.motion.software)
-        {
+        if self.programs.software() {
             self.track_sky_motion(now);
         }
         self.commit_releases();
@@ -3319,9 +3427,10 @@ impl AstronomyWallpaper {
         ]
     }
 
-    /// A terminal required-image failure must not strand GPU allocations once wakes stop.
+    /// A terminal image or program failure must not strand GPU allocations once wakes stop.
     unsafe fn fail_material(&mut self, gl: &glow::Context) {
         unsafe {
+            self.programs.cleanup(gl);
             self.cache.cleanup(gl);
             self.motion_buffer.cleanup(gl);
         }
@@ -3373,12 +3482,7 @@ impl AstronomyWallpaper {
             {
                 gl.delete_texture(tex);
             }
-            if let Some(program) = self.program.take() {
-                if let Some(labels) = program.label_program {
-                    gl.delete_program(labels);
-                }
-                gl.delete_program(program.program);
-            }
+            self.programs.cleanup(gl);
         }
     }
 }
@@ -4015,31 +4119,6 @@ impl CelestialWallpapers {
             unsafe { a.motion_buffer.cleanup(gl) };
             return;
         }
-        if a.program.is_none() {
-            match unsafe {
-                gl_material::create_program(
-                    gl,
-                    VERTEX,
-                    &crate::backend::compositor_common::panorama::cosmic_shader_source(FRAGMENT),
-                )
-            } {
-                Ok(program) => {
-                    a.program = Some(unsafe { AstronomyProgram::new(gl, program) });
-                }
-                Err(error) => {
-                    // Failure stops future animation wakes. Release the uploaded
-                    // image now, while this draw owns a current GL context,
-                    // rather than waiting indefinitely for another frame.
-                    unsafe {
-                        a.fail_material(gl);
-                    }
-                    log::warn!(
-                        "astronomy wallpaper shader failed; keeping static wallpaper: {error}"
-                    );
-                    return;
-                }
-            }
-        }
         let cached = unsafe {
             a.cache
                 .ensure(gl, self.screen_w, self.screen_h, cache_ten_bit)
@@ -4058,16 +4137,22 @@ impl CelestialWallpapers {
             }
             return;
         }
+        let frames = a.material_frames();
+        for frame in &frames {
+            if let Err(error) = unsafe { a.programs.ensure(gl, frame.body) } {
+                unsafe {
+                    a.fail_material(gl);
+                }
+                log::warn!("astronomy wallpaper shader failed; keeping static wallpaper: {error}");
+                return;
+            }
+        }
         let cache_state = cached.then(|| unsafe { a.cache.begin(gl) });
         let repair = if cached { None } else { repair };
-        let frames = a.material_frames();
-        let Some(program) = a.program.as_ref() else {
-            return;
-        };
         // Earth/Moon-only layouts also use this target. Reuse its allocation
         // throughout a gesture and release it on the final native repaint.
         let motion_texture = if cached
-            && program.motion.software
+            && a.programs.software()
             && let Some(size) = motion_capacity(&frames)
         {
             unsafe { a.motion_buffer.motion_target(gl, size, cache_ten_bit) }
@@ -4076,37 +4161,10 @@ impl CelestialWallpapers {
             None
         };
         unsafe {
-            gl.use_program(Some(program.program));
-            gl.uniform_1_i32(program.earth_map.as_ref(), 0);
-            gl.uniform_1_i32(program.cloud_map.as_ref(), 1);
-            gl.uniform_1_i32(
-                program.clouds_enabled.as_ref(),
-                i32::from(a.cloud_texture.is_some()),
-            );
-            let roll = sky_rotation(a.sample_unix, a.sky_period);
-            gl.uniform_2_f32(program.sky_rotation.as_ref(), roll[0], roll[1]);
-            gl.uniform_1_i32(program.panorama_enabled.as_ref(), 1);
-            gl.uniform_1_i32(
-                program.cosmic_scientific.as_ref(),
-                i32::from(a.presentation == "scientific"),
-            );
-            gl.uniform_1_i32(
-                program.hide_figures.as_ref(),
-                i32::from(a.galaxy_guide == "off"),
-            );
-            gl.uniform_1_i32(program.deep_sky_map.as_ref(), 3);
+            let mut bound = None;
             let deep_sky_texture = a.deep_sky_atlas.as_ref().and_then(|map| map.texture);
-            gl.uniform_1_i32(
-                program.deep_sky_mapped.as_ref(),
-                i32::from(deep_sky_texture.is_some()),
-            );
             gl.active_texture(glow::TEXTURE3);
             gl.bind_texture(glow::TEXTURE_2D, deep_sky_texture);
-            gl.uniform_1_i32(program.sky_map.as_ref(), 2);
-            gl.uniform_1_i32(
-                program.sky_enabled.as_ref(),
-                i32::from(a.sky_texture.is_some()),
-            );
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_2D, a.sky_texture);
             gl.active_texture(glow::TEXTURE1);
@@ -4119,7 +4177,42 @@ impl CelestialWallpapers {
             } else {
                 &[]
             };
-            for frame in changed_frames(&frames, previous) {
+            for (frame, clip) in changed_frames(&frames, previous) {
+                let slot = a.programs.slot(frame.body);
+                let program = a.programs.slots[slot]
+                    .as_ref()
+                    .expect("visible program linked before cache access");
+                if bound != Some(slot) {
+                    bound = Some(slot);
+                    gl.use_program(Some(program.program));
+                    gl.uniform_1_i32(program.earth_map.as_ref(), 0);
+                    gl.uniform_1_i32(program.cloud_map.as_ref(), 1);
+                    gl.uniform_1_i32(
+                        program.clouds_enabled.as_ref(),
+                        i32::from(a.cloud_texture.is_some()),
+                    );
+                    let roll = sky_rotation(a.sample_unix, a.sky_period);
+                    gl.uniform_2_f32(program.sky_rotation.as_ref(), roll[0], roll[1]);
+                    gl.uniform_1_i32(program.panorama_enabled.as_ref(), 1);
+                    gl.uniform_1_i32(
+                        program.cosmic_scientific.as_ref(),
+                        i32::from(a.presentation == "scientific"),
+                    );
+                    gl.uniform_1_i32(
+                        program.hide_figures.as_ref(),
+                        i32::from(a.galaxy_guide == "off"),
+                    );
+                    gl.uniform_1_i32(program.deep_sky_map.as_ref(), 3);
+                    gl.uniform_1_i32(
+                        program.deep_sky_mapped.as_ref(),
+                        i32::from(deep_sky_texture.is_some()),
+                    );
+                    gl.uniform_1_i32(program.sky_map.as_ref(), 2);
+                    gl.uniform_1_i32(
+                        program.sky_enabled.as_ref(),
+                        i32::from(a.sky_texture.is_some()),
+                    );
+                }
                 let canvas = &frame.canvas;
                 let moon = frame.body == CelestialBody::Moon;
                 gl.uniform_1_i32(program.moon_material.as_ref(), i32::from(moon));
@@ -4179,7 +4272,7 @@ impl CelestialWallpapers {
                     };
                     clip
                 } else {
-                    canvas.clip
+                    clip
                 };
                 gl.scissor(clip.0, clip.1, clip.2, clip.3);
                 gl.uniform_2_f32(
@@ -6629,7 +6722,7 @@ mod tests {
             a.sample_unix += 1. / 15.;
             frames = a.material_frames();
             let mut draw = changed_frames(&frames, &previous);
-            assert_eq!(draw.next().unwrap().body, CelestialBody::Earth);
+            assert_eq!(draw.next().unwrap().0.body, CelestialBody::Earth);
             assert!(draw.next().is_none());
         }
         // The sky's own motion has to draw, even with a stationary globe.
@@ -6644,7 +6737,9 @@ mod tests {
     fn cached_clips_keep_painter_order_and_track_refinement_and_lighting() {
         let mut a = cadence_pair(CelestialBody::Moon, CelestialBody::Galaxy);
         a.moon_view.rotating = false;
+        // The lower globe fills its clip, including the one-pixel overlap.
         a.draw_plan[1].clip.0 -= 1;
+        a.draw_plan[0].radius = 2000.;
         let previous = a.material_frames();
         a.sample_unix += 1.;
         let mut frames = a.material_frames();
@@ -6656,6 +6751,54 @@ mod tests {
         frames[1].moving = true;
         assert_eq!(changed_frames(&frames, &previous).count(), 1);
         assert_eq!(changed_frames(&previous, &frames).count(), 1);
+    }
+
+    #[test]
+    fn globe_programs_keep_the_gles_version_line_and_catalogue_fallback() {
+        let mut programs = AstronomyPrograms::default();
+        for (body, id) in [(CelestialBody::Earth, 4), (CelestialBody::Moon, 10)] {
+            let slot = programs.slot(body);
+            assert_ne!(slot, 0);
+            let src = AstronomyPrograms::source(Some(body));
+            let define = format!("#define JWM_GLOBE {id}\n");
+            assert!(src.starts_with(&format!("#version 330 core\n{define}")));
+            assert!(gl_material::prepare_source(&src, true).contains(&define));
+            programs.fallback[slot] = true;
+            assert_eq!(programs.slot(body), 0);
+        }
+        assert_eq!(programs.slot(CelestialBody::Galaxy), 0);
+        assert!(!AstronomyPrograms::source(None).contains("#define JWM_GLOBE"));
+    }
+
+    #[test]
+    fn cached_globe_repair_bounds_both_radii_and_preserves_untouched_sky() {
+        let mut a = cadence_pair(CelestialBody::Earth, CelestialBody::Moon);
+        a.sky_period = 0;
+        let mut old = a.material_frames();
+        let mut new = a.material_frames();
+        old[0].zoom = 1.5;
+        new[1].zoom = 0.5;
+        let repairs = changed_frames(&new, &old)
+            .map(|(_, clip)| clip)
+            .collect::<Vec<_>>();
+        assert_eq!(repairs.len(), 2);
+        let (x, y, w, h) = repairs[0];
+        assert!(x > 0 && x + w < 1920 && y == 0 && h == 1080);
+        let r = old[0].canvas.radius * 1.5 * 1.018;
+        assert!((x as f32) < 960. - r && (x + w) as f32 > 960. + r);
+        assert_eq!(repairs[0], old[0].native_repair(&new[0]).unwrap());
+        let (x, y, w, h) = repairs[1];
+        assert!(x > 1920 && x + w < 3840 && y > 0 && y + h < 1080);
+        old[0].moving = true;
+        assert_eq!(new[0].native_repair(&old[0]), Some(new[0].canvas.clip));
+        old[0].moving = false;
+        new[0].observer[0] = 0.1;
+        assert_eq!(new[0].native_repair(&old[0]), Some(new[0].canvas.clip));
+        // A clipped span fragment lying completely outside the globe.
+        for f in [&mut old[1], &mut new[1]] {
+            f.canvas.clip = (1920, 0, 128, 1080);
+        }
+        assert!(new[1].native_repair(&old[1]).is_none());
     }
 
     #[test]

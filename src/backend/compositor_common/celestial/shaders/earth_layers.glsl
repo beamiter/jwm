@@ -6,6 +6,8 @@
 // Heights are in Earth radii. Each projection supplies body-fixed samples.
 const float CLOUD_BASE = 0.00032;
 const float CLOUD_TOP = 0.00220;
+// Angular pitch of the 2048 x 1024 density and slope map at the equator.
+const float CLOUD_TEXEL = 2.0*PI/2048.0;
 // The other channels carry signed east/south differences. Filtering
 // density and slope in the same lookup also keeps their mip levels aligned.
 vec3 earth_clouds(vec3 n, vec3 dx, vec3 dy);
@@ -56,7 +58,7 @@ float cloud_incidence(vec3 n, vec3 sun, float light, vec2 slope, vec4 axis) {
     // north-south. Meridians converge, so limit amplification near a pole
     // and fade the entire estimate where longitude is poorly defined.
     float spacing = max(lat_cos,0.35);
-    float scale = (CLOUD_TOP-CLOUD_BASE) * (2048.0/(2.0*PI));
+    float scale = (CLOUD_TOP-CLOUD_BASE)/CLOUD_TEXEL;
     vec3 tilt = (axis.w*east*(slope.x/spacing) + south*slope.y)
               * (scale/spacing);
     float incidence = (light-dot(tilt,sun))*inversesqrt(1.0+dot(tilt,tilt));
@@ -152,9 +154,15 @@ vec3 earth_cloud_volume(vec3 ground, vec3 n, vec3 view, vec3 sun,
     float mid = (t1 + t0) * 0.5;
     vec3 p = n + mid*view;
     vec3 center = cloud_sample(p,view,dx+mid*dvx,dy+mid*dvy);
-    float footprint = max(2.0*PI/2048.0,max(length(dx),length(dy)));
+    float pixel = max(length(dx),length(dy));
+    float footprint = max(CLOUD_TEXEL,pixel);
     float parallax = span * sqrt(max(0.0,1.0-mu*mu));
-    float resolved = smoothstep(0.35,0.95,parallax/footprint);
+    // Each outer tap is only one third of the span from the centre.
+    // Share the centre below ~0.18 of a footprint at desktop scale.
+    // Restore the finer ~0.12 threshold as a source texel grows to five
+    // pixels. Fully resolved layers keep all three taps at either scale.
+    float start = 0.35 + 0.20*smoothstep(0.20,0.45,pixel/CLOUD_TEXEL);
+    float resolved = smoothstep(start,0.95,parallax/footprint);
     vec3 depth = vec3(cloud_depth(center.x));
     if (resolved > 0.0) {
         float a = mid + span/3.0, b = mid - span/3.0;
@@ -322,10 +330,19 @@ vec3 air_phase(float phase_cos) {
 void air_sources(float mu, float view_cos, float along, float altitude,
                  float density, vec3 phase, float low_sun, out vec3 low, out vec3 high) {
     vec2 mid = 0.5*vec2(max(density,AIR_UPPER)+AIR_UPPER, min(density,AIR_UPPER));
+    // Above the split the low layer contributes only through exchange.
+    // Its emitter spans the full lower column, not just the top edge.
+    // Blend to that midpoint over the first quarter of the upper mass.
+    float indirect = 1.0-smoothstep(0.75*AIR_UPPER,AIR_UPPER,density);
+    mid.x = mix(mid.x,0.5*(1.0+AIR_UPPER),indirect);
     vec2 height = -log(mid)*AIR_H;
     vec2 rise = max(height-altitude,vec2(0.0));
     vec2 distance_to_layer = sqrt(view_cos*view_cos+2.0*rise)-view_cos;
     vec2 zenith = (mu+along*distance_to_layer)/(1.0+rise);
+    // Project this emitter below the upper half-ray's mass centroid.
+    // A tangent column has Gaussian density. Its half-mean distance
+    // divided by the distance to half-density is 1/sqrt(pi*ln(2)).
+    zenith.x += (0.67766*indirect)*(zenith.y-mu);
     vec3 l = low_sun*air_beam(zenith.x,height.x,mid.x);
     vec3 h = air_beam(zenith.y,height.y,mid.y);
     vec3 dl, dh;

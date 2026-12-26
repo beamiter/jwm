@@ -192,6 +192,12 @@ In the Milky Way overview the lines fade as you zoom in. Names stay horizontal
 as the sky turns. The guide gives field codes priority and skips labels that
 would overlap or fall outside the canvas.
 
+During a drag the renderer can shade a coarser grid to save work. The
+camera still controls sky exposure and the fade of constellation lines.
+Star filtering follows the actual pixel spacing. As you orbit a nebula,
+the filter also accounts for the smaller patch of sky that each pixel
+covers near the corners of the view.
+
 The prior `milkyway-nasa-gaia.jpg` remains available for compatibility and user
 overrides. The Milky Way scene adds twelve observed telescope fields in both
 presentation modes. Each field uses its published J2000 right ascension,

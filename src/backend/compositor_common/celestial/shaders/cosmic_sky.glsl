@@ -267,11 +267,9 @@ vec3 cosmic_glints(vec3 n, float footprint) {
     return tint*(weight*0.0026*psf*psf/width2);
 }
 
-vec3 cosmic_foreground(vec3 sky, vec3 q, float footprint) {
+vec3 cosmic_foreground(vec3 sky, vec3 q, float footprint, float lens) {
     // Match the angular fade on native and temporarily reduced grids.
-    float pitch=footprint*resolution.y;
-    if (motion_pass==1) pitch*=motion_grid.y/motion_rect.w;
-    float wide=smoothstep(0.07,0.32,pitch);
+    float wide=smoothstep(0.07,0.32,lens*resolution.y);
     if (wide==0.0) return sky;
     vec3 eye=cosmic_galactic(sky_observer);
     vec3 middle=cosmic_shell(q,eye*0.028);
@@ -296,12 +294,19 @@ vec3 cosmic_foreground(vec3 sky, vec3 q, float footprint) {
 vec3 cosmic_sky_background(vec3 world, vec3 world_dx, vec3 world_dy, bool mapped, bool observed) {
     vec3 q = cosmic_galactic(world);
     vec3 dx = cosmic_galactic(world_dx), dy = cosmic_galactic(world_dy);
-    float footprint = max(length(dx),length(dy));
+    vec2 angular = vec2(length(dx),length(dy));
+    float footprint = max(angular.x,angular.y);
     vec3 color;
     bool galaxy=observed && nebula_blend<1.0;
     vec4 disc=vec4(0.0);
     if (galaxy) disc=cosmic_galaxy_volume(q);
     if (mapped) {
+        // A drag can change the shading grid by up to 5x without changing
+        // the lens. Use native rays for exposure and guide visibility,
+        // retaining the actual filter footprint for all texture taps.
+        vec2 native_scale=motion_pass==1 ? motion_grid/motion_rect.zw : vec2(1.0);
+        angular*=native_scale;
+        float lens=max(angular.x,angular.y);
         vec2 uv = cosmic_uv(q);
         vec2 uv_dx = cosmic_gradient(q,dx), uv_dy = cosmic_gradient(q,dy);
         // Select a coarse mip on the pole where longitude is arbitrary.
@@ -309,34 +314,38 @@ vec3 cosmic_sky_background(vec3 world, vec3 world_dx, vec3 world_dy, bool mapped
             uv_dx.x = 0.5; uv_dy.x = 0.5;
         }
         vec2 size=vec2(1.0);
-        float pitch=0.0, zoom=0.0;
+        float pitch=0.0, zoom=0.0, cubic=0.0;
         if (galaxy) {
             size=vec2(textureSize(sky_map,0));
-            pitch=max(length(uv_dx*size),length(uv_dy*size));
-            zoom=1.0-smoothstep(0.22,0.56,pitch);
+            vec2 span=vec2(length(uv_dx*size),length(uv_dy*size));
+            pitch=max(span.x,span.y);
+            vec2 native_span=span*native_scale;
+            zoom=1.0-smoothstep(0.22,0.56,max(native_span.x,native_span.y));
+            // Never replace a minified sample with a level-zero kernel.
+            cubic=zoom*(1.0-smoothstep(0.80,1.0,pitch));
         }
         // At full magnification the cubic samples supply RGB and coverage.
         // Keep the original sample for the transition to a local nebula.
         vec4 sample_value=vec4(0.0);
-        if (zoom<1.0 || nebula_blend>0.0)
+        if (cubic<1.0 || nebula_blend>0.0)
             sample_value=textureGrad(sky_map,uv,uv_dx,uv_dy);
         vec3 sky=cosmic_map_radiance(sample_value.rgb);
         if (galaxy) {
-            if (zoom>0.0)
-                sample_value=mix(sample_value,cosmic_magnified_map(uv,size),zoom);
+            if (cubic>0.0)
+                sample_value=mix(sample_value,cosmic_magnified_map(uv,size),cubic);
             vec3 layer=cosmic_galaxy_exposure(disc,uv,pitch,zoom,sample_value.rgb);
-            layer=cosmic_foreground(layer,q,footprint);
+            layer=cosmic_foreground(layer,q,footprint,lens);
             sky=mix(layer,sky,nebula_blend);
         }
         color=vec3(0.00035,0.00055,0.0010)+sky;
         float figures = clamp(1.0-sample_value.a,0.0,1.0);
         if (observed) {
-            float fade=smoothstep(0.00010,0.00064,footprint)*(1.0-nebula_blend);
+            float fade=smoothstep(0.00010,0.00064,lens)*(1.0-nebula_blend);
             if (!hide_figures && figures>0.01 && fade>0.0) {
                 // Use the filtered coverage alone in wide views. As the
                 // stroke grows, sum the four gaps around its centre instead
                 // of switching abruptly between the strongest edge taps.
-                float inset=1.0-smoothstep(0.00098,0.00248,footprint);
+                float inset=1.0-smoothstep(0.00098,0.00248,lens);
                 float stroke=figures*(0.10+0.90*figures);
                 if (inset>0.0) {
                     vec2 span=vec2(1.12)/size;
@@ -770,15 +779,21 @@ vec3 cosmic_nebula_integrate(vec3 origin, vec3 ray, int target, vec3 background)
 // is a backdrop, not a prediction of the sky from another solar system.
 vec3 nebula_sky(vec3 ray, int target, vec3 background) {
     if (!bool(sky_enabled)) return background*0.15;
-    vec3 q=ray.x*DEEP_SKY_RIGHT[target]+ray.y*DEEP_SKY_UP[target]
-           -ray.z*normalize(DEEP_SKY_POSITION_LY[target]);
-    // Filter the longitude footprint near the poles, where a single pixel
-    // can touch every meridian. Avoid derivatives inside the orbit branch.
-    float pitch=0.932615316/max(resolution.y,1.0);
-    if (motion_pass==1) pitch*=motion_rect.w/motion_grid.y;
-    float texels=pitch*float(textureSize(sky_map,0).x)/COSMIC_TAU;
-    float lod=log2(texels*inversesqrt(max(dot(q.xz,q.xz),1e-9)));
-    vec3 sky=cosmic_map_radiance(textureLod(sky_map,cosmic_uv(q),lod).rgb);
+    mat3 field=mat3(DEEP_SKY_RIGHT[target],DEEP_SKY_UP[target],
+                    -normalize(DEEP_SKY_POSITION_LY[target]));
+    vec3 q=field*ray;
+    // Differentiate the off-axis 50-degree perspective ray. Its
+    // angular footprint shrinks toward the corners of a wide view.
+    // A constant centre-screen mip erases stars as they rotate outwards.
+    float pitch=-dot(ray,nebula_orbit[2])*0.932615316/max(resolution.y,1.0);
+    vec2 step_px=motion_pass==1 ? motion_rect.zw/motion_grid : vec2(1.0);
+    vec3 dx=field*(nebula_orbit[0]-ray*dot(ray,nebula_orbit[0]));
+    vec3 dy=field*(nebula_orbit[1]-ray*dot(ray,nebula_orbit[1]));
+    vec2 du=cosmic_gradient(q,dx)*(step_px.x*pitch);
+    vec2 dv=cosmic_gradient(q,dy)*(step_px.y*pitch);
+    float pole=0.5*pitch*max(step_px.x,step_px.y);
+    if (dot(q.xz,q.xz)<pole*pole) du.x=0.5;
+    vec3 sky=cosmic_map_radiance(textureGrad(sky_map,cosmic_uv(q),du,dv).rgb);
     vec3 stars=sky*(vec3(0.28,0.41,0.67)+sky*4.7);
     return vec3(0.00026,0.00042,0.00086)+stars/(1.0+0.55*stars);
 }

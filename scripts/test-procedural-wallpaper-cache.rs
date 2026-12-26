@@ -1,6 +1,15 @@
 //! Standalone source-exact cache checks. Run test-procedural-wallpaper-cache.sh.
 use glow::HasContext;
 use std::ffi::{CString, c_char, c_void};
+// Use the production body IDs for motion refinement, as in the compositor.
+#[path = "../src/backend/compositor_common/animated_wallpaper.rs"]
+#[allow(dead_code)]
+pub(crate) mod animated_wallpaper;
+mod backend {
+    pub(crate) mod compositor_common {
+        pub(crate) use crate::animated_wallpaper;
+    }
+}
 #[path = "../src/backend/compositor_common/celestial/procedural_wallpaper_cache.rs"]
 mod procedural_wallpaper_cache;
 use procedural_wallpaper_cache as cache;

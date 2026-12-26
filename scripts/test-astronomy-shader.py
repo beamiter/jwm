@@ -556,6 +556,49 @@ for es in (False,True):
   assert ImageChops.difference(native,globe_motion(body,False)).getbbox() is None
   motion_errors[body]=error
  results[kind]['globe_motion_mae']=motion_errors
+ # The renderer links these variants on demand and can switch back to the
+ # catalogue in a mixed layout. Exercise both the native and resolve paths.
+ catalogue=prog
+ globe_errors={}
+ for body,code in [('earth',4),('moon',10)]:
+  assert current(d,surf,surf,ctx)
+  variant=gl('glCreateProgram',U,[])()
+  fragment=compile(source.replace('\n',f'\n#define JWM_GLOBE {code}\n',1),0x8B30)
+  attach(variant,vs);attach(variant,fragment)
+  gl('glLinkProgram',None,[U])(variant)
+  gl('glGetProgramiv',None,[U,U,C.POINTER(I)])(variant,0x8B82,C.byref(ok))
+  assert ok.value and loc(variant,b'celestial_body')==-1,(kind,body,'specialization')
+  views=[]
+  for prog in (catalogue,variant):
+   assert current(d,surf,surf,ctx)
+   gl('glUseProgram',None,[U])(prog)
+   unif1i(loc(prog,b'cloud_map'),1)
+   unif1i(loc(prog,b'earth_map'),0)
+   unif1i(loc(prog,b'celestial_body'),code)
+   unif1i(loc(prog,b'cosmic_scientific'),1)
+   views.append([globe_motion(body,active) for active in (False,True)])
+  peak=max(channel[1] for a,b in zip(*views) for channel in ImageChops.difference(a,b).getextrema())
+  assert peak<=1,(kind,body,'specialized vs catalogue',peak)
+  globe_errors[body]=peak
+  # With a fixed panorama all changed pixels must fit the cache repair,
+  # including the old limb when zooming out and the atmospheric halo.
+  def stationary_globe(zoom):
+   image,plan=layout_image(731,409,[(0,0,731,409)],materials={(0,0):body},
+     moon_rotating=False,body_zoom=zoom,panorama=panorama_frame(0,0,0,731,409))
+   return image.convert('RGB'),plan[0]['radius']*zoom
+  large,radius=stationary_globe(1.02)
+  small,_=stationary_globe(.53)
+  x,y,right,bottom=ImageChops.difference(large,small).getbbox()
+  reach=math.ceil(radius*1.02+3)
+  assert min(x,731-right)>=365-reach and min(y,409-bottom)>=204-reach,(kind,body,'repair bounds')
+  prog=catalogue
+  assert current(d,surf,surf,ctx)
+  gl('glUseProgram',None,[U])(prog)
+  unif1i(loc(prog,b'celestial_body'),0)
+  unif1i(loc(prog,b'cosmic_scientific'),0)
+  gl('glDeleteProgram',None,[U])(variant)
+  gl('glDeleteShader',None,[U])(fragment)
+ results[kind]['globe_variant_peak_error']=globe_errors
  # High-frequency maps expose minification shimmer. Compare the actual surface
  # shader against a uniform average, and retain an unfiltered negative control.
  # Include the longitude seam and both geographic poles.
@@ -932,8 +975,15 @@ void main() {
  } else if(i<33) {
     air_sources(1.,1.,0.,0.,1.,air_phase(0.),0.,low,high);
     value=i==31?low*16.:high;
- } else {
+ } else if(i<35) {
     value=earth_air(vec3(0.),.6,.8,0.,0.,true,vec4(0.),i==33?0.:1.)*4.;
+ } else {
+    // Isolate light diffusing up from below a 24 km tangent.
+    float along=float(i-36)*.9;
+    air_sources(.04,0.,along,3.*AIR_H,exp(-3.),vec3(0.),1.,low,high);
+    vec3 unused,blocked;
+    air_sources(.04,0.,along,3.*AIR_H,exp(-3.),vec3(0.),0.,unused,blocked);
+    value=(high-blocked)*12.;
  }
  frag_color=vec4(value,1.);
 }
@@ -946,7 +996,7 @@ void main() {
  disable(0x0C11)
  change_layers(Image.new('RGBA',(1,1),(255,128,128,255)))
  unif1i(loc(atm_program,b'cloud_map'),1)
- probe_count=35
+ probe_count=38
  gl('glViewport',None,[I,I,I,I])(0,0,probe_count,1);gl('glDrawArrays',None,[U,I,I])(4,0,3)
  pixels=(C.c_ubyte*(4*probe_count))();read(0,0,probe_count,1,0x1908,0x1401,pixels)
  air=[list(pixels[4*i:4*i+3]) for i in range(probe_count)]
@@ -1016,6 +1066,15 @@ void main() {
   dl,dh=multiple_orders(0.,upper,tau,scatter)
   assert abs(air[31][c]-255*16*dl*scatter/tau)<1.3,('diffuse light in shadow',air[31])
   assert abs(air[32][c]-255*(upper*(.75*r+.0081*mie)+scatter*dh)/tau)<1.3,('shadowed air',air[32])
+  # Check the low-to-high transfer against the half-Gaussian centroid
+  # and a separate sum of scattering orders. The near and far columns
+  # see different solar angles even though their tangent is shared.
+  scale=8/6371
+  for j,along in enumerate((-.9,0.,.9)):
+   zenith=.04+along*math.sqrt(2*scale/math.pi)
+   beam=sunlight(zenith,.625,tau)
+   up=multiple_orders(beam,0.,tau,scatter)[1]
+   assert abs(air[35+j][c]-255*12*up*scatter/tau)<1.5,('tangent exchange',air[35:],c)
   expected[6]*=1024
   expected[7]*=32
   for i,v in enumerate(expected):
@@ -1041,7 +1100,7 @@ void main() {
  gl('glUseProgram',None,[U])(prog)
  results[kind]['atmosphere']={'multiple':air[:4],'day':air[4:6],'twilight_scaled':air[6:8],
    'limb_shadow_vacuum_nadir':air[8:12],'layer_boundary':air[12:18],'sunset':air[18:20],'cloud_air_order':air[20:24],'night_cloud_extinction':air[24:26],
-   'cloud_multiple_half':air[26:31],'shadowed_sources':air[31:33],'air_shadow':air[33:35]}
+   'cloud_multiple_half':air[26:31],'shadowed_sources':air[31:33],'air_shadow':air[33:35],'tangent_exchange':air[35:38]}
  # A smooth longitude pattern must remain sharp where atan wraps. This probe
  # executes the production analytic function on both sides of the seam and at
  # high north/south latitudes; an implicit derivative selects the wrong mip.

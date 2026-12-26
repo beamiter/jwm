@@ -268,16 +268,21 @@ Sampling follows the screen footprint and accounts for the convergence of
 meridians near the poles. A higher resolution colour map cannot add spatial
 information to the 4096 × 2048 height grid.
 
-The first height lookup inside the disc also identifies custom maps.
-Missing relief and custom images use alpha 255 everywhere. Valid heights
-stay at or below 254 across mip levels. Grazing rays check the map type
+The loader resamples the height grid into the alpha channel after sizing
+the colour map. Both the 2K and 8K maps use the same encoding. A height
+code of 128 marks the reference sphere and each step represents 88 metres.
+Valid codes range from 0 to 254. Missing or invalid grids and custom images
+use alpha 255 everywhere, leaving the surface spherical. The first height
+lookup inside the disc detects this case. Grazing rays check the map type
 separately before searching for the nearest ridge.
 
 At low solar elevations the shader looks toward the Sun along a great circle.
 It samples up to five points at increasing distances, accounting for the
 curvature of the reference sphere. A ridge above this estimated line of sight
-attenuates the direct light. The renderer skips the horizon search when
-the slope receives no direct light or the pixel footprint has already
+attenuates the direct light. The search stops once even the highest possible
+remaining peak cannot change the shadow. This test accounts for both the
+Sun's elevation and the steepest apparent ridge found so far. The renderer
+skips the search on unlit slopes and where the pixel footprint has already
 suppressed terrain shadows. Narrow ridges or distant peaks can be missed.
 
 The orthographic camera ray intersects a radially displaced surface.
@@ -292,7 +297,9 @@ search can miss narrow peaks. The displaced direction drives the albedo
 and lighting lookup. UTC phase and pointer picking use the reference sphere.
 
 At a radius of 64 shaded pixels or less the outline stays spherical.
-Displacement fades in up to 128 pixels to avoid subpixel shimmer. The model
+Displacement fades in up to 128 pixels to avoid subpixel shimmer. The
+search bounds follow the same fade as the valley and peak heights, with
+a quarter of a height step on each side to allow for rounding. The model
 cannot predict illumination inside permanently shadowed regions.
 
 ## Visible-light geometry and lighting
@@ -379,6 +386,14 @@ uses the local solar angle at each layer and integrates the two sources
 in viewing order. An unobstructed tangent ray crosses both halves of the
 column and attenuates the stars behind it. The path stays finite at the
 horizon.
+
+When a ray passes entirely above the split, the lower air can still
+illuminate the upper layer indirectly. Each half of the ray estimates
+sunlight at the optical midpoint of the lower column beneath it.
+Near a tangent the air density along the ray is approximately Gaussian.
+The mean distance along each half of that distribution sets the solar
+angle for the corresponding column. The estimate blends in between
+about 11 and 13.4 km to keep the limb continuous at the layer boundary.
 
 The front cloud stratum near 12 km sits between the two air layers.
 It obscures light from below, including haze, while the upper air still

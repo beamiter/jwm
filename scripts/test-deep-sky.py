@@ -358,6 +358,68 @@ void main() {
     gl("glDeleteShader", None, [U])(probe_fragment)
     gl("glViewport", None, [I, I, I, I])(0, 0, W, H)
 
+    # Isolate motion-induced changes from the final upsampling pass.
+    # Shift the half-resolution lattice by half a pixel so all its taps
+    # exactly coincide with even native pixel centres in GL coordinates.
+    integer("omitted_fields", (1 << len(targets)) - 1)
+    gl("glUniform4f", None, [I, F, F, F, F])(location("motion_rect"), -0.5, -0.5, W, H)
+    gl("glUniform2f", None, [I, F, F])(location("motion_grid"), W/2, H/2)
+    reference = render(0, 12, overview=True, markers=False)
+    integer("motion_pass", 1)
+    moving = render(0, 12, overview=True, markers=False)
+    integer("motion_pass", 0)
+    integer("omitted_fields", 0)
+    matched = reference.transform((W//2, H//2), Image.Transform.AFFINE, (2, 0, -0.5, 0, 2, 0.5))
+    delta = ImageChops.difference(matched, moving.crop((0, H//2, W//2, H)))
+    settle = sum(ImageStat.Stat(delta).mean) / 3
+    assert settle < 0.12, (api, "motion changed sky exposure", settle)
+    metrics[api]["sky_exposure_matching_rays"] = settle
+
+    # Compare the local sky against an independent perspective projection.
+    # Whole-quad derivatives are a reference here because every ray runs
+    # through this branch. Production cannot take them inside ray-hit tests.
+    sky_source = source.split("void main() {", 1)[0] + """
+void main() {
+    vec2 plane=(gl_FragCoord.xy-.5*resolution)*(0.932615316/resolution.y);
+    vec3 ray=normalize(nebula_orbit*vec3(plane+vec2(.06,-.03),-1.));
+    vec3 q=ray.x*DEEP_SKY_RIGHT[0]+ray.y*DEEP_SKY_UP[0]
+           -ray.z*normalize(DEEP_SKY_POSITION_LY[0]);
+    vec3 sky=cosmic_map_radiance(texture(sky_map,cosmic_uv(q)).rgb);
+    vec3 stars=sky*(vec3(0.28,0.41,0.67)+sky*4.7);
+    vec3 expected=vec3(0.00026,0.00042,0.00086)+stars/(1.0+0.55*stars);
+    vec3 actual=nebula_sky(ray,0,vec3(0.));
+    frag_color=vec4(min(vec3(1.),64.*abs(actual-expected)),1.);
+}
+"""
+    probe = gl("glCreateProgram", U, [])()
+    sky_fragment = compile_shader(sky_source, 0x8B30)
+    for shader in (vertex, sky_fragment):
+        gl("glAttachShader", None, [U, U])(probe, shader)
+    gl("glLinkProgram", None, [U])(probe)
+    gl("glGetProgramiv", None, [U, U, C.POINTER(I)])(probe, 0x8B82, C.byref(good))
+    assert good.value
+    gl("glUseProgram", None, [U])(probe)
+
+    def sky_location(name):
+        return gl("glGetUniformLocation", I, [U, C.c_char_p])(probe, name.encode())
+
+    for uniform, value in (("sky_enabled", 1), ("sky_map", 2)):
+        gl("glUniform1i", None, [I, I])(sky_location(uniform), value)
+    gl("glUniform2f", None, [I, F, F])(sky_location("resolution"), W, H)
+    c, t = math.cos(.45), math.sin(.45)
+    orbit = (F * 9)(c, 0, -t, 0, 1, 0, t, 0, c)
+    gl("glUniformMatrix3fv", None, [I, I, C.c_ubyte, C.POINTER(F)])(sky_location("nebula_orbit"), 1, 0, orbit)
+    gl("glDrawArrays", None, [U, I, I])(4, 0, 3)
+    data = (C.c_ubyte * (4 * W * H))()
+    gl("glReadPixels", None, [I, I, I, I, U, U, P])(0, 0, W, H, 0x1908, 0x1401, data)
+    error = sum(ImageStat.Stat(Image.frombytes("RGBA", (W, H), bytes(data))).mean[:3]) / 3
+    assert error < 0.10, (api, "off-axis sky filtering", error)
+    metrics[api]["sky_orbit_gradient_error_x64"] = error
+    gl("glUseProgram", None, [U])(program)
+    gl("glDeleteProgram", None, [U])(probe)
+    gl("glDeleteShader", None, [U])(sky_fragment)
+
+
     # Compare the same catalogue rays with only the independent alpha guide
     # toggled. Do not depend on a particular line colour or exposure.
     assert location("hide_figures") >= 0

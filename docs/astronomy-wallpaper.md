@@ -807,6 +807,12 @@ and its cloud and night layers without opening the lunar maps. Revealing the
 Moon starts its load and checks its configured path. Covering a view again
 preserves its pending requests and loaded textures.
 
+JWM links dedicated Earth and Moon shaders when those bodies first become
+visible. Both use the same source as the catalogue shader. Fixing the body
+and camera mode at compile time lets the driver remove other planets and
+deep-sky volumes. If the driver rejects a variant, that body uses the
+catalogue shader for the rest of the renderer's lifetime.
+
 JWM checks each visible part of a shared canvas when deciding whether
 sky rotation needs animation frames. For example, if a magnified globe
 fills the middle screen and apps cover both outer screens, the hidden sky
@@ -821,6 +827,12 @@ Changes in UTC light, camera position or rendering detail refresh the
 affected view. Overlapping views repaint in drawing order wherever the
 lower view could have changed the upper one. Changes to the layout,
 visibility, textures or cache precision rebuild the visible regions.
+
+With a stationary sky, native Earth and Moon updates can also reuse the
+background within one display. The repair rectangle includes both the old
+and new globe sizes, air glow, terrain and edge smoothing. A moving sky
+or a transition from the lower-resolution interaction grid refreshes the
+whole visible clip. The optimization requires a reusable frame cache.
 
 Transparent bars see the actual globe. Bars using sampled-wallpaper fallback
 continue to show their static sample. Frosted bars invalidate their blur cache
@@ -863,6 +875,10 @@ A background worker packs its density in red, eastward and southward
 differences in green and blue, and inverse Black Marble intensity in
 alpha. The 2048×1024 RGBA texture still uses 8 MiB before mipmaps.
 A single lookup returns density and tilt at the same level of detail.
+When the projected layer separation is too small to resolve, adjacent
+cloud layers share the central sample. Magnified regions use the base level
+directly only where both projected axes fit within a texel. Other areas
+retain the full gradient-based mip filter, including the poles.
 The shader uses this same texture for the cloud volume, shadows
 within the clouds, ground shadows and lights on the night side. Each optional
 map can load without the other. If both are missing, the globe retains its

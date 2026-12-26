@@ -8,10 +8,19 @@ uniform vec3 sun_direction;
 // Normals, texture differentials, sunlight and reflections share this basis.
 uniform mat3 view_to_body;
 uniform sampler2D earth_map;
+// Globe draws never enter the catalogue or volume transitions. Constant
+// inputs let the same source eliminate those branches before rasterization.
+#ifdef JWM_GLOBE
+const int celestial_body = JWM_GLOBE;
+const bool moon_material = celestial_body == 10;
+const int panorama_enabled = 1;
+#else
 uniform bool moon_material;
 // Zero retains legacy Earth/Moon shader probes; production uploads catalogue
 // ID + 1. A missing optional planet map uses a labelled material, never Earth.
 uniform int celestial_body;
+uniform int panorama_enabled;
+#endif
 uniform bool surface_mapped;
 // Session zoom controls only a restrained, filtered material grain. Actual
 // continents, maria and craters always come from the selected NASA colour map.
@@ -23,8 +32,7 @@ uniform bool sky_enabled;
 // (cos, sin), or (0, 0) for the exact original stationary framing.
 uniform vec2 sky_rotation;
 // Full camera-to-panorama frame and vertical field of view (degrees).
-// A zero flag retains the historical shader controls for regression probes.
-uniform int panorama_enabled;
+// The catalogue program also supports legacy non-panoramic regression views.
 uniform mat3 panorama_view;
 uniform float panorama_fov;
 out vec4 frag_color;
@@ -231,8 +239,15 @@ vec3 earth_sky(vec3 background, vec2 p, float radius2) {
 }
 
 vec3 earth_clouds(vec3 q, vec3 dx, vec3 dy) {
-    vec3 layers = textureGrad(cloud_map,earth_uv(q),
-        equirect_gradient(q,dx),equirect_gradient(q,dy)).rgb;
+    // On the 2:1 map both UV axes have the same angular texel pitch.
+    // The spherical projection stretches a differential by at most
+    // 1/cos(latitude). If even that bound is subtexel, the correct mip
+    // is zero. Keep analytic gradients for minification and polar rays.
+    vec2 uv = earth_uv(q);
+    float footprint2 = max(dot(dx,dx),dot(dy,dy));
+    vec3 layers = footprint2 < dot(q.xz,q.xz)*(CLOUD_TEXEL*CLOUD_TEXEL)
+        ? textureLod(cloud_map,uv,0.0).rgb
+        : textureGrad(cloud_map,uv,equirect_gradient(q,dx),equirect_gradient(q,dy)).rgb;
     return cloud_material(layers);
 }
 
@@ -290,22 +305,30 @@ void lunar_intersection(vec2 p, float r2, float edge, inout vec3 n, inout float 
     // The entire section spans just these two body-space vectors.
     vec3 radial = earth_normal(vec3(axis, 0.0));
     float inner = r2 - 0.5 * edge;
-    // Squared radius at height code 0 is > 0.987. Inside that bound
-    // the entire footprint is opaque, but overlapping ridges still
-    // require the first crossing for the displaced surface coordinates.
     float outer = r2 + 0.5 * edge;
-    bool opaque = outer <= 0.987;
+    // Filtering preserves the code range 0..254. Apply the same fade as
+    // the displaced surface, with a quarter code of rounding margin.
+    float valley = 1.0 - (128.25 / 255.0) * scale;
+    float highest = 1.0 + (126.25 / 255.0) * scale;
+    float bound = highest * highest;
+    if (inner >= bound) {
+        coverage = 0.0;
+        return;
+    }
+    // A fully opaque footprint still needs its first ridge crossing,
+    // but samples below the centre radius cannot affect coverage.
+    bool opaque = outer <= valley * valley;
     float stop_at = opaque ? r2 : outer;
     // Coarsen the section as the disc shrinks. The z = 0 tangent
     // remains a sample at every scale, including reduced motion grids.
     float density = mix(32.0, 160.0, smoothstep(144.0, 800.0, pixel_radius));
-    float start = ceil(density * sqrt(max(0.0, 1.0 - inner / MOON_MAX_R2)));
+    float start = ceil(density * sqrt(max(0.0, 1.0 - (opaque ? r2 : inner) / bound)));
     float peak = 0.0, previous = 0.0, previous_radius = 1.0;
     float hit_z = 0.0, hit_radius = 1.0;
     for (int i = 0; i < 72; ++i) {
         float z = (start - float(i)) / density;
         float xy2 = 1.0 - z * z;
-        if (z < 0.0 && xy2 * MOON_MAX_R2 <= max(peak, inner)) break;
+        if (z < 0.0 && xy2 * bound <= max(peak, inner)) break;
         float height = lunar_height(radial * sqrt(xy2) + view_to_body[2] * z, lod);
         float radius = lunar_radius(height, scale);
         float projected = xy2 * radius * radius;
@@ -344,8 +367,10 @@ float lunar_visibility(vec3 n, vec3 sun, float mu, float height, float step_angl
     // Widen the penumbra at close range by up to one height code.
     float upper = 0.022 + min(0.028, MOON_HEIGHT_SCALE / (255.0 * step_angle));
     for (int i = 0; i < 5; ++i) {
-        // Even the highest possible ridge is below the ray from here on.
-        if ((1.0 - height) * MOON_HEIGHT_SCALE <= distance * (solar_slope + 0.5 * distance + 0.002)
+        // Once a ridge enters the penumbra even a taller distant peak
+        // must beat its apparent slope to change the shadow.
+        float below = max(solar_slope + 0.002, horizon);
+        if ((254.25 / 255.0 - height) * MOON_HEIGHT_SCALE <= distance * (below + 0.5 * distance)
             || horizon >= solar_slope + upper) break;
         vec3 q = normalize(n + tangent * distance);
         float h = textureLod(earth_map, earth_uv(q), lod + 0.42 * float(i)).a;
@@ -410,7 +435,7 @@ void main() {
         vec2 pos = (gl_FragCoord.xy-motion_rect.xy)*motion_grid/motion_rect.zw;
         pos = clamp(pos,vec2(0.5),motion_grid-0.5);
         vec3 rgb = textureLod(earth_map,pos/vec2(textureSize(earth_map,0)),0.0).rgb;
-        if (cosmic_focus_target > 0 && nebula_blend > 0.0 && deep_sky_mapped) {
+        if (celestial_body == 11 && cosmic_focus_target > 0 && nebula_blend > 0.0 && deep_sky_mapped) {
             int i = cosmic_focus_target-1;
             float height = DEEP_SKY_CREDIT_RECT[i].w*float(textureSize(deep_sky_map,0).y);
             if (pixel.y >= 12.0 && pixel.y <= height+12.0) {
