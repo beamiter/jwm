@@ -18,19 +18,29 @@ vec3 earth_night_emission(float inverse_lights, float sun_cos, float view_cos) {
     return tint * min(1.0, light * 1.48) * darkness * smoothstep(0.0,0.32,view_cos);
 }
 
-float solar_optics_hash(vec3 p) {
-    p=fract(p*0.1031);
-    p+=dot(p,p.yzx+33.33);
-    return fract((p.x+p.y)*p.z);
+// Evaluate four neighbouring lattice corners in parallel. Integer seeds
+// keep high-frequency cells fixed even when a GPU fuses floating-point
+// arithmetic differently. Only the high 16 bits become colour values.
+vec4 solar_lattice(uvec4 v) {
+    v=(v^(v>>16u))*2246822519u;
+    v=(v^(v>>13u))*3266489917u;
+    return vec4(v>>16u)*(1.0/65535.0);
 }
 
-float solar_optics_noise(vec3 p) {
-    vec3 i=floor(p),f=fract(p);
-    f=f*f*f*(f*(f*6.0-15.0)+10.0);
-    return mix(mix(mix(solar_optics_hash(i),solar_optics_hash(i+vec3(1,0,0)),f.x),
-                   mix(solar_optics_hash(i+vec3(0,1,0)),solar_optics_hash(i+vec3(1,1,0)),f.x),f.y),
-               mix(mix(solar_optics_hash(i+vec3(0,0,1)),solar_optics_hash(i+vec3(1,0,1)),f.x),
-                   mix(solar_optics_hash(i+vec3(0,1,1)),solar_optics_hash(i+vec3(1,1,1)),f.x),f.y),f.z);
+float solar_filtered_noise(vec3 p,float width) {
+    const uvec3 scale=uvec3(1597334677u,3812015801u,2798796415u);
+    vec3 cell=floor(p);
+    uvec3 i=uvec3(ivec3(cell))*scale;
+    uvec4 seeds=(i.x+i.y+i.z)+uvec4(0u,scale.x,scale.y,scale.x+scale.y);
+    vec3 f=clamp(p-cell,0.0,1.0);
+    vec3 s=f*f*f*(f*(f*6.0-15.0)+10.0);
+    // As the footprint approaches a cell, blend toward linear rather
+    // than sampling the steep centre of a quintic. The quadratic weight
+    // approximates the leading correction of a symmetric pixel filter.
+    f=mix(s,f,min(1.0,width*width*0.75));
+    vec4 z=mix(solar_lattice(seeds),solar_lattice(seeds+scale.z),f.z);
+    vec2 y=mix(z.xy,z.zw,f.y);
+    return mix(y.x,y.y,f.x)-0.5;
 }
 
 float solar_optics_detail(float footprint,float frequency) {
@@ -45,25 +55,25 @@ float solar_granulation(vec3 body_normal,float footprint,bool scientific) {
     if(coarse<=0.001)return 1.0;
     vec3 n=body_normal;
     vec3 q=n-dot(n,vec3(2.0/3.0));
-    float broad=solar_optics_noise(n*17.0+vec3(8.1,13.2,4.7))-0.5;
+    float broad=solar_filtered_noise(n*17.0+vec3(8.1,13.2,4.7),footprint*17.0);
     float detail=0.25*broad*coarse;
     float weight=solar_optics_detail(footprint,58.0);
     if(weight>0.001){
-        float flow=solar_optics_noise(q*58.0+vec3(2.7,31.4,7.1))-0.5;
+        float flow=solar_filtered_noise(q*58.0+vec3(2.7,31.4,7.1),footprint*58.0);
         detail+=0.36*weight*flow;
         weight=solar_optics_detail(footprint,168.0);
         if(weight>0.001){
             // Warp the small-scale pattern along the larger convective field.
             vec3 warp=vec3(flow,-broad,flow+broad);
-            float cells=solar_optics_noise(n*139.0+warp)-0.5;
+            float cells=solar_filtered_noise(n*139.0+warp,footprint*168.0);
             float lanes=smoothstep(0.01,0.22,abs(cells))-0.65;
             detail+=weight*(0.49*cells+0.23*lanes*solar_optics_detail(footprint,350.0));
             weight=solar_optics_detail(footprint,490.0);
             if(weight>0.001)
-                detail+=0.60*weight*(solar_optics_noise(q*460.0+warp)-0.5);
+                detail+=0.60*weight*solar_filtered_noise(q*460.0+warp,footprint*490.0);
             weight=solar_optics_detail(footprint,1080.0);
             if(weight>0.001)
-                detail+=0.35*weight*(solar_optics_noise(n*1030.0+warp)-0.5);
+                detail+=0.35*weight*solar_filtered_noise(n*1030.0+warp,footprint*1080.0);
         }
     }
     return clamp(1.0+detail*(scientific?1.05:1.32),0.46,1.54);
@@ -92,6 +102,16 @@ vec3 solar_glow_tint(bool scientific) {
 vec3 solar_glow_profile(float core,float shoulder,float tail,bool scientific) {
     float lobe=0.14*exp(-core)+0.115*exp(-shoulder)+0.038*exp(-tail);
     return solar_glow_tint(scientific)*lobe;
+}
+
+vec3 solar_lens_glow(float edge_angle,float source_angle,float angular_pixel,bool scientific) {
+    float extent=min(0.10,source_angle*1.8);
+    if(edge_angle>=extent)return vec3(0.0);
+    float narrow=max(min(source_angle*0.09,0.012),max(angular_pixel*0.5,0.0002));
+    float broad=max(min(source_angle*0.32,0.034),max(angular_pixel*0.8,0.0004));
+    float support=1.0-smoothstep(extent*0.70,extent,edge_angle);
+    return solar_glow_profile(3.0*edge_angle/narrow,edge_angle/narrow,
+                              edge_angle/broad,scientific)*support;
 }
 
 float solar_corona_column(float z,float impact) {
@@ -143,13 +163,7 @@ vec3 solar_imaging_glow(vec3 origin,vec3 ray,vec3 sun_center,float sun_radius,
     if(impact2<sun_radius*sun_radius || impact2>bound*bound)return vec3(0.0);
     float source_angle=asin(clamp(sun_radius/max(distance,sun_radius),0.0,0.999));
     float edge_angle=max(0.0,atan(sqrt(impact2),along)-source_angle);
-    float extent=min(0.10,source_angle*1.8);
-    if(edge_angle>=extent)return vec3(0.0);
-    float narrow=max(min(source_angle*0.09,0.012),max(angular_pixel*0.5,0.0002));
-    float broad=max(min(source_angle*0.32,0.034),max(angular_pixel*0.8,0.0004));
-    float support=1.0-smoothstep(extent*0.70,extent,edge_angle);
-    return solar_glow_profile(3.0*edge_angle/narrow,edge_angle/narrow,
-                              edge_angle/broad,scientific)*support;
+    return solar_lens_glow(edge_angle,source_angle,angular_pixel,scientific);
 }
 
 vec3 solar_ring_zones(float r,float radial_footprint) {
@@ -172,11 +186,12 @@ float solar_optics_bands(float r,float cells,float footprint) {
     float weight=1.0-smoothstep(0.25,1.05,footprint*cells);
     if(weight<=0.0)return 0.0;
     float x=r*cells;
-    uvec2 bin=uvec2(uint(x))+uvec2(0,1);
+    float cell=floor(x);
+    uvec2 bin=uvec2(uint(cell))+uvec2(0,1);
     bin=bin*1664525u+1013904223u;
     bin=(bin^(bin>>16u))*2246822519u;
     vec2 value=vec2(bin>>16u)/32768.0-1.0;
-    return weight*mix(value.x,value.y,smoothstep(0.12,0.88,fract(x)));
+    return weight*mix(value.x,value.y,smoothstep(0.12,0.88,x-cell));
 }
 
 // Linear ice colour and normal optical depth. Keep scattering and shadow

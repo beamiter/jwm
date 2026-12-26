@@ -46,7 +46,7 @@ vec3 planet_neutral_albedo(int body) {
 float planet_cloud_noise(vec3 p, float cells_per_pixel) {
     if (cells_per_pixel >= 0.95) return 0.0;
     float weight = 1.0 - smoothstep(0.25, 0.95, cells_per_pixel);
-    return weight * (solar_optics_noise(p) - 0.5);
+    return weight * solar_filtered_noise(p, cells_per_pixel);
 }
 
 vec3 planet_cloud_albedo(int body, vec3 n, float footprint, vec3 neutral) {
@@ -229,13 +229,16 @@ vec3 planet_shade(int body, vec3 normal, vec3 light, float view_cos, vec3 albedo
     return pow(max(linear,vec3(0.0)),vec3(1.0/2.2));
 }
 
-// The orthographic viewer has no perspective depth. Its caller masks the
-// disc; this is a local display glow, not coronal photometry.
-vec3 planet_solar_glow(float radius2, bool scientific) {
-    float altitude = max(0.0,sqrt(radius2)-1.0);
-    if(altitude>1.8)return vec3(0.0);
-    vec3 lobe=solar_glow_profile(altitude*42.0,altitude*12.0,altitude*4.5,scientific);
-    return pow(solar_optics_tone(lobe*(1.0-smoothstep(1.3,1.8,altitude))),vec3(1.0/2.2));
+// Use the Solar System viewer's nominal lens for the display glow.
+// The disc geometry and coverage remain orthographic. Lower the sky
+// exposure for this bright source before combining it with the glow.
+vec3 planet_solar_sky(vec3 sky,float radius2,float radius_pixels,vec2 size,bool scientific) {
+    float pitch=1.0/(1.5*max(min(size.x,size.y),1.0));
+    float angle=atan(radius_pixels*pitch);
+    float limb=max(0.0,atan(sqrt(radius2)*radius_pixels*pitch)-angle);
+    vec3 glow=solar_lens_glow(limb,angle,pitch,scientific);
+    vec3 linear=0.24*pow(max(sky,vec3(0.0)),vec3(2.2))+glow;
+    return pow(solar_optics_tone(linear),vec3(1.0/2.2));
 }
 
 vec3 planet_halo(int body, vec3 limb, vec3 light, float radius2) {

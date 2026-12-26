@@ -347,9 +347,12 @@ filtered scales of the same pixels to restore local contrast.
 The near-white solar photosphere uses limb darkening and pixel-filtered
 analytic granulation, following the qualitative features described by
 [NASA's solar-physics reference](https://solarscience.msfc.nasa.gov/surface.shtml).
-Granules are generic display structure, not observed solar pixels; no current
-sunspots or activity regions are generated. The pale outer glow has a separate
-enhanced exposure. In visible light the real corona is normally overwhelmed by
+Granules follow the rotating solar surface. The renderer smooths them as
+their projected size approaches a pixel. They are illustrative and encode
+no observed sunspots or active regions. Both views use the same angular
+profile for the pale outer glow. The globe viewer lowers the sky exposure
+around the Sun and combines sky and glow in linear light.
+In visible light the real corona is normally overwhelmed by
 the photosphere, as described in [NASA's Sun facts](https://science.nasa.gov/sun/facts/).
 The glow therefore does not represent calibrated coronal radiance or a plasma
 and magnetic-field simulation.

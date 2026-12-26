@@ -458,6 +458,39 @@ for es in (False,True):
  catalogue_metrics['oblate_outline_probes']=outline_probes
  catalogue_metrics['planet_maps']=inputs
  if H>=240 and W>=H:
+  # Test the actual tone-mapped surface while moving the camera. Render
+  # the same patch at 4x resolution to estimate pixel integration error.
+  origin=gl('glUniform2f',None,[I,F,F])
+  def surface_patch(x,y,w,h,dx,dy):
+   pixels=(C.c_ubyte*(w*h*4))()
+   gl('glScissor',None,[I,I,I,I])(x,y,w,h)
+   origin(loc(prog,b'canvas_origin'),dx,dy)
+   gl('glDrawArrays',None,[U,I,I])(4,0,3)
+   gl('glReadPixels',None,[I,I,I,I,U,U,P])(x,y,w,h,0x1908,0x1401,pixels)
+   return Image.frombytes('RGBA',(w,h),bytes(pixels)).getchannel('G')
+  def solar_patch(radius,scale,shift=0):
+   unif1f(loc(prog,b'sphere_radius'),radius*scale)
+   width=48*scale
+   x,y=(W-width)//2,(H-width)//2
+   return surface_patch(x,y,width,width,x+(width-W)/2+shift,y+(width-H)/2)
+  catalogue_image(0,sky=False)
+  gl('glEnable',None,[U])(0x0C11)
+  for radius in (540,1080):
+   native=solar_patch(radius,1)
+   integrated=solar_patch(radius,4).resize(native.size,Image.Resampling.BOX)
+   error=ImageStat.Stat(ImageChops.difference(native,integrated)).mean[0]
+   contrast=ImageStat.Stat(native).stddev[0]
+   previous=native
+   peak=0
+   for step in range(1,9):
+    patch=solar_patch(radius,1,step/8)
+    peak=max(peak,ImageChops.difference(patch,previous).getextrema()[1])
+    previous=patch
+   assert contrast>3 and error<(2 if radius==540 else .9) and peak<11,('solar granulation',radius,contrast,error,peak)
+   catalogue_metrics.setdefault('solar_granulation',{})[radius]=dict(stddev=contrast,mean_error_4x4=error,peak_step=peak)
+  gl('glDisable',None,[U])(0x0C11)
+  origin(loc(prog,b'canvas_origin'),0,0)
+  assert gl('glGetError',U,[])()==0,'GL error rendering solar granulation'
   # A hard edge jumped from dark sky to nearly white in one eighth step.
   # Check a grazing ring tip, then the part emerging behind the planet.
   def ring_step_peak(latitude,x,y,w,h):
@@ -465,16 +498,10 @@ for es in (False,True):
    x0,y0=round(W/2+x*ring_radius),round(H/2+y*ring_radius)
    width,height=round(w*ring_radius),round(h*ring_radius)
    gl('glEnable',None,[U])(0x0C11)
-   gl('glScissor',None,[I,I,I,I])(x0,y0,width,height)
-   origin=gl('glUniform2f',None,[I,F,F])
-   pixels=(C.c_ubyte*(width*height*4))()
    previous=None
    peak=0
    for step in range(9):
-    origin(loc(prog,b'canvas_origin'),0,step/8)
-    gl('glDrawArrays',None,[U,I,I])(4,0,3)
-    gl('glReadPixels',None,[I,I,I,I,U,U,P])(x0,y0,width,height,0x1908,0x1401,pixels)
-    patch=Image.frombytes('RGBA',(width,height),bytes(pixels)).getchannel('G')
+    patch=surface_patch(x0,y0,width,height,0,step/8)
     if previous is not None:peak=max(peak,ImageChops.difference(patch,previous).getextrema()[1])
     previous=patch
    gl('glDisable',None,[U])(0x0C11)
