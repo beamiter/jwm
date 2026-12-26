@@ -288,6 +288,8 @@ pub struct FeatureStates {
     /// `ListKind::WindowSwitcher` panel is up — the shared close and
     /// hand-over paths clear it.
     pub window_switcher_mods: crate::backend::common_define::Mods,
+    /// Exact application identity and short label held for one Alt+Tab gesture.
+    pub(crate) switcher_app: Option<switcher::SwitcherApp>,
     /// The compositor was started only to render the current built-in system
     /// UI. Closing the panel (or unlocking) returns to non-composited mode.
     pub system_ui_temporary_compositor: bool,

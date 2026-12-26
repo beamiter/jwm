@@ -53,6 +53,9 @@ pub(super) fn raster(grid: CalendarGrid, clock: &str, desc: &str, scale: f32) ->
     let Some(mut surface) = Surface::new(grid.width, grid.height(), desc, scale) else {
         return Bitmap::default();
     };
+    if let Some(year) = grid.year {
+        return year_raster(grid, year, surface);
+    }
     let ui = ui_theme::palette();
     let primary = ui.item_ink;
     let secondary = ui.hint_ink;
@@ -66,8 +69,15 @@ pub(super) fn raster(grid: CalendarGrid, clock: &str, desc: &str, scale: f32) ->
         .selected
         .format(if compact { "%b %Y" } else { "%B %Y" })
         .to_string();
-    let heading = surface.label(&title, px * 1.34, grid.heading_width(), ui.panel_title_ink);
+    let heading = surface.label(
+        &title,
+        px * 1.34,
+        grid.heading_width() - 26.,
+        ui.panel_title_ink,
+    );
+    let icon_x = heading.1 as f32 / scale + 4.;
     surface.put(heading, 0., pitch * 0.37);
+    surface.put(icons::raster('A', secondary, scale), icon_x, pitch * 0.37);
     let time = clock
         .rsplit_once('•')
         .map_or(clock, |(_, time)| time.trim());
@@ -168,6 +178,140 @@ pub(super) fn raster(grid: CalendarGrid, clock: &str, desc: &str, scale: f32) ->
     surface.image
 }
 
+/// Reuse day glyphs across months. The actual dates share cell geometry
+/// with hit testing, including the short first and final weeks.
+fn year_raster(
+    grid: CalendarGrid,
+    year: super::panel::calendar::YearGrid,
+    mut surface: Surface<'_>,
+) -> Bitmap {
+    use CalendarAction::*;
+    let ui = ui_theme::palette();
+    let ink = ui.item_ink;
+    let muted = ui.hint_ink;
+    let accent = ui
+        .semantic_tokens()
+        .accent
+        .map(|channel| (channel * 255.).round() as u8);
+    let nav = year.nav();
+    let [x, _, width, _] = nav[0].1;
+    let start = x + width + 10.;
+    let limit = nav[1].1[0] - start - 5.;
+    let center = year.header * 0.5;
+    let px = grid.px.clamp(13., 22.);
+    let label = surface.label(
+        &grid.selected.year().to_string(),
+        (px * 1.45).min(year.header * 0.75),
+        limit,
+        ui.panel_title_ink,
+    );
+    let end = start + label.1 as f32 / surface.scale + 18.;
+    surface.put(label, start, center);
+    let room = nav[1].1[0] - end - 12.;
+    if room > 158. {
+        let caption = if let Some(anchor) = grid.anchor {
+            let (a, b) = (anchor.min(grid.selected), anchor.max(grid.selected));
+            format!(
+                "{}   ·   {}",
+                range_label(a, b, room < 330.),
+                count((b - a).num_days() + 1, "day")
+            )
+        } else {
+            grid.selected.format("%A, %B %-d").to_string()
+        };
+        surface.put(
+            surface.label(&caption, (px * 0.87).round(), room, muted),
+            end,
+            center,
+        );
+    }
+    for (action, [x, y, w, h]) in nav {
+        let label = match action {
+            Year(delta) => icons::raster(if delta < 0 { '‹' } else { '›' }, ink, surface.scale),
+            Back => surface.label("Back", (px * 0.86).max(14.), w - 3., ink),
+            _ => surface.label("Today", (px * 0.86).max(14.), w - 3., ink),
+        };
+        surface.centered(label, x + w * 0.5, y + h * 0.5);
+    }
+    let [dx, dy] = year.day_size;
+    let day_px = (dy * 0.85).min(dx * 0.65).clamp(13., 18.).floor();
+    let digits = if year.numbers {
+        (1..=31)
+            .map(|day| surface.label(&day.to_string(), day_px, dx - 1., ink))
+            .collect::<Vec<_>>()
+    } else {
+        vec![]
+    };
+    let weekdays = if year.numbers {
+        ["M", "T", "W", "T", "F", "S", "S"]
+            .map(|day| surface.label(day, (day_px - 2.).max(11.), dx - 1., muted))
+            .to_vec()
+    } else {
+        vec![]
+    };
+    for (first, tile) in year.months(grid.selected.year()) {
+        let [x, y, w, h] = tile;
+        let short = w < 158.;
+        let name = first.format(if short { "%b" } else { "%B" }).to_string();
+        let title_px = (year.title_height * 0.62).clamp(14., 20.);
+        let mark = surface.label(&name, title_px, w - 8., ui.panel_title_ink);
+        let cy = y + year.title_height / 2. + 1.;
+        let marked = first.month() == grid.selected.month();
+        if short {
+            surface.centered(mark, x + w * 0.5, cy);
+        } else {
+            surface.put(mark, x + (w - 7. * dx) * 0.5 + 4., cy);
+            let number = surface.label(
+                &format!("{:02}", first.month()),
+                (title_px * 0.76).max(12.),
+                36.,
+                muted,
+            );
+            let left = x + w - (w - 7. * dx) * 0.5 - number.1 as f32 / surface.scale - 4.;
+            surface.put(number, left, cy);
+        }
+        if year.numbers {
+            for (i, glyph) in weekdays.iter().enumerate() {
+                let [x, y, ..] = year.cell(tile, i as u32);
+                surface.centered(glyph.clone(), x + dx / 2., y - dy / 2.);
+            }
+        }
+        if dy < 4. {
+            let days = year.days(first, tile).count();
+            let label = surface.label(&format!("{days} days"), 12., w - 6., muted);
+            surface.centered(label, x + w / 2., y + (h + year.title_height) * 0.5);
+            continue;
+        }
+        for (date, [x, y, ..]) in year.days(first, tile) {
+            let (cx, cy) = (x + dx * 0.5, y + dy * 0.5);
+            if year.numbers {
+                surface.centered(digits[date.day0() as usize].clone(), cx, cy);
+            } else {
+                let endpoint = date == grid.selected || Some(date) == grid.anchor;
+                let highlighted = grid.in_range(date) || date == grid.today || endpoint;
+                let size = dx.min(dy);
+                let d = if endpoint {
+                    size * 0.93
+                } else if highlighted {
+                    size * 0.77
+                } else {
+                    (size * 0.48).max(2.)
+                };
+                let alpha = if highlighted {
+                    255
+                } else if marked {
+                    178
+                } else {
+                    117
+                };
+                let mut color = if highlighted { accent } else { ink };
+                color[3] = alpha;
+                surface.dot([cx, cy], d, color);
+            }
+        }
+    }
+    surface.image
+}
 #[cfg(test)]
 mod tests {
     use super::*;

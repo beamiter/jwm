@@ -35,7 +35,28 @@ pub struct CalendarView {
     pub today: NaiveDate,
 }
 
+/// The annual picker holds its own copy until the user opens a month.
+/// Visiting today in the draft must not discard the original preferred day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YearOverview {
+    pub(crate) cursor: CalendarView,
+    pub(crate) preferred_day: u32,
+    pub(crate) columns: i32,
+}
+
+impl YearOverview {
+    pub(crate) fn reset(&mut self) {
+        self.cursor.reset();
+        self.preferred_day = self.cursor.today.day();
+    }
+}
+
 impl CalendarView {
+    pub(crate) fn date(&self, preferred_day: u32) -> Option<NaiveDate> {
+        let day = preferred_day.min(days_in_month(self.year, self.month));
+        NaiveDate::from_ymd_opt(self.year, self.month, day)
+    }
+
     #[must_use]
     pub fn new(today: NaiveDate) -> Self {
         Self {

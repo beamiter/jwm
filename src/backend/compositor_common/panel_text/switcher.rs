@@ -176,6 +176,8 @@ pub(super) fn raster(
         } else {
             "Fill the left side"
         }
+    } else if let Some(app) = &switcher.isolated_app {
+        application_label(app)
     } else if switcher.application_only {
         "App Windows"
     } else {
@@ -210,6 +212,27 @@ pub(super) fn raster(
             Align::Left,
         );
     }
+    if let Some(rect) = geo.app_filter {
+        let size = secondary.min(rect[3] * 0.66);
+        let fits = |s: &&str| {
+            compositor_font::measure_ui_text_width(s, font, size) as f32 <= rect[2] - 12.
+        };
+        let labels = match (switcher.isolated_app.is_some(), switcher.app_shortcut) {
+            (false, true) => ["F2 · Only this app", "F2 · This app", "F2 App", "F2"],
+            (false, false) => ["Only this app", "This app", "App", "App"],
+            (true, true) => ["F2 · Show all", "F2 · All", "F2 All", "F2"],
+            (true, false) => ["Show all windows", "Show all", "All", "All"],
+        };
+        label(
+            &mut surface,
+            labels.into_iter().find(fits).unwrap_or(labels[3]),
+            size,
+            rect,
+            origin,
+            ui.item_ink,
+            Align::Center,
+        );
+    }
     let total = overlay
         .scroll
         .map_or(switcher.cards.len(), |scroll| scroll.total);
@@ -239,9 +262,15 @@ pub(super) fn raster(
     let release = switcher.release.trim();
     let hint = if switcher.cards.is_empty() {
         let top = geo.header[1] + geo.header[3];
+        let scope = switcher
+            .isolated_app
+            .as_deref()
+            .map(|app| format!("No matches in {}", application_label(app)));
         label(
             &mut surface,
-            overlay.items.first().map_or("", |item| item.trim()),
+            scope
+                .as_deref()
+                .unwrap_or_else(|| overlay.items.first().map_or("", |item| item.trim())),
             px,
             [geo.footer[0], top, geo.footer[2], geo.footer[1] - top],
             origin,
@@ -443,6 +472,9 @@ mod tests {
                         minimized: true,
                     },
                 ],
+                app_filter: false,
+                app_shortcut: false,
+                isolated_app: None,
                 search_total: None,
                 clear_shortcut: false,
                 application_only: false,

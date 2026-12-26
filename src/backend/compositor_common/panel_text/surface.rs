@@ -63,6 +63,23 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// Antialias small circular markers (including subpixel radii) on
+    /// unoccupied parts of the transparent label sheet.
+    pub(super) fn dot(&mut self, center: [f32; 2], diameter: f32, ink: [u8; 4]) {
+        let [cx, cy] = center.map(|c| c * self.scale);
+        let r = diameter * self.scale * 0.5;
+        let (pixels, width, height) = &mut self.image;
+        for y in ((cy - r).floor() as u32)..((cy + r).ceil() as u32).min(*height) {
+            for x in ((cx - r).floor() as u32)..((cx + r).ceil() as u32).min(*width) {
+                let distance = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+                let coverage = (r + 0.5 - distance).clamp(0., 1.);
+                let at = ((y * *width + x) * 4) as usize;
+                pixels[at..at + 3].copy_from_slice(&ink[..3]);
+                pixels[at + 3] = (ink[3] as f32 * coverage).round() as u8;
+            }
+        }
+    }
+
     pub(super) fn rounded_label(
         &mut self,
         [x, y, w, h]: [f32; 4],

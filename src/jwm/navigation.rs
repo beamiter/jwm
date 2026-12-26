@@ -566,6 +566,12 @@ impl Jwm {
         // Already open: a re-trigger (key repeat, or an IPC call) steps the
         // list instead of rebuilding it.
         if self.features.system_ui.is_window_switcher() {
+            // An IPC step must not move the app under a held filter button.
+            if self.features.system_ui_button_down
+                == Some(crate::backend::api::SystemUiButton::SwitcherApp)
+            {
+                return Ok(());
+            }
             self.features
                 .system_ui
                 .move_selection(direction.signum() as isize);
@@ -685,10 +691,12 @@ impl Jwm {
         let capacity = crate::backend::compositor_common::switcher_cards::capacity(
             viewport.width as f32 / scale,
         );
+        self.features.switcher_app = None;
         self.features.system_ui = crate::jwm::features::SystemUiState::switcher_with_icons(
             ListKind::SwitcherCards {
                 application_only,
                 capacity,
+                editing: false,
                 decision: None,
             },
             rows,

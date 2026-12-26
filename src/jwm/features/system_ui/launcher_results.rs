@@ -5,7 +5,7 @@ use super::{
     ControlKind, LaunchEntry, LauncherControl, LauncherReturn, LauncherRow, OverlayParts,
     SystemUiState,
 };
-use crate::backend::api::{ClockAnswer, LauncherScope, PickerDetail};
+use crate::backend::api::{CalculatorVisual, LauncherScope, PickerDetail};
 use crate::jwm::features::launcher::{AgentEntry, CalculationDetails};
 use crate::jwm::features::launcher::{QueryMode, format_conversion, format_result};
 use std::os::unix::fs::PermissionsExt;
@@ -17,7 +17,7 @@ pub enum LauncherInline {
         result: String,
         unit: Option<&'static str>,
         weekday: Option<chrono::Weekday>,
-        clock: Option<Box<ClockAnswer>>,
+        visual: Option<Box<CalculatorVisual>>,
         detail: Option<Box<PickerDetail>>,
     },
     CalculatorHint(&'static str),
@@ -53,8 +53,11 @@ impl LauncherInline {
             }),
             result,
             unit,
-            clock: match mode {
-                QueryMode::WorldTime(answer) => Some(Box::new(answer.clone())),
+            visual: match mode {
+                QueryMode::WorldTime(answer) => {
+                    Some(Box::new(CalculatorVisual::Clock(answer.clone())))
+                }
+                QueryMode::Contrast(answer) => Some(Box::new(CalculatorVisual::Contrast(*answer))),
                 _ => None,
             },
             weekday: match mode {
@@ -65,6 +68,7 @@ impl LauncherInline {
         match mode {
             QueryMode::Answer(value) => Some(calculation(format_result(*value), None)),
             QueryMode::Date(date) => Some(calculation(date.to_string(), None)),
+            QueryMode::Contrast(answer) => Some(calculation(answer.result(), None)),
             QueryMode::WorldTime(answer) => Some(calculation(
                 format!("{} {}", answer.time.format("%F %H:%M"), answer.offset),
                 None,
@@ -107,13 +111,20 @@ impl LauncherInline {
         let (title, item, hint) = match self {
             Self::Calculation {
                 result,
-                clock: Some(_),
+                visual: Some(visual),
                 ..
-            } => (
-                "World clock",
-                format!("=  {result}"),
-                "Click/Enter  copy time    Esc  close",
-            ),
+            } => match visual.as_ref() {
+                CalculatorVisual::Clock(_) => (
+                    "World clock",
+                    format!("=  {result}"),
+                    "Click/Enter  copy time    Esc  close",
+                ),
+                CalculatorVisual::Contrast(answer) => (
+                    "Color contrast",
+                    format!("{result}  ·  {}", answer.summary()),
+                    "Click/Enter  copy ratio    Esc  close",
+                ),
+            },
             Self::Calculation {
                 result,
                 weekday: Some(weekday),
@@ -142,6 +153,8 @@ impl LauncherInline {
             Self::CalculatorHint(reason) => (
                 if super::super::launcher::time_query_body(query).is_some() {
                     "World clock"
+                } else if super::super::launcher::contrast_query_body(query).is_some() {
+                    "Color contrast"
                 } else {
                     "\u{f1ec}  Calculator"
                 },
@@ -369,16 +382,16 @@ impl SystemUiState {
         launcher_return.take()
     }
 
-    pub(crate) fn launcher_clock(&self) -> Option<ClockAnswer> {
+    pub(crate) fn calculator_visual(&self) -> Option<CalculatorVisual> {
         let Self::Launcher {
-            inline: Some(LauncherInline::Calculation { clock, .. }),
+            inline: Some(LauncherInline::Calculation { visual, .. }),
             restore_targets: None,
             ..
         } = self
         else {
             return None;
         };
-        clock.as_deref().cloned()
+        visual.as_deref().cloned()
     }
 
     /// Details follow the selected typed result without resolving icons or reading files.
@@ -722,12 +735,15 @@ impl SystemUiState {
         let previous = matches.get(*selected).copied();
         let inactive = *selected == usize::MAX;
         let editing = matches!(source, RefreshSource::Edit);
-        // A catalog refresh must never update a clock query between
-        // painting its answer and copying it. Only edits resample "now".
+        // A catalog refresh must not change an illustrated answer between
+        // painting and copying it. Only edits resample the current time.
         if !editing
             && matches!(
                 inline,
-                Some(LauncherInline::Calculation { clock: Some(_), .. })
+                Some(LauncherInline::Calculation {
+                    visual: Some(_),
+                    ..
+                })
             )
         {
             return;

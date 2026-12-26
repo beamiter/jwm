@@ -182,6 +182,47 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
             let pitch = (size * 1.3).round().max(font::ui_line_height(desc, size));
             if matches!(
                 preview.actions[0],
+                Some((crate::backend::api::ClipboardAction::CopyMarked, _))
+            ) {
+                let stride = (size * 1.95).ceil().max(pitch + 6.);
+                let lines = detail.body.lines().count();
+                let count = lines.min((room / stride) as usize);
+                if count > 0
+                    && let Some(mut list) =
+                        super::surface::Surface::new(width, count as f32 * stride, desc, scale)
+                {
+                    let badge = (stride - 8.).min(small + 12.);
+                    for (i, line) in detail.body.lines().take(count).enumerate() {
+                        let y = stride * (i as f32 + 0.5);
+                        let number = if i + 1 == count && count < lines {
+                            "…".into()
+                        } else {
+                            (i + 1).to_string()
+                        };
+                        let marker = list.label(&number, small, badge - 2., ui.item_ink);
+                        let x = 1. + (badge - marker.1 as f32 / scale) * 0.5;
+                        list.rounded_label(
+                            [1., y - badge * 0.5, badge, badge],
+                            badge * 0.5,
+                            ui.hint_ink,
+                            super::picker::KEYCAP_ALPHA,
+                        );
+                        list.over(marker, x, y);
+                        let text = if i + 1 == count && count < lines {
+                            "More selected items"
+                        } else {
+                            line
+                        };
+                        let label =
+                            list.label(text, size * 0.92, width - badge - 16., ui.panel_title_ink);
+                        list.put(label, badge + 12., y);
+                    }
+                    slots[3] = list.image;
+                }
+                return slots;
+            }
+            if matches!(
+                preview.actions[0],
                 Some((crate::backend::api::ClipboardAction::JoinLines, _))
             ) {
                 // The header identifies the original. Spending a second
@@ -237,6 +278,13 @@ pub(super) fn rasterize(overlay: &SystemUiOverlay, viewport: Rect, scale: f32) -
         return slots;
     }
     if overlay.picker == Some(SystemUiPicker::Calculator) {
+        if let Some(crate::backend::api::CalculatorVisual::Contrast(answer)) =
+            &overlay.calculator_visual
+            && let Some(body) =
+                super::contrast::checks(*answer, inner as f32, desc, size, scale, ui)
+        {
+            return [category, caption, Bitmap::default(), body];
+        }
         // Keep one operation per line, including when numbers are long.
         let body = font::fit_ui_text_lines(&detail.body, desc, size, inner);
         let pitch = (size * 1.8).round().max(font::ui_line_height(desc, size));
@@ -366,8 +414,11 @@ impl Detail {
                 let rect = [left, next, width, row_h];
                 next += stride;
                 let key = SystemUiButton::CopyClipboard(preview.id, *action);
-                out.controls[4 + i] =
-                    Some(style.choice_button(rect, false, buttons.interaction(key)));
+                out.controls[4 + i] = Some(style.choice_button(
+                    rect,
+                    *action == crate::backend::api::ClipboardAction::CopyMarked,
+                    buttons.interaction(key),
+                ));
                 out.positions[1 + i] = Some((left, rect[1]));
                 Some((rect, *action))
             });

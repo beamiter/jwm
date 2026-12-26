@@ -11007,8 +11007,14 @@ fn wayland_notice_actions_keep_list_texture_at_fractional_scale() {
 /// Verify the full month texture and the submitted action map together.
 #[test]
 fn wayland_calendar_buttons_follow_the_submitted_fractional_grid() {
+    for overview in [false, true] {
+        check_calendar_grid(overview);
+    }
+}
+
+fn check_calendar_grid(overview: bool) {
     use crate::backend::api::{
-        CalendarGrid, SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiViewport,
+        CalendarAction, CalendarGrid, SystemUiHitTarget as Hit, SystemUiOverlay, SystemUiViewport,
     };
     use crate::backend::compositor_common::{dynamic_island::IslandDock, system_ui_panel as panel};
     let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
@@ -11021,6 +11027,11 @@ fn wayland_calendar_buttons_follow_the_submitted_fractional_grid() {
     let today = chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
     let anchor = chrono::NaiveDate::from_ymd_opt(2024, 2, 19).unwrap();
     let month = CalendarGrid::new([800., 600.], 18., today, today, Some(anchor), None).unwrap();
+    let month = if overview {
+        month.show_year([800., 600.], 18., today)
+    } else {
+        month
+    };
     let overlay = SystemUiOverlay {
         items: vec!["Thursday, 29 February 2024 • 12:00".into()],
         calendar: Some(month),
@@ -11046,7 +11057,12 @@ fn wayland_calendar_buttons_follow_the_submitted_fractional_grid() {
             hint: dims(3),
             ..Default::default()
         };
-        assert_eq!(raw.items, (month.width, month.height()));
+        // Each texture dimension is rounded up to a physical pixel.
+        let raster_size = |v: f32| (v * SCALE).ceil() / SCALE;
+        assert_eq!(
+            raw.items,
+            (raster_size(month.width), raster_size(month.height()))
+        );
         let (w, h) = panel::target_size(&raw, 800., 0.);
         compositor
             .system_ui_island
@@ -11054,7 +11070,20 @@ fn wayland_calendar_buttons_follow_the_submitted_fractional_grid() {
         draw(&mut compositor);
         let frame = IslandDock::for_bar(None, [0., 0., 800., 600.]).contained_rect(w, h, 0.);
         let [left, top] = panel::contents(frame, &raw, 1, None, None).items.unwrap();
-        for (action, [x, y, width, height]) in month.buttons() {
+        let targets: Vec<_> = if let Some(year) = month.year {
+            year.nav()
+                .into_iter()
+                .chain(year.months(2024).map(|(date, [x, y, w, _])| {
+                    (
+                        CalendarAction::VisitMonth(date),
+                        [x, y, w, year.title_height],
+                    )
+                }))
+                .collect()
+        } else {
+            month.buttons().collect()
+        };
+        for (action, [x, y, width, height]) in targets {
             let hit = compositor.system_ui_hit_test(
                 f64::from((left + x + width * 0.5) * SCALE),
                 f64::from((top + y + height * 0.5) * SCALE),

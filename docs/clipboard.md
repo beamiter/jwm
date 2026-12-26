@@ -13,7 +13,8 @@ On wider displays, use the arrow keys to preview a copy beside the list.
 The detail pane preserves line breaks and indentation in a short excerpt.
 Searching brings the matching passage into view, including matches deep
 inside a long copy. Images show a larger thumbnail when available.
-Click a row or press `Enter` to copy the full original.
+Click a row or press `Enter` to copy the full original. Use **Ctrl+Space**
+to [combine several text copies](#combine-text-copies).
 
 | Key | Action |
 | --- | --- |
@@ -23,7 +24,8 @@ Click a row or press `Enter` to copy the full original.
 | `BackSpace` | delete one character from the filter |
 | `Ctrl+BackSpace` or `Ctrl+W` | delete the last word and trailing spaces |
 | `Ctrl+U` | clear the filter and show the full history |
-| `Enter` / keypad `Enter` / left click | copy the entry back |
+| `Enter` / keypad `Enter` | copy the marked entries in order, or the highlighted entry if none are marked |
+| `Ctrl+Space` / Shift+click | mark or unmark text for an ordered copy |
 | `F1` / `F2` | [copy a clean link or host](#copy-a-clean-link-or-host) for a selected web address |
 | `F1` / `F2` | [join lines or remove shared indentation](#join-lines-or-remove-shared-indentation) from multiline text |
 | `F1` / `F2` / `F3` | copy the selected color as HEX / RGB / HSL |
@@ -31,7 +33,33 @@ Click a row or press `Enter` to copy the full original.
 | `Delete` / middle click | forget the selected (or pointed) entry |
 | `Ctrl+Shift+Delete`, then `Enter` | clear unpinned copies across the whole history and keep pins |
 | `Ctrl+Delete`, then `Enter` | clear the whole history, including pins and filtered-out entries |
-| `Esc` or `Alt+Ctrl+V` | close — the key that opened the list also dismisses it |
+| `Esc` | cancel a question, reset the marks, or close when neither is active |
+| `Alt+Ctrl+V` | close the picker and discard marks |
+
+## Combine text copies
+
+Highlight a text entry and press **Ctrl+Space**, or hold **Shift** and
+click the row. A number shows its place in the selection. Mark more
+copies in the order you want to paste them. While any marks are active,
+a plain click on a row also toggles its mark. Unmark and mark an entry
+again to move it to the end.
+
+Use the search field or filter tabs to find more entries. Marks stay in
+order across filters, pin changes and new arrivals. On wider displays the
+reading pane shows the order, a short preview and a **Copy selection**
+button. **Enter** works at every width, even if the current filter hides
+all the marked entries.
+
+JWM places one line feed between the full original texts and keeps their
+existing spaces and line endings. It adds the result to clipboard history
+just like an ordinary copy. A mark that would take the result over 256 KiB
+is refused. Images cannot be marked. Removing a history entry removes its
+mark too.
+
+**Esc** resets the marks and keeps the current search. This restores
+single-entry actions such as **F1** for cleaning a link. Closing the
+picker discards all marks. If a custom panel binding uses **Ctrl+Space**,
+use **Shift** and click instead.
 
 ## Join lines or remove shared indentation
 
@@ -171,7 +199,7 @@ Delete and Ctrl+P leave the remaining copies alone.
 
 ## Pointer
 
-Left click on a row copies it back — the same as `Enter`. The vertical or horizontal wheel browses the list (Up/Down keyboard twins). Middle click on a row selects that row and forgets it in one shot
+With no marks active, left click on a row copies it back. The vertical or horizontal wheel browses the list (Up/Down keyboard twins). Middle click on a row selects that row and forgets it in one shot
 (the pointer twin of `Delete`; no arm, and never clear-all). A middle
 click on blank space is inert. Wi-Fi and Bluetooth pickers use the same
 middle-click hit shape, but keep their two-press armed confirm (first

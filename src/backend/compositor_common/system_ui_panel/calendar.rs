@@ -1,5 +1,8 @@
 //! The month card is a single bounded text plane. The same logical cells
 //! position its labels, native control backgrounds and release targets.
+mod year;
+pub(crate) use year::YearGrid;
+
 use super::{
     Control, ControlStyle, ListBands, Rect, WIDTH_STEP, contains, max_content_width, ui_theme,
 };
@@ -12,6 +15,10 @@ pub enum CalendarAction {
     Month(i32),
     Year(i32),
     Clock,
+    ShowYear(NaiveDate),
+    VisitMonth(NaiveDate),
+    PickDay(NaiveDate),
+    Back,
     Today,
     Select(NaiveDate),
     // Keep the full selection on a held button. A keyboard edit between
@@ -38,6 +45,7 @@ impl CalendarAction {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CalendarGrid {
+    pub(crate) year: Option<YearGrid>,
     pub(crate) selected: NaiveDate,
     pub(crate) anchor: Option<NaiveDate>,
     pub(crate) today: NaiveDate,
@@ -63,13 +71,7 @@ impl CalendarGrid {
         {
             return None;
         }
-        let available = ListBands {
-            title: false,
-            query: false,
-            preview_actions: false,
-            hint: true,
-        }
-        .available_height(viewport[1], size, ui_theme::palette());
+        let available = Self::available_height(viewport, size);
         let ideal = ((size * 27.).clamp(400., 680.) / WIDTH_STEP).ceil() * WIDTH_STEP;
         let width = ideal.min(max_content_width(viewport[0]) as f32);
         // Keep the same six weeks in every month. Neither the card nor its
@@ -79,6 +81,7 @@ impl CalendarGrid {
             .min((size * 2.55).ceil().max(40.));
         let px = size.min(pitch * 0.52).min(width / 18.);
         (width >= 238. && pitch >= 26. && px >= 12.).then_some(Self {
+            year: None,
             selected,
             anchor,
             today,
@@ -89,8 +92,30 @@ impl CalendarGrid {
         })
     }
 
+    fn available_height(viewport: [f32; 2], size: f32) -> f32 {
+        ListBands {
+            title: false,
+            query: false,
+            preview_actions: false,
+            hint: true,
+        }
+        .available_height(viewport[1], size, ui_theme::palette())
+    }
+
+    pub(crate) fn show_year(mut self, viewport: [f32; 2], size: f32, cursor: NaiveDate) -> Self {
+        let width = ((size * 49.).clamp(920., 1240.) / WIDTH_STEP).ceil() * WIDTH_STEP;
+        self.width = width.min(max_content_width(viewport[0]) as f32);
+        self.selected = cursor;
+        self.year = Some(YearGrid::fit(
+            self.width,
+            Self::available_height(viewport, size) - 4.,
+            size,
+        ));
+        self
+    }
+
     pub(crate) fn height(self) -> f32 {
-        self.pitch * 10.
+        self.year.map_or(self.pitch * 10., |year| year.height)
     }
     pub(crate) fn weekdays_y(self) -> f32 {
         self.pitch * 1.5
@@ -134,7 +159,11 @@ impl CalendarGrid {
         let step = w / 7.;
         let n = self.nav_width();
         let controls = [
-            (Clock, [0., 0., self.heading_width(), h * 1.4]),
+            (
+                ShowYear(self.selected),
+                [0., 0., self.heading_width(), h * 0.75],
+            ),
+            (Clock, [0., h * 0.75, self.heading_width(), h * 0.65]),
             (Month(-1), [w - 4. * n - 10., 0., n, h]),
             (Today, [w - 3. * n - 5., 0., 2. * n, h]),
             (Month(1), [w - n, 0., n, h]),
@@ -177,6 +206,9 @@ impl CalendarGrid {
     }
 
     pub(super) fn hit(self, x: f32, y: f32) -> Option<CalendarAction> {
+        if let Some(year) = self.year {
+            return year.hit(self.selected.year(), x, y);
+        }
         self.buttons()
             .find_map(|(action, rect)| contains(rect, x, y).then_some(action))
     }
@@ -228,7 +260,10 @@ impl CalendarGrid {
         origin: [f32; 2],
         style: &ControlStyle<'_>,
         state: SystemUiButtonState,
-    ) -> impl Iterator<Item = Control> {
+    ) -> Vec<Control> {
+        if let Some(year) = self.year {
+            return year.controls(self, origin, style, state);
+        }
         use CalendarAction::*;
         let [x, y] = origin;
         let divider = Control {
@@ -276,7 +311,7 @@ impl CalendarGrid {
                         }
                         Some(c)
                     }
-                    Year(_) if interaction == Interaction::Rest => None,
+                    Year(_) | ShowYear(_) if interaction == Interaction::Rest => None,
                     _ => Some(style.choice_button(
                         rect,
                         matches!(action, Copy(_) | CopyRange { .. }),
@@ -284,6 +319,7 @@ impl CalendarGrid {
                     )),
                 }
             }))
+            .collect()
     }
 }
 

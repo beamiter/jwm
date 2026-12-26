@@ -14,6 +14,14 @@ use crate::core::models::{ClientKey, ClientState, MonitorKey};
 use crate::jwm::Jwm;
 use crate::jwm::features::system_ui::{ListKind, RowData, SystemUiState};
 
+/// Application names used for display may be truncated or shared by unrelated
+/// classes. Keep the matching identity private and separate from the label.
+#[derive(Clone, Debug)]
+pub(crate) struct SwitcherApp {
+    identity: String,
+    label: String,
+}
+
 /// One window the gesture can land on. The list is built once when the
 /// switcher opens: a window created mid-gesture gets no row, and one that
 /// dies mid-gesture is caught by [`commit_disposition`].
@@ -280,12 +288,12 @@ pub(crate) fn commit_disposition<T: Copy>(
 }
 
 impl SystemUiState {
-    /// The opening identities also mark editing when the query is empty.
+    /// A scope can reuse the snapshot without starting text input.
     /// Backspace must never turn into window-close at the end of an edit.
     pub(crate) fn switcher_search_total(&self) -> Option<usize> {
         match self {
             Self::ListPanel {
-                kind: ListKind::SwitcherCards { .. },
+                kind: ListKind::SwitcherCards { editing: true, .. },
                 source_rows: Some(source),
                 ..
             } => Some(source.len()),
@@ -400,11 +408,12 @@ impl SystemUiState {
         if *selected >= rows.len() {
             *selected = rows.len().saturating_sub(1);
         }
+        let searching = matches!(kind, ListKind::SwitcherCards { editing: true, .. });
+        // Closing the last isolated card ends the gesture. Never substitute
+        // an unrelated window from the underlying unfiltered snapshot.
         Some((
             window,
-            source_rows
-                .as_ref()
-                .map_or(rows.is_empty(), |source| source.is_empty()),
+            rows.is_empty() && (!searching || source_rows.as_ref().is_none_or(|s| s.is_empty())),
         ))
     }
 }
@@ -494,6 +503,14 @@ impl Jwm {
         if self.features.system_ui.switcher_card_rows().is_none() {
             return false;
         }
+        if self.features.system_ui_button_down
+            == Some(crate::backend::api::SystemUiButton::SwitcherApp)
+        {
+            if keysym == keys::KEY_Escape {
+                self.cancel_switcher_app_press(backend);
+            }
+            return true;
+        }
         match self.features.system_ui.switcher_decision() {
             Some(SwitcherDecision::Pointer { button, .. }) => {
                 if keysym == keys::KEY_Escape {
@@ -577,6 +594,28 @@ impl Jwm {
         }
     }
 
+    /// A release of the opening modifier during a filter press cancels.
+    /// Keep the grab until button-up so it cannot reach the window below.
+    pub(crate) fn cancel_switcher_app_press(
+        &mut self,
+        backend: &mut dyn crate::backend::api::Backend,
+    ) -> bool {
+        if self.features.system_ui_button_down
+            != Some(crate::backend::api::SystemUiButton::SwitcherApp)
+        {
+            return false;
+        }
+        self.features.system_ui_button_down = None;
+        self.features
+            .system_ui
+            .set_switcher_decision(Some(SwitcherDecision::Pointer {
+                button: 1,
+                target: None,
+            }));
+        backend.compositor_set_system_ui_buttons(Default::default());
+        true
+    }
+
     pub(crate) fn switcher_pointer_decision(
         &mut self,
         backend: &mut dyn crate::backend::api::Backend,
@@ -585,6 +624,13 @@ impl Jwm {
         use crate::backend::api::SystemUiHitTarget;
         if self.features.system_ui.switcher_card_rows().is_none() {
             return false;
+        }
+        let filter = Some(crate::backend::api::SystemUiButton::SwitcherApp);
+        if self.features.system_ui_button_down == filter {
+            if button == 3 {
+                self.cancel_switcher_app_press(backend);
+            }
+            return true;
         }
         if let Some(SwitcherDecision::Pointer { button: held, .. }) =
             self.features.system_ui.switcher_decision()
@@ -607,6 +653,19 @@ impl Jwm {
         let target = if button == 1 {
             let (x, y) = self.last_mouse_root;
             match backend.compositor_system_ui_hit_test(x, y) {
+                SystemUiHitTarget::SwitcherApp
+                    if self.features.system_ui.switcher_decision().is_none() =>
+                {
+                    self.features.system_ui_button_down = filter;
+                    backend.compositor_set_system_ui_hover(None);
+                    backend.compositor_set_system_ui_buttons(
+                        crate::backend::api::SystemUiButtonState {
+                            hovered: filter,
+                            pressed: filter,
+                        },
+                    );
+                    return true;
+                }
                 SystemUiHitTarget::Item(row, _) => self
                     .features
                     .system_ui
@@ -658,6 +717,53 @@ impl Jwm {
         true
     }
 
+    pub(crate) fn switcher_app_shortcut(&self, mods: Mods) -> bool {
+        mods == self.features.window_switcher_mods
+            && crate::jwm::input_handler::switcher_binding_step(
+                &self.key_bindings,
+                keys::KEY_F2,
+                mods,
+            )
+            .is_none()
+    }
+
+    /// Temporarily isolate the highlighted app, independently of search words.
+    /// Use the same immutable MRU set as search, including hidden pages.
+    pub(crate) fn toggle_switcher_app(&mut self) -> bool {
+        if self.features.snap_assist.is_some()
+            || self.touchpad_switcher_active()
+            || self.features.system_ui.switcher_decision().is_some()
+            || !matches!(
+                self.features.system_ui.switcher_card_rows(),
+                Some((false, _, _))
+            )
+        {
+            return false;
+        }
+        self.features.switcher_app = if self.features.switcher_app.is_some() {
+            None
+        } else {
+            let Some((window, client_key)) = self.features.system_ui.selected_switcher_target()
+            else {
+                return false;
+            };
+            let Some(key) = self.switcher_action_target(window, client_key) else {
+                return false;
+            };
+            let client = &self.state.clients[key];
+            let label = card_application_label(&client.class, &client.instance);
+            if label.is_empty() {
+                return false;
+            }
+            Some(SwitcherApp {
+                identity: card_application(&client.class, &client.instance, window),
+                label,
+            })
+        };
+        self.rebuild_switcher_results();
+        true
+    }
+
     /// Edit within the opening MRU snapshot. The gesture's modifier is
     /// already spoken for, so only additional modifiers select edit commands.
     pub(crate) fn edit_switcher_search(&mut self, key: u32, mods: Mods) -> bool {
@@ -672,18 +778,20 @@ impl Jwm {
             return false;
         }
         let extra = mods - self.features.window_switcher_mods;
-        let selected_before = self.features.system_ui.selected_switcher_target();
         let SystemUiState::ListPanel {
-            kind: ListKind::SwitcherCards { decision: None, .. },
-            rows,
-            source_rows,
+            kind:
+                ListKind::SwitcherCards {
+                    editing: text_input,
+                    decision: None,
+                    ..
+                },
             query,
             ..
         } = &mut self.features.system_ui
         else {
             return false;
         };
-        let editing = source_rows.is_some();
+        let editing = *text_input;
         if (key == keys::KEY_f && extra == Mods::CONTROL)
             || (key == keys::KEY_slash && extra.is_empty() && !editing)
         {
@@ -719,6 +827,22 @@ impl Jwm {
                 return true;
             }
         }
+        *text_input = true;
+        self.rebuild_switcher_results();
+        true
+    }
+
+    fn rebuild_switcher_results(&mut self) {
+        let selected_before = self.features.system_ui.selected_switcher_target();
+        let SystemUiState::ListPanel {
+            rows,
+            source_rows,
+            query,
+            ..
+        } = &mut self.features.system_ui
+        else {
+            return;
+        };
         let query = query.to_lowercase();
         let filter = super::window_query::TextFilter::parse(&query);
         let source = source_rows
@@ -763,7 +887,6 @@ impl Jwm {
             *list_scroll = None;
             row_icons.clear();
         }
-        true
     }
 
     /// Refresh only the frozen keyboard card rows. A replaced or ineligible
@@ -883,6 +1006,7 @@ impl Jwm {
         }
         let (application_only, rows, visible) = self.features.system_ui.switcher_card_rows()?;
         let cycle_shortcut = !application_only
+            && self.features.switcher_app.is_none()
             && self.features.snap_assist.is_none()
             && crate::jwm::input_handler::switcher_binding_step(
                 &self.key_bindings,
@@ -956,7 +1080,24 @@ impl Jwm {
                 held | Mods::CONTROL,
             )
             .is_none();
+        let isolated = self.features.switcher_app.as_ref();
+        let app_filter = !application_only
+            && self.features.snap_assist.is_none()
+            && (isolated.is_some()
+                || self
+                    .features
+                    .system_ui
+                    .selected_switcher_target()
+                    .is_some_and(|(id, _)| {
+                        cards.iter().any(|card| {
+                            !card.application.is_empty()
+                                && card.window.is_some_and(|window| window.raw() == id)
+                        })
+                    }));
         Some(SwitcherCards {
+            app_filter,
+            isolated_app: isolated.map(|app| app.label.clone()),
+            app_shortcut: app_filter && self.switcher_app_shortcut(held),
             cards,
             search_total,
             clear_shortcut,
@@ -1002,6 +1143,11 @@ impl Jwm {
         let window = crate::backend::common_define::WindowId::from_raw(window);
         let client = self.state.clients.get(key)?;
         if client.win != window || self.wintoclient(window) != Some(key) {
+            return None;
+        }
+        if let Some(app) = &self.features.switcher_app
+            && card_application(&client.class, &client.instance, window.raw()) != app.identity
+        {
             return None;
         }
         let monitor = self.state.monitors.get(client.mon?)?;
@@ -1442,6 +1588,7 @@ mod tests {
             }],
             row_icons: Vec::new(),
             source_rows: None,
+            clipboard_selection: None,
             selected: 0,
             message: String::new(),
             prompt: None,
@@ -1740,6 +1887,7 @@ mod tests {
             ListKind::SwitcherCards {
                 application_only: false,
                 capacity,
+                editing: false,
                 decision: None,
             },
             rows,
@@ -1823,6 +1971,7 @@ mod tests {
             ListKind::SwitcherCards {
                 application_only: false,
                 capacity: 5,
+                editing: false,
                 decision: None,
             },
             rows,
@@ -1878,6 +2027,32 @@ mod tests {
         assert_eq!(parts.items[2], "Unavailable window");
         assert!(parts.icons.as_ref().is_none_or(|icons| icons[2].is_none()));
         assert_eq!(jwm.switcher_cards().unwrap().cards[2].window, None);
+    }
+
+    #[test]
+    fn switcher_app_press_keeps_ownership_until_mouse_release() {
+        use crate::backend::api::SystemUiButton;
+        let mut backend = SnapshotBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        jwm.features.system_ui = card_panel(3, 1, 3);
+        backend.hit = SystemUiHitTarget::SwitcherApp;
+        assert!(jwm.switcher_pointer_decision(&mut backend, 1));
+        assert_eq!(
+            jwm.features.system_ui_button_down,
+            Some(SystemUiButton::SwitcherApp)
+        );
+        assert!(jwm.switcher_pointer_decision(&mut backend, 2));
+        assert!(jwm.switcher_key_decision(&mut backend, 23, keys::KEY_Tab, false, false));
+        let before = jwm.features.system_ui.selected_switcher_window();
+        assert!(before.is_some());
+        jwm.window_switcher(&mut backend, &crate::jwm::types::WMArgEnum::Int(1))
+            .unwrap();
+        assert_eq!(jwm.features.system_ui.selected_switcher_window(), before);
+        assert!(jwm.cancel_switcher_app_press(&mut backend));
+        assert!(jwm.features.system_ui_button_down.is_none());
+        assert!(jwm.features.system_ui.is_window_switcher());
+        assert!(jwm.release_switcher_pointer(&mut backend, 1));
+        assert!(!jwm.features.system_ui.is_active());
     }
 
     #[test]
@@ -1937,6 +2112,7 @@ mod tests {
                 ListKind::SwitcherCards {
                     application_only: false,
                     capacity: 3,
+                    editing: false,
                     decision: None,
                 },
                 rows,
@@ -2001,6 +2177,7 @@ mod tests {
             ListKind::SwitcherCards {
                 application_only: false,
                 capacity,
+                editing: false,
                 decision: None,
             },
             rows,
@@ -2083,6 +2260,7 @@ mod tests {
             ListKind::SwitcherCards {
                 application_only: true,
                 capacity: 2,
+                editing: false,
                 decision: None,
             },
             rows,

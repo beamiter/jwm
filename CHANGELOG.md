@@ -123,6 +123,12 @@ monorepo use independent Semantic Versions.
 
 ### Shell pickers and input diagnostics
 
+- Jump to a month in **Alt+F9** with **Y**, preview a range across
+  months and select a numbered day directly on larger screens.
+- Press **F2** in **Alt+Tab** to isolate the highlighted app. Toggle
+  back to the full list without losing your search or selection.
+- Mark several text copies with **Ctrl+Space** in **Ctrl+Alt+V**.
+  **Enter** copies them in the order you marked them.
 - Compare a layout preview with the original using **C** or **Ctrl+Tab**
   in **Alt+Space**. The countdown pauses until you resume or decide.
 - Mark a date with **Space** in **Alt+F9**, extend the selection in
@@ -183,6 +189,9 @@ monorepo use independent Semantic Versions.
 
 ### Launcher and shell search
 
+- Check a foreground and background pair in **Alt+R** with
+  `contrast: #172554 on #dbeafe`. Preview the colors, check WCAG text
+  thresholds and press **Enter** to copy the ratio.
 - Check local times and convert a meeting across cities in **Alt+R**.
   Try `time: 2026-07-14 17:30 Los Angeles to Tokyo`. **Enter** copies
   the destination date, time and UTC offset.

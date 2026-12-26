@@ -5,6 +5,7 @@
 mod activities;
 mod calendar;
 mod clock;
+mod contrast;
 mod detail;
 mod filmstrip;
 mod hub;
@@ -245,7 +246,7 @@ pub(crate) fn invalidations(
                 || old.row_details != new.row_details
                 || old.preview_actions != new.preview_actions
                 || old.hub_grid != new.hub_grid
-                || old.clock_answer != new.clock_answer
+                || old.calculator_visual != new.calculator_visual
                 || old.calendar != new.calendar
                 || old.shortcuts != new.shortcuts
                 || grid_shape(old) != grid_shape(new)
@@ -481,11 +482,33 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         && panes.detail_width().is_some()
         && let Some(detail) = overlay.picker_detail.as_ref()
     {
+        use crate::backend::api::CalculatorVisual;
         grid_bitmap = overlay
-            .clock_answer
+            .calculator_visual
             .as_ref()
-            .and_then(|answer| clock::raster(answer, panes, &description, size, scale, ui))
+            .and_then(|visual| match visual {
+                CalculatorVisual::Clock(answer) => {
+                    clock::raster(answer, panes, &description, size, scale, ui)
+                }
+                CalculatorVisual::Contrast(answer) => {
+                    contrast::raster(*answer, &detail.title, panes, &description, size, scale, ui)
+                }
+            })
             .or_else(|| detail::answer(&detail.title, panes, &description, size, scale, ui));
+    } else if let Some(crate::backend::api::CalculatorVisual::Contrast(answer)) =
+        &overlay.calculator_visual
+        && !overlay.locked
+        && let [summary] = overlay.items.as_slice()
+    {
+        grid_bitmap = contrast::compact(
+            *answer,
+            summary,
+            &description,
+            size,
+            scale,
+            items_width,
+            pitch,
+        );
     }
     if let Some(bitmap) = activities::raster(overlay, viewport, &description, size, scale) {
         grid_bitmap = Some(bitmap);

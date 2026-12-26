@@ -7,9 +7,11 @@
 //! tested, rather than tangled into the panel that draws them.
 
 mod clock;
+mod contrast;
 mod conversion;
 mod dates;
 mod pins;
+pub(super) use contrast::body as contrast_query_body;
 pub(crate) use pins::AppPins;
 
 use std::cmp::Reverse;
@@ -854,6 +856,7 @@ pub enum QueryMode {
     DateSpan(i64),
     /// An explicit snapshot or time-zone conversion.
     WorldTime(crate::backend::api::ClockAnswer),
+    Contrast(crate::backend::api::ContrastAnswer),
     /// Display the target unit but copy only the number.
     Conversion {
         value: f64,
@@ -931,6 +934,9 @@ fn parse_query_inner(query: &str, explain: bool) -> (QueryMode, Option<Calculati
         LauncherScope::All => {}
     }
     let trimmed = query.trim();
+    if let Some(body) = contrast_query_body(trimmed) {
+        return contrast::parse(body, explain);
+    }
     if let Some(response) = clock::parse(trimmed, explain) {
         return response;
     }
@@ -1204,6 +1210,7 @@ pub(super) fn rank_rows_with_controls(
         | QueryMode::Date(_)
         | QueryMode::DateSpan(_)
         | QueryMode::WorldTime(_)
+        | QueryMode::Contrast(_)
         | QueryMode::Conversion { .. }
         | QueryMode::CalculatorHint(_)
         | QueryMode::Scenes(_)

@@ -1132,6 +1132,7 @@ pub(crate) struct HitGeometry {
     /// Actual visible card rectangles of the submitted MRU page.
     switcher: Option<[Rect; super::switcher_cards::MAX_CARDS]>,
     snap_ratios: Option<[Rect; 3]>,
+    switcher_app: Option<Rect>,
     items: Option<Rect>,
     row_height: f32,
     rows: usize,
@@ -1175,6 +1176,7 @@ pub(crate) enum Hit {
     /// The search field — not a row and not a dismiss.
     Query,
     QueryClear,
+    SwitcherApp,
     SnapRatio(u8),
     PreviewAction(PreviewAction),
     Prompt(PromptAction),
@@ -1191,6 +1193,7 @@ impl HitGeometry {
             geometry.cards.len(),
         );
         hit.snap_ratios = geometry.assist.as_ref().map(|a| a.ratios);
+        hit.switcher_app = geometry.app_filter;
         hit.switcher = Some(std::array::from_fn(|i| {
             geometry.cards.get(i).map_or([0.; 4], |card| card.rect)
         }));
@@ -1220,6 +1223,7 @@ impl HitGeometry {
             panel,
             switcher: None,
             snap_ratios: None,
+            switcher_app: None,
             items,
             row_height: contents.row_height,
             rows,
@@ -1376,6 +1380,9 @@ impl HitGeometry {
             && let Some(i) = ratios.iter().position(|&r| contains(r, x, y))
         {
             return Hit::SnapRatio(i as u8);
+        }
+        if self.switcher_app.is_some_and(|rect| contains(rect, x, y)) {
+            return Hit::SwitcherApp;
         }
         if let Some(cards) = self.switcher {
             return cards
@@ -3349,6 +3356,7 @@ mod query_clear_tests {
             panel: [0.0, 0.0, 200.0, 100.0],
             switcher: None,
             snap_ratios: None,
+            switcher_app: None,
             items: None,
             row_height: 0.0,
             rows: 0,

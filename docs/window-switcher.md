@@ -90,6 +90,28 @@ owns the backtick chord, that binding keeps its action and the panel omits
 the corresponding shortcut hint. Outside the panel, **Alt** plus backtick
 keeps its existing layout action.
 
+## Isolate the highlighted app
+
+In **Alt+Tab**, hold **Alt**, highlight a window and press **F2** or click
+**Only this app**. For example, from a browser you can highlight a text
+editor and temporarily browse just its documents. The header shows the
+application and window count. **Tab**, the wheel and numbered shortcuts
+now stay within that application. Release **Alt** to switch or press
+**Esc** to cancel.
+
+Press **F2** again or choose **Show all** to restore the other windows in
+their original recent order. You keep the highlighted window and any
+search words. The app filter and text search work in either order.
+**Ctrl+U** clears search words while keeping the app filter. When nothing
+matches, use **Show all** to search across apps again.
+
+The filter applies only to this gesture. It uses the same identity rules
+as **App Windows**, and skips anonymous windows. The button shortens on
+small screens and is hidden when space runs out. If **F2** with the held
+modifier already steps the switcher, it keeps that binding and the button
+omits the shortcut. **App Windows**, touchpad switching and Snap Assist
+keep their existing scopes.
+
 ## Find a window while switching
 
 Hold **Alt** after pressing **Alt+Tab** and start typing a title or app
@@ -115,7 +137,7 @@ The header shows your query and the number of matches. On longer lists
 the counter shows the visible range within the matches. The switcher keeps
 your highlight if it still matches, otherwise it selects the most recent
 match. Tab, page keys, backtick and the wheel browse just those results.
-Clearing the search restores the original scope and recent order. Newly
+Clearing the search restores the recent order in the current scope. Newly
 opened windows wait for the next gesture.
 
 While searching, **BackSpace** and **Delete** edit the query, even when
@@ -182,6 +204,7 @@ A failed restore also cancels the switch.
 | Key | Action |
 | --- | --- |
 | `Tab` / `Shift+Tab`, `Up` / `Down`, `Left` / `Right` | move the highlight, wrapping around both ends |
+| `F2` in Alt+Tab | isolate the highlighted app or show all apps again |
 | Backtick / Shift+Backtick in Alt+Tab | next / previous window of the highlighted app |
 | `Home` / `End` | jump to the newest / oldest window |
 | `Page Up` / `Page Down` | step by one visible page without wrapping |

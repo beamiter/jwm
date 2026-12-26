@@ -12,6 +12,25 @@ Monday first, so the controls stay put as you browse. A ring marks today
 and a filled circle marks your selection. The dimmer dates belong to
 adjacent months. Selecting one takes you to that date.
 
+## Browse a year
+
+Click the month heading or press **Y** to see all twelve months. Use
+the arrow keys to move by one month or one row. **Page Up**, **Page Down**
+and the wheel change years. The **Today** button highlights the current
+date. **Enter** opens the highlighted month without copying.
+Press **Esc** or click **Back** to leave the date and any range unchanged.
+
+On larger screens, click a numbered day to select it directly. Click the
+month name to keep your preferred day of the month. Moving from January 31
+to February shows its last day, and opening March brings back the 31st.
+On smaller screens each tile opens a month and dots show its calendar.
+The smallest text-only panels keep the month navigation keys.
+
+To compare dates several months apart, mark a day with **Space**, open
+the year and browse. The highlight previews the interval from the marked
+day. Open the month or pick a numbered day to set the other end, then use
+**Enter** in the month view to copy the range.
+
 ## Copy a date range
 
 Choose a date and press **Space** or click **Range** to mark one end.
@@ -36,6 +55,7 @@ the range.
 | `Left` / `Right` | Browse the previous or next month. |
 | `Up` / `Down`, `Page Up` / `Page Down` | Browse the previous or next year. |
 | `t`, `Home` or `End` | Select today. |
+| `Y` | Open the year view or leave it without changing your selection. |
 | `Space` | Mark the current day as a range endpoint, or clear that mark. |
 | `Enter` or `Ctrl+C` | Copy the selected day or range in ISO format. |
 | `Esc` | Return to Control Center if you opened the calendar there, or close the card. |

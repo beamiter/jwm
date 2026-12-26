@@ -1112,6 +1112,7 @@ impl Jwm {
                     crate::backend::compositor_font::ui_glyph_coverage(config.system_ui_font()),
                 );
             }
+            self.features.system_ui.number_clipboard_marks(&mut parts.items);
             if let Some(board) = &notice_board {
                 // The card pane owns the action buttons and any live status.
                 parts.items.truncate(board.rows.len());
@@ -1318,7 +1319,14 @@ impl Jwm {
                 .features
                 .system_ui
                 .clipboard_detail(&self.features.clipboard);
-            if let Some(preview) = clipboard_detail
+            let mark_key = if bound(keys::KEY_space, Mods::CONTROL) {
+                "Shift+click mark"
+            } else {
+                "Ctrl+Space mark"
+            };
+            if let Some(selection) = self.features.system_ui.clipboard_marks() {
+                parts.hint = format!("Enter copy {}   Esc reset   {mark_key}   Click to mark   Ctrl+Tab filter", selection.len());
+            } else if let Some(preview) = clipboard_detail
                 .as_mut()
                 .and_then(|detail| detail.clipboard.as_mut())
             {
@@ -1332,9 +1340,14 @@ impl Jwm {
                             .push_str(&format!("F{} {}   ", i + 1, action.name()));
                     }
                 }
-                parts
-                    .hint
-                    .push_str("Enter original   Ctrl+P pin   Ctrl+Tab filter");
+                parts.hint.push_str(&format!(
+                    "Enter original   {mark_key}   Ctrl+P pin   Ctrl+Tab filter"
+                ));
+            } else if let Some(i) = self.features.system_ui.selected_clipboard()
+                && !self.features.system_ui.clipboard_clear_pending()
+                && matches!(self.features.clipboard.get(i), Some(crate::jwm::features::ClipboardEntry::Text { .. }))
+            {
+                parts.hint.insert_str(0, &format!("{mark_key}   "));
             }
             if self
                 .features
@@ -1407,33 +1420,13 @@ impl Jwm {
                 // Extremely narrow cards still identify the keyboard filter.
                 parts.title = format!("{} · Appearance", category.label());
             }
-            let calendar = self
-                .features
-                .system_ui
-                .selected_date()
-                .and_then(|selected| {
-                    let crate::jwm::features::SystemUiState::Calendar {
-                        view,
-                        copied,
-                        anchor,
-                        ..
-                    } = &self.features.system_ui
-                    else {
-                        return None;
-                    };
-                    let scale = content_scale.unwrap_or(1.);
-                    let grid = crate::backend::api::CalendarGrid::new(
-                        [
-                            viewport.width as f32 / scale,
-                            viewport.height as f32 / scale,
-                        ],
-                        pixels,
-                        view.today,
-                        selected,
-                        *anchor,
-                        *copied,
-                    );
-                    if grid.is_some() {
+            let scale = content_scale.unwrap_or(1.);
+            let calendar = self.features.system_ui.calendar_grid(
+                [viewport.width as f32 / scale, viewport.height as f32 / scale],pixels);
+            if let Some(selected)=self.features.system_ui.selected_date()
+                && let crate::jwm::features::SystemUiState::Calendar {copied,anchor,..}=&self.features.system_ui
+            {
+                    if let Some(grid) = calendar {
                         // The card centres individual glyphs. The compact text fallback
                         // below keeps the original row indices and edge gestures.
                         parts.title.clear();
@@ -1445,9 +1438,16 @@ impl Jwm {
                         } else {
                             "Space  range   "
                         };
-                        parts.hint = format!(
-                            "{range}Shift+←/→  day   Shift+↑/↓  week   Enter  copy   Esc  close"
-                        );
+                        let overview = if bound(keys::KEY_y, Mods::empty()) {""} else {"Y  year   "};
+                        parts.hint=if grid.year.is_some(){
+                            if grid.width < 440. {
+                                "Enter  open   Esc  back".into()
+                            }else{
+                                "← ↑ ↓ →  month    PgUp / PgDn  year    Enter  open    Esc  back".into()
+                            }
+                        }else{
+                            format!("{overview}{range}Shift+←/→  day   Shift+↑/↓  week   Enter  copy   Esc  close")
+                        };
                     } else {
                         parts.title = selected.to_string();
                         if let Some(start) = anchor {
@@ -1460,8 +1460,7 @@ impl Jwm {
                         }
                         .into();
                     }
-                    grid
-                });
+            }
             let quiet_bar = if self.features.system_ui.is_notification_center() {
                 let width = notice_board.as_ref().map_or_else(
                     || {
@@ -1482,7 +1481,7 @@ impl Jwm {
                 None
             };
             SystemUiOverlay {
-                clock_answer: self.features.system_ui.launcher_clock(),
+                calculator_visual: self.features.system_ui.calculator_visual(),
                 wallpaper_timeline,
                 wallpaper_rows,
                 shortcuts: self.features.system_ui.shortcut_rows(),
@@ -2118,7 +2117,50 @@ impl Jwm {
         let Some(selected) = self.features.system_ui.selected_date() else {
             return;
         };
+        use crate::jwm::features::SystemUiState;
+        use chrono::Datelike;
+        if let SystemUiState::Calendar {
+            overview: Some(draft),
+            ..
+        } = &mut self.features.system_ui
+        {
+            match action {
+                Year(delta) => draft.cursor.shift_year(delta),
+                Today => draft.reset(),
+                Back => {
+                    self.features.system_ui.close_calendar_overview(false);
+                }
+                VisitMonth(first) if first.year() == draft.cursor.year => {
+                    draft.cursor.month = first.month();
+                    self.features.system_ui.close_calendar_overview(true);
+                }
+                PickDay(day) if day.year() == draft.cursor.year => {
+                    self.features.system_ui.close_calendar_overview(false);
+                    self.features.system_ui.select_date(day);
+                }
+                _ => return,
+            }
+            self.sync_system_ui(backend);
+            return;
+        }
         match action {
+            ShowYear(date) => {
+                if date == selected
+                    && let SystemUiState::Calendar {
+                        view,
+                        preferred_day,
+                        overview,
+                        ..
+                    } = &mut self.features.system_ui
+                {
+                    *overview = Some(crate::jwm::features::calendar::YearOverview {
+                        cursor: *view,
+                        preferred_day: *preferred_day,
+                        columns: 4,
+                    });
+                }
+            }
+            Back | VisitMonth(_) | PickDay(_) => return,
             Month(delta) => self.features.system_ui.shift_calendar(delta, 0, false),
             Year(delta) => self.features.system_ui.shift_calendar(0, delta, false),
             Clock | Today => self.features.system_ui.shift_calendar(0, 0, true),
@@ -3713,6 +3755,10 @@ impl Jwm {
             // Plain wheel steps months (Left/Right twin); Shift+wheel steps
             // years (Up/Down / Page twin).
             let step = direction.signum() as i32;
+            if self.features.system_ui.calendar_overview().is_some() {
+                self.activate_calendar(backend, crate::backend::api::CalendarAction::Year(step));
+                return;
+            }
             if shift {
                 self.features.system_ui.shift_calendar(0, step, false);
             } else {
@@ -3900,6 +3946,7 @@ impl Jwm {
             self.return_to_settings_launcher(backend);
         } else if self.features.system_ui.cancel_notice_clear()
             || self.features.system_ui.cancel_clipboard_clear()
+            || self.features.system_ui.cancel_clipboard_marks()
             || self.features.system_ui.cancel_wifi_passphrase()
         {
             self.sync_system_ui(backend);
@@ -4113,6 +4160,12 @@ impl Jwm {
                 return Ok(());
             }
             if self.snap_assist_key(backend, keysym) {
+                return Ok(());
+            }
+            if keysym == keys::KEY_F2 && self.switcher_app_shortcut(clean_state) {
+                if !repeat && self.toggle_switcher_app() {
+                    self.sync_system_ui(backend);
+                }
                 return Ok(());
             }
             // Closing advances the highlight to another application. A held
@@ -4382,8 +4435,8 @@ impl Jwm {
                 && matches!(keysym, keys::KEY_F1 | keys::KEY_F2 | keys::KEY_F3);
             let wallpaper_action_key = self.features.system_ui.is_wallpaper_picker()
                 && matches!(keysym, keys::KEY_F5 | keys::KEY_F6);
-            let calendar_action_key =
-                keysym == keys::KEY_space && self.features.system_ui.selected_date().is_some();
+            let calendar_action_key = matches!(keysym, keys::KEY_space | keys::KEY_y)
+                && self.features.system_ui.selected_date().is_some();
             if !locked
                 && (clipboard_action_key
                     || wallpaper_action_key
@@ -4574,7 +4627,10 @@ impl Jwm {
                 return Ok(());
             }
             if keysym == keys::KEY_Escape && !locked {
-                if self.features.system_ui.cancel_activity_confirmation() {
+                if self.features.system_ui.close_calendar_overview(false)
+                    || self.features.system_ui.cancel_activity_confirmation()
+                    || self.features.system_ui.cancel_clipboard_marks()
+                {
                     self.sync_system_ui(backend);
                 } else if self.features.system_ui.has_launcher_return() {
                     self.return_to_settings_launcher(backend);
@@ -4889,11 +4945,19 @@ impl Jwm {
                 // c/d/Space must never erase history or copy the current row
                 // when the user is simply typing a word or phrase.
                 let plain = clean_state.is_empty();
-                if keysym == keys::KEY_Return && plain {
+                if keysym == keys::KEY_space && clean_state == Mods::CONTROL {
+                    if !repeat {
+                        self.toggle_clipboard_mark(backend);
+                    }
+                } else if keysym == keys::KEY_Return && plain {
                     if !repeat {
                         self.copy_selected_clipboard(backend);
                     }
-                } else if plain && !repeat && clipboard_action_key {
+                } else if plain
+                    && !repeat
+                    && clipboard_action_key
+                    && self.features.system_ui.clipboard_marks().is_none()
+                {
                     let slot = (keysym - keys::KEY_F1) as usize;
                     if let Some(preview) = self
                         .features
@@ -5098,6 +5162,38 @@ impl Jwm {
             }
             if let Some(selected) = self.features.system_ui.selected_date() {
                 use crate::backend::api::CalendarAction;
+                if let crate::jwm::features::SystemUiState::Calendar {
+                    overview: Some(draft),
+                    ..
+                } = &mut self.features.system_ui
+                {
+                    if !clean_state.is_empty() {
+                        return Ok(());
+                    }
+                    match keysym {
+                        keys::KEY_Left => draft.cursor.shift_month(-1),
+                        keys::KEY_Right => draft.cursor.shift_month(1),
+                        keys::KEY_Up => draft.cursor.shift_month(-draft.columns),
+                        keys::KEY_Down => draft.cursor.shift_month(draft.columns),
+                        keys::KEY_Page_Up => draft.cursor.shift_year(-1),
+                        keys::KEY_Page_Down => draft.cursor.shift_year(1),
+                        keys::KEY_t | keys::KEY_Home | keys::KEY_End => draft.reset(),
+                        keys::KEY_y | keys::KEY_Return if !repeat => {
+                            self.features
+                                .system_ui
+                                .close_calendar_overview(keysym == keys::KEY_Return);
+                        }
+                        _ => return Ok(()),
+                    }
+                    self.sync_system_ui(backend);
+                    return Ok(());
+                }
+                if keysym == keys::KEY_y && clean_state.is_empty() {
+                    if !repeat {
+                        self.activate_calendar(backend, CalendarAction::ShowYear(selected));
+                    }
+                    return Ok(());
+                }
                 let anchor = self.features.system_ui.calendar_anchor();
                 if keysym == keys::KEY_space && clean_state.is_empty() {
                     if !repeat {
@@ -8955,6 +9051,73 @@ mod tests {
         jwm.on_key_press_internal(&mut backend, 1, Mods::CONTROL.bits())
             .unwrap();
         assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn clipboard_marks_follow_filters_ignore_repeats_and_cancel_before_closing() {
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        let before = jwm.clipboard_json();
+        let mut press = |jwm: &mut Jwm, key, mods, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, mods, repeat);
+        };
+        for repeat in [false, true] {
+            press(
+                &mut jwm,
+                keys::KEY_space,
+                Mods::CONTROL | Mods::CAPS,
+                repeat,
+            );
+        }
+        press(&mut jwm, keys::KEY_c, Mods::empty(), false);
+        press(&mut jwm, keys::KEY_d, Mods::empty(), false);
+        press(&mut jwm, keys::KEY_space, Mods::CONTROL, false);
+        press(&mut jwm, keys::KEY_Tab, Mods::CONTROL, false);
+        let selection = jwm.features.system_ui.clipboard_marks().unwrap();
+        assert_eq!(
+            selection.joined(&jwm.features.clipboard).unwrap(),
+            "other text\ncd drafts"
+        );
+        assert_eq!(jwm.clipboard_json(), before);
+        press(&mut jwm, keys::KEY_Escape, Mods::empty(), false);
+        assert!(jwm.features.system_ui.clipboard_marks().is_none());
+        assert!(jwm.features.system_ui.is_clipboard_picker());
+        assert_eq!(jwm.clipboard_json(), before);
+        press(&mut jwm, keys::KEY_Escape, Mods::empty(), false);
+        assert!(!jwm.features.system_ui.is_active());
+    }
+
+    #[test]
+    fn clipboard_marks_defer_to_custom_panel_toggle() {
+        use crate::jwm::types::WMKey;
+        let (mut jwm, mut backend, input) = clipboard_dispatch_fixture();
+        backend.compositor_enabled = true;
+        jwm.key_bindings.push(
+            WMKey::new(
+                Mods::CONTROL,
+                keys::KEY_space,
+                Some(Jwm::session_menu),
+                WMArgEnum::Int(0),
+            )
+            .with_repeatable(false),
+        );
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_space,
+            Mods::CONTROL,
+            true,
+        );
+        assert!(jwm.features.system_ui.clipboard_marks().is_none());
+        dispatch_shell_test_key(
+            &mut jwm,
+            &mut backend,
+            &input,
+            keys::KEY_space,
+            Mods::CONTROL,
+            false,
+        );
+        assert!(jwm.features.system_ui.is_session_menu());
     }
 
     #[test]
@@ -13105,6 +13268,115 @@ mod tests {
     }
 
     #[test]
+    fn switcher_app_filter_keeps_opening_order_digits_and_search_terms() {
+        use crate::jwm::types::{WMFuncType, WMKey};
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        let clients = ["Browser", "Editor", "EditorPlus", "EDITOR"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, class)| {
+                let window = WindowId::from_raw(100 + i as u64);
+                let key = add_floating_configure_client(&mut jwm, window, monitor, 0, false);
+                jwm.state.clients[key].class = class.into();
+                jwm.state.clients[key].name = format!("Plan {i}");
+                key
+            })
+            .collect::<Vec<_>>();
+        jwm.state.monitors[monitor].set_selected_client_for_current_tag(Some(clients[0]));
+        let mut entries = jwm.window_switcher_snapshot();
+        entries.sort_by_key(|entry| entry.window);
+        jwm.features.window_switcher_mods = Mods::ALT;
+        jwm.install_window_cards(&mut backend, &entries, false, 1);
+        let selected = |j: &Jwm| j.features.system_ui.selected_switcher_window();
+        let count = |j: &Jwm| j.features.system_ui.switcher_card_rows().unwrap().1.len();
+        let mut key = |j: &mut Jwm, k, repeat| {
+            dispatch_shell_test_key(j, &mut backend, &input, k, Mods::ALT | Mods::CAPS, repeat);
+        };
+        key(&mut jwm, keys::KEY_F2, false);
+        key(&mut jwm, keys::KEY_F2, true);
+        assert_eq!(count(&jwm), 2);
+        assert_eq!(selected(&jwm), Some(101));
+        let page = jwm.switcher_cards().unwrap();
+        assert_eq!(page.isolated_app.as_deref(), Some("Editor"));
+        assert_eq!(page.search_total, None);
+        assert_eq!(jwm.reserved_picker_digits(), 0);
+        key(&mut jwm, keys::KEY_2, false);
+        assert_eq!(selected(&jwm), Some(103));
+        key(&mut jwm, keys::KEY_F2, false);
+        assert_eq!(selected(&jwm), Some(103));
+        assert_eq!(count(&jwm), 4);
+        key(&mut jwm, keys::KEY_p, false);
+        key(&mut jwm, keys::KEY_F2, false);
+        key(&mut jwm, keys::KEY_l, false);
+        assert_eq!(count(&jwm), 2);
+        assert_eq!(
+            jwm.features.system_ui.overlay_parts().query.as_deref(),
+            Some("pl")
+        );
+        key(&mut jwm, keys::KEY_z, false);
+        assert_eq!(selected(&jwm), None);
+        key(&mut jwm, keys::KEY_F2, false);
+        assert_eq!(count(&jwm), 0);
+        key(&mut jwm, keys::KEY_BackSpace, false);
+        assert_eq!(count(&jwm), 4);
+        assert_eq!(selected(&jwm), Some(100));
+        jwm.key_bindings.push(WMKey::new(
+            Mods::ALT,
+            keys::KEY_F2,
+            Some(Jwm::window_switcher as WMFuncType),
+            WMArgEnum::Int(1),
+        ));
+        assert!(!jwm.switcher_cards().unwrap().app_shortcut);
+        key(&mut jwm, keys::KEY_F2, false);
+        assert_eq!(count(&jwm), 4);
+        assert_eq!(selected(&jwm), Some(101));
+        assert_eq!(jwm.get_selected_client_key(), Some(clients[0]));
+    }
+
+    #[test]
+    fn switcher_app_filter_rechecks_identity_and_never_broadens_app_windows() {
+        let (mut jwm, mut backend, _) = repeat_dispatch_fixture();
+        let monitor = jwm.state.monitor_order[0];
+        for window in 100..103 {
+            let key = add_floating_configure_client(
+                &mut jwm,
+                WindowId::from_raw(window),
+                monitor,
+                0,
+                false,
+            );
+            jwm.state.clients[key].class = if window == 102 { "Browser" } else { "Editor" }.into();
+        }
+        let mut entries = jwm.window_switcher_snapshot();
+        entries.sort_by_key(|entry| entry.window);
+        jwm.install_window_cards(&mut backend, &entries, false, 0);
+        assert!(jwm.toggle_switcher_app());
+        let key = entries[0].client_key;
+        jwm.state.clients[key].class = "Browser".into();
+        assert!(jwm.switcher_action_target(100, key).is_none());
+        assert!(jwm.switcher_cards().unwrap().cards[0].window.is_none());
+        assert_eq!(
+            jwm.features.system_ui.remove_selected_switcher_row(),
+            Some((100, false))
+        );
+        assert!(jwm.toggle_switcher_app());
+        assert_eq!(
+            jwm.features.system_ui.switcher_card_rows().unwrap().1.len(),
+            2
+        );
+        assert!(jwm.toggle_switcher_app());
+        assert_eq!(
+            jwm.features.system_ui.remove_selected_switcher_row(),
+            Some((101, true))
+        );
+        jwm.install_window_cards(&mut backend, &entries[1..2], true, 0);
+        assert!(!jwm.toggle_switcher_app());
+        assert!(!jwm.switcher_cards().unwrap().app_filter);
+        assert!(jwm.features.switcher_app.is_none());
+    }
+
+    #[test]
     fn switcher_search_preserves_highlight_and_filters_live_mru_across_pages() {
         use crate::jwm::types::{WMFuncType, WMKey};
         let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
@@ -13474,6 +13746,67 @@ mod tests {
             jwm.features.system_ui.selected_switcher_window(),
             Some(survivor.raw())
         );
+    }
+
+    #[test]
+    fn year_overview_only_commits_on_open_and_keeps_the_preferred_day() {
+        use crate::backend::api::CalendarAction;
+        use crate::jwm::features::SystemUiState;
+        use chrono::Datelike;
+        let (mut jwm, mut backend, input) = repeat_dispatch_fixture();
+        jwm.s_w = 1280;
+        jwm.s_h = 800;
+        let date = |month, day| chrono::NaiveDate::from_ymd_opt(2024, month, day).unwrap();
+        let start = date(1, 31);
+        jwm.features.system_ui = SystemUiState::calendar(start.and_hms_opt(12, 0, 0).unwrap());
+        let mut key = |jwm: &mut Jwm, key, repeat| {
+            dispatch_shell_test_key(jwm, &mut backend, &input, key, Mods::NUMLOCK, repeat)
+        };
+        key(&mut jwm, keys::KEY_space, false);
+        key(&mut jwm, keys::KEY_y, false);
+        key(&mut jwm, keys::KEY_y, true);
+        key(&mut jwm, keys::KEY_Right, false);
+        let draft = jwm.features.system_ui.calendar_overview().unwrap();
+        assert_eq!(draft.cursor.month, 2);
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(start));
+        key(&mut jwm, keys::KEY_Down, false);
+        assert_eq!(
+            jwm.features
+                .system_ui
+                .calendar_overview()
+                .unwrap()
+                .cursor
+                .month,
+            2 + draft.columns as u32
+        );
+        key(&mut jwm, keys::KEY_Escape, false);
+        assert!(jwm.features.system_ui.calendar_overview().is_none());
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(start));
+        key(&mut jwm, keys::KEY_y, false);
+        key(&mut jwm, keys::KEY_Right, false);
+        key(&mut jwm, keys::KEY_Return, false);
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(date(2, 29)));
+        assert!(matches!(
+            jwm.features.system_ui,
+            SystemUiState::Calendar { copied: None, .. }
+        ));
+        key(&mut jwm, keys::KEY_Right, false);
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(date(3, 31)));
+        jwm.activate_calendar(&mut backend, CalendarAction::ShowYear(date(3, 31)));
+        jwm.activate_calendar(
+            &mut backend,
+            CalendarAction::PickDay(start.with_year(2023).unwrap()),
+        );
+        assert!(jwm.features.system_ui.calendar_overview().is_some());
+        jwm.activate_calendar(&mut backend, CalendarAction::PickDay(date(6, 4)));
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(date(6, 4)));
+        jwm.activate_calendar(&mut backend, CalendarAction::ShowYear(date(6, 4)));
+        jwm.activate_calendar(&mut backend, CalendarAction::Today);
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(date(6, 4)));
+        assert!(jwm.features.system_ui.close_calendar_overview(true));
+        assert_eq!(jwm.features.system_ui.selected_date(), Some(start));
+        assert_eq!(jwm.features.system_ui.calendar_anchor(), Some(start));
+        assert!(jwm.features.system_ui.calendar_overview().is_none());
     }
 
     #[test]

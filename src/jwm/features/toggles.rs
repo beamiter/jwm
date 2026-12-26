@@ -2548,18 +2548,33 @@ impl Jwm {
             self.sync_system_ui(backend);
             return;
         }
-        let Some((id, _)) = self.features.system_ui.clipboard_target() else {
-            return;
-        };
-        if expected != id {
-            return;
-        }
-        let Some(ClipboardEntry::Text { text, .. }) = self.features.clipboard.entry_by_id(id)
-        else {
-            return;
-        };
-        let Some(literal) = variant(text, action) else {
-            return;
+        let (literal, count) = if let Some(selection) = self.features.system_ui.clipboard_marks() {
+            if action != ClipboardAction::CopyMarked || expected != selection.revision() {
+                return;
+            }
+            match selection.joined(&self.features.clipboard) {
+                Ok(text) => (text, selection.len()),
+                Err(reason) => {
+                    self.features.system_ui.set_clipboard_message(reason);
+                    self.sync_system_ui(backend);
+                    return;
+                }
+            }
+        } else {
+            let Some((id, _)) = self.features.system_ui.clipboard_target() else {
+                return;
+            };
+            if expected != id {
+                return;
+            }
+            let Some(ClipboardEntry::Text { text, .. }) = self.features.clipboard.entry_by_id(id)
+            else {
+                return;
+            };
+            let Some(literal) = variant(text, action) else {
+                return;
+            };
+            (literal, 1)
         };
         if backend.set_clipboard_text(&literal) {
             self.record_clipboard(&literal);
@@ -2575,6 +2590,8 @@ impl Jwm {
                         ClipboardAction::Host => "Host copied".into(),
                         ClipboardAction::JoinLines => "Copied as one line".into(),
                         ClipboardAction::Dedent => "Copied without shared indentation".into(),
+                        ClipboardAction::CopyMarked if count == 1 => "Copied 1 item".into(),
+                        ClipboardAction::CopyMarked => format!("Copied {count} items"),
                     },
                     timeout_ms: 1800,
                     ..Default::default()
@@ -2584,14 +2601,33 @@ impl Jwm {
             self.features.system_ui.set_clipboard_message(match action {
                 ClipboardAction::Color(_) => "Could not copy color",
                 ClipboardAction::CleanLink | ClipboardAction::Host => "Could not copy link",
-                ClipboardAction::JoinLines | ClipboardAction::Dedent => "Could not copy text",
+                ClipboardAction::JoinLines
+                | ClipboardAction::Dedent
+                | ClipboardAction::CopyMarked => "Could not copy text",
             });
             self.sync_system_ui(backend);
         }
     }
 
-    /// Put the selected entry back on the clipboard and close the picker.
+    pub(crate) fn toggle_clipboard_mark(&mut self, backend: &mut dyn Backend) {
+        if !self.system_ui_dirty {
+            self.features
+                .system_ui
+                .toggle_clipboard_mark(&self.features.clipboard);
+        }
+        self.sync_system_ui(backend);
+    }
+
+    /// Put the selection back on the clipboard and close the picker.
     pub(crate) fn copy_selected_clipboard(&mut self, backend: &mut dyn Backend) {
+        if let Some(selection) = self.features.system_ui.clipboard_marks() {
+            self.copy_clipboard_variant(
+                backend,
+                selection.revision(),
+                crate::backend::api::ClipboardAction::CopyMarked,
+            );
+            return;
+        }
         let Some(index) = self.features.system_ui.selected_clipboard() else {
             return;
         };
@@ -3626,6 +3662,7 @@ impl Jwm {
         // The Alt+Tab switcher's commit modifiers die with its panel, however
         // the panel went away.
         self.features.window_switcher_mods = Mods::empty();
+        self.features.switcher_app = None;
         // So does an armed control-center slider drag: once the pointer grab
         // is gone its release may never reach the WM.
         self.control_slider_drag = None;
@@ -3704,6 +3741,7 @@ impl Jwm {
         self.features.system_ui_return_to_hub = false;
         // So do the Alt+Tab switcher's commit modifiers.
         self.features.window_switcher_mods = Mods::empty();
+        self.features.switcher_app = None;
         // And an armed slider drag: it belongs to the outgoing panel.
         self.control_slider_drag = None;
         self.system_ui_scroll_drag_x = None;

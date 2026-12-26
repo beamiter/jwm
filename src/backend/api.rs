@@ -1576,6 +1576,7 @@ pub enum ClipboardAction {
     Host,
     JoinLines,
     Dedent,
+    CopyMarked,
 }
 
 impl ClipboardAction {
@@ -1586,6 +1587,7 @@ impl ClipboardAction {
             Self::Host => "Host",
             Self::JoinLines => "Join lines",
             Self::Dedent => "Dedent",
+            Self::CopyMarked => "Copy selection",
         }
     }
 }
@@ -1613,6 +1615,21 @@ impl ClipboardPreview {
             shortcuts: [true; 3],
         }
     }
+}
+
+/// Measured sRGB pixels for a single text contrast sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContrastAnswer {
+    pub foreground: [u8; 4],
+    pub background: [u8; 4],
+    pub ratio: f64,
+}
+
+/// Only one illustration can occupy the calculator's single copy target.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CalculatorVisual {
+    Clock(ClockAnswer),
+    Contrast(ContrastAnswer),
 }
 
 /// Destination shown in a launcher clock answer. The timestamp and
@@ -1667,6 +1684,10 @@ pub struct SwitcherCard {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SwitcherCards {
     pub cards: Vec<SwitcherCard>,
+    /// Optional app isolation on top of the ordinary Alt+Tab snapshot.
+    pub app_filter: bool,
+    pub app_shortcut: bool,
+    pub isolated_app: Option<String>,
     /// Size of the opening window set when searching, before filtering.
     pub search_total: Option<usize>,
     /// Ctrl+U can clear the query without re-triggering a switcher binding.
@@ -1741,7 +1762,7 @@ pub struct SystemUiOverlay {
     /// Shift+Enter can restore the selected minimized pair.
     pub switcher_can_restore_pair: bool,
     pub picker_detail: Option<PickerDetail>,
-    pub clock_answer: Option<ClockAnswer>,
+    pub calculator_visual: Option<CalculatorVisual>,
     pub activity_rows: Vec<ActivityRow>,
     pub quiet_bar:
         Option<Box<crate::backend::compositor_common::system_ui_panel::notices::QuietHeader>>,
@@ -1919,6 +1940,7 @@ pub enum SystemUiButton {
     CopyClipboard(u64, ClipboardAction),
     SearchScope(SearchScope),
     Calendar(CalendarAction),
+    SwitcherApp,
     SnapRatio(u8),
     Notice(NoticeButton),
     QueryClear,
@@ -1971,6 +1993,7 @@ pub enum SystemUiHitTarget {
     CopyClipboard(u64, ClipboardAction),
     SearchScope(SearchScope),
     Calendar(CalendarAction),
+    SwitcherApp,
     SnapRatio(u8),
     /// No system-UI frame has been painted yet (or this backend has no
     /// compositor hit map). Input should be left untouched.
@@ -2003,6 +2026,7 @@ pub enum SystemUiHitTarget {
 impl SystemUiHitTarget {
     pub(crate) fn button(self) -> Option<SystemUiButton> {
         match self {
+            Self::SwitcherApp => Some(SystemUiButton::SwitcherApp),
             Self::SnapRatio(ratio) => Some(SystemUiButton::SnapRatio(ratio)),
             Self::QueryClear => Some(SystemUiButton::QueryClear),
             Self::Prompt(action) => Some(SystemUiButton::Prompt(action)),
@@ -2063,7 +2087,8 @@ impl SystemUiOverlay {
             && self.query.is_some()
             && self.snap_assist.is_none()
         {
-            return crate::backend::compositor_common::switcher_cards::empty_search(viewport);
+            return crate::backend::compositor_common::switcher_cards::empty_search(viewport)
+                .map(|layout| layout.with_app_filter(strip.app_filter));
         }
         if strip.cards.len() != self.items.len()
             || self.selected.is_none_or(|i| i >= strip.cards.len())
@@ -2079,6 +2104,7 @@ impl SystemUiOverlay {
             )
         } else {
             crate::backend::compositor_common::switcher_cards::geometry(viewport, strip.cards.len())
+                .map(|layout| layout.with_app_filter(strip.app_filter))
         }
     }
 

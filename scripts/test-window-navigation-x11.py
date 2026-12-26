@@ -333,17 +333,18 @@ def run_case(binary, backend, work, children):
     xdo("key", "1", "keyup", "Super_L")
     wait(lambda: not panel() and selected() == workbox, "same-app digit on Super release")
 
-    # Start on C, highlight workreport, then jump backwards to the last
-    # Study window on another page. Focus must stay on C until Alt is up.
-    for target in (workbox, a, b, d, targets["personal"], targets["workreport"], c):
-        FIXTURE.command(ipc, "focus_tab", [str(monitor["num"]), str(tabs().index(target))])
-        wait(lambda: selected() == target, f"mixed-app MRU at {target}")
-    xdo("keydown", "Alt_L", "key", "Tab")
-    wait(lambda: panel() == "window_switcher", "mixed-app switcher")
-    xdo("key", "shift+grave")
-    require(panel() == "window_switcher" and selected() == c, "backtick committed early")
-    xdo("keyup", "Alt_L")
-    wait(lambda: not panel() and selected() == workbox, "highlighted app across pages")
+    # Start on C and highlight workreport. The third Study window
+    # is workbox. Without isolation the third result would be personal.
+    for gesture in [("F2", "3"), ("shift+grave",)]:
+        for target in (workbox, a, b, d, targets["personal"], targets["workreport"], c):
+            FIXTURE.command(ipc, "focus_tab", [str(monitor["num"]), str(tabs().index(target))])
+            wait(lambda: selected() == target, f"mixed-app MRU at {target}")
+        xdo("keydown", "Alt_L", "key", "Tab")
+        wait(lambda: panel() == "window_switcher", "mixed-app switcher")
+        xdo("key", *gesture)
+        require(panel() == "window_switcher" and selected() == c, "app switch committed early")
+        xdo("keyup", "Alt_L")
+        wait(lambda: not panel() and selected() == workbox, f"highlighted app via {gesture}")
 
     # Send one window from the combined view to tag 3 without following it.
     # Enter follows the move only on a separate press.
@@ -494,6 +495,12 @@ def run_case(binary, backend, work, children):
     xdo("key", "space", "shift+Up", "Return")
     wait(lambda: query("get_clipboard")["entries"][0]["preview"] == f"{start}/{end}",
          "calendar copied the date range")
+    xdo("key", "y", "Page_Down", "Escape", "Return")
+    require(panel() == "calendar", "leaving year view closed the calendar")
+    require(query("get_clipboard")["entries"][0]["preview"] == f"{start}/{end}",
+            "browsing the year changed the selected range")
+    xdo("key", "y", "Right", "Left", "Return")
+    require(panel() == "calendar", "opening a month closed the calendar")
     xdo("key", "space", "shift+Down", "Return")
     wait(lambda: query("get_clipboard")["entries"][0]["preview"] == end,
          "calendar returned to single date")
@@ -548,6 +555,21 @@ def run_case(binary, backend, work, children):
     xdo("type", "--clearmodifiers", "--delay", 35, "time: 2026-07-14 17:30 Los Angeles to Tokyo")
     xdo("key", "Return")
     wait(lambda: not panel() and newest() == "2026-07-15 09:30 +09:00", "world clock across midnight")
+
+    xdo("key", "alt+r")
+    wait(lambda: panel() == "launcher", "color contrast")
+    xdo("type", "--clearmodifiers", "--delay", 40, "contrast: #777 on #fff")
+    xdo("key", "Return")
+    wait(lambda: not panel() and newest() == "4.48:1", "copy contrast ratio near AA threshold")
+
+    for line in ("Third", "Second", "First"):
+        FIXTURE.command(ipc, "clipboard_record", {"text": line})
+    xdo("key", "ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "mark clipboard copies")
+    xdo("key", "ctrl+space", "Down", "Down", "ctrl+space", "Up", "ctrl+space")
+    require(newest() == "First", "marking a copy changed the clipboard")
+    xdo("key", "Return")
+    wait(lambda: not panel() and newest() == "First Third Second", "clipboard selection order")
 
     FIXTURE.command(ipc, "clipboard_record", {"text": "rgba(255, 0, 0, 0.5)"})
     xdo("key", "ctrl+alt+v")
@@ -605,7 +627,8 @@ def main():
             try:
                 run_case(args.jwm.resolve(), backend, Path(tmp), children)
                 print(f"PASS {backend} focus, tabs, workspace search, switcher, Expose, "
-                      "launcher, controls, layout comparison, timed quiet, date ranges, world clock, shortcuts, "
+                      "app isolation, launcher, controls, layout comparison, timed quiet, year view, "
+                      "date ranges, world clock, color contrast, clipboard selection, shortcuts, "
                       "appearance, date arithmetic, clipboard colors and links, app pins and wallpapers")
             except Exception:
                 log = Path(tmp) / "jwm.log"

@@ -46,6 +46,7 @@ pub(crate) struct Geometry {
     pub(crate) footer: Rect,
     pub(crate) counter: Rect,
     pub(crate) assist: Option<Assist>,
+    pub(crate) app_filter: Option<Rect>,
 }
 
 #[derive(Clone, Copy)]
@@ -272,6 +273,7 @@ fn layout_page(viewport: Rect, count: usize, m: Metrics) -> Option<Geometry> {
     Some(Geometry {
         panel: [x, y, panel_width, panel_height],
         assist: None,
+        app_filter: None,
         title: [x + pad, y + pad],
         hint,
         header: [
@@ -310,6 +312,18 @@ pub(crate) fn ratio_parts([x, y, w, h]: Rect, font: f32) -> (Rect, Rect) {
 }
 
 impl Geometry {
+    /// Reserve a header button beside the page count. The hit map, control
+    /// material and text all use this same rect in logical output coordinates.
+    pub(crate) fn with_app_filter(mut self, enabled: bool) -> Self {
+        let [x, y, w, h] = self.header;
+        if enabled && self.assist.is_none() && w >= 145. && h >= 20. {
+            let button = (w * 0.5).clamp(76., h * 5.8);
+            self.header[2] -= button + 8.;
+            self.app_filter = Some([x + w - button, y, button, h]);
+        }
+        self
+    }
+
     pub(crate) fn indicator(&self, index: usize) -> Option<Rect> {
         let card = self.cards.get(index)?;
         let [x, y, w, h] = card.rect;
@@ -328,6 +342,14 @@ impl Geometry {
     ) -> Vec<Control> {
         let mut controls = Vec::with_capacity(self.cards.len() * 5);
         let ui = style.ui;
+        if let Some(rect) = self.app_filter {
+            let active = overlay
+                .switcher
+                .as_ref()
+                .is_some_and(|p| p.isolated_app.is_some());
+            let button = crate::backend::api::SystemUiButton::SwitcherApp;
+            controls.push(style.choice_button(rect, active, buttons.interaction(button)));
+        }
         if let Some(assist) = &self.assist {
             for (index, &rect) in assist.ratios.iter().enumerate() {
                 let selected = index == usize::from(assist.selected);
@@ -640,6 +662,25 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn app_filter_keeps_the_counter_and_card_hit_map_separate() {
+        use crate::backend::compositor_common::system_ui_panel::{Hit, HitGeometry};
+        for (width, count) in [(400., 1), (1280., 4), (720., 0)] {
+            let base = layout_page([-width, 40., width, 480.], count, metrics(1., 18.)).unwrap();
+            let geometry = base.clone().with_app_filter(true);
+            let [x, y, w, h] = geometry.app_filter.unwrap();
+            assert!(inside(base.header, [x, y, w, h]));
+            assert!(geometry.header[0] + geometry.header[2] < x);
+            assert!(geometry.counter[0] > x + w);
+            assert_eq!(geometry.cards, base.cards);
+            let center = |g: &Geometry| {
+                HitGeometry::for_switcher(g).hit_test(f64::from(x + w / 2.), f64::from(y + h / 2.))
+            };
+            assert_eq!(center(&geometry), Hit::SwitcherApp);
+            assert_eq!(center(&base), Hit::Panel);
         }
     }
 

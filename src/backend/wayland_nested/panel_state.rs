@@ -115,6 +115,7 @@ impl PanelState {
             Hit::Preview => SystemUiHitTarget::Preview,
             Hit::Item(row, x) => SystemUiHitTarget::Item(row, x),
             Hit::Query => SystemUiHitTarget::Query,
+            Hit::SwitcherApp => SystemUiHitTarget::SwitcherApp,
             Hit::SnapRatio(ratio) => SystemUiHitTarget::SnapRatio(ratio),
             Hit::QueryClear => SystemUiHitTarget::QueryClear,
             Hit::Prompt(action) => SystemUiHitTarget::Prompt(action),

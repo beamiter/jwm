@@ -665,7 +665,7 @@ impl WMController for Jwm {
                     & crate::jwm::features::switcher::release_commit_mods(),
             )
         });
-        if commits {
+        if commits && !self.cancel_switcher_app_press(backend) {
             if let Err(e) = self.commit_window_switcher(backend) {
                 error!(
                     "Error committing window switcher on modifier release: {:?}",
@@ -840,6 +840,11 @@ impl WMController for Jwm {
                             self.copy_clipboard_variant(backend, id, format)
                         }
                         SystemUiButton::Calendar(action) => self.activate_calendar(backend, action),
+                        SystemUiButton::SwitcherApp => {
+                            if self.toggle_switcher_app() {
+                                self.sync_system_ui(backend);
+                            }
+                        }
                         SystemUiButton::SnapRatio(index) => self.choose_snap_ratio(backend, index),
                         SystemUiButton::Preview(action) => {
                             self.finish_appearance_preview(backend, action)
@@ -2244,6 +2249,16 @@ impl Jwm {
                     self.scroll_system_ui_from_pointer(backend, 1, wheel_row, shift);
                 }
                 1 => match hit {
+                    SystemUiHitTarget::Item(row, _)
+                        if self.features.system_ui.is_clipboard_picker()
+                            && !self.features.system_ui.clipboard_clear_pending()
+                            && (self.features.system_ui.clipboard_marks().is_some()
+                                || backend.key_ops().clean_mods(state).contains(Mods::SHIFT)) =>
+                    {
+                        if self.features.system_ui.select_visible_row(row).is_some() {
+                            self.toggle_clipboard_mark(backend);
+                        }
+                    }
                     SystemUiHitTarget::Item(row, text_x) => {
                         // Click-to-position: a press that lands on a slider
                         // row's bar sets the value and arms a drag; a press
@@ -2281,7 +2296,8 @@ impl Jwm {
                         let _ = self.features.system_ui.seek_scroll(t);
                         self.sync_system_ui(backend);
                     }
-                    SystemUiHitTarget::SnapRatio(_)
+                    SystemUiHitTarget::SwitcherApp
+                    | SystemUiHitTarget::SnapRatio(_)
                     | SystemUiHitTarget::CopyClipboard(..)
                     | SystemUiHitTarget::Notice(_)
                     | SystemUiHitTarget::Calendar(_)
@@ -5099,6 +5115,42 @@ mod tests {
         assert!(!jwm.do_not_disturb);
         assert!(jwm.features.notifications.quiet_until().is_none());
         assert!(jwm.features.system_ui.is_notification_center());
+    }
+
+    #[test]
+    fn clipboard_shift_click_marks_in_order_and_requires_a_live_copy_button() {
+        use crate::backend::api::ClipboardAction::CopyMarked;
+        use crate::jwm::features::SystemUiState;
+        let mut jwm = empty_jwm();
+        let mut backend = RenderSpyBackend::new();
+        jwm.features.clipboard.record("second", 1);
+        jwm.features.clipboard.record("first", 2);
+        jwm.features.system_ui = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        for (row, mods) in [(1, Mods::SHIFT), (0, Mods::empty())] {
+            backend
+                .key_ops
+                .solar_modifiers
+                .store(mods.bits() as u32, AtomicOrdering::Relaxed);
+            backend.system_ui_hit = SystemUiHitTarget::Item(row, 10.);
+            capture_press(&mut jwm, &mut backend, 60., 10.);
+            capture_release(&mut jwm, &mut backend, 60., 10.);
+        }
+        let rev = jwm.features.system_ui.clipboard_marks().unwrap().revision();
+        backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(rev, CopyMarked);
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        jwm.toggle_clipboard_mark(&mut backend);
+        jwm.toggle_clipboard_mark(&mut backend);
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert!(backend.clipboard_offers.is_empty());
+        let fresh = jwm.features.system_ui.clipboard_marks().unwrap().revision();
+        assert_ne!(rev, fresh);
+        backend.system_ui_hit = SystemUiHitTarget::CopyClipboard(fresh, CopyMarked);
+        capture_press(&mut jwm, &mut backend, 60., 10.);
+        capture_release(&mut jwm, &mut backend, 60., 10.);
+        assert_eq!(backend.clipboard_offers, ["second\nfirst"]);
+        assert!(!jwm.features.system_ui.is_active());
+        let reopened = SystemUiState::clipboard_picker(&jwm.features.clipboard);
+        assert!(reopened.clipboard_marks().is_none());
     }
 
     #[test]

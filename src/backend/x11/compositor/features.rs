@@ -459,6 +459,7 @@ impl<C: CompositorConnection> Compositor<C> {
             Some(Hit::CopyClipboard(id, format)) => SystemUiHitTarget::CopyClipboard(id, format),
             Some(Hit::Notice(button)) => SystemUiHitTarget::Notice(button),
             Some(Hit::Query) => SystemUiHitTarget::Query,
+            Some(Hit::SwitcherApp) => SystemUiHitTarget::SwitcherApp,
             Some(Hit::SnapRatio(ratio)) => SystemUiHitTarget::SnapRatio(ratio),
             Some(Hit::QueryClear) => SystemUiHitTarget::QueryClear,
             Some(Hit::Prompt(action)) => SystemUiHitTarget::Prompt(action),

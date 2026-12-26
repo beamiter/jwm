@@ -370,6 +370,7 @@ impl Jwm {
             rows,
             row_icons: Vec::new(),
             source_rows: None,
+            clipboard_selection: None,
             selected,
             message: format!(
                 "{} · preview only · choose each action; Esc cancels",

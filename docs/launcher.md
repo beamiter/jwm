@@ -75,6 +75,7 @@ and the separate restore picker keep their own controls.
 | `sessions: project` or `会话：project` | Registered agent sessions |
 | `scenes: work` or `场景：work` | Saved work scenes |
 | `5 km to mi` or `5公里转英里` | Convert a quantity and copy the number with Enter |
+| `contrast: #172554 on #DBEAFE` or `对比度：#777 #fff` | Preview [text contrast](#color-contrast) and copy the ratio with Enter |
 | `date: today + 2w` or `日期：今天加2周` | Find a [calendar date](#calendar-dates) and copy it with Enter |
 | `> xterm` | Run a program directly |
 
@@ -263,6 +264,30 @@ Arithmetic requires an operator, so `42` remains a search. Queries like
 `＝` to keep the calculator open while editing. With this prefix an
 incomplete or invalid calculation, including division by zero, shows a
 hint and disables activation. Clear with `Ctrl+U` to search again.
+
+## Color contrast
+
+Open **Alt+R** and type `contrast: #172554 on #DBEAFE`. The first color is
+the text and the second is its background. Press **Enter** or click the
+answer to copy `12.04:1`. Wider panels also show a sample in the two colors,
+their resolved HEX values and four WCAG 2.2 text contrast checks.
+
+| Query | Ratio | Highest level for normal and large text |
+| --- | --- | --- |
+| `contrast: #000 #fff` | 21.00:1 | AAA for both |
+| `contrast: rgb(118, 118, 118) on #fff` | 4.54:1 | AA normal, AAA large |
+| `对比度：＃７７７ ＃ｆｆｆ` | 4.48:1 | Large text only, AA |
+
+The colors use the [clipboard color formats](clipboard.md#copy-a-color-in-another-format).
+Separate them with spaces or `on`. A transparent foreground is composited
+onto the opaque background in 8-bit sRGB. Incomplete inputs and transparent
+backgrounds show a hint and leave the clipboard untouched.
+
+Normal text needs 4.5:1 for AA and 7:1 for AAA. Large text (at least
+18 pt regular or 14 pt bold) needs 3:1 for AA and 4.5:1 for AAA. The
+checks use the unrounded ratio. A result just below a cutoff can read
+`<4.50:1` to avoid displaying a passing value. This checks one pair of
+colors locally. It does not assess the rest of a page or application.
 
 ## World clock
 

@@ -17,8 +17,10 @@
 
 mod link;
 mod multiline;
+mod selection;
 use crate::backend::api::{ClipboardAction, ClipboardPreview, ClipboardScope, ColorFormat};
 use crate::config::CONFIG;
+pub use selection::ClipboardSelection;
 use std::collections::VecDeque;
 
 /// Entries kept before the oldest is dropped.
@@ -544,6 +546,13 @@ pub(super) struct ClipboardRow {
 /// previews. The generated function forms can be copied again.
 #[must_use]
 pub fn parse_color_literal(text: &str) -> Option<[f32; 4]> {
+    let (rgb, alpha) = parse_color_components(text)?;
+    Some([rgb[0], rgb[1], rgb[2], alpha as f32])
+}
+
+/// Keep the original alpha precision until compositing onto a known
+/// background. The general-purpose UI preview uses f32 for all channels.
+pub(super) fn parse_color_components(text: &str) -> Option<([f32; 3], f64)> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
         return None;
@@ -586,12 +595,7 @@ pub fn parse_color_literal(text: &str) -> Option<[f32; 4]> {
             ),
             _ => return None,
         };
-        return Some([
-            f32::from(r) / 255.0,
-            f32::from(g) / 255.0,
-            f32::from(b) / 255.0,
-            f32::from(a) / 255.0,
-        ]);
+        return Some(([r, g, b].map(|v| f32::from(v) / 255.), f64::from(a) / 255.));
     }
 
     let lower = trimmed.to_ascii_lowercase();
@@ -606,7 +610,7 @@ pub fn parse_color_literal(text: &str) -> Option<[f32; 4]> {
         return None;
     }
     let a = if has_alpha {
-        let raw = parts[3].parse::<f32>().ok()?;
+        let raw = parts[3].parse::<f64>().ok()?;
         if !raw.is_finite() || !(0.0..=1.0).contains(&raw) {
             return None;
         }
@@ -628,7 +632,7 @@ pub fn parse_color_literal(text: &str) -> Option<[f32; 4]> {
         let channel = |text: &str| text.parse::<u8>().ok().map(|v| f32::from(v) / 255.);
         [channel(parts[0])?, channel(parts[1])?, channel(parts[2])?]
     };
-    Some([r, g, b, a])
+    Some(([r, g, b], a))
 }
 
 /// Only HEX quantizes alpha to a byte. The function forms keep the
@@ -665,6 +669,7 @@ pub(super) fn color_literal([r, g, b, a]: [f32; 4], format: ColorFormat) -> Stri
 /// truncated label or preview is never sent to the system clipboard.
 pub(super) fn variant(text: &str, action: ClipboardAction) -> Option<String> {
     match action {
+        ClipboardAction::CopyMarked => None,
         ClipboardAction::Color(format) => Some(color_literal(parse_color_literal(text)?, format)),
         ClipboardAction::CleanLink | ClipboardAction::Host => link::Link::parse(text)?.copy(action),
         ClipboardAction::JoinLines | ClipboardAction::Dedent => {

@@ -403,6 +403,9 @@ pub enum SystemUiState {
         /// Other lists source their rows from live feature state and leave it
         /// empty. Sharing the catalog keeps render snapshots inexpensive.
         source_rows: Option<Arc<[ListRow]>>,
+        /// Clipboard selection belongs to this picker instance, never to the
+        /// shared history, IPC snapshot or a future visit to the picker.
+        clipboard_selection: Option<Box<super::clipboard::ClipboardSelection>>,
         /// Raster icon paths aligned with `rows`, resolved when the list was
         /// built; empty for every kind but the window switcher and the
         /// notification center, the two lists whose rows stand for
@@ -424,6 +427,8 @@ pub enum SystemUiState {
     },
     Calendar {
         view: crate::jwm::features::CalendarView,
+        /// Independent draft and fitted row stride for the year chooser.
+        overview: Option<super::calendar::YearOverview>,
         /// Retain 31 when browsing through a shorter month.
         preferred_day: u32,
         /// Fixed endpoint until Space or the range button releases it.
@@ -581,6 +586,8 @@ pub enum ListKind {
     /// capacity. Legacy list switchers remain available to touchpad gestures.
     SwitcherCards {
         application_only: bool,
+        /// Filtering by app alone keeps digits and window-close shortcuts.
+        editing: bool,
         capacity: usize,
         decision: Option<crate::jwm::features::switcher::SwitcherDecision>,
     },
@@ -1650,6 +1657,7 @@ impl Clone for SystemUiState {
                 kind,
                 rows,
                 source_rows,
+                clipboard_selection,
                 row_icons,
                 selected,
                 message,
@@ -1661,6 +1669,7 @@ impl Clone for SystemUiState {
                 kind: *kind,
                 rows: rows.clone(),
                 source_rows: source_rows.clone(),
+                clipboard_selection: clipboard_selection.clone(),
                 row_icons: row_icons.clone(),
                 selected: *selected,
                 message: message.clone(),
@@ -1672,10 +1681,12 @@ impl Clone for SystemUiState {
             Self::Calendar {
                 view,
                 clock,
+                overview,
                 preferred_day,
                 anchor,
                 copied,
             } => Self::Calendar {
+                overview: *overview,
                 preferred_day: *preferred_day,
                 anchor: *anchor,
                 copied: *copied,
@@ -2331,6 +2342,7 @@ impl SystemUiState {
     pub fn calendar(now: chrono::NaiveDateTime) -> Self {
         Self::Calendar {
             view: crate::jwm::features::CalendarView::new(now.date()),
+            overview: None,
             preferred_day: chrono::Datelike::day(&now),
             anchor: None,
             copied: None,
@@ -2357,6 +2369,67 @@ impl SystemUiState {
         }
     }
 
+    pub(crate) fn calendar_overview(&self) -> Option<super::calendar::YearOverview> {
+        match self {
+            Self::Calendar { overview, .. } => *overview,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn close_calendar_overview(&mut self, accept: bool) -> bool {
+        let Self::Calendar {
+            view,
+            preferred_day,
+            overview,
+            copied,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let Some(draft) = overview.take() else {
+            return false;
+        };
+        if accept && (draft.cursor != *view || draft.preferred_day != *preferred_day) {
+            *view = draft.cursor;
+            *preferred_day = draft.preferred_day;
+            *copied = None;
+        }
+        true
+    }
+
+    pub(crate) fn calendar_grid(
+        &mut self,
+        viewport: [f32; 2],
+        size: f32,
+    ) -> Option<crate::backend::api::CalendarGrid> {
+        let selected = self.selected_date()?;
+        let Self::Calendar {
+            view,
+            overview,
+            anchor,
+            copied,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let Some(grid) = crate::backend::api::CalendarGrid::new(
+            viewport, size, view.today, selected, *anchor, *copied,
+        ) else {
+            // Do not leave invisible draft input active on a text-only output.
+            *overview = None;
+            return None;
+        };
+        if let Some(draft) = overview {
+            let date = draft.cursor.date(draft.preferred_day)?;
+            let grid = grid.show_year(viewport, size, date);
+            draft.columns = grid.year?.columns as i32;
+            return Some(grid);
+        }
+        Some(grid)
+    }
+
     pub(crate) fn selected_date(&self) -> Option<chrono::NaiveDate> {
         let Self::Calendar {
             view,
@@ -2366,8 +2439,7 @@ impl SystemUiState {
         else {
             return None;
         };
-        let length = super::calendar::days_in_month(view.year, view.month);
-        chrono::NaiveDate::from_ymd_opt(view.year, view.month, (*preferred_day).min(length))
+        view.date(*preferred_day)
     }
 
     pub(crate) fn calendar_anchor(&self) -> Option<chrono::NaiveDate> {
@@ -2509,6 +2581,7 @@ impl SystemUiState {
             rows: Vec::new(),
             row_icons: Vec::new(),
             source_rows: None,
+            clipboard_selection: None,
             selected: 0,
             message: message.into(),
             prompt: None,
@@ -2589,6 +2662,7 @@ impl SystemUiState {
             rows,
             row_icons,
             source_rows: None,
+            clipboard_selection: None,
             selected: 0,
             message: String::new(),
             prompt: None,
@@ -3006,6 +3080,7 @@ impl SystemUiState {
             selected,
             query,
             message,
+            clipboard_selection,
             prompt,
             ..
         } = self
@@ -3020,6 +3095,16 @@ impl SystemUiState {
         // Never redirect Enter, Delete or Ctrl+P to its former neighbour.
         // Keep the inactive state across an empty list and later arrivals.
         let keep_target = refreshing && (previous.is_some() || *selected != 0);
+        // If the final mark was evicted while browsing another row, Enter
+        // must not silently switch to offering that unrelated single copy.
+        let remaining = clipboard_selection
+            .as_mut()
+            .filter(|_| refreshing)
+            .and_then(|selection| {
+                let before = selection.len();
+                selection.refresh(history);
+                (selection.len() < before).then_some(selection.len())
+            });
         let (next_rows, next_icons) = Self::clipboard_rows(history, query);
         *rows = next_rows;
         *row_icons = next_icons;
@@ -3027,6 +3112,14 @@ impl SystemUiState {
             .and_then(|key| rows.iter().position(|row| row.key == key))
             .unwrap_or(if keep_target { rows.len().max(1) } else { 0 });
         message.clear();
+        if let Some(count) = remaining {
+            if count == 0 {
+                *selected = rows.len().max(1);
+                message.push_str("Marked copies are no longer available");
+            } else {
+                *message = format!("Selection changed · {count} remaining");
+            }
+        }
         // A changed history must not be deleted using a confirmation shown
         // for an older set of entries, even if its count happened to match.
         *prompt = None;
@@ -3043,6 +3136,7 @@ impl SystemUiState {
             rows,
             row_icons,
             source_rows: None,
+            clipboard_selection: Some(Box::default()),
             selected: 0,
             message: String::new(),
             prompt: None,
@@ -3144,8 +3238,79 @@ impl SystemUiState {
         &self,
         history: &crate::jwm::features::ClipboardHistory,
     ) -> Option<crate::backend::api::PickerDetail> {
+        if let Some(selection) = self.clipboard_marks() {
+            return selection.detail(history);
+        }
         let (id, start) = self.clipboard_target()?;
         history.detail(id, start)
+    }
+
+    pub(crate) fn clipboard_marks(&self) -> Option<&super::clipboard::ClipboardSelection> {
+        let Self::ListPanel {
+            kind: ListKind::Clipboard,
+            clipboard_selection: Some(selection),
+            prompt: None,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        (selection.len() > 0).then_some(selection)
+    }
+
+    pub(crate) fn cancel_clipboard_marks(&mut self) -> bool {
+        if let Self::ListPanel {
+            clipboard_selection: Some(selection),
+            prompt: None,
+            message,
+            ..
+        } = self
+            && selection.len() > 0
+        {
+            selection.clear();
+            message.clear();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn toggle_clipboard_mark(&mut self, history: &super::ClipboardHistory) {
+        if let Some((id, _)) = self.clipboard_target()
+            && let Self::ListPanel {
+                clipboard_selection: Some(selection),
+                message,
+                ..
+            } = self
+        {
+            message.clear();
+            if let Err(reason) = selection.toggle(id, history) {
+                message.push_str(reason);
+            }
+        }
+    }
+
+    /// Prefix the visible slice after icon fallback, so a missing icon font
+    /// never removes an order number or exposes a private-use glyph.
+    pub(crate) fn number_clipboard_marks(&self, items: &mut [String]) {
+        let Some(selection) = self.clipboard_marks() else {
+            return;
+        };
+        let Self::ListPanel { rows, selected, .. } = self else {
+            return;
+        };
+        let slice = self.rendered_panel_slice(ListKind::Clipboard, *selected, rows.len());
+        for (row, item) in rows
+            .iter()
+            .skip(slice.first)
+            .take(slice.rendered)
+            .zip(items)
+        {
+            if let Ok(id) = row.key.parse()
+                && let Some(n) = selection.number(id)
+            {
+                item.insert_str(0, &format!("#{n}  "));
+            }
+        }
     }
 
     /// Publish only the visible images. The side band discards payloads as
@@ -3852,6 +4017,7 @@ impl SystemUiState {
             },
             rows,
             source_rows,
+            clipboard_selection: None,
             row_icons: Vec::new(),
             selected: 0,
             message: if scanning {
@@ -3988,6 +4154,7 @@ impl SystemUiState {
             rows,
             row_icons: Vec::new(),
             source_rows,
+            clipboard_selection: None,
             selected,
             message: String::new(),
             prompt: None,
@@ -4237,6 +4404,7 @@ impl SystemUiState {
             rows,
             row_icons: Vec::new(),
             source_rows: None,
+            clipboard_selection: None,
             selected,
             message: "Global appearance · Enter saves; Ctrl+Enter changes this session only".into(),
             prompt: None,
@@ -4290,6 +4458,7 @@ impl SystemUiState {
             rows,
             row_icons: Vec::new(),
             source_rows: None,
+            clipboard_selection: None,
             selected,
             message: String::new(),
             prompt: None,
@@ -4386,6 +4555,7 @@ impl SystemUiState {
             rows,
             row_icons: Vec::new(),
             source_rows: None,
+            clipboard_selection: None,
             selected,
             message: String::new(),
             prompt: None,
@@ -4461,6 +4631,7 @@ impl SystemUiState {
             rows,
             row_icons,
             source_rows: None,
+            clipboard_selection: None,
             selected,
             message: String::new(),
             prompt: None,
@@ -4507,6 +4678,7 @@ impl SystemUiState {
             ListKind::SwitcherCards {
                 application_only: *application_only,
                 capacity: *capacity,
+                editing: false,
                 decision: None,
             },
             *selected,
@@ -8605,6 +8777,7 @@ mod tests {
             kind: ListKind::Notifications(Default::default()),
             rows,
             source_rows: None,
+            clipboard_selection: None,
             row_icons: (0..30).map(|i| Some(format!("icon-{i}"))).collect(),
             selected: 2,
             message: "Status".into(),
@@ -9962,6 +10135,7 @@ mod tests {
             ],
             row_icons: Vec::new(),
             source_rows: None,
+            clipboard_selection: None,
             selected: 0,
             message: String::new(),
             prompt: None,
@@ -10020,6 +10194,7 @@ mod tests {
             rows,
             row_icons: Vec::new(),
             source_rows: None,
+            clipboard_selection: None,
             selected: 15,
             message: String::new(),
             prompt: None,
@@ -10070,6 +10245,37 @@ mod tests {
             history.record(text, index as u64);
         }
         history
+    }
+
+    #[test]
+    fn losing_part_of_a_clipboard_selection_warns_before_copying_the_remainder() {
+        let mut history = clipboard_history(&["one", "two", "three"]);
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        panel.toggle_clipboard_mark(&history);
+        panel.move_selection(1);
+        panel.toggle_clipboard_mark(&history);
+        history.remove(0);
+        panel.refresh_clipboard(&history);
+        assert_eq!(panel.clipboard_marks().unwrap().len(), 1);
+        assert!(
+            matches!(&panel,SystemUiState::ListPanel{message,..} if message=="Selection changed · 1 remaining")
+        );
+    }
+
+    #[test]
+    fn losing_the_final_clipboard_mark_never_redirects_enter_to_another_row() {
+        let mut history = clipboard_history(&["one", "two", "three"]);
+        let mut panel = SystemUiState::clipboard_picker(&history);
+        panel.toggle_clipboard_mark(&history);
+        panel.move_selection(1);
+        assert_eq!(panel.selected_clipboard(), Some(1));
+        history.remove(0);
+        panel.refresh_clipboard(&history);
+        assert!(panel.clipboard_marks().is_none());
+        assert!(panel.selected_clipboard().is_none());
+        assert!(panel.clipboard_detail(&history).is_none());
+        panel.move_selection(1);
+        assert!(panel.selected_clipboard().is_some());
     }
 
     #[test]
@@ -13541,6 +13747,7 @@ Keywords=action-only;
             rows,
             row_icons: icons,
             source_rows: None,
+            clipboard_selection: None,
             selected: 15,
             message: String::new(),
             prompt: None,
@@ -13635,6 +13842,7 @@ Keywords=action-only;
             rows: vec![row(3), row(2), row(1)],
             row_icons: vec![None, None, None],
             source_rows: None,
+            clipboard_selection: None,
             selected: 1,
             message: String::new(),
             prompt: None,
@@ -14263,6 +14471,33 @@ Keywords=action-only;
     }
 
     #[test]
+    fn launcher_color_contrast_card_copies_the_ratio_and_rejects_partial_edits() {
+        let mut state = launcher_with_windows(&[("contrast:", false)], &[], "");
+        for ch in "contrast: #777 on #fff".chars() {
+            state.push_char(ch);
+        }
+        assert!(matches!(
+            state.calculator_visual(),
+            Some(crate::backend::api::CalculatorVisual::Contrast(_))
+        ));
+        let detail = state.launcher_detail().unwrap();
+        assert_eq!(detail.title, "4.48:1");
+        assert!(detail.body.contains("Normal AA   ·   4.5:1   ·   Fail"));
+        assert_eq!(state.computed_result(), Some("4.48:1"));
+        assert!(state.overlay_parts().items[0].contains("AA large only"));
+        assert_eq!(state.select_visible_row(0), Some(false));
+        assert!(!state.launcher_shortcuts_enabled());
+        state.backspace();
+        assert_eq!(state.overlay_parts().title, "Color contrast");
+        assert!(state.calculator_visual().is_none());
+        assert!(state.computed_result().is_none());
+        assert!(state.launcher_detail().is_none());
+        assert!(state.selected_launch().is_none());
+        assert!(state.launcher_command().is_none());
+        assert_eq!(state.select_visible_row(0), None);
+    }
+
+    #[test]
     fn launcher_clock_is_one_copy_target_and_invalid_edits_leave_none() {
         let mut state = launcher_with_windows(
             &[("time:", false)],
@@ -14278,10 +14513,12 @@ Keywords=action-only;
         let preview = state.launcher_detail().unwrap();
         assert_eq!(preview.title, "2026-07-15 09:30 +09:00");
         assert!(preview.body.contains("Next day"));
-        let answer = state.launcher_clock().unwrap();
-        assert_eq!(answer.city, "Tokyo");
+        let answer = state.calculator_visual().unwrap();
+        assert!(
+            matches!(&answer, crate::backend::api::CalculatorVisual::Clock(clock) if clock.city == "Tokyo")
+        );
         state.set_launcher_entries(Arc::from([]));
-        assert_eq!(state.launcher_clock(), Some(answer));
+        assert_eq!(state.calculator_visual(), Some(answer));
         assert_eq!(state.computed_result(), Some(preview.title.as_str()));
         assert_eq!(state.select_visible_row(0), Some(false));
         assert!(!state.launcher_shortcuts_enabled());
@@ -14290,7 +14527,7 @@ Keywords=action-only;
         assert!(state.launcher_command().is_none());
         state.backspace();
         assert_eq!(state.overlay_parts().title, "World clock");
-        assert!(state.launcher_clock().is_none());
+        assert!(state.calculator_visual().is_none());
         assert!(state.launcher_detail().is_none());
         assert!(state.computed_result().is_none());
         assert_eq!(state.select_visible_row(0), None);
