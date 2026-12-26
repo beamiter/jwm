@@ -1699,6 +1699,7 @@ pub struct ClipboardPreview {
 }
 
 impl ClipboardPreview {
+    #[cfg(any(feature = "x11-backends", feature = "wayland-backends"))]
     pub(crate) fn separator(&self) -> Option<ClipboardSeparator> {
         match self.actions[0] {
             Some((ClipboardAction::CopyMarked(separator), _)) => Some(separator),
