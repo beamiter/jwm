@@ -226,6 +226,21 @@ mv "$HOME/args.tmp" "$HOME/args"
         wait(lambda: not panel(), f"close clipboard after {chord}")
         wait(lambda: selection_owned(expected), f"multiline clipboard {chord}")
 
+    # Both copies match the phrase. Colors must skip the newer note and
+    # convert the standalone value without replacing either original.
+    color, note = "#F0a", "border: #F0a"
+    for text in (color, note):
+        FIXTURE.command(ipc, "clipboard_record", {"text": text})
+    key("ctrl+alt+v")
+    wait(lambda: panel() == "clipboard_picker", "color clipboard")
+    type_text("type:color f0a")
+    assert selection_owned(paragraph)
+    key("F2")
+    wait(lambda: not panel(), "copy color as RGB")
+    rgb = "rgb(255, 0, 170)"
+    wait(lambda: selection_owned(rgb), "RGB selection")
+    assert [entry["preview"] for entry in copies()[:3]] == [rgb, note, color]
+
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
         client.connect(str(ipc))
