@@ -1,11 +1,10 @@
 //! Inspect only committed row metadata. Large selections yield between GTK idle turns.
-use super::{Inspector, add_meta_row, format_bytes};
+use super::{Inspector, Language, add_meta_row};
 use gtk4::{self as gtk, glib, prelude::*};
 use jwm_file_core::{FileEntry, FileKind};
 use std::{rc::Rc, sync::Arc};
 
 const ROWS_PER_IDLE: usize = 1024;
-const WORKING: &str = "正在统计选区…";
 
 #[derive(Default)]
 struct Totals {
@@ -35,42 +34,55 @@ impl Totals {
         }
     }
 
-    fn kinds(&self) -> String {
+    fn kinds(&self, lang: Language) -> String {
         [
-            (self.files, "文件"),
-            (self.folders, "文件夹"),
-            (self.links, "链接"),
-            (self.other, "特殊文件"),
+            (self.files, FileKind::Regular),
+            (self.folders, FileKind::Directory),
+            (self.links, FileKind::Symlink),
+            (self.other, FileKind::Other),
         ]
         .into_iter()
         .filter(|(count, _)| *count != 0)
-        .map(|(count, label)| format!("{count} 个{label}"))
+        .map(|(count, kind)| lang.kind_count(kind, count))
         .collect::<Vec<_>>()
         .join(" · ")
     }
 
-    fn size(&self) -> Option<String> {
+    fn size(&self, lang: Language) -> Option<String> {
         if self.files == 0 {
             return None;
         }
+        let unknown = || match lang {
+            Language::Chinese => format!("{} 个文件大小未知", self.unknown),
+            Language::English => format!(
+                "Size unknown for {}",
+                lang.kind_count(FileKind::Regular, self.unknown)
+            ),
+        };
         if self.unknown != 0 && self.bytes == 0 {
-            return Some(format!("{} 个文件大小未知", self.unknown));
+            return Some(unknown());
         }
         let known = match u64::try_from(self.bytes) {
-            Ok(bytes) => format!("{}（{bytes} 字节）", format_bytes(bytes)),
-            Err(_) => format!("{} 字节", self.bytes),
+            Ok(bytes) => lang.exact_size(bytes),
+            Err(_) => format!("{} {}", self.bytes, lang.text("字节", "bytes")),
         };
         Some(if self.unknown == 0 {
             known
         } else {
-            format!("至少 {known} · {} 个文件大小未知", self.unknown)
+            format!("{} {known} · {}", lang.text("至少", "At least"), unknown())
         })
     }
 
     fn show(&self, inspector: &Inspector) {
-        inspector.subtitle.set_text(&self.kinds());
-        if let Some(size) = self.size() {
-            add_meta_row(&inspector.meta_rows, "文件总大小", &size, false);
+        let lang = inspector.lang;
+        inspector.subtitle.set_text(&self.kinds(lang));
+        if let Some(size) = self.size(lang) {
+            add_meta_row(
+                &inspector.meta_rows,
+                lang.text("文件总大小", "Total file size"),
+                &size,
+                false,
+            );
         }
     }
 }
@@ -96,7 +108,8 @@ impl Inspector {
             return;
         }
 
-        self.subtitle.set_text(WORKING);
+        self.subtitle
+            .set_text(self.lang.text("正在统计选区…", "Counting selected items…"));
         let weak = Rc::downgrade(self);
         let entries = Arc::downgrade(entries);
         // GTK may mutate the selection in place. Keep a private compressed
@@ -148,22 +161,33 @@ mod tests {
         totals.add(FileKind::Directory, Some(4096));
         totals.add(FileKind::Symlink, Some(30));
         totals.add(FileKind::Other, None);
-        assert!(totals.size().is_none());
+        assert!(totals.size(Language::Chinese).is_none());
         totals.add(FileKind::Regular, None);
-        assert_eq!(totals.size().as_deref(), Some("1 个文件大小未知"));
+        assert_eq!(
+            totals.size(Language::Chinese).as_deref(),
+            Some("1 个文件大小未知")
+        );
         totals.add(FileKind::Regular, Some(7));
-        let partial = totals.size().unwrap();
+        let partial = totals.size(Language::Chinese).unwrap();
         assert!(partial.starts_with("至少 "));
-        assert!(partial.contains("（7 字节）"));
+        assert!(partial.contains("7 字节"));
         assert!(partial.contains("1 个文件大小未知"));
         assert_eq!(
-            totals.kinds(),
+            totals.kinds(Language::Chinese),
             "2 个文件 · 1 个文件夹 · 1 个链接 · 1 个特殊文件"
         );
 
+        assert_eq!(
+            totals.size(Language::English).as_deref(),
+            Some("At least 7 bytes · Size unknown for 1 file")
+        );
+        assert_eq!(
+            totals.kinds(Language::English),
+            "2 files · 1 folder · 1 link · 1 special file"
+        );
         let mut zero = Totals::default();
         zero.add(FileKind::Regular, Some(0));
-        assert!(zero.size().unwrap().ends_with("（0 字节）"));
+        assert!(zero.size(Language::Chinese).unwrap().ends_with("0 字节"));
     }
 
     #[test]
@@ -171,10 +195,13 @@ mod tests {
         let mut totals = Totals::default();
         totals.add(FileKind::Regular, Some(u64::MAX));
         totals.add(FileKind::Regular, Some(1));
-        assert_eq!(totals.size().as_deref(), Some("18446744073709551616 字节"));
+        assert_eq!(
+            totals.size(Language::Chinese).as_deref(),
+            Some("18446744073709551616 字节")
+        );
         totals.add(FileKind::Regular, None);
         assert_eq!(
-            totals.size().as_deref(),
+            totals.size(Language::Chinese).as_deref(),
             Some("至少 18446744073709551616 字节 · 1 个文件大小未知")
         );
     }

@@ -6,9 +6,10 @@ mod reader;
 mod scheduler;
 
 use crate::{
-    Shared, browser_chrome, properties_ui,
+    Shared, browser_chrome,
+    language::Language,
+    properties_ui,
     row_model::{FileIcon, FileRowModel},
-    transfer_progress::format_bytes,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use jwm_file_core::{ChildCounts, FileKind, Location, PreviewFormat, display_native_name};
@@ -43,7 +44,8 @@ enum PreviewResult {
         encrypted: bool,
     },
     Directory(ChildCounts),
-    Unavailable(&'static str),
+    UnreadableArchive,
+    UnreadableFolder,
     None,
 }
 
@@ -62,6 +64,7 @@ pub(super) struct Inspector {
     visible: Cell<bool>,
     generation: Cell<u64>,
     details: scheduler::Scheduled,
+    lang: Language,
     preview_frame: gtk::Box,
     preview_stack: gtk::Stack,
     preview_icon: gtk::Image,
@@ -88,17 +91,17 @@ fn format_modified(modified: Option<SystemTime>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn kind_label(kind: FileKind, path: &Path) -> String {
+fn kind_label(kind: FileKind, path: &Path, lang: Language) -> String {
     match kind {
-        FileKind::Directory => "文件夹".into(),
-        FileKind::Symlink => "符号链接".into(),
-        FileKind::Other => "特殊文件".into(),
+        FileKind::Directory => lang.text("文件夹", "Folder").into(),
+        FileKind::Symlink => lang.text("符号链接", "Symbolic link").into(),
+        FileKind::Other => lang.text("特殊文件", "Special file").into(),
         FileKind::Regular => path
             .extension()
             .and_then(|e| e.to_str())
             .filter(|e| !e.is_empty() && e.len() <= 12)
-            .map(|e| format!("{} 文件", e.to_ascii_uppercase()))
-            .unwrap_or_else(|| "普通文件".into()),
+            .map(|e| format!("{} {}", e.to_ascii_uppercase(), lang.text("文件", "file")))
+            .unwrap_or_else(|| lang.text("普通文件", "Regular file").into()),
     }
 }
 
@@ -146,28 +149,39 @@ fn primary_action_button(label: &str, icon: &str, action: &str) -> gtk::Button {
     btn
 }
 
-fn describe_children(counts: ChildCounts) -> String {
+fn describe_children(counts: ChildCounts, lang: Language) -> String {
     let mut parts = [
-        (counts.folders, "文件夹"),
-        (counts.files, "文件"),
-        (counts.links, "链接"),
-        (counts.other, "特殊文件"),
+        (counts.folders, FileKind::Directory),
+        (counts.files, FileKind::Regular),
+        (counts.links, FileKind::Symlink),
+        (counts.other, FileKind::Other),
     ]
     .into_iter()
     .filter(|(count, _)| *count != 0)
-    .map(|(count, label)| format!("{count} 个{label}"))
+    .map(|(count, kind)| lang.kind_count(kind, count as u64))
     .collect::<Vec<_>>();
     if counts.truncated {
         parts.insert(
             0,
-            format!("仅统计前 {} 项", jwm_file_core::DIRECTORY_PREVIEW_LIMIT),
+            match lang {
+                Language::Chinese => {
+                    format!("仅统计前 {} 项", jwm_file_core::DIRECTORY_PREVIEW_LIMIT)
+                }
+                Language::English => format!(
+                    "First {} entries only",
+                    jwm_file_core::DIRECTORY_PREVIEW_LIMIT
+                ),
+            },
         );
     }
     if counts.skipped != 0 {
-        parts.push(format!("跳过 {} 项", counts.skipped));
+        parts.push(match lang {
+            Language::Chinese => format!("跳过 {} 项", counts.skipped),
+            Language::English => format!("{} skipped", counts.skipped),
+        });
     }
     if parts.is_empty() {
-        "空文件夹".into()
+        lang.text("空文件夹", "Empty folder").into()
     } else {
         parts.join(" · ")
     }
@@ -180,6 +194,7 @@ impl Inspector {
         state: &Shared,
         selection: &gtk::MultiSelection,
         views: &gtk::Stack,
+        lang: Language,
     ) -> Rc<Self> {
         let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
         container.set_widget_name("jwm-files-inspector");
@@ -190,15 +205,21 @@ impl Inspector {
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         header.add_css_class("jwm-inspector-header");
-        let heading = gtk::Label::new(Some("预览与详情"));
+        let heading = gtk::Label::new(Some(lang.text("预览与详情", "Preview and details")));
         heading.add_css_class("heading");
         heading.set_xalign(0.0);
         heading.set_hexpand(true);
         let close = gtk::Button::from_icon_name("window-close-symbolic");
         close.add_css_class("flat");
         close.set_action_name(Some("win.toggle-inspector"));
-        close.set_tooltip_text(Some("关闭预览侧栏（Alt+P）"));
-        browser_chrome::accessible_text(&close, "关闭预览侧栏", Some("Alt+P"));
+        close.set_tooltip_text(Some(
+            lang.text("关闭预览侧栏（Alt+P）", "Close preview sidebar (Alt+P)"),
+        ));
+        browser_chrome::accessible_text(
+            &close,
+            lang.text("关闭预览侧栏", "Close preview sidebar"),
+            Some("Alt+P"),
+        );
         header.append(&heading);
         header.append(&close);
         container.append(&header);
@@ -292,6 +313,7 @@ impl Inspector {
             visible: Cell::new(false),
             generation: Cell::new(0),
             details: scheduler::Scheduled::default(),
+            lang,
             preview_frame,
             preview_stack,
             preview_icon,
@@ -451,6 +473,7 @@ impl Inspector {
         self.preview_stack.set_visible_child_name("icon");
         self.preview_text.set_text("");
         self.preview_picture.set_paintable(None::<&gdk::Paintable>);
+        self.preview_picture.set_alternative_text(None);
         self.preview_caption.set_text("");
         self.preview_caption.set_tooltip_text(None);
         self.preview_caption.set_visible(false);
@@ -499,6 +522,7 @@ impl Inspector {
             )
         };
 
+        let lang = self.lang;
         let selected = self.selection.selection();
         let count = selected.size();
         clear_box(&self.meta_rows);
@@ -514,40 +538,43 @@ impl Inspector {
                 .map(display_native_name)
                 .unwrap_or_else(|| display_native_name(current_path.as_os_str()));
             self.title.set_text(&folder_name);
-            self.subtitle
-                .set_text(&format!("当前目录 · 共 {} 项", entries.len()));
+            self.subtitle.set_text(&format!(
+                "{} · {}",
+                lang.text("当前目录", "Current folder"),
+                lang.items(entries.len() as u64)
+            ));
             add_meta_row(
                 &self.meta_rows,
-                "路径",
+                lang.text("路径", "Path"),
                 &display_native_name(current_path.as_os_str()),
                 true,
             );
             let row1 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             row1.append(&action_button(
-                "新建文件夹",
+                lang.text("新建文件夹", "New folder"),
                 "folder-new-symbolic",
                 "win.new-folder",
             ));
             row1.append(&action_button(
-                "新建文件",
+                lang.text("新建文件", "New file"),
                 "document-new-symbolic",
                 "win.new-file",
             ));
             self.actions_box.append(&row1);
             let row2 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             row2.append(&action_button(
-                "空间分析",
+                lang.text("空间分析", "Disk usage"),
                 "drive-harddisk-symbolic",
                 "win.space-analyzer",
             ));
             row2.append(&action_button(
-                "查找重复",
+                lang.text("查找重复", "Find duplicates"),
                 "edit-find-replace-symbolic",
                 "win.find-duplicates",
             ));
             self.actions_box.append(&row2);
             self.actions_box.append(&action_button(
-                "在此处打开终端",
+                lang.text("在此处打开终端", "Open terminal here"),
                 "utilities-terminal-symbolic",
                 "win.folder-terminal",
             ));
@@ -559,18 +586,26 @@ impl Inspector {
                 .set_icon_name(Some("document-multiple-symbolic"));
             self.preview_icon.set_css_classes(&["dim-label"]);
             self.preview_stack.set_visible_child_name("icon");
-            self.title.set_text(&format!("已选中 {count} 个项目"));
+            self.title.set_text(&match lang {
+                Language::Chinese => format!("已选中 {count} 个项目"),
+                Language::English => format!("{count} items selected"),
+            });
 
-            add_meta_row(&self.meta_rows, "选中数量", &format!("{count} 项"), false);
+            add_meta_row(
+                &self.meta_rows,
+                lang.text("选中数量", "Selected"),
+                &lang.items(count),
+                false,
+            );
             self.summarize_selection(&entries, &selected, generation);
             let row1 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             row1.append(&action_button(
-                "批量重命名",
+                lang.text("批量重命名", "Batch rename"),
                 "edit-find-replace-symbolic",
                 "win.batch-rename",
             ));
             row1.append(&action_button(
-                "移到回收站",
+                lang.text("移到回收站", "Move to trash"),
                 "user-trash-symbolic",
                 "win.move-to-home-trash",
             ));
@@ -591,9 +626,9 @@ impl Inspector {
         self.preview_stack.set_visible_child_name("icon");
 
         self.title.set_text(&display_name);
-        let kind_text = kind_label(entry.kind, &path);
+        let kind_text = kind_label(entry.kind, &path, lang);
         let size_summary = match (entry.kind, entry.bytes) {
-            (FileKind::Regular, Some(b)) => format!("{kind_text} · {}", format_bytes(b)),
+            (FileKind::Regular, Some(b)) => format!("{kind_text} · {}", lang.size_text(b)),
             _ => kind_text.clone(),
         };
         self.subtitle.set_text(&size_summary);
@@ -601,19 +636,19 @@ impl Inspector {
         let row1 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         row1.set_homogeneous(true);
         row1.append(&primary_action_button(
-            "打开",
+            lang.text("打开", "Open"),
             "document-open-symbolic",
             "win.open-selection",
         ));
         if entry.kind == FileKind::Regular {
             row1.append(&action_button(
-                "快速预览",
+                lang.text("快速预览", "Quick preview"),
                 "view-reveal-symbolic",
                 "win.quick-preview",
             ));
         } else if entry.kind == FileKind::Directory {
             row1.append(&action_button(
-                "新标签页",
+                lang.text("新标签页", "New tab"),
                 "tab-new-symbolic",
                 "inspector.folder-tab",
             ));
@@ -623,12 +658,12 @@ impl Inspector {
         let row2 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         row2.set_homogeneous(true);
         row2.append(&action_button(
-            "属性",
+            lang.text("属性", "Properties"),
             "document-properties-symbolic",
             "win.item-properties",
         ));
         row2.append(&action_button(
-            "复制路径",
+            lang.text("复制路径", "Copy path"),
             "edit-copy-symbolic",
             "win.copy-item-path",
         ));
@@ -649,7 +684,7 @@ impl Inspector {
             dot.add_css_class("jwm-tag-dot");
             dot.add_css_class(color.css_class());
             pill_inner.append(&dot);
-            pill_inner.append(&gtk::Label::new(Some(color.label())));
+            pill_inner.append(&gtk::Label::new(Some(color.label_in(lang))));
             let toggle = gtk::ToggleButton::builder()
                 .child(&pill_inner)
                 .active(current_tags.contains(&color))
@@ -676,26 +711,31 @@ impl Inspector {
         }
         self.actions_box.append(&tag_box);
 
-        add_meta_row(&self.meta_rows, "类型", &kind_text, false);
+        add_meta_row(
+            &self.meta_rows,
+            lang.text("类型", "Type"),
+            &kind_text,
+            false,
+        );
         if let Some(bytes) = entry.bytes
             && entry.kind == FileKind::Regular
         {
             add_meta_row(
                 &self.meta_rows,
-                "大小",
-                &format!("{}（{bytes} 字节）", format_bytes(bytes)),
+                lang.text("大小", "Size"),
+                &lang.exact_size(bytes),
                 false,
             );
         }
         add_meta_row(
             &self.meta_rows,
-            "修改时间",
+            lang.text("修改时间", "Modified"),
             &format_modified(entry.modified),
             false,
         );
         add_meta_row(
             &self.meta_rows,
-            "完整路径",
+            lang.text("完整路径", "Full path"),
             &display_native_name(path.as_os_str()),
             true,
         );
@@ -705,25 +745,63 @@ impl Inspector {
         }
     }
 
+    fn set_caption(&self, caption: &str) {
+        self.preview_caption.set_text(caption);
+        self.preview_caption.set_tooltip_text(Some(caption));
+        self.preview_caption.set_visible(true);
+    }
+
+    fn show_preview(&self, name: &str, caption: &str) {
+        self.preview_stack.set_visible_child_name(name);
+        self.preview_frame.add_css_class("jwm-preview-interactive");
+        self.preview_frame.set_tooltip_text(Some(self.lang.text(
+            "点击打开完整快速预览（Space）",
+            "Open quick preview (Space)",
+        )));
+        self.preview_frame.set_cursor_from_name(Some("pointer"));
+        self.set_caption(caption);
+    }
+
     fn apply_payload(&self, payload: DetailPayload) {
+        let lang = self.lang;
         let mode = payload.mode;
         add_meta_row(
             &self.meta_rows,
-            "权限",
-            &format!(
-                "{mode:04o}（{}）",
-                properties_ui::format_symbolic_mode(mode)
-            ),
+            lang.text("权限", "Permissions"),
+            &match lang {
+                Language::Chinese => format!(
+                    "{mode:04o}（{}）",
+                    properties_ui::format_symbolic_mode(mode)
+                ),
+                Language::English => {
+                    format!("{mode:04o} ({})", properties_ui::format_symbolic_mode(mode))
+                }
+            },
             false,
         );
         if let Some(allocated) = payload.allocated {
-            add_meta_row(&self.meta_rows, "磁盘占用", &format_bytes(allocated), false);
+            add_meta_row(
+                &self.meta_rows,
+                lang.text("磁盘占用", "On disk"),
+                &lang.size_text(allocated),
+                false,
+            );
         }
         if let Some(links) = payload.links {
-            add_meta_row(&self.meta_rows, "硬链接数", &links.to_string(), false);
+            add_meta_row(
+                &self.meta_rows,
+                lang.text("硬链接数", "Hard links"),
+                &links.to_string(),
+                false,
+            );
         }
         if let Some(target) = payload.symlink_target {
-            add_meta_row(&self.meta_rows, "链接目标", &target, true);
+            add_meta_row(
+                &self.meta_rows,
+                lang.text("链接目标", "Link target"),
+                &target,
+                true,
+            );
         }
         match payload.preview {
             PreviewResult::Image {
@@ -743,22 +821,22 @@ impl Inspector {
                     width as usize * 4,
                 );
                 self.preview_picture.set_paintable(Some(&texture));
-                self.preview_stack.set_visible_child_name("image");
-                self.preview_frame.add_css_class("jwm-preview-interactive");
-                self.preview_frame
-                    .set_tooltip_text(Some("点击打开完整快速预览（Space）"));
-                self.preview_frame.set_cursor_from_name(Some("pointer"));
+
                 let fmt = match format {
                     PreviewFormat::Png => "PNG",
                     PreviewFormat::Jpeg => "JPEG",
                 };
-                self.preview_caption
-                    .set_text(&format!("{fmt} · {source_width} × {source_height}"));
-                self.preview_caption.set_visible(true);
+                let dimensions = format!("{fmt} · {source_width} × {source_height}");
+                self.preview_picture
+                    .set_alternative_text(Some(&format!("{} · {dimensions}", self.title.text())));
+                self.show_preview("image", &dimensions);
                 add_meta_row(
                     &self.meta_rows,
-                    "图像尺寸",
-                    &format!("{source_width} × {source_height} 像素"),
+                    lang.text("图像尺寸", "Image dimensions"),
+                    &format!(
+                        "{source_width} × {source_height} {}",
+                        lang.text("像素", "px")
+                    ),
                     false,
                 );
             }
@@ -768,21 +846,20 @@ impl Inspector {
                 truncated,
             } => {
                 self.preview_text.set_text(&snippet);
-                self.preview_stack.set_visible_child_name("text");
-                self.preview_frame.add_css_class("jwm-preview-interactive");
-                self.preview_frame
-                    .set_tooltip_text(Some("点击打开完整快速预览（Space）"));
-                self.preview_frame.set_cursor_from_name(Some("pointer"));
+
                 let suffix = if truncated {
-                    "（已截断，按空格查看更多）"
+                    lang.text("（已截断，按空格查看更多）", " · Excerpt (Space for more)")
                 } else {
                     ""
                 };
-                self.preview_caption
-                    .set_text(&format!("文本预览 · {lines} 行{suffix}"));
-                self.preview_caption
-                    .set_tooltip_text(Some(&self.preview_caption.text()));
-                self.preview_caption.set_visible(true);
+                self.show_preview(
+                    "text",
+                    &match lang {
+                        Language::Chinese => format!("文本预览 · {lines} 行{suffix}"),
+                        Language::English if lines == 1 => format!("Text · 1 line{suffix}"),
+                        Language::English => format!("Text · {lines} lines{suffix}"),
+                    },
+                );
             }
             PreviewResult::Archive {
                 format,
@@ -796,18 +873,32 @@ impl Inspector {
                 add_meta_row(
                     &self.meta_rows,
                     if truncated {
-                        "已统计条目的解压后大小"
+                        lang.text(
+                            "已统计条目的解压后大小",
+                            "Uncompressed size of scanned entries",
+                        )
                     } else {
-                        "解压后大小"
+                        lang.text("解压后大小", "Uncompressed size")
                     },
-                    &format_bytes(uncompressed),
+                    &lang.size_text(uncompressed),
                     false,
                 );
-                let heading = if encrypted { "加密归档" } else { format };
+                let heading = if encrypted {
+                    lang.text("加密归档", "Encrypted archive")
+                } else {
+                    format
+                };
                 // The archive reader may stop before the last entry.
                 // In that case counts and sizes refer only to what it read.
                 let counted = if truncated { "已统计" } else { "共" };
-                let mut text = format!("{heading} · {counted} {entries} 个条目\n");
+                let mut text = match lang {
+                    Language::Chinese => format!("{heading} · {counted} {entries} 个条目\n"),
+                    Language::English if truncated => {
+                        format!("{heading} · {entries} entries scanned\n")
+                    }
+                    Language::English if entries == 1 => format!("{heading} · 1 entry\n"),
+                    Language::English => format!("{heading} · {entries} entries\n"),
+                };
                 for item in sample {
                     text.push_str("• ");
                     text.push_str(&item);
@@ -817,30 +908,29 @@ impl Inspector {
                     text.push('…');
                 }
                 self.preview_text.set_text(text.trim_end());
-                self.preview_stack.set_visible_child_name("text");
-                self.preview_frame.add_css_class("jwm-preview-interactive");
-                self.preview_frame
-                    .set_tooltip_text(Some("点击打开完整快速预览（Space）"));
-                self.preview_frame.set_cursor_from_name(Some("pointer"));
+
                 let label = if truncated {
-                    "归档节选"
+                    lang.text("归档节选", "Archive excerpt")
                 } else {
-                    "归档摘要"
+                    lang.text("归档摘要", "Archive")
                 };
-                self.preview_caption
-                    .set_text(&format!("{label} · {entries} 项"));
-                self.preview_caption.set_visible(true);
+                self.show_preview("text", &format!("{label} · {}", lang.items(entries as u64)));
             }
             PreviewResult::Directory(counts) => {
-                let summary = describe_children(counts);
-                self.preview_caption.set_text(&summary);
-                self.preview_caption.set_tooltip_text(Some(&summary));
-                self.preview_caption.set_visible(true);
-                add_meta_row(&self.meta_rows, "目录内容", &summary, false);
+                let summary = describe_children(counts, lang);
+                self.set_caption(&summary);
+                add_meta_row(
+                    &self.meta_rows,
+                    lang.text("目录内容", "Folder contents"),
+                    &summary,
+                    false,
+                );
             }
-            PreviewResult::Unavailable(message) => {
-                self.preview_caption.set_text(message);
-                self.preview_caption.set_visible(true);
+            PreviewResult::UnreadableArchive => {
+                self.set_caption(lang.text("无法读取归档摘要", "Archive preview unavailable"));
+            }
+            PreviewResult::UnreadableFolder => {
+                self.set_caption(lang.text("无法读取目录内容", "Folder contents unavailable"));
             }
             PreviewResult::None => {}
         }

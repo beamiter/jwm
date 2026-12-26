@@ -1,8 +1,8 @@
 //! Shared lifetime, worker and verified result actions for the two local
 //! storage tools. A panel observes one committed directory at a time.
 use crate::{
-    IndexedReveal, RevealRequest, Shared, browser_chrome, device_release, native_path,
-    space_analyzer_ui as space,
+    IndexedReveal, RevealRequest, Shared, browser_chrome, device_release, language::Language,
+    native_path, space_analyzer_ui as space,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use jwm_content_ui::{accessibility, forms};
@@ -15,46 +15,6 @@ use std::{
 
 mod scan;
 pub(super) use scan::{Progress, ProgressSlot};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Language {
-    Chinese,
-    English,
-}
-
-impl Language {
-    pub(super) fn from_preferences<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
-        for name in names {
-            let code = name.split(['_', '-', '.', '@']).next().unwrap_or_default();
-            if code.eq_ignore_ascii_case("zh") {
-                return Self::Chinese;
-            }
-            if code.eq_ignore_ascii_case("en") {
-                return Self::English;
-            }
-        }
-        // Keep the rest of Files' default when GTK has no language preference.
-        Self::Chinese
-    }
-
-    pub(super) fn text(self, zh: &'static str, en: &'static str) -> &'static str {
-        match self {
-            Self::Chinese => zh,
-            Self::English => en,
-        }
-    }
-
-    pub(super) fn size_text(self, bytes: u64) -> String {
-        // Gtk's preferred language may differ from GLib's LC_MESSAGES,
-        // especially under C.UTF-8. Match the rest of the panel for bytes.
-        match (self, bytes) {
-            (_, 1024..) => crate::transfer_progress::format_bytes(bytes).to_string(),
-            (Self::Chinese, _) => format!("{bytes} 字节"),
-            (Self::English, 1) => "1 byte".into(),
-            (Self::English, _) => format!("{bytes} bytes"),
-        }
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Root {
@@ -722,19 +682,6 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn resolves_gtk_preferences_in_order_and_keeps_default_without_a_match() {
-        let label = |names| Language::from_preferences(names).text("空间", "Storage");
-        assert_eq!(label(["de", "EN-us", "zh_TW"]), "Storage");
-        assert_eq!(label(["zh_CN.UTF-8", "en", "C"]), "空间");
-        assert_eq!(label(["en_GB@var", "zh", "C"]), "Storage");
-        assert_eq!(label(["C.UTF-8", "C", ""]), "空间");
-        assert_eq!(Language::English.size_text(1), "1 byte");
-        assert_eq!(Language::English.size_text(0), "0 bytes");
-        assert_eq!(Language::Chinese.size_text(0), "0 字节");
-        assert_eq!(Language::Chinese.size_text(1023), "1023 字节");
-    }
 
     #[test]
     fn incomplete_counts_explicitly_name_limits_skips_and_excluded_mounts() {

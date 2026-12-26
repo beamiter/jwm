@@ -94,7 +94,7 @@ fn regular_preview(
                     encrypted: archive.encrypted,
                 }
             }
-            Err(_) => PreviewResult::Unavailable("无法读取归档摘要"),
+            Err(_) => PreviewResult::UnreadableArchive,
         };
     }
     match parent.read_text_preview(folder, name, identity, cancel) {
@@ -143,7 +143,7 @@ pub(super) fn load_detail_in_background(
     }
     let preview = match (kind, details.children) {
         (FileKind::Directory, Some(counts)) => PreviewResult::Directory(counts),
-        (FileKind::Directory, None) => PreviewResult::Unavailable("无法读取目录内容"),
+        (FileKind::Directory, None) => PreviewResult::UnreadableFolder,
         _ => preview,
     };
     Some(DetailPayload {

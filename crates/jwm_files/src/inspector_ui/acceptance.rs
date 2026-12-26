@@ -39,6 +39,7 @@ fn until(mut ready: impl FnMut() -> bool) {
 #[ignore = "requires a private X11 or Wayland display; run in its own process"]
 fn native_large_inspector_summary_yields_and_rejects_stale_results() {
     gtk::init().unwrap();
+    let lang = Language::current();
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -92,7 +93,7 @@ fn native_large_inspector_summary_yields_and_rejects_stale_results() {
         widgets(&inspector)
             .into_iter()
             .filter_map(|w| w.downcast::<gtk::Label>().ok())
-            .filter(|label| label.text().ends_with(" 字节）"))
+            .filter(|label| label.text().ends_with(lang.text(" 字节）", " bytes)")))
             .map(|label| label.text().to_string())
             .collect::<Vec<_>>()
     };
@@ -105,9 +106,15 @@ fn native_large_inspector_summary_yields_and_rejects_stale_results() {
         until(|| ran.get());
     };
     selection.select_all();
-    assert_eq!(summary.text(), "正在统计选区…");
+    assert_eq!(
+        summary.text(),
+        lang.text("正在统计选区…", "Counting selected items…")
+    );
     idle_turn();
-    assert_eq!(summary.text(), "正在统计选区…");
+    assert_eq!(
+        summary.text(),
+        lang.text("正在统计选区…", "Counting selected items…")
+    );
 
     // Replace an in-progress total with a sparse selection spanning more
     // than one idle turn. The old work must not publish even briefly.
@@ -120,19 +127,29 @@ fn native_large_inspector_summary_yields_and_rejects_stale_results() {
         }
     }
     selection.set_selection(&sparse, &gtk::Bitset::new_range(0, model.n_items()));
-    until(|| summary.text() != "正在统计选区…");
-    assert_eq!(summary.text(), "1100 个文件");
-    assert_eq!(sizes(), [format!("{}（3300 字节）", format_bytes(3300))]);
+    until(|| summary.text() != lang.text("正在统计选区…", "Counting selected items…"));
+    assert_eq!(summary.text(), lang.text("1100 个文件", "1100 files"));
+    assert_eq!(sizes(), [lang.exact_size(3300)]);
     selection.select_all();
-    until(|| summary.text() == "2200 个文件 · 1 个文件夹 · 1 个链接");
-    assert_eq!(sizes(), [format!("{}（6600 字节）", format_bytes(6600))]);
+    until(|| {
+        summary.text()
+            == lang.text(
+                "2200 个文件 · 1 个文件夹 · 1 个链接",
+                "2200 files · 1 folder · 1 link",
+            )
+    });
+    assert_eq!(sizes(), [lang.exact_size(6600)]);
 
     selection.set_selection(&sparse, &gtk::Bitset::new_range(0, model.n_items()));
     selection.unselect_all();
     for _ in 0..3 {
         idle_turn();
     }
-    assert!(summary.text().starts_with("当前目录"));
+    assert!(
+        summary
+            .text()
+            .starts_with(lang.text("当前目录", "Current folder"))
+    );
     assert!(sizes().is_empty());
     window.close();
 }
@@ -144,6 +161,7 @@ fn native_inspector_keeps_only_the_last_request_under_load() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
 
     gtk::init().unwrap();
+    let lang = Language::current();
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -181,6 +199,10 @@ for path, count in zip(sys.argv[1:], [13, 501]):
     fs::write(source.join("new.txt"), "last detail").unwrap();
     fs::hard_link(source.join("new.txt"), source.join("alias")).unwrap();
     symlink(raw_archive, source.join("link")).unwrap();
+    let pixels = glib::Bytes::from_owned(vec![255u8; 2 * 3 * 4]);
+    gdk::MemoryTexture::new(2, 3, gdk::MemoryFormat::R8g8b8a8, &pixels, 8)
+        .save_to_png(source.join("sample.png"))
+        .unwrap();
 
     let app = gtk::Application::builder()
         .application_id("org.jwm.Files.InspectorDetails")
@@ -204,7 +226,7 @@ for path, count in zip(sys.argv[1:], [13, 501]):
     let list = named("jwm-files-list").downcast::<gtk::ListView>().unwrap();
     let selection = list.model().and_downcast::<gtk::MultiSelection>().unwrap();
     let model = selection.model().and_downcast::<FileRowModel>().unwrap();
-    until(|| model.n_items() == 7 && list.is_mapped());
+    until(|| model.n_items() == 8 && list.is_mapped());
     selection.unselect_all();
     let toggle =
         || gtk::prelude::WidgetExt::activate_action(&window, "win.toggle-inspector", None).unwrap();
@@ -260,7 +282,9 @@ for path, count in zip(sys.argv[1:], [13, 501]):
     until(|| snippet.text() == "last detail");
     assert_eq!(probe::STARTED.get(), 3);
     assert_eq!(published.borrow().as_slice(), ["last detail"]);
-    assert!(contains("硬链接数") && contains("磁盘占用"));
+    assert!(
+        contains(lang.text("硬链接数", "Hard links")) && contains(lang.text("磁盘占用", "On disk"))
+    );
     snippet.disconnect(handler);
 
     // Hiding the inspector revokes an already-finished archive read.
@@ -273,10 +297,10 @@ for path, count in zip(sys.argv[1:], [13, 501]):
     until(|| probe::HELD.get() == 0);
     assert!(!inspector.is_visible() && snippet.text().is_empty());
     toggle();
-    until(|| caption.text() == "归档摘要 · 13 项");
+    until(|| caption.text() == lang.text("归档摘要 · 13 项", "Archive · 13 items"));
     assert!(snippet.text().contains("item-7.txt"));
     assert!(!snippet.text().contains("item-8.txt"));
-    assert!(contains("解压后大小"));
+    assert!(contains(lang.text("解压后大小", "Uncompressed size")));
     #[cfg(target_os = "linux")]
     if let Some(input) = crate::ui_upgrade_acceptance::private_input::PrivateInput::focus(
         &window,
@@ -304,15 +328,39 @@ for path, count in zip(sys.argv[1:], [13, 501]):
         assert!(preview().is_none());
     }
     select(OsStr::new("excerpt.zip"));
-    until(|| caption.text() == "归档节选 · 501 项");
-    assert!(snippet.text().contains("已统计 501 个条目"));
-    assert!(contains("已统计条目的解压后大小"));
+    until(|| caption.text() == lang.text("归档节选 · 501 项", "Archive excerpt · 501 items"));
+    assert!(
+        snippet
+            .text()
+            .contains(lang.text("已统计 501 个条目", "501 entries scanned"))
+    );
+    assert!(contains(lang.text(
+        "已统计条目的解压后大小",
+        "Uncompressed size of scanned entries"
+    )));
+    select(OsStr::new("sample.png"));
+    let image = widgets(&inspector)
+        .into_iter()
+        .find_map(|widget| widget.downcast::<gtk::Picture>().ok())
+        .unwrap();
+    until(|| image.paintable().is_some());
+    assert_eq!(caption.text(), "PNG · 2 × 3");
+    assert_eq!(
+        image.alternative_text().as_deref(),
+        Some("sample.png · PNG · 2 × 3")
+    );
+    assert!(contains(lang.text("图像尺寸", "Image dimensions")));
     select(OsStr::new("large"));
+    assert!(image.paintable().is_none() && image.alternative_text().is_none());
     assert!(snippet.text().is_empty());
-    until(|| caption.text().starts_with("仅统计前 1000 项"));
+    until(|| {
+        caption
+            .text()
+            .starts_with(lang.text("仅统计前 1000 项", "First 1000 entries only"))
+    });
     select(OsStr::new("link"));
     until(|| contains(&display_native_name(raw_archive)));
-    assert!(contains("链接目标"));
+    assert!(contains(lang.text("链接目标", "Link target")));
     // The selected folder may be the root of a mounted device, while
     // its parent and all the neighboring rows are on another volume.
     probe::HOLD.set(true);

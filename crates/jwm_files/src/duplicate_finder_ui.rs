@@ -2,10 +2,9 @@
 //! the candidates. Every reported copy has a complete verified digest.
 use crate::{
     IndexedReveal,
+    language::Language,
     row_model::FileIcon,
-    storage_tools::{
-        Language, Panel, Progress, ProgressSlot, Root, Summary, icon_button, single_line,
-    },
+    storage_tools::{Panel, Progress, ProgressSlot, Root, Summary, icon_button, single_line},
 };
 use gtk4::{self as gtk, prelude::*};
 use jwm_content_ui::results::ResultList;

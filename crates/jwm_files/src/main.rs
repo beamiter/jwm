@@ -54,6 +54,7 @@ mod index_search_ui;
 mod index_worker;
 mod inspector_ui;
 mod knowledge_ui;
+mod language;
 mod listing_preview;
 mod move_intent_ui;
 mod name_form;
@@ -2087,7 +2088,9 @@ fn open_window_for_tabs(
     );
     selection_actions::install(&window, &state, &selection, &model, &views, &finder);
     select_pattern_ui::install(app, &window, &state, &selection, &copy_status);
-    let inspector = inspector_ui::Inspector::install(app, &window, &state, &selection, &views);
+    let language = language::Language::current();
+    let inspector =
+        inspector_ui::Inspector::install(app, &window, &state, &selection, &views, language);
     workspace_row.append(&inspector.container);
     file_tags::install_actions(&window, &state, &selection, &copy_status, {
         let inspector = Rc::downgrade(&inspector);
@@ -2254,9 +2257,7 @@ fn open_window_for_tabs(
         &window,
         &state,
         &status,
-        storage_tools::Language::from_preferences(
-            glib::language_names().iter().map(|name| name.as_str()),
-        ),
+        language,
         reveal_indexed.clone(),
     );
     index_search_ui::install(&window, &state, &status, &views, &finder, reveal_indexed);

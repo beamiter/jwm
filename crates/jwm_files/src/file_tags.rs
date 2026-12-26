@@ -60,6 +60,19 @@ impl TagColor {
         }
     }
 
+    pub(crate) fn label_in(self, lang: crate::language::Language) -> &'static str {
+        let english = match self {
+            Self::Red => "Important",
+            Self::Orange => "To do",
+            Self::Yellow => "Work",
+            Self::Green => "Done",
+            Self::Blue => "Reference",
+            Self::Purple => "Personal",
+            Self::Gray => "Archive",
+        };
+        lang.text(self.label(), english)
+    }
+
     pub(crate) fn css_class(self) -> &'static str {
         match self {
             Self::Red => "jwm-tag-red",
