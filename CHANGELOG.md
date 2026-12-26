@@ -14,6 +14,8 @@ monorepo use independent Semantic Versions.
 
 ### Desktop performance
 
+- Live window pickers can match short ASCII or Chinese terms without
+  allocating lowercase copies of each window title, class and instance.
 - Window searches skip unused fields. In the grouped **Alt+Tab** view,
   JWM counts matches for all visible applications in one pass.
 - The Dock reuses unchanged window data and settings during pointer
@@ -23,6 +25,9 @@ monorepo use independent Semantic Versions.
 
 ### Clipboard history
 
+- In **Ctrl+Alt+V**, filter the list and press **Ctrl+A** to mark every
+  matching text entry. Existing marks keep their order. Press **Enter**
+  to copy the combined selection.
 - In **Ctrl+Alt+V**, choose **Colors** or type `类型：颜色` to find copied
   color values. Try `is:pinned type:color` to see your pinned palette.
 - Editing a search reuses the line counts and thumbnail keys of matching
@@ -84,6 +89,9 @@ monorepo use independent Semantic Versions.
 
 ### Files
 
+- In the tab list (**Ctrl+Shift+L**) and directory history (**Alt+Down**),
+  press **Page Up** or **Page Down** to move through matches by one screen
+  while keeping the filter focused.
 - Combine tab names and paths with state filters in **Ctrl+Shift+L**.
   Try `is:pinned is:remote` to find pinned SFTP or Docker tabs.
 - Run `jwm-files-default launch-status` to compare the running Files and
@@ -409,6 +417,8 @@ the LAN. **Application protocol 5: update `jwm-remote` on both machines.**
 
 ### Shared desktop sidebars and the Xilem default
 
+- The Xilem header falls back to a system font if the configured face is
+  missing. Workspace numbers stay visible at fractional font sizes.
 - JWM supervises an independent `jwm-shell` process for common left, right and
   bottom panels, while each selected status bar retains its own top frontend.
   `[desktop_shell]` controls each edge, migration precedence and rollback.
