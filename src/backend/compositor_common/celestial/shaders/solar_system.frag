@@ -155,19 +155,15 @@ vec3 material(int body,vec3 n,vec3 normal_dx,vec3 normal_dy){
  if(body==6&&saturn_enabled!=0)return textureGrad(saturn_map,mapped_uv,mapped_dx,mapped_dy).rgb;
  if(body==7&&uranus_enabled!=0)return textureGrad(uranus_map,mapped_uv,mapped_dx,mapped_dy).rgb;
  if(body==8&&neptune_enabled!=0)return textureGrad(neptune_map,mapped_uv,mapped_dx,mapped_dy).rgb;
- float detail=scientific_mode!=0?0.:surface_detail(q,footprint);
- if(scientific_mode!=0 && body!=3){
-  // Until an observed map is available, expose an approximate mean appearance
-  // instead of inventing named terrain, storms or crater geometry.
-  if(body==1)return vec3(.44,.42,.40);
-  if(body==4)return vec3(.57,.30,.16);
-  if(body==5)return vec3(.78,.68,.54);
-  // Keep the solar view's exposure while sharing the globe's latitude
-  // profile. The solar material path expects encoded reflectance.
-  vec3 mean=body==2 ? vec3(.91,.87,.75) : body==6 ? vec3(.85,.80,.68)
-           : body==7 ? vec3(.61,.78,.80) : vec3(.46,.67,.77);
-  return mean*pow(planet_zonal_reflectance(body,q,footprint),vec3(1./2.2));
+ // Use the globe viewer's neutral reflectance, zonal profile or
+ // illustrative weather directly. Material returns encoded albedo.
+ if(body==2||body>=5){
+  vec3 clouds=planet_display_albedo(body,q,footprint,scientific_mode!=0);
+  return pow(max(clouds,vec3(0.)),vec3(1./2.2));
  }
+ if(scientific_mode!=0&&body!=3)
+  return body==1?vec3(.44,.42,.40):vec3(.57,.30,.16);
+ float detail=scientific_mode!=0?0.:surface_detail(q,footprint);
  float fine=body==1?fbm(q*12.):0.;
  if(body==1){float rocks=fbm(q*5.);float craters=crater_detail(q,footprint);return mix(vec3(.20,.18,.17),vec3(.55,.50,.43),rocks)*(.88+.18*fine+.27*detail+.45*craters);}
  if(body==3){
@@ -175,11 +171,10 @@ vec3 material(int body,vec3 n,vec3 normal_dx,vec3 normal_dy){
   // Clouds are intersected and lit above this surface, with their own shadow.
   return base*(1.+.06*detail);
  }
- if(body==4){float rock=fbm(q*4.);float dust=fbm(q*13.);float craters=crater_detail(q,footprint);return mix(vec3(.27,.10,.05),vec3(.71,.38,.19),rock)*(.82+.25*dust+.22*detail+.34*craters)+vec3(.2)*smoothstep(.88,.96,abs(q.y));}
- // Venus and the giant planets share the globe viewer's body-fixed,
- // footprint-filtered weather. The material API returns encoded albedo.
- vec3 weather=planet_display_albedo(body,q,footprint,false);
- return pow(max(weather,vec3(0.)),vec3(1./2.2));
+ // Mars without an observed map, in the illustrative presentation.
+ float rock=fbm(q*4.),dust=fbm(q*13.),craters=crater_detail(q,footprint);
+ return mix(vec3(.27,.10,.05),vec3(.71,.38,.19),rock)*(.82+.25*dust+.22*detail+.34*craters)
+       +vec3(.2)*smoothstep(.88,.96,abs(q.y));
 }
 vec3 earth_clouds(vec3 direction,vec3 direction_dx,vec3 direction_dy){
  vec3 q=surface_point(3,direction);
@@ -476,8 +471,13 @@ vec3 shade(vec2 pixel, bool classify, out bool needs_aa){
    vec3 albedo=material(body,direction,direction_dx,direction_dy);
    float ambient=scientific_mode!=0?.0012:.018;
    vec3 base=solar_linear(albedo);
-   if(body==2||body>=5)
-    color=base*ambient+1.40*planet_cloud_light(body,base,diffuse,view_cos)*ring_shadow;
+   if(body==2||body>=5){
+    // Reduce exposure as an illuminated cloud deck fills the frame. Use
+    // the angular radius at the eye, shared by every pixel on the planet.
+    float extent=radius[body]/max(length(camera_eye-c),radius[body]);
+    float exposure=mix(1.40,0.92,smoothstep(.035,.14,extent));
+    color=base*ambient+exposure*planet_cloud_light(body,base,diffuse,view_cos)*ring_shadow;
+   }
    else color=base*(ambient+1.40*diffuse*ring_shadow);
    if(body==3)color=earth_layers(color,albedo,p,n,light,ray,ray_dx,ray_dy,direction_dx,direction_dy,upper_cloud,cloud_shadow);
   }

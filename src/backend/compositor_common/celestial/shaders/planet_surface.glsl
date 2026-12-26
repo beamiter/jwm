@@ -124,34 +124,41 @@ vec3 planet_cloud_albedo(int body, vec3 n, float footprint, vec3 neutral) {
 // Filter the narrower belts separately as a body recedes or turns edge-on.
 vec3 planet_zonal_reflectance(int body, vec3 n, float footprint) {
     if (body != 2 && (body < 6 || body > 8)) return vec3(1.0);
-    float latitude = abs(asin(clamp(n.y, -1.0, 1.0)));
+    float lat = asin(clamp(n.y, -1.0, 1.0));
+    float latitude = abs(lat);
     float resolved = 1.0 - smoothstep(0.06, 0.22, footprint);
     float pole = smoothstep(0.57, 1.36, latitude);
-    float broad = cos(14.0 * latitude + 0.75 * sin(5.0 * latitude))
-                * (1.0 - smoothstep(0.15, 1.1, 14.0 * footprint));
-    float fine = cos(47.0 * latitude + sin(9.0 * latitude))
-               * solar_optics_detail(footprint,56.0);
-    // Narrow latitude strata in the gas giants' broad cloud belts. The
-    // spacings are illustrative; keep the no-map model axisymmetric.
-    float strata = cos(109.0*latitude+1.6*sin(18.0*latitude))
-                 * solar_optics_detail(footprint,138.0);
-    strata += 0.58*cos(261.0*latitude+1.3*sin(47.0*latitude))
-              * solar_optics_detail(footprint,323.0);
-    vec3 profile;
+    float envelope = 1.0 - 0.74*smoothstep(0.88,1.46,latitude);
+    float broad = cos(14.0*lat+0.75*sin(5.0*lat)+0.23)
+                * (1.0 - smoothstep(0.15, 1.1, 14.0 * footprint))*envelope;
     if (body == 2) {
-        profile = mix(vec3(1.03,1.00,0.93), vec3(0.91,0.92,0.95), pole);
-        profile += vec3(0.018,0.023,0.032) * broad;
-    } else if (body == 6) {
+        vec3 veil = mix(vec3(1.03,1.00,0.93), vec3(0.91,0.92,0.95), pole);
+        veil += vec3(0.018,0.023,0.032) * broad;
+        return mix(vec3(1.0), veil, resolved);
+    }
+    // Keep cloud reflectance axisymmetric but break up regularly spaced
+    // bands. The envelope softens the innermost circles near each pole.
+    float fine = 0.66*cos(43.0*lat+1.2*sin(9.0*lat)+0.36)
+               * solar_optics_detail(footprint,56.0);
+    float coord = 2.0+lat;
+    fine += 0.94*solar_optics_bands(coord,17.0,footprint);
+    float strata = solar_optics_bands(coord,43.0,footprint)
+                 + 0.86*solar_optics_bands(coord,109.0,footprint)
+                 + 0.60*solar_optics_bands(coord,283.0,footprint);
+    fine *= envelope;
+    strata *= envelope;
+    vec3 profile;
+    if (body == 6) {
         float equator = 1.0 - smoothstep(0.14, 0.32, latitude);
         profile = mix(vec3(0.96,0.86,0.75), vec3(0.49,0.68,0.96), pole);
         profile += vec3(0.11,0.17,0.24) * equator
-                 + vec3(0.084,0.11,0.15) * (broad + 0.61*fine + 0.37*strata);
+                 + vec3(0.084,0.11,0.15) * (broad + 0.65*fine + 0.64*strata);
     } else if (body == 7) {
         profile = mix(vec3(0.88,0.99,1.03), vec3(1.23,1.12,1.07), pole);
-        profile += vec3(0.052,0.040,0.035) * (broad + 0.43*fine + 0.24*strata);
+        profile += vec3(0.052,0.040,0.035) * (broad + 0.46*fine + 0.34*strata);
     } else {
         profile = mix(vec3(0.84,0.93,1.03), vec3(1.24,1.11,1.0), pole);
-        profile += vec3(0.14,0.092,0.062) * (broad + 0.53*fine + 0.29*strata);
+        profile += vec3(0.14,0.092,0.062) * (broad + 0.58*fine + 0.39*strata);
     }
     return mix(vec3(1.0), profile, resolved);
 }
@@ -165,7 +172,7 @@ vec3 planet_display_albedo(int body, vec3 n, float footprint, bool scientific) {
     return neutral;
 }
 
-// Reuse the observed mosaic at two mip footprints. Restore local contrast in
+// Reuse the observed mosaic at three mip footprints. Restore contrast in
 // the cloud belts without adding synthetic weather to the Cassini image.
 vec3 planet_mapped_color(int body, sampler2D surface, vec2 uv, vec2 dx, vec2 dy) {
     vec3 rgb = textureGrad(surface,uv,dx,dy).rgb;
@@ -176,8 +183,11 @@ vec3 planet_mapped_color(int body, sampler2D surface, vec2 uv, vec2 dx, vec2 dy)
     if (resolved <= 0.0) return rgb;
     vec2 span = 3.2*max(1.0,width)/size;
     vec3 mean = textureGrad(surface,uv,vec2(span.x,0),vec2(0,span.y)).rgb;
-    float contrast = dot(rgb-mean,vec3(0.2126,0.7152,0.0722));
-    return clamp(rgb+0.65*resolved*clamp(contrast,-0.07,0.07),0.0,1.0);
+    vec3 wide = textureGrad(surface,uv,vec2(4.0*span.x,0),vec2(0,4.0*span.y)).rgb;
+    const vec3 luma = vec3(0.2126,0.7152,0.0722);
+    float detail = dot(0.64*(rgb-mean)+0.29*(mean-wide),luma);
+    float gain = resolved*clamp(detail,-0.055,0.055)/max(0.30,dot(rgb,luma));
+    return clamp(rgb*(1.0+gain),0.0,1.0);
 }
 
 // Extra optical depth relative to a face-on sunlit cloud deck. Bound the
@@ -253,6 +263,10 @@ vec4 planet_saturn_ring(vec2 p, float surface_z, mat3 camera_to_body,
     in_front = 3.0-distance>=surface_z;
     if (distance<0.0 || (opaque && !in_front)) return vec4(0.0);
     vec3 point = origin+distance*direction;
+    // Reject empty sky before constructing two projected differentials.
+    // Foreshortening can stretch the radial footprint by at most 1/mu.
+    float margin=0.65*pixel_width/abs(direction.y);
+    if (length(point)>2.269+margin || length(point)<1.24-margin) return vec4(0.0);
     vec3 origin_dx=camera_to_body[0]*pixel_width;
     vec3 origin_dy=camera_to_body[1]*pixel_width;
     vec3 point_dx=origin_dx-direction*(origin_dx.y/direction.y);

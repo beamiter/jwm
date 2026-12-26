@@ -335,11 +335,14 @@ casts its oblate shadow onto its rings. Display radii and orbital distances
 still have separate scale factors; this shape refinement does not make the
 whole scene a common-scale physical model.
 
-When a map is unavailable for Venus, Saturn, Uranus or Neptune, the globe
-and Solar System views use the same latitude-dependent cloud reflectance.
-Narrow bands fade as their projected width falls below a pixel. These profiles
-illustrate colour differences across latitudes. They encode no measured
-weather or localized storms.
+When a map is unavailable for Venus, Saturn, Uranus or Neptune, both views
+use the same latitude-dependent cloud reflectance in Scientific mode.
+Narrow bands fade as their projected width falls below a pixel. The profiles
+illustrate colour differences across latitudes and encode no measured weather
+or localized storms. Solar System reduces the display exposure as an
+illuminated cloud deck fills the frame. Jupiter's historical mosaic supplies
+both the broad belts and the fine structure. The renderer compares three
+filtered scales of the same pixels to restore local contrast.
 
 The near-white solar photosphere uses limb darkening and pixel-filtered
 analytic granulation, following the qualitative features described by

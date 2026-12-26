@@ -166,36 +166,45 @@ vec3 solar_ring_zones(float r,float radial_footprint) {
     return smoothstep(-width,width,r-near_edge)-smoothstep(-width,width,r-far_edge);
 }
 
-float solar_ring_wave(float r,float frequency,float phase,float footprint) {
-    // A low-pass cutoff removes subpixel ringlets before they can form moire.
-    return sin(r*frequency+phase)*solar_optics_detail(abs(footprint),frequency);
+float solar_optics_bands(float r,float cells,float footprint) {
+    // A density profile sampled along radius or latitude. A compact
+    // integer lattice avoids periodic stripes and matches both shader APIs.
+    float weight=1.0-smoothstep(0.25,1.05,footprint*cells);
+    if(weight<=0.0)return 0.0;
+    float x=r*cells;
+    uvec2 bin=uvec2(uint(x))+uvec2(0,1);
+    bin=bin*1664525u+1013904223u;
+    bin=(bin^(bin>>16u))*2246822519u;
+    vec2 value=vec2(bin>>16u)/32768.0-1.0;
+    return weight*mix(value.x,value.y,smoothstep(0.12,0.88,fract(x)));
 }
 
 // Linear ice colour and normal optical depth. Keep scattering and shadow
 // density on the same radial profile, including the empty Cassini division.
 vec4 solar_ring_material(float r,float radial_footprint,out float coverage) {
+    coverage=0.0;
+    float margin=0.65*max(radial_footprint,0.00005);
+    if(r<1.24-margin || r>2.269+margin)return vec4(0.0);
     vec3 zones=solar_ring_zones(r,radial_footprint);
     coverage=dot(zones,vec3(1.0));
     if(coverage<0.00001)return vec4(0.0);
     zones/=coverage;
-    // Broad terraces and narrower ringlets. Bend the phase to avoid a
-    // repeating grating and filter at the fastest local spatial frequency.
-    float broad=solar_ring_wave(r,31.0,0.7,radial_footprint);
-    float medium=solar_ring_wave(r,91.0,1.5+0.65*broad,1.23*radial_footprint);
-    float fine=solar_ring_wave(r,207.0,1.3+0.60*medium,1.33*radial_footprint);
-    float finer=solar_ring_wave(r,472.0,2.6+0.73*broad,1.05*radial_footprint);
-    float micro=solar_ring_wave(r,1037.0,0.4+0.44*fine,1.12*radial_footprint);
-    float strata=0.43*medium+0.34*fine+0.20*finer+0.13*micro;
-    float c=0.13+0.043*broad+0.085*strata;
-    float b=1.42+0.34*broad+0.69*strata;
-    float a=0.51+0.12*broad+0.24*strata;
+    float broad=solar_optics_bands(r,15.0,radial_footprint);
+    float medium=solar_optics_bands(r,43.0,radial_footprint);
+    float fine=solar_optics_bands(r,101.0,radial_footprint);
+    float finer=solar_optics_bands(r,259.0,radial_footprint);
+    float micro=solar_optics_bands(r,681.0,radial_footprint);
+    float strata=0.49*medium+0.59*fine+0.47*finer+0.38*micro;
+    float c=0.10+0.03*broad+0.10*strata;
+    float b=1.43+0.38*broad+0.82*strata;
+    float a=0.53+0.087*broad+0.22*strata;
     float tau=dot(zones,max(vec3(c,b,a),vec3(0.025)));
-    // In the opaque parts a change in optical depth alone is invisible.
+    // In the opaque regions a change in optical depth alone is invisible.
     // Model a darker, dustier inner B ring and a lighter outer rim.
-    vec3 ice=mix(vec3(0.71,0.64,0.55),vec3(0.94,0.90,0.82),smoothstep(1.53,1.89,r));
-    vec3 srgb=vec3(0.55,0.50,0.44)*zones.x+ice*zones.y
-               +vec3(0.78,0.75,0.70)*zones.z;
-    srgb*=0.93+0.055*broad+0.16*strata;
+    vec3 ice=mix(vec3(0.64,0.56,0.45),vec3(0.96,0.90,0.81),smoothstep(1.53,1.86,r));
+    vec3 srgb=vec3(0.55,0.48,0.43)*zones.x+ice*zones.y
+               +vec3(0.73,0.71,0.67)*zones.z;
+    srgb*=0.93+0.07*broad+0.24*strata;
     return vec4(pow(min(srgb,vec3(1.0)),vec3(2.2)),tau);
 }
 

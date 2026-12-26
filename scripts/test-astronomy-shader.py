@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile/link/render actual wallpaper on surfaceless Mesa desktop and GLES.
+"""Compile/link/render actual wallpaper on surfaceless EGL desktop GL and GLES.
 No window system, installed dependencies only. Outputs PNGs and JSON metrics.
 """
 import argparse, ctypes as C, os, json, hashlib, subprocess, datetime, tempfile, shutil, math
@@ -306,11 +306,14 @@ for es in (False,True):
   path=REPO/'assets/astronomy'/asset
   assert path.is_file(),f'missing observed catalogue map: {path}'
   value=Image.open(path).convert('RGBA')
-  width=min(value.width,2048)&~1
+  # Match request_planet_maps. A 2K fixture hid Cassini cloud structure
+  # that the production globe can resolve at its native 3600-pixel width.
+  width=min(value.width,4096)&~1
   if value.size!=(width,width//2):value=value.resize((width,width//2),Image.Resampling.LANCZOS)
   tex=U();gl('glGenTextures',None,[I,C.POINTER(U)])(1,C.byref(tex));gl('glBindTexture',None,[U,U])(0x0DE1,tex)
   for key,val in ((0x2801,0x2703),(0x2800,0x2601),(0x2802,0x2901),(0x2803,0x812F)):param(0x0DE1,key,val)
   data=C.create_string_buffer(value.tobytes())
+  inputs[asset]=fingerprint(value,data)
   gl('glTexImage2D',None,[U,I,I,I,I,I,U,U,P])(0x0DE1,0,0x1908,value.width,value.height,0,0x1908,0x1401,data)
   gl('glGenerateMipmap',None,[U])(0x0DE1);catalogue_textures[body_id]=tex.value
  def catalogue_image(body_id,scientific=True,mapped=True,latitude=23.13,longitude=0.0,sky=True,view_light=(0.48,0.25,0.84148675),roll=0):
@@ -453,6 +456,7 @@ for es in (False,True):
  assert ring_pixels>W*H*0.002,('Saturn rings absent',ring_pixels)
  catalogue_metrics={'earth_night_peak_delta':night_peak,'frames':catalogue_frames,'all_scenes_opaque':'PASS','scientific_missing_sky_no_invented_stars':'PASS','scientific_missing_surface_no_generated_geography':'PASS','illustrative_material_rotation':'PASS','saturn_ring_pixels':ring_pixels}
  catalogue_metrics['oblate_outline_probes']=outline_probes
+ catalogue_metrics['planet_maps']=inputs
  if H>=240 and W>=H:
   # A hard edge jumped from dark sky to nearly white in one eighth step.
   # Check a grazing ring tip, then the part emerging behind the planet.
@@ -1986,7 +1990,8 @@ if os.environ.get('ASTRONOMY_TEST_SURFACES_ONLY')=='1':
   assert error<=2,('GL/GLES catalogue mismatch',a['scene'],error)
   max_error=max(max_error,error)
  results['gl_gles_max_channel_difference']=max_error
- results['scope']='Surfaceless Mesa GL330/GLES300: all eleven scenes, observed maps, scientific fallback fidelity, Saturn rings; no live compositor/hotplug claims.'
+ results['source_sha256']=hashlib.sha256(source.encode()).hexdigest()
+ results['scope']='Surfaceless EGL GL330/GLES300: all eleven scenes, observed maps, scientific fallback fidelity, Saturn rings; no live compositor/hotplug claims.'
  (ROOT/'celestial-surfaces-metrics.json').write_text(json.dumps(results,indent=2))
  print(json.dumps({'result':'PASS','output':str(ROOT),'apis':list(results)[:2],'gl_gles_max_channel_difference':max_error}))
  raise SystemExit(0)
