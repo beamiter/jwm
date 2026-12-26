@@ -52,6 +52,20 @@ complete framebuffer before the format joins the client advertisement.
 This preserves known external-only restrictions and keeps the KMS
 swapchain format selection independent of the client probe.
 
+## Preserving the EGL surface during screenshot readback
+
+JWM's winit backend can read back a frame between drawing it and
+submitting it. Calling `EGLContext::make_current` in that interval
+unbinds both EGL surfaces, so the subsequent window buffer swap can
+fail even when the screenshot pixels are correct.
+
+The local `GlesRenderer::map_texture` change keeps the draw and read
+surfaces bound when the renderer's context is already current on the
+calling thread. Otherwise it still makes that context current before
+mapping the pixel buffer. To check for regressions, capture successive
+frames under `wayland-winit` and verify that each capture succeeds and
+the window continues to present the updated content.
+
 ## Frame callbacks on independently paced heads
 
 `send_frames_surface_tree_with_limit` lets JWM select a prefix of the

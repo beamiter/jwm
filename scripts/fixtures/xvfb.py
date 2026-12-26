@@ -4,14 +4,14 @@ import select
 import time
 
 
-def start_xvfb(spawn):
+def start_xvfb(spawn, width=1280, height=800):
     read_fd, write_fd = os.pipe()
     try:
         try:
             # A server reset after the last client disconnects would try to
             # announce the display again after the readiness pipe is closed.
             spawn("Xvfb", "-noreset", "-displayfd", str(write_fd), "-screen", "0",
-                  "1280x800x24", "-nolisten", "tcp", pass_fds=(write_fd,))
+                  f"{width}x{height}x24", "-nolisten", "tcp", pass_fds=(write_fd,))
         finally:
             os.close(write_fd)
         # The display digits and newline can arrive in separate writes.

@@ -2557,7 +2557,7 @@ index 4ab39dd..cdc38bd 100644
      fn process_events<F>(&mut self, _: Readiness, token: Token, mut callback: F) -> io::Result<PostAction>
      where
 diff --git a/src/backend/renderer/gles/mod.rs b/src/backend/renderer/gles/mod.rs
-index 28b4458..f05a2b8 100644
+index 28b4458..dc1109a 100644
 --- a/src/backend/renderer/gles/mod.rs
 +++ b/src/backend/renderer/gles/mod.rs
 @@ -324,7 +324,7 @@ impl Default for GlesCleanup {
@@ -2716,7 +2716,23 @@ index 28b4458..f05a2b8 100644
      #[profiling::function]
      fn existing_dmabuf_texture(&self, buffer: &Dmabuf) -> Result<Option<GlesTexture>, GlesError> {
          let Some(texture) = self.dmabuf_cache.get(&buffer.weak()) else {
-@@ -2353,22 +2414,14 @@ impl Renderer for GlesRenderer {
+@@ -1509,8 +1570,13 @@ impl ExportMem for GlesRenderer {
+         &mut self,
+         texture_mapping: &'a Self::TextureMapping,
+     ) -> Result<&'a [u8], Self::Error> {
+-        unsafe {
+-            self.egl.make_current()?;
++        // Mapping a pixel buffer needs this context, but no change of draw
++        // surface. A surfaceless bind after copy_framebuffer would detach
++        // the window before the caller can swap its back buffer.
++        if !self.egl.is_current() {
++            unsafe {
++                self.egl.make_current()?;
++            }
+         }
+ 
+         let size = texture_mapping.size();
+@@ -2353,22 +2419,14 @@ impl Renderer for GlesRenderer {
  
      #[profiling::function]
      fn cleanup_texture_cache(&mut self) -> Result<(), Self::Error> {
@@ -2741,7 +2757,7 @@ index 28b4458..f05a2b8 100644
      }
  }
  
-@@ -2570,7 +2623,7 @@ impl GlesFrame<'_, '_> {
+@@ -2570,7 +2628,7 @@ impl GlesFrame<'_, '_> {
                  .renderer
                  .profiler
                  .enter(gpu_span_location!("cleanup"), &self.renderer.gl);
@@ -2750,7 +2766,7 @@ index 28b4458..f05a2b8 100644
              self.renderer.profiler.exit(&self.renderer.gl, scope);
          }
  
-@@ -3611,3 +3664,59 @@ mod tests {
+@@ -3611,3 +3669,59 @@ mod tests {
          assert_eq!(tex_mat * bottom_left, Vec3::new(0f32, 1f32, 1f32));
      }
  }
@@ -3253,6 +3269,51 @@ index 40104be..20e1a44 100644
                      callback.done(time.as_millis() as u32);
                  }
              }
+diff --git a/src/input/dnd/mod.rs b/src/input/dnd/mod.rs
+index 334a851..4ef5914 100644
+--- a/src/input/dnd/mod.rs
++++ b/src/input/dnd/mod.rs
+@@ -105,11 +105,12 @@ pub trait DndFocus<D: SeatHandler>: WaylandFocus + IsAlive + PartialEq {
+     where
+         S: Source;
+ 
++    // xwayland implies wayland_frontend; the argument is always present.
+     /// An active Drag'n'Drop operation has entered the client
+     fn enter<S: Source>(
+         &self,
+         data: &mut D,
+-        #[cfg(feature = "wayland_frontend")] dh: &DisplayHandle,
++        dh: &DisplayHandle,
+         source: Arc<S>,
+         seat: &Seat<D>,
+         location: Point<f64, Logical>,
+@@ -143,11 +144,25 @@ pub trait DndFocus<D: SeatHandler>: IsAlive + PartialEq {
+     where
+         S: Source;
+ 
++    // Keep both public signatures documented: Rust 1.101 incorrectly
++    // reports missing_docs on this declaration with an enabled cfg parameter.
++    #[cfg(feature = "wayland_frontend")]
++    /// An active Drag'n'Drop operation has entered the client
++    fn enter<S: Source>(
++        &self,
++        data: &mut D,
++        dh: &DisplayHandle,
++        source: Arc<S>,
++        seat: &Seat<D>,
++        location: Point<f64, Logical>,
++        serial: &Serial,
++    ) -> Option<Self::OfferData<S>>;
++
++    #[cfg(not(feature = "wayland_frontend"))]
+     /// An active Drag'n'Drop operation has entered the client
+     fn enter<S: Source>(
+         &self,
+         data: &mut D,
+-        #[cfg(feature = "wayland_frontend")] dh: &DisplayHandle,
+         source: Arc<S>,
+         seat: &Seat<D>,
+         location: Point<f64, Logical>,
 diff --git a/src/input/keyboard/mod.rs b/src/input/keyboard/mod.rs
 index 530bddf..937d713 100644
 --- a/src/input/keyboard/mod.rs

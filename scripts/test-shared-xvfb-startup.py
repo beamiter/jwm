@@ -9,6 +9,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from fixtures.xvfb import start_xvfb
 
 spec = importlib.util.spec_from_file_location(
     "shared_shell_x11", Path(__file__).with_name("test-shared-sidebar-shell-x11.py")
@@ -33,6 +36,17 @@ sys.stdin.buffer.read()
 
 
 class DisplayfdEvidenceTests(unittest.TestCase):
+    def test_nested_display_waits_for_the_newline_and_preserves_screen_size(self):
+        original_read = os.read
+        for size, expected in [((), "1280x800x24"), ((1600, 900), "1600x900x24")]:
+            def spawn(*argv, pass_fds):
+                self.assertEqual(argv[argv.index("-screen") + 2], expected)
+                self.assertIn("-noreset", argv)
+                os.write(pass_fds[0], b"71\n")
+
+            with self.subTest(size=size), patch("fixtures.xvfb.os.read", lambda fd, n: original_read(fd, 1)):
+                self.assertEqual(start_xvfb(spawn, *size), ":71")
+
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)

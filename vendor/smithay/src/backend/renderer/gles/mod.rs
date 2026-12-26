@@ -1570,8 +1570,13 @@ impl ExportMem for GlesRenderer {
         &mut self,
         texture_mapping: &'a Self::TextureMapping,
     ) -> Result<&'a [u8], Self::Error> {
-        unsafe {
-            self.egl.make_current()?;
+        // Mapping a pixel buffer needs this context, but no change of draw
+        // surface. A surfaceless bind after copy_framebuffer would detach
+        // the window before the caller can swap its back buffer.
+        if !self.egl.is_current() {
+            unsafe {
+                self.egl.make_current()?;
+            }
         }
 
         let size = texture_mapping.size();

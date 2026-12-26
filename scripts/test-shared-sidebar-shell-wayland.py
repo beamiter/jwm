@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import signal
 import struct
@@ -23,6 +22,7 @@ import tempfile
 import time
 from fixtures.shell_screenshots import pixel_data, screenshot_path
 from fixtures.status_bar_selection import generated_status_bar
+from fixtures.xvfb import start_xvfb
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -61,7 +61,10 @@ def main():
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="jwm-native-shell-") as temporary:
         work = Path(temporary)
+        # This fixture checks presentation warnings and frontend status logs.
+        # Keep the caller's log filter from silencing either signal.
         env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE="1", GDK_BACKEND="x11", NO_AT_BRIDGE="1",
+                   RUST_LOG="info,smithay=warn",
                    JWM_SHELL_BIN=str(args.shell_bin.resolve()), WINIT_X11_SCALE_FACTOR=str(args.host_scale))
         # The outer Xvfb display is for winit. Run Relm on JWM's Wayland socket
         # without waiting for the nested XWayland server to start.
@@ -257,17 +260,7 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
             (work / "bin" / args.bar).symlink_to(bar)
             if args.second_bar != args.bar:
                 (work / "bin" / args.second_bar).symlink_to(second)
-            read_fd, write_fd = os.pipe()
-            try:
-                spawn("Xvfb", "-displayfd", write_fd, "-screen", "0", f"{width}x{height}x24", "-nolisten", "tcp", "-noreset", pass_fds=(write_fd,))
-                os.close(write_fd)
-                write_fd = None
-                assert select.select([read_fd], [], [], 10)[0], "Xvfb readiness"
-                env["DISPLAY"] = ":" + os.read(read_fd, 32).decode().strip()
-            finally:
-                os.close(read_fd)
-                if write_fd is not None:
-                    os.close(write_fd)
+            env["DISPLAY"] = start_xvfb(spawn, width, height)
             run(args.bin_dir / "jwm", "--backend", args.backend, "--gen-config")
             config = work / "config/jwm/config_wayland.toml"
             text = config.read_text()
@@ -593,6 +586,14 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
             wait_for(lambda: msg("get_monitors")[0]["wx"] == 0 and msg("get_monitors")[0]["ww"] == width, "disable releases native workspace")
             assert process_identity(launched_pid) == launched_application and task(launched_window)
             record("rollback removes native panels, trigger surfaces and reservations")
+            if args.backend == "wayland-winit":
+                # Readback can produce a valid PNG yet detach the host surface
+                # before swap. Check the compositor after all capture requests.
+                session = (evidence / "session.log").read_text(errors="replace")
+                assert "[wayland-winit] host window created" in session, "missing winit diagnostics"
+                failures = [line for line in session.splitlines() if "[wayland-winit] submit failed:" in line]
+                assert not failures, ("winit frame submission failed during capture tests", len(failures), failures[:2])
+                record("winit keeps presenting frames across compositor screenshots")
             result["status"] = "passed"
         except BaseException as error:
             result["status"] = "failed"

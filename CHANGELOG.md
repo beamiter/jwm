@@ -18,6 +18,8 @@ monorepo use independent Semantic Versions.
   JWM counts matches for all visible applications in one pass.
 - The Dock reuses unchanged window data and settings during pointer
   movement. Long screenshots skip alignments that cannot match the page.
+- On nested Wayland with winit, taking a screenshot keeps the window
+  surface attached so the compositor can present the same frame.
 
 ### Clipboard history
 
