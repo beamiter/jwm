@@ -1966,7 +1966,7 @@ fn open_window_for_tabs(
         reload_due: None,
         dialog_open: false,
     }));
-    let knowledge = knowledge_ui::View::install(
+    let knowledge = knowledge_ui::DeferredView::install(
         &window,
         &modes,
         &state,
