@@ -134,7 +134,23 @@ pub(super) struct Source {
     pub file: Arc<File>,
     pub path: PathBuf,
     pub version: FileVersion,
-    pub header: Header,
+    pub geometry: Geometry,
+}
+#[derive(Clone, Copy)]
+pub(super) enum Geometry {
+    Raster(Header),
+    Tiff(jwm_tiff_region::SourceInfo),
+}
+impl Geometry {
+    pub fn extent(self) -> (u32, u32) {
+        match self {
+            Self::Raster(header) => (header.width, header.height),
+            Self::Tiff(info) => (info.width, info.height),
+        }
+    }
+    pub fn is_tiff(self) -> bool {
+        matches!(self, Self::Tiff(_))
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Plan {

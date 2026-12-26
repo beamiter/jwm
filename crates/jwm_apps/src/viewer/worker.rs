@@ -231,7 +231,7 @@ fn overview(
         file: std::sync::Arc::new(source),
         path: path.to_owned(),
         version,
-        header,
+        geometry: super::region::Geometry::Raster(header),
     }));
     Ok((image, version))
 }
@@ -358,6 +358,145 @@ impl Drop for WorkerSlot {
     fn drop(&mut self) {
         ACTIVE_WORKERS.fetch_sub(1, Ordering::Release);
     }
+}
+
+// Preserve the existing successful full-image path. Only an explicit ordinary
+// open of a classic TIFF may recover a failed full decode as a navigation-only
+// source. Capture, thumbnail, crop and prefetch never use this fallback.
+pub(super) fn load_for_view(
+    path: &Path,
+    expected: Option<FileVersion>,
+    cancelled: &AtomicBool,
+) -> Result<(super::LoadPresentation, FileVersion), String> {
+    let ordinary = |version| {
+        decode_for_view(path, None, version, cancelled)
+            .map(|(image, version)| (super::LoadPresentation::Pixels(image), version))
+    };
+    if expected.is_some()
+        || !path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("tif") || s.eq_ignore_ascii_case("tiff"))
+    {
+        return ordinary(expected);
+    }
+    let (file, version) = open_image_file(path)?;
+    let mut magic = [0; 4];
+    if file.read_exact_at(&mut magic, 0).is_err()
+        || !matches!(&magic, b"II\x2a\x00" | b"MM\x00\x2a")
+    {
+        return ordinary(Some(version));
+    }
+    let original_error = match ordinary(Some(version)) {
+        Ok(image) => return Ok(image),
+        Err(error) => error,
+    };
+    verify_image_source(&file, path, version)?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("已取消图片解码。".into());
+    }
+    let info = match tiff_source_info(&file, cancelled) {
+        Ok(info) if u64::from(info.width) * u64::from(info.height) > 16 * 1024 * 1024 => info,
+        _ => return Err(original_error),
+    };
+    verify_image_source(&file, path, version)?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("已取消图片解码。".into());
+    }
+    Ok((
+        super::LoadPresentation::RegionsOnly(Box::new(super::region::Source {
+            file: std::sync::Arc::new(file),
+            path: path.to_owned(),
+            version,
+            geometry: super::region::Geometry::Tiff(info),
+        })),
+        version,
+    ))
+}
+
+#[cfg(not(test))]
+fn tiff_source_info(
+    source: &File,
+    cancelled: &AtomicBool,
+) -> Result<jwm_tiff_region::SourceInfo, String> {
+    match decode_isolated(
+        source,
+        std::ffi::OsStr::new(""),
+        None,
+        Purpose::TiffProbe,
+        cancelled,
+    )? {
+        Frame::TiffSource(info) => Ok(info),
+        _ => Err("TIFF probe layout invalid".into()),
+    }
+}
+#[cfg(test)]
+fn tiff_source_info(
+    source: &File,
+    cancelled: &AtomicBool,
+) -> Result<jwm_tiff_region::SourceInfo, String> {
+    jwm_tiff_region::probe(
+        source,
+        source.metadata().map_err(|e| e.to_string())?.len(),
+        cancelled,
+    )
+    .map_err(tiff_error)
+}
+
+#[cfg(not(test))]
+pub(super) fn tiff_region(
+    source: &File,
+    plan: super::region::Plan,
+    cancelled: &AtomicBool,
+) -> Result<PreparedImage, String> {
+    match decode_isolated(
+        source,
+        std::ffi::OsStr::new(""),
+        None,
+        Purpose::TiffRegion(plan),
+        cancelled,
+    )? {
+        Frame::Cairo(image) => Ok(image),
+        _ => Err("TIFF region layout invalid".into()),
+    }
+}
+#[cfg(test)]
+pub(super) fn tiff_region(
+    source: &File,
+    plan: super::region::Plan,
+    cancelled: &AtomicBool,
+) -> Result<PreparedImage, String> {
+    let packet = Purpose::TiffRegion(plan)
+        .tiff_packet_credit()
+        .ok_or("TIFF region plan invalid")?;
+    let mut credit =
+        super::tiles::reserve_tiff_packet(packet).ok_or("TIFF region output budget busy")?;
+    let _codec = TIFF_CODEC_CREDIT
+        .reserve(&[TIFF_CODEC_BYTES])
+        .ok_or("TIFF codec budget busy")?;
+    let pixels = jwm_tiff_region::read_region(
+        source,
+        source.metadata().map_err(|e| e.to_string())?.len(),
+        jwm_tiff_region::Region {
+            x: plan.x,
+            y: plan.y,
+            width: plan.width,
+            height: plan.height,
+            step: plan.step,
+        },
+        cancelled,
+    )
+    .map_err(tiff_error)?;
+    let mut image = prepare_surface_pixels(DecodedImage {
+        width: pixels.width,
+        height: pixels.height,
+        pixels: pixels.rgba,
+    });
+    let retained = credit
+        .split_off(image.pixels.as_ref().len() as u64 + HEADER_BYTES)
+        .ok_or("TIFF region output exceeded reserved bytes")?;
+    image.pixels = PreparedPixels::Charged(Box::new((image.pixels, retained)));
+    Ok(image)
 }
 
 #[cfg(not(test))]
@@ -1587,7 +1726,14 @@ mod tests {
             .err()
             .expect("must not launch the test executable as a worker")
         };
-        let held = TIFF_CODEC_CREDIT.reserve(&[TIFF_CODEC_BYTES]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let held = loop {
+            if let Some(lease) = TIFF_CODEC_CREDIT.reserve(&[TIFF_CODEC_BYTES]) {
+                break lease;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        };
         assert_eq!(
             run(Purpose::TiffProbe, None, None),
             "TIFF codec budget busy"
@@ -1623,8 +1769,8 @@ mod tests {
             run(Purpose::TiffRegion(overflow), None, None),
             "TIFF region plan invalid"
         );
+        assert_eq!(TIFF_CODEC_CREDIT.used(), TIFF_CODEC_BYTES);
         drop(held);
-        assert_eq!(TIFF_CODEC_CREDIT.used(), 0);
     }
 
     #[test]

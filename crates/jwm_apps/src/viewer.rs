@@ -316,8 +316,12 @@ struct CropExport {
     cancelled: Arc<AtomicBool>,
 }
 
+enum LoadPresentation {
+    Pixels(PreparedImage),
+    RegionsOnly(Box<region::Source>),
+}
 type LoadResult = (
-    Result<(PreparedImage, Option<FileVersion>), String>,
+    Result<(LoadPresentation, Option<FileVersion>), String>,
     Option<PathBuf>,
     u64,
 );
@@ -649,9 +653,9 @@ impl Viewer {
                     if expected.is_none_or(|expected| expected == cached.version)
                         && cached.is_current() =>
                 {
-                    Ok((cached.image, cached.version))
+                    Ok((LoadPresentation::Pixels(cached.image), cached.version))
                 }
-                _ => worker::decode_for_view(&path, None, expected, &cancelled),
+                _ => worker::load_for_view(&path, expected, &cancelled),
             };
             let image = image.map(|(image, version)| (image, Some(version)));
             let _ = tx.send((image, scan.then_some(path), generation));
@@ -695,7 +699,15 @@ impl Viewer {
             format!("{} / {}", self.index + 1, self.paths.len())
         };
         if let Some(regions) = &self.regions {
-            format!("{status} · {}", regions.status())
+            format!(
+                "{status} · {}{}",
+                regions.status(),
+                if self.image.is_none() {
+                    " · 整图预览不可用，分区查看"
+                } else {
+                    ""
+                }
+            )
         } else {
             status
         }
@@ -819,27 +831,30 @@ impl Viewer {
         };
         self.worker = None;
         self.decode_cancelled = None;
-        let (mut decoded, scan, generation) = result;
+        let (decoded, scan, generation) = result;
         if generation != self.generation {
             self.start();
             return true;
         }
         self.scan_after_decode = false;
-        let region = decoded
-            .as_mut()
-            .ok()
-            .and_then(|(image, _)| image.region.take());
-        match decoded.and_then(|(image, version)| surface(image).map(|surface| (surface, version)))
-        {
-            Ok((image, version)) => {
-                self.image = Some(image);
+        let presentation = decoded.and_then(|(image, version)| match image {
+            LoadPresentation::Pixels(mut image) => {
+                let region = image.region.take();
+                surface(image).map(|image| (Some(image), region, version))
+            }
+            LoadPresentation::RegionsOnly(source) => Ok((None, Some(source), version)),
+        });
+        match presentation {
+            Ok((image, region, version)) => {
+                self.image = image;
                 self.regions = region.map(|source| {
                     let mut tiles = tiles::Tiles::new(*source);
                     tiles.set_wake(self.region_wake.clone());
                     tiles
                 });
                 self.shown_version = version;
-                if !self.picture_capture()
+                if self.image.is_some()
+                    && !self.picture_capture()
                     && let (Some(path), Some(version)) = (self.paths.get(self.index), version)
                 {
                     jwm_content_recent::publish(
@@ -851,7 +866,8 @@ impl Viewer {
                 self.rotation = 0;
                 self.flip_x = false;
                 self.flip_y = false;
-                self.fit = true;
+                self.fit = self.image.is_some();
+                self.zoom = if self.image.is_none() { 1. } else { self.zoom };
                 self.pan = (0., 0.);
                 if self.picture_capture() {
                     self.toggle_crop();
@@ -901,15 +917,9 @@ impl Viewer {
         current
     }
     pub fn dimensions(&self) -> (f64, f64) {
-        let Some(image) = &self.image else {
+        let Some((width, height)) = self.image_extent() else {
             return (1., 1.);
         };
-        let (width, height) = self
-            .regions
-            .as_ref()
-            .map_or((image.width() as u32, image.height() as u32), |regions| {
-                regions.extent()
-            });
         if self.rotation.is_multiple_of(2) {
             (width as f64, height as f64)
         } else {
@@ -918,7 +928,7 @@ impl Viewer {
     }
 
     pub fn image_transform(&self, area: Rect) -> Option<Matrix> {
-        let image = self.image.as_ref()?;
+        let (width, height) = self.image_extent()?;
         let scale = self.scale(area.w, area.h);
         let (x, y) = self.paint_center((
             area.x + area.w / 2. + self.pan.0,
@@ -932,35 +942,28 @@ impl Viewer {
             if self.flip_x { -1. } else { 1. },
             if self.flip_y { -1. } else { 1. },
         );
-        let (width, height) = self
-            .regions
-            .as_ref()
-            .map_or((image.width() as u32, image.height() as u32), |regions| {
-                regions.extent()
-            });
         matrix.translate(-f64::from(width) / 2., -f64::from(height) / 2.);
         Some(matrix)
     }
 
     pub fn paint_image(&mut self, context: &cairo::Context, area: Rect, transform: Matrix) {
-        let Some(image) = &self.image else {
-            return;
-        };
         if let Some(regions) = &mut self.regions {
-            let _ = context.save();
-            let (w, h) = regions.extent();
-            context.rectangle(0., 0., w as f64, h as f64);
-            context.clip();
-            context.scale(
-                w as f64 / image.width() as f64,
-                h as f64 / image.height() as f64,
-            );
-            let _ = context.set_source_surface(image, 0., 0.);
-            context.source().set_extend(cairo::Extend::Pad);
-            let _ = context.paint();
-            let _ = context.restore();
+            if let Some(image) = &self.image {
+                let _ = context.save();
+                let (w, h) = regions.extent();
+                context.rectangle(0., 0., w as f64, h as f64);
+                context.clip();
+                context.scale(
+                    w as f64 / image.width() as f64,
+                    h as f64 / image.height() as f64,
+                );
+                let _ = context.set_source_surface(image, 0., 0.);
+                context.source().set_extend(cairo::Extend::Pad);
+                let _ = context.paint();
+                let _ = context.restore();
+            }
             regions.paint(context, area, transform, self.device_scale);
-        } else {
+        } else if let Some(image) = &self.image {
             let _ = context.set_source_surface(image, 0., 0.);
             context.source().set_filter(if self.actual_pixels() {
                 cairo::Filter::Nearest
@@ -1002,16 +1005,19 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn has_navigation_source(&self) -> bool {
+        self.image_extent().is_some()
+    }
+    pub(crate) fn can_fit(&self) -> bool {
+        self.image.is_some()
+    }
     fn image_extent(&self) -> Option<(u32, u32)> {
-        self.image.as_ref().map(|image| {
-            self.regions
+        self.regions.as_ref().map(tiles::Tiles::extent).or_else(|| {
+            self.image
                 .as_ref()
-                .map_or((image.width() as u32, image.height() as u32), |regions| {
-                    regions.extent()
-                })
+                .map(|image| (image.width() as u32, image.height() as u32))
         })
     }
-
     pub fn crop_begin(&mut self, area: Rect, cursor: (f64, f64)) {
         if let (Some(transform), Some(extent), Some(crop)) = (
             self.image_transform(area),
@@ -1217,7 +1223,7 @@ impl Viewer {
     }
 
     pub fn rotate_clockwise(&mut self, width: f64, height: f64) {
-        if self.image.is_none() {
+        if !self.has_navigation_source() {
             return;
         }
         self.clamp_pan(width, height);
@@ -1229,7 +1235,7 @@ impl Viewer {
     }
 
     pub(crate) fn mirror(&mut self, horizontal: bool, width: f64, height: f64) {
-        if self.image.is_none() {
+        if !self.has_navigation_source() {
             return;
         }
         if horizontal ^ (self.rotation % 2 == 1) {
@@ -1246,7 +1252,7 @@ impl Viewer {
     }
 
     pub fn zoom_at(&mut self, factor: f64, width: f64, height: f64, anchor: (f64, f64)) {
-        if self.image.is_none() || width <= 0. || height <= 0. {
+        if !self.has_navigation_source() || width <= 0. || height <= 0. {
             return;
         }
         self.clamp_pan(width, height);
@@ -1265,7 +1271,7 @@ impl Viewer {
     }
 
     pub fn zoom_by(&mut self, factor: f64, width: f64, height: f64) {
-        if self.image.is_none() || !factor.is_finite() || factor <= 0. {
+        if !self.has_navigation_source() || !factor.is_finite() || factor <= 0. {
             return;
         }
         let fit = self.fit_scale(width, height) * self.device_scale;
@@ -1276,7 +1282,11 @@ impl Viewer {
         // Fit can display very large or tiny images beyond the normal zoom
         // limits. Include fit and the current scale in the range so stepping
         // after Fit (or after resizing) never zooms in the opposite direction.
-        let minimum = 0.05_f64.min(fit).min(current);
+        let minimum = if self.can_fit() {
+            0.05_f64.min(fit).min(current)
+        } else {
+            1.
+        };
         let maximum = 16_f64.max(fit).max(current);
         let next = (current * factor).clamp(minimum, maximum);
         if next != current {
@@ -1343,6 +1353,173 @@ mod tests {
     }
 
     #[test]
+    fn oversized_tiff_navigation_without_overview_keeps_exact_pixels_and_source_identity() {
+        use std::{
+            os::unix::fs::FileExt,
+            time::{Duration, Instant},
+        };
+        let root = std::env::temp_dir().join(format!("jwm-tiff-navigation-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join("odd.tiff");
+        let (w, h, tile) = (16001u32, 4501u32, 256u32);
+        let n = w.div_ceil(tile) * h.div_ceil(tile);
+        let block = tile * tile * 3;
+        let bits = 8 + 2 + 12 * 12 + 4;
+        let offsets = bits + 6;
+        let counts = offsets + n * 4;
+        let data = counts + n * 4;
+        let mut header = b"II".to_vec();
+        header.extend(42u16.to_le_bytes());
+        header.extend(8u32.to_le_bytes());
+        header.extend(12u16.to_le_bytes());
+        for (id, kind, count, value) in [
+            (256u16, 4u16, 1, w),
+            (257, 4, 1, h),
+            (258, 3, 3, bits),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (274, 3, 1, 1),
+            (277, 3, 1, 3),
+            (284, 3, 1, 1),
+            (322, 4, 1, tile),
+            (323, 4, 1, tile),
+            (324, 4, n, offsets),
+            (325, 4, n, counts),
+        ] {
+            header.extend(id.to_le_bytes());
+            header.extend(kind.to_le_bytes());
+            header.extend(count.to_le_bytes());
+            header.extend(value.to_le_bytes());
+        }
+        header.extend(0u32.to_le_bytes());
+        header.extend([8, 0, 8, 0, 8, 0]);
+        for i in 0..n {
+            header.extend((data + i * block).to_le_bytes());
+        }
+        for _ in 0..n {
+            header.extend(block.to_le_bytes());
+        }
+        fs::write(&path, header).unwrap();
+        let write = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        write.set_len(u64::from(data + n * block)).unwrap();
+        let samples = [
+            (w / 2, h / 2, [0x12, 0x34, 0x56]),
+            (w - 1, h - 1, [0x78, 0x9a, 0xbc]),
+        ];
+        for (x, y, rgb) in samples {
+            let index = (y / tile) * w.div_ceil(tile) + x / tile;
+            write
+                .write_all_at(
+                    &rgb,
+                    u64::from(data + index * block + ((y % tile) * tile + x % tile) * 3),
+                )
+                .unwrap();
+        }
+        drop(write);
+        let version = FileVersion::from(&path.metadata().unwrap());
+        // Explicit capture must never present a navigation-only result.
+        assert!(worker::load_for_view(&path, Some(version), &AtomicBool::new(false)).is_err());
+        let small = root.join("small.tiff");
+        image::RgbImage::from_pixel(3, 2, image::Rgb([12, 34, 56]))
+            .save(&small)
+            .unwrap();
+        let (LoadPresentation::Pixels(small_image), _) =
+            worker::load_for_view(&small, None, &AtomicBool::new(false)).unwrap()
+        else {
+            panic!("normal TIFF open must retain complete pixels");
+        };
+        assert_eq!((small_image.width, small_image.height), (3, 2));
+        fs::remove_file(small).unwrap();
+        let mut viewer = Viewer::new(vec![path.clone()]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !viewer.has_navigation_source() && Instant::now() < deadline {
+            viewer.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(viewer.has_navigation_source(), "{}", viewer.message);
+        assert!(viewer.image.is_none());
+        assert_eq!(viewer.shown_version, Some(version));
+        assert!(!viewer.fit && !viewer.can_fit() && viewer.actual_pixels());
+        assert_eq!(viewer.dimensions(), (w as f64, h as f64));
+        assert!(viewer.collection_status().contains("整图预览不可用"));
+        viewer.toggle_crop();
+        assert!(!viewer.cropping() && !viewer.can_export_crop());
+        viewer.zoom_by(0.5, 48., 32.);
+        assert_eq!(viewer.zoom, 1.);
+        let area = Rect::new(0., 0., 48., 32.);
+        for edge in [false, true] {
+            if edge {
+                viewer.pan = (-1e9, -1e9);
+                viewer.clamp_pan(area.w, area.h);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut canvas = ImageSurface::create(Format::ARgb32, 48, 32).unwrap();
+                let cr = cairo::Context::new(&canvas).unwrap();
+                cr.set_source_rgb(1., 0., 1.);
+                cr.paint().unwrap();
+                let transform = viewer.image_transform(area).unwrap();
+                cr.transform(transform);
+                viewer.paint_image(&cr, area, transform);
+                drop(cr);
+                let inverse = transform.try_invert().unwrap();
+                let stride = canvas.stride() as usize;
+                let data = canvas.data().unwrap();
+                let mut exact = true;
+                let mut found = false;
+                for y in 0..32 {
+                    for x in 0..48 {
+                        let (sx, sy) = inverse.transform_point(x as f64 + 0.5, y as f64 + 0.5);
+                        let sample = samples
+                            .iter()
+                            .find(|(a, b, _)| *a == sx.floor() as u32 && *b == sy.floor() as u32);
+                        let expected = if let Some((_, _, [r, g, b])) = sample {
+                            found = true;
+                            u32::from_be_bytes([255, *r, *g, *b])
+                        } else {
+                            0xff000000
+                        };
+                        let i = y * stride + x * 4;
+                        exact &= u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) == expected;
+                    }
+                }
+                assert!(found);
+                if exact {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{}", viewer.collection_status());
+                viewer.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(viewer.shown_version, Some(version));
+        }
+        // Same name and length are not identity. No stale navigation remains.
+        let replacement = root.join("replacement");
+        fs::write(&replacement, b"changed").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_len(version.byte_len())
+            .unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while viewer.has_navigation_source() && Instant::now() < deadline {
+            viewer.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!viewer.has_navigation_source());
+        assert_eq!(viewer.message, CHANGED_IMAGE);
+    }
+
+    #[test]
     fn cached_pixels_are_moved_and_replacements_are_decoded_again() {
         let path =
             std::env::temp_dir().join(format!("jwm-viewer-cache-{}.png", std::process::id()));
@@ -1361,7 +1538,9 @@ mod tests {
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(3))
             .unwrap();
-        let (image, version) = result.unwrap();
+        let (LoadPresentation::Pixels(image), version) = result.unwrap() else {
+            panic!("expected decoded pixels");
+        };
         assert_eq!(version, Some(cached_version));
         assert_eq!(
             image.pixels.as_ref().as_ptr() as usize,
@@ -1383,7 +1562,9 @@ mod tests {
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(3))
             .unwrap();
-        let (image, version) = result.unwrap();
+        let (LoadPresentation::Pixels(image), version) = result.unwrap() else {
+            panic!("expected decoded pixels");
+        };
         assert_eq!(version, Some(FileVersion::from(&path.metadata().unwrap())));
         assert_eq!(
             (image.width, image.height),
@@ -1650,11 +1831,11 @@ mod tests {
         assert!(
             tx.send((
                 Ok((
-                    prepare_surface_pixels(DecodedImage {
+                    LoadPresentation::Pixels(prepare_surface_pixels(DecodedImage {
                         pixels: vec![255; width as usize * 4],
                         width,
                         height: 1,
-                    }),
+                    })),
                     None,
                 )),
                 scan,
@@ -2074,11 +2255,11 @@ mod tests {
         old_tx
             .send((
                 Ok((
-                    prepare_surface_pixels(DecodedImage {
+                    LoadPresentation::Pixels(prepare_surface_pixels(DecodedImage {
                         pixels: vec![255; 12],
                         width: 3,
                         height: 1,
-                    }),
+                    })),
                     None,
                 )),
                 None,
@@ -2152,7 +2333,10 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(generation, viewer.generation);
         assert_eq!(scan, Some(path));
-        let mut cairo = surface(prepared.unwrap().0).unwrap();
+        let LoadPresentation::Pixels(prepared) = prepared.unwrap().0 else {
+            panic!("expected decoded pixels");
+        };
+        let mut cairo = surface(prepared).unwrap();
         assert_eq!((cairo.width(), cairo.height(), cairo.stride()), (3, 1, 12));
         let expected = [0x0000_0000u32, 0x8032_6480, 0xff14_283c]
             .into_iter()

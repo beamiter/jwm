@@ -89,7 +89,7 @@ attempts: [CI](https://github.com/beamiter/jwm/actions/runs/46807118493),
 These receipts establish the existing implementation's integration baseline;
 they are not TIFF/JPEG decoder acceptance results.
 
-### TIFF worker protocol (not yet enabled for Viewer navigation)
+### TIFF worker protocol and navigation-only fallback
 
 The existing isolated executable accepts explicit `tiff-probe` and
 `tiff-region x,y,width,height,step` requests on its inherited regular-file
@@ -102,16 +102,27 @@ geometry, never pixels. A region reply is existing native-endian Cairo
 is not a complete-file integrity check. No extra assessment is needed before
 ordinary decoding because the backend rechecks admission.
 
-Normal image open, thumbnail, crop, and current PPM/BMP navigation are
-unchanged. Do not route TIFF from the UI until verified navigation geometry
-is published separately from fit pixels. The normal 8,003 × 4,001 example's
+Successful ordinary image opens, thumbnail, crop, capture, prefetch and
+current PPM/BMP navigation retain their prior path. An ordinary .tif/.tiff
+open whose full decode fails may recover a supported classic TIFF larger
+than 16 Mi pixels as a verified navigation-only source. No overview pixels
+are fabricated; the initial viewport is 1:1, zoom-in/pan/rotation/mirror
+remain available, and fit, zoom below 1:1, crop and capture are unavailable
+until a genuine complete overview is implemented. The collection status
+explicitly identifies this limited display. The original pinned file and
+path version must match before and after probe and every tile; old work is
+cancelled on generation changes. The TIFF tile edge is reduced as needed
+for the worst native block work including its halo. Busy shared credit
+does not become a permanent decoding error. The normal 8,003 × 4,001 example's
 1,001 × 501 fit exceeds the backend's 64 MiB native-work budget, while exact
-1:1 edge and center requests remain admissible. The worker regression checks
-these separate results on one pinned descriptor; it is not a GUI navigation
-test. A product route must independently verify descriptor/path FileVersion
-before and after, reserve codec working bytes plus output across all workers,
-retain generation/cancellation and existing resource limits, and provide a
-truthful unavailable or independently validated bounded fit. Do not silently
+1:1 edge and center requests remain admissible. The worker regression checks these separate results on one pinned descriptor;
+it is not a GUI navigation test. The navigation-only offscreen regression
+uses a 16,001 × 4,501 sparse TIFF and checks every painted pixel at center
+and an odd right/bottom edge, same version, unavailable fit and refusal
+after same-name/same-size replacement. The native X11 CI adds a separate
+72 MP sparse TIFF center and pan gate; it must actually pass before claiming
+native acceptance. The existing ordinary full decoder is attempted first,
+so this stage does not claim lower cold-open latency. Do not silently
 substitute a coarsened overview or unbounded full decode.
 
 Parent dispatch now charges the complete TIFF child address-space ceiling

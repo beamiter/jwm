@@ -97,6 +97,11 @@ jobs:
           /usr/bin/python3 crates/jwm_apps/src/viewer/tests/region_native.py \
             --binary target/native-apps/debug/jwm-image-viewer \
             --evidence artifacts/native-apps/regions
+      - name: Exercise oversized TIFF navigation without a full overview
+        run: |
+          /usr/bin/python3 crates/jwm_apps/src/viewer/tests/region_native.py \
+            --binary target/native-apps/debug/jwm-image-viewer \
+            --evidence artifacts/native-apps/tiff-navigation --tiff-only
       - name: Verify independent large Picture windows in one Viewer process
         id: picture-two-windows
         timeout-minutes: 3

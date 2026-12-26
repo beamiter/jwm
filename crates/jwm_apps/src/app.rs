@@ -675,7 +675,7 @@ impl App {
                 }
             }
             Document::Image(v) => {
-                let loaded = v.image.is_some() && !v.gallery.grid;
+                let loaded = v.has_navigation_source() && !v.gallery.grid;
                 let multiple = v.paths.len() > 1;
                 tools.extend([
                     (Icon::Previous, Action::Previous, "上一张 (←)", multiple),
@@ -688,7 +688,12 @@ impl App {
                     ),
                     (Icon::ZoomIn, Action::ZoomIn, "放大 (+ / Ctrl+滚轮)", loaded),
                     (Icon::Actual, Action::Actual, "原始大小 (1)", loaded),
-                    (Icon::Fit, Action::Fit, "适应窗口 (F)", loaded),
+                    (
+                        Icon::Fit,
+                        Action::Fit,
+                        "适应窗口 (F)",
+                        loaded && v.can_fit(),
+                    ),
                     (Icon::Rotate, Action::Rotate, "顺时针旋转 (R)", loaded),
                     (
                         Icon::Crop,
@@ -698,7 +703,7 @@ impl App {
                         } else {
                             "裁剪 (C)"
                         },
-                        loaded,
+                        loaded && v.can_fit(),
                     ),
                     (Icon::Fullscreen, Action::Fullscreen, "全屏 (F11)", true),
                     (
@@ -1113,7 +1118,7 @@ impl App {
                     let body = photo_area;
                     v.set_device_scale(cr.target().device_scale().0);
                     v.clamp_pan(body.w, body.h);
-                    if let (true, Some(transform)) = (v.image.is_some(), v.image_transform(body)) {
+                    if let Some(transform) = v.image_transform(body) {
                         let (w, h) = v.dimensions();
                         let _ = cr.save();
                         cr.rectangle(body.x, body.y, body.w, body.h);
@@ -2353,7 +2358,7 @@ impl App {
                                 v.zoom = 1.;
                                 v.pan = (0., 0.);
                             }
-                            Action::Fit => {
+                            Action::Fit if v.can_fit() => {
                                 v.fit = true;
                                 v.pan = (0., 0.);
                             }

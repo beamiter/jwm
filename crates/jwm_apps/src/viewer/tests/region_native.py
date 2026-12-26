@@ -20,12 +20,15 @@ p = argparse.ArgumentParser()
 p.add_argument("--binary", type=Path, required=True)
 p.add_argument("--evidence", type=Path, required=True)
 p.add_argument("--under-bus", action="store_true")
+p.add_argument("--tiff-only", action="store_true", help="exercise navigation-only oversized TIFF")
 p.add_argument("--two-windows", action="store_true", help="verify independent Views in one Viewer process")
 p.add_argument("--sample-x11-pan", action="store_true",
                help="sample the direct X server pixels for the two-window pan")
 p.add_argument("--sample-x11-zoom", action="store_true",
                help="time a separate full-pixel candidate 1:1 entry before untimed pan")
 a = p.parse_args()
+if a.tiff_only and a.two_windows:
+    p.error("--tiff-only cannot be combined with --two-windows")
 if a.sample_x11_pan and not a.two_windows:
     p.error("--sample-x11-pan requires --two-windows")
 if a.sample_x11_zoom and (not a.two_windows or a.sample_x11_pan):
@@ -385,12 +388,90 @@ with tempfile.TemporaryDirectory(
             "scope": "native X11, independent PPM/BMP windows; not linked zoom, TIFF or budget saturation",
         }
 
+    def tiff_navigation(children):
+        import struct
+
+        # A sparse but valid >64M-pixel classic RGB8 TIFF; ordinary full-image
+        # decode cannot fit the existing pixel budget. Paint independently
+        # known 48x48 source patches before the Viewer is launched.
+        w, h, tile = 16000, 4500, 256
+        across, down = (w + tile - 1)//tile, (h + tile - 1)//tile
+        n, block = across*down, tile*tile*3
+        bits = 8 + 2 + 12*12 + 4
+        offsets, counts = bits + 6, bits + 6 + n*4
+        data = counts + n*4
+        fields = [
+            (256,4,1,w),(257,4,1,h),(258,3,3,bits),(259,3,1,1),
+            (262,3,1,2),(274,3,1,1),(277,3,1,3),(284,3,1,1),
+            (322,4,1,tile),(323,4,1,tile),(324,4,n,offsets),(325,4,n,counts),
+        ]
+        path = root / "owned-large.tiff"
+        with path.open("wb") as stream:
+            stream.write(b"II" + struct.pack("<HIH",42,8,12))
+            for field in fields:
+                stream.write(struct.pack("<HHII", *field))
+            stream.write(struct.pack("<IHHH",0,8,8,8))
+            stream.write(struct.pack("<"+"I"*n, *(data+i*block for i in range(n))))
+            stream.write(struct.pack("<"+"I"*n, *([block]*n)))
+            assert stream.tell() == data
+            stream.truncate(data+n*block)
+            for cx in (8000, 8600):
+                for y in range(2250-24,2250+24):
+                    for x in range(cx-24,cx+24):
+                        i = (y//tile)*across+x//tile
+                        stream.seek(data+i*block+((y%tile)*tile+x%tile)*3)
+                        stream.write(bytes(color(x,y)))
+        before = path.stat()
+        with path.open("rb") as stream:
+            source_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        report["source_dimensions"] = [w,h]
+        report["source_pixels"] = w*h
+        report["fixture_storage"] = "owned sparse uncompressed tiled TIFF on tmpfs"
+        proc = subprocess.Popen([a.binary,"--",path],env=env,stdout=log,stderr=log)
+        children.append(proc)
+        wid = wait(lambda: cmd("xdotool","search","--onlyvisible","--pid",proc.pid).splitlines()[0],
+                   "TIFF window")
+        cmd("xdotool","windowfocus","--sync",wid)
+        wait(lambda: exact(wid,8000,2250), "TIFF 1:1 center (no full overview)")
+        shot(wid,"tiff-center")
+        # Fit is unavailable for navigation-only presentation. F must not
+        # replace the view with a fabricated miniature.
+        keys("f")
+        wait(lambda: exact(wid,8000,2250), "TIFF unsupported fit retains exact center")
+        cmd("xdotool","mousemove","--window",wid,800,378,"mousedown",1,
+            "mousemove","--window",wid,200,378,"mouseup",1)
+        wait(lambda: exact(wid,8600,2250), "TIFF same-window exact pan")
+        shot(wid,"tiff-pan")
+        after = path.stat()
+        assert (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns) == (
+            after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns)
+        replacement = root/"replacement"
+        with replacement.open("wb") as stream:
+            stream.write(b"not original TIFF")
+            stream.truncate(before.st_size)
+        replacement.replace(path)
+        def cleared():
+            frame = shot(wid)
+            cx,cy=frame.width//2,108+(frame.height-108-32)//2
+            patch=frame.crop((cx-24,cy-24,cx+24,cy+24))
+            return all(max(rgb)-min(rgb)<10 for rgb in patch.getdata())
+        wait(cleared,"TIFF same-name same-size replacement clears old pixels")
+        shot(wid,"tiff-replacement-refused")
+        keys("ctrl+w")
+        wait(lambda: proc.poll()==0,"TIFF close")
+        report["tiff"]={"source_dimensions":[w,h],"source_bytes":before.st_size,"source_sha256":source_hash,
+            "exact_pixels_per_patch":48*48,"same_window_pan":True,"fit_disabled":True,
+            "source_version_unchanged_before_replacement":True,"replacement_refused":True,
+            "scope":"native X11 synthetic input; sparse TIFF center/pan patches, no full-image or physical acceptance"}
+
     children = []
     try:
         w, h = 16000, 12000
         if a.two_windows:
             dual_windows(children, w, h)
-        for fmt in ([] if a.two_windows else ["ppm", "bmp"]):
+        if a.tiff_only:
+            tiff_navigation(children)
+        for fmt in ([] if a.two_windows or a.tiff_only else ["ppm", "bmp"]):
             path = root / ("owned-large." + fmt)
             write_fixture(path, fmt, w, h)
             digest = hashlib.sha256()

@@ -388,7 +388,7 @@ impl Semantics {
         if app.dialog.is_none()
             && let Document::Image(viewer) = &app.document
         {
-            root.set_description(if viewer.image.is_some() {
+            root.set_description(if viewer.has_navigation_source() {
                 viewer.status.clone()
             } else {
                 viewer.message.clone()

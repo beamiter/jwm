@@ -871,7 +871,7 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                     ),
                 ]);
             }
-            if viewer.image.is_some() && !viewer.gallery.grid {
+            if viewer.has_navigation_source() && !viewer.gallery.grid {
                 if viewer.can_inspect_image() {
                     result.push(command(
                         Action::ImageMetadata,
@@ -928,6 +928,9 @@ pub(super) fn catalog(app: &App) -> Vec<Command<Action>> {
                     ),
                     command(Action::Crop, "切换裁剪模式", &["crop", "裁剪"], Some("C")),
                 ]);
+                if !viewer.can_fit() {
+                    result.retain(|entry| !matches!(entry.id, Action::Fit | Action::Crop));
+                }
                 if viewer.cropping() {
                     result.push(command(
                         Action::ExportCrop,
