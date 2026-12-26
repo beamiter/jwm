@@ -101,7 +101,8 @@ pub fn file_sha256(
         return Err(ChecksumError::Changed);
     }
     let before = content_observation(&before_stat);
-    let digest = digest_reader(File::open(fd_path(&pin))?, cancel)?;
+    let bytes = u64::try_from(before_stat.st_size).map_err(|_| ChecksumError::Changed)?;
+    let digest = digest_reader(File::open(fd_path(&pin))?, bytes, cancel, |_| {})?;
     let after_stat = fs::fstat(&pin).map_err(io::Error::from)?;
     if content_observation(&after_stat) != before
         || u64::try_from(after_stat.st_size) != Ok(digest.bytes)
@@ -124,7 +125,12 @@ pub fn file_sha256(
     Ok(digest)
 }
 
-fn digest_reader(mut reader: File, cancel: &Cancellation) -> Result<FileDigest, ChecksumError> {
+fn digest_reader(
+    mut reader: File,
+    bytes: u64,
+    cancel: &Cancellation,
+    mut progress: impl FnMut(u64),
+) -> Result<FileDigest, ChecksumError> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; CHUNK_BYTES];
     let mut total = 0u64;
@@ -136,11 +142,20 @@ fn digest_reader(mut reader: File, cancel: &Cancellation) -> Result<FileDigest, 
         if read == 0 {
             break;
         }
+        // Do not chase an actively growing file, or publish a byte count
+        // above the size that was observed when this file was selected.
+        total = total
+            .checked_add(read as u64)
+            .filter(|n| *n <= bytes)
+            .ok_or(ChecksumError::Changed)?;
         hasher.update(&buffer[..read]);
-        total = total.saturating_add(read as u64);
+        progress(total);
     }
     if cancel.check().is_err() {
         return Err(ChecksumError::Cancelled);
+    }
+    if total != bytes {
+        return Err(ChecksumError::Changed);
     }
     Ok(FileDigest {
         sha256: hasher.finalize(),
@@ -183,12 +198,20 @@ impl IndexedLocation {
         bytes: u64,
         cancel: &Cancellation,
     ) -> Result<FileDigest, ChecksumError> {
+        self.content_sha256_with_progress(bytes, cancel, |_| {})
+    }
+
+    /// Like [`Self::content_sha256`], publishing the cumulative file bytes
+    /// processed by this worker after each chunk. Completion still requires
+    /// a successful return, including the final identity and content checks.
+    pub fn content_sha256_with_progress(
+        &self,
+        bytes: u64,
+        cancel: &Cancellation,
+        progress: impl FnMut(u64),
+    ) -> Result<FileDigest, ChecksumError> {
         self.read_indexed(bytes, cancel, |file| {
-            let digest = digest_reader(file, cancel)?;
-            if digest.bytes != bytes {
-                return Err(ChecksumError::Changed);
-            }
-            Ok(digest)
+            digest_reader(file, bytes, cancel, progress)
         })
     }
 
@@ -332,6 +355,41 @@ mod tests {
             file.sample_content(length, &cancel),
             Err(ChecksumError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn indexed_progress_is_bounded_cancellable_and_never_implies_success() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("file");
+        let bytes = (2 * CHUNK_BYTES + 16) as u64;
+        File::create(&path).unwrap().set_len(bytes).unwrap();
+        let file = fixture.observe("file");
+        let cancel = Cancellation::default();
+        let mut updates = Vec::new();
+        let digest = file
+            .content_sha256_with_progress(bytes, &cancel, |read| updates.push(read))
+            .unwrap();
+        assert_eq!(updates.last(), Some(&bytes));
+        assert!(updates.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(digest, file.content_sha256(bytes, &cancel).unwrap());
+
+        let stop = Cancellation::default();
+        let mut at = 0;
+        let cancelled = file.content_sha256_with_progress(bytes, &stop, |read| {
+            at = read;
+            stop.cancel();
+        });
+        assert!(matches!(cancelled, Err(ChecksumError::Cancelled)));
+        assert!((1..bytes).contains(&at));
+
+        let writer = File::options().write(true).open(&path).unwrap();
+        let changed = file.content_sha256_with_progress(bytes, &cancel, |read| {
+            assert!(read <= bytes);
+            if read == bytes {
+                writer.set_len(bytes + 1).unwrap();
+            }
+        });
+        assert!(matches!(changed, Err(ChecksumError::Changed)));
     }
 
     #[test]
