@@ -3676,7 +3676,11 @@ impl CelestialWallpapers {
                     },
                 );
                 if let Some(texture) = motion_texture.filter(|_| frame.moving)
-                    && let Some(grid) = sky_motion::grid(clip, frame.galaxy_focus.is_some())
+                    && let Some(grid) = sky_motion::observer_grid(
+                        clip,
+                        frame.galaxy_focus.is_some(),
+                        frame.observer,
+                    )
                 {
                     program
                         .motion

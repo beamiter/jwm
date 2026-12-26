@@ -590,10 +590,11 @@ under `[animation]` disables both. Direct rotation, field selection and
 manual zoom remain available.
 
 On software renderers, large Milky Way views may look softer during a
-drag, zoom or flight. JWM temporarily shades fewer sky pixels and restores
-full detail when the camera settles, even if you keep the mouse button
-down. Labels and image credits stay at native resolution throughout.
-Hardware rendering keeps the whole view at native resolution.
+drag, zoom or flight. JWM shades fewer sky pixels while moving. A sideways
+drag in the overview uses a coarser grid to keep up with the pointer.
+The view returns to full detail when the camera settles, even if you keep
+the mouse button down. Labels and image credits stay at native resolution
+throughout. Hardware rendering keeps the whole view at native resolution.
 
 ## Zoom and surface detail
 

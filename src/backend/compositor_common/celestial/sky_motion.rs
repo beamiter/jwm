@@ -47,12 +47,31 @@ impl Refinement {
 
 /// Bound motion work independently of aspect, with at most five native
 /// pixels per sample along each axis. Small canvases draw directly.
-pub(super) fn grid((_, _, w, h): Clip, volume: bool) -> Option<[u32; 2]> {
+pub(super) fn grid(clip: Clip, volume: bool) -> Option<[u32; 2]> {
+    observer_grid(clip, volume, [0.; 2])
+}
+
+pub(super) fn observer_grid(
+    (_, _, w, h): Clip,
+    volume: bool,
+    observer: [f32; 2],
+) -> Option<[u32; 2]> {
+    let area = f64::from(w) * f64::from(h);
     let budget = if volume { 105_000. } else { 220_000. };
-    let pitch = ((f64::from(w) * f64::from(h) / budget).sqrt()).min(5.);
-    if w < 2 || h < 2 || pitch < 1.25 {
+    // Keep eligibility independent of the eye. A drag must never need a
+    // scratch buffer or refinement tick the neutral view did not reserve.
+    if w < 2 || h < 2 || area < budget * 1.25 * 1.25 {
         return None;
     }
+    // Offset the two extra shell intersections during direct manipulation.
+    // Use one fixed density throughout the pull and return, so the sampling
+    // lattice does not breathe with each change in pointer speed.
+    let samples = if !volume && observer != [0.; 2] {
+        144_000.
+    } else {
+        budget
+    };
+    let pitch = (area / samples).sqrt().min(5.);
     Some([w, h].map(|v| (f64::from(v) / pitch).ceil() as u32))
 }
 
@@ -138,6 +157,20 @@ mod tests {
         r.gesture(t, Some("west"));
         r.gesture(t, None);
         assert!(!r.take_due(t + REFINE_AFTER));
+    }
+
+    #[test]
+    fn lateral_sky_motion_reuses_the_same_buffer_and_keeps_nearby_views_intact() {
+        let clip = (0, 0, 1280, 800);
+        let pull = [0.6, -0.4];
+        let normal = grid(clip, false).unwrap();
+        let shifted = observer_grid(clip, false, pull).unwrap();
+        assert!(shifted[0] < normal[0] && shifted[1] < normal[1]);
+        assert_eq!(observer_grid(clip, false, [-0.01, 0.]), Some(shifted));
+        assert_eq!(observer_grid(clip, true, pull), grid(clip, true));
+        assert_eq!(observer_grid((0, 0, 640, 480), false, pull), None);
+        let wide = (0, 0, 3840, 2160);
+        assert_eq!(observer_grid(wide, false, pull), grid(wide, false));
     }
 
     #[test]
