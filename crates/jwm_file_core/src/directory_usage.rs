@@ -38,6 +38,30 @@ pub struct DirectoryUsage {
     /// An observed read failure, concurrent directory change or resource cap
     /// means the totals are a partial observation.
     pub incomplete: bool,
+    /// A traversal budget prevented visiting all entries.
+    pub limit_reached: bool,
+}
+
+/// One regular file's contribution to directory usage. A hard-linked
+/// inode contributes its sizes only at the first name encountered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsageBytes {
+    pub logical: u64,
+    pub allocated: u64,
+}
+
+/// A provisional observation from the held directory walk. The split path
+/// lets callers aggregate by folder without allocating a path per file.
+/// Only directories and regular files are reported. Do not use this as
+/// authorization to open a path without validating the identities again.
+#[derive(Clone, Copy, Debug)]
+pub struct UsageEntry<'a> {
+    pub parent: &'a Path,
+    pub name: &'a OsStr,
+    pub parent_identity: FileIdentity,
+    pub identity: FileIdentity,
+    /// None for a directory, zero for subsequent hard links.
+    pub file: Option<UsageBytes>,
 }
 
 #[derive(Debug)]
@@ -122,6 +146,21 @@ pub fn directory_usage(
     expected: FileIdentity,
     cancel: &Cancellation,
 ) -> Result<DirectoryUsage, DirectoryUsageError> {
+    visit_directory_usage(displayed_root, expected, cancel, MAX_ENTRIES, |_| {})
+}
+
+/// Like [`directory_usage`], with a per-entry callback on the calling
+/// worker. The cost limit applies across all directories and file types,
+/// including entries at the top level, and cannot exceed one million.
+/// Discard provisional observations on error or cancellation and always
+/// indicate when the resulting summary is incomplete.
+pub fn visit_directory_usage(
+    displayed_root: &Path,
+    expected: FileIdentity,
+    cancel: &Cancellation,
+    max_entries: u64,
+    visit: impl FnMut(UsageEntry<'_>),
+) -> Result<DirectoryUsage, DirectoryUsageError> {
     check(cancel)?;
     if !displayed_root.is_absolute() {
         return Err(DirectoryUsageError::RootChanged);
@@ -130,7 +169,13 @@ pub fn directory_usage(
     // despite O_NOFOLLOW. Components retain native bytes and parent steps.
     let displayed_root = displayed_root.components().collect::<PathBuf>();
     let root = open_root(&displayed_root).map_err(root_error)?;
-    root.usage_with_limit(&displayed_root, expected, cancel, MAX_ENTRIES)
+    root.usage_with_limit(
+        &displayed_root,
+        expected,
+        cancel,
+        max_entries.min(MAX_ENTRIES),
+        visit,
+    )
 }
 
 impl DirectoryUsage {
@@ -139,22 +184,20 @@ impl DirectoryUsage {
         self.incomplete = true;
     }
 
-    fn add_bytes(&mut self, stat: &fs::Stat) {
+    fn add_bytes(&mut self, stat: &fs::Stat) -> Option<UsageBytes> {
         let logical = u64::try_from(stat.st_size).ok();
         let allocated = u64::try_from(stat.st_blocks)
             .ok()
             .and_then(|blocks| blocks.checked_mul(512));
-        match logical.zip(allocated).and_then(|(logical, allocated)| {
-            self.logical_bytes
-                .checked_add(logical)
-                .zip(self.allocated_bytes.checked_add(allocated))
-        }) {
-            Some((logical, allocated)) => {
-                self.logical_bytes = logical;
-                self.allocated_bytes = allocated;
-            }
-            None => self.skip(),
-        }
+        let bytes = UsageBytes {
+            logical: logical?,
+            allocated: allocated?,
+        };
+        let logical = self.logical_bytes.checked_add(bytes.logical)?;
+        let allocated = self.allocated_bytes.checked_add(bytes.allocated)?;
+        self.logical_bytes = logical;
+        self.allocated_bytes = allocated;
+        Some(bytes)
     }
 }
 
@@ -165,6 +208,7 @@ impl DirectoryHandle {
         expected: FileIdentity,
         cancel: &Cancellation,
         max_entries: u64,
+        mut visit: impl FnMut(UsageEntry<'_>),
     ) -> Result<DirectoryUsage, DirectoryUsageError> {
         check(cancel)?;
         self.check_usage_root(displayed_root, expected)?;
@@ -217,6 +261,7 @@ impl DirectoryHandle {
                 }
                 if observed >= max_entries {
                     summary.incomplete = true;
+                    summary.limit_reached = true;
                     break 'walk;
                 }
                 observed += 1;
@@ -244,21 +289,40 @@ impl DirectoryHandle {
                         continue;
                     }
                 };
+                let entry = UsageEntry {
+                    parent: &relative,
+                    name: OsStr::from_bytes(name.to_bytes()),
+                    parent_identity: expected_dir,
+                    identity: identity(&stat),
+                    file: None,
+                };
                 match fs::FileType::from_raw_mode(stat.st_mode) {
                     fs::FileType::RegularFile => {
                         summary.files += 1;
-                        if files.insert((stat.st_dev, stat.st_ino)) {
-                            summary.add_bytes(&stat);
-                        }
+                        let bytes = if files.insert(entry.identity) {
+                            let Some(bytes) = summary.add_bytes(&stat) else {
+                                summary.skip();
+                                continue;
+                            };
+                            bytes
+                        } else {
+                            UsageBytes::default()
+                        };
+                        visit(UsageEntry {
+                            file: Some(bytes),
+                            ..entry
+                        });
                     }
                     fs::FileType::Directory => {
                         summary.directories += 1;
-                        let path = relative.join(OsStr::from_bytes(name.to_bytes()));
+                        visit(entry);
+                        let path = relative.join(entry.name);
                         if depth >= MAX_DEPTH
                             || pending.len() >= MAX_PENDING
                             || path.as_os_str().len() > MAX_PATH
                         {
                             summary.skip();
+                            summary.limit_reached = true;
                         } else {
                             pending.push((path, identity(&stat), depth + 1));
                         }
@@ -359,6 +423,69 @@ mod tests {
     }
 
     #[test]
+    fn visitor_preserves_native_parents_and_counts_hardlinked_sparse_files_once() {
+        let fixture = Fixture::new();
+        let sub = OsStr::from_bytes(b"sub-\xff");
+        fs::create_dir(fixture.0.join(sub)).unwrap();
+        let file = fixture.0.join("original");
+        let sparse = fs::File::create(&file).unwrap();
+        sparse.set_len(1 << 30).unwrap();
+        fs::hard_link(&file, fixture.0.join(sub).join("alias")).unwrap();
+        symlink("original", fixture.0.join("link")).unwrap();
+        let root_id = DirectoryHandle::open(&fixture.0).unwrap().identity();
+        let mut children = Vec::new();
+        let usage =
+            visit_directory_usage(&fixture.0, root_id, &Cancellation::default(), 4, |entry| {
+                children.push((
+                    entry.parent.join(entry.name),
+                    entry.parent_identity,
+                    entry.identity,
+                    entry.file,
+                ));
+            })
+            .unwrap();
+        assert_eq!(usage, fixture.usage());
+        assert!(!usage.limit_reached);
+        assert_eq!(children.len(), 3);
+        let lookup = |path: &Path| children.iter().find(|child| child.0 == path).unwrap();
+        let folder = lookup(Path::new(sub));
+        let original = lookup(Path::new("original"));
+        let alias = lookup(&Path::new(sub).join("alias"));
+        assert_eq!(folder.1, root_id);
+        assert_eq!(folder.3, None);
+        assert_eq!(alias.1, folder.2);
+        assert_eq!(alias.2, original.2);
+        assert_eq!(original.3.unwrap().logical, 1 << 30);
+        assert_eq!(original.3.unwrap().allocated, usage.allocated_bytes);
+        assert_eq!(alias.3, Some(UsageBytes::default()));
+    }
+
+    #[test]
+    fn visitor_checks_cancellation_and_root_identity_after_last_callback() {
+        let fixture = Fixture::new();
+        fs::write(fixture.0.join("file"), b"x").unwrap();
+        let held = DirectoryHandle::open(&fixture.0).unwrap();
+        let cancel = Cancellation::default();
+        let result =
+            visit_directory_usage(&fixture.0, held.identity(), &cancel, 1, |_| cancel.cancel());
+        assert!(matches!(result, Err(DirectoryUsageError::Cancelled)));
+
+        let moved = fixture.0.with_extension("before");
+        let result = visit_directory_usage(
+            &fixture.0,
+            held.identity(),
+            &Cancellation::default(),
+            1,
+            |_| {
+                fs::rename(&fixture.0, &moved).unwrap();
+                fs::create_dir(&fixture.0).unwrap();
+            },
+        );
+        fs::remove_dir_all(moved).unwrap();
+        assert!(matches!(result, Err(DirectoryUsageError::RootChanged)));
+    }
+
+    #[test]
     fn cancellation_root_replacement_and_resource_limit_are_explicit() {
         let fixture = Fixture::new();
         fs::write(fixture.0.join("a"), b"a").unwrap();
@@ -370,10 +497,16 @@ mod tests {
             directory_usage(&fixture.0, held.identity(), &cancel),
             Err(DirectoryUsageError::Cancelled)
         ));
-        let limited = held
-            .usage_with_limit(&fixture.0, held.identity(), &Cancellation::default(), 1)
-            .unwrap();
+        let limited = visit_directory_usage(
+            &fixture.0,
+            held.identity(),
+            &Cancellation::default(),
+            1,
+            |_| {},
+        )
+        .unwrap();
         assert!(limited.incomplete);
+        assert!(limited.limit_reached);
         assert_eq!(limited.files, 1);
         let original = fixture.0.with_extension("moved");
         fs::rename(&fixture.0, &original).unwrap();

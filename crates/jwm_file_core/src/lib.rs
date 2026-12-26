@@ -123,7 +123,10 @@ pub use create_archive::{
 };
 pub use directory_order::{DirectoryOrder, DirectorySortKey};
 #[cfg(target_os = "linux")]
-pub use directory_usage::{DirectoryUsage, DirectoryUsageError, directory_usage};
+pub use directory_usage::{
+    DirectoryUsage, DirectoryUsageError, UsageBytes, UsageEntry, directory_usage,
+    visit_directory_usage,
+};
 #[cfg(target_os = "linux")]
 pub use index_walk::{
     IndexChildKey, IndexChildState, IndexEntry, WalkOptions, WalkSummary, check_index_root,
