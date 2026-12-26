@@ -6,6 +6,9 @@
 //! outside rectangles are computed here so X11 and Wayland cannot drift.
 
 use crate::backend::compositor_common::ui_theme;
+use smallvec::{SmallVec, smallvec};
+
+type VeilRect = (f32, f32, f32, f32);
 
 /// Outside scrim colour — the theme scrim's hue at a pick-isolation alpha.
 #[must_use]
@@ -56,13 +59,13 @@ pub(crate) fn outside_dim_rects(
     screen_w: f32,
     screen_h: f32,
     hole: (f32, f32, f32, f32),
-) -> Vec<(f32, f32, f32, f32)> {
+) -> SmallVec<[VeilRect; 4]> {
     let (hx, hy, hw, hh) = hole;
     if screen_w <= 0.0 || screen_h <= 0.0 {
-        return Vec::new();
+        return SmallVec::new();
     }
     if hw <= 0.0 || hh <= 0.0 {
-        return vec![(0.0, 0.0, screen_w, screen_h)];
+        return smallvec![(0.0, 0.0, screen_w, screen_h)];
     }
 
     let left = hx.clamp(0.0, screen_w);
@@ -70,10 +73,10 @@ pub(crate) fn outside_dim_rects(
     let top = hy.clamp(0.0, screen_h);
     let bottom = (hy + hh).clamp(0.0, screen_h);
     if right <= left || bottom <= top {
-        return vec![(0.0, 0.0, screen_w, screen_h)];
+        return smallvec![(0.0, 0.0, screen_w, screen_h)];
     }
 
-    let mut rects = Vec::with_capacity(4);
+    let mut rects = SmallVec::new();
     if top > 0.0 {
         rects.push((0.0, 0.0, screen_w, top));
     }
@@ -95,34 +98,34 @@ pub(crate) fn outside_dim_rects(
 /// no longer sit on top of each other; below a few pixels they drop out
 /// rather than becoming untouchable specks.
 #[must_use]
-pub(crate) fn handle_rects(hole: (f32, f32, f32, f32)) -> Vec<(f32, f32, f32, f32)> {
+pub(crate) fn handle_rects(hole: (f32, f32, f32, f32)) -> SmallVec<[VeilRect; 8]> {
     let (x, y, w, h) = hole;
     if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
-        return Vec::new();
+        return SmallVec::new();
     }
     let s = handle_size(w, h);
     if s <= 0.0 {
-        return Vec::new();
+        return SmallVec::new();
     }
     let half = s * 0.5;
-    let mut pts = vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
     // Mid-edge grips need a clear gap from the corners; otherwise they
     // land on the same pixels as a corner and steal the first hit.
-    if w >= 2.5 * s && h >= 2.5 * s {
-        pts = vec![
-            (x, y),
-            (x + w * 0.5, y),
-            (x + w, y),
-            (x + w, y + h * 0.5),
-            (x + w, y + h),
-            (x + w * 0.5, y + h),
-            (x, y + h),
-            (x, y + h * 0.5),
-        ];
+    let mut handles = SmallVec::new();
+    let midpoints = w >= 2.5 * s && h >= 2.5 * s;
+    let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+    for (i, (hx, hy)) in corners.iter().copied().enumerate() {
+        handles.push((hx - half, hy - half, s, s));
+        if midpoints {
+            let (nx, ny) = corners[(i + 1) % corners.len()];
+            handles.push((
+                hx + (nx - hx) * 0.5 - half,
+                hy + (ny - hy) * 0.5 - half,
+                s,
+                s,
+            ));
+        }
     }
-    pts.into_iter()
-        .map(|(hx, hy)| (hx - half, hy - half, s, s))
-        .collect()
+    handles
 }
 
 /// As [`handle_rects`], then clipped to the output so a pick flush with the
@@ -132,7 +135,7 @@ pub(crate) fn handle_rects_on_output(
     hole: (f32, f32, f32, f32),
     screen_w: f32,
     screen_h: f32,
-) -> Vec<(f32, f32, f32, f32)> {
+) -> SmallVec<[VeilRect; 8]> {
     if !(screen_w.is_finite() && screen_h.is_finite()) || screen_w <= 0.0 || screen_h <= 0.0 {
         return handle_rects(hole);
     }
@@ -179,8 +182,8 @@ mod tests {
     fn outside_rects_cover_everything_but_the_hole() {
         let rects = outside_dim_rects(100.0, 80.0, (20.0, 10.0, 30.0, 40.0));
         assert_eq!(
-            rects,
-            vec![
+            rects.as_slice(),
+            &[
                 (0.0, 0.0, 100.0, 10.0),
                 (0.0, 50.0, 100.0, 30.0),
                 (0.0, 10.0, 20.0, 40.0),
@@ -192,15 +195,15 @@ mod tests {
     #[test]
     fn empty_hole_dims_the_whole_screen() {
         assert_eq!(
-            outside_dim_rects(100.0, 80.0, (10.0, 10.0, 0.0, 20.0)),
-            vec![(0.0, 0.0, 100.0, 80.0)]
+            outside_dim_rects(100.0, 80.0, (10.0, 10.0, 0.0, 20.0)).as_slice(),
+            &[(0.0, 0.0, 100.0, 80.0)]
         );
     }
 
     #[test]
     fn hole_flush_with_edges_drops_empty_sides() {
         let rects = outside_dim_rects(100.0, 80.0, (0.0, 0.0, 100.0, 40.0));
-        assert_eq!(rects, vec![(0.0, 40.0, 100.0, 40.0)]);
+        assert_eq!(rects.as_slice(), &[(0.0, 40.0, 100.0, 40.0)]);
     }
 
     #[test]

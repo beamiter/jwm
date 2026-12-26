@@ -5,6 +5,7 @@ use crate::core::models::{LayoutDefaults, MonitorKey, Pertag, WMMonitor};
 use log::{error, info, warn};
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
+use smallvec::SmallVec;
 use std::io;
 use std::os::fd::AsFd;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -282,11 +283,13 @@ impl Jwm {
     /// Use exactly the same ordered set for deadlines and launches. A hidden
     /// tag keeps an existing child (and its health check), but cannot start
     /// or restart one. Switching tags or toggling the bar wakes the WM.
-    fn secondary_bar_targets(&self, executable: &str) -> Vec<(i32, bool)> {
+    /// Queried on every poll: keep up to four outputs inline without imposing
+    /// a monitor limit on larger configurations.
+    fn secondary_bar_targets(&self, executable: &str) -> SmallVec<[(i32, bool); 4]> {
         if executable.trim().is_empty() {
-            return Vec::new();
+            return SmallVec::new();
         }
-        let mut targets: Vec<_> = self
+        let mut targets: SmallVec<[_; 4]> = self
             .state
             .monitors
             .values()

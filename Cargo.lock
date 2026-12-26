@@ -2847,6 +2847,7 @@ dependencies = [
  "sha2",
  "signal-hook",
  "slotmap",
+ "smallvec 1.16.4",
  "smithay",
  "snow",
  "str0m",
