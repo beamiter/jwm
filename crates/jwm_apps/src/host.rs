@@ -445,6 +445,9 @@ impl Host {
             && let Some(existing) = self.open_note_owner(&canonical_note_path(path), None)
         {
             existing.window.focus_window();
+            if existing.app.sync_import_active() {
+                return Ok(());
+            }
             let existing_id = existing.window.id();
             if scoped_version.is_some_and(|version| {
                 matches!(&existing.app.document, crate::app::Document::Notes(notes) if notes.open_version() != Some(version))

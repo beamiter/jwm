@@ -2,6 +2,7 @@
 pub(crate) mod accessibility;
 mod palette;
 mod photo_search;
+mod sync_import;
 mod sync_preview;
 
 use crate::{
@@ -109,6 +110,9 @@ enum Action {
     SyncSelect(u64, usize, usize),
     SyncBack(u64, usize),
     SyncDismiss(u64),
+    SyncConfirm(u64, usize),
+    SyncImportCancel(u64),
+    SyncImportDismiss(u64),
     HistoryPick(usize),
     HistoryRestore(usize),
     KeepConflictCopy,
@@ -179,6 +183,12 @@ fn sync_buttons(view: &sync_preview::SyncPreview) -> Vec<(&'static str, Action)>
     }
     if view.viewing_detail() {
         buttons.push(("返回列表", Action::SyncBack(view.session, view.revision())));
+    }
+    if view.can_confirm() {
+        buttons.push((
+            "导入新笔记",
+            Action::SyncConfirm(view.session, view.revision()),
+        ));
     }
     buttons.push((view.button(), Action::SyncDismiss(view.session)));
     buttons
@@ -295,6 +305,7 @@ enum Dialog {
     ImageMetadata(Box<ImageMetadataView>),
     PhotoSearch(Box<PhotoSearch>),
     SyncPreview(Box<sync_preview::SyncPreview>),
+    SyncImport,
     Error(String),
     SaveConflict(ConflictTarget),
     Unsaved,
@@ -352,6 +363,7 @@ pub(crate) struct App {
     conflict_revision: u64,
     palette_revision: u64,
     sync_revision: u64,
+    sync_import: Option<sync_import::SyncImport>,
     focus: Focus,
     result_path: Option<PathBuf>,
     result_index: Option<usize>,
@@ -402,6 +414,7 @@ impl App {
             conflict_revision: 0,
             palette_revision: 0,
             sync_revision: 0,
+            sync_import: None,
             focus: Focus::Editor,
             result_path: None,
             result_index: None,
@@ -431,6 +444,9 @@ impl App {
         }
     }
     pub fn poll_search(&mut self) -> bool {
+        if self.sync_import_active() {
+            return false;
+        }
         match &mut self.document {
             Document::Notes(notes) => {
                 let changed = notes.poll_search()
@@ -459,6 +475,9 @@ impl App {
         }
     }
     pub fn apply_knowledge_clipboard(&mut self, clipboard: &mut Option<arboard::Clipboard>) {
+        if self.sync_import_active() {
+            return;
+        }
         if let Document::Notes(notes) = &mut self.document
             && let Some(link) = notes.knowledge_clipboard.take()
         {
@@ -473,7 +492,8 @@ impl App {
     }
 
     pub fn loading(&self) -> bool {
-        matches!(&self.document,Document::Image(v) if v.loading())
+        self.sync_import.as_ref().is_some_and(|job| job.pending())
+            || matches!(&self.document,Document::Image(v) if v.loading())
             || matches!(&self.dialog, Some(Dialog::SyncPreview(view)) if view.pending())
             || matches!(&self.dialog, Some(Dialog::ImageMetadata(view)) if view.loading())
             || matches!(&self.dialog, Some(Dialog::PhotoSearch(view)) if view.loading())
@@ -482,10 +502,16 @@ impl App {
         self.error(error);
     }
     fn error(&mut self, error: String) {
+        if self.sync_import_active() {
+            return;
+        }
         self.dialog_focus = None;
         self.dialog = Some(Dialog::Error(error));
     }
     fn show_save_error(&mut self, error: SaveError) {
+        if self.sync_import_active() {
+            return;
+        }
         self.dragging = false;
         // A timer can open the prompt before the next redraw.
         self.hits.clear();
@@ -507,6 +533,23 @@ impl App {
     }
 
     pub fn tick(&mut self) -> bool {
+        if let Some(job) = &mut self.sync_import {
+            // The operation owner is independent of the modal. A timer or
+            // external dialog must never discard its terminal receipt.
+            let notes = match &mut self.document {
+                Document::Notes(notes) => Some(notes.as_mut()),
+                Document::Image(_) => None,
+            };
+            let was_pending = job.pending();
+            let changed = job.poll(notes);
+            if !matches!(self.dialog, Some(Dialog::SyncImport)) || was_pending != job.pending() {
+                self.dialog = Some(Dialog::SyncImport);
+                self.dialog_focus = None;
+                self.hits.clear();
+                return true;
+            }
+            return changed;
+        }
         let mut dirty = self.poll_search();
         match &mut self.document {
             // The host already polls at a fixed bounded interval. Defer a
@@ -1593,9 +1636,17 @@ impl App {
                 self.dialog = Some(Dialog::History(view));
             }
             dialog => {
+                let import_message = self
+                    .sync_import
+                    .as_ref()
+                    .map(|job| job.message().to_owned());
                 let (title, message) = match &dialog {
                     Dialog::Error(e) => ("操作未完成", e.as_str()),
                     Dialog::SyncPreview(view) => (view.title(), view.message()),
+                    Dialog::SyncImport => (
+                        sync_import::TITLE,
+                        import_message.as_deref().unwrap_or("导入状态未知。"),
+                    ),
                     Dialog::CreateMenu => (
                         "新建笔记",
                         "空白 Ctrl+N · 日记 Ctrl+Shift+D · 模板 Ctrl+Shift+T · 快速记录 Ctrl+Shift+Q",
@@ -1690,6 +1741,7 @@ impl App {
                         ("替换", Action::Overwrite(path.clone(), *close)),
                     ],
                     Dialog::SyncPreview(view) => sync_buttons(view),
+                    Dialog::SyncImport => self.sync_import_buttons(),
                     _ => vec![("确定", Action::Cancel)],
                 };
                 let count = buttons.len();
@@ -1759,6 +1811,11 @@ impl App {
                 vec![Action::Cancel, Action::Overwrite(path.clone(), *close)]
             }
             Some(Dialog::Error(_)) => vec![Action::Cancel],
+            Some(Dialog::SyncImport) => self
+                .sync_import_buttons()
+                .into_iter()
+                .map(|(_, action)| action)
+                .collect(),
             Some(Dialog::SyncPreview(view)) => sync_controls(view)
                 .into_iter()
                 .map(|(_, action)| action)
@@ -1919,6 +1976,9 @@ impl App {
         }
     }
     pub(crate) fn write_as(&mut self, path: &Path, close: bool, same_document: bool) -> bool {
+        if self.sync_import_active() {
+            return false;
+        }
         let Document::Notes(n) = &mut self.document else {
             return false;
         };
@@ -1943,7 +2003,10 @@ impl App {
         close
     }
     pub(crate) fn write_conflict_copy(&mut self, revision: u64, reserved: impl Fn(&Path) -> bool) {
-        if revision != self.conflict_revision || !self.conflict_is_current() {
+        if self.sync_import_active()
+            || revision != self.conflict_revision
+            || !self.conflict_is_current()
+        {
             return;
         }
         if let Document::Notes(n) = &mut self.document {
@@ -1976,7 +2039,88 @@ impl App {
         Ok(())
     }
 
+    pub(crate) fn sync_import_active(&self) -> bool {
+        self.sync_import.is_some()
+    }
+
+    fn sync_import_buttons(&self) -> Vec<(&'static str, Action)> {
+        self.sync_import.as_ref().map_or_else(Vec::new, |job| {
+            if job.pending() {
+                vec![("请求取消", Action::SyncImportCancel(job.session))]
+            } else {
+                vec![("关闭", Action::SyncImportDismiss(job.session))]
+            }
+        })
+    }
+
+    #[cfg(feature = "accessibility")]
+    fn sync_dialog_controls(&self) -> Vec<(String, Action)> {
+        match &self.dialog {
+            Some(Dialog::SyncPreview(view)) => sync_controls(view),
+            Some(Dialog::SyncImport) => self
+                .sync_import_buttons()
+                .into_iter()
+                .map(|(label, action)| (label.into(), action))
+                .collect(),
+            _ => vec![],
+        }
+    }
+
+    fn confirm_sync_import(&mut self, session: u64, revision: usize) {
+        if !self.effects.is_empty() || self.sync_import_active() {
+            return;
+        }
+        if !matches!(&self.dialog, Some(Dialog::SyncPreview(view)) if view.session == session && view.revision() == revision && view.can_confirm())
+        {
+            return;
+        }
+        let Document::Notes(notes) = &self.document else {
+            return;
+        };
+        if !notes.sync_import_ready() {
+            self.error("请先保存当前草稿并等待其他笔记操作完成，再重新选择导入。".into());
+            return;
+        }
+        let Some(Dialog::SyncPreview(view)) = &mut self.dialog else {
+            return;
+        };
+        let selection = view.take_confirmed(revision);
+        let result =
+            selection.and_then(|selected| sync_import::SyncImport::start(session, notes, selected));
+        match result {
+            Ok(job) => {
+                self.sync_import = Some(job);
+                self.dialog = Some(Dialog::SyncImport);
+                self.dragging = false;
+                self.dialog_focus = None;
+                self.hits.clear();
+            }
+            Err(error) => self.error(error),
+        }
+    }
+
     fn action(&mut self, action: Action) {
+        if let Some(job) = &mut self.sync_import {
+            let pending = job.pending();
+            match action {
+                Action::SyncImportCancel(session) if pending && session == job.session => {
+                    job.cancel()
+                }
+                Action::Close if pending => job.cancel(),
+                Action::SyncImportDismiss(session) if !pending && session == job.session => {
+                    self.sync_import = None;
+                    self.dialog = None;
+                }
+                Action::Close if !pending => {
+                    self.sync_import = None;
+                    self.dialog = None;
+                }
+                _ => return,
+            }
+            self.dialog_focus = None;
+            self.hits.clear();
+            return;
+        }
         if matches!(&self.document, Document::Image(viewer) if viewer.picture_capture()) {
             if !matches!(
                 action,
@@ -2325,6 +2469,8 @@ impl App {
                     self.hits.clear();
                 }
             }
+            Action::SyncConfirm(session, revision) => self.confirm_sync_import(session, revision),
+            Action::SyncImportCancel(_) | Action::SyncImportDismiss(_) => (),
             Action::SyncDismiss(session) => {
                 if matches!(&self.dialog, Some(Dialog::SyncPreview(view)) if view.session == session)
                 {
@@ -2522,6 +2668,18 @@ impl App {
     }
     pub fn press(&mut self, mods: ModifiersState) -> bool {
         let (x, y) = self.pointer;
+        if self.sync_import_active() {
+            if let Some(action) = self
+                .hits
+                .iter()
+                .rev()
+                .find(|hit| hit.rect.contains(x, y))
+                .map(|hit| hit.action.clone())
+            {
+                self.action(action);
+            }
+            return false;
+        }
         if let Some(action) = self
             .hits
             .iter()
@@ -2642,6 +2800,9 @@ impl App {
         }
     }
     pub fn scroll(&mut self, (dx, dy): (f64, f64), mods: ModifiersState) {
+        if self.sync_import_active() {
+            return;
+        }
         if matches!(self.dialog, Some(Dialog::Picker(_))) {
             let rows = self.picker_rows();
             let inside_list = self
@@ -2997,6 +3158,29 @@ impl App {
     ) {
         self.caret = true;
         self.next_blink = Instant::now() + Duration::from_millis(500);
+        if self.sync_import_active() {
+            match event.logical_key {
+                Key::Named(NamedKey::Escape) if !event.repeat => {
+                    if let Some((_, action)) = self.sync_import_buttons().into_iter().next() {
+                        self.action(action);
+                    }
+                }
+                Key::Named(NamedKey::Tab) if !event.repeat => {
+                    self.dialog_focus = if self.dialog_focus.is_some() {
+                        None
+                    } else {
+                        Some(0)
+                    };
+                }
+                Key::Named(NamedKey::Enter) if !event.repeat && self.dialog_focus == Some(0) => {
+                    if let Some((_, action)) = self.sync_import_buttons().into_iter().next() {
+                        self.action(action);
+                    }
+                }
+                _ => (),
+            }
+            return;
+        }
         if matches!(&self.document, Document::Image(v) if v.picture_capture())
             && event.logical_key == Key::Named(NamedKey::Escape)
         {
@@ -3163,7 +3347,9 @@ impl App {
                     .dialog_focus
                     .and_then(|i| self.dialog_actions().get(i).cloned())
                 {
-                    self.action(action);
+                    if !event.repeat || !matches!(action, Action::SyncConfirm(..)) {
+                        self.action(action);
+                    }
                     return;
                 }
                 match self.dialog {
@@ -3484,6 +3670,9 @@ impl App {
         }
     }
     pub fn ime(&mut self, text: String, commit: bool) {
+        if self.sync_import_active() {
+            return;
+        }
         if commit
             && self.dialog_focus.is_none()
             && let Some(Dialog::Palette(view)) = &mut self.dialog
@@ -3554,6 +3743,9 @@ impl App {
             .unwrap_or((0., 0.))
     }
     pub fn ime_target(&self) -> u8 {
+        if self.sync_import_active() {
+            return 0;
+        }
         if self.dialog_focus.is_some() && self.dialog.is_some() {
             return 0;
         }
@@ -3596,7 +3788,7 @@ impl App {
         }
     }
     pub fn dropped(&mut self, path: PathBuf) {
-        if self.dialog.is_some() {
+        if self.sync_import_active() || self.dialog.is_some() {
             return;
         }
         match &mut self.document {

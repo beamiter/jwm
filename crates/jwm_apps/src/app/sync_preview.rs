@@ -117,7 +117,15 @@ impl OfferDetail {
                 .take(DETAIL_LINES)
                 .cloned(),
         );
-        lines.push("尚未导入；关闭不会修改笔记。".into());
+        lines.push(
+            if cfg!(feature = "experimental-notes-import")
+                && self.page + 1 == self.lines.len().div_ceil(DETAIL_LINES)
+            {
+                "仅导入此新笔记，不覆盖；实验功能，须明确确认。".into()
+            } else {
+                "尚未导入；关闭不会修改笔记。".into()
+            },
+        );
         lines.join("\n")
     }
 }
@@ -247,6 +255,29 @@ impl SyncPreview {
 
     pub fn viewing_detail(&self) -> bool {
         self.detail.is_some()
+    }
+
+    pub fn can_confirm(&self) -> bool {
+        cfg!(feature = "experimental-notes-import")
+            && self
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.page + 1 == detail.lines.len().div_ceil(DETAIL_LINES))
+    }
+
+    pub fn take_confirmed(&mut self, revision: usize) -> Result<SelectedDesktopOffer, String> {
+        if self.revision != revision || !self.can_confirm() {
+            return Err("选择已失效，请重新核对。".into());
+        }
+        self.scope.verify()?;
+        let detail = self.detail.take().expect("reviewed detail");
+        self.revision += 1;
+        detail
+            .selected
+            .pair()
+            .verify()
+            .map_err(|_| "配对配置已改变，请重新预览。".to_owned())?;
+        Ok(detail.selected)
     }
 
     pub fn row_indices(&self) -> Vec<usize> {

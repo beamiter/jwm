@@ -127,8 +127,11 @@ impl Semantics {
         {
             self.conflict_controls = None;
         }
-        if let Some(Dialog::SyncPreview(view)) = &app.dialog {
-            let current = super::sync_controls(view);
+        if matches!(
+            &app.dialog,
+            Some(Dialog::SyncPreview(_) | Dialog::SyncImport)
+        ) {
+            let current = app.sync_dialog_controls();
             self.sync_controls
                 .retain(|(action, _)| current.iter().any(|(_, item)| item == action));
         } else {
@@ -238,11 +241,25 @@ impl Semantics {
                 )
             {
                 modal.set_label(picker.mode.title());
-            } else if let Some(Dialog::SyncPreview(view)) = &app.dialog {
-                modal.set_label(view.title());
-                modal.set_description(view.message());
+            } else if matches!(
+                &app.dialog,
+                Some(Dialog::SyncPreview(_) | Dialog::SyncImport)
+            ) {
+                match &app.dialog {
+                    Some(Dialog::SyncPreview(view)) => {
+                        modal.set_label(view.title());
+                        modal.set_description(view.message());
+                    }
+                    Some(Dialog::SyncImport) => {
+                        modal.set_label(super::sync_import::TITLE);
+                        if let Some(job) = &app.sync_import {
+                            modal.set_description(job.message());
+                        }
+                    }
+                    _ => unreachable!(),
+                }
                 let mut ids = Vec::new();
-                for (index, (label, action)) in super::sync_controls(view).into_iter().enumerate() {
+                for (index, (label, action)) in app.sync_dialog_controls().into_iter().enumerate() {
                     let Some(hit) = app.hits.iter().find(|hit| hit.action == action) else {
                         continue;
                     };
@@ -448,7 +465,10 @@ impl Semantics {
             app.action(action.clone());
             return true;
         }
-        if let Some(Dialog::SyncPreview(view)) = &app.dialog {
+        if matches!(
+            &app.dialog,
+            Some(Dialog::SyncPreview(_) | Dialog::SyncImport)
+        ) {
             let Some((action, _)) = self
                 .sync_controls
                 .iter()
@@ -457,7 +477,8 @@ impl Semantics {
                 return false;
             };
             if request.action != Request::Click
-                || !super::sync_controls(view)
+                || !app
+                    .sync_dialog_controls()
                     .iter()
                     .any(|(_, current)| current == action)
                 || !app.hits.iter().any(|hit| hit.action == *action)
@@ -665,6 +686,125 @@ mod tests {
         assert_eq!(notes.editor.text, draft);
         assert_eq!(notes.editor.revision, revision);
         assert_eq!(fs::read_to_string(path).unwrap(), "saved");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_import_requires_final_detail_and_explicit_feature() {
+        use crate::notes_scope::NotebookScope;
+        let root = std::env::temp_dir().join(format!(
+            "jwm-confirm-{}",
+            jwm_knowledge::markdown::new_id().unwrap()
+        ));
+        let notebook = root.join("notes");
+        fs::create_dir_all(&notebook).unwrap();
+        let path = notebook.join("draft.md");
+        fs::write(&path, "saved").unwrap();
+        let scope = NotebookScope::open(&notebook).unwrap();
+        let mut app = App::new_scoped(scope.clone(), Some(path.clone()), None).unwrap();
+        let mut view = super::super::sync_preview::fixture_offers(&root, scope, 5, 5);
+        assert!(view.select(view.revision(), 1));
+        let stale = view.revision();
+        assert!(!view.can_confirm());
+        while view.can_page(true) {
+            view.turn_page(view.revision(), true);
+        }
+        let revision = view.revision();
+        assert_ne!(stale, revision);
+        app.dialog = Some(Dialog::SyncPreview(Box::new(view)));
+        app.action(Action::SyncConfirm(41, stale));
+        assert!(!app.sync_import_active());
+        let cr = cairo::Context::new(
+            cairo::ImageSurface::create(cairo::Format::ARgb32, 540, 360).unwrap(),
+        )
+        .unwrap();
+        app.draw(&cr, 540., 360., false);
+        let mut semantics = Semantics::default();
+        let tree = semantics.update(&app, 1.);
+        let confirmation = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("导入新笔记"))
+            .map(|(id, _)| *id);
+        if !cfg!(feature = "experimental-notes-import") {
+            assert!(confirmation.is_none());
+            app.action(Action::SyncConfirm(41, revision));
+            assert!(!app.sync_import_active());
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        let confirmation = confirmation.expect("experimental explicit button");
+        assert!(app.dialog_focus.is_none());
+        // A saved draft is required; don't autosave or alter the draft to
+        // make the import eligible. First try an intentionally dirty draft.
+        let (saved, rev) = match &mut app.document {
+            Document::Notes(n) => {
+                let old = (n.editor.text.clone(), n.editor.revision);
+                n.dirty = true;
+                old
+            }
+            _ => panic!(),
+        };
+        assert!(semantics.action(&mut app, request(confirmation, Request::Click)));
+        assert!(!app.sync_import_active());
+        assert!(matches!(&app.dialog,Some(Dialog::Error(e)) if e.contains("保存")));
+        let Document::Notes(n) = &mut app.document else {
+            panic!()
+        };
+        assert_eq!(n.editor.text, saved);
+        assert_eq!(n.editor.revision, rev);
+        assert!(n.dirty);
+        n.dirty = false;
+        // Re-select a fresh receipt after explicit refusal.
+        let scope = NotebookScope::open(&notebook).unwrap();
+        let mut view = super::super::sync_preview::fixture_offers(&root, scope, 5, 5);
+        assert!(view.select(view.revision(), 1));
+        while view.can_page(true) {
+            view.turn_page(view.revision(), true);
+        }
+        let revision = view.revision();
+        app.dialog = Some(Dialog::SyncPreview(Box::new(view)));
+        app.action(Action::SyncConfirm(41, revision));
+        assert!(app.sync_import_active());
+        assert!(app.loading());
+        app.action(Action::SyncConfirm(41, revision)); // no second worker
+        app.action(Action::SyncImportDismiss(41)); // pending cannot dismiss
+        app.action(Action::New);
+        app.action(Action::Save);
+        app.action(Action::Cancel);
+        app.ime("不应插入".into(), true);
+        app.dropped(root.join("other.md"));
+        assert!(!app.write_as(&root.join("unexpected.md"), false, false));
+        app.show_error("unrelated async error".into());
+        app.close(); // cancellation request only
+        assert!(app.effects.is_empty());
+        assert!(matches!(app.dialog, Some(Dialog::SyncImport)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.loading() {
+            assert!(std::time::Instant::now() < deadline);
+            app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.sync_import_active()); // receipt retained after completion
+        app.draw(&cr, 540., 360., false);
+        let tree = semantics.update(&app, 1.);
+        assert!(!semantics.action(&mut app, request(confirmation, Request::Click)));
+        let close = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("关闭"))
+            .unwrap()
+            .0;
+        assert!(semantics.action(&mut app, request(close, Request::Click)));
+        assert!(!app.sync_import_active());
+        let Document::Notes(n) = &app.document else {
+            panic!()
+        };
+        assert_eq!(n.editor.text, saved);
+        assert_eq!(n.editor.revision, rev);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "saved");
+        assert!(!root.join("unexpected.md").exists());
+        assert!(!notebook.join("0001 研究.md").exists());
         fs::remove_dir_all(root).unwrap();
     }
 

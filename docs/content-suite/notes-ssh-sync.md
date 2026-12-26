@@ -439,7 +439,7 @@ A changed scope or pair is rejected at selection/navigation. The detail
 view is still read-only: Enter on an unselected dialog cannot import, and
 returning to the list or dismissal does not change the draft or files.
 
-The UI still only previews. This worker is not a background sync service,
+The default UI still only previews. This worker is not a background sync service,
 automatic selection, remote write, or completed two-way synchronization.
 An explicit confirmation action, draft/scope guard, independent operation
 ownership, and native desktop acceptance remain necessary before exposing it.
@@ -467,9 +467,31 @@ checkpoints independently, tests cancellation, missed polling, changed pair,
 and a failed post-publication release, and verifies original bytes and both
 locks. It is not a physical two-computer or desktop-input test.
 
-This owner is not yet connected to an actionable import control. The desktop
-preview remains read-only. Real transport, cancellation and desktop acceptance
-must be checked at the product boundary before enabling the operation.
+The separately built `experimental-notes-import` feature connects the
+owner to the Notes modal. Ordinary builds remain read-only. Only the final
+page of an explicitly selected detail offers “导入新笔记”; stale action IDs,
+unfocused Enter and repeated Enter cannot confirm. The caller requires a
+settled saved draft (no automatic save), and freezes this window's editor,
+save, drop, async dialog and close routes until the independent owner reports
+a terminal result. Close during import requests cancellation instead of
+closing the window. Successful/uncertain publication refreshes only the
+original matching notebook without opening or altering the draft. The
+result remains visible until explicitly dismissed.
+
+For isolated App + real SSH acceptance build the matching knowledge helpers
+and run the opt-in offscreen App test:
+
+```sh
+cargo build --locked --manifest-path crates/jwm_knowledge/Cargo.toml --features local --bin jwm-notes-sync-lock --bin jwm-notes-sync-preview
+state=$(mktemp -d)
+trap 'rm -rf -- "$state"' EXIT
+mkdir -m 700 "$state"/{state,data,config,cache,runtime}
+JWM_SYNC_TEST_STATE="$state" XDG_STATE_HOME="$state/state" XDG_DATA_HOME="$state/data" XDG_CONFIG_HOME="$state/config" XDG_CACHE_HOME="$state/cache" XDG_RUNTIME_DIR="$state/runtime" JWM_SYNC_TEST_HELPERS="$PWD/crates/jwm_knowledge/target/debug" cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --lib --features accessibility,experimental-notes-import sync_import_real_ssh_pointer_path -- --ignored --nocapture
+```
+
+This is an experimental, explicitly compiled control and not a default
+release feature. Do not enable it by default before the native desktop and
+independent-replica acceptance below.
 
 ## Required acceptance before enabling writes
 

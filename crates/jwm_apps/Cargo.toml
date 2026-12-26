@@ -16,6 +16,8 @@ path = "src/bin/image_viewer.rs"
 
 [features]
 accessibility = ["dep:accesskit", "dep:accesskit_winit"]
+# Explicit experimental build only; ordinary releases retain read-only preview.
+experimental-notes-import = []
 
 [dependencies]
 accesskit = { version = "=0.24.1", optional = true }

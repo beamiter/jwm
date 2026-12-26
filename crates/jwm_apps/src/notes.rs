@@ -763,6 +763,23 @@ impl Notes {
         Ok(FileVersion::from(&metadata))
     }
 
+    /// An import cannot share the draft with another asynchronous editor
+    /// operation. Require a settled, saved draft; never save it on behalf of
+    /// the confirmation action.
+    pub(crate) fn sync_import_ready(&self) -> bool {
+        self.sync_scope().is_some()
+            && !self.dirty
+            && self.due.is_none()
+            && self.editor.preedit.is_empty()
+            && self.attachment_active.is_none()
+            && self.attachment_ready.is_none()
+            && self.attachment_error.is_none()
+            && self.knowledge_active.is_none()
+            && self.knowledge_pending.is_none()
+            && self.knowledge_clipboard.is_none()
+            && self.knowledge_focus.is_none()
+    }
+
     pub(crate) fn open_version(&self) -> Option<FileVersion> {
         self.document.as_ref().map(|document| document.stamp)
     }
