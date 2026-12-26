@@ -406,6 +406,34 @@ truncated, never select an omitted row, and require explicit re-selection
 if the pairing configuration changes. Distinguish an occupied destination
 (including a directory) from a changed remote offer; preserve any draft.
 
+## Bound desktop selection worker (development checkpoint)
+
+The desktop receipt now retains its original opened-notebook witness and
+pair configuration privately. Its read-only accessors preserve the existing
+preview UI. Only a returned row index can construct a `SelectedDesktopOffer`;
+the resulting object owns the exact path, size, digest, local root witness
+and pair configuration witness even after the preview is dismissed.
+Selecting an omitted row is impossible through this API.
+
+A separately confirmed selection can be passed to
+`run_desktop_selected_pull` on a worker thread. It parses exactly the bounded
+regular-file bytes matching the selected pair version and SHA-256; the shared
+configuration parser and OpenSSH construction are also used by the preview CLI.
+It checks local root and replica identity before opening the SSH channel;
+there is no fallback to inherited SSH config, agent, PTY or v3 body access.
+The supplied draft/scope eligibility callback and original pair witness are
+checked before starting SSH and at the coordinator's read/publication gates.
+The original 30-second deadline is not extended. The caller must retain
+the result independently of the modal, not kill the worker on dismissal
+or interpret a late cancellation as proof that publication did not occur.
+A successful publication and failed remote release remain a distinct
+result; an uncertain publication is not a safe retry.
+
+The UI still only previews. This worker is not a background sync service,
+automatic selection, remote write, or completed two-way synchronization.
+An explicit confirmation action, draft/scope guard, independent operation
+ownership, and native desktop acceptance remain necessary before exposing it.
+
 ## Required acceptance before enabling writes
 
 On two independent Linux replicas over real OpenSSH: simultaneous opposite

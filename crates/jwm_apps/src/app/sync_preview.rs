@@ -134,7 +134,7 @@ impl SyncPreview {
     pub fn can_page(&self, next: bool) -> bool {
         self.offers.as_ref().is_some_and(|bound| {
             if next {
-                (self.page + 1) * PAGE_SIZE < bound.preview.offers.len()
+                (self.page + 1) * PAGE_SIZE < bound.preview().offers.len()
             } else {
                 self.page > 0
             }
@@ -156,7 +156,7 @@ impl SyncPreview {
         let Some(bound) = &self.offers else {
             return String::new();
         };
-        let preview = &bound.preview;
+        let preview = bound.preview();
         let n = &preview.counts;
         let mut text = format!(
             "只读预览 · {} 项

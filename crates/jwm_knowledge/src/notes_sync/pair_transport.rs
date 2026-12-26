@@ -270,7 +270,7 @@ pub fn preview_child_pair(
 
 /// A peer-only leaf from the exact complete locked observation. This is a
 /// selectable offer, not proof the destination path is vacant or writable.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SelectableNoteOffer {
     pub path: String,
     pub offered: ManifestEntry,

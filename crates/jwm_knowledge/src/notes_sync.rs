@@ -32,6 +32,8 @@ pub use identity::read_replica_identity;
 pub use identity::{IdentityError, ReplicaIdentity, verify_identity_pair};
 
 #[cfg(all(target_os = "linux", feature = "local"))]
+pub mod pair_config;
+#[cfg(all(target_os = "linux", feature = "local"))]
 mod pair_transport;
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use pair_transport::{
@@ -46,8 +48,9 @@ mod desktop_preview;
 mod summary;
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use desktop_preview::{
-    BoundPreviewOffers, DesktopPreviewError, PairConfigWitness, run_desktop_bound_offers,
-    run_desktop_offers, run_desktop_preview,
+    BoundPreviewOffers, DesktopPreviewError, DesktopPullError, PairConfigWitness,
+    SelectedDesktopOffer, run_desktop_bound_offers, run_desktop_offers, run_desktop_preview,
+    run_desktop_selected_pull,
 };
 #[cfg(all(target_os = "linux", feature = "local"))]
 pub use summary::{
