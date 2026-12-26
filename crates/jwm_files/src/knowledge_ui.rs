@@ -66,6 +66,7 @@ const QUOTE_TAG: &str = "jwm-knowledge-quote";
 #[derive(Clone, Default)]
 pub(super) struct TabState {
     pub(super) active: bool,
+    pub(super) browse_only_home: Option<PathBuf>,
     space: Option<SpaceId>,
     collection: Option<CollectionId>,
     inbox: bool,
@@ -1100,6 +1101,8 @@ impl View {
                 self.update(|tab| tab.incoming_excerpt = None);
                 self.open_incoming_excerpt(id);
             } else if state.intake.is_none()
+                && !matches!((&state.browse_only_home, &target),
+                    (Some(home), auto_attach::CurrentTarget::Local(path)) if home == path)
                 && state.synced_location.as_ref() != Some(&target.synced_location())
             {
                 self.open_current_location(state, target);
@@ -1235,6 +1238,8 @@ impl View {
             }
             let tab = browser.tabs.active_mut();
             tab.knowledge.active = active;
+            // An explicit in-app mode switch keeps the current-location behavior.
+            tab.knowledge.browse_only_home = None;
             if active
                 && intake.is_none()
                 && tab.knowledge.space.is_none()
